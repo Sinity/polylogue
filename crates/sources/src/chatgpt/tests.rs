@@ -24,7 +24,7 @@ fn text(parts: &[&str]) -> Json {
     json!({"content_type": "text", "parts": parts})
 }
 
-fn export(convs: &[Json]) -> crate::parse::Step {
+fn export(convs: &[Json]) -> crate::parse::ParseStep {
     let bytes = serde_json::to_vec(&Json::Array(convs.to_vec())).unwrap();
     crate::export::fixture::parse(&mut Parse::Export(Box::new(Export)), &bytes).unwrap()
 }
@@ -35,7 +35,7 @@ fn conv(id: &str, current: &str, nodes: Vec<(String, Json)>) -> Json {
            "update_time": 1700000009.0, "current_node": current, "mapping": mapping})
 }
 
-fn ids(step: &crate::parse::Step) -> Vec<String> {
+fn ids(step: &crate::parse::ParseStep) -> Vec<String> {
     step.output
         .messages
         .iter()
@@ -636,7 +636,7 @@ fn browsing_and_project_facts_match_between_export_and_browser_capture() {
         captured.output.messages[0].message.blocks,
         exported.output.messages[0].message.blocks
     );
-    let facts = |step: &crate::parse::Step| {
+    let facts = |step: &crate::parse::ParseStep| {
         step.output
             .events
             .iter()

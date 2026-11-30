@@ -34,6 +34,11 @@ describe("the native messaging host", () => {
     expect((await new Host(missing.runtime).call("set").catch((e) => e)).code).toBe("host_missing");
     const stopping = fakeChrome({ operations: { set: () => "drop" } });
     expect((await new Host(stopping.runtime).call("set").catch((e) => e)).code).toBe("host_stopped");
+    // Chrome sets lastError for both; only "not found" means not installed.
+    const absent = fakeChrome({ disconnectWith: "Specified native messaging host not found." });
+    expect((await new Host(absent.runtime).call("set").catch((e) => e)).code).toBe("host_missing");
+    const crashed = fakeChrome({ disconnectWith: "Native host has exited." });
+    expect((await new Host(crashed.runtime).call("set").catch((e) => e)).code).toBe("host_stopped");
   });
 });
 

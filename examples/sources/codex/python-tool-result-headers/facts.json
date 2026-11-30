@@ -258,5 +258,18 @@
         }
       ]
     }
-  ]
+  ],
+  "counts": {
+    "records": 23,
+    "used": {
+      "response_item/custom_tool_call": 4,
+      "response_item/custom_tool_call_output": 4,
+      "response_item/function_call": 6,
+      "response_item/function_call_output": 6,
+      "response_item/message": 2,
+      "session_meta": 1
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

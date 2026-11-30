@@ -1,7 +1,8 @@
-//! The daemon's loopback HTTP port: the web reader
-//! and its JSON API, for the browser only. Every route answers through the
-//! same `answer` as the Unix socket, in a blocking task, so a page and a
-//! command cannot drift apart. Other programs use the socket; the extension
+//! The daemon's HTTP port: the web reader and its JSON API, for the
+//! browser only. It binds loopback unless configured otherwise, and serves
+//! TLS when a certificate and key are configured (required off loopback).
+//! Every route answers through the same `answer` as the Unix socket, in a
+//! blocking task, so a page and a command cannot drift apart. Other programs use the socket; the extension
 //! uses its native messaging host (`crate::browser`).
 
 pub mod access;
@@ -9,6 +10,7 @@ mod api;
 mod connection;
 pub mod pages;
 mod reader;
+pub(crate) mod tls;
 
 use crate::daemon::service::Daemon;
 use axum::Router;
@@ -18,6 +20,7 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response as HttpResponse};
 use axum::routing::get;
 use command_surface::Answer;
+use polylogue_model::LockExt as _;
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
@@ -30,10 +33,15 @@ pub struct Web {
     pub port: u16,
 }
 
+/// The listener as `status` reports it, set while the web reader serves.
+pub type Listening = Arc<std::sync::Mutex<Option<crate::protocol::status::WebListener>>>;
+
 /// Owns the HTTP runtime. Dropping it aborts network input in progress and
 /// joins blocking application handlers before the application itself stops.
 pub struct Server {
-    pub port: u16,
+    /// What a browser opens, without the token.
+    pub origin: access::Origin,
+    listening: Listening,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
     directory: std::path::PathBuf,
@@ -50,6 +58,7 @@ impl Server {
                 .join()
                 .map_err(|_| std::io::Error::other("HTTP worker panicked"))?
         });
+        *self.listening.locked() = None;
         if std::fs::read_to_string(self.directory.join("token"))
             .ok()
             .as_deref()
@@ -57,6 +66,7 @@ impl Server {
         {
             let _ = std::fs::remove_file(self.directory.join("token"));
             let _ = std::fs::remove_file(self.directory.join("port"));
+            let _ = std::fs::remove_file(self.directory.join("origin"));
             let _ = std::fs::remove_dir(&self.directory);
         }
         result
@@ -80,11 +90,9 @@ pub fn start(daemon: Arc<Daemon>) -> std::io::Result<Server> {
 
 fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
     use std::future::IntoFuture;
-    let key = crate::runtime_dir::archive_key(&daemon.archive.root);
-    let listener = std::net::TcpListener::bind(std::net::SocketAddr::new(
-        daemon.config.http.listen.ip(),
-        port,
-    ))?;
+    let key = crate::runtime_dir::archive_path_hash(&daemon.archive.root);
+    let bind = daemon.config.http.listen.ip();
+    let listener = std::net::TcpListener::bind(std::net::SocketAddr::new(bind, port))?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -102,6 +110,26 @@ fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
     let directory = daemon.config.paths.runtime_dir(&daemon.archive.root);
     let uid = access::my_uid().ok_or_else(|| std::io::Error::other("cannot read this uid"))?;
     let stop_request = daemon.archive.stop().clone();
+    let listening = Arc::clone(&daemon.web);
+    let (certificates, names) = match &daemon.config.http.tls {
+        Some(files) => {
+            let (certificates, names) =
+                tls::Certificates::load(files.clone(), Arc::clone(&listening))
+                    .map_err(std::io::Error::other)?;
+            (Some(certificates), Some(names))
+        }
+        None => (None, None),
+    };
+    let acceptor = certificates
+        .as_ref()
+        .map(|certificates| {
+            certificates
+                .server_config()
+                .map(tokio_rustls::TlsAcceptor::from)
+        })
+        .transpose()
+        .map_err(std::io::Error::other)?;
+    let origin = access::Origin::of(bind, port, names.as_deref());
     let web = Arc::new(Web {
         daemon,
         key,
@@ -110,17 +138,23 @@ fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
     });
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let mut server = Server {
-        port,
+        origin: origin.clone(),
+        listening: Arc::clone(&listening),
         stop: Some(stop),
         thread: None,
         directory,
         token,
     };
-    access::write_access_files(&server.directory, &server.token, port)?;
+    access::write_access_files(&server.directory, &server.token, &origin)?;
+    *listening.locked() = Some(crate::protocol::status::WebListener {
+        origin: origin.to_string(),
+        tls: origin.tls,
+        certificate_problem: None,
+    });
     server.thread = Some(polylogue_model::spawn_named("polylogue-http", move || {
         let result = runtime.block_on(async move {
             tokio::select! {
-                result = axum::serve(OwnerListener { inner: listener, uid, stop: stop_request }, router(web).into_make_service_with_connect_info::<connection::Peer>()).into_future() => result,
+                result = axum::serve(OwnerListener::start(listener, std::net::SocketAddr::new(bind, port), uid, stop_request, acceptor, certificates), router(web).into_make_service_with_connect_info::<connection::Peer>()).into_future() => result,
                 _ = stopped => Ok(()),
             }
         });
@@ -134,20 +168,64 @@ fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
 }
 
 /// Accepts only connections whose peer socket belongs to the operator's
-/// uid; others are closed unanswered. A peer whose owner cannot be read is
-/// refused too.
+/// uid on a loopback bind; others are closed unanswered. A peer whose owner
+/// cannot be read is refused too. The check runs before any TLS handshake,
+/// and each handshake runs in its own task under [`tls::HANDSHAKE_LIMIT`],
+/// so a slow client never holds up the next.
 struct OwnerListener {
+    incoming: tokio::sync::mpsc::Receiver<(connection::Connection, std::net::SocketAddr)>,
+    local: std::net::SocketAddr,
+}
+
+/// What the accept loop needs.
+struct Accepting {
     inner: tokio::net::TcpListener,
+    /// The address bound; the same-user check applies on loopback only.
+    bind: std::net::IpAddr,
     uid: u32,
     /// The archive's stop request; each connection's requests derive from it.
     stop: polylogue_store::cancellation::Cancellation,
+    acceptor: Option<tokio_rustls::TlsAcceptor>,
+    ready: tokio::sync::mpsc::Sender<(connection::Connection, std::net::SocketAddr)>,
 }
 
-impl axum::serve::Listener for OwnerListener {
-    type Io = connection::Connection;
-    type Addr = std::net::SocketAddr;
+impl OwnerListener {
+    /// Starts the accept loop, and under TLS the periodic check of the
+    /// certificate files, on the current runtime.
+    fn start(
+        inner: tokio::net::TcpListener,
+        local: std::net::SocketAddr,
+        uid: u32,
+        stop: polylogue_store::cancellation::Cancellation,
+        acceptor: Option<tokio_rustls::TlsAcceptor>,
+        certificates: Option<Arc<tls::Certificates>>,
+    ) -> Self {
+        let (ready, incoming) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(
+            Accepting {
+                inner,
+                bind: local.ip(),
+                uid,
+                stop,
+                acceptor,
+                ready,
+            }
+            .run(),
+        );
+        if let Some(certificates) = certificates {
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(tls::CHECK_EVERY).await;
+                    certificates.current();
+                }
+            });
+        }
+        Self { incoming, local }
+    }
+}
 
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+impl Accepting {
+    async fn run(self) {
         loop {
             let Ok((stream, peer)) = self.inner.accept().await else {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -156,16 +234,56 @@ impl axum::serve::Listener for OwnerListener {
             let Ok(server) = stream.local_addr() else {
                 continue;
             };
-            if access::socket_owner(peer, server) == Some(self.uid)
-                && let Ok(connection) = connection::Connection::new(stream, self.stop.child())
-            {
-                return (connection, peer);
+            if !access::admits(self.bind, || access::socket_owner(peer, server), self.uid) {
+                continue;
             }
+            let stop = self.stop.child();
+            match &self.acceptor {
+                None => {
+                    if let Ok(connection) =
+                        connection::Connection::new(connection::Stream::Plain(stream), stop)
+                        && self.ready.send((connection, peer)).await.is_err()
+                    {
+                        return;
+                    }
+                }
+                Some(acceptor) => {
+                    let acceptor = acceptor.clone();
+                    let ready = self.ready.clone();
+                    tokio::spawn(async move {
+                        let Ok(Ok(stream)) =
+                            tokio::time::timeout(tls::HANDSHAKE_LIMIT, acceptor.accept(stream))
+                                .await
+                        else {
+                            return;
+                        };
+                        if let Ok(connection) = connection::Connection::new(
+                            connection::Stream::Tls(Box::new(stream)),
+                            stop,
+                        ) {
+                            let _ = ready.send((connection, peer)).await;
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl axum::serve::Listener for OwnerListener {
+    type Io = connection::Connection;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.incoming.recv().await {
+            Some(accepted) => accepted,
+            // The accept loop ended with the runtime.
+            None => std::future::pending().await,
         }
     }
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.inner.local_addr()
+        Ok(self.local)
     }
 }
 
@@ -221,47 +339,89 @@ fn has_token(web: &Web, headers: &HeaderMap) -> bool {
 /// response carries. No CORS headers are ever sent.
 async fn guarded(web: Arc<Web>, req: HttpRequest, next: Next) -> HttpResponse {
     let headers = req.headers();
+    let path = req.uri().path().to_owned();
+    let api = path.starts_with("/api/");
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
-    if !access::host_allowed(host, web.port) {
-        return (StatusCode::MISDIRECTED_REQUEST, "unknown host").into_response();
+    let listen = std::net::SocketAddr::new(web.daemon.config.http.listen.ip(), web.port);
+    if !access::host_allowed(host, listen) {
+        return http_refusal(
+            &web,
+            StatusCode::MISDIRECTED_REQUEST,
+            api,
+            polylogue_model::Code::BadRequest,
+            "unknown host",
+        );
     }
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
-    let path = req.uri().path().to_owned();
     if !open_route(&path) && !has_token(&web, headers) {
-        return if req.method() == Method::GET && !path.starts_with("/api/") {
+        return if req.method() == Method::GET && !api {
             let next = polylogue_render::html::encode_path_segment(
                 req.uri().path_and_query().map_or("/", |uri| uri.as_str()),
             );
             let mut response = Redirect::to("/auth").into_response();
             let cookie = format!(
-                "{}_page={next}; Path=/auth; HttpOnly; SameSite=Strict",
-                access::cookie_name(&web.key)
+                "{}_page={next}; Path=/auth; HttpOnly; SameSite=Strict{}",
+                access::cookie_name(&web.key),
+                secure(&web)
             );
             if let Ok(cookie) = HeaderValue::from_str(&cookie) {
                 response.headers_mut().insert(header::SET_COOKIE, cookie);
             }
             response
         } else {
-            (
+            http_refusal(
+                &web,
                 StatusCode::UNAUTHORIZED,
+                api,
+                polylogue_model::Code::Refused,
                 "the access token is missing or stale",
             )
-                .into_response()
         };
     }
     // A write from a page must come from the reader's own origin.
     if req.method() == Method::POST {
-        let ok = origin.is_some_and(|o| access::host_allowed(o.strip_prefix("http://"), web.port));
+        // Off loopback the reader's origin is the name the request reached;
+        // under TLS its scheme is https.
+        let scheme = if web.daemon.config.http.tls.is_some() {
+            "https://"
+        } else {
+            "http://"
+        };
+        let ok = origin
+            .and_then(|o| o.strip_prefix(scheme))
+            .is_some_and(|o| {
+                access::host_allowed(Some(o), listen)
+                    && (listen.ip().is_loopback() || Some(o) == host)
+            });
         let bearer_only = origin.is_none() && bearer_token(headers).is_some();
         if !ok && !bearer_only {
-            return (
+            return http_refusal(
+                &web,
                 StatusCode::FORBIDDEN,
+                api,
+                polylogue_model::Code::Refused,
                 "writes come from the reader's own pages",
-            )
-                .into_response();
+            );
         }
     }
     next.run(req).await
+}
+
+/// A request refused before it reaches an operation: on the JSON API the
+/// shared error envelope with its typed code, on a page plain text, under
+/// the HTTP status that names the cause.
+fn http_refusal(
+    web: &Web,
+    status: StatusCode,
+    api: bool,
+    code: polylogue_model::Code,
+    message: &str,
+) -> HttpResponse {
+    if !api {
+        return (status, message.to_owned()).into_response();
+    }
+    let (_, bytes) = prepare_json_answer(web, crate::daemon::service::error(code, message));
+    (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response()
 }
 
 /// What bounds one HTTP request's life: its connection's cancellation,
@@ -271,32 +431,59 @@ async fn guarded(web: Arc<Web>, req: HttpRequest, next: Next) -> HttpResponse {
 pub(crate) struct Lifetime {
     stop: polylogue_store::cancellation::Cancellation,
     outer_deadline: Option<std::time::Instant>,
+    /// The connection's ends (the peer's, then this listener's).
+    ends: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
 }
 
 impl Lifetime {
-    /// The caller of one request carried by this connection.
+    /// Who sends a request on this connection, as `author_of` decides it
+    /// from the process at the connection's other end and the open tool
+    /// call of its harness. TCP carries no peer credential, so for a request
+    /// that writes the process holding the peer's socket is found
+    /// ([`access::peer_process`]) and its evidence gathered as the Unix
+    /// socket gathers its peer's. A peer that cannot be found or read, and a
+    /// request that only reads (nothing records its author), carry no
+    /// evidence and are unattributed; nothing the request itself says
+    /// counts (docs/annotations.md#how-each-channel-decides).
+    pub(crate) fn authorship(
+        &self,
+        callers: &crate::hook::open_calls::OpenCalls,
+        writes: bool,
+    ) -> command_surface::Authorship {
+        let evidence = self
+            .ends
+            .filter(|_| writes)
+            .and_then(|(peer, server)| access::peer_process(peer, server))
+            .and_then(|pid| crate::daemon::server::process_evidence(pid).ok())
+            .unwrap_or_default();
+        let hook = callers.identity(&evidence);
+        command_surface::author_of(&evidence, command_surface::Via::Web, hook.as_ref())
+    }
+
+    /// The caller of one request carried by this connection, written by
+    /// `authorship`. `claimed` holds the calling session a request body
+    /// names, which binds `self` and nothing else.
     pub(crate) fn caller(
         &self,
-        evidence: &command_surface::CallerEvidence,
+        claimed: &command_surface::CallerEvidence,
+        authorship: command_surface::Authorship,
     ) -> crate::operation::Caller {
         let mut caller =
             crate::operation::Caller::local(command_surface::Via::Web, self.stop.child());
-        caller.authorship =
-            command_surface::author_of(evidence, command_surface::Via::Web, None).into();
-        caller.calling_session = evidence.session.as_ref().map(ToString::to_string);
+        caller.authorship = authorship.into();
+        caller.calling_session = claimed.session.as_ref().map(ToString::to_string);
         caller.outer_deadline = self.outer_deadline;
         caller
     }
 }
 
 async fn guard(State(web): State<Arc<Web>>, mut req: HttpRequest, next: Next) -> HttpResponse {
-    let stop = req
+    let peer = req
         .extensions()
         .get::<axum::extract::ConnectInfo<connection::Peer>>()
-        .map_or_else(
-            || web.daemon.archive.stop().child(),
-            |peer| peer.0.0.child(),
-        );
+        .map(|peer| peer.0.clone());
+    let ends = peer.as_ref().and_then(|peer| peer.1);
+    let stop = peer.map_or_else(|| web.daemon.archive.stop().child(), |peer| peer.0.child());
     let deadline_ms = match req.headers().get("x-polylogue-deadline-ms") {
         Some(value) => match value
             .to_str()
@@ -318,11 +505,12 @@ async fn guard(State(web): State<Arc<Web>>, mut req: HttpRequest, next: Next) ->
     };
     // The outer wall-clock header becomes one instant for the whole request.
     let outer_deadline = deadline_ms.and_then(|deadline| {
-        std::time::Instant::now().checked_add(crate::daemon::execution::remaining(Some(deadline)))
+        std::time::Instant::now().checked_add(crate::daemon::execution::remaining(deadline))
     });
     req.extensions_mut().insert(Lifetime {
         stop,
         outer_deadline,
+        ends,
     });
     let is_asset = req.uri().path().starts_with("/assets/");
     let mut response = guarded(web, req, next).await;
@@ -348,7 +536,10 @@ where
     O::Reply: Send,
 {
     let daemon = Arc::clone(&web.daemon);
-    let caller = lifetime.caller(&Default::default());
+    let caller = lifetime.caller(
+        &Default::default(),
+        lifetime.authorship(&web.daemon.callers, false),
+    );
     let mut cancel = polylogue_store::cancellation::CancelOnDrop::new(caller.stop.clone());
     let answer = tokio::task::spawn_blocking(move || {
         crate::daemon::handler::ask::<O>(&daemon, arguments, cursor, &caller)
@@ -362,16 +553,22 @@ where
     browser_response(answer, &web.daemon.archive.root)
 }
 
-/// Archive paths never reach a browser, in values, failures or notes.
+/// Archive paths never reach a browser, in values, failures or notes: the
+/// reply's `archive` field is dropped and the path is replaced everywhere.
+fn hide_archive(answer: &mut Value, root: &std::path::Path) {
+    if let Some(object) = answer.get_mut("value").and_then(Value::as_object_mut) {
+        object.remove("archive");
+    }
+    access::scrub_value(answer, root);
+}
+
+/// An answer as a browser may see it ([`hide_archive`]).
 fn browser_response<T: serde::Serialize + serde::de::DeserializeOwned>(
     answer: Answer<T>,
     root: &std::path::Path,
 ) -> Answer<T> {
     let mut value = serde_json::to_value(answer).expect("answer serializes");
-    access::scrub_value(&mut value, root);
-    if let Some(object) = value.get_mut("value").and_then(Value::as_object_mut) {
-        object.remove("archive");
-    }
+    hide_archive(&mut value, root);
     serde_json::from_value(value).expect("scrubbed answer deserializes")
 }
 
@@ -488,14 +685,7 @@ async fn search(
         p.cursor.clone(),
     )
     .await;
-    let mut cli = String::from("polylogue --why");
-    if let Some(cursor) = &p.cursor {
-        cli.push_str(&format!(
-            " --cursor {}",
-            polylogue_render::shell_quote(cursor)
-        ));
-    }
-    cli.push_str(&format!(" -- {}", polylogue_render::shell_quote(&p.q)));
+    let cli = pages::query_command(&p.q, true, p.cursor.as_deref());
     answer_page(&[(&answer, &cli)], || {
         pages::search(&p.q, &answer.value().unwrap()["reply"], p.cursor.as_deref())
     })
@@ -512,8 +702,8 @@ async fn cost(
     } else {
         p.q.trim()
     };
-    let text = format!("{scope} | measure usage");
-    let cli = format!("polylogue -- {}", polylogue_render::shell_quote(&text));
+    let text = pages::cost_query(scope);
+    let cli = pages::query_command(&text, false, None);
     let answer = view::<Line>(&web, &lifetime, line(text, None, false), None).await;
     answer_page(&[(&answer, &cli)], || {
         pages::cost(scope, &answer.value().unwrap()["reply"]["data"])
@@ -536,7 +726,7 @@ async fn day(
     };
     let mut answers = Vec::new();
     for query in pages::day_queries(date) {
-        let cli = format!("polylogue -- {}", polylogue_render::shell_quote(&query));
+        let cli = pages::query_command(&query, false, None);
         let answer = view::<Line>(&web, &lifetime, line(query, None, false), None).await;
         answers.push((answer, cli));
     }
@@ -560,8 +750,18 @@ struct SignIn {
     token: String,
 }
 
+/// The cookie attribute that keeps a cookie set over TLS off plain HTTP.
+fn secure(web: &Web) -> &'static str {
+    if web.daemon.config.http.tls.is_some() {
+        "; Secure"
+    } else {
+        ""
+    }
+}
+
 /// Exchanges the token for the archive's cookie. The page posts the token
-/// from its URL fragment; the cookie is `SameSite=Strict` and `HttpOnly`.
+/// from its URL fragment; the cookie is `SameSite=Strict` and `HttpOnly`,
+/// and `Secure` under TLS.
 async fn auth_exchange(
     State(web): State<Arc<Web>>,
     headers: HeaderMap,
@@ -583,9 +783,10 @@ async fn auth_exchange(
             .into_response();
     }
     let cookie = format!(
-        "{}={}; Path=/; HttpOnly; SameSite=Strict",
+        "{}={}; Path=/; HttpOnly; SameSite=Strict{}",
         access::cookie_name(&web.key),
-        web.token
+        web.token,
+        secure(&web)
     );
     let mut r = StatusCode::NO_CONTENT.into_response();
     if let Ok(v) = HeaderValue::from_str(&cookie) {
@@ -602,7 +803,8 @@ async fn auth_exchange(
         r.headers_mut().insert("x-polylogue-return-to", page);
     }
     if let Ok(cookie) = HeaderValue::from_str(&format!(
-        "{page_cookie}=; Path=/auth; HttpOnly; SameSite=Strict; Max-Age=0"
+        "{page_cookie}=; Path=/auth; HttpOnly; SameSite=Strict; Max-Age=0{}",
+        secure(&web)
     )) {
         r.headers_mut().append(header::SET_COOKIE, cookie);
     }
@@ -655,13 +857,7 @@ pub(crate) fn prepare_json_answer(
         .and_then(|status| StatusCode::from_u16(status).ok())
         .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut value = serde_json::to_value(answer).expect("answer serializes");
-    if let Some(data) = value
-        .get_mut("value")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        data.remove("archive");
-    }
-    access::scrub_value(&mut value, &web.daemon.archive.root);
+    hide_archive(&mut value, &web.daemon.archive.root);
     (
         status,
         serde_json::to_vec(&value).expect("answer serializes"),

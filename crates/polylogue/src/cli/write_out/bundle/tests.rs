@@ -1,5 +1,6 @@
 use super::*;
-use polylogue_model::{Author, ChangePosition, Timestamp};
+use polylogue_model::{Author, ReadPosition, Timestamp};
+use std::io::{BufRead, BufReader};
 fn begin() -> ReadHeader {
     ReadHeader {
         target: "query:synthetic".into(),
@@ -14,15 +15,14 @@ fn begin() -> ReadHeader {
             query: format!("query:{}", "a".repeat(64)),
             query_text: "sessions".into(),
             ran_at: Timestamp::from_unix_ms(1).unwrap(),
-            read_position: ChangePosition {
+            read_position: ReadPosition {
                 index_instance: "synthetic".into(),
                 index: 1,
-                archive: 1,
+                inputs: 1,
+                authored: 1,
+                queries: 1,
             },
-            freshness: polylogue_model::freshness::ReadFreshness {
-                local: polylogue_model::freshness::ReadCompleteness::empty(),
-                sinex: polylogue_model::freshness::IndexFreshness::Standalone,
-            },
+            missing: Vec::new(),
             enabled_alternates: vec![],
             author: Author::Operator,
             notes: vec![],
@@ -87,7 +87,12 @@ fn bundle_formats_pin_inventory_and_keep_source_records() {
         assert_eq!(manifest.counts.sessions, 2);
         let pin = manifest.inventory.unwrap();
         assert_eq!(describe(&destination, &pin.path).unwrap(), pin);
-        validate_inventory(&destination).unwrap();
+        // Every inventory member is a published file with the bytes it names.
+        let members = fs::read_to_string(destination.join("members.jsonl")).unwrap();
+        for member in members.lines() {
+            let item: InventoryRecord = serde_json::from_str(member).unwrap();
+            assert_eq!(describe(&destination, &item.file.path).unwrap(), item.file);
+        }
         if format == Format::Json {
             let records: Vec<Record> = serde_json::from_reader(
                 File::open(destination.join("codex/a%2F%2E%2E%2Fb.json")).unwrap(),

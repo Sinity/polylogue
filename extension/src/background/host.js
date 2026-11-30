@@ -50,7 +50,11 @@ export function exchange(runtime, message) {
         finish(null, frame.answer);
       } catch (error) { finish(error instanceof HostError ? error : new HostError("host_answer_unreadable")); }
     };
-    const onDisconnect = () => finish(new HostError(runtime.lastError ? "host_missing" : "host_stopped"));
+    // Chrome sets lastError both when the host is not installed and when its
+    // process exits; only the first is a missing host.
+    const onDisconnect = () => finish(new HostError(
+      /not found/i.test(runtime.lastError?.message || "") ? "host_missing" : "host_stopped",
+    ));
     port.onMessage.addListener(onMessage);
     port.onDisconnect.addListener(onDisconnect);
     try {

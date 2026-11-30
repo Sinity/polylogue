@@ -69,27 +69,29 @@ fn a_temporary_repository_has_exact_roots_remote_and_path() {
     // changing the environment of other tests in this process.
     if std::env::var_os("POLYLOGUE_REPO_TEST").is_none() {
         let home = tempfile::tempdir().unwrap();
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "repo_lookup::tests::a_temporary_repository_has_exact_roots_remote_and_path",
-                "--nocapture",
-            ])
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("HOME", home.path())
-            .env("TMPDIR", home.path())
-            .env("POLYLOGUE_REPO_TEST", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_AUTHOR_NAME", "Example")
-            .env("GIT_AUTHOR_EMAIL", "example@example.invalid")
-            .env("GIT_COMMITTER_NAME", "Example")
-            .env("GIT_COMMITTER_EMAIL", "example@example.invalid")
-            .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
-            .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
-            .output()
-            .unwrap();
+        let output = polylogue_testkit::die_with_parent(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "repo_lookup::tests::a_temporary_repository_has_exact_roots_remote_and_path",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("HOME", home.path())
+                .env("TMPDIR", home.path())
+                .env("POLYLOGUE_REPO_TEST", "1")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "Example")
+                .env("GIT_AUTHOR_EMAIL", "example@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Example")
+                .env("GIT_COMMITTER_EMAIL", "example@example.invalid")
+                .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+                .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z"),
+        )
+        .output()
+        .unwrap();
         assert_eq!(
             output.status.code(),
             Some(0),
@@ -587,5 +589,5 @@ fn a_pass_does_not_wait_for_repository_lookups() {
     engine.collectors_at = None;
     let collected = engine.run_pass().unwrap();
     assert!(collected.errors.is_empty(), "{collected:?}");
-    assert_eq!(home.count("SELECT count(*) AS n FROM repo_lookup"), 1);
+    assert_eq!(home.count("SELECT count(*) AS n FROM repository"), 1);
 }

@@ -7,7 +7,7 @@ mod cost;
 mod day;
 mod overview;
 mod search;
-pub use cost::cost;
+pub use cost::{cost, cost_query};
 pub use day::{day, day_queries};
 pub use overview::home;
 pub use search::search;
@@ -30,6 +30,20 @@ pub fn layout(title: &str, query: &str, cli: &str, body: &str) -> String {
             .render(&body, &|body: &web_shell::Markup| body.clone())
             .into_string(),
     )
+}
+
+/// The command line a view's query runs as, shown as the page's "copy as
+/// CLI" line and in its failure details.
+pub(crate) fn query_command(query: &str, why: bool, cursor: Option<&str>) -> String {
+    let mut command = String::from("polylogue");
+    if why {
+        command.push_str(" --why");
+    }
+    if let Some(cursor) = cursor {
+        command.push_str(&format!(" --cursor {}", shell_quote(cursor)));
+    }
+    command.push_str(&format!(" -- {}", shell_quote(query)));
+    command
 }
 
 /// Navigation follows compiler-owned column reference metadata.

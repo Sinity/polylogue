@@ -11,7 +11,7 @@ fn unknown_import_refuses_and_a_dry_run_stores_nothing() {
     assert_eq!(report.refused.len(), 1);
     assert!(!report.refused[0].structures_tried.is_empty());
     assert!(report.imported.is_empty());
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.input"), 0);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.input"), 0);
     std::fs::write(
         &path,
         br#"[{"conversation_id":"example","current_node":null,"mapping":{}}]"#,
@@ -29,7 +29,7 @@ fn unknown_import_refuses_and_a_dry_run_stores_nothing() {
         .unwrap();
     assert_eq!(report.members.len(), 1);
     assert_eq!(report.members[0].origin.as_deref(), Some("chatgpt"));
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.input"), 0);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.input"), 0);
 }
 
 #[test]
@@ -50,11 +50,11 @@ fn reimport_changes_nothing_in_archive_rows() {
         1
     );
     let before = ["input", "revision", "extent", "observation"]
-        .map(|table| w.count(&format!("SELECT COUNT(*) AS n FROM a.{table}")));
+        .map(|table| w.count(&format!("SELECT COUNT(*) AS n FROM inputs.{table}")));
     let report = e.import(std::slice::from_ref(&path)).unwrap();
     assert_eq!(report.already_stored, std::slice::from_ref(&path));
     let after = ["input", "revision", "extent", "observation"]
-        .map(|table| w.count(&format!("SELECT COUNT(*) AS n FROM a.{table}")));
+        .map(|table| w.count(&format!("SELECT COUNT(*) AS n FROM inputs.{table}")));
     assert_eq!(before, after);
 }
 
@@ -124,17 +124,17 @@ fn declared_export_signatures_reach_scanners_unshaped() {
         assert_eq!(report.members[0].origin.as_deref(), Some(origin));
         assert_eq!(report.members[0].class, "parsed");
         assert_eq!(
-            w.count("SELECT sum(length) AS n FROM a.extent"),
+            w.count("SELECT sum(length) AS n FROM inputs.extent"),
             raw.len() as i64
         );
         assert_eq!(
-            w.count("SELECT parsed_to AS n FROM parse_state"),
+            w.count("SELECT parsed_length AS n FROM parse_state"),
             if complete { raw.len() as i64 } else { 0 }
         );
         if !complete {
             assert_eq!(w.count("SELECT sum(unreadable) AS n FROM parse_state"), 1);
             assert_eq!(
-                w.count("SELECT count(*) AS n FROM parse_state WHERE resume IS NOT NULL"),
+                w.count("SELECT count(*) AS n FROM parse_state WHERE parser_state IS NOT NULL"),
                 0
             );
         }
@@ -151,7 +151,7 @@ fn export_names_lacking_a_signature_are_refused() {
     assert_eq!(report.refused.len(), 1, "{report:?}");
     assert!(report.imported.is_empty(), "{report:?}");
     assert_eq!(report.members[0].class, "refused");
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.input"), 0);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.input"), 0);
 }
 
 #[test]
@@ -171,7 +171,7 @@ fn a_refusal_names_the_origin_the_operator_asked_for() {
         .unwrap();
     assert_eq!(report.refused.len(), 1);
     assert!(report.refused[0].reason.contains("no-such-origin"));
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.input"), 0);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.input"), 0);
 }
 
 #[test]

@@ -81,7 +81,7 @@ fn grouped_piece(
 /// ([`READ_RANGES`]). A status count no chain has reads as absent.
 pub(super) fn dump(w: &ClaudeHome) -> BTreeMap<String, Vec<String>> {
     let conn = rusqlite::Connection::open_with_flags(
-        w.root.join("index.db"),
+        w.index_db(),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
@@ -93,7 +93,8 @@ pub(super) fn dump(w: &ClaudeHome) -> BTreeMap<String, Vec<String>> {
         0
     );
     let tables: Vec<String> = conn
-        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        // The field shapes are views over each parse's packed row.
+        .prepare("SELECT name FROM sqlite_schema WHERE (type = 'table' OR (type = 'view' AND name LIKE 'field_shape%')) AND name NOT LIKE 'sqlite_%' ORDER BY name")
         .unwrap()
         .query_map([], |row| row.get(0))
         .unwrap()
@@ -108,9 +109,9 @@ pub(super) fn dump(w: &ClaudeHome) -> BTreeMap<String, Vec<String>> {
             .map(str::to_owned)
             .collect();
         let columns = names.iter().map(|name| {
-            if matches!(table.as_str(), "wire_shape" | "wire_type") && matches!(name.as_str(), "first_position" | "last_position") {
+            if matches!(table.as_str(), "field_shape" | "field_shape_type") && matches!(name.as_str(), "first_position" | "last_position") {
                 // The chain the occurrence record cites, not the read range it took.
-                format!("(SELECT json_extract(r.occurrence,'$.chain') FROM wire_occurrence r WHERE r.input_pk=t.input_pk AND r.chain=t.chain AND r.parser_version=t.parser_version AND r.position=t.\"{name}\") AS \"{name}\"")
+                format!("(SELECT json_extract(r.occurrence,'$.chain') FROM field_shape_occurrence r WHERE r.input_pk=t.input_pk AND r.chain=t.chain AND r.parser_version=t.parser_version AND r.position=t.\"{name}\") AS \"{name}\"")
             } else if let Some(natural) = natural_key(&table, name) {
                 // Row keys are local to an index; what they name is compared
                 // (docs/architecture.md, the record and the index).
@@ -124,7 +125,7 @@ pub(super) fn dump(w: &ClaudeHome) -> BTreeMap<String, Vec<String>> {
                 // it (docs/archive.md, evolution); readers see only the text.
                 "(SELECT g.body FROM content_group g WHERE g.id=t.group_id) AS group_id".to_owned()
             } else if name == "content_group" {
-                // Likewise where a reading's content lies: its bytes are
+                // Likewise where a parse's content lies: its bytes are
                 // compared.
                 "(SELECT g.body FROM content_group g WHERE g.id=t.content_group) AS content_group"
                     .to_owned()
@@ -196,12 +197,12 @@ pub(super) fn dump(w: &ClaudeHome) -> BTreeMap<String, Vec<String>> {
     out
 }
 
-/// Columns holding values of the write counter rather than content: which
+/// Columns holding values of the commit number rather than content: which
 /// write committed a row, last changed a session, or last derived or indexed
 /// it. A copy and a parse are different writes.
 const WRITE_COUNTER_VALUES: &[(&str, &str)] = &[
     ("*", "committed"),
-    ("*", "commit_seq"),
+    ("*", "commit_number"),
     ("session", "changed"),
     ("session", "summary_changed"),
     ("session_first_prompt", "changed"),
@@ -236,14 +237,14 @@ fn natural_key(table: &str, column: &str) -> Option<String> {
         }
         "message_pk" => "(SELECT x.id FROM message x WHERE x.pk=t.message_pk)".to_owned(),
         "text_id" => "(SELECT hex(x.hash) FROM text x WHERE x.id=t.text_id)".to_owned(),
-        "input_pk" => "(SELECT x.id FROM input_ref x WHERE x.pk=t.input_pk)".to_owned(),
+        "input_pk" => "(SELECT x.id FROM input_key x WHERE x.pk=t.input_pk)".to_owned(),
         "call_block_pk" => "(SELECT m.id||'/'||b.position FROM block b JOIN message m ON m.pk=b.message_pk WHERE b.pk=t.call_block_pk)".to_owned(),
         "event_pk" => "(SELECT x.id FROM event x WHERE x.pk=t.event_pk)".to_owned(),
         "document_pk" => "(SELECT x.id FROM document x WHERE x.pk=t.document_pk)".to_owned(),
         _ => return None,
     })
 }
-/// Fields of a reading's wire-shape record that note the ranges it was read
+/// Fields of a parse's wire-shape record that note the ranges it was read
 /// in: the occurrences of its first and latest read ranges (each a range and
 /// the revision it was taken at) and the latest range's bounds and hash,
 /// which let a range read again be recognized. A copied reading carries the
@@ -255,7 +256,7 @@ const READ_RANGES: &[&str] = &["first", "last", "last_start", "last_end", "last_
 
 /// A parser checkpoint as JSON text, without the position its last read
 /// range started at (the base of the parser context changes it carries),
-/// which is where the chain's reading last stopped and went on, not what it
+/// which is where the chain's parse last stopped and went on, not what it
 /// read.
 fn resume_without_read_range(value: rusqlite::types::Value) -> rusqlite::types::Value {
     let rusqlite::types::Value::Blob(compressed) = &value else {
@@ -272,7 +273,7 @@ fn resume_without_read_range(value: rusqlite::types::Value) -> rusqlite::types::
     rusqlite::types::Value::Text(checkpoint.to_string())
 }
 
-/// Rows of `meta` that are the write counter itself or identities each index
+/// Rows of `meta` that are the commit number itself or identities each index
 /// is given when it is created.
 const CREATED_WITH_THE_INDEX: &[&str] = &[
     "key=Text(\"write_counter\")",
@@ -282,13 +283,14 @@ const CREATED_WITH_THE_INDEX: &[&str] = &[
 ];
 
 /// A rebuild reads identical line inputs once and retains the older
-/// chain's independent reading and source evidence (docs/archive.md, readings).
+/// chain's independent reading and source evidence (docs/archive.md, parses).
 #[test]
 fn a_rebuild_reuses_identical_line_inputs_and_keeps_each_reading() {
     fault::clear();
     let w = ClaudeHome::new();
-    // Chains 1 and 3 hold `a`, chains 2 and 4 hold `b`; `a` has a message
-    // named by its content that `b`, the latest chain, no longer holds.
+    // `a`, `b`, `a`, `b`: the repeats continue the chain of the same bytes,
+    // so each input has two chains. `a` has a message named by its content
+    // that `b`, the latest chain, no longer holds.
     let a = user("u1", "same", "first prompt")
         + &assistant("a1", "same", "first answer")
         + &unnamed("same", "only in a")
@@ -319,8 +321,8 @@ fn a_rebuild_reuses_identical_line_inputs_and_keeps_each_reading() {
         }
     }
     assert_eq!(
-        w.count("SELECT count(*) AS n FROM (SELECT DISTINCT input, chain FROM a.revision)"),
-        8
+        w.count("SELECT count(*) AS n FROM (SELECT DISTINCT input, chain FROM inputs.revision)"),
+        4
     );
     let history = || {
         let mut all = dump(&w);
@@ -329,8 +331,8 @@ fn a_rebuild_reuses_identical_line_inputs_and_keeps_each_reading() {
             "message_parse",
             "parse_state",
             "session_parse",
-            "wire_shape",
-            "wire_type",
+            "field_shape",
+            "field_shape_type",
         ]
         .into_iter()
         .map(|table| (table, all.remove(table).unwrap()))
@@ -355,7 +357,7 @@ fn a_rebuild_reuses_identical_line_inputs_and_keeps_each_reading() {
     drop(engine);
     drop(lock);
     let saved = (a.len() + b.len()) as u64;
-    let independent = 2 * (captured_a.len() + captured_b.len()) as u64;
+    let independent = (captured_a.len() + captured_b.len()) as u64;
     assert_eq!(pass.bytes_read, saved + independent);
     // All the indexed appearances, including older-only messages and shape
     // receipts, still belong to their original chains.
@@ -364,23 +366,29 @@ fn a_rebuild_reuses_identical_line_inputs_and_keeps_each_reading() {
         w.count(
             "SELECT count(DISTINCT chain) AS n FROM message_parse WHERE message_id LIKE '%u1%'"
         ),
-        4
+        2
     );
 
+    // A rebuild whose second parse fails keeps what it committed; the next
+    // start reads only what is left and ends with the same index.
     delete_index(&w.root);
-    fault::arm("index.build.loading", "", Action::Fail, 0, 1);
+    fault::arm("parse", "", Action::Fail, 1, 1);
     {
         let (mut engine, _lock) = rebuild();
-        let err = engine
-            .run_pass()
-            .expect_err("the first build was interrupted");
-        assert!(err.to_string().contains("index.build.loading"), "{err}");
+        let failed = engine.run_pass().unwrap();
+        assert_eq!(failed.errors.len(), 1, "{failed:?}");
+        assert!(
+            failed.errors[0]
+                .to_string()
+                .contains("injected fault at parse"),
+            "{failed:?}"
+        );
     }
     fault::clear();
     let (mut engine, _lock) = rebuild();
     let resumed = engine.run_pass().unwrap();
     assert!(resumed.errors.is_empty(), "{:?}", resumed.errors);
-    assert_eq!(resumed.bytes_read, 0, "{resumed:?}");
+    assert!(resumed.bytes_read < pass.bytes_read, "{resumed:?}");
     assert_eq!(history(), incremental);
 }
 
@@ -481,7 +489,7 @@ fn transcript_lines_are_the_same_whatever_order_inputs_arrive_in() {
             assert!(engine.run_pass().unwrap().errors.is_empty());
         }
         drop(engine);
-        let conn = rusqlite::Connection::open(w.root.join("index.db")).unwrap();
+        let conn = rusqlite::Connection::open(w.index_db()).unwrap();
         let messages: Vec<String> = conn
             .prepare("SELECT id FROM message ORDER BY pk")
             .unwrap()

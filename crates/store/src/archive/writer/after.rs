@@ -7,13 +7,13 @@ use std::ops::ControlFlow;
 
 /// The kinds of rows [`Reader::after`] reads.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Followed {
+pub struct FollowedRows {
     pub revisions: bool,
     pub observations: bool,
     pub alternates: bool,
 }
 
-impl Followed {
+impl FollowedRows {
     pub const ALL: Self = Self {
         revisions: true,
         observations: true,
@@ -55,44 +55,44 @@ impl ArchiveRow {
 
 row! {
     struct RevisionSince {
-        commit_seq: i64,
+        commit_number: i64,
         input: String,
         number: i64,
         chain: i64,
         length: i64,
     }
     statements {
-        const AFTER = "SELECT commit_seq, input, number, chain, length FROM source_revision
-            WHERE commit_seq > ?1 ORDER BY commit_seq, input, number";
+        const AFTER = "SELECT commit_number AS commit_number, input, number, chain, length
+            FROM inputs.revision WHERE commit_number > ?1 ORDER BY commit_number, input, number";
     }
 }
 
 row! {
     struct ObservationSince {
-        commit_seq: i64,
+        commit_number: i64,
         id: String,
         input: String,
         class: String,
     }
     statements {
-        const AFTER = "SELECT commit_seq, id, input, class FROM source_observation
-            WHERE commit_seq > ?1 ORDER BY commit_seq, id";
+        const AFTER = "SELECT commit_number AS commit_number, id, input, kind AS class
+            FROM inputs.observation WHERE commit_number > ?1 ORDER BY commit_number, id";
     }
 }
 
 row! {
     struct AlternateSince {
-        commit_seq: i64,
+        commit_number: i64,
         id: String,
     }
     statements {
-        const AFTER = "SELECT commit_seq, id FROM source_alternate
-            WHERE commit_seq > ?1 ORDER BY commit_seq, id";
+        const AFTER = "SELECT commit_number AS commit_number, id FROM authored.alternate
+            WHERE commit_number > ?1 ORDER BY commit_number, id";
     }
 }
 
-fn position(value: i64) -> rusqlite::Result<Position> {
-    u64::try_from(value).map(Position).map_err(|error| {
+fn commit(value: i64) -> rusqlite::Result<u64> {
+    u64::try_from(value).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(
             0,
             rusqlite::types::Type::Integer,
@@ -102,20 +102,28 @@ fn position(value: i64) -> rusqlite::Result<Position> {
 }
 
 impl Reader<'_> {
-    /// Rows committed after `after`, in commit order, of the kinds asked
-    /// for. Within one commit, revisions come before observations and
-    /// alternates, each in its natural key's order.
-    pub fn after(&self, after: Position, kinds: Followed) -> Result<Vec<ArchiveRow>> {
+    /// Rows committed after `after`, of the kinds asked for: revisions and
+    /// observations of `inputs.db` in its commit order (within one commit,
+    /// revisions first, each in its natural key's order), then alternates
+    /// of `authored.db` in its commit order. Each row's position is `after`
+    /// with its own file's commit number.
+    pub fn after(&self, after: Position, kinds: FollowedRows) -> Result<Vec<ArchiveRow>> {
         let conn = self.conn()?;
-        let after = i64::try_from(after.0)
-            .map_err(|_| StoreError::Invalid("position exceeds the archive's range".into()))?;
+        let number = |value: u64| {
+            i64::try_from(value)
+                .map_err(|_| StoreError::Invalid("position exceeds the archive's range".into()))
+        };
+        let (inputs, authored) = (number(after.inputs)?, number(after.authored)?);
         let mut rows = Vec::new();
         if kinds.revisions {
-            let _ = conn.each(&RevisionSince::AFTER, [after], |row| {
+            let _ = conn.each(&RevisionSince::AFTER, [inputs], |row| {
                 rows.push((
                     0,
                     ArchiveRow::Revision {
-                        position: position(row.commit_seq)?,
+                        position: Position {
+                            inputs: commit(row.commit_number)?,
+                            ..after
+                        },
                         input: row.input,
                         number: row.number,
                         chain: row.chain,
@@ -126,11 +134,14 @@ impl Reader<'_> {
             })?;
         }
         if kinds.observations {
-            let _ = conn.each(&ObservationSince::AFTER, [after], |row| {
+            let _ = conn.each(&ObservationSince::AFTER, [inputs], |row| {
                 rows.push((
                     1,
                     ArchiveRow::Observation {
-                        position: position(row.commit_seq)?,
+                        position: Position {
+                            inputs: commit(row.commit_number)?,
+                            ..after
+                        },
                         id: row.id,
                         input: row.input,
                         class: row.class,
@@ -140,20 +151,26 @@ impl Reader<'_> {
             })?;
         }
         if kinds.alternates {
-            let _ = conn.each(&AlternateSince::AFTER, [after], |row| {
+            let _ = conn.each(&AlternateSince::AFTER, [authored], |row| {
                 rows.push((
                     2,
                     ArchiveRow::Alternate {
-                        position: position(row.commit_seq)?,
+                        position: Position {
+                            authored: commit(row.commit_number)?,
+                            ..after
+                        },
                         id: row.id,
                     },
                 ));
                 Ok(ControlFlow::Continue(()))
             })?;
         }
-        // Each kind is read in commit order; a stable sort by position keeps
-        // that order within a commit.
-        rows.sort_by_key(|(kind, row)| (row.position(), *kind));
+        // Each kind is read in its file's commit order; a stable sort keeps
+        // that order within a commit, and the authored rows after.
+        rows.sort_by_key(|(kind, row)| match row {
+            ArchiveRow::Alternate { position, .. } => (1, position.authored, *kind),
+            _ => (0, row.position().inputs, *kind),
+        });
         Ok(rows.into_iter().map(|(_, row)| row).collect())
     }
 }

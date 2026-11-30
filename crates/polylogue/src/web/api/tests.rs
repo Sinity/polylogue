@@ -18,11 +18,13 @@ fn caller(
     stop: polylogue_store::cancellation::Cancellation,
     outer_deadline: Option<std::time::Instant>,
 ) -> crate::operation::Caller {
-    super::super::Lifetime {
+    let lifetime = super::super::Lifetime {
         stop,
         outer_deadline,
-    }
-    .caller(&Default::default())
+        ends: None,
+    };
+    let callers = crate::hook::open_calls::OpenCalls::new(std::env::temp_dir());
+    lifetime.caller(&Default::default(), lifetime.authorship(&callers, false))
 }
 
 fn get(web: &Arc<Web>, uri: &str) -> HttpResponse {
@@ -289,17 +291,17 @@ fn a_cancelled_http_parent_without_a_header_cannot_submit_a_pure_write() {
 
 #[test]
 fn writer_dispatch_refuses_queued_expiry_but_finishes_an_already_owned_write() {
-    use polylogue_store::writer::DispatchPhase;
+    use polylogue_store::writer::DispatchStage;
     use std::time::{Duration, Instant};
-    for phase in [DispatchPhase::BeforeParentCheck, DispatchPhase::Owned] {
+    for phase in [DispatchStage::BeforeParentCheck, DispatchStage::Owned] {
         let daemon = crate::test_daemon::start("HTTP writer pause");
         let web = web(&daemon);
-        let id = if phase == DispatchPhase::Owned {
+        let id = if phase == DispatchStage::Owned {
             "owned-before-expiry"
         } else {
             "queued-before-expiry"
         };
-        let writer = daemon.daemon.writes.as_ref().unwrap();
+        let writer = &daemon.daemon.writes;
         let pause = writer.pause_user_dispatch_for_test(id, phase);
         let parent = Instant::now() + Duration::from_secs(2);
         let request = command_surface::Request {
@@ -336,7 +338,7 @@ fn writer_dispatch_refuses_queued_expiry_but_finishes_an_already_owned_write() {
             .unwrap()
             .user_request(id)
             .unwrap();
-        if phase == DispatchPhase::Owned {
+        if phase == DispatchStage::Owned {
             assert_eq!(
                 status,
                 StatusCode::OK,

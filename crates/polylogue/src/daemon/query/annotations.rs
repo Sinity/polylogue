@@ -1,7 +1,7 @@
 //! Annotations read through the single query backend for briefings, resume and
 //! signal definitions. Every caller sees the same current revisions and visibility.
 
-use super::{Ask, run};
+use super::{QueryRequest, run};
 use polylogue_model::{Reference, RevisionReference, annotation::Annotation};
 use polylogue_store::{Reader, StoreError};
 
@@ -26,7 +26,7 @@ pub fn count(
     conditions: &str,
     context: &std::sync::Arc<polylogue_reading::operation::Context>,
 ) -> Result<u64, StoreError> {
-    let page = page(reader, &text(conditions), None, context)?;
+    let page = page(reader, &text(conditions), context)?;
     page.count.ok_or(StoreError::ReadDeadlineExceeded)
 }
 
@@ -50,48 +50,49 @@ fn text(conditions: &str) -> String {
     }
 }
 
+/// The revision of every annotation `annotations where CONDITIONS` selects,
+/// read in one pass.
 pub(crate) fn ids(
     reader: &Reader<'_>,
     conditions: &str,
     context: &std::sync::Arc<polylogue_reading::operation::Context>,
 ) -> Result<Vec<RevisionReference>, StoreError> {
     let text = text(conditions);
+    let fields = FIELDS.map(str::to_owned);
+    let ask = QueryRequest {
+        fields: &fields,
+        ..QueryRequest::new(&text, std::sync::Arc::clone(context))
+    };
     let mut ids = Vec::new();
-    let mut cursor: Option<String> = None;
-    loop {
-        let page = page(reader, &text, cursor.as_deref(), context)?;
-        ids.extend(page.rows.iter().filter_map(|row| {
-            Some(RevisionReference::exact(
-                row.get("root")?.as_str()?.to_owned(),
-                row.get("id")?.as_str()?.to_owned(),
-            ))
-        }));
-        match page.next {
-            Some(next) => cursor = Some(next),
-            None => return Ok(ids),
-        }
-    }
+    (|| -> Result<(), crate::daemon::Failure> {
+        let options = super::options(reader, &ask, 0)?;
+        let prepared = reader.prepare_query_selection(&text, &options)?;
+        reader.visit_query_values(prepared.program(), None, |row| {
+            if let (Some(root), Some(id)) = (row["root"].as_str(), row["id"].as_str()) {
+                ids.push(RevisionReference::exact(root.to_owned(), id.to_owned()));
+            }
+            Ok::<_, crate::daemon::Failure>(std::ops::ControlFlow::Continue(()))
+        })
+    })()
+    .map_err(|f| store_error(&f, &text))?;
+    Ok(ids)
 }
 
+/// The columns an annotation's revision is read from.
+const FIELDS: [&str; 2] = ["root", "id"];
+
+/// The first page of `text`, with its exact count.
 fn page(
     reader: &Reader<'_>,
     text: &str,
-    cursor: Option<&str>,
     context: &std::sync::Arc<polylogue_reading::operation::Context>,
 ) -> Result<crate::protocol::query::Rows, StoreError> {
+    let fields = FIELDS.map(str::to_owned);
     run(
         reader,
-        Ask {
-            text,
-            cursor,
-            page_size: None,
-            why: false,
-            session: None,
-            context: std::sync::Arc::clone(context),
-            embeddings: false,
-            ranking_identity: None,
-            near: None,
-            fields: &["root".to_owned(), "id".to_owned()],
+        QueryRequest {
+            fields: &fields,
+            ..QueryRequest::new(text, std::sync::Arc::clone(context))
         },
     )
     .and_then(|answer| answer.value.into_rows())
@@ -103,13 +104,12 @@ fn page(
 /// refusal keeps its product code.
 pub(crate) fn store_error(f: &crate::daemon::Failure, text: &str) -> StoreError {
     let message = format!("annotations query {text:?}: {}", f.message);
-    match f.code() {
-        "deadline_exceeded" => StoreError::ReadDeadlineExceeded,
-        "cancelled" => StoreError::ReadCancelled,
-        code => match polylogue_model::Code::from_name(code) {
-            Some(code) => StoreError::Selection { code, message },
-            None => StoreError::internal(message),
-        },
+    use polylogue_model::Code;
+    match Code::from_name(f.code()) {
+        Some(Code::DeadlineExceeded) => StoreError::ReadDeadlineExceeded,
+        Some(Code::Cancelled) => StoreError::ReadCancelled,
+        Some(code) => StoreError::Selection { code, message },
+        None => StoreError::internal(message),
     }
 }
 

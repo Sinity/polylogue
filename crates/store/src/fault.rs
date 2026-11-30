@@ -4,37 +4,26 @@
 
 /// Points checked by the store, engine and application.
 #[cfg(feature = "faults")]
-const DECLARED_POINTS: &[&str] = &[
+pub const DECLARED_POINTS: &[&str] = &[
     "assets.install",
     "bytes.rows",
     "capture.after_commit",
     "capture.between_put_and_commit",
-    "completion.before_commit",
-    "completion.full_snapshot",
     "database.after_gone",
     "database.after_row",
+    "export.delivery",
     "import.after_authored_restore",
     "import.before_authored_restore",
+    "import.member",
     "import.rows",
     "index.after_creation",
-    "index.after_reason",
-    "index.build.after_assembly_batch",
-    "index.build.after_finalization",
-    "index.build.after_finish_sync",
-    "index.build.after_load",
-    "index.build.before_rename",
-    "index.build.composing",
-    "index.build.loading",
-    "index.build.prepare",
-    "index.deferred",
-    "index.install.after_reason",
     "index.install.after_rename",
     "parse",
     "parser.checkpoint",
     "pass.admit",
     "pool.chain_reply",
     "read.annotation_validity",
-    "read.chains_behind_index",
+    "read.pending_chains",
     "read.query",
     "read.source_range",
     "read.watched_inputs",
@@ -48,18 +37,17 @@ const DECLARED_POINTS: &[&str] = &[
     "search.build.fold_text",
     "search.read_queue",
     "segment.after_append",
+    "segment.after_rotation",
     "segment.after_sync",
     "source.walk",
     "tool_database.comparison_commit",
     "vectors.read",
     "write.archive_commit",
-    "write.copy_reading",
-    "write.copy_table",
     "write.coverage",
     "write.index_commit",
     "write.input",
-    "write.register_sync",
-    "write.replay_rows",
+    "write.archive_sync",
+    "write.catch_up_rows",
     "write.user",
 ];
 
@@ -130,16 +118,16 @@ mod armed {
     /// observed).
     pub fn clear() {
         POINTS.locked().clear();
-        *HOLD.locked() = Hold::default();
+        *HOLD.locked() = FaultHold::default();
         RECORDED.locked().clear();
     }
 
     #[derive(Default)]
-    struct Hold {
+    struct FaultHold {
         held: bool,
         released: bool,
     }
-    static HOLD: Mutex<Hold> = Mutex::new(Hold {
+    static HOLD: Mutex<FaultHold> = Mutex::new(FaultHold {
         held: false,
         released: false,
     });

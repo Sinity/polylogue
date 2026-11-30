@@ -51,6 +51,7 @@ macro_rules! parser_modules {
 pub mod ai_studio;
 pub mod aider;
 pub mod antigravity;
+pub mod atomic_write;
 pub mod browser_capture;
 pub mod chain_names;
 pub mod chatgpt;
@@ -86,8 +87,8 @@ pub mod time;
 pub use lines::Record;
 pub use origin::{Arrival, Capture, InputIdentity, ORIGINS, OriginSpec, Root, Support};
 pub use parse::{
-    BackgroundUpdate, DocumentParser, ExtractedBlob, MessageRow, Output, Parse, ParseError, Parser,
-    Step, StepParser, run, run_document,
+    BackgroundUpdate, DocumentParser, ExtractedBlob, IncrementalParser, MessageRow, Output, Parse,
+    ParseError, ParseStep, Parser, run, run_document,
 };
 pub use polylogue_model::{RecordCounts, RecordOutcome};
 pub use records::Records;

@@ -35,7 +35,7 @@ fn recorded_directory_captures_original_assets_and_reports_missing_and_unresolve
             .unwrap(),
         b"original image"
     );
-    let rows=r.query("SELECT DISTINCT o.input FROM a.observation o JOIN a.input i ON i.id=o.input WHERE i.origin='tool-context' AND CAST(o.path_bytes AS TEXT) LIKE 'codex-local-references/%'",&[]).unwrap();
+    let rows=r.query("SELECT DISTINCT o.input FROM inputs.observation o JOIN inputs.input i ON i.id=o.input WHERE i.origin='tool-context' AND CAST(o.path_bytes AS TEXT) LIKE 'codex-local-references/%'",&[]).unwrap();
     let mut statuses = Vec::new();
     for row in rows {
         let id = row["input"].as_str().unwrap();
@@ -68,7 +68,7 @@ fn every_reference_after_four_thousand_is_still_reported() {
     let p = e.run_pass().unwrap();
     assert!(p.errors.is_empty(), "{p:?}");
     let reader = e.reads.reader().unwrap();
-    let rows=reader.query("SELECT o.input FROM a.observation o JOIN a.input i ON i.id=o.input WHERE i.origin='tool-context' AND CAST(o.path_bytes AS TEXT)='codex-local-references/codex:rollout:many-native@test-machine.jsonl'",&[]).unwrap();
+    let rows=reader.query("SELECT o.input FROM inputs.observation o JOIN inputs.input i ON i.id=o.input WHERE i.origin='tool-context' AND CAST(o.path_bytes AS TEXT)='codex-local-references/codex:rollout:many-native@test-machine.jsonl'",&[]).unwrap();
     assert_eq!(rows.len(), 1);
     let input = rows[0]["input"].as_str().unwrap();
     let progress = reader.latest_chain(input).unwrap().unwrap();
@@ -101,7 +101,7 @@ fn reopen_observes_local_references_after_raw_commit_before_parse() {
         std::fs::write(&path,format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"interrupted-native\"}}}}\n{row}\n")).unwrap();
         {
             let (mut e, _lock) = engine(&w, 64);
-            let found = crate::collect::Found {
+            let found = crate::collect::FoundFile {
                 path: path.clone(),
                 origin: polylogue_sources::origin::by_name("codex").unwrap(),
             };
@@ -118,7 +118,7 @@ fn reopen_observes_local_references_after_raw_commit_before_parse() {
                 "codex:rollout:interrupted-native@test-machine"
             );
             assert_eq!(
-                w.count("SELECT count(*) AS n FROM a.input WHERE origin='codex-local-file'"),
+                w.count("SELECT count(*) AS n FROM inputs.input WHERE origin='codex-local-file'"),
                 0
             );
         }
@@ -159,7 +159,7 @@ fn a_loop_without_sources_reads_no_referenced_file() {
     .unwrap();
     {
         let (mut e, _lock) = engine(&w, 64);
-        let found = crate::collect::Found {
+        let found = crate::collect::FoundFile {
             path: path.clone(),
             origin: polylogue_sources::origin::by_name("codex").unwrap(),
         };
@@ -176,12 +176,12 @@ fn a_loop_without_sources_reads_no_referenced_file() {
     let p = e.run_pass().unwrap();
     assert!(p.errors.is_empty(), "{p:?}");
     assert_eq!(
-        w.count("SELECT count(*) AS n FROM a.input WHERE id='codex:rollout:no-sources-native@test-machine'"),
+        w.count("SELECT count(*) AS n FROM inputs.input WHERE id='codex:rollout:no-sources-native@test-machine'"),
         1
     );
     assert_eq!(
         w.count(
-            "SELECT count(*) AS n FROM a.input WHERE origin IN ('codex-local-file','tool-context')"
+            "SELECT count(*) AS n FROM inputs.input WHERE origin IN ('codex-local-file','tool-context')"
         ),
         0
     );
@@ -252,14 +252,17 @@ fn fifo_local_reference_child() {
     assert_eq!(
         reader
             .query(
-                "SELECT count(*) AS n FROM a.input WHERE origin='codex-local-file'",
+                "SELECT count(*) AS n FROM inputs.input WHERE origin='codex-local-file'",
                 &[]
             )
             .unwrap()[0]["n"],
         0
     );
     let manifests = reader
-        .query("SELECT id FROM a.input WHERE origin='tool-context'", &[])
+        .query(
+            "SELECT id FROM inputs.input WHERE origin='tool-context'",
+            &[],
+        )
         .unwrap();
     assert_eq!(manifests.len(), 1);
     let id = manifests[0]["id"].as_str().unwrap();
@@ -288,18 +291,20 @@ fn a_local_fifo_without_a_writer_is_reported_unreadable() {
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
     let scratch = home.dir.path().join("child");
     std::fs::create_dir(&scratch).unwrap();
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "local_files::tests::fifo_local_reference_child",
-            "--nocapture",
-        ])
-        .env("POLYLOGUE_LOCAL_FIFO", &fifo)
-        .env("TMPDIR", &scratch)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = polylogue_testkit::die_with_parent(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "local_files::tests::fifo_local_reference_child",
+                "--nocapture",
+            ])
+            .env("POLYLOGUE_LOCAL_FIFO", &fifo)
+            .env("TMPDIR", &scratch)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .spawn()
+    .unwrap();
     // This watchdog bounds the regression itself, not capture throughput. The
     // earlier implementation blocked in open forever because this fixture has no writer.
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -412,7 +417,7 @@ fn recorded_directory_follows_turn_context_and_ignores_relative_cwd() {
     let r = e.reads.reader().unwrap();
     let rows = r
         .query(
-            "SELECT DISTINCT o.input FROM a.observation o WHERE CAST(o.path_bytes AS TEXT)='codex-local-references/cwd-tracking.jsonl'",
+            "SELECT DISTINCT o.input FROM inputs.observation o WHERE CAST(o.path_bytes AS TEXT)='codex-local-references/cwd-tracking.jsonl'",
             &[],
         )
         .unwrap();
@@ -444,7 +449,7 @@ fn recorded_directory_follows_turn_context_and_ignores_relative_cwd() {
 }
 
 /// An append to a stored rollout is looked through for local files from
-/// where its reading resumes: a relative reference in the appended records
+/// where its parse resumes: a relative reference in the appended records
 /// resolves against the directory recorded before them, and records read
 /// before are not reported again.
 #[test]
@@ -481,7 +486,7 @@ fn an_appended_rollout_reports_the_local_files_of_its_new_records() {
     let r = e.reads.reader().unwrap();
     let rows = r
         .query(
-            "SELECT DISTINCT o.input FROM a.observation o WHERE o.path_bytes=CAST('codex-local-references/codex:rollout:appended-images@test-machine.jsonl' AS BLOB)",
+            "SELECT DISTINCT o.input FROM inputs.observation o WHERE o.path_bytes=CAST('codex-local-references/codex:rollout:appended-images@test-machine.jsonl' AS BLOB)",
             &[],
         )
         .unwrap();
@@ -508,62 +513,4 @@ fn an_appended_rollout_reports_the_local_files_of_its_new_records() {
         late["input"].as_str(),
         Some(blake3::hash(b"late image").to_hex().as_str())
     );
-}
-
-#[test]
-fn resumed_rollout_retries_only_files_missing_from_its_saved_reading() {
-    let w = ClaudeHome::new();
-    let dir = w.home.join(".codex/sessions");
-    std::fs::create_dir_all(&dir).unwrap();
-    let held = w.dir.path().join("held.png");
-    let missing = w.dir.path().join("later.png");
-    std::fs::write(&held, b"original").unwrap();
-    let row = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"two pictures","local_images":[held, missing]}});
-    let path = dir.join("rollout-photos.jsonl");
-    std::fs::write(
-        &path,
-        format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"photos\"}}}}\n{row}\n"),
-    )
-    .unwrap();
-    let (mut e, _lock) = engine(&w, 64);
-    let found = crate::collect::Found {
-        path: path.clone(),
-        origin: polylogue_sources::origin::by_name("codex").unwrap(),
-    };
-    let plan = e
-        .capture_rollout(
-            &found,
-            FileFacts::of(&std::fs::metadata(&path).unwrap()),
-            &mut Pass::default(),
-        )
-        .unwrap()
-        .unwrap();
-    let saved = e
-        .observe_local_references(&plan, &mut Pass::default(), None)
-        .unwrap();
-    assert!(matches!(
-        saved,
-        Some(LocalFileScan::Manifest { retry: true, .. })
-    ));
-
-    std::fs::remove_file(&path).unwrap();
-    std::fs::write(&held, b"changed after the original reading").unwrap();
-    std::fs::write(&missing, b"now available").unwrap();
-    let mut pass = Pass::default();
-    e.observe_local_references(&plan, &mut pass, saved).unwrap();
-    assert_eq!(pass.bytes_read, b"now available".len() as u64);
-    let reader = e.reads.reader().unwrap();
-    for (bytes, present) in [
-        (b"original".as_slice(), true),
-        (b"now available", true),
-        (b"changed after the original reading", false),
-    ] {
-        assert_eq!(
-            reader
-                .latest_chain(&blake3::hash(bytes).to_string())
-                .unwrap()
-                .is_some(),
-            present
-        );
-    }
 }

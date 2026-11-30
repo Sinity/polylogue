@@ -57,9 +57,9 @@ fn addressed(text: &str) -> VectorKey {
 }
 
 fn embedded(engine: &Engine) -> Vec<Vec<String>> {
-    let conn = read_only(&engine.archive.embeddings_db());
+    let conn = read_only(&engine.archive.paths().vectors_db());
     let mut statement = conn
-        .prepare("SELECT text_hash, model, chunk, dims, vector, embedded_at FROM embedded ORDER BY text_hash")
+        .prepare("SELECT text_hash, embedding_key, chunk, dims, vector, embedded_at FROM vector ORDER BY text_hash")
         .unwrap();
     statement
         .query_map([], |row| {
@@ -437,14 +437,14 @@ fn newer_paid_vectors_win_in_both_orders_and_repeat_changes_nothing() {
                 "20".into(),
             ]]
         );
-        let target = read_only(&engine.archive.embeddings_db());
+        let target = read_only(&engine.archive.paths().vectors_db());
         let before = strings(
             &target,
-            "SELECT id,text_hash,model,chunk,dims,vector,embedded_at FROM embedded ORDER BY id",
+            "SELECT id,text_hash,embedding_key,chunk,dims,vector,embedded_at FROM vector ORDER BY id",
         );
         let revision = strings(
             &target,
-            "SELECT model,revision FROM embedding_revision ORDER BY model",
+            "SELECT embedding_key,revision FROM key_revision ORDER BY embedding_key",
         );
         let sequence = strings(
             &target,
@@ -462,14 +462,14 @@ fn newer_paid_vectors_win_in_both_orders_and_repeat_changes_nothing() {
         assert_eq!(
             strings(
                 &target,
-                "SELECT id,text_hash,model,chunk,dims,vector,embedded_at FROM embedded ORDER BY id"
+                "SELECT id,text_hash,embedding_key,chunk,dims,vector,embedded_at FROM vector ORDER BY id"
             ),
             before
         );
         assert_eq!(
             strings(
                 &target,
-                "SELECT model,revision FROM embedding_revision ORDER BY model"
+                "SELECT embedding_key,revision FROM key_revision ORDER BY embedding_key"
             ),
             revision
         );

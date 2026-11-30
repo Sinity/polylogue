@@ -13,10 +13,6 @@ impl Reader<'_> {
             &format!("{}:{input}", self.pool.archive.root.display()),
         )?;
         let conn = self.conn()?;
-        let database = crate::source::database_original("?1");
-        if conn.exists(&format!("SELECT {database}"), [input])? {
-            return Ok(ChainState::Unparsed);
-        }
         crate::parse_state::state_of_input(conn, input, chain)
     }
 }

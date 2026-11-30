@@ -2,8 +2,7 @@
 use polylogue_model::{Block, ErrorReason, ToolOutcome, WrittenBy, bundle::Record, read::*};
 use serde_json::{Value, json};
 
-/// A bounded convenience adapter. Full exports use `visit_record` and release
-/// each record after delivery. Input must be the result of `project_record`.
+/// One record's items, collected. Input must be the result of `project_record`.
 pub fn layout_record(
     record: &Record,
     options: &ReadOptions,
@@ -51,31 +50,57 @@ pub fn visit_document_root(
     options.validate()?;
     polylogue_model::read::document_view(options.view, reference)?;
     if options.view == View::Raw {
-        if facts.raw.is_empty() {
-            return Err(ReadError::MissingPreparedData {
-                view: View::Raw,
-                facts: "original input bytes".into(),
-                reference: reference.into(),
-            });
-        }
-        for raw in &facts.raw {
-            if !visit(ReadItem {
-                source: Source::record(&raw.reference),
-                kind: ItemKind::Raw {
-                    record: Box::new(raw.clone()),
-                },
-            }) {
-                break;
-            }
-        }
-        return Ok(());
+        return visit_raw(reference, facts, &mut visit);
     }
     root_text(&Source::record(reference), options, facts, &mut visit)?;
     Ok(())
 }
+/// The raw view: the original input bytes the service prepared.
+fn visit_raw(
+    reference: &str,
+    facts: &LayoutFacts,
+    visit: &mut impl FnMut(ReadItem) -> bool,
+) -> Result<(), ReadError> {
+    if facts.raw.is_empty() {
+        return Err(ReadError::MissingPreparedData {
+            view: View::Raw,
+            facts: "original input bytes".into(),
+            reference: reference.into(),
+        });
+    }
+    for raw in &facts.raw {
+        if !visit(ReadItem {
+            source: Source::record(&raw.reference),
+            kind: ItemKind::Raw {
+                record: Box::new(raw.clone()),
+            },
+        }) {
+            break;
+        }
+    }
+    Ok(())
+}
+/// A session's card from its header facts.
+fn session_card(
+    row: &polylogue_model::bundle::SessionRecord,
+    source: Source,
+    facts: &LayoutFacts,
+) -> ReadItem {
+    ReadItem {
+        source,
+        kind: ItemKind::Card {
+            card: Box::new(Card::Session {
+                annotations: facts.annotations.clone(),
+                session: Box::new(row.session.clone()),
+                lineage_complete: facts.lineage_complete.clone(),
+                open: None,
+            }),
+        },
+    }
+}
 /// Visit one projected source record. Returning false stops layout without
 /// visiting another block. There is no archive-sized collection or recursion.
-pub fn visit_record(
+pub(crate) fn visit_record(
     record: &Record,
     options: &ReadOptions,
     facts: &LayoutFacts,
@@ -85,28 +110,56 @@ pub fn visit_record(
     let reference = record.reference().unwrap_or("manifest");
     let source = Source::record(reference);
     if options.view == View::Raw {
-        if facts.raw.is_empty() {
-            return Err(ReadError::MissingPreparedData {
-                view: View::Raw,
-                facts: "original input bytes".into(),
-                reference: reference.into(),
-            });
+        return visit_raw(reference, facts, &mut visit);
+    }
+    if !visit_before(&source, facts, &mut visit) {
+        return Ok(());
+    }
+    let continues = match options.view {
+        View::Overview => {
+            if let Record::Session(row) = record {
+                visit(session_card(row, source, facts));
+            }
+            return Ok(());
         }
-        for raw in &facts.raw {
-            if !visit(ReadItem {
-                source: Source::record(&raw.reference),
-                kind: ItemKind::Raw {
-                    record: Box::new(raw.clone()),
-                },
-            }) {
+        View::Live => {
+            if facts.cards.is_empty() {
+                return Err(ReadError::MissingPreparedData {
+                    view: options.view,
+                    facts: "live observation".into(),
+                    reference: reference.into(),
+                });
+            }
+            return Ok(());
+        }
+        View::Tree => {
+            if let Record::Link(row) = record {
+                visit(link_edge(row, source));
+            }
+            return Ok(());
+        }
+        _ => visit_content(record, source, options, facts, &mut visit)?,
+    };
+    if continues {
+        for indicator in &facts.after {
+            if !visit(indicator_item(indicator)) {
                 break;
             }
         }
-        return Ok(());
     }
+    Ok(())
+}
+/// What comes before a record's content: the indicators placed before it,
+/// what its context did not record or removed, and its prepared cards.
+/// False when the visitor stopped.
+fn visit_before(
+    source: &Source,
+    facts: &LayoutFacts,
+    visit: &mut impl FnMut(ReadItem) -> bool,
+) -> bool {
     for indicator in &facts.before {
         if !visit(indicator_item(indicator)) {
-            return Ok(());
+            return false;
         }
     }
     if let Some(context) = &facts.context {
@@ -120,7 +173,7 @@ pub fn visit_record(
                     continue_call: None,
                 },
             }) {
-                return Ok(());
+                return false;
             }
         }
         for reference in &context.evicted {
@@ -133,7 +186,7 @@ pub fn visit_record(
                     continue_call: None,
                 },
             }) {
-                return Ok(());
+                return false;
             }
         }
         if !context.complete
@@ -152,7 +205,7 @@ pub fn visit_record(
                 },
             })
         {
-            return Ok(());
+            return false;
         }
     }
     for card in &facts.cards {
@@ -162,220 +215,185 @@ pub fn visit_record(
                 card: Box::new(card.clone()),
             },
         }) {
-            return Ok(());
+            return false;
         }
     }
-    match options.view {
-        View::Overview => {
-            if let Record::Session(row) = record {
-                visit(ReadItem {
-                    source,
-                    kind: ItemKind::Card {
-                        card: Box::new(Card::Session {
-                            annotations: facts.annotations.clone(),
-                            session: Box::new(row.session.clone()),
-                            lineage_complete: facts.lineage_complete.clone(),
-                            open: None,
-                        }),
-                    },
-                });
-            }
-            return Ok(());
+    true
+}
+/// A message: its header, its text, then its blocks, with runs of empty
+/// thinking blocks folded into one. False when the visitor stopped or the
+/// message ends its record's layout.
+fn visit_message(
+    row: &polylogue_model::bundle::MessageRecord,
+    source: Source,
+    options: &ReadOptions,
+    facts: &LayoutFacts,
+    visit: &mut impl FnMut(ReadItem) -> bool,
+) -> Result<bool, ReadError> {
+    row.validate()
+        .map_err(|e| ReadError::invalid(e.to_string()))?;
+    let message = &row.message;
+    let by = WrittenBy::of(message);
+    let author = match by {
+        WrittenBy::Human => {
+            ValueState::known(if options.neutral_names { "user" } else { "you" }.into())
         }
-        View::Live => {
-            if facts.cards.is_empty() {
-                return Err(ReadError::MissingPreparedData {
-                    view: options.view,
-                    facts: "live observation".into(),
-                    reference: reference.into(),
-                });
-            }
-            return Ok(());
-        }
-        View::Tree => {
-            if let Record::Link(row) = record {
-                let relation = row.link.kind.as_str();
-                visit(ReadItem {
-                    source,
-                    kind: ItemKind::Card {
-                        card: Box::new(Card::LinkEdge {
-                            from: format!("session:{}", row.link.parent),
-                            to: format!("session:{}", row.link.child),
-                            relation: relation.into(),
-                            reason: row.link.reason.map(|reason| reason.as_str().into()),
-                            branch_point: row
-                                .link
-                                .branch_point
-                                .as_ref()
-                                .map(|at| format!("message:{at}")),
-                            spawning_call: row.link.call_id.clone(),
-                            copies_prefix: row.link.copies_prefix,
-                            cross_link: false,
-                        }),
-                    },
-                });
-            }
-            return Ok(());
-        }
-        _ => {}
-    }
-    match record {
-        Record::Message(row) => {
-            row.validate()
-                .map_err(|e| ReadError::invalid(e.to_string()))?;
-            let message = &row.message;
-            let by = WrittenBy::of(message);
-            let author = match by {
-                WrittenBy::Human => {
-                    ValueState::known(if options.neutral_names { "user" } else { "you" }.into())
-                }
-                WrittenBy::Model => ValueState::known("model".into()),
-                WrittenBy::Harness => {
-                    let label = format!("[{}]", message.session.origin());
-                    ValueState::known(
-                        if message.prompt_kind
-                            == Some(polylogue_model::PromptKind::CompactionSummary)
-                        {
-                            format!("{label} compaction summary")
-                        } else {
-                            label
-                        },
-                    )
-                }
-                WrittenBy::Tool => ValueState::known("[tool]".into()),
-                WrittenBy::Unknown => ValueState::Unknown {
-                    reason: Some("author not established by source".into()),
+        WrittenBy::Model => ValueState::known("model".into()),
+        WrittenBy::Harness => {
+            let label = format!("[{}]", message.session.origin());
+            ValueState::known(
+                if message.prompt_kind == Some(polylogue_model::PromptKind::CompactionSummary) {
+                    format!("{label} compaction summary")
+                } else {
+                    label
                 },
-            };
-            let mark = row
-                .block_ordinals
-                .iter()
-                .zip(&message.blocks)
-                .find_map(|(ordinal, block)| {
-                    let source =
-                        Source::block(&message.id, &message.session, *ordinal, facts.inherited);
-                    if matches!(block, Block::ToolCall { .. } | Block::ToolResult { .. })
-                        && let Some(pair) = facts.tool_pairs.get(ordinal)
-                    {
-                        if pair.emit_at != source.reference || options.tools() != Expansion::Full {
-                            return None;
-                        }
-                        return pair
-                            .result
-                            .as_ref()
-                            .filter(|result| presentation_text_visible(&result.block, options))
-                            .and_then(|result| facts.alternates.mark_for(&result.source, options))
-                            .cloned();
-                    }
-                    if !presentation_text_visible(block, options) {
-                        return None;
-                    }
-                    facts.alternates.mark_for(&source, options).cloned()
-                })
-                .or_else(|| {
-                    if by == WrittenBy::Harness && options.harness() != Expansion::Full {
-                        return None;
-                    }
-                    facts.alternates.mark_for(&source, options).cloned()
-                });
-            if !visit(ReadItem {
-                source: source.clone(),
-                kind: ItemKind::MessageHeader {
-                    header: Box::new(MessageHeader {
-                        time: TimeValue {
-                            at: message.at,
-                            evidence: message.time_accuracy(),
-                        },
-                        author,
-                        model: message
-                            .model
-                            .clone()
-                            .map(ValueState::known)
-                            .unwrap_or(ValueState::NotRecorded),
-                        annotations: if options.annotations() {
-                            facts.annotations.clone()
-                        } else {
-                            vec![]
-                        },
-                        alternate: mark,
-                        inherited: facts.inherited,
-                        branch: facts.branch.clone(),
-                        context: None,
-                    }),
-                },
-            }) {
-                return Ok(());
-            }
-            if (by != WrittenBy::Harness || options.harness() == Expansion::Full)
-                && !root_text(&source, options, facts, &mut visit)?
+            )
+        }
+        WrittenBy::Tool => ValueState::known("[tool]".into()),
+        WrittenBy::Unknown => ValueState::Unknown {
+            reason: Some("author not established by source".into()),
+        },
+    };
+    let mark = row
+        .block_ordinals
+        .iter()
+        .zip(&message.blocks)
+        .find_map(|(ordinal, block)| {
+            let source = Source::block(&message.id, &message.session, *ordinal, facts.inherited);
+            if matches!(block, Block::ToolCall { .. } | Block::ToolResult { .. })
+                && let Some(pair) = facts.tool_pairs.get(ordinal)
             {
-                return Ok(());
+                if pair.emit_at != source.reference || options.tools() != Expansion::Full {
+                    return None;
+                }
+                return pair
+                    .result
+                    .as_ref()
+                    .filter(|result| presentation_text_visible(&result.block, options))
+                    .and_then(|result| facts.alternates.mark_for(&result.source, options))
+                    .cloned();
             }
-            if by == WrittenBy::Harness && options.harness() == Expansion::Collapsed {
-                let text = message
-                    .blocks
-                    .iter()
-                    .filter_map(Block::text)
+            if !presentation_text_visible(block, options) {
+                return None;
+            }
+            facts.alternates.mark_for(&source, options).cloned()
+        })
+        .or_else(|| {
+            if by == WrittenBy::Harness && options.harness() != Expansion::Full {
+                return None;
+            }
+            facts.alternates.mark_for(&source, options).cloned()
+        });
+    if !visit(ReadItem {
+        source: source.clone(),
+        kind: ItemKind::MessageHeader {
+            header: Box::new(MessageHeader {
+                time: TimeValue {
+                    at: message.at,
+                    evidence: message.time_accuracy(),
+                },
+                author,
+                model: message
+                    .model
+                    .clone()
+                    .map(ValueState::known)
+                    .unwrap_or(ValueState::NotRecorded),
+                annotations: if options.annotations() {
+                    facts.annotations.clone()
+                } else {
+                    vec![]
+                },
+                alternate: mark,
+                inherited: facts.inherited,
+                branch: facts.branch.clone(),
+                context: None,
+            }),
+        },
+    }) {
+        return Ok(false);
+    }
+    if (by != WrittenBy::Harness || options.harness() == Expansion::Full)
+        && !root_text(&source, options, facts, visit)?
+    {
+        return Ok(false);
+    }
+    if by == WrittenBy::Harness && options.harness() == Expansion::Collapsed {
+        let text = message
+            .blocks
+            .iter()
+            .filter_map(Block::text)
+            .next()
+            .unwrap_or_default();
+        visit(ReadItem {
+            source,
+            kind: ItemKind::Indicator {
+                indicator: IndicatorKind::Harness,
+                text: text
+                    .lines()
                     .next()
-                    .unwrap_or_default();
-                visit(ReadItem {
-                    source,
-                    kind: ItemKind::Indicator {
-                        indicator: IndicatorKind::Harness,
-                        text: text
-                            .lines()
-                            .next()
-                            .unwrap_or_default()
-                            .chars()
-                            .take(80)
-                            .collect(),
-                        expand: facts.expand_inherited.clone().map(Box::new),
-                    },
-                });
-                return Ok(());
+                    .unwrap_or_default()
+                    .chars()
+                    .take(80)
+                    .collect(),
+                expand: facts.expand_inherited.clone().map(Box::new),
+            },
+        });
+        // A collapsed harness message ends its record's layout.
+        return Ok(false);
+    }
+    let mut absent: Option<(Source, u64)> = None;
+    for (ordinal, block) in row.block_ordinals.iter().zip(&message.blocks) {
+        let source = Source::block(&message.id, &message.session, *ordinal, facts.inherited);
+        let empty = matches!(
+            block,
+            Block::Thinking {
+                text: None,
+                signature: None,
+                redacted: false
             }
-            let mut absent: Option<(Source, u64)> = None;
-            for (ordinal, block) in row.block_ordinals.iter().zip(&message.blocks) {
-                let source =
-                    Source::block(&message.id, &message.session, *ordinal, facts.inherited);
-                let empty = matches!(
-                    block,
-                    Block::Thinking {
-                        text: None,
-                        signature: None,
-                        redacted: false
-                    }
-                ) || matches!(block,Block::Thinking {text:Some(text),signature:None,redacted:false} if text.is_empty());
-                if empty && options.thinking() != Expansion::None {
-                    if let Some((first, count)) = &mut absent
-                        && first.block.is_some_and(|first| first + *count == *ordinal)
-                    {
-                        *count += 1;
-                        continue;
-                    }
-                    if let Some((source, blocks)) = absent.take()
-                        && !visit(absent_thinking(source, blocks))
-                    {
-                        return Ok(());
-                    }
-                    absent = Some((source, 1));
-                    continue;
-                }
-                if let Some((source, blocks)) = absent.take()
-                    && !visit(absent_thinking(source, blocks))
-                {
-                    return Ok(());
-                }
-                if !block_items(block, source, *ordinal, options, facts, &mut visit)? {
-                    return Ok(());
-                }
+        ) || matches!(block,Block::Thinking {text:Some(text),signature:None,redacted:false} if text.is_empty());
+        if empty && options.thinking() != Expansion::None {
+            if let Some((first, count)) = &mut absent
+                && first.block.is_some_and(|first| first + *count == *ordinal)
+            {
+                *count += 1;
+                continue;
             }
-            if let Some((source, blocks)) = absent
+            if let Some((source, blocks)) = absent.take()
                 && !visit(absent_thinking(source, blocks))
             {
-                return Ok(());
+                return Ok(false);
             }
+            absent = Some((source, 1));
+            continue;
         }
+        if let Some((source, blocks)) = absent.take()
+            && !visit(absent_thinking(source, blocks))
+        {
+            return Ok(false);
+        }
+        if !block_items(block, source, *ordinal, options, facts, visit)? {
+            return Ok(false);
+        }
+    }
+    if let Some((source, blocks)) = absent
+        && !visit(absent_thinking(source, blocks))
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+/// A record's content in the views that show content. False when the
+/// visitor stopped, and then the indicators placed after it are not visited.
+fn visit_content(
+    record: &Record,
+    source: Source,
+    options: &ReadOptions,
+    facts: &LayoutFacts,
+    visit: &mut impl FnMut(ReadItem) -> bool,
+) -> Result<bool, ReadError> {
+    let item = match record {
+        Record::Message(row) => return visit_message(row, source, options, facts, visit),
         Record::Document(row) => {
             let mut continuing = true;
             visit_document_root(&row.reference, options, facts, |item| {
@@ -383,7 +401,7 @@ pub fn visit_record(
                 continuing
             })?;
             if !continuing {
-                return Ok(());
+                return Ok(false);
             }
             for (ordinal, block) in row.document.blocks.iter().enumerate() {
                 let source = Source {
@@ -391,10 +409,15 @@ pub fn visit_record(
                     block: Some(ordinal as u64),
                     ..source.clone()
                 };
-                if !block_items(block, source, ordinal as u64, options, facts, &mut visit)? {
-                    return Ok(());
+                if !block_items(block, source, ordinal as u64, options, facts, visit)? {
+                    return Ok(false);
                 }
             }
+            return Ok(true);
+        }
+        Record::Session(row) if options.view != View::Changes => {
+            let accepted = visit(session_card(row, source.clone(), facts));
+            return Ok(accepted && root_text(&source, options, facts, visit)?);
         }
         Record::Event(row) if options.view != View::Changes => {
             let kind = match event_indicator(&row.event) {
@@ -408,67 +431,53 @@ pub fn visit_record(
                     data: json!({"event":row.event,"identity":row.identity}),
                 },
             };
-            if !visit(ReadItem { source, kind }) {
-                return Ok(());
-            }
+            ReadItem { source, kind }
         }
-        Record::TextFragment(row) => {
-            if !visit(ReadItem {
-                source,
-                kind: ItemKind::TextFragment {
-                    record: row.clone(),
-                    origin: facts.fragment_origin.clone(),
-                },
-            }) {
-                return Ok(());
-            }
-        }
-        Record::Annotation(row) if options.annotations() => {
-            if !visit(ReadItem {
-                source,
-                kind: ItemKind::Other {
-                    type_name: "annotation".into(),
-                    data: json!({"record":row}),
-                },
-            }) {
-                return Ok(());
-            }
-        }
-        Record::Authored(row) if options.annotations() => {
-            if !visit(ReadItem {
-                source,
-                kind: ItemKind::Other {
-                    type_name: "authored".into(),
-                    data: json!({"record":row,"selection":facts.authored}),
-                },
-            }) {
-                return Ok(());
-            }
-        }
-        Record::Session(row) if options.view != View::Changes => {
-            let accepted = visit(ReadItem {
-                source: source.clone(),
-                kind: ItemKind::Card {
-                    card: Box::new(Card::Session {
-                        annotations: facts.annotations.clone(),
-                        session: Box::new(row.session.clone()),
-                        lineage_complete: facts.lineage_complete.clone(),
-                        open: None,
-                    }),
-                },
-            });
-            if !accepted || !root_text(&source, options, facts, &mut visit)? {
-                return Ok(());
-            }
-        }
-        _ => {}
+        Record::TextFragment(row) => ReadItem {
+            source,
+            kind: ItemKind::TextFragment {
+                record: row.clone(),
+                origin: facts.fragment_origin.clone(),
+            },
+        },
+        Record::Annotation(row) if options.annotations() => ReadItem {
+            source,
+            kind: ItemKind::Other {
+                type_name: "annotation".into(),
+                data: json!({"record":row}),
+            },
+        },
+        Record::Authored(row) if options.annotations() => ReadItem {
+            source,
+            kind: ItemKind::Other {
+                type_name: "authored".into(),
+                data: json!({"record":row,"selection":facts.authored}),
+            },
+        },
+        _ => return Ok(true),
+    };
+    Ok(visit(item))
+}
+fn link_edge(row: &polylogue_model::bundle::LinkRecord, source: Source) -> ReadItem {
+    ReadItem {
+        source,
+        kind: ItemKind::Card {
+            card: Box::new(Card::LinkEdge {
+                from: format!("session:{}", row.link.parent),
+                to: format!("session:{}", row.link.child),
+                relation: row.link.kind.as_str().into(),
+                reason: row.link.reason.map(|reason| reason.as_str().into()),
+                branch_point: row
+                    .link
+                    .branch_point
+                    .as_ref()
+                    .map(|at| polylogue_model::message_reference(&at.to_string())),
+                spawning_call: row.link.call_id.clone(),
+                copies_prefix: row.link.copies_prefix,
+                cross_link: false,
+            }),
+        },
     }
-    for indicator in &facts.after {
-        if !visit(indicator_item(indicator)) {
-            break;
-        }
-    }
-    Ok(())
 }
 fn indicator_item(indicator: &PreparedIndicator) -> ReadItem {
     ReadItem {
@@ -598,6 +607,10 @@ fn block_items(
                 ),
             };
             call.orphan = matches!(block, Block::ToolResult { .. });
+            if call.orphan {
+                // No call was recorded, so there is no input to show.
+                call.input = None;
+            }
             excerpt_output(
                 &mut call,
                 options.output_lines(),
@@ -911,7 +924,7 @@ fn absent_thinking(source: Source, blocks: u64) -> ReadItem {
 
 /// Whether a text body is visible after the view filter. Record membership,
 /// harness authorship and branch visibility remain decided by the view filter.
-pub fn presentation_text_visible(block: &Block, options: &ReadOptions) -> bool {
+fn presentation_text_visible(block: &Block, options: &ReadOptions) -> bool {
     options.text_kind_visible(block.kind())
         && matches!(
             block,

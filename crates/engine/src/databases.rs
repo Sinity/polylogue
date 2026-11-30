@@ -2,8 +2,8 @@
 //! Only the writer's bounded byte queue applies backpressure to a reader.
 use crate::*;
 use polylogue_store::activity;
+use polylogue_store::staging::PreparedBatch;
 use polylogue_store::tool_databases::{DatabaseError, DatabaseReader};
-use polylogue_store::{Batch, staging::PreparedBatch};
 use std::sync::mpsc::{TryRecvError, sync_channel};
 use std::thread::JoinHandle;
 
@@ -11,10 +11,10 @@ pub(super) struct DatabaseInput {
     pub path: PathBuf,
     pub input: InputKey,
     pub observation: Observation,
-    pub source_read: crate::capture_read::SourceReadContext,
+    pub source_read: crate::source_read::SourceReadContext,
 }
 #[derive(Default)]
-pub(super) struct Completed {
+pub(super) struct DatabaseCaptureResult {
     pub finished: bool,
     pub errors: Vec<polylogue_model::Failure>,
     pub changed: bool,
@@ -23,7 +23,7 @@ pub(super) struct Completed {
 }
 struct Worker {
     thread: JoinHandle<()>,
-    result: Receiver<(DatabaseReader, Completed)>,
+    result: Receiver<(DatabaseReader, DatabaseCaptureResult)>,
     progress: Receiver<()>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     bytes: Arc<std::sync::atomic::AtomicU64>,
@@ -64,7 +64,7 @@ impl Databases {
         let captured = Arc::clone(&bytes);
         let thread = polylogue_model::spawn_named("polylogue-databases", move || {
             let _worker = polylogue_store::timing::worker();
-            let mut completed = Completed::default();
+            let mut completed = DatabaseCaptureResult::default();
             let mut pending = Vec::new();
             for source in &inputs {
                 if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
@@ -185,9 +185,9 @@ impl Databases {
         });
         Ok(())
     }
-    pub fn completed(&mut self, wait: bool) -> Completed {
+    pub fn completed(&mut self, wait: bool) -> DatabaseCaptureResult {
         let Some(worker) = &self.worker else {
-            return Completed::default();
+            return DatabaseCaptureResult::default();
         };
         let changed = worker.progress.try_recv().is_ok();
         let result = if wait {
@@ -201,22 +201,22 @@ impl Databases {
                 let worker = self.worker.take().expect("active worker");
                 let _ = worker.thread.join();
                 self.reader = Some((reader, worker.scope));
-                Completed {
+                DatabaseCaptureResult {
                     finished: true,
                     changed: changed || completed.changed,
                     bytes_stored,
                     ..completed
                 }
             }
-            Err(TryRecvError::Empty) => Completed {
+            Err(TryRecvError::Empty) => DatabaseCaptureResult {
                 changed,
                 bytes_stored,
-                ..Completed::default()
+                ..DatabaseCaptureResult::default()
             },
             Err(TryRecvError::Disconnected) => {
                 let worker = self.worker.take().expect("active worker");
                 let _ = worker.thread.join();
-                Completed {
+                DatabaseCaptureResult {
                     finished: true,
                     errors: vec![polylogue_model::Failure::bug(
                         "tool databases",
@@ -224,7 +224,7 @@ impl Databases {
                     )],
                     changed: true,
                     bytes_stored,
-                    ..Completed::default()
+                    ..DatabaseCaptureResult::default()
                 }
             }
         }
@@ -241,7 +241,7 @@ impl Drop for Databases {
     }
 }
 
-type Acknowledgment = Receiver<Vec<polylogue_store::Result<polylogue_store::staging::StoredInput>>>;
+type Acknowledgment = Receiver<Vec<polylogue_store::Result<polylogue_store::writer::Committed>>>;
 struct InputWriter<'a> {
     archive: &'a Archive,
     writer: &'a polylogue_store::WriterSender,
@@ -289,40 +289,34 @@ impl<'a> InputWriter<'a> {
             (None, Vec::new())
         } else {
             let (blob, file) =
-                polylogue_store::timing::time(polylogue_store::timing::Stage::Store, || {
+                polylogue_store::timing::time(polylogue_store::timing::PassStage::Store, || {
                     self.archive.prepare_blob(&bytes)
                 })?;
             (Some(blob), file.into_iter().collect())
         };
         let source_read = new_blob.as_ref().map(|blob| {
             self.source.source_read.finish(
-                polylogue_store::capture_read::RawRange {
+                polylogue_store::source_read::RawRange {
                     start: self.length - size,
                     end: self.length,
                 },
                 blob.hash,
             )
         });
-        let batch = Batch {
-            input: self.source.input.clone(),
-            change: if !self.exists {
-                Change::First
-            } else if size > 0 {
-                Change::Appended {
-                    from: self.length - size,
-                }
-            } else {
-                Change::Unchanged
-            },
-            observation: Some(observation.clone()),
-            continues: !self.staged.is_empty(),
-            new_blob,
-            blobs: vec![],
-            length: self.length,
-            parse: vec![],
-            capture_read: source_read,
-            release: Default::default(),
+        let change = if !self.exists {
+            Change::First
+        } else if size > 0 {
+            Change::Appended {
+                from: self.length - size,
+            }
+        } else {
+            Change::Unchanged
         };
+        let mut batch = crate::plan::batch(self.source.input.clone(), change, self.length);
+        batch.observation = Some(observation.clone());
+        batch.continues = !self.staged.is_empty();
+        batch.new_blob = new_blob;
+        batch.capture_read = source_read;
         self.exists = true;
         // Only closed encodings and small batch metadata survive a callback;
         // no provider payload or open body descriptor accumulates in memory.
@@ -333,7 +327,7 @@ impl<'a> InputWriter<'a> {
     }
     fn enqueue_staged(
         &mut self,
-        snapshot: Option<polylogue_store::capture_read::DatabaseSnapshotToken>,
+        snapshot: Option<polylogue_store::source_read::DatabaseSnapshotToken>,
     ) -> Result<(), DatabaseError> {
         if self.staged.is_empty() {
             return Ok(());
@@ -348,19 +342,18 @@ impl<'a> InputWriter<'a> {
                 .map(|source_read| source_read.range.start)
         });
         if let Some(start) = start {
-            let window = polylogue_store::capture_read::RawRange {
+            let window = polylogue_store::source_read::RawRange {
                 start,
                 end: self.length,
             };
             for part in &mut self.staged {
                 if let Some(source_read) = &mut part.batch.capture_read {
-                    source_read.generation =
-                        Some(polylogue_store::capture_read::ObservedState::Database {
-                            stream: polylogue_store::capture_read::RawStream {
+                    source_read.file_state =
+                        Some(polylogue_store::source_read::SourceFileState::Database {
+                            stream: polylogue_store::source_read::RawStream {
                                 source: source_read.source.clone(),
                                 input: part.batch.input.clone(),
-                                role: polylogue_store::capture_read::RawStreamRole::DatabaseDump,
-                                namespace: None,
+                                role: polylogue_store::source_read::RawStreamRole::DatabaseDump,
                             },
                             snapshot: snapshot.clone(),
                             window,
@@ -398,6 +391,24 @@ impl<'a> InputWriter<'a> {
     }
 }
 
+/// A database's size and modification time with its write-ahead log's;
+/// missing files read as absent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Stamp([Option<(u64, std::time::SystemTime)>; 2]);
+
+impl Stamp {
+    fn of(path: &Path) -> Self {
+        let stat = |path: &Path| {
+            std::fs::metadata(path)
+                .ok()
+                .and_then(|meta| Some((meta.len(), meta.modified().ok()?)))
+        };
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        Self([stat(path), stat(Path::new(&wal))])
+    }
+}
+
 impl Engine {
     /// The stored input ID of a database file, or its location ID before
     /// the first capture.
@@ -426,7 +437,7 @@ impl Engine {
 
     pub(super) fn capture_databases(
         &mut self,
-        found: &[collect::Found],
+        found: &[collect::FoundFile],
         force: bool,
         pass: &mut Pass,
     ) -> Result<(bool, bool), EngineError> {
@@ -447,6 +458,10 @@ impl Engine {
         if completed.changed {
             self.refresh_database_progress()?;
         }
+        // What a capture stored is parsed by catch-up.
+        if completed.changed || completed.bytes_stored > 0 {
+            self.catch_up.sweep_again();
+        }
         let capture_due = force
             || new_database
             || self
@@ -454,21 +469,33 @@ impl Engine {
                 .is_none_or(|at| at.elapsed() >= self.config.live_every);
         let mut deferred_database = false;
         if capture_due && !self.captures.pending() {
-            deferred_database = self.databases.keys().any(|path| {
-                self.inputs
-                    .get(path)
-                    .is_some_and(|state| state.stored > 0 && state.needs_reading())
-            });
-            let sources: Vec<_> = self
+            // An unchanged database is read again only at the reconciliation
+            // backstop: polling every `live_every` kept an idle daemon busy.
+            let backstop = force
+                || new_database
+                || self
+                    .capture_checked
+                    .is_none_or(|at| at.elapsed() >= crate::pass::SOURCE_RECONCILE_EVERY);
+            // A database whose stored rows wait for their parse is read again
+            // only after that parse.
+            let mut sources = Vec::new();
+            let databases: Vec<_> = self
                 .databases
                 .iter()
-                .filter(|(path, _)| {
-                    self.inputs
-                        .get(*path)
-                        .is_none_or(|state| state.stored == 0 || !state.needs_reading())
-                })
-                .map(|(path, origin)| (path.clone(), *origin))
+                .map(|(p, o)| (p.clone(), *o))
                 .collect();
+            for (path, origin) in databases {
+                let stamp = Stamp::of(&path);
+                if !backstop && self.database_stamps.get(&path) == Some(&stamp) {
+                    continue;
+                }
+                if self.watched_pending(&path)? {
+                    deferred_database = true;
+                } else {
+                    self.database_stamps.insert(path.clone(), stamp);
+                    sources.push((path, origin));
+                }
+            }
             let mut databases = Vec::with_capacity(sources.len());
             // Each path is one consistent snapshot. File modification time
             // cannot order database activity (especially in WAL mode).
@@ -476,7 +503,7 @@ impl Engine {
                 let source_read = self.source_read_context(
                     &path,
                     origin.name,
-                    polylogue_store::capture_read::ReadRoute::NativeCapture,
+                    polylogue_store::source_read::ReadRoute::NativeCapture,
                 );
                 databases.push(databases::DatabaseInput {
                     input: InputKey {

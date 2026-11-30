@@ -1,6 +1,6 @@
-//! The command line, built from the command table. A bare query
-//! (`polylogue repo:x since:7d`) runs the query language; subcommands cover
-//! everything else. Every command takes `--json` for programs and agents.
+//! The command line, built from the command table: a line (a selection and
+//! its verbs, `cli/line.rs`) or a command, each a subcommand generated from
+//! its row. Every command takes `--json` for programs and agents.
 
 pub(crate) mod attachment;
 pub(crate) mod calling_process;
@@ -18,11 +18,10 @@ pub(crate) mod staged_file;
 pub(crate) mod status_view;
 pub(crate) mod write_out;
 
-use crate::commands::{COMMANDS, Cli, Command, GROUPS, Run};
+use crate::commands::{COMMANDS, Cli, Command, CommandRunner, GROUPS, LocalRun};
 use clap::ArgAction;
 use clap::parser::{ArgMatches, ValueSource};
 use command_surface::{Answer, ArgumentForm, CliArgument, ParsedCommand, TextStyle};
-use polylogue_store::Archive;
 use serde::Deserialize as _;
 use serde_json::Value;
 use std::process::ExitCode;
@@ -53,14 +52,26 @@ pub fn command() -> clap::Command {
             }
         }
     }
-    root.subcommand_precedence_over_arg(true).arg(
-        clap::Arg::new("selection")
-            .value_name("SELECTION")
-            .help("One quoted query or reference")
-            .add(clap_complete::engine::ArgValueCompleter::new(
-                completion::Query,
-            )),
-    )
+    root.subcommand_precedence_over_arg(true)
+        .arg(
+            clap::Arg::new("selection")
+                .value_name("SELECTION")
+                .help("One quoted query or reference")
+                .add(clap_complete::engine::ArgValueCompleter::new(
+                    completion::Query,
+                )),
+        )
+        // The line parser reads the verbs; this argument gives them help
+        // and completion.
+        .arg(
+            clap::Arg::new("steps")
+                .value_name("VERB")
+                .num_args(0..)
+                .help("Verbs that act on the selected rows, each with its words and options")
+                .add(clap_complete::engine::ArgValueCompleter::new(
+                    completion::Steps,
+                )),
+        )
 }
 
 /// Places a row's subcommand under its group words (`dev schema infer`
@@ -356,26 +367,6 @@ fn parse_text(error: &clap::Error, output: crate::config::OutputConfig) -> Strin
     polylogue_render::terminal::heading(&error.render().to_string(), color)
 }
 
-/// A command's option that the list of designed options names, when clap
-/// refused it as unknown: the typed `not_built` refusal in place of clap's.
-pub(crate) fn unbuilt_option(
-    error: &clap::Error,
-    words: &[String],
-) -> Option<command_surface::Failure> {
-    use clap::error::{ContextKind, ContextValue, ErrorKind};
-    if error.kind() != ErrorKind::UnknownArgument {
-        return None;
-    }
-    let Some(ContextValue::String(option)) = error.get(ContextKind::InvalidArg) else {
-        return None;
-    };
-    let command = crate::commands::COMMANDS
-        .iter()
-        .filter(|command| words.starts_with(&command.cli_words()))
-        .max_by_key(|command| command.cli_words().len())?;
-    crate::unbuilt::option(command.name, option)
-}
-
 pub(crate) fn parse_error(error: clap::Error, output: crate::config::OutputConfig) -> ExitCode {
     let text = parse_text(&error, output);
     if error.use_stderr() {
@@ -386,27 +377,8 @@ pub(crate) fn parse_error(error: clap::Error, output: crate::config::OutputConfi
     ExitCode::from(u8::try_from(error.exit_code()).expect("Clap exit code fits u8"))
 }
 
-/// What configuration the command a command line chose runs with.
-pub(crate) enum Configuration {
-    /// None: it runs on its arguments alone.
-    None,
-    /// The client's: paths, the archive and output settings.
-    Client,
-    /// The whole deployment (`config::Startup`).
-    Deployment,
-}
-
-pub(crate) fn configuration(matches: &ArgMatches) -> Configuration {
-    match chosen(matches).map(|(command, _)| command.run) {
-        Some(Run::Local(..)) => Configuration::None,
-        Some(Run::ConfiguredLocal(..)) => Configuration::Deployment,
-        Some(Run::ClientLocal(..) | Run::Daemon(_)) | None => Configuration::Client,
-    }
-}
-
-/// The chosen local command and its checked values, or the exit of their
-/// refusal.
-fn local_values(
+/// The chosen command and its checked values, or the exit of their refusal.
+fn command_values(
     matches: &ArgMatches,
     output: crate::config::OutputConfig,
 ) -> Result<(&'static Command, ParsedCommand), ExitCode> {
@@ -421,80 +393,119 @@ fn local_values(
     };
     let parsed = parsed(command, matches)
         .map_err(|error| fail(output, json, polylogue_model::Code::BadRequest, &error))?;
-    let validate = match command.run {
-        Run::Local(_, _, validate)
-        | Run::ConfiguredLocal(_, _, validate)
-        | Run::ClientLocal(_, _, validate) => validate,
-        Run::Daemon(_) => return Ok((command, parsed)),
-    };
-    validate(&parsed.request.arguments).map_err(|error| {
-        fail(
-            output,
-            parsed.json,
-            polylogue_model::Code::BadRequest,
-            &error,
-        )
-    })?;
+    if let CommandRunner::Local(local) = command.run {
+        (local.validate)(&parsed.request.arguments).map_err(|error| {
+            fail(
+                output,
+                parsed.json,
+                polylogue_model::Code::BadRequest,
+                &error,
+            )
+        })?;
+    }
     Ok((command, parsed))
 }
 
-/// Runs a command that needs no configuration (`Configuration::None`).
-pub fn run_local(matches: &ArgMatches, output: crate::config::OutputConfig) -> ExitCode {
-    let (command, parsed) = match local_values(matches, output) {
-        Ok(values) => values,
-        Err(exit) => return exit,
-    };
-    match command.run {
-        Run::Local(run, ..) => run(command, &parsed, output, parsed.json),
-        _ => not_this_configuration(command, output, parsed.json),
-    }
-}
-
-/// Runs a command that needs the whole deployment
-/// (`Configuration::Deployment`).
-pub fn run_configured(matches: &ArgMatches, startup: &crate::config::Startup) -> ExitCode {
-    let output = startup.client.output;
-    let (command, parsed) = match local_values(matches, output) {
-        Ok(values) => values,
-        Err(exit) => return exit,
-    };
-    match command.run {
-        Run::ConfiguredLocal(run, ..) => run(command, &parsed, startup, parsed.json),
-        _ => not_this_configuration(command, output, parsed.json),
-    }
-}
-
-/// `main` gives each command the configuration `configuration` names.
-fn not_this_configuration(
-    command: &Command,
+/// Runs the command a command line chose, loading only the configuration
+/// it needs: none, the client's, or the whole deployment.
+pub(crate) fn run_command(
+    matches: &ArgMatches,
     output: crate::config::OutputConfig,
-    json: bool,
+    client: impl FnOnce() -> Result<crate::config::Client, ExitCode>,
+    startup: impl FnOnce() -> Result<crate::config::Startup, ExitCode>,
 ) -> ExitCode {
-    fail(
-        output,
-        json,
-        polylogue_model::Code::Internal,
-        &format!("`{}` was started without its configuration", command.name),
-    )
-}
-
-/// Runs a command with the client's configuration
-/// (`Configuration::Client`): a daemon request, or a local command that
-/// needs only paths and output settings.
-pub fn run(matches: &ArgMatches, client: &crate::config::Client) -> ExitCode {
-    let policy = client.output;
-    let json = matches.get_flag("json");
-    let (cmd, values) = match local_values(matches, policy) {
+    let (command, values) = match command_values(matches, output) {
         Ok(values) => values,
         Err(exit) => return exit,
     };
-    match cmd.run {
-        Run::ClientLocal(run, ..) => return run(cmd, &values, client, json),
-        Run::Local(..) | Run::ConfiguredLocal(..) => {
-            return not_this_configuration(cmd, policy, json);
+    let json = values.json;
+    match command.run {
+        CommandRunner::Local(local) => match local.run {
+            LocalRun::Alone(run) => run(command, &values, output, json),
+            LocalRun::Client(run) => match client() {
+                Ok(client) => run(command, &values, &client, json),
+                Err(exit) => exit,
+            },
+            LocalRun::Deployment(run) => match startup() {
+                Ok(startup) => run(command, &values, &startup, json),
+                Err(exit) => exit,
+            },
+        },
+        // Help and the other answers computed here need no configuration,
+        // no archive and no daemon: they are what a person runs when the
+        // configuration is broken.
+        CommandRunner::Daemon(_)
+            if command.answer_here.is_some()
+                && command.deliver.is_none()
+                && command.output.is_none() =>
+        {
+            answered_here(command, &values, output)
         }
-        Run::Daemon(_) => {}
+        CommandRunner::Daemon(_) => match client() {
+            Ok(client) => request(command, &values, &client),
+            Err(exit) => exit,
+        },
     }
+}
+
+/// A command answered in this process from its arguments alone.
+fn answered_here(
+    cmd: &'static Command,
+    values: &ParsedCommand,
+    policy: crate::config::OutputConfig,
+) -> ExitCode {
+    let call = &values.request;
+    if let Err(failure) = crate::daemon::handler::policy(
+        cmd,
+        &call.arguments,
+        polylogue_model::authorship::Channel::Cli,
+    )
+    .and_then(|row_policy| crate::daemon::handler::refused_options(cmd, &row_policy, call))
+    {
+        return fail_with(policy, values.json, &failure.error, &[]);
+    }
+    let answer_here = cmd.answer_here.expect("answered here");
+    let answer = match answer_here(&call.arguments, call.cursor.as_deref()) {
+        Ok(value) => Answer::ok(value),
+        Err(failure) => Answer::error(failure.error),
+    };
+    show(cmd, values, answer, policy, None)
+}
+
+/// Bare `polylogue`: `status`, with the line options the line carried
+/// (`--json`, `--deadline`, `--request-id`, `--wait`).
+pub(crate) fn bare_status(line: &line::LineOptions, client: &crate::config::Client) -> ExitCode {
+    let mut argv = vec!["polylogue".to_owned(), "status".to_owned()];
+    if line.json {
+        argv.push("--json".into());
+    }
+    for (name, value) in [
+        ("--deadline", &line.deadline),
+        ("--request-id", &line.request_id),
+        ("--wait", &line.wait),
+    ] {
+        if let Some(value) = value {
+            argv.extend([name.to_owned(), value.clone()]);
+        }
+    }
+    let matches = match command().try_get_matches_from(argv) {
+        Ok(matches) => matches,
+        Err(error) => return parse_error(error, client.output),
+    };
+    match command_values(&matches, client.output) {
+        Ok((command, values)) => request(command, &values, client),
+        Err(exit) => exit,
+    }
+}
+
+/// Sends a daemon command's request and prints its answer.
+fn request(
+    cmd: &'static Command,
+    values: &ParsedCommand,
+    client: &crate::config::Client,
+) -> ExitCode {
+    let policy = client.output;
+    let json = values.json;
     let call = &values.request;
     // The request is checked here as the daemon checks it, so a refusal
     // needs no daemon.
@@ -508,37 +519,45 @@ pub fn run(matches: &ArgMatches, client: &crate::config::Client) -> ExitCode {
         return fail_with(policy, json, &failure.error, &[]);
     }
     if let Some(deliver) = cmd.deliver {
-        return deliver(&values, client, call);
+        return deliver(values, client, call);
     }
     let root = client.archive.clone();
-    let answer = match crate::client::call_ready(&Archive::at(&root), call) {
-        Ok(r) => r,
-        Err(e) if is_down(&e) => {
-            return fail(
-                policy,
-                json,
-                polylogue_model::Code::DaemonRequired,
-                &format!(
-                    "no daemon is serving {}; start it with `polylogue daemon`",
-                    root.display()
-                ),
-            );
+    let answer = if let Some(answer_here) = cmd.answer_here {
+        match answer_here(&call.arguments, call.cursor.as_deref()) {
+            Ok(value) => Answer::ok(value),
+            Err(failure) => Answer::error(failure.error),
         }
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-            ) =>
-        {
-            return fail(
-                policy,
-                json,
-                polylogue_model::Code::DeadlineExceeded,
-                &e.to_string(),
-            );
+    } else {
+        // `call_ready` answers a passed deadline as a deadline failure.
+        match crate::client::call_ready(&crate::client::Address::of(&client.paths, &root), call) {
+            Ok(r) => r,
+            Err(e) if crate::client::is_down(&e) => {
+                return fail(
+                    policy,
+                    json,
+                    polylogue_model::Code::DaemonRequired,
+                    &format!(
+                        "no daemon is serving {}; start it with `polylogue daemon`",
+                        root.display()
+                    ),
+                );
+            }
+            Err(e) => return fail(policy, json, polylogue_model::Code::Io, &e.to_string()),
         }
-        Err(e) => return fail(policy, json, polylogue_model::Code::Io, &e.to_string()),
     };
+    show(cmd, values, answer, policy, Some(client))
+}
+
+/// Prints a command's answer; `client` is needed only by a command with its
+/// own output.
+fn show(
+    cmd: &'static Command,
+    values: &ParsedCommand,
+    answer: Answer<serde_json::Value>,
+    policy: crate::config::OutputConfig,
+    client: Option<&crate::config::Client>,
+) -> ExitCode {
+    let json = values.json;
     let outcome_code = answer.exit_code();
     if json && cmd.output.is_none() {
         println!(
@@ -559,9 +578,9 @@ pub fn run(matches: &ArgMatches, client: &crate::config::Client) -> ExitCode {
         let mismatch = crate::protocol::protocol_mismatch(cmd.name, failure.message);
         return fail_with(policy, json, &mismatch, &[]);
     }
-    match cmd.output {
-        Some(output) => output(&values, &answer, client, json),
-        None => {
+    match (cmd.output, client) {
+        (Some(output), Some(client)) => output(values, &answer, client, json),
+        _ => {
             match crate::commands::declarations().render_text(cmd.name, &answer, style(policy)) {
                 Ok(text) => print!("{text}"),
                 Err(failure) => return fail_with(policy, json, &failure, &[]),
@@ -718,6 +737,7 @@ fn status_view(
             now_ms: client.clock.now().as_millisecond(),
             zone: &client.zone(),
             whole_log: arguments.log,
+            details: arguments.details,
         },
     )
 }
@@ -739,7 +759,7 @@ fn watch_status(
             "--watch redraws the view on a color terminal; without one, run `polylogue status` as often as needed",
         );
     }
-    let archive = Archive::at(&client.archive);
+    let daemon = crate::client::Address::of(&client.paths, &client.archive);
     let mut answer = first.clone();
     loop {
         let frame = match &answer.outcome {
@@ -754,7 +774,7 @@ fn watch_status(
         print!("\x1b[H\x1b[2J{frame}");
         let _ = std::io::Write::flush(&mut std::io::stdout());
         std::thread::sleep(std::time::Duration::from_secs(2));
-        answer = match crate::client::call_ready(&archive, &values.request) {
+        answer = match crate::client::call_ready(&daemon, &values.request) {
             Ok(answer) => answer,
             Err(error) => {
                 return fail(
@@ -827,38 +847,6 @@ fn failure_status(
     let failure = crate::protocol::failure(code, message);
     fail_with(output, false, &failure, &[]);
     failure.kind.exit_code()
-}
-
-pub(crate) fn is_down(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-    )
-}
-
-/// Runs `call` (a connection), waiting while the archive's daemon is still
-/// opening it, until `deadline_ms`.
-pub(crate) fn when_ready<T>(
-    archive: &Archive,
-    deadline_ms: Option<i64>,
-    mut call: impl FnMut() -> std::io::Result<T>,
-) -> std::io::Result<T> {
-    let mut told = false;
-    let until = deadline_ms.map(|deadline_ms| {
-        std::time::Instant::now() + crate::daemon::execution::remaining(Some(deadline_ms))
-    });
-    loop {
-        match call() {
-            Err(e) if is_down(&e) && archive.lock_held() => {
-                if !told {
-                    eprintln!("polylogue: waiting for the daemon to finish opening the archive");
-                    told = true;
-                }
-                crate::client::wait_for_socket(&archive.socket(), until)?;
-            }
-            other => return other,
-        }
-    }
 }
 
 /// A failure made here, before or instead of a daemon answer.

@@ -137,7 +137,7 @@ fn http_feeds_run_generated_calls_and_keep_their_position() {
     );
     let mut received = Vec::new();
     let answer = crate::client::call_streaming(
-        &daemon.daemon.archive,
+        &daemon.daemon.address(),
         &request,
         Some(std::time::Duration::from_secs(5)),
         |frame| {

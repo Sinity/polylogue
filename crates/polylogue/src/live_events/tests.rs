@@ -582,7 +582,7 @@ fn the_codex_reader_turns_status_notifications_into_lines() {
     reader.connection = Some(CodexConnection::open(&program, &socket).unwrap());
     let wait = Duration::from_secs(5);
     let running = crossbeam_channel::never();
-    let Next::Arrived(line) = reader.next_change(wait, now(), &running) else {
+    let WaitOutcome::Arrived(line) = reader.next_change(wait, now(), &running) else {
         panic!("the status change is a line");
     };
     assert_eq!(line["event"], "ThreadStatus");
@@ -590,17 +590,17 @@ fn the_codex_reader_turns_status_notifications_into_lines() {
     assert_eq!(line["payload"]["status"], "waitingOnUserInput");
     assert_eq!(
         reader.next_change(wait, now(), &running),
-        Next::Quiet,
+        WaitOutcome::Quiet,
         "same status again"
     );
     assert_eq!(
         reader.next_change(wait, now(), &running),
-        Next::Quiet,
+        WaitOutcome::Quiet,
         "another method"
     );
     assert_eq!(
         reader.next_change(Duration::from_millis(50), now(), &running),
-        Next::Quiet
+        WaitOutcome::Quiet
     );
 }
 
@@ -615,9 +615,15 @@ fn a_stop_ends_the_codex_readers_wait() {
     let (stop, stopped) = crossbeam_channel::bounded::<()>(0);
     drop(stop);
     let mut reader = CodexStatus::new(program.clone(), socket.clone());
-    assert_eq!(reader.next_change(hour, now(), &stopped), Next::Stopped);
+    assert_eq!(
+        reader.next_change(hour, now(), &stopped),
+        WaitOutcome::Stopped
+    );
     reader.connection = Some(CodexConnection::open(&program, &socket).unwrap());
-    assert_eq!(reader.next_change(hour, now(), &stopped), Next::Stopped);
+    assert_eq!(
+        reader.next_change(hour, now(), &stopped),
+        WaitOutcome::Stopped
+    );
 }
 
 /// The live clock announces a session once its instant from the previous
@@ -740,9 +746,11 @@ fn commit_in_the_worktree_names_its_edited_files() {
 
 #[test]
 fn commit_lists_parse_into_commits_and_files() {
-    let text = "\u{1}aaa 1790000000\0\nsrc/a.rs\0src/b \"c\".rs\0\u{1}bbb 1790000060\0";
+    // The raw-byte path in the first commit is skipped; its other paths stay.
+    let output =
+        b"\x01aaa 1790000000\0\nsrc/a.rs\0src/raw-\xff.rs\0src/b \"c\".rs\0\x01bbb 1790000060\0";
     assert_eq!(
-        parse_commits(text),
+        parse_commits(output),
         vec![
             (
                 "aaa".to_owned(),
@@ -752,4 +760,15 @@ fn commit_lists_parse_into_commits_and_files() {
             ("bbb".to_owned(), 1_790_000_060, vec![])
         ]
     );
+}
+
+#[test]
+fn a_failed_codex_connection_waits_longer_each_time_up_to_a_minute() {
+    let mut waits = Vec::new();
+    let mut wait = Duration::ZERO;
+    for _ in 0..9 {
+        wait = next_codex_backoff(wait);
+        waits.push(wait.as_secs());
+    }
+    assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
 }

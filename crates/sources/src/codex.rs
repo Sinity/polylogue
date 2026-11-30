@@ -17,7 +17,7 @@
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 16;
+pub const VERSION: u32 = 1;
 
 parser_modules! {
     mod fields;
@@ -34,10 +34,10 @@ use crate::origin::{RecordedId, Root};
 use crate::parse::{BackgroundUpdate, MessageRow, Output, Parse, Parser};
 use crate::time;
 use crate::{RecordOutcome, Records};
-use items::Completed;
+use items::ItemCompletion;
 use polylogue_model::{
     Block, Event, IdKind, Json, Link, LinkKind, Message, MessageId, NativeId, Origin, Production,
-    PromptKind, QuotaLimit, QuotaReading, QuotaWindow, Role, Session, SessionId, SessionKind,
+    PromptKind, QuotaLimit, QuotaSample, QuotaWindow, Role, Session, SessionId, SessionKind,
     TitleSource, ToolAction, ToolOutcome, Usage,
 };
 use serde::{Deserialize, Serialize};
@@ -57,7 +57,7 @@ pub const LOCATIONS: &[&str] = &[
     "session_index.jsonl",
 ];
 
-pub use header::{recorded_directory, rollout_id};
+pub(crate) use header::{recorded_directory, rollout_id};
 
 /// The images a rollout's records attach by local path, and the working
 /// directory a relative path resolves against.
@@ -136,7 +136,7 @@ pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
 /// `secondary` window of the limit `limit_id`. A window's reset is epoch
 /// seconds. Relative resets lack the provider observation time needed to
 /// place them: token records can be emitted after draining tools.
-fn quota(q: &Json) -> Option<QuotaReading> {
+fn quota(q: &Json) -> Option<QuotaSample> {
     let limit = q
         .str("limit_id")
         .filter(|s| !s.is_empty())
@@ -165,7 +165,7 @@ fn quota(q: &Json) -> Option<QuotaReading> {
             })
         })
         .collect();
-    let reading = QuotaReading {
+    let sample = QuotaSample {
         plan: q
             .str("plan_type")
             .filter(|s| !s.is_empty())
@@ -176,7 +176,7 @@ fn quota(q: &Json) -> Option<QuotaReading> {
             .map(str::to_owned),
         windows,
     };
-    (reading != QuotaReading::default()).then_some(reading)
+    (sample != QuotaSample::default()).then_some(sample)
 }
 
 /// `codex resume <id>`.
@@ -229,7 +229,7 @@ fn origin() -> Origin {
     Origin::new("codex").expect("constant origin")
 }
 
-pub fn session_id(native: &str) -> Option<SessionId> {
+pub(crate) fn session_id(native: &str) -> Option<SessionId> {
     Some(SessionId::new(origin(), NativeId::new(native).ok()?))
 }
 
@@ -237,8 +237,8 @@ fn message_id(native: &str) -> Option<MessageId> {
     Some(MessageId::new(origin(), NativeId::new(native).ok()?))
 }
 
-pub struct Rollout {
-    pub thread: Option<String>,
+pub(crate) struct Rollout {
+    pub(crate) thread: Option<String>,
 }
 
 /// A tool call seen in the current turn.
@@ -253,11 +253,11 @@ struct Call {
     answered: bool,
     /// How the harness recorded the command ending, when its
     /// `item_completed` arrived before the output.
-    completed: Option<Completed>,
+    completed: Option<ItemCompletion>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ParserState {
+pub(crate) struct ParserState {
     session: Option<Session>,
     /// The thread a subagent's copied history came from, and the outer record
     /// ordinal where the subagent's own records begin.
@@ -320,7 +320,7 @@ struct Prompt {
 }
 
 /// One record, unwrapped from its outer record.
-struct Rec<'a> {
+struct CodexRecord<'a> {
     /// `session_meta`, `response_item`, `event_msg`, `turn_context`, ...
     ty: &'a str,
     payload: &'a Json,
@@ -339,13 +339,13 @@ const BARE_ITEMS: &[&str] = &[
     "web_search_call",
 ];
 
-fn unwrap(v: &Json) -> Rec<'_> {
+fn unwrap(v: &Json) -> CodexRecord<'_> {
     let at = v.get("timestamp").and_then(time::rfc3339);
     let ordinal = v.u64("ordinal");
     if let Some(payload) = v.get("payload").filter(|p| p.is_object()).or_else(|| {
         matches!(v.str("type"), Some("retained_context" | "realtime_item")).then_some(v)
     }) {
-        return Rec {
+        return CodexRecord {
             ty: v.str("type").filter(|s| !s.is_empty()).unwrap_or("?"),
             payload,
             // Some writers put the time on the item, not the outer record.
@@ -361,7 +361,7 @@ fn unwrap(v: &Json) -> Rec<'_> {
         None if v.get("id").is_some() => "older_header",
         None => "?",
     };
-    Rec {
+    CodexRecord {
         ty,
         payload: v,
         at,
@@ -501,85 +501,62 @@ impl Rollout {
                     .and_then(|t| t.str("parent_thread_id").filter(|s| !s.is_empty()))
             });
         let forked = p.str("forked_from_id").filter(|s| !s.is_empty());
-        let stated_from = out.links.len();
-        if let Some(parent_id) = parent.and_then(session_id) {
-            link(
-                out,
-                LinkKind::Spawn,
-                parent_id,
-                id.clone(),
-                None,
-                None,
-                "parent_thread_id",
-            );
+        let copies_history = p.u64("subagent_history_start_ordinal");
+        if let Some(start) = copies_history {
+            parser_state.copied_until = Some(start);
+            parser_state.copied_history_complete = false;
+            parser_state.copied_from = forked.or(parent).map(str::to_owned);
         }
-        if let Some(fork_id) = forked.filter(|f| Some(*f) != parent).and_then(session_id) {
-            link(
-                out,
-                LinkKind::Fork,
-                fork_id,
-                id.clone(),
-                None,
-                None,
-                "forked_from_id",
-            );
-        }
-        if let Some(fork_parent) = forked.and_then(session_id) {
-            let (kind, evidence) = if forked == parent {
-                (LinkKind::Spawn, "parent_thread_id")
-            } else {
-                (LinkKind::Fork, "forked_from_id")
-            };
+        // The thread this one branched from: the fork source, or for a copied
+        // history its parent when no fork source is named. That relation is
+        // stated once, with its branch point, when the copied history ends.
+        let (kind, evidence) = if forked.is_some_and(|f| Some(f) != parent) {
+            (LinkKind::Fork, "forked_from_id")
+        } else {
+            (LinkKind::Spawn, "parent_thread_id")
+        };
+        let branched_from = if copies_history.is_some() {
+            forked.or(parent)
+        } else {
+            forked
+        };
+        if let Some(from) = branched_from.and_then(session_id) {
             parser_state.relation_stated = false;
             parser_state.branch_relation = Some(Link {
                 kind,
-                copies_prefix: false,
+                copies_prefix: copies_history.is_some(),
                 reason: None,
-                parent: fork_parent,
+                parent: from.clone(),
                 child: id.clone(),
                 branch_point: None,
                 call_id: None,
                 evidence: evidence.into(),
             });
-        }
-        if let Some(start) = p.u64("subagent_history_start_ordinal") {
-            parser_state.copied_until = Some(start);
-            parser_state.copied_history_complete = false;
-            parser_state.copied_from = forked.or(parent).map(str::to_owned);
-            if let Some(copied_parent) = parser_state.copied_from.as_deref().and_then(session_id) {
-                let (kind, evidence) = if forked.is_some() && forked != parent {
-                    (LinkKind::Fork, "forked_from_id")
-                } else {
-                    (LinkKind::Spawn, "parent_thread_id")
-                };
-                parser_state.relation_stated = false;
-                parser_state.branch_relation = Some(Link {
-                    kind,
-                    copies_prefix: true,
-                    reason: None,
-                    parent: copied_parent.clone(),
-                    child: id,
-                    branch_point: None,
-                    call_id: None,
-                    evidence: evidence.into(),
-                });
-                Self::unknown_boundaries(copied_parent, out);
+            if copies_history.is_some() {
+                Self::unknown_boundaries(from, out);
             }
         }
-        // The relation is stated once, with its branch point, when the copied
-        // history ends; this record does not state it without one.
-        if let Some(relation) = &parser_state.branch_relation {
-            let mut index = stated_from;
-            while index < out.links.len() {
-                let link = &out.links[index];
-                if link.kind == relation.kind
-                    && link.parent == relation.parent
-                    && link.child == relation.child
-                {
-                    out.links.remove(index);
-                } else {
-                    index += 1;
-                }
+        // The other relations this record names are stated now.
+        let named = [
+            (LinkKind::Spawn, parent, "parent_thread_id"),
+            (
+                LinkKind::Fork,
+                forked.filter(|f| Some(*f) != parent),
+                "forked_from_id",
+            ),
+        ];
+        for (kind, from, evidence) in named {
+            let Some(from) = from.and_then(session_id) else {
+                continue;
+            };
+            let deferred = parser_state
+                .branch_relation
+                .as_ref()
+                .is_some_and(|relation| {
+                    relation.kind == kind && relation.parent == from && relation.child == id
+                });
+            if !deferred {
+                link(out, kind, from, id.clone(), None, None, evidence);
             }
         }
         self.event(parser_state, p, "session_meta", at, out)
@@ -1034,19 +1011,7 @@ impl Rollout {
                         return RecordOutcome::skipped("call item without a status");
                     };
                     if call.answered {
-                        out.background.push(BackgroundUpdate {
-                            result_at: at.map(crate::time::SourceTime::timestamp),
-                            result_at_evidence: at.map_or(
-                                polylogue_model::TimeAccuracy::UNKNOWN,
-                                crate::time::SourceTime::accuracy,
-                            ),
-                            reported_duration_ms: done.duration_ms,
-                            session,
-                            task_id: id.to_owned(),
-                            call_id: Some(id.to_owned()),
-                            outcome: done.outcome,
-                            output_file: None,
-                        });
+                        out.background.push(call_ended(session, id, done, at));
                     } else {
                         call.completed = Some(done);
                     }
@@ -1117,7 +1082,7 @@ impl Rollout {
                 self.event(parser_state, p, "subagent_activity", at, out)
             }
             other => {
-                let kind = format!("item_{}", snake(other));
+                let kind = format!("item_{}", crate::hook_spool::snake_case(other));
                 self.event(parser_state, p, &kind, at, out)
             }
         }
@@ -1150,7 +1115,7 @@ impl Rollout {
                     p,
                 ));
                 if let Some(info) = p.get("info").filter(|info| !info.is_null())
-                    && let Some(reading) = parser_state.usage.read(
+                    && let Some(sample) = parser_state.usage.read(
                         info,
                         report_id,
                         parser_state.model.clone(),
@@ -1159,32 +1124,32 @@ impl Rollout {
                 {
                     self.event_by_time(
                         parser_state,
-                        &serde_json::to_value(reading).expect("usage reading"),
+                        &serde_json::to_value(sample).expect("usage reading"),
                         polylogue_model::reports::USAGE_REPORT,
                         at,
                         out,
                     );
                 }
-                if let Some(reading) = p.get("rate_limits").and_then(quota) {
-                    let identity = crate::content_ids::untagged_hash(&reading);
+                if let Some(sample) = p.get("rate_limits").and_then(quota) {
+                    let identity = crate::content_ids::untagged_hash(&sample);
                     if parser_state.limits.as_ref() != Some(&identity) {
                         parser_state.limits = Some(identity);
-                        // A report is this reading observed at this time: a
+                        // A report is this sample observed at this time: a
                         // reading that returns to an earlier value is a new
-                        // report in its own place, while the same reading at
+                        // report in its own place, while the same sample at
                         // the same instant stays one report.
                         let report_id = crate::content_ids::untagged_hash(&(
                             at.map(crate::time::SourceTime::timestamp),
-                            &reading,
+                            &sample,
                         ));
-                        let reading = polylogue_model::QuotaReport {
+                        let sample = polylogue_model::QuotaReport {
                             report_id,
-                            reading,
+                            sample,
                             measured_at: None,
                         };
                         self.event_by_time(
                             parser_state,
-                            &serde_json::to_value(reading).expect("quota reading"),
+                            &serde_json::to_value(sample).expect("quota reading"),
                             polylogue_model::reports::QUOTA_REPORT,
                             at,
                             out,
@@ -1212,19 +1177,7 @@ impl Rollout {
                     if call.answered
                         && let Some(session) = parser_state.session.as_ref().map(|s| s.id.clone())
                     {
-                        out.background.push(BackgroundUpdate {
-                            result_at: at.map(crate::time::SourceTime::timestamp),
-                            result_at_evidence: at.map_or(
-                                polylogue_model::TimeAccuracy::UNKNOWN,
-                                crate::time::SourceTime::accuracy,
-                            ),
-                            reported_duration_ms: done.duration_ms,
-                            session,
-                            task_id: id.to_owned(),
-                            call_id: Some(id.to_owned()),
-                            outcome: done.outcome,
-                            output_file: None,
-                        });
+                        out.background.push(call_ended(session, id, done, at));
                     } else {
                         call.completed = Some(done);
                     }
@@ -1279,27 +1232,31 @@ fn user_text(item: &Json) -> Option<String> {
     )
 }
 
+/// How a call whose output was already read ended, as an update of its result.
+fn call_ended(
+    session: SessionId,
+    call: &str,
+    done: ItemCompletion,
+    at: Option<crate::time::SourceTime>,
+) -> BackgroundUpdate {
+    let (result_at, result_at_evidence) = crate::time::parts(at);
+    BackgroundUpdate {
+        result_at,
+        result_at_evidence,
+        reported_duration_ms: done.duration_ms,
+        session,
+        task_id: call.to_owned(),
+        call_id: Some(call.to_owned()),
+        outcome: done.outcome,
+        output_file: None,
+    }
+}
+
 fn unquote(v: &Json) -> String {
     match v {
         Json::String(s) => s.clone(),
         other => other.to_string(),
     }
-}
-
-/// `CollabAgentToolCall` as `collab_agent_tool_call`.
-fn snake(name: &str) -> String {
-    let mut out = String::new();
-    for (i, c) in name.chars().enumerate() {
-        if c.is_ascii_uppercase() {
-            if i > 0 {
-                out.push('_');
-            }
-            out.push(c.to_ascii_lowercase());
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1380,7 +1337,7 @@ impl Parser for Rollout {
         }
         parser_state.current = Some((record.offset, record.offset + record.bytes.len() as u64));
         if record.offset == 0 {
-            parser_state.usage.start(0, false);
+            parser_state.usage.start();
         }
         parser_state.copied_session = Self::copied(parser_state, rec.ordinal)
             .then(|| parser_state.copied_from.as_deref().and_then(session_id))

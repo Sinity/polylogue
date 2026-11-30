@@ -20,5 +20,13 @@
       "kind": "antigravity_summary",
       "at": "2026-03-05T04:21:34Z"
     }
-  ]
+  ],
+  "counts": {
+    "records": 1,
+    "used": {
+      "conversation_summaries": 1
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

@@ -39,7 +39,7 @@ pub(super) fn providers_where(
 /// A refusal with its stable code; the daemon's operation boundary maps
 /// the code to an HTTP status.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Refused(pub polylogue_model::Code);
+pub struct ChatActionRefusal(pub polylogue_model::Code);
 
 /// A request to draft or submit one turn in a chat web page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -89,10 +89,12 @@ pub struct Update {
 }
 
 /// An attachment's name must be a plain file name, so it cannot name a path.
-pub fn check_file_name(name: &str) -> Result<(), Refused> {
+pub fn check_file_name(name: &str) -> Result<(), ChatActionRefusal> {
     let basename = Path::new(name).file_name().is_some_and(|n| n == name);
     if !basename || name.chars().any(char::is_control) {
-        return Err(Refused(polylogue_model::Code::AttachmentNameNotABasename));
+        return Err(ChatActionRefusal(
+            polylogue_model::Code::AttachmentNameNotABasename,
+        ));
     }
     Ok(())
 }
@@ -106,26 +108,28 @@ pub fn new_action(
     req: &ChatRequest,
     files: Vec<ChatAttachment>,
     held: bool,
-) -> Result<NewChatAction, Refused> {
+) -> Result<NewChatAction, ChatActionRefusal> {
     if !providers().any(|p| p == req.provider) {
-        return Err(Refused(polylogue_model::Code::UnsupportedProvider));
+        return Err(ChatActionRefusal(
+            polylogue_model::Code::UnsupportedProvider,
+        ));
     }
     if req.text.trim().is_empty() {
-        return Err(Refused(polylogue_model::Code::EmptyText));
+        return Err(ChatActionRefusal(polylogue_model::Code::EmptyText));
     }
     if req.effort.is_some() && req.model.as_deref().is_none_or(|m| m.trim().is_empty()) {
-        return Err(Refused(polylogue_model::Code::ModelRequired));
+        return Err(ChatActionRefusal(polylogue_model::Code::ModelRequired));
     }
     for file in &files {
         check_file_name(&file.name)?;
     }
-    let request =
-        serde_json::to_value(req).map_err(|_| Refused(polylogue_model::Code::InvalidAction))?;
+    let request = serde_json::to_value(req)
+        .map_err(|_| ChatActionRefusal(polylogue_model::Code::InvalidAction))?;
     let mut hashed = request.clone();
     hashed["files"] = json!(files.iter().map(|f| f.blob.to_string()).collect::<Vec<_>>());
     let request_hash = BlobHash(
         *canonical_json::canonical_hash("polylogue-browser-action", &hashed)
-            .map_err(|_| Refused(polylogue_model::Code::InvalidAction))?
+            .map_err(|_| ChatActionRefusal(polylogue_model::Code::InvalidAction))?
             .as_bytes(),
     );
     Ok(NewChatAction {

@@ -32,7 +32,7 @@ fn a_refused_import_commits_no_source_rows_and_keeps_its_put_blob() {
         let hash = hashed_blobs::Hash::of(original.as_bytes());
         {
             let (mut engine, _lock) = engine(&home, 64);
-            let conn = rusqlite::Connection::open(home.root.join("archive.db")).unwrap();
+            let conn = rusqlite::Connection::open(home.root.join("archive/inputs.db")).unwrap();
             conn.execute_batch("CREATE TRIGGER reject_first_import BEFORE INSERT ON input BEGIN SELECT RAISE(ABORT,'synthetic first write refusal'); END;").unwrap();
             let rejected = engine
                 .import_with_options(
@@ -45,16 +45,16 @@ fn a_refused_import_commits_no_source_rows_and_keeps_its_put_blob() {
                 .unwrap();
             assert!(!rejected.pass.errors.is_empty());
             assert_catalogued(&engine, &hash, true);
-            assert_eq!(home.count("SELECT count(*) AS n FROM a.blob"), 1);
+            assert_eq!(home.count("SELECT count(*) AS n FROM inputs.blob"), 1);
             for table in ["input", "revision", "extent", "observation"] {
                 assert_eq!(
-                    home.count(&format!("SELECT count(*) AS n FROM a.{table}")),
+                    home.count(&format!("SELECT count(*) AS n FROM inputs.{table}")),
                     0,
                     "{table}"
                 );
             }
         }
-        rusqlite::Connection::open(home.root.join("archive.db"))
+        rusqlite::Connection::open(home.root.join("archive/inputs.db"))
             .unwrap()
             .execute_batch("DROP TRIGGER reject_first_import")
             .unwrap();
@@ -93,7 +93,7 @@ fn equal_small_bytes_share_one_segment_extent_across_inputs() {
     let (mut engine, _lock) = engine(&home, 1024);
     assert!(engine.run_pass().unwrap().errors.is_empty());
     let extent = engine.blobs.extent(&hash).unwrap();
-    let segment = home.root.join(&extent.segment);
+    let segment = home.root.join("archive").join(&extent.segment);
     let before = std::fs::metadata(&segment).unwrap().len();
     let report = engine
         .import_with_options(
@@ -107,7 +107,7 @@ fn equal_small_bytes_share_one_segment_extent_across_inputs() {
     assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
     assert_eq!(engine.blobs.extent(&hash).unwrap(), extent);
     assert_eq!(std::fs::metadata(segment).unwrap().len(), before);
-    assert_eq!(home.count("SELECT count(*) AS n FROM a.blob"), 1);
-    assert_eq!(home.count("SELECT count(*) AS n FROM a.extent"), 2);
+    assert_eq!(home.count("SELECT count(*) AS n FROM inputs.blob"), 1);
+    assert_eq!(home.count("SELECT count(*) AS n FROM inputs.extent"), 2);
     assert_eq!(home.texts("small-session"), ["synthetic shared content"]);
 }

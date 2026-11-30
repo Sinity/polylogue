@@ -114,7 +114,7 @@ function pagePort(answer) {
   return extension;
 }
 
-export function fakeChrome({ operations = {}, pages = {}, tabs = [], installed = true } = {}) {
+export function fakeChrome({ operations = {}, pages = {}, tabs = [], installed = true, disconnectWith = null } = {}) {
   const calls = [];
   const created = [];
   const scripts = [];
@@ -136,6 +136,17 @@ export function fakeChrome({ operations = {}, pages = {}, tabs = [], installed =
       }),
       connectNative: () => {
         if (!installed) throw new Error("Specified native messaging host not found.");
+        if (disconnectWith) {
+          // As Chrome does: the port opens, then disconnects with lastError set.
+          const [port] = portPair("native");
+          port.postMessage = () => {};
+          queueMicrotask(() => {
+            chrome.runtime.lastError = { message: disconnectWith };
+            port.onDisconnect.fire();
+            chrome.runtime.lastError = undefined;
+          });
+          return port;
+        }
         return hostPort(operations, calls);
       },
       // Resolves with the first response a listener sends, as Chrome does.

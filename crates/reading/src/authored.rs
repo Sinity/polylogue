@@ -3,28 +3,25 @@ use crate::Error;
 use polylogue_model::{
     Reference, RevisionReference,
     bundle::Record,
-    read::{AuthoredCoverage, AuthoredSelection, LayoutFacts},
+    read::{AuthoredSelection, LayoutFacts},
 };
 use polylogue_store::{
     Reader,
     read::authored_read::{AuthoredRead, AuthoredReadIssue},
 };
 
-type Visit<'a> = dyn FnMut(Record, LayoutFacts) -> Result<bool, Error> + 'a;
+type VisitRecord<'a> = dyn FnMut(Record, LayoutFacts) -> Result<bool, Error> + 'a;
 
 pub(super) fn reference(
     reader: &Reader<'_>,
     reference: &Reference,
-    visit: &mut Visit<'_>,
+    visit: &mut VisitRecord<'_>,
 ) -> Result<bool, Error> {
     match reader.authored_record(reference)? {
         Some(AuthoredRead::Local { selected, record }) => visit(
             Record::Authored(record),
             LayoutFacts {
-                authored: Some(AuthoredSelection {
-                    selected,
-                    coverage: AuthoredCoverage::WholeRequest,
-                }),
+                authored: Some(AuthoredSelection { selected }),
                 ..Default::default()
             },
         ),
@@ -44,7 +41,7 @@ pub(super) fn reference(
 fn direct_annotation(
     reader: &Reader<'_>,
     revision: &RevisionReference,
-    visit: &mut Visit<'_>,
+    visit: &mut VisitRecord<'_>,
 ) -> Result<bool, Error> {
     let row = reader
         .annotation(revision)?

@@ -107,14 +107,14 @@ pub(crate) fn membership(
                 .as_ref()
                 .map(|id| format!(" AND n.id={}", bind(id.clone())))
                 .unwrap_or_default();
-            format!("SELECT n.rowid AS pk FROM source_annotation n WHERE n.root={root}{exact}")
+            format!("SELECT n.rowid AS pk FROM authored.annotation n WHERE n.root={root}{exact}")
         }
         Unit::Deliveries => {
             let Reference::Delivery(id) = reference else {
                 return None;
             };
             format!(
-                "SELECT rowid AS pk FROM source_delivery WHERE id={}",
+                "SELECT rowid AS pk FROM authored.delivery WHERE id={}",
                 bind(id.clone())
             )
         }
@@ -126,7 +126,7 @@ pub(crate) fn membership(
 /// rather than only the session selected for the deduplicated shown message.
 pub(crate) fn message_sessions(message: &str) -> (&'static str, &str) {
     (
-        "SELECT DISTINCT session.id FROM message_parse source JOIN session_stated stated ON stated.stated_id=source.session_id JOIN session ON session.pk=stated.session_pk WHERE source.message_id=?1 ORDER BY session.id",
+        "SELECT DISTINCT session.id FROM message_parse source JOIN session_name stated ON stated.stated_id=source.session_id JOIN session ON session.pk=stated.session_pk WHERE source.message_id=?1 ORDER BY session.id",
         message,
     )
 }

@@ -1,13 +1,12 @@
-//! Completeness is read from the index snapshot of the read: every chain's
-//! status as the model judges it, the derivation marks, search's pending
-//! entries (the applied stream position of primary mode is not applicable
-//! here).
+//! What a reply is missing, read from the index snapshot of the read:
+//! every chain's status as the model judges it, sessions pending their
+//! details and texts pending search.
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::{OnceLock, RwLock, TryLockError, Weak};
 
-use super::behind_index::ChainCount;
+use super::pending_chains::ChainCount;
 
 pub(crate) fn parsing_commit(conn: &Connection) -> Result<i64> {
     conn.scalar(
@@ -18,8 +17,8 @@ pub(crate) fn parsing_commit(conn: &Connection) -> Result<i64> {
 
 #[derive(PartialEq, Eq)]
 pub(super) struct ParsingPosition {
-    index_instance: String,
-    commit: i64,
+    pub(super) index_instance: String,
+    pub(super) commit: i64,
 }
 
 #[derive(PartialEq, Eq)]
@@ -31,7 +30,7 @@ struct CensusPosition {
 struct CensusKey {
     scope: scope::ReadScopeToken,
     position: CensusPosition,
-    contracts: Vec<ReadingContract>,
+    contracts: Vec<ParserContract>,
 }
 
 impl CensusKey {
@@ -39,7 +38,7 @@ impl CensusKey {
         &self,
         scope: &scope::ReadScopeToken,
         position: &CensusPosition,
-        contracts: &[ReadingContract],
+        contracts: &[ParserContract],
     ) -> bool {
         self.scope.same(scope)
             && &self.position == position
@@ -290,7 +289,7 @@ impl CensusCache {
         &self,
         scope: &scope::ReadScopeToken,
         position: &CensusPosition,
-        contracts: &[ReadingContract],
+        contracts: &[ParserContract],
     ) -> Option<Arc<ChainCensus>> {
         let state = match self.state.try_read() {
             Ok(state) => state,
@@ -306,7 +305,7 @@ impl CensusCacheState {
         &self,
         scope: &scope::ReadScopeToken,
         position: &CensusPosition,
-        contracts: &[ReadingContract],
+        contracts: &[ParserContract],
     ) -> Option<Arc<ChainCensus>> {
         self.latest.as_ref().and_then(|latest| {
             latest
@@ -437,7 +436,7 @@ impl MeasuringCensus<'_> {
 /// Supplied by the origin registry, never inferred from a stored cursor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ReadingContract {
+pub enum ParserContract {
     Expected {
         origin: String,
         version: String,
@@ -450,7 +449,7 @@ pub enum ReadingContract {
         origin: String,
     },
 }
-impl ReadingContract {
+impl ParserContract {
     pub fn origin(&self) -> &str {
         match self {
             Self::Expected { origin, .. } | Self::Kept { origin } | Self::RawOnly { origin } => {
@@ -460,14 +459,183 @@ impl ReadingContract {
     }
 }
 
-use polylogue_model::freshness::{
-    CompletenessDimension, CompletenessReason, CountedReason, ReadCompleteness,
-};
+use polylogue_model::missing::{Missing, MissingKind};
+
+/// Texts or sessions counted before a reply stops counting and says "more
+/// than"; the bound keeps the count's cost fixed.
+pub const COUNT_BOUND: u64 = 10_000;
+
+polylogue_model::stored_names! {
+    /// What happened to a stored file, as status counts it (index table
+    /// `file_census`, column `state`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum FileState {
+        /// Read into sessions.
+        Read => "read",
+        /// Stored, never read; being read now.
+        NotRead => "not_read",
+        /// Being read again by an updated reader.
+        ReadAgain => "read_again",
+        /// Grew; the new part is not read yet.
+        NewLines => "new_lines",
+        /// A newer copy of the same file begins with all of it.
+        Repeated => "repeated",
+        /// A record is still being written past the last whole one.
+        Growing => "growing",
+        /// A side file a tool writes beside its sessions, stored as it is.
+        Side => "side",
+        /// Of a tool Polylogue has no reader for yet.
+        NoReader => "no_reader",
+        /// Its content does not match its origin's format.
+        Refused => "refused",
+        /// Its reader failed on it.
+        Failed => "failed",
+        /// Of an origin this version does not know.
+        UnknownOrigin => "unknown_origin",
+    }
+}
+
+impl FileState {
+    /// The missing work it stands for, if waiting ends it.
+    pub fn missing(self) -> Option<MissingKind> {
+        match self {
+            Self::NotRead => Some(MissingKind::FilesNotRead),
+            Self::ReadAgain => Some(MissingKind::FilesReadAgain),
+            Self::NewLines => Some(MissingKind::NewLinesNotRead),
+            _ => None,
+        }
+    }
+}
+
+/// How many stored files of one origin are in one state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FileCount {
+    pub origin: String,
+    pub state: FileState,
+    pub count: u64,
+    /// Their stored bytes; for files that grew, the part not read yet.
+    /// Zero when not measured (counts stored before a restart).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bytes: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// The file counts of a census, and whether they are from before the
+/// restart (read back from `file_census`) because this run has not counted
+/// yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FileCounts {
+    pub counts: Vec<FileCount>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_previous_run: bool,
+}
+
+impl FileCounts {
+    /// The files waiting ends: not read, read again, new lines, per origin.
+    pub fn missing(&self) -> Vec<Missing> {
+        self.counts
+            .iter()
+            .filter(|count| count.count > 0)
+            .filter_map(|count| {
+                Some(Missing::files(
+                    count.state.missing()?,
+                    &count.origin,
+                    count.count,
+                ))
+            })
+            .collect()
+    }
+
+    pub fn total(&self, state: FileState) -> u64 {
+        self.counts
+            .iter()
+            .filter(|count| count.state == state)
+            .map(|count| count.count)
+            .sum()
+    }
+}
+
+/// The census judged against the origin table: each chain's state by origin.
+fn judge(census: &ChainCensus, contracts: &[ParserContract]) -> FileCounts {
+    use polylogue_model::chain::ChainStatusName as Status;
+    let declared: BTreeMap<&str, &ParserContract> = contracts
+        .iter()
+        .map(|contract| (contract.origin(), contract))
+        .collect();
+    let mut counts: BTreeMap<(String, FileState), (u64, u64)> = BTreeMap::new();
+    let mut add = |origin: &str, state, (n, bytes): (u64, u64)| {
+        let entry = counts.entry((origin.to_owned(), state)).or_default();
+        entry.0 += n;
+        entry.1 += bytes;
+    };
+    for ((origin, status), n) in &census.chains {
+        let n = (
+            *n,
+            census
+                .bytes
+                .get(&(origin.clone(), *status))
+                .copied()
+                .unwrap_or(0),
+        );
+        match declared.get(origin.as_str()).copied() {
+            None => add(origin, FileState::UnknownOrigin, n),
+            Some(ParserContract::Kept { .. }) => add(origin, FileState::Side, n),
+            Some(ParserContract::RawOnly { origin: name }) => add(
+                origin,
+                if polylogue_model::missing::is_side_file_origin(name) {
+                    FileState::Side
+                } else {
+                    FileState::NoReader
+                },
+                n,
+            ),
+            Some(ParserContract::Expected { .. }) => match status {
+                Status::Done => add(origin, FileState::Read, n),
+                Status::Waiting => add(origin, FileState::Growing, n),
+                Status::Repeated => add(origin, FileState::Repeated, n),
+                Status::NoParser => add(origin, FileState::NoReader, n),
+                Status::Refused => add(origin, FileState::Refused, n),
+                Status::Failed => add(origin, FileState::Failed, n),
+                Status::Parsing => {
+                    for (kind, n) in census.pending.get(origin).into_iter().flatten() {
+                        let state = match kind {
+                            MissingKind::FilesReadAgain => FileState::ReadAgain,
+                            MissingKind::NewLinesNotRead => FileState::NewLines,
+                            _ => FileState::NotRead,
+                        };
+                        let bytes = census
+                            .pending_bytes
+                            .get(origin)
+                            .and_then(|sums| sums.get(kind))
+                            .copied()
+                            .unwrap_or(0);
+                        add(origin, state, (*n, bytes));
+                    }
+                }
+            },
+        }
+    }
+    FileCounts {
+        counts: counts
+            .into_iter()
+            .map(|((origin, state), (count, bytes))| FileCount {
+                origin,
+                state,
+                count,
+                bytes,
+            })
+            .collect(),
+        from_previous_run: false,
+    }
+}
 
 impl Reader<'_> {
     fn input_coverage(
         &self,
-        contracts: &[ReadingContract],
+        contracts: &[ParserContract],
         selected: Option<&[String]>,
         mut count: impl FnMut(ChainCount, &str),
     ) -> Result<HashMap<String, InputCoverage>> {
@@ -517,8 +685,8 @@ impl Reader<'_> {
         Ok(CensusPosition {
             parsing: self.parsing_position()?,
             capture: self.conn()?.scalar(
-                "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM source_meta
-                                  WHERE key='capture_position'), 0)",
+                "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM inputs.meta
+                                  WHERE key='capture_commit'), 0)",
                 [],
             )?,
         })
@@ -527,13 +695,8 @@ impl Reader<'_> {
     /// Exact parsing coverage for the capture and parser state in this read.
     pub(crate) fn chain_census_at_position(
         &self,
-        contracts: &[ReadingContract],
+        contracts: &[ParserContract],
     ) -> Result<std::sync::Arc<ChainCensus>> {
-        // The private build loader imports tables in bulk. Its partial
-        // readings have no incremental parsing position to reuse.
-        if self.pool.reads_build() {
-            return self.chain_census(contracts).map(Arc::new);
-        }
         let position = self.census_position()?;
         let cache = &self.pool.census;
         loop {
@@ -588,143 +751,126 @@ impl Reader<'_> {
         }
     }
 
-    pub fn completeness(&self, contracts: &[ReadingContract]) -> Result<ReadCompleteness> {
-        self.read_completeness(contracts, true)
+    /// What a reply is missing, from a census of this read's snapshot,
+    /// measured now when no reader has measured it yet.
+    pub fn missing(&self, contracts: &[ParserContract]) -> Result<Vec<Missing>> {
+        self.read_missing(contracts, true)
     }
 
-    /// Reports parsing counts only when another read has already measured
-    /// this snapshot's capture and parsing state.
-    pub fn completeness_during_catch_up(
-        &self,
-        contracts: &[ReadingContract],
-    ) -> Result<ReadCompleteness> {
-        self.read_completeness(contracts, false)
+    /// [`Self::missing`] without measuring: when no census of this snapshot
+    /// is measured yet, the counts stored by the last census (before a
+    /// restart too) stand in, with a note saying so.
+    pub fn missing_during_catch_up(&self, contracts: &[ParserContract]) -> Result<Vec<Missing>> {
+        self.read_missing(contracts, false)
     }
 
-    fn read_completeness(
-        &self,
-        contracts: &[ReadingContract],
-        count: bool,
-    ) -> Result<ReadCompleteness> {
+    /// Every stored file's state by origin, measured now: what status
+    /// counts and what the writer stores in `file_census`.
+    pub fn file_counts(&self, contracts: &[ParserContract]) -> Result<FileCounts> {
+        check_contracts(contracts)?;
+        let census = self.chain_census_at_position(contracts)?;
+        Ok(judge(&census, contracts))
+    }
+
+    fn read_missing(&self, contracts: &[ParserContract], count: bool) -> Result<Vec<Missing>> {
+        check_contracts(contracts)?;
         let token = self.scope_token();
         let conn = self.conn()?;
-        let mut declared = BTreeMap::new();
-        for contract in contracts {
-            if contract.origin().is_empty()
-                || declared.insert(contract.origin(), contract).is_some()
-            {
-                return Err(StoreError::internal(
-                    "reading contracts need unique nonempty origins",
-                ));
-            }
-            if let ReadingContract::Expected { version, .. } = contract
-                && version.is_empty()
-            {
-                return Err(StoreError::internal(
-                    "an expected reading needs its declared version",
-                ));
-            }
-        }
-        // Every chain judged by the model's `status`, from its state and the
-        // archive's facts; reuse the counts across unrelated writes.
         let census = if count {
             Some(self.chain_census_at_position(contracts)?)
-        } else if !self.pool.reads_build() {
+        } else {
             self.pool
                 .census
                 .cached(&self.scope, &self.census_position()?, contracts)
-        } else {
-            None
         };
-        // Chains by why they are behind and by origin; and those whose
-        // parse failed or was refused, which waiting does not end and which
-        // therefore leave parsing complete.
-        let mut missing: BTreeMap<(CompletenessReason, &str), u64> = BTreeMap::new();
-        let mut stopped: BTreeMap<(CompletenessReason, &str), u64> = BTreeMap::new();
-        let mut unknown = false;
-        let mut kept_chains = 0_u64;
-        let mut raw_only_chains = 0_u64;
-        if let Some(census) = &census {
-            for ((origin, status), n) in &census.chains {
-                use polylogue_model::chain::ChainStatusName as Status;
-                let n = *n;
-                let add = |into: &mut BTreeMap<_, u64>, reason, n| {
-                    *into.entry((reason, origin.as_str())).or_default() += n;
-                };
-                match declared.get(origin.as_str()).copied() {
-                    None => {
-                        unknown = true;
-                        add(&mut missing, CompletenessReason::MissingDeclaration, n);
-                    }
-                    Some(ReadingContract::Kept { .. }) => kept_chains += n,
-                    // Bytes kept with no parser are as far as they can be: they
-                    // are counted, and leave the index complete.
-                    Some(ReadingContract::RawOnly { .. }) => raw_only_chains += n,
-                    Some(ReadingContract::Expected { .. }) => match status {
-                        Status::Done | Status::Waiting | Status::Repeated => {}
-                        Status::NoParser => raw_only_chains += n,
-                        Status::Refused => add(&mut stopped, CompletenessReason::Refused, n),
-                        Status::Failed => add(&mut stopped, CompletenessReason::ParseFailed, n),
-                        Status::Parsing => {
-                            for (reason, n) in census.behind.get(origin).into_iter().flatten() {
-                                add(&mut missing, *reason, *n);
-                            }
-                        }
-                    },
-                }
-            }
+        let files = match &census {
+            Some(census) => judge(census, contracts),
+            None => self.stored_file_counts()?,
+        };
+        let mut missing = files.missing();
+        if files.from_previous_run {
+            missing.push(Missing::new(MissingKind::CountFromPreviousRun));
         }
-        let counted = |reasons: BTreeMap<(CompletenessReason, &str), u64>| -> Vec<CountedReason> {
-            reasons
-                .into_iter()
-                .map(|((reason, origin), n)| CountedReason::inputs(reason, origin, n))
-                .collect()
-        };
-        let parsing = if census.is_none() {
-            CompletenessDimension::Unknown(vec![CountedReason::new(
-                CompletenessReason::ParsingCoveragePending,
-            )])
-        } else if missing.is_empty() {
-            CompletenessDimension::Complete
-        } else if unknown {
-            CompletenessDimension::Unknown(counted(missing))
-        } else {
-            CompletenessDimension::Incomplete(counted(missing))
-        };
-        // The marks the derive step works from, and the versions it last
-        // derived at; read in constant time.
-        let derivation = if crate::summary::caught_up(conn)? {
-            CompletenessDimension::Complete
-        } else {
-            CompletenessDimension::Incomplete(vec![CountedReason::new(
-                CompletenessReason::DerivationBehind,
-            )])
-        };
-        let mut search_missing = Vec::new();
-        if self.pool.reads_build() {
-            search_missing.push(CountedReason::new(CompletenessReason::IndexBuilding));
+        // Bounded counts: this runs for every reply.
+        let (sessions, more) = bounded(conn, "SELECT 1 FROM main.summary_pending")?;
+        if sessions > 0 {
+            missing.push(Missing::counted(
+                MissingKind::SessionDetails,
+                sessions,
+                more,
+            ));
         }
-        // Only whether texts wait: counting them is status's, which bounds
-        // its scan; this runs for every reply.
-        if conn.exists("SELECT EXISTS(SELECT 1 FROM search_pending)", [])? {
-            search_missing.push(CountedReason::new(CompletenessReason::SearchPending));
+        let (texts, more) = bounded(conn, "SELECT 1 FROM main.search_pending")?;
+        if texts > 0 {
+            missing.push(Missing::counted(MissingKind::SearchText, texts, more));
         }
-        let search = if search_missing.is_empty() {
-            CompletenessDimension::Complete
-        } else {
-            CompletenessDimension::Incomplete(search_missing)
-        };
         token.check()?;
-        Ok(ReadCompleteness {
-            parsing,
-            derivation,
-            search,
-            confirmed_stream: CompletenessDimension::NotApplicable,
-            kept_chains: census.as_ref().map(|_| kept_chains),
-            raw_only_chains: census.as_ref().map(|_| raw_only_chains),
-            failed_parses: counted(stopped),
+        Ok(missing)
+    }
+
+    /// The counts the last census stored (index table `file_census`),
+    /// marked as from before this run's count.
+    pub fn stored_file_counts(&self) -> Result<FileCounts> {
+        let conn = self.conn()?;
+        let mut statement = conn.prepare_cached(
+            "SELECT origin, state, sum(count) FROM main.file_census GROUP BY origin, state",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut counts = Vec::new();
+        for row in rows {
+            let (origin, state, count) = row?;
+            let Some(state) = FileState::from_name(&state) else {
+                return Err(StoreError::stored_data(format!(
+                    "file_census holds an unknown state {state:?}"
+                )));
+            };
+            counts.push(FileCount {
+                origin,
+                state,
+                count: u64::try_from(count).unwrap_or(0),
+                bytes: 0,
+            });
+        }
+        Ok(FileCounts {
+            from_previous_run: !counts.is_empty(),
+            counts,
         })
     }
+}
+
+/// The rows of `sql` counted up to [`COUNT_BOUND`], and whether it stopped there.
+fn bounded(conn: &Connection, sql: &str) -> Result<(u64, bool)> {
+    let n: i64 = conn.scalar(
+        &format!("SELECT count(*) FROM ({sql} LIMIT {})", COUNT_BOUND + 1),
+        [],
+    )?;
+    let n = u64::try_from(n).unwrap_or(0);
+    Ok((n.min(COUNT_BOUND), n > COUNT_BOUND))
+}
+
+fn check_contracts(contracts: &[ParserContract]) -> Result<()> {
+    let mut declared = BTreeSet::new();
+    for contract in contracts {
+        if contract.origin().is_empty() || !declared.insert(contract.origin()) {
+            return Err(StoreError::internal(
+                "parser contract need unique nonempty origins",
+            ));
+        }
+        if let ParserContract::Expected { version, .. } = contract
+            && version.is_empty()
+        {
+            return Err(StoreError::internal(
+                "an expected reading needs its declared version",
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

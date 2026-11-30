@@ -9,7 +9,7 @@
 //! type, so a row without an operation does not compile and nothing joins
 //! two tables by name.
 use super::Failure;
-use super::output::{Collected, Output};
+use super::output::{CollectedReply, Output};
 use super::service::Daemon;
 use crate::commands::{Command, ToolAccess};
 use crate::operation::Caller;
@@ -19,7 +19,7 @@ use command_surface::{
 };
 use polylogue_model::authorship::Channel;
 use polylogue_reading::operation::{Context, Invocation};
-pub(crate) use polylogue_store::Lane;
+pub(crate) use polylogue_store::ConnectionClass;
 use polylogue_store::read::limit::ReadLimit;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -64,12 +64,12 @@ pub(crate) struct Policy {
     pub access: ToolAccess,
     /// Refused while writes are blocked; over HTTP only by POST.
     pub changes_archive: bool,
-    pub bound: Bound,
-    /// A read's reply must remain in the index generation it started in.
+    pub bound: ReadTimeLimit,
+    /// A read's reply must remain in the index instance it started in.
     pub pin_scope: bool,
     /// Which readers it may take.
-    pub lane: Lane,
-    pub late: Late,
+    pub lane: ConnectionClass,
+    pub late: DeadlineAnswer,
     /// Continues a page from the request's cursor.
     pub pages: bool,
     /// Prepares context within the request's token budget.
@@ -78,12 +78,11 @@ pub(crate) struct Policy {
 
 /// How long a request's reads may run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Bound {
-    /// A read: the caller's deadline, else its class's, else 30 s.
+pub(crate) enum ReadTimeLimit {
+    /// The caller's deadline, else its class's, else 30 s. A request that
+    /// also changes the archive meets it until its write is handed to the
+    /// writer; the write then answers with its committed result.
     Whole,
-    /// Reads, then hands a write to the writer: the same deadline, until the
-    /// hand-over; the write then answers with its committed result.
-    UntilHandOver,
     /// Only a deadline the caller names: a stream, idle-priority work.
     CallerOnly,
     /// A write: no deadline; it answers with its committed result.
@@ -92,7 +91,7 @@ pub(crate) enum Bound {
 
 /// What a request whose limit runs out answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Late {
+pub(crate) enum DeadlineAnswer {
     /// A deadline refusal naming the stage that ran out.
     Refuse,
     /// Its empty answer, within the optional advisory's cap.
@@ -104,10 +103,10 @@ impl Policy {
     pub(crate) const READ: Policy = Policy {
         access: ToolAccess::Read,
         changes_archive: false,
-        bound: Bound::Whole,
+        bound: ReadTimeLimit::Whole,
         pin_scope: true,
-        lane: Lane::Ordinary,
-        late: Late::Refuse,
+        lane: ConnectionClass::Ordinary,
+        late: DeadlineAnswer::Refuse,
         pages: false,
         budgeted: false,
     };
@@ -117,7 +116,7 @@ impl Policy {
         Policy {
             access,
             changes_archive: true,
-            bound: Bound::None,
+            bound: ReadTimeLimit::None,
             ..Self::READ
         }
     }
@@ -141,7 +140,7 @@ pub(crate) struct Call<'a> {
     pub budget: TokenBudget,
     /// The request's one read limit.
     pub limit: &'a ReadLimit,
-    pub lane: Lane,
+    pub lane: ConnectionClass,
     /// The archive position a preceding write needs the next reader to see.
     pub after_write: Option<polylogue_store::archive::writer::Position>,
     /// Where the request's events go; its final answer is the return value.
@@ -165,21 +164,20 @@ impl Call<'_> {
         let limit = ReadLimit::current()
             .unwrap_or_else(|| ReadLimit::without_deadline(self.limit.cancellation.clone()));
         Ok(match self.after_write {
-            Some(position) => reads.checkout_after(
-                super::service::writer(self.daemon)?,
-                position,
-                self.lane,
-                &limit,
-            )?,
+            Some(position) => {
+                reads.checkout_after(&self.daemon.writes, position, self.lane, &limit)?
+            }
             None => reads.checkout(self.lane, &limit)?,
         })
     }
 
-    /// Ends the read phase before a write is handed to the writer: a read
-    /// phase that has run out refuses the hand-over; after it, the write
-    /// answers with its committed result however long that takes.
-    pub fn hand_over(&self, stage: &'static str) -> Result<(), Failure> {
-        hand_over(stage)
+    /// Runs `wait`, which holds no reader, without counting as foreground
+    /// work, so idle-priority work (verification, schema inference) runs
+    /// while a quiet follow waits for its next commit.
+    pub fn waiting<T>(&self, wait: impl FnOnce() -> T) -> T {
+        let _aside =
+            (self.lane != ConnectionClass::Background).then(|| self.daemon.idle_gate.set_aside());
+        wait()
     }
 
     /// Records the query this request runs, for a deadline refusal to narrow.
@@ -190,12 +188,6 @@ impl Call<'_> {
     /// The request's events as a writer of server-sent-event frames.
     pub fn events(&self) -> EventWriter<'_> {
         EventWriter(self.output)
-    }
-
-    /// The prepared-context sender a request from this caller is recorded
-    /// under; none for the command line and HTTP.
-    pub fn sender(&self) -> Option<polylogue_model::DeliverySender> {
-        self.caller.sender()
     }
 
     /// A directory the caller named, made absolute against its working
@@ -217,10 +209,17 @@ impl Call<'_> {
     pub fn path(&self, path: &std::path::Path, what: &str) -> Result<std::path::PathBuf, Failure> {
         resolve_path(self.caller.cwd.as_deref(), path, what)
     }
+}
 
-    /// The same call; its fields are all borrowed.
-    pub(crate) fn copy(&self) -> Self {
-        Self { ..*self }
+impl<'a> Call<'a> {
+    /// A line step's call, with a request ID of its own. The line's cursor
+    /// belongs to its listing, so a step starts without it.
+    pub(crate) fn for_step(&self, request_id: &'a str) -> Self {
+        Self {
+            request_id,
+            cursor: None,
+            ..*self
+        }
     }
 }
 
@@ -239,7 +238,7 @@ pub(crate) fn hand_over(stage: &'static str) -> Result<(), Failure> {
 
 /// A path a caller named, made absolute against its working directory; a
 /// caller without one (HTTP) names an absolute path.
-pub(crate) fn resolve_path(
+fn resolve_path(
     cwd: Option<&std::path::Path>,
     path: &std::path::Path,
     what: &str,
@@ -305,19 +304,19 @@ pub(crate) trait Row: Sync {
     /// The answer, and the failure its reply carries inside it.
     fn respond(
         &self,
-        request: &Asked<'_>,
+        request: &AcceptedRequest<'_>,
         events: &dyn Events,
     ) -> (Answer<Value>, Option<command_surface::FailureKind>);
 }
 
-struct Handled<O>(PhantomData<fn() -> O>);
+struct OperationRow<O>(PhantomData<fn() -> O>);
 
 /// The row of operation `O`.
 pub(crate) const fn daemon<O: Operation>() -> &'static dyn Row {
-    &Handled::<O>(PhantomData)
+    &OperationRow::<O>(PhantomData)
 }
 
-impl<O: Operation> Row for Handled<O> {
+impl<O: Operation> Row for OperationRow<O> {
     fn operation(&self) -> TypeId {
         TypeId::of::<O>()
     }
@@ -360,7 +359,7 @@ impl<O: Operation> Row for Handled<O> {
 
     fn respond(
         &self,
-        request: &Asked<'_>,
+        request: &AcceptedRequest<'_>,
         events: &dyn Events,
     ) -> (Answer<Value>, Option<command_surface::FailureKind>) {
         let arguments = match decode::<O::Arguments>(&request.request.arguments) {
@@ -396,11 +395,8 @@ pub(crate) fn policy(
     arguments: &Value,
     channel: Channel,
 ) -> Result<Policy, Failure> {
-    if let Some(unbuilt) = crate::unbuilt::in_arguments(row.name, arguments) {
-        return Err(unbuilt.into());
-    }
     match row.run {
-        crate::commands::Run::Daemon(operation) => operation.policy(arguments, channel),
+        crate::commands::CommandRunner::Daemon(operation) => operation.policy(arguments, channel),
         _ => Err(Failure::bad_request(format!(
             "{} runs in the calling process",
             row.name
@@ -409,7 +405,7 @@ pub(crate) fn policy(
 }
 
 /// A request accepted by its transport, before its operation decodes it.
-pub(crate) struct Asked<'a> {
+pub(crate) struct AcceptedRequest<'a> {
     daemon: &'a Daemon,
     row: &'static Command,
     request: &'a RunnableRequest,
@@ -430,7 +426,7 @@ pub(crate) fn answer(
                 output: RefCell::new(&mut *output),
                 written: Cell::new(false),
             };
-            let accepted = Asked {
+            let accepted = AcceptedRequest {
                 daemon,
                 row,
                 request,
@@ -471,14 +467,14 @@ fn accept<'d>(
     (
         &'static Command,
         &'static dyn Row,
-        super::service::Running<'d>,
+        super::service::RunningRequest<'d>,
     ),
     Failure,
 > {
     let running = daemon.requests.enter()?;
     let row = crate::commands::command(&request.operation)
         .ok_or_else(|| Failure::bad_request(format!("unknown operation {}", request.operation)))?;
-    let crate::commands::Run::Daemon(operation) = row.run else {
+    let crate::commands::CommandRunner::Daemon(operation) = row.run else {
         return Err(Failure::bad_request(format!(
             "{} runs in the calling process",
             row.name
@@ -509,9 +505,6 @@ fn check_envelope(row: &Command, request: &RunnableRequest) -> Result<(), Failur
     let Some(object) = request.arguments.as_object() else {
         return Err(Failure::bad_request("arguments must be an object"));
     };
-    if let Some(unbuilt) = crate::unbuilt::in_arguments(row.name, &request.arguments) {
-        return Err(unbuilt.into());
-    }
     if let Some(description) = declarations
         .descriptions()
         .iter()
@@ -539,7 +532,7 @@ fn check_envelope(row: &Command, request: &RunnableRequest) -> Result<(), Failur
 /// The row whose operation is `O`.
 pub(crate) fn row_of<O: Operation>() -> Option<&'static Command> {
     crate::commands::COMMANDS.iter().find(|row| {
-        matches!(row.run, crate::commands::Run::Daemon(operation) if operation.operation() == TypeId::of::<O>())
+        matches!(row.run, crate::commands::CommandRunner::Daemon(operation) if operation.operation() == TypeId::of::<O>())
     })
 }
 
@@ -567,13 +560,13 @@ pub(crate) fn ask<O: Operation>(
         Ok(running) => running,
         Err(failure) => return failure.answer(),
     };
-    let mut output = Collected::default();
+    let mut output = CollectedReply::default();
     let events = Transport {
         output: RefCell::new(&mut output),
         written: Cell::new(false),
     };
     let answer = respond::<O>(
-        &Asked {
+        &AcceptedRequest {
             daemon,
             row,
             request: &request,
@@ -591,11 +584,11 @@ pub(crate) fn ask<O: Operation>(
 /// The steps every request takes once decoded: its policy, its checks, its
 /// one read limit, then its operation on this thread under that limit.
 fn respond<O: Operation>(
-    accepted: &Asked<'_>,
+    accepted: &AcceptedRequest<'_>,
     arguments: O::Arguments,
     events: &dyn Events,
 ) -> Answer<O::Reply> {
-    let Asked {
+    let AcceptedRequest {
         daemon,
         row,
         request,
@@ -608,10 +601,7 @@ fn respond<O: Operation>(
     if let Err(failure) = refused_options(row, &policy, request) {
         return failure.answer();
     }
-    if policy.changes_archive && daemon.blocked() {
-        return daemon.write_refusal().answer();
-    }
-    let started = (policy.pages && policy.bound == Bound::Whole && !policy.changes_archive)
+    let started = (policy.pages && policy.bound == ReadTimeLimit::Whole && !policy.changes_archive)
         .then(std::time::Instant::now);
     let limit = limit(request.deadline, &policy, row.latency, caller);
     let scope = if policy.changes_archive || !policy.pin_scope {
@@ -625,7 +615,7 @@ fn respond<O: Operation>(
     // A read meets the caller's bound in its limit; a write meets it when
     // the writer is about to take it.
     let invocation = caller.invocation(daemon, request);
-    let guarded = Checked {
+    let guarded = ScopedEvents {
         inner: events,
         limit: limit.clone(),
         scope: scope.clone(),
@@ -645,12 +635,12 @@ fn respond<O: Operation>(
         output: &guarded,
         query: &query,
     };
-    let _foreground = (policy.lane != Lane::Background).then(|| daemon.foreground());
+    let _foreground = (policy.lane != ConnectionClass::Background).then(|| daemon.foreground());
     let _doing = polylogue_store::activity::doing_on("answering a request", row.name);
     let mut answer = within_limit(
         &limit,
-        policy.bound != Bound::None,
-        policy.late == Late::AnswerEmpty,
+        policy.bound != ReadTimeLimit::None,
+        policy.late == DeadlineAnswer::AnswerEmpty,
         row.name,
         &|| query.borrow().clone(),
         || {
@@ -667,7 +657,9 @@ fn respond<O: Operation>(
             Ok(()) => failure.answer(),
         };
     }
-    if let Outcome::Error(failure) = &mut answer.outcome {
+    if let Outcome::Error(failure) | Outcome::ErrorAfter { error: failure, .. } =
+        &mut answer.outcome
+    {
         // A cursor that no longer names its place suggests the same request
         // from the start, unless the operation named a better one.
         if failure.code.as_deref() == Some(polylogue_model::Code::StaleCursor.as_str())
@@ -683,7 +675,7 @@ fn respond<O: Operation>(
         // A read stopped by its deadline offers the same request without one.
         if failure.code.as_deref() == Some(polylogue_model::Code::DeadlineExceeded.as_str())
             && request.deadline != Deadline::None
-            && policy.late == Late::Refuse
+            && policy.late == DeadlineAnswer::Refuse
         {
             let mut lifted = request.clone();
             lifted.deadline = Deadline::None;
@@ -739,14 +731,14 @@ pub(crate) fn refused_options(
 }
 
 /// The events of one request, checked against its own limit and scope.
-struct Checked<'e> {
+struct ScopedEvents<'e> {
     inner: &'e dyn Events,
     limit: ReadLimit,
     scope: Option<polylogue_store::ReadScopeToken>,
     stopped: RefCell<Option<Failure>>,
 }
 
-impl Events for Checked<'_> {
+impl Events for ScopedEvents<'_> {
     fn write(&self, frames: &[u8]) -> std::io::Result<()> {
         let checked = self
             .limit
@@ -774,19 +766,19 @@ pub(crate) fn limit(
         return limit.clone();
     }
     let cancellation = caller.stop.child();
-    if policy.bound == Bound::None {
+    if policy.bound == ReadTimeLimit::None {
         return ReadLimit::without_deadline(cancellation);
     }
     let declared = crate::commands::deadlines().get(class);
     let duration = match (policy.bound, deadline) {
-        (Bound::CallerOnly, Deadline::Default) => None,
+        (ReadTimeLimit::CallerOnly, Deadline::Default) => None,
         (_, Deadline::Default) => {
             Some(declared.unwrap_or_else(super::execution::default_read_deadline))
         }
         (_, deadline) => deadline.duration(declared),
     };
     let now = std::time::Instant::now();
-    let cap = (policy.late == Late::AnswerEmpty).then(|| now + crate::advisory::BUDGET);
+    let cap = (policy.late == DeadlineAnswer::AnswerEmpty).then(|| now + crate::advisory::BUDGET);
     match [
         duration.and_then(|duration| now.checked_add(duration)),
         caller.outer_deadline,
@@ -835,13 +827,6 @@ pub(crate) fn within_limit<T>(
     })
 }
 
-/// A finished request's answer, kept for in-process callers.
-impl Collected {
-    pub(crate) fn take(self) -> (Vec<u8>, Option<Answer<Value>>) {
-        (self.events, self.answer)
-    }
-}
-
 /// Answers one request on the calling thread for an in-process caller that
 /// has only JSON: tests and the demo. Events are returned beside the answer.
 pub(crate) fn answer_collected(
@@ -849,12 +834,13 @@ pub(crate) fn answer_collected(
     request: &RunnableRequest,
     caller: &Caller,
 ) -> (Vec<u8>, Answer<Value>) {
-    let mut output = Collected::default();
+    let mut output = CollectedReply::default();
     answer(daemon, request, caller, &mut output);
-    let (events, answer) = output.take();
     (
-        events,
-        answer.unwrap_or_else(|| Failure::internal("the request ended without an answer").answer()),
+        output.events,
+        output
+            .answer
+            .unwrap_or_else(|| Failure::internal("the request ended without an answer").answer()),
     )
 }
 

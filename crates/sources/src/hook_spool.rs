@@ -34,18 +34,17 @@
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 1;
 
 parser_modules! {}
 
 use crate::document::{first_key, session_id};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
-use crate::lines::Record;
+use crate::lines::{NoState, Record};
 use crate::parse::{Output, Parse, Parser};
 use crate::{RecordOutcome, Records};
 use polylogue_model::{Event, Json};
-use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const ORIGIN: &str = "hook-spool";
@@ -82,15 +81,28 @@ fn is_spool_file(path: &Path) -> bool {
         .is_some_and(|e| e == "jsonl" || e == "ndjson")
 }
 
+/// The Python predecessor's one-event files (`pending/<date>/<id>.json`,
+/// `acknowledged/…`): one dated-file line, newline included, alone in a
+/// `.json` file. No live location holds them; import reads them with
+/// `--origin hook-spool`.
+fn is_one_event_file(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "json")
+}
+
 /// A spool line starts `{"event_type"` (per-session files), `{"event_id"`
-/// (dated files) or `{"at_ns"` (the hook command's files).
+/// (dated files and one-event files) or `{"at_ns"` (the hook command's
+/// files).
 pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
     let head = head.bytes;
-    is_spool_file(path) && matches!(first_key(head), Some("event_type" | "event_id" | "at_ns"))
+    match first_key(head) {
+        Some("event_type" | "at_ns") => is_spool_file(path),
+        Some("event_id") => is_spool_file(path) || is_one_event_file(path),
+        _ => false,
+    }
 }
 
 pub fn open(path: &Path) -> Option<Parse> {
-    is_spool_file(path).then(|| {
+    (is_spool_file(path) || is_one_event_file(path)).then(|| {
         Parse::Lines(Box::new(HookSpool {
             provider: provider_of(path),
         }))
@@ -131,10 +143,6 @@ pub struct HookSpool {
     provider: Option<String>,
 }
 
-/// Each line stands alone; nothing carries from one step to the next.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ParserState {}
-
 static FIELDS: Fields = Fields::new(
     "record",
     &[
@@ -150,6 +158,10 @@ static FIELDS: Fields = Fields::new(
         ("provider", Rule::Read(T::String)),
         ("session_id", Rule::Read(T::String)),
         ("git_identity", Rule::Kept("stated Git snapshot")),
+        (
+            "repo_state",
+            Rule::Kept("repository state a prompt or stop saw"),
+        ),
         (
             "terminal_identity",
             Rule::Kept("stated terminal adapter identity"),
@@ -186,8 +198,13 @@ fn route_prefix(route: Option<&str>) -> Option<&'static str> {
 }
 
 fn routed_kind(prefix: &str, event_type: &str) -> String {
+    format!("{prefix}{}", snake_case(event_type))
+}
+
+/// `PreToolUse` as `pre_tool_use`, `file-changed` as `file_changed`.
+pub(crate) fn snake_case(name: &str) -> String {
     let mut snake = String::new();
-    for c in event_type.chars() {
+    for c in name.chars() {
         if c.is_ascii_uppercase() {
             if !snake.is_empty() && !snake.ends_with('_') {
                 snake.push('_');
@@ -199,7 +216,7 @@ fn routed_kind(prefix: &str, event_type: &str) -> String {
             snake.push(c);
         }
     }
-    format!("{prefix}{snake}")
+    snake
 }
 
 /// The hook event a line records: `event_type` in the per-session and dated
@@ -212,7 +229,7 @@ fn event_type(value: &Json) -> Option<&str> {
 }
 
 impl Parser for HookSpool {
-    type ParserState = ParserState;
+    type ParserState = NoState;
 
     fn kind(&self, value: &Json) -> String {
         event_type(value).unwrap_or("?").to_owned()
@@ -220,7 +237,7 @@ impl Parser for HookSpool {
 
     fn parse_record(
         &self,
-        _carry: &mut ParserState,
+        _carry: &mut NoState,
         record: Record<'_>,
         value: &Json,
         out: &mut Output,
@@ -307,8 +324,6 @@ impl Parser for HookSpool {
         });
         RecordOutcome::Used
     }
-
-    fn flush(&self, _carry: &mut ParserState, _out: &mut Output) {}
 }
 
 #[cfg(test)]

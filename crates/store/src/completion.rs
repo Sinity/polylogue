@@ -7,17 +7,17 @@ use std::sync::{Arc, Mutex, mpsc};
 /// record its readers tell apart. It says which parts to read again, never
 /// which rows changed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Committed {
-    /// Inputs and what is parsed or derived from them: sessions, messages,
-    /// events, documents, coverage, vectors.
+pub struct CommittedParts {
+    /// Inputs (inputs.db) and what is parsed or derived from them: sessions,
+    /// messages, events, documents, coverage, vectors.
     pub content: bool,
-    /// Authored records: annotations (notes, tags, rules, saved queries,
-    /// settings) and the other user writes.
+    /// Authored records (authored.db): annotations (notes, tags, rules, saved
+    /// queries, settings) and the other user writes.
     pub authored: bool,
-    /// Queries, their runs and run outcomes, which reads record.
+    /// Queries, their runs and run outcomes (queries.db), which reads record.
     pub query_records: bool,
 }
-impl Committed {
+impl CommittedParts {
     pub const CONTENT: Self = Self {
         content: true,
         authored: false,
@@ -47,8 +47,8 @@ impl Committed {
 }
 
 struct Subscriber {
-    interests: Option<Committed>,
-    pending: Arc<Mutex<Committed>>,
+    interests: Option<CommittedParts>,
+    pending: Arc<Mutex<CommittedParts>>,
     wake: mpsc::SyncSender<()>,
     notify: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -62,7 +62,7 @@ pub struct CommitEvents {
 }
 
 pub struct CommitSubscription {
-    pending: Arc<Mutex<Committed>>,
+    pending: Arc<Mutex<CommittedParts>>,
     receiver: mpsc::Receiver<()>,
     wake: mpsc::SyncSender<()>,
 }
@@ -73,7 +73,7 @@ impl CommitEvents {
         self.subscribe_to(None, None)
     }
 
-    pub(crate) fn subscribe_to_changes(&self, interests: Committed) -> CommitSubscription {
+    pub(crate) fn subscribe_to_changes(&self, interests: CommittedParts) -> CommitSubscription {
         self.subscribe_to(Some(interests), None)
     }
 
@@ -82,7 +82,7 @@ impl CommitEvents {
     /// Drain the returned subscription to allow another coalesced wake.
     pub fn subscribe_with_wake(
         &self,
-        interests: Committed,
+        interests: CommittedParts,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> CommitSubscription {
         self.subscribe_to(Some(interests), Some(Arc::new(notify)))
@@ -90,7 +90,7 @@ impl CommitEvents {
 
     fn subscribe_to(
         &self,
-        interests: Option<Committed>,
+        interests: Option<CommittedParts>,
         notify: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> CommitSubscription {
         let (wake, receiver) = mpsc::sync_channel(1);
@@ -110,7 +110,7 @@ impl CommitEvents {
 
     /// Called after a successful logical index commit, including derivations,
     /// with what it changed.
-    pub(crate) fn committed(&self, changed: Committed) {
+    pub(crate) fn committed(&self, changed: CommittedParts) {
         // Counted before any subscriber wakes, so a reader opened after
         // loading the count sees every commit it counts.
         if changed.content || changed.authored {
@@ -118,12 +118,12 @@ impl CommitEvents {
         }
         self.subscribers.locked().retain(|subscriber| {
             let changed = if let Some(interests) = subscriber.interests {
-                let selected = Committed {
+                let selected = CommittedParts {
                     content: changed.content && interests.content,
                     authored: changed.authored && interests.authored,
                     query_records: changed.query_records && interests.query_records,
                 };
-                if selected == Committed::default() {
+                if selected == CommittedParts::default() {
                     return true;
                 }
                 selected
@@ -156,22 +156,22 @@ impl CommitEvents {
 impl CommitSubscription {
     /// Waits for a cue and returns what the commits since the last one
     /// changed; a wake from [`Self::wake_handle`] alone changed nothing.
-    pub fn recv(&self) -> Result<Committed, mpsc::RecvError> {
+    pub fn recv(&self) -> Result<CommittedParts, mpsc::RecvError> {
         self.receiver.recv()?;
         Ok(self.take())
     }
-    pub fn try_recv(&self) -> Result<Committed, mpsc::TryRecvError> {
+    pub fn try_recv(&self) -> Result<CommittedParts, mpsc::TryRecvError> {
         self.receiver.try_recv()?;
         Ok(self.take())
     }
     pub fn recv_timeout(
         &self,
         timeout: std::time::Duration,
-    ) -> Result<Committed, mpsc::RecvTimeoutError> {
+    ) -> Result<CommittedParts, mpsc::RecvTimeoutError> {
         self.receiver.recv_timeout(timeout)?;
         Ok(self.take())
     }
-    fn take(&self) -> Committed {
+    fn take(&self) -> CommittedParts {
         std::mem::take(&mut *self.pending.locked())
     }
     /// The caller sets its stop flag before waking a sleeping publisher.
@@ -181,7 +181,7 @@ impl CommitSubscription {
 }
 
 mod values;
-pub use values::{KeptName, Session, ValueCount};
+pub use values::{SavedResultName, Session, ValueCount};
 
 #[cfg(test)]
 mod tests;

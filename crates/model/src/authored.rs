@@ -27,63 +27,12 @@ pub struct ImportAttribution {
     pub at: Timestamp,
 }
 
-/// Imports observed here are kept apart from the history a bundle states.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImportHistory {
-    pub observed: Vec<ImportAttribution>,
-    pub declared: Vec<ImportAttribution>,
-}
-
-impl ImportHistory {
-    /// An observation's identity excludes wall time: the first committed tuple
-    /// survives a later clock rollback. Sender history remains declared.
-    pub fn merge(&mut self, stated: &[ImportAttribution], current: &ImportAttribution) {
-        if !self.observed.iter().any(|known| {
-            known.input == current.input
-                && known.chain == current.chain
-                && known.machine == current.machine
-                && known.actor == current.actor
-        }) {
-            self.observed.push(current.clone());
-        }
-        for entry in stated {
-            if !self.declared.contains(entry) {
-                self.declared.push(entry.clone());
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PreparedRequest {
     pub request: UserRequest,
     pub outcome: UserOutcome,
     pub effect: AuthoredEffect,
-}
-
-/// An authored operation saved while it waits for confirmation keeps its
-/// original authorization.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case")]
-pub enum PendingAuthored {
-    Live {
-        prepared: PreparedRequest,
-    },
-    Restore {
-        prepared: PreparedRequest,
-    },
-    RestoreAnnotation {
-        fact: crate::annotation::AnnotationFact,
-    },
-}
-impl PendingAuthored {
-    pub fn prepared(&self) -> Option<&PreparedRequest> {
-        match self {
-            Self::Live { prepared } | Self::Restore { prepared, .. } => Some(prepared),
-            Self::RestoreAnnotation { .. } => None,
-        }
-    }
 }
 
 /// A request may insert several linked records; empty effects still preserve
@@ -93,17 +42,17 @@ impl PendingAuthored {
 pub struct AuthoredEffect {
     pub annotations: Vec<crate::annotation::AnnotationFact>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub signal_checkpoints: Vec<crate::signal::Checkpoint>,
+    pub notice_checkpoints: Vec<crate::notice::Checkpoint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub signal_events: Vec<crate::signal::EventRecord>,
+    pub notice_events: Vec<crate::notice::EventRecord>,
     pub alternates: crate::AlternateEffect,
-    pub saved_rows: Vec<KeptResult>,
+    pub saved_rows: Vec<SavedResult>,
     pub deliveries: Vec<DeliveryChange>,
     pub chats: Vec<ChatChange>,
     pub import_jobs: Vec<ImportJobChange>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct KeptResult {
+pub struct SavedResult {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -123,7 +72,7 @@ pub struct DeliveryEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DeliveryRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signal: Option<crate::signal::Metadata>,
+    pub signal: Option<crate::notice::Metadata>,
     pub id: String,
     pub prepared: Delivery,
     pub at: Timestamp,

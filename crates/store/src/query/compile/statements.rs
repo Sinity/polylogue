@@ -322,7 +322,10 @@ fn after_condition(order: &[OrderKey], params: usize, reverse: bool) -> String {
             .map(|(j, k)| format!("\"{}\" IS {}", k.column, k.bound(params + j + 1)))
             .collect();
         let (column, value) = (format!("\"{}\"", key.column), key.bound(params + i + 1));
-        all.push(if key.descending ^ reverse {
+        all.push(if key.not_null {
+            let op = if key.descending ^ reverse { "<" } else { ">" };
+            format!("{column} {op} {value}")
+        } else if key.descending ^ reverse {
             format!("({column} < {value} OR ({column} IS NULL AND {value} IS NOT NULL))")
         } else {
             format!("({column} > {value} OR ({value} IS NULL AND {column} IS NOT NULL))")

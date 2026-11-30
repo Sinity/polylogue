@@ -34,7 +34,7 @@ pub(crate) fn visit_rows(
     start: &RowStart,
     keys: &mut RowKeys,
     footer: &mut ReadFooter,
-    emit: &mut Emit<'_>,
+    emit: &mut EmitRecord<'_>,
 ) -> Result<(), Error> {
     if start.direction == ReadDirection::Past {
         return Err(Error::invalid_query(
@@ -208,7 +208,7 @@ fn visit_history(
     from: Option<ItemPlace>,
     row: u64,
     backwards: bool,
-    emit: &mut Emit<'_>,
+    emit: &mut EmitRecord<'_>,
 ) -> Result<bool, Error> {
     let seed = rendering
         .history_seed
@@ -289,7 +289,7 @@ struct Walk<'a, 'pool, 'read, 'emit> {
     selection: &'a PreparedSelection<'read>,
     rendering: &'a Rendering<'a>,
     footer: &'a mut ReadFooter,
-    emit: &'a mut Emit<'emit>,
+    emit: &'a mut EmitRecord<'emit>,
 }
 impl Walk<'_, '_, '_, '_> {
     fn visit_row(
@@ -513,7 +513,7 @@ impl Walk<'_, '_, '_, '_> {
 fn presentation(selection: &PreparedSelection<'_>, values: &serde_json::Value) -> ReadRecord {
     ReadRecord::Presentation {
         parts: vec![ReadPart::Item(ReadItem {
-            source: Source::record(format!("query:{}", selection.question_id())),
+            source: Source::record(format!("query:{}", selection.query_id())),
             kind: ItemKind::Card {
                 card: Box::new(Card::Fields {
                     title: "Query result".into(),

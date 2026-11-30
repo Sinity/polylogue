@@ -49,7 +49,7 @@ pub struct Alternate {
     pub method: Option<String>,
     pub machine: String,
     pub created_at: Timestamp,
-    pub commit_seq: u64,
+    pub commit_number: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

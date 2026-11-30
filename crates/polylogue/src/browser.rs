@@ -18,7 +18,6 @@ pub mod import_job;
 pub mod native;
 
 use polylogue_engine::Config;
-use polylogue_store::Archive;
 use std::fs;
 use std::path::PathBuf;
 
@@ -35,14 +34,11 @@ pub struct BrowserHost {
 
 impl BrowserHost {
     /// The spool in Polylogue's state directory as the daemon's loop sees
-    /// it (`config`), for the archive at `archive`.
-    pub fn at(config: &Config, archive: &Archive) -> std::io::Result<Self> {
+    /// it (`config`), and the archive daemon's `socket`.
+    pub fn at(config: &Config, socket: PathBuf) -> std::io::Result<Self> {
         let spool = config.spool_dir(polylogue_sources::browser_capture::ORIGIN);
         fs::create_dir_all(&spool)?;
-        Ok(Self {
-            spool,
-            socket: archive.socket(),
-        })
+        Ok(Self { spool, socket })
     }
 
     /// The capture log of one provider conversation.

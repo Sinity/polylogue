@@ -29,7 +29,7 @@ fn trace_shows_matching_stored_bytes_without_inventing_a_reading() {
         .unwrap();
     assert_eq!(
         card.chain.last(),
-        Some(&ChainStep::MatchingInputBytes {
+        Some(&TraceStep::MatchingInputBytes {
             input: "input-trace".into(),
             chains: vec![2, 4],
             start: 0,
@@ -39,7 +39,7 @@ fn trace_shows_matching_stored_bytes_without_inventing_a_reading() {
     assert_eq!(
         card.chain
             .iter()
-            .filter(|step| matches!(step, ChainStep::ReaderVersion { .. }))
+            .filter(|step| matches!(step, TraceStep::ReaderVersion { .. }))
             .count(),
         1
     );
@@ -51,7 +51,7 @@ fn trace_shows_matching_stored_bytes_without_inventing_a_reading() {
                     chain,
                     0,
                     1,
-                    &archive.archive.blob_reader().unwrap()
+                    &archive.archive.blobs().unwrap()
                 )
                 .unwrap(),
             b"r"
@@ -73,13 +73,13 @@ fn trace_maps_a_record_across_every_stored_extent() {
         .unwrap()
         .unwrap();
     assert!(
-        matches!(&card.chain[1],ChainStep::InputRecord{input,chain:1,start:1,end:3,route:Route::Live,shown:true} if input=="input-trace")
+        matches!(&card.chain[1],TraceStep::InputRecord{input,chain:1,start:1,end:3,route:Route::Live,shown:true} if input=="input-trace")
     );
     let extents: Vec<_> = card
         .chain
         .iter()
         .filter_map(|step| match step {
-            ChainStep::StoredBytes {
+            TraceStep::StoredBytes {
                 blob,
                 size,
                 offset,
@@ -91,16 +91,10 @@ fn trace_maps_a_record_across_every_stored_extent() {
         .collect();
     let hash = polylogue_model::BlobHash::of(b"r\n");
     assert_eq!(extents, vec![(hash, 2, 0, 2, 0), (hash, 2, 2, 2, 0)]);
-    assert!(card.chain.iter().any(|step|matches!(step,ChainStep::ReaderVersion{parse_version,..} if parse_version=="synthetic=1")));
+    assert!(card.chain.iter().any(|step|matches!(step,TraceStep::ReaderVersion{parse_version,..} if parse_version=="synthetic=1")));
     assert_eq!(
         reader
-            .stored_range(
-                "input-trace",
-                1,
-                1,
-                3,
-                &archive.archive.blob_reader().unwrap()
-            )
+            .stored_range("input-trace", 1, 1, 3, &archive.archive.blobs().unwrap())
             .unwrap(),
         b"\nr"
     );
@@ -114,16 +108,16 @@ fn trace_states_a_record_beyond_the_reader_checkpoint() {
     let index = Connection::open(archive.archive.index_db()).unwrap();
     index.execute("UPDATE message_parse SET source_start=1,source_length=2 WHERE message_id='claude-code:trace-p1'",[]).unwrap();
     for (parsed_upto, covered) in [(3_i64, true), (2, false)] {
-        index.execute("UPDATE parse_state SET parsed_to=?1 WHERE input_pk=(SELECT pk FROM input_ref WHERE id='input-trace')",[parsed_upto]).unwrap();
+        index.execute("UPDATE parse_state SET parsed_length=?1 WHERE input_pk=(SELECT pk FROM input_key WHERE id='input-trace')",[parsed_upto]).unwrap();
         let pool = crate::ReadPool::open(&archive.archive).unwrap();
         let reader = pool.reader().unwrap();
         let card = reader
             .record_chain(&Reference::parse("message:claude-code:trace-p1").unwrap())
             .unwrap()
             .unwrap();
-        let flagged = card.chain.iter().any(|step| matches!(step, ChainStep::Unavailable { reason } if reason.contains("does not cover this record")));
+        let flagged = card.chain.iter().any(|step| matches!(step, TraceStep::Unavailable { reason } if reason.contains("does not cover this record")));
         assert_eq!(flagged, !covered, "parsed_upto {parsed_upto}");
-        assert!(card.chain.iter().any(|step| matches!(step, ChainStep::ReaderVersion { parsed_upto: at, .. } if *at == parsed_upto as u64)));
+        assert!(card.chain.iter().any(|step| matches!(step, TraceStep::ReaderVersion { parsed_upto: at, .. } if *at == parsed_upto as u64)));
     }
 }
 
@@ -139,7 +133,7 @@ fn trace_preserves_missing_range_and_checks_block_span_and_call_identity() {
             .record_chain(&Reference::parse("tool:claude-code:trace#t2").unwrap())
             .unwrap()
             .unwrap();
-        assert!(tool.chain.iter().any(|step|matches!(step,ChainStep::Record{reference:Reference::Message(id)} if id.to_string()=="claude-code:trace-c2")));
+        assert!(tool.chain.iter().any(|step|matches!(step,TraceStep::Record{reference:Reference::Message(id)} if id.to_string()=="claude-code:trace-c2")));
         assert!(
             matches!(reader.record_chain(&Reference::parse("block:claude-code:trace-p1#99").unwrap()),Err(StoreError::ReferenceUnavailable{reason,..}) if reason=="the original block is unavailable")
         );
@@ -160,7 +154,7 @@ fn trace_preserves_missing_range_and_checks_block_span_and_call_identity() {
             [],
         )
         .unwrap();
-    index.execute("DELETE FROM parse_state WHERE input_pk=(SELECT pk FROM input_ref WHERE id='input-trace')",[]).unwrap();
+    index.execute("DELETE FROM parse_state WHERE input_pk=(SELECT pk FROM input_key WHERE id='input-trace')",[]).unwrap();
     let reader = pool.reader().unwrap();
     let card = reader
         .record_chain(&Reference::parse("message:claude-code:trace-p1").unwrap())
@@ -170,16 +164,16 @@ fn trace_preserves_missing_range_and_checks_block_span_and_call_identity() {
         !card
             .chain
             .iter()
-            .any(|step| matches!(step, ChainStep::StoredBytes { .. }))
+            .any(|step| matches!(step, TraceStep::StoredBytes { .. }))
     );
-    assert!(card.chain.iter().any(|step|matches!(step,ChainStep::Unavailable{reason} if reason=="record byte end is not recorded for input-trace chain 1")));
+    assert!(card.chain.iter().any(|step|matches!(step,TraceStep::Unavailable{reason} if reason=="record byte end is not recorded for input-trace chain 1")));
     assert!(
         !card
             .chain
             .iter()
-            .any(|step| matches!(step, ChainStep::ReaderVersion { .. }))
+            .any(|step| matches!(step, TraceStep::ReaderVersion { .. }))
     );
-    assert!(card.chain.iter().any(|step| matches!(step,ChainStep::Unavailable{reason} if reason=="reader version is unavailable for input-trace chain 1")));
+    assert!(card.chain.iter().any(|step| matches!(step,TraceStep::Unavailable{reason} if reason=="reader version is unavailable for input-trace chain 1")));
     assert_eq!(
         card.missing,
         ["quote origins", "paste origins", "file-line lineage"]
@@ -241,7 +235,7 @@ fn trace_span_does_not_require_unknown_text_after_its_end() {
     assert!(
         card.chain
             .iter()
-            .any(|step| matches!(step, ChainStep::StoredBytes { .. }))
+            .any(|step| matches!(step, TraceStep::StoredBytes { .. }))
     );
 }
 
@@ -252,13 +246,13 @@ fn trace_states_when_the_reader_checkpoint_stops_before_the_record() {
     archive.write("trace", prose("trace", 2, 2, "second"));
     let index = Connection::open(archive.archive.index_db()).unwrap();
     index.execute("UPDATE message_parse SET source_start=1,source_length=2 WHERE message_id='claude-code:trace-p1'",[]).unwrap();
-    index.execute("UPDATE parse_state SET parsed_to=0 WHERE input_pk=(SELECT pk FROM input_ref WHERE id='input-trace')",[]).unwrap();
+    index.execute("UPDATE parse_state SET parsed_length=0 WHERE input_pk=(SELECT pk FROM input_key WHERE id='input-trace')",[]).unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let reader = pool.reader().unwrap();
     let card = reader
         .record_chain(&Reference::parse("message:claude-code:trace-p1").unwrap())
         .unwrap()
         .unwrap();
-    assert!(card.chain.iter().any(|step| matches!(step,ChainStep::Unavailable{reason} if reason=="the current reader checkpoint does not cover this record; its original reader version is unavailable")));
-    assert!(card.chain.iter().any(|step| matches!(step,ChainStep::ReaderVersion{parse_version,parsed_upto:0,..} if parse_version=="synthetic=1")));
+    assert!(card.chain.iter().any(|step| matches!(step,TraceStep::Unavailable{reason} if reason=="the current reader checkpoint does not cover this record; its original reader version is unavailable")));
+    assert!(card.chain.iter().any(|step| matches!(step,TraceStep::ReaderVersion{parse_version,parsed_upto:0,..} if parse_version=="synthetic=1")));
 }

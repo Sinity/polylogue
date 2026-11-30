@@ -2,13 +2,14 @@
 use crate::Result;
 use rusqlite::{Transaction, params};
 
-/// Removes a session's derived rows within its reading-replacement transaction.
+/// Removes a session's rows within the index transaction that composed it
+/// away.
 pub(crate) fn remove(i: &Transaction<'_>, pk: i64, id: &str, counter: i64) -> Result<()> {
     // The completion/change feed shares this replacement transaction's index
     // counter. It is derived index metadata, separate from source commits.
     i.execute(
-        "INSERT INTO removed_session(session_id,changed) VALUES (?1,?2)
-         ON CONFLICT(session_id) DO UPDATE SET changed=excluded.changed",
+        "INSERT INTO removed_session(session_id,commit_number) VALUES (?1,?2)
+         ON CONFLICT(session_id) DO UPDATE SET commit_number=excluded.commit_number",
         params![id, counter],
     )?;
     // Every table that names the session, its messages or its tool calls,
@@ -46,7 +47,7 @@ pub(crate) fn remove(i: &Transaction<'_>, pk: i64, id: &str, counter: i64) -> Re
             i.execute(&format!("DELETE FROM {table} WHERE session_pk = ?1"), [pk])?;
         }
     }
-    // Links stay: a link is shown while a reading states it, whether or
+    // Links stay: a link is shown while a parse states it, whether or
     // not the sessions it names are in the index, and leaves with its
     // statements when links are composed.
     i.execute("DELETE FROM message WHERE session_pk = ?1", [pk])?;

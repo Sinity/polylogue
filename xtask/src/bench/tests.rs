@@ -1,51 +1,84 @@
+use super::cold::{Observation, StopAt};
+use super::inventory::{self, Row};
+use super::sample::{self, Part};
 use super::*;
+use std::collections::{BTreeMap, BTreeSet};
 
-#[test]
-fn a_sample_name_cannot_escape_its_benchmark_root() {
-    for value in [
-        "",
-        ".",
-        "..",
-        "../other",
-        "/absolute",
-        "one/two",
-        "one/.",
-        "one/",
-    ] {
-        assert!(sample_name(value).is_err(), "{value}");
+fn row(rel: &str, origin: &str, era: &str, bytes: u64) -> Row {
+    Row {
+        rel: rel.into(),
+        origin: origin.into(),
+        export: false,
+        bytes,
+        era: era.into(),
+        group: inventory::group_of(rel),
+        database: false,
+        compression: inventory::compression_of(rel),
+        modified_unix: 0,
+        provider: None,
+        messages: None,
+        import_origin: None,
     }
-    assert_eq!(sample_name("small-1").unwrap(), "small-1");
+}
+
+fn export_row(rel: &str, provider: &str, bytes: u64, modified_unix: u64) -> Row {
+    Row {
+        export: true,
+        origin: "export".into(),
+        provider: Some(provider.into()),
+        modified_unix,
+        ..row(rel, "export", "2025H1", bytes)
+    }
+}
+
+// Results and the command line.
+
+/// The bench command a parsed command line holds.
+fn bench_of(cli: crate::Cli) -> Bench {
+    match cli {
+        crate::Cli::Bench(bench) => *bench,
+        _ => panic!("not a bench command"),
+    }
 }
 
 #[test]
-fn first_build_refuses_ingestion_errors_or_empty_work() {
-    let good = json!({"errors":0,"input_mb":8.0,"seconds":1.0,"messages_written":10,"unreadable_root_count":0,"stages":{"read":0.5,"write":1.5}});
-    assert_eq!(
-        first_build_result(&format!("progress\n{good}\n"), true).unwrap(),
-        good
-    );
-    for (field, value) in [
-        ("errors", json!(2)),
-        ("unreadable_root_count", json!(1)),
-        ("messages_written", json!(0)),
-        ("input_mb", json!(0)),
-        ("seconds", json!(0)),
-        ("stages", json!(null)),
-        ("stages", json!({"read": null})),
-        ("stages", json!({"read": "fast"})),
-    ] {
-        let mut bad = good.clone();
-        bad[field] = value;
-        assert!(first_build_result(&bad.to_string(), true).is_err(), "{bad}");
-    }
-    let mut idle = good.clone();
-    idle["messages_written"] = json!(0);
-    assert_eq!(first_build_result(&idle.to_string(), false).unwrap(), idle);
-    idle["errors"] = json!(1);
-    assert!(first_build_result(&idle.to_string(), false).is_err());
-    let mut unknown = good;
-    unknown.as_object_mut().unwrap().remove("errors");
-    assert!(first_build_result(&unknown.to_string(), true).is_err());
+fn a_results_file_reads_back_and_is_never_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut figures = results::Figures::default();
+    figures.work("cpu_seconds", Some(2.5));
+    figures.time("wall_seconds", Some(f64::NAN));
+    let written = results::Results {
+        workload: "cold",
+        run: "cold-1".into(),
+        binary: json!({}),
+        sample: json!({"manifest_hash": "h"}),
+        conditions: json!({"wrapper": "none"}),
+        outcome: "completed".into(),
+        quiet: Some(true),
+        figures,
+        detail: json!({}),
+    };
+    let path = written.write(dir.path()).unwrap();
+    let read = results::read(&path).unwrap();
+    assert_eq!(read.workload, "cold");
+    assert_eq!(read.figures.get("cpu_seconds"), Some(2.5));
+    // A value that is not a number is recorded as unknown.
+    assert_eq!(read.figures.get("wall_seconds"), None);
+    assert!(written.write(dir.path()).is_err());
+}
+
+#[test]
+fn percentiles_use_the_nearest_rank() {
+    let values: Vec<f64> = (1..=20).map(f64::from).collect();
+    assert_eq!(results::percentiles(&values), Some((10.0, 19.0, 20.0)));
+    assert_eq!(results::percentiles(&[]), None);
+}
+
+#[test]
+fn run_names_sort_in_the_order_runs_started() {
+    let first = run_id("cold");
+    let second = run_id("cold");
+    assert!(first < second, "{first} {second}");
 }
 
 #[test]
@@ -54,511 +87,1437 @@ fn a_pair_needs_two_labelled_builds() {
         labelled("base=/bin/a").unwrap(),
         ("base".to_owned(), PathBuf::from("/bin/a"))
     );
-    for bad in ["base", "=/bin/a", "base=", "../base=/bin/a"] {
+    for bad in ["base", "=/bin/a", "base=", "../base=/bin/a", "a b=/bin/a"] {
         assert!(labelled(bad).is_err(), "{bad}");
     }
 }
 
-fn listed_file(path: &Path, origin: &str, layout: &str) -> Listed {
-    Listed {
-        path: path.to_owned(),
-        origin: origin.into(),
-        layout: layout.into(),
-        bytes: fs::metadata(path).map_or(3, |m| m.len()),
-        database: false,
+#[test]
+fn pairs_alternate_which_build_runs_first() {
+    let orders: Vec<bool> = (0..4).map(|i| base_first("pair-x", i)).collect();
+    assert_eq!(orders, [orders[0], !orders[0], orders[0], !orders[0]]);
+}
+
+#[test]
+fn pair_and_profile_take_a_workload_with_its_own_options() {
+    use clap::Parser;
+    let parsed = crate::Cli::try_parse_from([
+        "xtask",
+        "bench",
+        "pair",
+        "--before",
+        "a=/x",
+        "--after",
+        "b=/y",
+        "--out",
+        "/o",
+        "restart",
+        "--sample",
+        "/s",
+        "--at",
+        "stored:0.5",
+        "--at",
+        "doing:import",
+    ])
+    .unwrap();
+    let Bench {
+        command:
+            BenchCommand::Pair {
+                workload: Workload::Restart(args),
+                pairs,
+                ..
+            },
+        ..
+    } = bench_of(parsed)
+    else {
+        panic!("a pair of restarts");
+    };
+    assert_eq!(pairs, 6);
+    assert_eq!(
+        args.at,
+        [StopAt::Stored(0.5), StopAt::Doing("import".into())]
+    );
+    assert!(
+        crate::Cli::try_parse_from([
+            "xtask", "bench", "profile", "--tool", "samply", "cold", "--sample", "/s"
+        ])
+        .is_ok()
+    );
+    assert!(crate::Cli::try_parse_from(["xtask", "bench", "restart", "--sample", "/s"]).is_err());
+    let Bench {
+        command: BenchCommand::Reindex(reindex),
+        ..
+    } = bench_of(
+        crate::Cli::try_parse_from([
+            "xtask",
+            "bench",
+            "reindex",
+            "--archive",
+            "/a",
+            "--sample",
+            "/s",
+        ])
+        .unwrap(),
+    )
+    else {
+        panic!("a reindex");
+    };
+    assert_eq!(reindex.index, ["index", "index.db*", "search-*"]);
+}
+
+#[test]
+fn a_reindex_removes_only_the_index_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["archive.db", "index.db", "index.db-wal", "blobs"] {
+        fs::write(dir.path().join(name), b"x").unwrap();
+    }
+    fs::create_dir(dir.path().join("search-0")).unwrap();
+    fs::write(dir.path().join("search-0/postings"), b"x").unwrap();
+    let patterns: Vec<String> = ["index", "index.db*", "search-*"]
+        .map(String::from)
+        .to_vec();
+    assert_eq!(
+        cold::remove_index(dir.path(), &patterns).unwrap(),
+        ["index.db", "index.db-wal", "search-0"]
+    );
+    assert!(dir.path().join("archive.db").exists() && dir.path().join("blobs").exists());
+    assert!(cold::remove_index(dir.path(), &patterns).is_err());
+    assert!(cold::index_entry("index", "index") && !cold::index_entry("indexes", "index"));
+}
+
+// The inventory.
+
+#[test]
+fn a_claude_session_is_grouped_with_its_subagents_and_tool_results() {
+    assert_eq!(
+        inventory::group_of("home/.claude/projects/-w/s1.jsonl"),
+        "home/.claude/projects/-w/s1"
+    );
+    assert_eq!(
+        inventory::group_of("home/.claude/projects/-w/s1/subagents/agent-a.jsonl"),
+        "home/.claude/projects/-w/s1"
+    );
+    assert_eq!(
+        inventory::group_of("home/.codex/sessions/r.jsonl.zst"),
+        "home/.codex/sessions/r.jsonl.zst"
+    );
+}
+
+#[test]
+fn the_format_era_comes_from_the_name_then_the_content_then_the_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let named = dir.path().join("rollout-2025-03-04T10-00-00-x.jsonl.zst");
+    fs::write(&named, "binary").unwrap();
+    assert_eq!(inventory::era_of(&named, false, 0), "2025H1");
+    let content = dir.path().join("s.jsonl");
+    fs::write(
+        &content,
+        "{\"note\":\"v1.2-2025\",\"timestamp\":\"2024-11-30T01:02:03Z\"}\n",
+    )
+    .unwrap();
+    assert_eq!(inventory::era_of(&content, true, 0), "2024H2");
+    let talk = dir.path().join("t.jsonl");
+    fs::write(
+        &talk,
+        "{\"text\":\"back in 2019-01-01\",\"timestamp\":\"2025-02-02T00:00:00Z\"}\n",
+    )
+    .unwrap();
+    assert_eq!(inventory::era_of(&talk, true, 0), "2025H1");
+    // A database's content is not read; its modification time decides.
+    assert_eq!(inventory::era_of(&content, false, 1_751_328_000), "2025H2");
+    assert_eq!(
+        inventory::first_date(b"2019-13-01 2099-12-31"),
+        Some((2099, 12))
+    );
+    assert_eq!(inventory::year_month(0), (1970, 1));
+    assert_eq!(inventory::year_month(951_782_400), (2000, 2));
+}
+
+/// A zip file's bytes, members stored uncompressed; `zip64` writes the end
+/// records and the first member's size the zip64 way.
+fn zip(members: &[(&str, u32, &[u8])], zip64: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut directory = Vec::new();
+    for (index, (name, crc, data)) in members.iter().enumerate() {
+        let offset = out.len() as u32;
+        out.extend([0x50, 0x4b, 0x03, 0x04, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        out.extend(crc.to_le_bytes());
+        out.extend((data.len() as u32).to_le_bytes());
+        out.extend((data.len() as u32).to_le_bytes());
+        out.extend((name.len() as u16).to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out.extend(name.as_bytes());
+        out.extend(*data);
+        let large = zip64 && index == 0;
+        let extra: Vec<u8> = if large {
+            [
+                1u16.to_le_bytes().to_vec(),
+                8u16.to_le_bytes().to_vec(),
+                (data.len() as u64).to_le_bytes().to_vec(),
+            ]
+            .concat()
+        } else {
+            Vec::new()
+        };
+        directory.extend([0x50, 0x4b, 0x01, 0x02, 20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        directory.extend(crc.to_le_bytes());
+        directory.extend((data.len() as u32).to_le_bytes());
+        directory.extend(if large { u32::MAX } else { data.len() as u32 }.to_le_bytes());
+        directory.extend((name.len() as u16).to_le_bytes());
+        directory.extend((extra.len() as u16).to_le_bytes());
+        // Comment length, disk, internal and external attributes.
+        directory.extend([0u8; 10]);
+        directory.extend(offset.to_le_bytes());
+        directory.extend(name.as_bytes());
+        directory.extend(extra);
+    }
+    let directory_at = out.len() as u64;
+    out.extend(&directory);
+    if zip64 {
+        let record_at = out.len() as u64;
+        out.extend([0x50, 0x4b, 0x06, 0x06]);
+        out.extend(44u64.to_le_bytes());
+        out.extend([0u8; 12]);
+        out.extend((members.len() as u64).to_le_bytes());
+        out.extend((members.len() as u64).to_le_bytes());
+        out.extend((directory.len() as u64).to_le_bytes());
+        out.extend(directory_at.to_le_bytes());
+        out.extend([0x50, 0x4b, 0x06, 0x07, 0, 0, 0, 0]);
+        out.extend(record_at.to_le_bytes());
+        out.extend(1u32.to_le_bytes());
+        out.extend([0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
+        out.extend(u32::MAX.to_le_bytes());
+        out.extend(u32::MAX.to_le_bytes());
+    } else {
+        out.extend([0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0]);
+        out.extend((members.len() as u16).to_le_bytes());
+        out.extend((members.len() as u16).to_le_bytes());
+        out.extend((directory.len() as u32).to_le_bytes());
+        out.extend((directory_at as u32).to_le_bytes());
+    }
+    out.extend(0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn zip_members_are_read_from_the_central_directory_zip64_included() {
+    let dir = tempfile::tempdir().unwrap();
+    for zip64 in [false, true] {
+        let path = dir.path().join(format!("e{zip64}.zip"));
+        fs::write(
+            &path,
+            zip(
+                &[
+                    ("conversations.json", 7, b"[1,2]"),
+                    ("chat.html", 9, b"<p>"),
+                ],
+                zip64,
+            ),
+        )
+        .unwrap();
+        let members = inventory::zip_members(&path).unwrap();
+        assert_eq!(
+            members,
+            [
+                inventory::Member {
+                    name: "conversations.json".into(),
+                    crc32: 7,
+                    size: 5
+                },
+                inventory::Member {
+                    name: "chat.html".into(),
+                    crc32: 9,
+                    size: 3
+                },
+            ],
+            "zip64 {zip64}"
+        );
+        assert_eq!(inventory::provider_of(&members), "chatgpt");
+    }
+    let broken = dir.path().join("broken.zip");
+    fs::write(&broken, b"not a zip").unwrap();
+    assert!(inventory::zip_members(&broken).is_err());
+}
+
+/// A population root with a home, two exports of one provider sharing a
+/// member, and a stand-in lister that prints the home's listing.
+#[cfg(unix)]
+fn population() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("population");
+    let files = [
+        (
+            ".claude/projects/-w/s1.jsonl",
+            "claude-code",
+            "{\"timestamp\":\"2025-08-01T00:00:00Z\"}\n".repeat(40),
+        ),
+        (
+            ".claude/projects/-w/s1/subagents/agent-a.jsonl",
+            "claude-code",
+            "{\"timestamp\":\"2025-08-02T00:00:00Z\"}\n".to_owned(),
+        ),
+        (
+            ".codex/sessions/2026/01/02/rollout-2026-01-02T00-00-00-t.jsonl.zst",
+            "codex",
+            "compressed".to_owned(),
+        ),
+        (
+            ".codex/sessions/2026/01/03/rollout-2026-01-03T00-00-00-u.jsonl",
+            "codex",
+            "{}\n".repeat(10),
+        ),
+    ];
+    let mut listing = String::new();
+    for (layout, origin, text) in &files {
+        let path = root.join("home").join(layout);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        listing.push_str(&json!({"path": path, "origin": origin, "layout": layout, "bytes": text.len(), "database": false}).to_string());
+        listing.push('\n');
+    }
+    fs::create_dir_all(root.join("exports")).unwrap();
+    fs::write(
+        root.join("exports/old.zip"),
+        zip(
+            &[
+                ("conversations.json", 1, b"[1]"),
+                ("chat.html", 2, b"<p>"),
+                ("file-a.png", 3, b"pixels"),
+            ],
+            false,
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("exports/new.zip"),
+        zip(
+            &[
+                ("conversations.json", 4, b"[1,2]"),
+                ("chat.html", 2, b"<p>"),
+                ("file-a.png", 3, b"pixels"),
+            ],
+            false,
+        ),
+    )
+    .unwrap();
+    let old_time =
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    fs::File::options()
+        .write(true)
+        .open(root.join("exports/old.zip"))
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    fs::write(temp.path().join("listing"), listing).unwrap();
+    let shell = env::var("SHELL").expect("the test environment declares SHELL");
+    let lister = temp.path().join("lister");
+    fs::write(
+        &lister,
+        format!(
+            "#!{shell}\n[ \"$1\" = --list-inputs ] || exit 2\ncat '{}'\n",
+            temp.path().join("listing").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&lister, fs::Permissions::from_mode(0o700)).unwrap();
+    (temp, root, lister)
+}
+
+#[cfg(unix)]
+#[test]
+fn an_inventory_lists_origins_eras_groups_and_export_overlap() {
+    let (temp, root, lister) = population();
+    let rows = inventory::list(&root, &inventory::Lister::Program(lister.clone()), &[]).unwrap();
+    let by_rel: BTreeMap<&str, &Row> = rows.iter().map(|r| (r.rel.as_str(), r)).collect();
+    let session = by_rel["home/.claude/projects/-w/s1.jsonl"];
+    assert_eq!(
+        (session.origin.as_str(), session.era.as_str()),
+        ("claude-code", "2025H2")
+    );
+    assert_eq!(
+        by_rel["home/.claude/projects/-w/s1/subagents/agent-a.jsonl"].group,
+        session.group
+    );
+    let rollout = by_rel["home/.codex/sessions/2026/01/02/rollout-2026-01-02T00-00-00-t.jsonl.zst"];
+    assert_eq!(
+        (rollout.era.as_str(), rollout.compression),
+        ("2026H1", "zstd")
+    );
+    assert_eq!(
+        by_rel["exports/new.zip"].provider.as_deref(),
+        Some("chatgpt")
+    );
+    let out = temp.path().join("inventory");
+    let summary = inventory::write(
+        &out,
+        &root,
+        &inventory::Lister::Program(lister.clone()),
+        &rows,
+    )
+    .unwrap();
+    assert_eq!(summary["watched"]["groups"], 3);
+    assert_eq!(summary["by_origin"]["codex"]["files"], 2);
+    let exports = summary["exports"].as_array().unwrap();
+    assert_eq!(exports[0]["rel"], "exports/old.zip");
+    assert_eq!(
+        exports[0]["bytes_in_members_identical_to_an_earlier_export"],
+        0
+    );
+    assert_eq!(
+        exports[1]["bytes_in_members_identical_to_an_earlier_export"],
+        3 + 6
+    );
+    let read = inventory::read(&out).unwrap();
+    assert_eq!(read.rows, rows);
+    assert_eq!(read.root, root);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_lister_naming_a_file_outside_the_population_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let (temp, root, _) = population();
+    let shell = env::var("SHELL").unwrap();
+    let lister = temp.path().join("stray");
+    fs::write(&lister, format!("#!{shell}\necho '{{\"path\":\"/etc/hostname\",\"origin\":\"x\",\"layout\":\"x\",\"bytes\":1}}'\n")).unwrap();
+    fs::set_permissions(&lister, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        inventory::list(&root, &inventory::Lister::Program(lister.clone()), &[])
+            .unwrap_err()
+            .contains("outside the population")
+    );
+}
+
+// Samples.
+
+#[test]
+fn sizes_are_decimal_gigabytes_or_megabytes() {
+    assert_eq!(sample::parse_size("5G").unwrap(), 5_000_000_000);
+    assert_eq!(sample::parse_size("500M").unwrap(), 500_000_000);
+    for bad in ["", "G", "5", "5T", "0G", "-1G"] {
+        assert!(sample::parse_size(bad).is_err(), "{bad}");
+    }
+}
+
+/// Many small groups across strata, plus large ones and exports.
+fn synthetic_population() -> Vec<Row> {
+    let mut rows = Vec::new();
+    for i in 0..400u64 {
+        let (origin, era) = [
+            ("claude-code", "2025H2"),
+            ("claude-code", "2026H1"),
+            ("codex", "2026H1"),
+        ][(i % 3) as usize];
+        let bytes = 1_000 + (i * 7_919 % 200) * 40_000;
+        rows.push(row(&format!("home/{origin}/{i}.jsonl"), origin, era, bytes));
+    }
+    for (i, bytes) in [70u64 << 20, 90 << 20, 200 << 20, 300 << 20, 2_000 << 20]
+        .iter()
+        .enumerate()
+    {
+        rows.push(row(
+            &format!("home/large/{i}.jsonl"),
+            "claude-code",
+            "2026H1",
+            *bytes,
+        ));
+    }
+    rows.push(export_row("exports/a1.zip", "chatgpt", 100_000_000, 1));
+    rows.push(export_row("exports/a2.zip", "chatgpt", 60_000_000, 2));
+    rows.push(export_row("exports/a3.zip", "chatgpt", 2_500_000_000, 3));
+    rows.push(export_row("exports/c1.zip", "claude-ai", 20_000_000, 1));
+    rows
+}
+
+#[test]
+fn bodies_of_one_seed_are_nested_and_deterministic() {
+    let rows = synthetic_population();
+    let groups = inventory::groups(&rows);
+    let small: Vec<&inventory::Group> = groups
+        .iter()
+        .filter(|g| g.bytes < sample::TAIL_MIN)
+        .collect();
+    let sizes = [20_000_000u64, 100_000_000, 400_000_000];
+    let bodies: Vec<BTreeSet<String>> = sizes
+        .iter()
+        .map(|s| sample::body(&small, *s, 7).into_iter().collect())
+        .collect();
+    assert!(bodies[0].is_subset(&bodies[1]) && bodies[1].is_subset(&bodies[2]));
+    assert!(bodies[0].len() < bodies[1].len());
+    assert_eq!(
+        sample::body(&small, sizes[1], 7),
+        sample::body(&small, sizes[1], 7)
+    );
+    assert_ne!(
+        sample::body(&small, sizes[1], 7),
+        sample::body(&small, sizes[1], 8)
+    );
+    for (size, body) in sizes.iter().zip(&bodies) {
+        let bytes: u64 = small
+            .iter()
+            .filter(|g| body.contains(&g.key))
+            .map(|g| g.bytes)
+            .sum();
+        // Each band overshoots by at most one group of under 8 MB.
+        assert!(
+            bytes + 1_000 >= *size && bytes <= size + 30 * 8_000_000,
+            "{size}: {bytes}"
+        );
+    }
+    // Every stratum is exercised even when its share rounds to nothing.
+    let tiny: BTreeSet<String> = sample::body(&small, 1, 7).into_iter().collect();
+    assert_eq!(tiny.len(), 3);
+    assert!(tiny.is_subset(&bodies[0]));
+}
+
+#[test]
+fn a_draw_marks_its_tail_exports_and_traced_groups() {
+    let rows = synthetic_population();
+    let traced: BTreeSet<String> = ["home/codex/2.jsonl".to_owned()].into();
+    let drawn = sample::draw(&rows, 1_000_000_000, 1, &traced);
+    let part = |key: &str| drawn.chosen.iter().find(|(_, k)| k == key).map(|(p, _)| *p);
+    // An eighth of 1 GB: the 70 and 90 MiB groups fit, larger ones do not.
+    assert_eq!(part("home/large/0.jsonl"), Some(Part::Tail));
+    assert_eq!(part("home/large/1.jsonl"), Some(Part::Tail));
+    assert_eq!(part("home/large/2.jsonl"), None);
+    assert!(
+        drawn
+            .tail_left_out
+            .iter()
+            .any(|(k, _)| k == "home/large/4.jsonl")
+    );
+    // 15% per provider, oldest first, each export taken while it fits.
+    assert_eq!(part("exports/a1.zip"), Some(Part::Export));
+    assert_eq!(part("exports/a2.zip"), None);
+    assert_eq!(part("exports/c1.zip"), Some(Part::Export));
+    assert_eq!(part("home/codex/2.jsonl"), Some(Part::Traced));
+    assert_eq!(
+        drawn
+            .chosen
+            .iter()
+            .filter(|(_, k)| k == "home/codex/2.jsonl")
+            .count(),
+        1
+    );
+    // The tail keeps to the share large groups have in the population.
+    let mut few_large = rows.clone();
+    few_large.retain(|r| !r.rel.starts_with("home/large/") || r.rel == "home/large/1.jsonl");
+    let small_world = sample::draw(&few_large, 1_000_000_000, 1, &BTreeSet::new());
+    let watched: u64 = few_large
+        .iter()
+        .filter(|r| !r.export)
+        .map(|r| r.bytes)
+        .sum();
+    let tail: u64 = small_world
+        .chosen
+        .iter()
+        .filter(|(p, _)| *p == Part::Tail)
+        .count() as u64;
+    assert_eq!(
+        tail,
+        u64::from(1_000_000_000 * (90u64 << 20) / watched >= 90 << 20)
+    );
+    let at_20g = sample::draw(&rows, 20_000_000_000, 1, &BTreeSet::new());
+    let tail: BTreeSet<&str> = at_20g
+        .chosen
+        .iter()
+        .filter(|(p, _)| *p == Part::Tail)
+        .map(|(_, k)| k.as_str())
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            "home/large/2.jsonl",
+            "home/large/3.jsonl",
+            "home/large/4.jsonl"
+        ]
+        .into()
+    );
+    assert!(
+        at_20g
+            .chosen
+            .iter()
+            .any(|(p, k)| *p == Part::Export && k == "exports/a3.zip")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sample_is_copied_with_its_layout_and_refused_once_a_copy_changes() {
+    let (temp, root, lister) = population();
+    let rows = inventory::list(&root, &inventory::Lister::Program(lister.clone()), &[]).unwrap();
+    let inventory_dir = temp.path().join("inventory");
+    inventory::write(
+        &inventory_dir,
+        &root,
+        &inventory::Lister::Program(lister.clone()),
+        &rows,
+    )
+    .unwrap();
+    let samples = temp.path().join("samples");
+    let created = sample::create(&inventory_dir, 1_000_000_000, 3, &samples, "tiny", None).unwrap();
+    let dir = samples.join("tiny");
+    let loaded = sample::Sample::load(&dir).unwrap();
+    assert_eq!(loaded.manifest_hash, created["manifest_hash"]);
+    assert_eq!(loaded.exports, ["exports/new.zip", "exports/old.zip"]);
+    assert_eq!(
+        fs::read(dir.join("home/.claude/projects/-w/s1/subagents/agent-a.jsonl")).unwrap(),
+        fs::read(root.join("home/.claude/projects/-w/s1/subagents/agent-a.jsonl")).unwrap()
+    );
+    assert!(sample::create(&inventory_dir, 1_000_000_000, 3, &samples, "tiny", None).is_err());
+    let again = sample::create(&inventory_dir, 1_000_000_000, 3, &samples, "same", None).unwrap();
+    assert_eq!(again["manifest_hash"], created["manifest_hash"]);
+    fs::write(
+        dir.join("home/.codex/sessions/2026/01/03/rollout-2026-01-03T00-00-00-u.jsonl"),
+        "x",
+    )
+    .unwrap();
+    assert!(sample::Sample::load(&dir).is_err());
+}
+
+// Comparison.
+
+#[test]
+fn the_median_interval_states_its_coverage() {
+    let six = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let (low, high, coverage) = compare::median_interval(&six).unwrap();
+    assert_eq!((low, high), (1.0, 6.0));
+    assert!((coverage - 0.96875).abs() < 1e-9);
+    let (_, _, five) = compare::median_interval(&six[..5]).unwrap();
+    assert!((five - 0.9375).abs() < 1e-9);
+    let twenty: Vec<f64> = (1..=20).map(f64::from).collect();
+    let (low, high, coverage) = compare::median_interval(&twenty).unwrap();
+    assert_eq!((low, high), (6.0, 15.0));
+    assert!(coverage >= 0.95);
+    assert!(compare::median_interval(&[1.0]).is_none());
+    assert_eq!(compare::median(&mut [3.0, 1.0, 2.0, 10.0]), Some(2.5));
+}
+
+fn recorded(cpu: f64, wall: f64) -> results::BenchResults {
+    let mut figures = results::Figures::default();
+    figures.time("wall_seconds", Some(wall));
+    figures.work("cpu_seconds", Some(cpu));
+    results::BenchResults {
+        path: PathBuf::from(format!("/r/{cpu}")),
+        workload: "cold".into(),
+        sample: json!({"manifest_hash": "h"}),
+        conditions: json!({"wrapper": "perf-stat"}),
+        outcome: "completed".into(),
+        quiet: Some(true),
+        figures,
     }
 }
 
 #[test]
-fn a_session_is_grouped_with_its_subagents_and_tool_results() {
-    let missing = Path::new("/nonexistent");
-    let listed = [
-        listed_file(missing, "claude-code", ".claude/projects/-w/s1.jsonl"),
-        listed_file(
-            missing,
-            "claude-code",
-            ".claude/projects/-w/s1/subagents/agent-a.jsonl",
+fn a_comparison_pairs_runs_and_puts_work_first() {
+    let a: Vec<_> = (0..6)
+        .map(|i| recorded(100.0 + f64::from(i), 50.0))
+        .collect();
+    let b: Vec<_> = (0..6)
+        .map(|i| recorded(80.0 + f64::from(i), 50.0 + f64::from(i % 2)))
+        .collect();
+    let report = compare::compare(&a, &b).unwrap();
+    let figures = report["figures"].as_array().unwrap();
+    assert_eq!(figures[0]["figure"], "cpu_seconds");
+    assert_eq!(figures[0]["verdict"], "B lower");
+    assert_eq!(figures[0]["pairs"], 6);
+    assert_eq!(figures[1]["figure"], "wall_seconds");
+    assert_eq!(figures[1]["verdict"], "no difference shown");
+    let mut other = b.clone();
+    other[0].sample = json!({"manifest_hash": "other"});
+    assert!(
+        compare::compare(&a, &other)
+            .unwrap_err()
+            .contains("another sample")
+    );
+    let mut failed = b.clone();
+    failed[1].outcome = "timeout".into();
+    assert!(compare::compare(&a, &failed).is_err());
+    let mut profiled = a.clone();
+    for run in &mut profiled {
+        run.conditions = json!({"wrapper": "samply"});
+    }
+    assert!(compare::compare(&profiled, &profiled).is_err());
+}
+
+// Daemon runs.
+
+fn status(caught_up: bool, parsing: &str, search: &str, derivation: &str, pending: u64) -> Value {
+    let mut missing = Vec::new();
+    if parsing != "complete" {
+        missing.push(json!({"kind": "files_not_read", "origin": "codex", "count": 2}));
+    }
+    if search != "complete" {
+        missing.push(json!({"kind": "search_text", "count": 9}));
+    }
+    if derivation != "complete" {
+        missing.push(json!({"kind": "session_details", "count": 1}));
+    }
+    missing.push(json!({"kind": "count_from_previous_run"}));
+    json!({
+        "pid": 9, "caught_up": caught_up, "changes": 3,
+        "index": {"installed": {"position": {"inputs": 5, "authored": 0, "queries": 0}}},
+        "missing": missing,
+        "store": {"search_pending": pending, "summaries_pending": 0, "stored_bytes": 600, "messages": 40},
+        "threads": [{"doing": [{"what": "answering a request"}]}],
+    })
+}
+
+fn observation(
+    seconds: f64,
+    status: Value,
+    origins: &[(&str, u64)],
+    newest: &[(&str, &str)],
+) -> Observation {
+    Observation {
+        seconds,
+        status: Some(status),
+        origins: origins.iter().map(|(o, n)| ((*o).to_owned(), *n)).collect(),
+        newest: newest
+            .iter()
+            .map(|(o, t)| ((*o).to_owned(), (*t).to_owned()))
+            .collect(),
+        archive_files: BTreeMap::new(),
+    }
+}
+
+#[test]
+fn milestones_wait_for_the_imports_and_two_settled_polls() {
+    let complete = status(true, "complete", "complete", "complete", 0);
+    let observations = [
+        observation(
+            10.0,
+            status(false, "incomplete", "complete", "complete", 0),
+            &[("codex", 1)],
+            &[("codex", "2026-01-01")],
         ),
-        listed_file(
-            missing,
-            "claude-code-side",
-            ".claude/projects/-w/s1/tool-results/t1.txt",
+        // Complete over what is indexed, but the import has not returned.
+        observation(
+            20.0,
+            complete.clone(),
+            &[("codex", 3), ("chatgpt", 0)],
+            &[("codex", "2026-01-02")],
         ),
-        listed_file(missing, "claude-code", ".claude/projects/-w/s2.jsonl"),
-        listed_file(
-            missing,
-            "claude-code-side",
-            ".claude/projects/-w/sessions-index.json",
+        observation(
+            30.0,
+            status(true, "complete", "complete", "complete", 4),
+            &[("codex", 3), ("chatgpt", 2)],
+            &[("codex", "2026-01-02"), ("chatgpt", "2025-05-05")],
         ),
-        listed_file(
-            missing,
-            "codex",
-            ".codex/sessions/2026/01/02/rollout-t.jsonl.zst",
+        observation(
+            40.0,
+            complete.clone(),
+            &[("codex", 3), ("chatgpt", 2)],
+            &[("codex", "2026-01-02"), ("chatgpt", "2025-05-05")],
+        ),
+        observation(
+            50.0,
+            complete,
+            &[("codex", 3), ("chatgpt", 2)],
+            &[("codex", "2026-01-02"), ("chatgpt", "2025-05-05")],
         ),
     ];
-    let groups: Vec<(String, Option<String>, String)> = candidates(&listed)
-        .into_iter()
-        .map(|c| (c.rel.display().to_string(), c.group, c.stratum))
-        .collect();
-    let s1 = Some(".claude/projects/-w/s1".to_owned());
+    let found = cold::milestones(&observations, Some(25.0));
+    assert_eq!(found.parsed, Some(30.0));
+    assert_eq!(found.search_complete, Some(40.0));
+    assert_eq!(found.summaries_complete, Some(30.0));
+    assert_eq!(found.converged, Some(40.0));
     assert_eq!(
-        groups,
+        found.first_session,
+        [("chatgpt".to_owned(), 30.0), ("codex".to_owned(), 10.0)].into()
+    );
+    assert_eq!(
+        found.newest_session_complete,
+        [("chatgpt".to_owned(), 30.0), ("codex".to_owned(), 20.0)].into()
+    );
+    let never = cold::milestones(&observations, None);
+    assert_eq!((never.parsed, never.converged), (None, None));
+    assert_eq!(never.first_session.len(), 2);
+}
+
+#[test]
+fn stop_points_parse_and_read_status() {
+    let current = status(true, "complete", "complete", "complete", 0);
+    assert!(
+        "stored:0.5"
+            .parse::<StopAt>()
+            .unwrap()
+            .reached(1.0, &current, 1_000)
+    );
+    assert!(
+        !"stored:0.7"
+            .parse::<StopAt>()
+            .unwrap()
+            .reached(1.0, &current, 1_000)
+    );
+    assert!(
+        "messages:40"
+            .parse::<StopAt>()
+            .unwrap()
+            .reached(0.0, &current, 1)
+    );
+    assert!(
+        "doing:a request"
+            .parse::<StopAt>()
+            .unwrap()
+            .reached(0.0, &current, 1)
+    );
+    assert!(
+        "seconds:30"
+            .parse::<StopAt>()
+            .unwrap()
+            .reached(31.0, &Value::Null, 1)
+    );
+    for bad in ["stored:2", "seconds:-1", "doing:", "later", "messages:x"] {
+        assert!(bad.parse::<StopAt>().is_err(), "{bad}");
+    }
+    assert_eq!(StopAt::Stored(0.25).to_string(), "stored:0.25");
+}
+
+#[test]
+fn grouped_counts_name_their_origin_and_count() {
+    let reply = json!({"value": {"reply": {"rows": [{"origin": "codex", "count": 4}, {"origin": "chatgpt", "sessions": 2}]}}});
+    assert_eq!(
+        daemon::counts_by_origin(&reply).unwrap(),
+        [("chatgpt".to_owned(), 2), ("codex".to_owned(), 4)].into()
+    );
+    assert!(daemon::counts_by_origin(&json!({"value": {}})).is_none());
+}
+
+#[test]
+fn the_product_s_own_records_are_read_from_its_output() {
+    let log = "<6>polylogue: opening: locking the archive took 0.013 s\n<6>polylogue: serving x\n<6>polylogue: opening: binding the socket took 1.5 s\n";
+    assert_eq!(
+        daemon::opening_stages(log),
         [
-            // Paths order by component, so a session's directory comes
-            // before its own file.
-            (
-                ".claude/projects/-w/s1/subagents/agent-a.jsonl".into(),
-                s1.clone(),
-                "claude-code".into()
-            ),
-            (
-                ".claude/projects/-w/s1/tool-results/t1.txt".into(),
-                s1.clone(),
-                "claude-code".into()
-            ),
-            (
-                ".claude/projects/-w/s1.jsonl".into(),
-                s1,
-                "claude-code".into()
-            ),
-            (
-                ".claude/projects/-w/s2.jsonl".into(),
-                Some(".claude/projects/-w/s2".into()),
-                "claude-code".into()
-            ),
-            (
-                ".claude/projects/-w/sessions-index.json".into(),
-                None,
-                "claude-code-side".into()
-            ),
-            (
-                ".codex/sessions/2026/01/02/rollout-t.jsonl.zst".into(),
-                None,
-                "codex".into()
-            ),
+            ("locking the archive".to_owned(), 0.013),
+            ("binding the socket".to_owned(), 1.5)
+        ]
+    );
+    let perf = "# started on Sun\n\n123456789,,instructions:u,1000,100.00,,\n";
+    assert_eq!(daemon::perf_instructions(perf), Some(123_456_789.0));
+    let hybrid = "1270538326560,,cpu_atom/instructions/u,49524610099,16,00,,\n3217773565856,,cpu_core/instructions/u,252518267508,84,00,,\n";
+    assert_eq!(daemon::perf_instructions(hybrid), Some(4_488_311_892_416.0));
+    assert_eq!(
+        daemon::perf_instructions("<not counted>,,instructions:u,0,0,,"),
+        None
+    );
+    let shown = daemon::properties("MemoryPeak=10\nIOReadBytes=18446744073709551615\n");
+    assert_eq!(shown["MemoryPeak"], "10");
+}
+
+#[test]
+fn accounting_adds_costs_and_keeps_the_highest_peak() {
+    let a = daemon::Accounting {
+        cpu_seconds: Some(1.0),
+        memory_peak: Some(5),
+        read_bytes: Some(10),
+        written_bytes: None,
+    };
+    let b = daemon::Accounting {
+        cpu_seconds: Some(2.0),
+        memory_peak: Some(3),
+        read_bytes: Some(1),
+        written_bytes: Some(4),
+    };
+    assert_eq!(
+        a.add(b),
+        daemon::Accounting {
+            cpu_seconds: Some(3.0),
+            memory_peak: Some(5),
+            read_bytes: Some(11),
+            written_bytes: Some(4)
+        }
+    );
+    assert_eq!(a.add(b).since(a).read_bytes, Some(1));
+}
+
+#[test]
+fn a_long_socket_path_is_refused_before_the_daemon_starts() {
+    assert!(daemon::check_socket_path(Path::new("/r/archive")).is_ok());
+    assert!(daemon::check_socket_path(&Path::new("/r").join("x".repeat(100))).is_err());
+}
+
+#[test]
+fn reads_under_load_report_percentiles_and_failures_by_class() {
+    let mut figures = results::Figures::default();
+    let detail = cold::read_figures(
+        &mut figures,
+        &[
+            ("list", 0.1, Some(0)),
+            ("list", 0.3, Some(5)),
+            ("read", 2.0, None),
+        ],
+    );
+    assert_eq!(figures.get("read.list.p50_seconds"), Some(0.1));
+    assert_eq!(figures.get("read.list.max_seconds"), Some(0.3));
+    assert_eq!(detail["failed"]["read"], 1);
+    assert_eq!(
+        cold::search_word("Fix the parser: offsets").as_deref(),
+        Some("offsets")
+    );
+    assert_eq!(cold::search_word("a b c"), None);
+}
+
+// Append replay.
+
+#[test]
+fn a_trace_plans_what_the_sample_can_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("trace.jsonl");
+    fs::write(
+        &trace,
+        [
+            json!({"trace": appends::TRACE_SCHEMA, "started_unix": 1}),
+            json!({"t": 2.0, "path": "a.jsonl", "from": 10, "to": 30}),
+            json!({"t": 1.0, "path": "a.jsonl", "from": 4, "to": 10}),
+            json!({"t": 3.0, "path": "missing.jsonl", "from": 0, "to": 5}),
+            json!({"t": 4.0, "path": "a.jsonl", "from": 30, "to": 90}),
+        ]
+        .map(|l| l.to_string())
+        .join("\n"),
+    )
+    .unwrap();
+    let events = appends::read_trace(&trace).unwrap();
+    assert_eq!(events[0].t, 1.0);
+    let sizes: BTreeMap<String, u64> = [("home/a.jsonl".to_owned(), 40)].into();
+    let plan = appends::plan(&events, &sizes);
+    assert_eq!(plan.start_sizes, [("a.jsonl".to_owned(), 4)].into());
+    assert_eq!(plan.events.len(), 2);
+    assert_eq!(plan.left_out, 2);
+    fs::write(
+        &trace,
+        json!({"t": 1, "path": "../x", "from": 0, "to": 1}).to_string(),
+    )
+    .unwrap();
+    assert!(appends::read_trace(&trace).is_err());
+}
+
+#[test]
+fn replayed_changes_append_in_place_or_replace_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("full");
+    let target = dir.path().join("live");
+    fs::write(&source, b"0123456789").unwrap();
+    fs::write(&target, b"0123").unwrap();
+    let event = |from, to, replaced| appends::Event {
+        t: 0.0,
+        path: "live".into(),
+        from,
+        to,
+        replaced,
+    };
+    assert_eq!(
+        appends::apply(&source, &target, &event(4, 7, false)).unwrap(),
+        3
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"0123456");
+    // A size the file is not at is written whole, as a replacement.
+    assert_eq!(
+        appends::apply(&source, &target, &event(2, 9, false)).unwrap(),
+        9
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"012345678");
+    appends::apply(&source, &target, &event(9, 5, true)).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"01234");
+}
+
+#[test]
+fn a_write_is_read_at_the_first_caught_up_poll_past_its_marker() {
+    let poll = |seconds, position, caught_up| appends::Poll {
+        seconds,
+        marker: (position, 0),
+        caught_up,
+    };
+    let polls = [
+        poll(1.0, 5, true),
+        poll(2.0, 6, false),
+        poll(3.0, 6, true),
+        poll(4.0, 7, true),
+    ];
+    let writes = [(1.5, (5, 0)), (3.5, (6, 0)), (4.5, (7, 0))];
+    assert_eq!(
+        appends::readable_after(&writes, &polls),
+        [Some(1.5), Some(0.5), None]
+    );
+    assert_eq!(
+        appends::marker(&status(true, "complete", "complete", "complete", 0)),
+        (5, 3)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn import_items_and_a_recorded_listing_make_a_population_without_a_lister() {
+    let (temp, root, lister) = population();
+    let listing = temp.path().join("recorded.jsonl");
+    let printed = Command::new(&lister)
+        .args(["--list-inputs", "--home", "x"])
+        .output()
+        .unwrap();
+    fs::write(&listing, &printed.stdout).unwrap();
+    let outside = temp.path().join("elsewhere");
+    fs::create_dir_all(outside.join("sessions/2026/01")).unwrap();
+    fs::write(
+        outside.join("sessions/2026/01/rollout-2026-01-05T00-00-00-v.jsonl"),
+        "{}\n",
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("extra.zip"),
+        zip(&[("users.json", 5, b"[]")], false),
+    )
+    .unwrap();
+    let list = temp.path().join("imports.txt");
+    fs::write(
+        &list,
+        format!(
+            "# items\n{}\n{}  # a zip\n",
+            outside.display(),
+            temp.path().join("extra.zip").display()
+        ),
+    )
+    .unwrap();
+    let imports = inventory::read_import_list(&list).unwrap();
+    assert_eq!(imports.len(), 2);
+    assert!(imports.iter().all(|(_, origin)| origin.is_none()));
+    fs::write(
+        temp.path().join("named.txt"),
+        format!("hook-spool={}\n", outside.display()),
+    )
+    .unwrap();
+    assert_eq!(
+        inventory::read_import_list(&temp.path().join("named.txt")).unwrap(),
+        [(outside.clone(), Some("hook-spool".to_owned()))]
+    );
+    fs::write(temp.path().join("relative.txt"), "sessions\n").unwrap();
+    assert!(inventory::read_import_list(&temp.path().join("relative.txt")).is_err());
+    let rows = inventory::list(
+        &root,
+        &inventory::Lister::Listing(listing.clone()),
+        &imports,
+    )
+    .unwrap();
+    let from_program =
+        inventory::list(&root, &inventory::Lister::Program(lister.clone()), &[]).unwrap();
+    assert_eq!(rows[..from_program.len()], from_program[..]);
+    let folder = rows
+        .iter()
+        .find(|r| r.rel == outside.to_string_lossy())
+        .unwrap();
+    assert_eq!((folder.compression, folder.bytes), ("directory", 3));
+    assert_eq!(rows.last().unwrap().provider.as_deref(), Some("claude-ai"));
+    let inventory_dir = temp.path().join("inventory");
+    inventory::write(
+        &inventory_dir,
+        &root,
+        &inventory::Lister::Listing(listing),
+        &rows,
+    )
+    .unwrap();
+    assert_eq!(inventory::read(&inventory_dir).unwrap().rows, rows);
+    let samples = temp.path().join("samples");
+    sample::create(
+        &inventory_dir,
+        1_000_000_000,
+        1,
+        &samples,
+        "with-imports",
+        None,
+    )
+    .unwrap();
+    let loaded = sample::Sample::load(&samples.join("with-imports")).unwrap();
+    let copied: Vec<&String> = loaded
+        .exports
+        .iter()
+        .filter(|rel| rel.starts_with("imports/"))
+        .collect();
+    assert_eq!(copied.len(), 2, "{:?}", loaded.exports);
+    assert!(copied.iter().any(|rel| rel.ends_with("-elsewhere")));
+    assert_eq!(sample::copy_path("home/a"), "home/a");
+}
+
+#[test]
+fn the_measured_unit_takes_its_priority_from_arguments() {
+    use clap::Parser;
+    let Bench {
+        command: BenchCommand::Cold(args),
+        ..
+    } = bench_of(
+        crate::Cli::try_parse_from([
+            "xtask",
+            "bench",
+            "cold",
+            "--sample",
+            "/s",
+            "--io-weight",
+            "500",
+            "--io-class",
+            "best-effort",
+            "--io-level",
+            "2",
+            "--nice",
+            "-5",
+        ])
+        .unwrap(),
+    )
+    else {
+        panic!("a cold run");
+    };
+    assert_eq!(
+        args.priority.properties(),
+        [
+            "IOWeight=500",
+            "IOSchedulingClass=best-effort",
+            "IOSchedulingPriority=2",
+            "CPUWeight=100",
+            "Nice=-5"
+        ]
+    );
+    assert_eq!(args.priority.to_json()["io_class"], "best-effort");
+    assert_eq!(
+        daemon::Priority::default(),
+        daemon::Priority {
+            io_weight: 100,
+            io_class: daemon::IoClass::BestEffort,
+            io_level: 4,
+            cpu_weight: 100,
+            nice: 0
+        }
+    );
+}
+
+#[test]
+fn later_checks_of_the_folders_are_not_missing_work_once_the_first_ended() {
+    let mut checking = status(false, "complete", "complete", "complete", 0);
+    checking["missing"] = json!([{"kind": "folders_being_checked"}]);
+    let mut done = status(true, "complete", "complete", "complete", 0);
+    // Status leaves `missing` out when nothing is missing.
+    done.as_object_mut().unwrap().remove("missing");
+    assert!(
+        cold::Judged {
+            status: &done,
+            walked: false
+        }
+        .converged()
+    );
+    assert!(
+        !cold::Judged {
+            status: &checking,
+            walked: false
+        }
+        .converged()
+    );
+    assert!(
+        cold::Judged {
+            status: &checking,
+            walked: true
+        }
+        .converged()
+    );
+    assert!(!cold::walked([&checking]));
+    assert!(cold::walked([&checking, &done]));
+    let observations: Vec<Observation> = [&checking, &done, &checking, &done]
+        .iter()
+        .enumerate()
+        .map(|(i, s)| observation(10.0 * (i + 1) as f64, (*s).clone(), &[], &[]))
+        .collect();
+    assert_eq!(
+        cold::milestones(&observations, Some(0.0)).converged,
+        Some(20.0)
+    );
+}
+
+#[test]
+fn the_daemon_s_own_counters_are_flattened_into_figures() {
+    let counters = cold::product_counters(
+        &json!({"bytes_stored": 10, "capture_pending": false, "archive_write": {"blob_append_seconds": 1.5, "x": "y"}}),
+    );
+    assert_eq!(
+        counters,
+        [
+            ("archive_write.blob_append_seconds".to_owned(), 1.5),
+            ("bytes_stored".to_owned(), 10.0)
         ]
     );
 }
 
 #[test]
-fn a_drawn_sample_keeps_its_bytes_when_the_source_grows() {
-    let directory = tempfile::tempdir().unwrap();
-    let source = directory.path().join("session.jsonl");
-    fs::write(&source, "first\n").unwrap();
-    let chosen = [Candidate {
-        path: source.clone(),
-        rel: ".claude/projects/-w/session.jsonl".into(),
-        stratum: "claude-code@2026".into(),
-        size: 6,
-        group: Some(".claude/projects/-w/session".into()),
-    }];
-    let home = directory.path().join("home");
-    let copied = copy_sample(&home, &chosen, &Default::default()).unwrap();
-    fs::write(&source, "first\nnext\n").unwrap();
-    let manifest = Manifest::build("polylogue", &chosen, &copied, 6, 1).unwrap();
+fn times_from_a_loaded_run_are_not_compared_and_what_ran_beside_is_measured() {
+    let a: Vec<_> = (0..6)
+        .map(|i| recorded(100.0 + f64::from(i), 50.0))
+        .collect();
+    let mut b: Vec<_> = (0..6)
+        .map(|i| recorded(80.0 + f64::from(i), 90.0))
+        .collect();
+    b[2].quiet = Some(false);
+    let report = compare::compare(&a, &b).unwrap();
+    assert_eq!(report["figures"][0]["verdict"], "B lower");
     assert_eq!(
-        fs::read_to_string(home.join(&chosen[0].rel)).unwrap(),
-        "first\n"
+        report["figures"][1]["verdict"],
+        "time under load: not compared"
     );
-    assert_eq!(manifest.entries[0].size, 6);
-    assert_eq!(manifest.entries[0].source, home.join(&chosen[0].rel));
-    assert_eq!(copied[0].stratum, chosen[0].stratum);
+    assert_eq!(
+        daemon::busy_seconds("cpu  100 0 50 800 50 0 0 0 0 0\n"),
+        1.5
+    );
+    let disks = "259 0 nvme0n1 1 0 10 0 1 0 20 0\n259 1 nvme0n1p1 1 0 999 0 1 0 999 0\n8 0 sda 1 0 2 0 1 0 4 0\n";
+    assert_eq!(daemon::disk_bytes(disks), (12 * 512, 24 * 512));
+    assert_eq!(
+        daemon::pressure_totals(
+            "some avg10=1.0 avg60=0 avg300=0 total=500\nfull avg10=0 avg60=0 avg300=0 total=7\n"
+        ),
+        (500, 7)
+    );
+    let before = daemon::Host {
+        busy_seconds: 10.0,
+        disk_read: 0,
+        disk_written: 0,
+    };
+    let after = daemon::Host {
+        busy_seconds: 40.0,
+        disk_read: 30_000_000,
+        disk_written: 0,
+    };
+    let unit = daemon::Accounting {
+        cpu_seconds: Some(25.0),
+        read_bytes: Some(10_000_000),
+        ..Default::default()
+    };
+    let others = after.others(before, unit, 10.0);
+    assert_eq!(others["cpu_cores"], 0.5);
+    assert_eq!(others["disk_read_mb_per_s"], 2.0);
+    assert!(!daemon::quiet(&others));
+    assert!(daemon::quiet(
+        &json!({"cpu_cores": 0.1, "disk_read_mb_per_s": 2.0, "disk_written_mb_per_s": 3.0})
+    ));
 }
 
 #[test]
-fn a_drawn_sample_refuses_a_same_length_replacement() {
-    let directory = tempfile::tempdir().unwrap();
-    let drawn = Drawn::new(directory.path(), Some("sample".into()));
-    let home = drawn.home();
-    fs::create_dir_all(&home).unwrap();
-    let path = home.join("rollout.jsonl");
-    fs::write(&path, "first\n").unwrap();
-    let chosen = [Candidate {
-        path: path.clone(),
-        rel: "rollout.jsonl".into(),
-        stratum: "codex@2026".into(),
-        size: 6,
-        group: None,
-    }];
-    let manifest = Manifest::build("polylogue", &chosen, &chosen, 6, 1).unwrap();
-    manifest.write(&drawn.manifest()).unwrap();
-    assert_eq!(drawn_sample(&drawn).unwrap().id(), manifest.id());
-
-    fs::write(&path, "other\n").unwrap();
+fn the_time_left_estimate_is_checked_against_the_time_actually_left() {
+    let poll = |seconds: f64, left: Option<[u64; 2]>, pending: u64, written: u64| {
+        let mut status = status(false, "incomplete", "complete", "complete", 0);
+        status["time_left"] = json!({"left_seconds": left, "kinds": [{"kind": "parsing", "unit": "messages", "pending": pending, "estimated": true, "left_seconds": left}]});
+        status["since_start"] = json!({"messages_written": written});
+        observation(seconds, status, &[], &[])
+    };
+    let observations = [
+        poll(5.0, None, 0, 0),
+        poll(10.0, Some([80, 100]), 900, 100),
+        poll(50.0, Some([40, 60]), 500, 500),
+        poll(90.0, Some([15, 20]), 100, 900),
+        poll(100.0, None, 0, 1000),
+    ];
+    let check = cold::time_left_check(&observations, Some(100.0));
+    assert_eq!(check["at"]["10"]["actual_left"], 90.0);
+    assert_eq!(check["at"]["10"]["inside"], true);
+    assert_eq!(check["at"]["50"]["actual_over_midpoint"], 1.0);
+    assert_eq!(check["at"]["90"]["inside"], false);
     assert_eq!(
-        drawn_sample(&drawn).unwrap_err(),
-        format!(
-            "{} does not match the manifest; draw the sample again",
-            path.display()
-        )
+        check["at"]["50"]["messages"]["written_until_converged"],
+        500.0
     );
-}
-
-#[test]
-fn a_database_sample_includes_committed_wal_rows_only() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::process::{Child, Stdio};
-
-    struct Writer(Child);
-    impl Drop for Writer {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+    assert_eq!(check["first_number_seconds"], 10.0);
+    assert_eq!(check["polls"], 5);
+    assert!(cold::time_left_check(&observations, None).is_null());
+    let mut pending = status(true, "complete", "complete", "complete", 0);
+    pending["store"]["summaries_pending"] = json!(3);
+    assert!(
+        !cold::Judged {
+            status: &pending,
+            walked: true
         }
-    }
-    let directory = tempfile::tempdir().unwrap();
-    let source = directory.path().join("source.sqlite");
-    let mut writer = Writer(
-        Command::new("sqlite3")
-            .arg(&source)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
+        .summarized()
     );
-    let mut output = BufReader::new(writer.0.stdout.take().unwrap());
-    writer.0.stdin.as_mut().unwrap().write_all(b".bail on\nPRAGMA journal_mode=WAL;\nCREATE TABLE item(value); INSERT INTO item VALUES (1);\nBEGIN; INSERT INTO item VALUES (2);\nSELECT 'ready';\n").unwrap();
-    for expected in ["wal", "ready"] {
-        let mut line = String::new();
-        assert!(output.read_line(&mut line).unwrap() > 0);
-        assert_eq!(line.trim(), expected);
-    }
-    let rel = PathBuf::from(".codex/thread's.sqlite");
-    let chosen = [Candidate {
-        path: source,
-        rel: rel.clone(),
-        stratum: "codex-database".into(),
-        size: 0,
-        group: None,
-    }];
-    let copied = copy_sample(
-        &directory.path().join("home"),
-        &chosen,
-        &[rel.as_path()].into_iter().collect(),
+}
+
+#[test]
+fn files_take_their_session_s_message_count_and_the_draw_stratifies_by_length() {
+    assert_eq!(
+        inventory::native_session(
+            "home/.claude/projects/-w/0a1b2c3d-0000-0000-0000-000000000001.jsonl",
+            "claude-code"
+        ),
+        Some((
+            "claude-code".into(),
+            "0a1b2c3d-0000-0000-0000-000000000001".into()
+        ))
+    );
+    assert_eq!(
+        inventory::native_session(
+            "home/.claude/projects/-w/s/subagents/agent-a12.jsonl",
+            "claude-code"
+        ),
+        Some(("claude-code".into(), "agent-a12".into()))
+    );
+    assert_eq!(
+        inventory::native_session(
+            "home/.codex/sessions/2026/01/02/rollout-2026-01-02T00-00-00-019bafe9-1a57-7e80-bd46-45ce31157904.jsonl.zst",
+            "codex-compressed"
+        ),
+        Some((
+            "codex".into(),
+            "019bafe9-1a57-7e80-bd46-45ce31157904".into()
+        ))
+    );
+    assert_eq!(
+        inventory::native_session("home/.codex/sessions/x.jsonl", "codex"),
+        None
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let tsv = dir.path().join("counts.tsv");
+    fs::write(
+        &tsv,
+        "claude-code\ts1\t40\nclaude-code\ts1~side-x\t2\ncodex\tlong\t20000\n",
     )
     .unwrap();
-    let query = || {
-        let result = Command::new("sqlite3")
-            .arg("-readonly")
-            .arg(&copied[0].path)
-            .arg("SELECT sum(value) FROM item; PRAGMA integrity_check;")
-            .output()
-            .unwrap();
-        assert!(result.status.success(), "{result:?}");
-        String::from_utf8(result.stdout).unwrap()
-    };
-    assert_eq!(query(), "1\nok\n");
-    writer
-        .0
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(b"COMMIT;\n")
-        .unwrap();
-    drop(writer.0.stdin.take());
-    assert!(writer.0.wait().unwrap().success());
-    assert_eq!(query(), "1\nok\n");
-}
+    let counts = inventory::read_message_counts(&tsv).unwrap();
+    assert_eq!(counts[&("claude-code".to_owned(), "s1".to_owned())], 42);
+    fs::write(&tsv, "claude-code\ts1\n").unwrap();
+    assert!(inventory::read_message_counts(&tsv).is_err());
 
-#[test]
-fn a_sample_size_too_large_for_bytes_is_refused() {
-    use clap::Parser;
-    let args = ["xtask", "bench", "sample", "--mb", "18446744073709551615"];
-    let crate::Cli::Bench(options) = crate::Cli::try_parse_from(args).unwrap() else {
-        panic!("benchmark expected");
-    };
-    assert_eq!(execute(options), ExitCode::FAILURE);
-}
-
-#[test]
-fn a_storage_other_than_disk_or_memory_is_refused_by_the_parser() {
-    use clap::Parser;
-    let args = ["xtask", "bench", "run", "--storage", "tape"];
-    assert!(crate::Cli::try_parse_from(args).is_err());
-}
-
-/// A synthetic home's inputs and a stand-in `first_build` that lists them
-/// and, asked to build, prints a result with `cpu_ticks` CPU ticks.
-struct Synthetic {
-    directory: tempfile::TempDir,
-    layouts: Vec<&'static str>,
-}
-
-impl Synthetic {
-    fn new() -> Self {
-        let directory = tempfile::tempdir().unwrap();
-        let files = [
-            (".claude/projects/-w/s1.jsonl", "claude-code", "{\"a\":1}\n"),
+    let mut rows = vec![
+        row(
+            "home/.claude/projects/-w/s1.jsonl",
+            "claude-code",
+            "2026H1",
+            1_000_000,
+        ),
+        row(
+            "home/.claude/projects/-w/s1/subagents/agent-a.jsonl",
+            "claude-code",
+            "2026H1",
+            10_000,
+        ),
+        row(
+            "home/.codex/sessions/rollout-2026-01-02T00-00-00-019bafe9-1a57-7e80-bd46-45ce31157904.jsonl",
+            "codex",
+            "2026H1",
+            50_000_000,
+        ),
+        row(
+            "home/.codex/sessions/rollout-2026-01-03T00-00-00-019bafe9-1a57-7e80-bd46-45ce31157905.jsonl",
+            "codex",
+            "2026H1",
+            2_000_000,
+        ),
+    ];
+    let counts: BTreeMap<(String, String), u64> = [
+        (("claude-code".to_owned(), "s1".to_owned()), 40),
+        (("claude-code".to_owned(), "agent-a".to_owned()), 5),
+        (
             (
-                ".claude/projects/-w/s1/subagents/agent-a.jsonl",
-                "claude-code",
-                "{\"b\":2}\n",
+                "codex".to_owned(),
+                "019bafe9-1a57-7e80-bd46-45ce31157904".to_owned(),
             ),
+            20_000,
+        ),
+        (
             (
-                ".claude/projects/-w/s1/tool-results/t1.txt",
-                "claude-code-side",
-                "output\n",
+                "codex".to_owned(),
+                "019bafe9-1a57-7e80-bd46-45ce31157905".to_owned(),
             ),
-            (
-                ".codex/sessions/2026/01/02/rollout-t.jsonl.zst",
-                "codex",
-                "compressed",
-            ),
-        ];
-        let mut listing = String::new();
-        for (layout, origin, text) in files {
-            let path = directory.path().join("real").join(layout);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(&path, text).unwrap();
-            listing.push_str(
-                &json!({"path": path, "origin": origin, "layout": layout,
-                        "bytes": text.len(), "database": false})
-                .to_string(),
-            );
-            listing.push('\n');
-        }
-        fs::write(directory.path().join("listing"), listing).unwrap();
-        Self {
-            directory,
-            layouts: files.iter().map(|(layout, _, _)| *layout).collect(),
-        }
-    }
-
-    #[cfg(unix)]
-    fn binary(&self, name: &str, cpu_ticks: u64) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let shell = env::var("SHELL").expect("test environment declares SHELL");
-        let listing = self.directory.path().join("listing");
-        let result = json!({
-            "errors": 0, "unreadable_root_count": 0, "input_mb": 0.001, "seconds": 0.5,
-            "messages_written": 3, "cpu_ticks": cpu_ticks, "stages": {"read": 0.25},
-        });
-        let path = self.directory.path().join(name);
-        fs::write(
-            &path,
-            format!(
-                "#!{shell}\nif [ \"$1\" = --list-inputs ]; then cat '{}'; exit 0; fi\nmkdir -p \"$4\"\nprintf '%s\\n' '{result}'\n",
-                listing.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        path
-    }
-
-    /// Runs `xtask bench ARGS` in a child with `environment`, so the
-    /// benchmark root and the history store are the test's own.
-    fn xtask(&self, args: &[&str], environment: &[(&str, &Path)]) {
-        let mut child = Command::new(env::current_exe().unwrap());
-        child
-            .args([
-                "--exact",
-                "bench::tests::xtask_bench_child",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env("XTASK_TEST_BENCH_ARGS", json!(args).to_string())
-            .env("XDG_STATE_HOME", self.directory.path().join("state"))
-            .env_remove("POLYLOGUE_BENCH_HOME")
-            .env_remove("XDG_DATA_HOME");
-        for (key, value) in environment {
-            child.env(key, value);
-        }
-        let output = child.output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-}
-
-#[test]
-#[ignore = "child of the bench CLI tests, which launch it with their environment"]
-fn xtask_bench_child() {
-    use clap::Parser;
-    let Ok(args) = env::var("XTASK_TEST_BENCH_ARGS") else {
-        return;
-    };
-    let args: Vec<String> = serde_json::from_str(&args).unwrap();
-    let crate::Cli::Bench(options) =
-        crate::Cli::try_parse_from(std::iter::once("xtask".to_owned()).chain(args)).unwrap()
-    else {
-        panic!("benchmark expected");
-    };
-    assert_eq!(execute(options), ExitCode::SUCCESS);
-}
-
-#[cfg(unix)]
-#[test]
-fn sample_cli_keeps_manifests_under_flag_environment_and_xdg_roots() {
-    let synthetic = Synthetic::new();
-    let binary = synthetic.binary("first_build", 100);
-    let binary = binary.to_str().unwrap();
-    for mode in ["flag", "environment", "xdg"] {
-        let root = synthetic
-            .directory
-            .path()
-            .join(format!("bench state {mode}"));
-        let root_text = root.to_str().unwrap();
-        let mut args = vec![
-            "bench", "sample", "--name", "tiny", "--mb", "1", "--binary", binary,
-        ];
-        if mode == "flag" {
-            args.extend(["--root", root_text]);
-        }
-        let environment: Vec<(&str, &Path)> = match mode {
-            "environment" => vec![("POLYLOGUE_BENCH_HOME", root.as_path())],
-            "xdg" => vec![("XDG_DATA_HOME", root.as_path())],
-            _ => vec![],
-        };
-        synthetic.xtask(&args, &environment);
-        let expected = if mode == "xdg" {
-            root.join("polylogue-bench")
-        } else {
-            root
-        };
-        let manifest = Manifest::read(&expected.join("manifests/polylogue-tiny.json")).unwrap();
-        let mut drawn: Vec<String> = manifest
-            .entries
-            .iter()
-            .map(|e| e.rel.display().to_string())
-            .collect();
-        drawn.sort();
-        assert_eq!(drawn, synthetic.layouts, "{mode}: every group drawn whole");
-        for entry in &manifest.entries {
-            assert_eq!(entry.source, expected.join("tiny/home").join(&entry.rel));
-            assert_eq!(
-                fs::read(&entry.source).unwrap(),
-                fs::read(synthetic.directory.path().join("real").join(&entry.rel)).unwrap()
-            );
-        }
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn a_pair_over_a_drawn_sample_records_both_builds_and_their_comparison() {
-    let synthetic = Synthetic::new();
-    let base = synthetic.binary("base", 100);
-    let slow = synthetic.binary("slow", 300);
-    let root = synthetic.directory.path().join("bench");
-    let root_text = root.to_str().unwrap();
-    synthetic.xtask(
-        &[
-            "bench",
-            "--root",
-            root_text,
-            "sample",
-            "--name",
-            "tiny",
-            "--mb",
-            "1",
-            "--binary",
-            base.to_str().unwrap(),
-        ],
-        &[],
-    );
-    synthetic.xtask(
-        &[
-            "bench",
-            "--root",
-            root_text,
-            "pair",
-            "--name",
-            "tiny",
-            "--repetitions",
-            "2",
-            "--memory-max",
-            "256M",
-            "--a",
-            &format!("base={}", base.display()),
-            "--b",
-            &format!("slow={}", slow.display()),
-        ],
-        &[],
-    );
-    let store = Store::open_at(&synthetic.directory.path().join("state/devkit/runs.db")).unwrap();
-    let recorded = bench::results(&store, "polylogue", 1).unwrap();
-    let result = &recorded[0].result;
-    assert_eq!(recorded[0].bench, "first_build");
+            300,
+        ),
+    ]
+    .into();
+    inventory::apply_message_counts(&mut rows, &counts);
+    let groups = inventory::groups(&rows);
+    let by_key: BTreeMap<&str, &inventory::Group> =
+        groups.iter().map(|g| (g.key.as_str(), g)).collect();
+    assert_eq!(by_key["home/.claude/projects/-w/s1"].messages, Some(45));
     assert_eq!(
-        result["builds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|b| b["label"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["base", "slow"]
+        by_key["home/.claude/projects/-w/s1"].stratum(),
+        "claude-code@11-100@2026"
     );
-    assert_eq!(
-        result["repetitions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| r["build"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["base", "slow", "base", "slow"]
-    );
-    let verdict = |figure: &str| {
-        result["comparison"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["figure"] == figure)
-            .unwrap()["verdict"]
-            .clone()
-    };
-    assert_eq!(verdict("process_cpu_seconds"), "3.000x (3.000 to 3.000)");
-    assert_eq!(verdict("messages_written"), "no difference");
-    assert_eq!(result["limit"]["memory_max"], "256M");
-    let unit = &result["repetitions"][0]["record"]["measured"]["accounting"];
+    let long = groups.iter().find(|g| g.messages == Some(20_000)).unwrap();
+    assert_eq!(long.stratum(), "codex@over-10000@2026");
+    // The longest session is the tail, though under 64 MiB.
+    let drawn = sample::draw(&rows, 1_000_000_000, 1, &BTreeSet::new());
+    assert!(drawn.chosen.contains(&(Part::Tail, long.key.clone())));
     assert!(
-        unit["unit"].is_string() || unit["not_applied"].is_string(),
-        "{unit}"
+        drawn
+            .chosen
+            .iter()
+            .filter(|(p, _)| *p == Part::Body)
+            .count()
+            >= 2
     );
-    assert!(root.join("tiny/out-base/").is_dir() && root.join("tiny/out-slow/").is_dir());
 }
 
+#[cfg(unix)]
 #[test]
-fn sample_distribution_shows_missing_formats_and_actual_copied_sizes() {
-    let gzip = listed_file(Path::new("/nonexistent"), "codex", "session.jsonl.gz");
-    let mut sqlite = listed_file(Path::new("/nonexistent"), "codex", "state.db");
-    sqlite.bytes = 1024;
-    sqlite.database = true;
-    let copied = Candidate {
-        path: "sample/state.db".into(),
-        rel: sqlite.layout.clone(),
-        stratum: "codex".into(),
-        size: 4096,
-        group: None,
-    };
-    let report = coverage::compare(&[gzip, sqlite], &[copied]);
-    assert_eq!(report["by_origin_and_format"][0]["format"], "gzip");
-    assert_eq!(report["by_origin_and_format"][0]["sample"]["files"], 0);
-    assert_eq!(
-        report["by_origin_and_format"][1]["sample"],
-        json!({"files": 1, "bytes": 4096, "largest_bytes": 4096})
-    );
-    assert_eq!(report["by_origin_and_size"][1]["minimum_bytes"], 1024);
-    assert_eq!(report["by_origin_and_size"][1]["sample"]["files"], 0);
-    assert_eq!(report["by_origin_and_size"][2]["minimum_bytes"], 4096);
+fn the_shipped_binary_s_discovery_lists_a_population_and_marks_databases() {
+    use std::os::unix::fs::PermissionsExt;
+    let (temp, root, _) = population();
+    let db = root.join("home/.hermes/state.db");
+    fs::create_dir_all(db.parent().unwrap()).unwrap();
+    fs::write(&db, b"SQLite format 3\0").unwrap();
+    let session = root.join("home/.claude/projects/-w/s1.jsonl");
+    let shell = env::var("SHELL").unwrap();
+    let binary = temp.path().join("polylogue");
+    fs::write(&binary, format!(
+        "#!{shell}\n[ \"$1 $2\" = \"dev discover\" ] || exit 2\necho '{{\"path\":\"{}\",\"origin\":\"hermes\",\"bytes\":16,\"kind\":\"tool_database\"}}'\necho '{{\"path\":\"{}\",\"origin\":\"claude-code\",\"bytes\":1,\"kind\":\"file\"}}'\n",
+        db.display(), session.display()
+    )).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let rows = inventory::list(&root, &inventory::Lister::Discover(binary), &[]).unwrap();
+    let by_rel: BTreeMap<&str, &Row> = rows.iter().map(|r| (r.rel.as_str(), r)).collect();
+    assert!(by_rel["home/.hermes/state.db"].database);
+    assert!(!by_rel["home/.claude/projects/-w/s1.jsonl"].database);
 }
 
+#[cfg(unix)]
 #[test]
-fn a_failed_build_keeps_the_diagnostic_before_the_generic_panic_hint() {
-    let temp = tempfile::tempdir().unwrap();
-    let stderr = b"first_build: archive writer failed
-run with RUST_BACKTRACE=1
-";
-    let accounting = json!({"outcome": "exit-code", "exit_status": 101});
-    let saved = retain_failed_build(temp.path(), b"partial output", stderr, &accounting).unwrap();
-    assert_eq!(fs::read(saved.join("stderr")).unwrap(), stderr);
-    assert_eq!(fs::read(saved.join("stdout")).unwrap(), b"partial output");
+fn a_home_that_links_elsewhere_keeps_its_paths_under_home() {
+    use std::os::unix::fs::PermissionsExt;
+    let (temp, root, _) = population();
+    let linked = temp.path().join("linked");
+    fs::create_dir_all(&linked).unwrap();
+    std::os::unix::fs::symlink(root.join("home"), linked.join("home")).unwrap();
+    let session = root.join("home/.claude/projects/-w/s1.jsonl");
+    let shell = env::var("SHELL").unwrap();
+    let binary = temp.path().join("polylogue");
+    // Discovery prints the resolved home's paths.
+    fs::write(&binary, format!(
+        "#!{shell}\necho '{{\"path\":\"{}\",\"origin\":\"claude-code\",\"bytes\":1,\"kind\":\"file\"}}'\n",
+        session.display()
+    )).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let rows = inventory::list(&linked, &inventory::Lister::Discover(binary), &[]).unwrap();
+    assert_eq!(rows[0].rel, "home/.claude/projects/-w/s1.jsonl");
+    assert_eq!(rows[0].group, "home/.claude/projects/-w/s1");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_marked_as_a_database_that_is_not_sqlite_is_copied_as_it_is() {
+    let (temp, root, lister) = population();
+    let mut rows =
+        inventory::list(&root, &inventory::Lister::Program(lister.clone()), &[]).unwrap();
+    for row in rows.iter_mut() {
+        row.database = true;
+    }
+    let inventory_dir = temp.path().join("inventory-db");
+    inventory::write(
+        &inventory_dir,
+        &root,
+        &inventory::Lister::Program(lister),
+        &rows,
+    )
+    .unwrap();
+    sample::create(
+        &inventory_dir,
+        1_000_000_000,
+        1,
+        &temp.path().join("s"),
+        "x",
+        None,
+    )
+    .unwrap();
     assert_eq!(
-        serde_json::from_slice::<Value>(&fs::read(saved.join("measurement.json")).unwrap())
-            .unwrap(),
-        accounting
+        fs::read(temp.path().join("s/x/home/.claude/projects/-w/s1.jsonl")).unwrap(),
+        fs::read(root.join("home/.claude/projects/-w/s1.jsonl")).unwrap()
     );
 }

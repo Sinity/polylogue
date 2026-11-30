@@ -27,7 +27,7 @@ fn jsonl(records: &[Json]) -> Vec<u8> {
 /// writer does for one input: a row at the same offset replaces the earlier
 /// one, and of several versions of one message the earliest in the input is
 /// shown.
-fn final_messages(steps: &[crate::parse::Step]) -> Vec<Message> {
+fn final_messages(steps: &[crate::parse::ParseStep]) -> Vec<Message> {
     let mut rows: BTreeMap<u64, Message> = BTreeMap::new();
     for step in &crate::chain_names::tests::settled(steps) {
         for row in &step.output.messages {
@@ -266,6 +266,46 @@ fn an_agent_calls_result_links_the_agent_it_started() {
     assert_eq!(l.child.native().as_str(), "agent-a9");
     assert_eq!(l.call_id.as_deref(), Some("toolu_9"));
     assert_eq!(l.evidence, "toolUseResult.agentId");
+}
+
+#[test]
+fn two_parallel_agent_results_each_link_their_own_call() {
+    // One record answering two agent calls; its metadata is keyed by call.
+    let records = vec![json!({"type":"user","uuid":"r1","sessionId":"s1",
+               "toolUseResult":[
+                   {"tool_use_id":"toolu_b","agentId":"b2","status":"async_launched"},
+                   {"tool_use_id":"toolu_a","agentId":"a1","status":"async_launched"}],
+               "message":{"role":"user","content":[
+                   {"type":"tool_result","tool_use_id":"toolu_a","content":"launched"},
+                   {"type":"tool_result","tool_use_id":"toolu_b","content":"launched"}]}})];
+    let mut parser_state = ParserState::default();
+    let out = run(&main_file("s1"), &mut parser_state, &jsonl(&records), 0)
+        .unwrap()
+        .output;
+    let calls: BTreeMap<String, Option<String>> = out
+        .links
+        .iter()
+        .filter(|l| l.evidence == "toolUseResult.agentId")
+        .map(|l| (l.child.native().to_string(), l.call_id.clone()))
+        .collect();
+    assert_eq!(
+        calls,
+        BTreeMap::from([
+            ("agent-a1".to_owned(), Some("toolu_a".to_owned())),
+            ("agent-b2".to_owned(), Some("toolu_b".to_owned())),
+        ])
+    );
+}
+
+#[test]
+fn the_prompt_source_is_kept_on_the_message() {
+    let records = vec![json!({"type":"user","uuid":"u1","sessionId":"s1",
+        "promptSource":"typed","message":{"role":"user","content":"hello"}})];
+    let mut parser_state = ParserState::default();
+    let out = run(&main_file("s1"), &mut parser_state, &jsonl(&records), 0)
+        .unwrap()
+        .output;
+    assert_eq!(out.messages[0].message.attrs["prompt_source"], "typed");
 }
 
 #[test]
@@ -698,7 +738,7 @@ fn an_event_after_a_reopened_response_follows_the_latest_opened_message() {
         json!({"type":"system","subtype":"informational","uuid":"e1","sessionId":"s1"}),
     ];
     let bytes = jsonl(&records);
-    let after = |steps: Vec<crate::parse::Step>| {
+    let after = |steps: Vec<crate::parse::ParseStep>| {
         crate::chain_names::tests::settled(&steps)
             .iter()
             .flat_map(|step| step.output.events.clone())
@@ -736,7 +776,7 @@ fn a_sessionless_event_follows_the_latest_opened_message_of_any_session() {
         json!({"type":"file-history-snapshot","messageId":"b2","snapshot":{}}),
     ];
     let bytes = jsonl(&records);
-    let after = |steps: Vec<crate::parse::Step>| {
+    let after = |steps: Vec<crate::parse::ParseStep>| {
         crate::chain_names::tests::settled(&steps)
             .iter()
             .flat_map(|step| step.output.events.clone())
@@ -999,7 +1039,11 @@ fn a_parent_before_the_latest_sidechain_record_starts_a_separate_sidechain() {
     );
 }
 
-fn check_appended(parser: &ClaudeCode, records: &[Json], check: impl Fn(&[crate::parse::Step])) {
+fn check_appended(
+    parser: &ClaudeCode,
+    records: &[Json],
+    check: impl Fn(&[crate::parse::ParseStep]),
+) {
     let bytes = jsonl(records);
     check(&[run(parser, &mut ParserState::default(), &bytes, 0).unwrap()]);
     for cut in bytes

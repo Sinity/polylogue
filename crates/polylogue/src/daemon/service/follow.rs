@@ -4,16 +4,12 @@
 //! come from time alone), reads the selection again and looks again only at
 //! the selected sessions whose rows or live state changed since its last
 //! look. A deadline that passes ends the request with a timeout.
-use super::{Failure, accepting};
+use super::Failure;
 use crate::daemon::handler::Call;
 use crate::protocol::follow::{Line, Marks, step};
 use polylogue_model::JsonExt as _;
 use polylogue_model::SessionId;
 use std::sync::Arc;
-use std::time::Duration;
-
-/// Time kept before the deadline to send a waiting listing's reply.
-pub(super) const REPLY_MARGIN: Duration = Duration::from_millis(500);
 
 pub(crate) fn run(
     call: &Call<'_>,
@@ -23,36 +19,20 @@ pub(crate) fn run(
     output: &mut dyn std::io::Write,
 ) -> Result<Marks, Failure> {
     let d = call.daemon;
-    let interests = polylogue_store::completion::Committed {
+    let interests = polylogue_store::completion::CommittedParts {
         content: true,
         authored: true,
         query_records: false,
     };
-    let commits = d
-        .writes
-        .as_ref()
-        .map(|w| w.completion_commits_with_wake(interests, || {}));
-    let limit = polylogue_store::read::limit::ReadLimit::current();
     // A cancelled follow (its client gone, or the daemon stopping) stops
     // waiting for the next commit at once.
-    let _wake = match (&commits, &limit) {
-        (Some(commits), Some(limit)) => {
-            let wake = commits.wake_handle();
-            Some(limit.cancellation.on_cancel(move || {
-                let _ = wake.try_send(());
-            }))
-        }
-        _ => None,
-    };
+    let commits = super::wait::Commits::of(d.writes.completion_commits_with_wake(interests, || {}));
     let mut marks = marks.unwrap_or_default();
-    // The index write counter of the last look; before the first look every
+    // The index commit number of the last look; before the first look every
     // selected session is looked at.
     let mut looked: Option<i64> = None;
     loop {
-        accepting(d)?;
-        if let Some(limit) = &limit {
-            limit.check()?;
-        }
+        commits.check(d)?;
         let now = d.config.requests.now().unix_ms();
         {
             let reader = call.reader()?;
@@ -99,29 +79,12 @@ pub(crate) fn run(
             },
         )
         .map_err(Failure::io)?;
-        let left = limit
-            .as_ref()
-            .and_then(polylogue_store::read::limit::ReadLimit::remaining);
-        if left.is_some_and(|left| left.is_zero()) {
+        if commits.remaining().is_some_and(|left| left.is_zero()) {
             return Err(Failure::store(
                 &polylogue_store::StoreError::ReadDeadlineExceeded,
             ));
         }
-        if commits.is_none() && left.is_none() {
-            return Ok(marks);
-        }
-        match (&commits, left) {
-            (Some(commits), Some(left)) => {
-                let _ = commits.recv_timeout(left);
-            }
-            (Some(commits), None) => {
-                let _ = commits.recv();
-            }
-            // A daemon without a writer commits nothing: only the deadline
-            // can end the follow.
-            (None, Some(left)) => std::thread::sleep(left),
-            (None, None) => unreachable!("returned above"),
-        }
+        call.waiting(|| commits.next(None, "follow wait"));
     }
 }
 
@@ -148,17 +111,9 @@ fn select(
         return Ok(vec![session.to_string()]);
     }
     let fields = ["id".to_owned()];
-    let ask = crate::daemon::query::Ask {
-        text: query,
-        cursor: None,
-        page_size: None,
-        why: false,
-        session: None,
-        context: Arc::clone(operation),
-        embeddings: false,
-        ranking_identity: None,
-        near: None,
+    let ask = crate::daemon::query::QueryRequest {
         fields: &fields,
+        ..crate::daemon::query::QueryRequest::new(query, Arc::clone(operation))
     };
     let mut options = crate::daemon::query::options(reader, &ask, 0)?;
     options.clock = query_language::time::Clock::new(
@@ -179,7 +134,7 @@ fn select(
             }
             Ok(std::ops::ControlFlow::Continue(()))
         })?;
-        Ok(polylogue_reading::execution::Completed {
+        Ok(polylogue_reading::execution::InvocationResult {
             count: Some(out.len() as u64),
             exact: prepared.program().incomplete.is_empty(),
             value: out,
@@ -205,7 +160,7 @@ fn select(
         &ask,
         prepared.query_object()?,
         binding,
-        reader.change_position()?,
+        reader.read_position()?,
     )
     .record(execute)
 }

@@ -31,7 +31,7 @@ fn prepared(d: &test_daemon::TestDaemon, id: &str, text: &str) {
             text: text.into(),
             refs: vec![],
             left_out: vec![],
-            prepared_position: None,
+            read_position: None,
         }),
     )
     .unwrap();
@@ -74,10 +74,70 @@ fn concurrent_claims_hand_each_delivery_over_once() {
         "a claimed delivery is never sent again"
     );
     // The hook records `delivered` once it has written the text; until
-    // then the claim leaves no outcome, and nothing hands it out again.
+    // then the claim is `unknown`, and nothing hands it out again.
     let reader = d.daemon.reads.reader().unwrap();
     let (row, _) = reader.delivery("message-a").unwrap().unwrap();
-    assert!(row.events.is_empty());
+    assert_eq!(row.events, ["unknown"]);
+}
+
+/// The `deliveries` unit's outcome of one delivery.
+fn outcome(d: &test_daemon::TestDaemon, id: &str) -> serde_json::Value {
+    let answer = crate::test_daemon::Call::new(
+        "rows",
+        serde_json::json!({"selection": format!("deliveries where id:{id}"), "fields": ["id", "outcome"]}),
+    )
+    .answer(&d.daemon);
+    // Right after a restart the answer is degraded while folders are checked.
+    let rows = crate::test_answers::listing(answer)
+        .value()
+        .expect("the deliveries listing answers")["rows"]
+        .clone();
+    assert_eq!(rows.as_array().map(Vec::len), Some(1), "{rows}");
+    rows[0]["outcome"].clone()
+}
+
+/// A claim is committed before the hook gets the text: after a restart
+/// between the hand-over and the receipt, the message is neither handed out
+/// again nor marked `not_sent` by the start's sweep of pending messages, and
+/// stays `unknown` until the late receipt resolves it.
+#[test]
+fn a_claimed_message_survives_a_restart_unresolved_and_is_not_offered_again() {
+    let mut d = test_daemon::start_with_clock("mailbox", at("2026-03-01T10:05:00Z"));
+    prepared(&d, "message-a", "first");
+    crate::mailbox::raise(d.daemon.acts.mail(), &s1()).unwrap();
+    assert_eq!(claim_ids(&d), ["message-a"]);
+    assert_eq!(outcome(&d, "message-a"), "unknown");
+    d.restart();
+    crate::mailbox::raise(d.daemon.acts.mail(), &s1()).unwrap();
+    assert!(
+        claim_ids(&d).is_empty(),
+        "a claim is never handed out twice"
+    );
+    assert_eq!(outcome(&d, "message-a"), "unknown");
+    // The hook's receipt, late; a repeat of it changes nothing.
+    for request in ["receipt-a", "receipt-a"] {
+        crate::test_answers::ok(
+            crate::test_daemon::Call::new(
+                "internal delivery-event",
+                serde_json::json!({"delivery": "message-a", "outcome": "delivered"}),
+            )
+            .id(request)
+            .channel(command_surface::Via::Hook)
+            .answer(&d.daemon),
+        );
+    }
+    crate::test_answers::ok(
+        crate::test_daemon::Call::new(
+            "set",
+            serde_json::json!({"key":"drive.client_id","value":"synthetic-client"}),
+        )
+        .answer(&d.daemon),
+    );
+    assert_eq!(outcome(&d, "message-a"), "delivered");
+    let reader = d.daemon.reads.reader().unwrap();
+    let (row, _) = reader.delivery("message-a").unwrap().unwrap();
+    assert_eq!(row.events.len(), 2, "{:?}", row.events);
+    assert_eq!(row.outcome(), Some(DeliveryOutcome::Delivered));
 }
 
 /// A message is refused, and the refusal recorded, when no channel reaches
@@ -531,4 +591,24 @@ fn resume_with_missing_directory_is_refused_by_name() {
         detail("claude-code:s9", "resume-missing"),
         "directory_missing(/home/op/gone)"
     );
+}
+
+/// Allowing a request is the operator's, or the starter's of that hosted
+/// session; an observed session's requests (no starter) are the operator's.
+#[test]
+fn only_the_operator_or_the_starter_allows_a_request() {
+    use polylogue_model::{Author, SessionId};
+    let agent = |id: &str| Author::Agent(Some(SessionId::parse(id).unwrap()));
+    let starter = agent("claude-code:starter");
+    assert!(super::may_allow(&Author::Operator, None));
+    assert!(super::may_allow(&Author::Operator, Some(&starter)));
+    assert!(super::may_allow(&starter, Some(&starter)));
+    assert!(!super::may_allow(&agent("codex:other"), Some(&starter)));
+    assert!(!super::may_allow(&starter, None));
+    assert!(!super::may_allow(&Author::Unattributed, None));
+    // An unknown starter matches no one, unknown callers included.
+    assert!(!super::may_allow(
+        &Author::Unattributed,
+        Some(&Author::Unattributed)
+    ));
 }

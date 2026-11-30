@@ -47,5 +47,4 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
 }
 
 #[cfg(test)]
-#[path = "record_seek/tests.rs"]
 mod tests;

@@ -58,23 +58,22 @@ fn capture(
     batch.parse[0].parsed_upto = batch.length;
     // Even a kept capture-read record of the harness file cannot authenticate
     // who sent the field.
-    batch.capture_read = Some(crate::capture_read::CaptureRead {
-        version: crate::capture_read::CaptureRead::VERSION,
-        route: crate::capture_read::ReadRoute::NativeCapture,
-        source: crate::capture_read::SourceSelector {
+    batch.capture_read = Some(crate::source_read::SourceRead {
+        version: crate::source_read::SourceRead::VERSION,
+        route: crate::source_read::ReadRoute::NativeCapture,
+        source: crate::source_read::SourceSelector {
             origin: "claude-code".into(),
             machine: "m".into(),
             path_bytes: b"/p/hook.jsonl".to_vec(),
         },
-        range: crate::capture_read::RawRange {
+        range: crate::source_read::RawRange {
             start: 0,
             end: batch.length,
         },
         hash: BlobHash::of(&bytes),
         observed_at: polylogue_model::Timestamp::from_unix_ms(1).unwrap(),
-        generation: None,
+        file_state: None,
         raw_total: None,
-        previous_revision: None,
         chunks: Vec::new(),
     });
     let mut raw = batch.clone();
@@ -126,10 +125,10 @@ fn unauthenticated_hook_field_stays_unknown() {
         );
         injections
     };
-    let mut reading = crate::writer::Replacement::new().unwrap();
-    reading.push(&mut step).unwrap();
+    let mut replacement = crate::writer::Replacement::new().unwrap();
+    replacement.push(&mut step).unwrap();
     w.writer
-        .replace_chain(input, chain, length, reading)
+        .replace_chain(input, chain, length, replacement)
         .unwrap();
     assert_eq!(
         pool.reader()
@@ -138,7 +137,7 @@ fn unauthenticated_hook_field_stays_unknown() {
             .unwrap(),
         expected
     );
-    crate::archive::open_write(&w.archive.archive_db(), 1)
+    crate::archive::open_write(&w.archive.paths.inputs_db(), 1)
         .unwrap()
         .execute("DELETE FROM extent WHERE input='hook-input'", [])
         .unwrap();
@@ -185,7 +184,7 @@ fn forged_imported_observation_stays_outside_local_membership() {
         .conn()
         .unwrap()
         .query_row(
-            "SELECT i.id FROM message_injection_field f JOIN input_ref i ON i.pk=f.input_pk",
+            "SELECT i.id FROM message_hook_field f JOIN input_key i ON i.pk=f.input_pk",
             [],
             |row| row.get(0),
         )

@@ -48,5 +48,19 @@
       "parent": "codex:019a0000-0000-7000-8000-0000000000aa",
       "child": "codex:019a0000-0000-7000-8000-000000000001"
     }
-  ]
+  ],
+  "counts": {
+    "records": 8,
+    "used": {
+      "inter_agent_communication_metadata": 1,
+      "response_item/agent_message": 1,
+      "response_item/message": 3,
+      "session_meta": 1
+    },
+    "skipped": {
+      "compacted: copied from the parent thread, which stores it": 1,
+      "turn_context: copied from the parent thread, which stores it": 1
+    },
+    "unreadable": {}
+  }
 }

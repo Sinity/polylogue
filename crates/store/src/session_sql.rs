@@ -90,9 +90,9 @@ pub fn counts_as_action(t: &str) -> String {
 /// one. Withdrawn titles are not shown.
 pub fn display_title(s: &str) -> String {
     format!(
-        "COALESCE((SELECT group_concat(tv.value, ' | ') FROM (SELECT DISTINCT json_extract(ta.value, '$') AS value FROM source_annotation_link tl \
-         JOIN source_annotation ta ON ta.id = tl.annotation AND ta.kind = 'title' \
-         JOIN source_revision_state ts ON ts.id = ta.id AND ts.current = 1 AND ts.withdrawn = 0 \
+        "COALESCE((SELECT group_concat(tv.value, ' | ') FROM (SELECT DISTINCT json_extract(ta.value, '$') AS value FROM authored.annotation_link tl \
+         JOIN authored.annotation ta ON ta.id = tl.annotation AND ta.kind = 'title' \
+         JOIN authored.annotation_current ts ON ts.id = ta.id AND ts.state='current' \
          WHERE tl.ref = 'session:' || {s}.id AND tl.role = 'about' ORDER BY 1) tv), \
          {s}.title, {s}.prompt_title)"
     )
@@ -100,13 +100,13 @@ pub fn display_title(s: &str) -> String {
 
 pub fn current(s: &str, name: &str) -> String {
     format!(
-        "(NOT EXISTS(SELECT 1 FROM summary_due dd WHERE dd.session_pk={s}.pk) AND EXISTS(SELECT 1 FROM summary_state ds WHERE ds.session_pk={s}.pk AND ds.name='{name}' AND pl_summary_current(ds.name,ds.version)))"
+        "(NOT EXISTS(SELECT 1 FROM summary_pending dd WHERE dd.session_pk={s}.pk) AND EXISTS(SELECT 1 FROM summary_state ds WHERE ds.session_pk={s}.pk AND ds.name='{name}' AND pl_summary_current(ds.name,ds.version)))"
     )
 }
 
 pub fn span(s: &str, column: &str) -> String {
     format!(
-        "(SELECT ss.{column} FROM session_span ss WHERE ss.session_pk={s}.pk AND {})",
+        "(SELECT ss.{column} FROM session_timing ss WHERE ss.session_pk={s}.pk AND {})",
         current(s, "session_span")
     )
 }
@@ -176,61 +176,44 @@ pub fn compute_count(s: &str, column: &str) -> String {
 }
 
 /// `column` (a reference) names the record `root` (an SQL expression giving
-/// its reference without a revision) or one exact revision of it.
+/// its reference without a revision, printed by `pl_reference`) or one exact
+/// revision of it. A root escapes `@` (docs/references.md#escapes), so its
+/// revisions are exactly the references that start with it and `@`.
 pub(crate) fn names_record(column: &str, root: &str) -> String {
     format!("({column}={root} OR ({column}>{root}||'@' AND {column}<{root}||'A'))")
 }
 
-/// `column` (a reference) starts with `prefix` (an SQL expression) and `#`:
-/// it names a part of what `prefix` names.
-fn names_part(column: &str, prefix: &str) -> String {
-    format!("({column}>{prefix}||'#' AND {column}<{prefix}||'$')")
-}
-
-/// `column` (a reference) names the message whose ID is `id` (an SQL
-/// expression) or something inside it: a block, or a span of either.
-fn names_message(column: &str, id: &str) -> String {
-    format!(
-        "({column}='message:'||{id} OR {} OR {} OR {})",
-        names_part(column, &format!("'block:'||{id}")),
-        names_part(column, &format!("'span:message:'||{id}")),
-        names_part(column, &format!("'span:block:'||{id}")),
-    )
-}
-
-/// Annotation `a` is about session `s` or something in it: one of its
-/// messages or tool calls, or a block or span inside a message.
-/// The containment is `Reference::container`'s, written over stored IDs.
+/// Annotation `a` is about session `s` or something in it: one of its tool
+/// calls or messages, or a block, attachment or span inside one, as the
+/// reference parser reads them.
 fn about_session(a: &str, s: &str) -> String {
     format!(
-        "EXISTS(SELECT 1 FROM source_annotation_link l WHERE l.annotation={a}.id AND l.role='about' AND (l.ref='session:'||{s}.id OR {} OR EXISTS(SELECT 1 FROM message m WHERE m.session_pk={s}.pk AND {})))",
-        names_part("l.ref", &format!("'tool:'||{s}.id")),
-        names_message("l.ref", "m.id")
+        "EXISTS(SELECT 1 FROM authored.annotation_link l WHERE l.annotation={a}.id AND l.role='about' AND (pl_reference_session(l.ref)={s}.id OR pl_reference_message(l.ref) IN (SELECT m.id FROM message m WHERE m.session_pk={s}.pk)))"
     )
 }
 
 /// A current reply names the question's root or one exact revision.
 pub fn answered(r: &str) -> String {
     format!(
-        "({r}.kind='question' AND EXISTS(SELECT 1 FROM source_annotation_link al JOIN source_annotation aa ON aa.id=al.annotation JOIN source_revision_state ar ON ar.id=aa.id AND ar.current=1 AND ar.withdrawn=0 WHERE al.role='replies_to' AND {}))",
-        names_record("al.ref", &format!("'annotation:'||{r}.root"))
+        "({r}.kind='question' AND EXISTS(SELECT 1 FROM authored.annotation_link al JOIN authored.annotation aa ON aa.id=al.annotation JOIN authored.annotation_current ar ON ar.id=aa.id AND ar.state='current' WHERE al.role='replies_to' AND {}))",
+        names_record("al.ref", &format!("pl_reference('annotation',{r}.root)"))
     )
 }
 
 /// Open work follows current authored answers, decisions, judgments and blockers.
 pub fn open_annotation(r: &str) -> String {
-    let root = format!("'annotation:'||{r}.root");
+    let root = format!("pl_reference('annotation',{r}.root)");
     let reply = names_record("rl.ref", &root);
     let blocks = names_record("bl.ref", &root);
-    let blocker_answered = names_record("repl.ref", "'annotation:'||ba.root");
+    let blocker_answered = names_record("repl.ref", "pl_reference('annotation',ba.root)");
     let closed = format!(
-        "EXISTS(SELECT 1 FROM source_annotation_link rl JOIN source_annotation ra ON ra.id=rl.annotation JOIN source_revision_state rr ON rr.id=ra.id AND rr.current=1 AND rr.withdrawn=0 WHERE {reply} AND ((rl.role='about' AND ra.kind='decision') OR (rl.role ='replies_to' AND EXISTS(SELECT 1 FROM source_annotation_link jl JOIN source_annotation ja ON ja.id=jl.annotation AND ja.kind='judgment' AND ja.author='operator' AND ja.key='accepted' JOIN source_revision_state jr ON jr.id=ja.id AND jr.current=1 AND jr.withdrawn=0 WHERE jl.role='about' AND (jl.ref='annotation:'||ra.root OR jl.ref='annotation:'||ra.root||'@'||ra.id)))))"
+        "EXISTS(SELECT 1 FROM authored.annotation_link rl JOIN authored.annotation ra ON ra.id=rl.annotation JOIN authored.annotation_current rr ON rr.id=ra.id AND rr.state='current' WHERE {reply} AND ((rl.role='about' AND ra.kind='decision') OR (rl.role ='replies_to' AND EXISTS(SELECT 1 FROM authored.annotation_link jl JOIN authored.annotation ja ON ja.id=jl.annotation AND ja.kind='judgment' AND ja.author='operator' AND ja.key='accepted' JOIN authored.annotation_current jr ON jr.id=ja.id AND jr.state='current' WHERE jl.role='about' AND (jl.ref=pl_reference('annotation',ra.root) OR jl.ref=pl_reference('annotation',ra.root,ra.id))))))"
     );
     let blocked = format!(
-        "EXISTS(SELECT 1 FROM source_annotation_link bl JOIN source_annotation ba ON ba.id=bl.annotation JOIN source_revision_state br ON br.id=ba.id AND br.current=1 AND br.withdrawn=0 WHERE bl.role='blocks' AND {blocks} AND NOT EXISTS(SELECT 1 FROM source_annotation_link repl JOIN source_revision_state repls ON repls.id=repl.annotation AND repls.current=1 AND repls.withdrawn=0 WHERE repl.role ='replies_to' AND {blocker_answered}))"
+        "EXISTS(SELECT 1 FROM authored.annotation_link bl JOIN authored.annotation ba ON ba.id=bl.annotation JOIN authored.annotation_current br ON br.id=ba.id AND br.state='current' WHERE bl.role='blocks' AND {blocks} AND NOT EXISTS(SELECT 1 FROM authored.annotation_link repl JOIN authored.annotation_current repls ON repls.id=repl.annotation AND repls.state='current' WHERE repl.role ='replies_to' AND {blocker_answered}))"
     );
     format!(
-        "(EXISTS(SELECT 1 FROM source_revision_state os WHERE os.id={r}.id AND os.current=1 AND os.withdrawn=0) AND (({r}.kind IN ('question','goal','problem') AND NOT {} AND NOT {closed}) OR {blocked}))",
+        "(EXISTS(SELECT 1 FROM authored.annotation_current os WHERE os.id={r}.id AND os.state='current') AND (({r}.kind IN ('question','goal','problem') AND NOT {} AND NOT {closed}) OR {blocked}))",
         answered(r)
     )
 }
@@ -241,9 +224,9 @@ pub fn ends_open(s: &str) -> String {
         unanswered_prompt(&format!("{s}.pk")),
         unfinished_tool_call(&format!("{s}.pk"))
     );
-    let replied = names_record("reply.ref", "'annotation:'||a.root");
+    let replied = names_record("reply.ref", "pl_reference('annotation',a.root)");
     format!(
-        "(coalesce({last},0) OR json_extract({s}.live_facts,'$.todo') IS NOT NULL OR EXISTS(SELECT 1 FROM source_annotation a JOIN source_annotation_link l ON l.annotation=a.id AND l.role='about' JOIN source_revision_state ar ON ar.id=a.id AND ar.current=1 AND ar.withdrawn=0 WHERE l.ref='session:'||{s}.id AND ((a.kind='outcome' AND (json_extract(a.value,'$')='{partial}' OR json_extract(a.value,'$.text')='{partial}')) OR (a.kind='handoff' AND NOT EXISTS(SELECT 1 FROM source_annotation_link reply JOIN source_revision_state rr ON rr.id=reply.annotation AND rr.current=1 AND rr.withdrawn=0 WHERE reply.role ='replies_to' AND {replied})))))",
+        "(coalesce({last},0) OR json_extract({s}.live_facts,'$.todo') IS NOT NULL OR EXISTS(SELECT 1 FROM authored.annotation a JOIN authored.annotation_link l ON l.annotation=a.id AND l.role='about' JOIN authored.annotation_current ar ON ar.id=a.id AND ar.state='current' WHERE l.ref='session:'||{s}.id AND ((a.kind='outcome' AND (json_extract(a.value,'$')='{partial}' OR json_extract(a.value,'$.text')='{partial}')) OR (a.kind='handoff' AND NOT EXISTS(SELECT 1 FROM authored.annotation_link reply JOIN authored.annotation_current rr ON rr.id=reply.annotation AND rr.state='current' WHERE reply.role ='replies_to' AND {replied})))))",
         partial = polylogue_model::annotation::values::Outcome::Partial.as_str(),
     )
 }
@@ -260,13 +243,13 @@ pub fn failure_streak(s: &str) -> String {
 }
 pub fn corrections(s: &str) -> String {
     format!(
-        "(SELECT count(DISTINCT a.id) FROM source_annotation a JOIN source_revision_state ar ON ar.id=a.id AND ar.current=1 AND ar.withdrawn=0 WHERE a.kind='correction' AND a.author='operator' AND {})",
+        "(SELECT count(DISTINCT a.id) FROM authored.annotation a JOIN authored.annotation_current ar ON ar.id=a.id AND ar.state='current' WHERE a.kind='correction' AND a.author='operator' AND {})",
         about_session("a", s)
     )
 }
 pub fn open_items(s: &str) -> String {
     format!(
-        "(SELECT count(*) FROM source_annotation a WHERE a.kind IN ('question','problem') AND {} AND {})",
+        "(SELECT count(*) FROM authored.annotation a WHERE a.kind IN ('question','problem') AND {} AND {})",
         open_annotation("a"),
         about_session("a", s)
     )
@@ -291,7 +274,7 @@ pub fn outlier(s: &str) -> String {
 }
 pub fn triage_score(s: &str) -> String {
     format!(
-        "CASE WHEN EXISTS(SELECT 1 FROM source_annotation a JOIN source_annotation_link l ON l.annotation=a.id AND l.role='about' JOIN source_revision_state ar ON ar.id=a.id AND ar.current=1 AND ar.withdrawn=0 WHERE a.kind='tag' AND a.key='triaged' AND l.ref='session:'||{s}.id AND a.created_at>{s}.last_active_at) THEN 0 ELSE {}+({}>=3)+{}+({}>=3)+{} END",
+        "CASE WHEN EXISTS(SELECT 1 FROM authored.annotation a JOIN authored.annotation_link l ON l.annotation=a.id AND l.role='about' JOIN authored.annotation_current ar ON ar.id=a.id AND ar.state='current' WHERE a.kind='tag' AND a.key='triaged' AND l.ref='session:'||{s}.id AND a.created_at>{s}.last_active_at) THEN 0 ELSE {}+({}>=3)+{}+({}>=3)+{} END",
         unrecovered_failures(s),
         failure_streak(s),
         outlier(s),
@@ -372,11 +355,6 @@ pub(crate) fn unpriced_in(sessions: &str) -> String {
 /// is priced. The field, `agg`, `compare` and `usage` all read it.
 pub(crate) fn cost_of(sessions: &str) -> String {
     own_responses_sum(sessions, "cost_nusd")
-}
-
-/// A stored message timestamp, for reads that take millisecond bounds.
-pub fn message_time_ms(at: jiff::Timestamp) -> i64 {
-    at.as_millisecond()
 }
 
 #[cfg(test)]

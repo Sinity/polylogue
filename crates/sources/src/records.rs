@@ -66,17 +66,24 @@ impl Records {
             self.counts.unread(kind, &path);
         }
         let public_kind = declared.kind(kind);
+        // The key is the JSON array `[kind, table?, path]`; its first members
+        // are the same for every shape of this record, so they are written once.
+        let mut prefix = match table {
+            Some(table) => serde_json::to_string(&(public_kind, table)),
+            None => serde_json::to_string(&(public_kind,)),
+        }
+        .expect("string tuple");
+        prefix.pop();
+        prefix.push(',');
         for (path, mut shape) in accounting.shapes {
             shape.record_kind = public_kind.to_owned();
             shape.table = table.map(str::to_owned);
             if unknown && path.is_empty() {
                 shape.unknown_table_count += 1;
             }
-            let key = match table {
-                Some(table) => serde_json::to_string(&(public_kind, table, &path)),
-                None => serde_json::to_string(&(public_kind, &path)),
-            }
-            .expect("string tuple");
+            let mut key = prefix.clone();
+            key.push_str(&serde_json::to_string(&path).expect("string"));
+            key.push(']');
             self.counts
                 .wire_shapes
                 .entry(key)
@@ -130,11 +137,6 @@ impl Records {
         );
         self.account("table metadata", metadata, &METADATA, Some(table), false);
     }
-    /// A row disappearance carries table identity and framing fields rather
-    /// than a replacement sample of that table's columns.
-    pub fn unknown_table_gone(&mut self, table: &str, record: &Json, envelope: &Fields) {
-        self.account("gone", record, envelope, Some(table), true);
-    }
 
     pub fn unknown_table_schema(&mut self, table: &str, schema: &Json) {
         static SCHEMA: Fields = Fields::new(
@@ -168,7 +170,7 @@ impl Records {
                 ("timestamp", Rule::Read(T::StringOrNumber)),
             ],
         );
-        // Each declaration has a kind of its own: a reading declares one
+        // Each declaration has a kind of its own: a parse declares one
         // shape per kind and path.
         static PAYLOAD: Fields = Fields::new(
             "event_payload",

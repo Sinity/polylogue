@@ -174,7 +174,7 @@ fn filtered_search_has_the_same_rows_on_every_surface() {
             serde_json::json!({"selection": text, "page_size": 50, "why": true}),
             "socket-query".into(),
         );
-        let socket = crate::client::call(&r.web.daemon.archive.socket(), &request).unwrap();
+        let socket = crate::client::call(&r.web.daemon.address().socket, &request).unwrap();
         let response = http
             .block_on(
                 router(Arc::clone(&r.web)).oneshot(

@@ -125,7 +125,7 @@ fn fixture(dir: &std::path::Path) -> crate::Fixture {
 }
 fn capture(id: &str, text: &str) -> serde_json::Value {
     serde_json::json!({"schema_version":1,"polylogue_capture_kind":"browser_llm_session",
-        "provenance":{"captured_at":"2026-10-24T00:00:00Z","source_url":"https://chatgpt.com/c/example"},
+        "provenance":{"captured_at":"2026-10-24T00:00:00Z","source_url":format!("https://chatgpt.com/c/{id}")},
         "session":{"provider":"chatgpt","provider_session_id":id,"turns":[{"provider_turn_id":"m1","role":"user","text":text}]}})
 }
 
@@ -379,7 +379,9 @@ fn web_chat_acts_run_through_the_command_line_and_the_popup() {
 
     // Settings are written once the first index build has finished.
     crate::cli::wait_status(&environment, |_| true);
-    cli(&["set", "browser.actions", "on"]);
+    // Turning on browser actions is the operator's.
+    let set = environment.operator_output(&["set", "browser.actions", "on"]);
+    assert!(set.status.success(), "{set:?}");
     let held = json_of(&[
         "session:chatgpt:conv-1",
         "send",
@@ -436,6 +438,4 @@ fn web_chat_acts_run_through_the_command_line_and_the_popup() {
     assert!(found(&job, "status", "waiting"), "{job}");
     let cancelled = json_of(&["import", "chatgpt", "--cancel"]);
     assert!(found(&cancelled, "status", "cancelled"), "{cancelled}");
-    let help = cli(&["help", "backfill"]);
-    assert!(help.contains("import PROVIDER"), "{help}");
 }

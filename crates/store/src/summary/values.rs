@@ -1,12 +1,12 @@
 //! What each session contributes to completion (`session_value`,
 //! `session_first_prompt`): the models its messages name and the tools its
 //! calls use, with counts, and its first typed prompt, folded over its rows.
-//! A row whose count changes takes the summary transaction's write counter,
+//! A row whose count changes takes the summary transaction's commit number,
 //! and the completion catalog copies the rows changed since it was
 //! published; a value the session no longer has keeps its row with count 0
 //! so the catalog sees the removal.
 use super::Output;
-use super::fold::{Context, Flow, Fold, SessionRow};
+use super::ordered::{Context, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -23,27 +23,19 @@ pub(crate) struct Value {
     first_prompt: Option<i64>,
 }
 
-impl Value {
-    pub(super) fn offset_key(&mut self, offset: i64) -> bool {
-        if let Some(pk) = &mut self.first_prompt
-            && offset != 0
-        {
-            *pk += offset;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-impl Fold for Values {
+impl OrderedSummary for Values {
     type State = Value;
     const NAME: &'static str = "values";
     const VERSION: i64 = 1;
 
-    fn step(state: &mut Value, row: &SessionRow, _: &Context<'_>, _: &mut Output) -> Result<Flow> {
+    fn step(
+        state: &mut Value,
+        row: &SessionRow,
+        _: &Context<'_>,
+        _: &mut Output,
+    ) -> Result<ResumeCheck> {
         let SessionRow::Message(m) = row else {
-            return Ok(Flow::Continue);
+            return Ok(ResumeCheck::Continue);
         };
         if let Some(model) = m.model.as_deref().filter(|m| !m.is_empty()) {
             *state
@@ -53,12 +45,13 @@ impl Fold for Values {
                 .entry(model.into())
                 .or_default() += 1;
         }
-        for call in &m.calls {
+        // A call whose tool the source does not name counts under no name.
+        for tool in m.calls.iter().filter_map(|call| call.tool.as_deref()) {
             *state
                 .counts
                 .entry("tool".into())
                 .or_default()
-                .entry(call.tool.clone())
+                .entry(tool.into())
                 .or_default() += 1;
         }
         if state.first_prompt.is_none()
@@ -68,7 +61,7 @@ impl Fold for Values {
         {
             state.first_prompt = Some(m.pk);
         }
-        Ok(Flow::Continue)
+        Ok(ResumeCheck::Continue)
     }
 
     fn end(state: &Value, _: &Context<'_>, out: &mut Output) -> Result<()> {
@@ -81,14 +74,16 @@ impl Fold for Values {
 /// when it moved.
 pub(super) fn apply(conn: &Connection, session_pk: i64, value: &Value, counter: i64) -> Result<()> {
     let stored: Vec<((String, String), i64)> = conn
-        .prepare_cached("SELECT field, value, count FROM session_value WHERE session_pk = ?1")?
+        .prepare_cached(
+            "SELECT field, value, count FROM session_field_count WHERE session_pk = ?1",
+        )?
         .query_map([session_pk], |row| {
             Ok(((row.get(0)?, row.get(1)?), row.get(2)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut set = conn.prepare_cached(
-        "INSERT INTO session_value(session_pk, field, value, count, changed) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(session_pk, field, value) DO UPDATE SET count = excluded.count, changed = excluded.changed",
+        "INSERT INTO session_field_count(session_pk, field, value, count, commit_number) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(session_pk, field, value) DO UPDATE SET count = excluded.count, commit_number = excluded.commit_number",
     )?;
     let mut wanted: BTreeMap<(String, String), i64> = value
         .counts
@@ -114,9 +109,9 @@ pub(super) fn apply(conn: &Connection, session_pk: i64, value: &Value, counter: 
         .optional()?;
     if first != Some(value.first_prompt) {
         conn.prepare_cached(
-            "INSERT INTO session_first_prompt(session_pk, message_pk, changed) VALUES (?1, ?2, ?3)
+            "INSERT INTO session_first_prompt(session_pk, message_pk, commit_number) VALUES (?1, ?2, ?3)
              ON CONFLICT(session_pk) DO UPDATE SET message_pk = excluded.message_pk,
-               changed = excluded.changed",
+               commit_number = excluded.commit_number",
         )?
         .execute(params![session_pk, value.first_prompt, counter])?;
     }

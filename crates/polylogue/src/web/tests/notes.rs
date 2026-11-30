@@ -238,6 +238,23 @@ fn agent_write(f: &Fixture, request: crate::test_daemon::Call) -> Value {
         other => panic!("expected an authored step: {other:?}"),
     }
 }
+/// One line written by the operator (an identified caller with a
+/// terminal), returning its single step's reply.
+fn operator_write(f: &Fixture, request: crate::test_daemon::Call) -> Value {
+    let answer = request.by_operator().answer(&f.daemon.daemon);
+    assert_eq!(answer.exit_code(), 0, "{answer:?}");
+    // The reads that follow are other requests: they see the write once the
+    // index has taken it in.
+    f.daemon.wait_for(|_| true);
+    match crate::test_answers::step(answer) {
+        crate::protocol::line::StepAnswer::Wrote(reply) => serde_json::to_value(reply).unwrap(),
+        crate::protocol::line::StepAnswer::WroteEach(reply) => serde_json::to_value(reply).unwrap(),
+        other => panic!("expected an authored step: {other:?}"),
+    }
+}
+fn operator_line(f: &Fixture, id: &str, rows: Value) -> Value {
+    operator_write(f, crate::test_daemon::Call::new("rows", rows).id(id))
+}
 fn agent_assert(f: &Fixture, id: &str, value: &str) {
     agent_write(f, crate::test_daemon::Call::new("rows", note(value)).id(id));
 }
@@ -250,22 +267,91 @@ fn about(row: &Annotation) -> Vec<String> {
         .collect()
 }
 
+/// Nothing an HTTP request carries shows the operator typed it: a note
+/// written over HTTP is stored with its author unknown and `via: web`, and
+/// a calling session named in the body does not make it that session's.
 #[test]
-fn operator_edits_and_judgments_keep_earlier_revisions() {
+fn a_note_written_over_http_is_stored_with_its_author_unknown() {
     run(async {
         let f = fixture();
-        write_one(&f, "own", note("first <script>")).await;
-        revise(&f, "edit", "own", "own", json!("second")).await;
+        write_one(&f, "http-note", note("written over http")).await;
+        let body = json!({
+            "operation": "rows",
+            "request_id": "http-claim",
+            "session": "claude-code:http-claimed",
+            "arguments": note("named session"),
+        });
+        let request = Http::post("/api/v1/rows")
+            .header(header::ORIGIN, "http://127.0.0.1:8765")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::HOST, "127.0.0.1:8765")
+            .header(header::COOKIE, "polylogue_notes=token")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = router(Arc::clone(&f.web)).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        for root in ["http-note", "http-claim"] {
+            let row = stored(&f, &format!("{root}-1"), &format!("{root}-1")).await;
+            assert_eq!(
+                row.fact.author,
+                polylogue_model::Author::Unattributed,
+                "{root}"
+            );
+            assert_eq!(
+                row.fact.via,
+                polylogue_model::authorship::Channel::Web,
+                "{root}"
+            );
+        }
+    });
+}
+
+#[test]
+/// Revisions and judgments keep what came before, read back through the
+/// web: the operator's edit of his note, an agent's edit of it, and the
+/// operator's judgments of an agent's proposal. The writes come from
+/// identified callers (over HTTP the author is the peer process's,
+/// `authorship.rs`).
+fn edits_and_judgments_keep_earlier_revisions() {
+    run(async {
+        let f = fixture();
+        operator_line(&f, "own", note("first <script>"));
+        operator_line(
+            &f,
+            "edit",
+            json!({"selection":"annotation:own-1@own-1","steps":[{"verb":"edit","text":"second"}]}),
+        );
         let old = stored(&f, "own-1", "own-1").await;
         assert_eq!(old.fact.value, Some(json!("first <script>")));
         assert_eq!(old.fact.author, polylogue_model::Author::Operator);
-        assert_eq!(old.fact.via, polylogue_model::authorship::Channel::Web);
+        // An edit by another author than the original keeps the earlier
+        // revisions too.
+        agent_write(
+            &f,
+            crate::test_daemon::Call::new("rows", json!({"selection":"annotation:own-1@edit-1", "steps":[{"verb":"edit","text":"third, by an agent"}]})).id("agent-edit"),
+        );
+        let operators = stored(&f, "own-1", "edit-1").await;
+        assert_eq!(operators.fact.value, Some(json!("second")));
+        assert_eq!(operators.fact.author, polylogue_model::Author::Operator);
+        let agents = stored(&f, "own-1", "agent-edit-1").await;
+        assert_eq!(agents.fact.value, Some(json!("third, by an agent")));
+        assert!(agents.fact.author.is_agent(), "{:?}", agents.fact.author);
+        // The operator accepts it, so it is no longer pending below.
+        operator_line(
+            &f,
+            "accept-agent-edit",
+            json!({"selection":"annotation:own-1@agent-edit-1","steps":[{"verb":"judge","verdict":"accept","reason":"fine"}]}),
+        );
         agent_assert(&f, "agent", "proposal");
         for (id, key, reason) in [
             ("accept", "accepted", "checked"),
             ("reject", "rejected", "reconsidered"),
         ] {
-            command(&f, "rows", id, json!({"selection":"annotation:agent-1@agent-1","steps":[{"verb":"judge","verdict":if key == "accepted" {"accept"} else {"reject"},"reason":reason}]})).await;
+            operator_line(
+                &f,
+                id,
+                json!({"selection":"annotation:agent-1@agent-1","steps":[{"verb":"judge","verdict":if key == "accepted" {"accept"} else {"reject"},"reason":reason}]}),
+            );
         }
         // Judging the revision again revises the operator's judgment of it.
         let current = query(
@@ -290,7 +376,11 @@ fn operator_edits_and_judgments_keep_earlier_revisions() {
         let pending = query(&f, "annotations where agent:true judged:unknown").await;
         assert_eq!(pending["count"], 1);
         assert_eq!(pending["rows"][0]["id"], "agent-new-1");
-        let retry = command(&f,"rows","reject",json!({"selection":"annotation:agent-1@agent-1","steps":[{"verb":"judge","verdict":"reject","reason":"reconsidered"}]})).await;
+        let retry = operator_line(
+            &f,
+            "reject",
+            json!({"selection":"annotation:agent-1@agent-1","steps":[{"verb":"judge","verdict":"reject","reason":"reconsidered"}]}),
+        );
         assert_eq!(retry["repeat"], true);
         assert_eq!(
             query(
@@ -300,13 +390,10 @@ fn operator_edits_and_judgments_keep_earlier_revisions() {
             .await["count"],
             2
         );
-        command(
+        operator_write(
             &f,
-            "rows",
-            "withdraw-agent",
-            json!({"selection":"annotation:agent-1@agent-new-1","steps":[{"verb":"withdraw","reason":"closed"}]}),
-        )
-        .await;
+            crate::test_daemon::Call::new("rows", json!({"selection":"annotation:agent-1@agent-new-1","steps":[{"verb":"withdraw","reason":"closed"}]})).id("withdraw-agent"),
+        );
         assert_eq!(
             query(&f, "annotations where agent:true judged:unknown").await["count"],
             0
@@ -494,7 +581,9 @@ fn semantic_and_mixed_annotation_use_the_public_query_population() {
             ("embed.model", "notes-test"),
             ("embed.endpoint", endpoint.as_str()),
         ] {
-            command(&f, "set", key, json!({"key":key,"value":value})).await;
+            // These keys are the operator's to set; he sets them, not this
+            // connectionless HTTP request.
+            f.daemon.set(key, value);
         }
         {
             let reader = f.daemon.daemon.reads.reader().unwrap();

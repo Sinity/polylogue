@@ -5,7 +5,7 @@
 //! captured conversations. Every change goes through the one writer
 //! ([`polylogue_store::chat_actions`], [`polylogue_store::import_jobs`]).
 
-use super::{Daemon, browser_refusal, store_error, writer};
+use super::{Daemon, browser_refusal, store_error};
 use crate::browser::{actions, import_job};
 use crate::cli::print;
 use crate::commands::ToolAccess;
@@ -53,12 +53,12 @@ fn apply(
     invocation: &Invocation,
     write: UserWrite,
 ) -> Result<Option<UserOutcome>, Failure> {
-    let writes = writer(d)?;
+    let writes = &d.writes;
     invocation.check_parent_lifetime()?;
     let request = invocation.request(user_writes::new_request_id(), write);
     let result = writes
         .archive()
-        .user(polylogue_store::writer::UserSubmission {
+        .user(polylogue_store::writer::CheckedRequest {
             request,
             scope: None,
             preparation: None,
@@ -87,9 +87,6 @@ pub(super) fn chat_then_view(
         }
         Err(failure) => return failure.answer(),
     };
-    if outcome.pending {
-        return crate::protocol::written(protocol::ChatAnswer::Outcome(outcome), true);
-    }
     let reader = match d.reads.reader() {
         Ok(reader) => reader,
         Err(e) => return store_error(&e),
@@ -102,7 +99,9 @@ pub(super) fn chat_then_view(
             })),
             Err(error) => unreadable_request(&error).answer(),
         },
-        Ok(None) => browser_refusal(actions::Refused(polylogue_model::Code::UnknownChatAction)),
+        Ok(None) => browser_refusal(actions::ChatActionRefusal(
+            polylogue_model::Code::UnknownChatAction,
+        )),
         Err(e) => store_error(&e),
     }
 }
@@ -121,9 +120,6 @@ fn import_job_then_view(
         }
         Err(failure) => return failure.answer(),
     };
-    if outcome.pending {
-        return crate::protocol::written(protocol::ImportJobAnswer::Outcome(outcome), true);
-    }
     let reader = match d.reads.reader() {
         Ok(reader) => reader,
         Err(e) => return store_error(&e),
@@ -134,12 +130,13 @@ fn import_job_then_view(
                 job: Some(Box::new(import_job::view(&job, invocation.at.unix_ms()))),
             },
         )),
-        Ok(None) => browser_refusal(actions::Refused(polylogue_model::Code::UnknownImportJob)),
+        Ok(None) => browser_refusal(actions::ChatActionRefusal(
+            polylogue_model::Code::UnknownImportJob,
+        )),
         Err(e) => store_error(&e),
     }
 }
 
-/// A stored chat action whose request is not a [`actions::ChatRequest`].
 /// `import PROVIDER`: starts the provider's import job, or answers the one
 /// that has not ended; `cancel` stops that one; `wait` returns once the job
 /// finishes, fails, is cancelled or paused, or the time passes.
@@ -198,33 +195,11 @@ fn wait_for_job(
     id: &str,
     wait: &str,
 ) -> Result<Answer<protocol::ImportJobAnswer>, Failure> {
-    use polylogue_store::read::limit::ReadLimit;
-    use std::time::Instant;
-    let mut duration = super::line::listing_wait(wait, call.caller.channel())?;
-    let limit = ReadLimit::current();
-    if let Some(left) = limit.as_ref().and_then(ReadLimit::remaining) {
-        duration = duration.min(left.saturating_sub(super::follow::REPLY_MARGIN));
-    }
-    let until = Instant::now() + duration;
-    let commits = call
-        .daemon
-        .writes
-        .as_ref()
-        .map(|writer| writer.completion_commits());
-    let _wake = match (&commits, &limit) {
-        (Some(commits), Some(limit)) => {
-            let wake = commits.wake_handle();
-            Some(limit.cancellation.on_cancel(move || {
-                let _ = wake.try_send(());
-            }))
-        }
-        _ => None,
-    };
+    let duration = super::line::listing_wait(wait, call.caller.channel())?;
+    let commits = super::wait::Commits::every(call.daemon);
+    let until = super::wait::until(duration, commits.limit());
     loop {
-        super::accepting(call.daemon)?;
-        if let Some(limit) = &limit {
-            limit.check()?;
-        }
+        commits.check(call.daemon)?;
         let now = call.daemon.clock.now_ms();
         let job = call.reader()?.import_job(id)?.ok_or_else(|| {
             Failure::new(
@@ -239,8 +214,7 @@ fn wait_for_job(
         if status.ended() || status == polylogue_model::user::ImportJobStatus::Paused {
             return Ok(Answer::ok(current));
         }
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if std::time::Instant::now() >= until {
             let again = match call.context()?.accepted_request() {
                 Some(request) => request.clone(),
                 None => command_surface::RunnableRequest {
@@ -256,16 +230,11 @@ fn wait_for_job(
             };
             return Ok(Answer::empty(current).with_next("wait again", again));
         }
-        ReadLimit::set_stage("import wait");
-        match &commits {
-            Some(commits) => {
-                let _ = commits.recv_timeout(left);
-            }
-            None => std::thread::sleep(left),
-        }
+        commits.next(Some(until), "import wait");
     }
 }
 
+/// A stored chat action whose request is not a [`actions::ChatRequest`].
 pub(super) fn unreadable_request(error: &serde_json::Error) -> Failure {
     Failure::new(
         polylogue_model::Code::Internal,
@@ -278,7 +247,7 @@ pub(super) fn store_files(
     d: &Daemon,
     files: &[actions::ChatFile],
 ) -> Result<Vec<polylogue_model::user::ChatAttachment>, Failure> {
-    let writes = writer(d)?;
+    let writes = &d.writes;
     let mut attachments = Vec::with_capacity(files.len());
     for file in files {
         let result = d

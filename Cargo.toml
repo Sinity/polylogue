@@ -14,6 +14,7 @@ publish = false
 # and Cargo targets without changing that feature union.
 [workspace.dependencies]
 crossbeam-channel = "0.5"
+hex = "0.4"
 web-shell = { git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master" }
 command-surface = { git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master", default-features = false }
 authored = { git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master" }
@@ -59,6 +60,10 @@ unicode-normalization = "0.1"
 strsim = "0.11"
 ureq = { version = "3", features = ["json"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# The web listener's TLS, on the ring provider reqwest already builds.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 axum = { version = "0.8", default-features = false, features = ["form", "http1", "json", "query", "tokio"] }
 rmcp = { version = "3", default-features = false, features = ["server", "transport-io"] }
 tower = { version = "0.5", features = ["util"] }
@@ -77,16 +82,20 @@ unimplemented = "deny"
 # checks rebuild much of it: on the hosted runner, level 1 cut the four test
 # shards' running time from 548 s to 477 s but raised each shard's test build
 # from 129-163 s to 695-852 s.
-# The hosted check also splits debug info into separate files and links with
-# mold (see docs/development.md); neither is set here, because the local
-# compiler cache does not store split files and a cache hit would lose line
-# tables.
+# The hosted check also splits debug info into separate files
+# (`.github/actions/rust`); that is not set here, because the local compiler
+# cache does not store split files and a cache hit would lose line tables.
+# Both the development shell and the hosted check link with mold.
 # Line tables keep backtraces readable. Full debug info made each worktree's
 # target directory 12-19 GB and every test link a heavy disk write.
 [profile.dev]
 opt-level = 0
 debug = "line-tables-only"
-incremental = false
+# Incremental by default, as Cargo has it: a type check after a one-line
+# change in the store crate takes 2 s instead of 8. Builds that follow many
+# changes at once (tests, the full check) switch it off through
+# CARGO_INCREMENTAL=0, because each would write 1 to 3.5 GB of incremental
+# state for little gain; the compiler cache serves dependencies either way.
 codegen-units = 256
 
 [profile.dev.package."*"]
@@ -99,3 +108,11 @@ debug = false
 # the build time, see docs/development.md.
 [profile.release]
 strip = "symbols"
+
+# What `cargo xtask bench profile` reads: the release build with line tables
+# and its symbols kept. Build it with frame pointers too, so `perf record
+# --call-graph fp` and samply unwind cheaply (docs/development.md#profiling).
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = "none"

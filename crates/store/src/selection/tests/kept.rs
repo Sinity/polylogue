@@ -5,14 +5,10 @@ fn answer(f: &Fixture, text: &str) -> Vec<Value> {
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let prepared = reader.prepare_selection(text, &options()).unwrap();
-    let mut values = vec![];
-    reader
-        .visit_selection::<SelectionError>(&prepared, crate::read::VisitFrom::First, None, |row| {
-            values.push(row.values);
-            Ok(ControlFlow::Continue(()))
-        })
-        .unwrap();
-    values
+    all_rows(&reader, &prepared)
+        .into_iter()
+        .map(|row| row.values)
+        .collect()
 }
 
 #[test]
@@ -42,7 +38,7 @@ fn kept_stages_use_captured_values_after_rows_change() {
         json!({"unit":"sessions", "shape":"rows", "columns":program.columns, "rows":rows, "identities":identities})
     };
     let captured = body["rows"].as_array().unwrap().clone();
-    f.kept_result(
+    f.saved_result(
         "snapshot",
         "sessions | fields id, last_active",
         &body.to_string(),
@@ -111,7 +107,7 @@ fn kept_stages_use_captured_values_after_rows_change() {
 #[test]
 fn duplicate_kept_items_get_distinct_stable_cursors() {
     let (_dir, mut f) = fixture();
-    f.kept_result(
+    f.saved_result(
         "duplicates",
         "synthetic capture",
         &json!({
@@ -155,20 +151,17 @@ fn duplicate_kept_items_get_distinct_stable_cursors() {
         .unwrap();
     assert_eq!(identities.len(), 2);
     assert_ne!(identities[0], identities[1]);
-    let mut repeated = vec![];
-    reader
-        .visit_selection::<SelectionError>(&prepared, crate::read::VisitFrom::First, None, |row| {
-            repeated.push(row.identity);
-            Ok(ControlFlow::Continue(()))
-        })
-        .unwrap();
+    let repeated: Vec<_> = all_rows(&reader, &prepared)
+        .into_iter()
+        .map(|row| row.identity)
+        .collect();
     assert_eq!(identities, repeated);
 }
 
 #[test]
 fn kept_group_shape_and_private_aliases_are_installed_before_stages() {
     let (_dir, mut f) = fixture();
-    f.kept_result("groups", "synthetic capture", &json!({
+    f.saved_result("groups", "synthetic capture", &json!({
         "unit":"sessions", "shape":"groups", "columns":[{"name":"_pk","kind":"text"},{"name":"count","kind":"number"}],
         "rows":[{"_pk":"west","count":2},{"_pk":"east","count":5}]
     }).to_string()).unwrap();
@@ -194,7 +187,7 @@ fn kept_group_shape_and_private_aliases_are_installed_before_stages() {
 #[test]
 fn kept_join_and_aggregate_use_captured_numeric_slots() {
     let (_dir, mut f) = fixture();
-    f.kept_result("numbers", "synthetic capture", &json!({
+    f.saved_result("numbers", "synthetic capture", &json!({
         "unit":"sessions", "shape":"rows", "columns":[{"name":"id","kind":"text"},{"name":"input_tokens","kind":"number"}],
         "rows":[{"id":"test:one","input_tokens":2},{"id":"test:two","input_tokens":7}]
     }).to_string()).unwrap();
@@ -257,9 +250,9 @@ fn same_name_text_casts_keep_their_matching_policy() {
                 crate::query::execute::present(program, row).unwrap();
             }
             json!({"unit":"sessions", "shape":"rows", "columns":program.columns, "rows":rows,
-                "output_metadata":polylogue_model::kept::OutputMetadata::captured(schema, None)})
+                "output_metadata":polylogue_model::saved_result::OutputMetadata::captured(schema, None)})
         };
-        fixture.kept_result(id, text, &body.to_string()).unwrap();
+        fixture.saved_result(id, text, &body.to_string()).unwrap();
     }
     // These physically identical columns need the producer's logical declaration.
     assert_eq!(physical_paths[0], physical_paths[1]);
@@ -287,8 +280,8 @@ fn same_name_text_casts_keep_their_matching_policy() {
 #[test]
 fn captured_logical_declarations_must_agree_with_physical_columns_and_reference_hints() {
     use query_language::catalog::{Field, FieldKind, OutputSchema};
-    let mut kept = polylogue_query::Kept {
-        output_metadata: polylogue_model::kept::OutputMetadata::captured(
+    let mut saved_result = polylogue_query::SavedResultSource {
+        output_metadata: polylogue_model::saved_result::OutputMetadata::captured(
             OutputSchema {
                 fields: vec![Field {
                     name: "id".into(),
@@ -309,12 +302,157 @@ fn captured_logical_declarations_must_agree_with_physical_columns_and_reference_
         }],
         match_columns: vec![],
     };
-    assert!(kept.validate_output_metadata().is_err());
-    kept.columns[0].reference = None;
-    assert!(kept.validate_output_metadata().is_ok());
-    kept.columns[0].kind = polylogue_query::ColKind::Money;
-    assert!(kept.validate_output_metadata().is_err());
-    kept.columns[0].kind = polylogue_query::ColKind::Text;
-    kept.columns[0].name = "other".into();
-    assert!(kept.validate_output_metadata().is_err());
+    assert!(saved_result.validate_output_metadata().is_err());
+    saved_result.columns[0].reference = None;
+    assert!(saved_result.validate_output_metadata().is_ok());
+    saved_result.columns[0].kind = polylogue_query::ColKind::Money;
+    assert!(saved_result.validate_output_metadata().is_err());
+    saved_result.columns[0].kind = polylogue_query::ColKind::Text;
+    saved_result.columns[0].name = "other".into();
+    assert!(saved_result.validate_output_metadata().is_err());
+}
+
+/// A saved result's rows are stored one per row, so a late page reads by
+/// ordinal and costs what the first page costs.
+#[test]
+fn a_late_page_of_a_saved_result_costs_as_much_as_the_first() {
+    let (_dir, mut f) = fixture();
+    let rows: Vec<Value> = (0..3000)
+        .map(|n| json!({"id": format!("test:row-{n:05}")}))
+        .collect();
+    let body = json!({
+        "unit": "sessions",
+        "shape": "rows",
+        "columns": [{"name": "id", "kind": "text"}],
+        "rows": rows,
+    });
+    f.saved_result("large", "sessions | fields id", &body.to_string())
+        .unwrap();
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let prepared = reader
+        .prepare_selection("result:large", &options())
+        .unwrap();
+    let every = all_rows(&reader, &prepared);
+    assert_eq!(every.len(), 3000);
+    assert_eq!(every[2001].values, json!({"id": "test:row-02001"}));
+    let steps = |from: crate::read::VisitFrom<&OrderPosition>| {
+        let counted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&counted);
+        reader
+            .conn()
+            .unwrap()
+            .progress_handler(
+                10,
+                Some(move || {
+                    counter.fetch_add(10, std::sync::atomic::Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+        let mut first = None;
+        reader
+            .visit_selection::<SelectionError>(&prepared, from, None, |row| {
+                first = Some(row.values);
+                Ok(ControlFlow::Break(()))
+            })
+            .unwrap();
+        reader
+            .conn()
+            .unwrap()
+            .progress_handler(0, None::<fn() -> bool>)
+            .unwrap();
+        (first, counted.load(std::sync::atomic::Ordering::Relaxed))
+    };
+    let (page_one, early) = steps(crate::read::VisitFrom::First);
+    let (late_page, late) = steps(crate::read::VisitFrom::After(&every[2000].position));
+    assert_eq!(page_one, Some(json!({"id": "test:row-00000"})));
+    assert_eq!(late_page, Some(json!({"id": "test:row-02001"})));
+    let program = prepared.program();
+    let page = program.statements.page(
+        &program.order,
+        program.params.len(),
+        Some(false),
+        false,
+        crate::query::compile::PageColumns::All,
+    );
+    assert!(
+        late <= early + early / 2 + 200,
+        "first page: {early} VM steps; page after row 2000: {late}\n{page}"
+    );
+}
+
+/// The stored rows are the reply's rows in order, with each unit row's
+/// identity beside it, and the header counts them.
+#[test]
+fn a_saved_result_is_stored_as_a_header_and_one_row_per_reply_row() {
+    let (_dir, mut f) = fixture();
+    let body = json!({
+        "unit": "sessions",
+        "shape": "rows",
+        "columns": [{"name": "id", "kind": "text"}],
+        "rows": [{"id": "test:one"}, {"id": "test:two"}],
+        "identities": [["test:one"], ["test:two"]],
+        "matches": [{"id": "test:one"}],
+        "match_columns": [{"name": "id", "kind": "text"}],
+        "incomplete": [{"kind": "search_text"}],
+    });
+    f.saved_result("parts", "sessions | fields id", &body.to_string())
+        .unwrap();
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let conn = reader.conn().unwrap();
+    let header: (String, i64, i64, String) = conn
+        .query_row(
+            "SELECT unit, row_identity, row_count, coverage_json FROM authored.saved_result WHERE id='parts'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        header,
+        (
+            "sessions".into(),
+            1,
+            2,
+            r#"[{"kind":"search_text"}]"#.into()
+        )
+    );
+    let stored: Vec<(String, i64, Option<String>, String)> = conn
+        .prepare(
+            "SELECT part, ordinal, identity_json, values_json FROM authored.saved_result_row
+             WHERE result='parts' ORDER BY part DESC, ordinal",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        stored,
+        [
+            (
+                "rows".into(),
+                0,
+                Some(r#"["test:one"]"#.into()),
+                r#"{"id":"test:one"}"#.into()
+            ),
+            (
+                "rows".into(),
+                1,
+                Some(r#"["test:two"]"#.into()),
+                r#"{"id":"test:two"}"#.into()
+            ),
+            ("matches".into(), 0, None, r#"{"id":"test:one"}"#.into()),
+        ]
+    );
+    // A body whose identities do not match its rows is refused before anything is stored.
+    let mut uneven = body.clone();
+    uneven["identities"] = json!([["test:one"]]);
+    assert!(
+        f.saved_result("uneven", "sessions", &uneven.to_string())
+            .is_err()
+    );
 }

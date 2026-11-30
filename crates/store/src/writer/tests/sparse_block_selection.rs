@@ -116,6 +116,7 @@ fn sparse_original_positions_survive_reopen_and_streaming_reads() {
                  blocks: block_selection,
                  committed: _,
                  ordinal: _,
+                 on_active_path: _,
              }| {
                 streamed.push((message, block_selection));
                 std::ops::ControlFlow::Continue(())
@@ -242,19 +243,18 @@ fn sparse_union_keeps_the_later_required_bytes() {
     }
     let pool = ReadPool::open(&w.archive).unwrap();
     let reader = pool.reader().unwrap();
-    let first = crate::source::Source::committed_through(reader.conn().unwrap(), "a-first", 1, 100)
+    let first = crate::source::committed_through(reader.conn().unwrap(), "a-first", 1, 100)
         .unwrap()
         .unwrap();
-    let second =
-        crate::source::Source::committed_through(reader.conn().unwrap(), "z-second", 1, 100)
-            .unwrap()
-            .unwrap();
+    let second = crate::source::committed_through(reader.conn().unwrap(), "z-second", 1, 100)
+        .unwrap()
+        .unwrap();
     assert!(second > first);
     let shown: String = reader
         .conn()
         .unwrap()
         .query_row(
-            "SELECT i.id FROM message m JOIN input_ref i ON i.pk=m.input_pk",
+            "SELECT i.id FROM message m JOIN input_key i ON i.pk=m.input_pk",
             [],
             |row| row.get(0),
         )
@@ -275,7 +275,7 @@ fn sparse_distinct_source_versions_keep_the_existing_selection_rule() {
     );
     let mut different = message.clone();
     different.blocks[3] = Block::Text {
-        text: "another source reading".into(),
+        text: "another source parse".into(),
     };
     let second = selected(&different, &[3]);
     let mut batch = projected_batch("other", second.0, second.1);
@@ -342,6 +342,12 @@ fn complete_repeated_readings_do_not_reload_historical_message_bodies() {
         ),
     );
     let mut index = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
+    crate::source::attach(
+        &index,
+        &w.archive.paths,
+        &[crate::source::ArchiveSchema::Inputs],
+    )
+    .unwrap();
     // Immediate: the writer may still be applying search entries, and a
     // deferred transaction that read before its commit could not write.
     let tx = index

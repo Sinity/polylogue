@@ -21,5 +21,13 @@
       "kind": "hermes_approval_response",
       "at": null
     }
-  ]
+  ],
+  "counts": {
+    "records": 3,
+    "used": {
+      "atof": 3
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

@@ -18,13 +18,13 @@ A reference names one thing in the archive, or one thing outside it, in a form e
 | `attachment:<message>#<n>`, `attachment:<message>#<n>.<k>` | the attachment of a message's n-th stored block, or the k-th of a tool result's attachments (the first is `#<n>`); `polylogue attachment:<message>#<n> read --to FILE` writes its bytes |
 | `annotation:<root>` | the current revision of an annotation ([annotations.md](annotations.md)) |
 | `annotation:<root>@<rev>` | one exact revision of an annotation |
-| `alternate:<root>[@<rev>][#<n>]` | an alternate, one revision of it, or one of its parts ([alternates.md](alternates.md)) |
+| `alternate:<root>[@<rev>][#<n>]` | an alternate, one revision of it, or one of its parts ([annotations.md](annotations.md#alternates)) |
 | `role:<name>`, `role:<root>[@<rev>]` | a role by name (resolved to its root), or by root, optionally at an exact revision ([session-control.md](session-control.md#roles)) |
 | `query:<hash>`, `query:<name>[(p=v,…)]`, `query:<name>@<n>` | a question, a saved query by name with parameters, or one revision of a saved query ([saved-queries.md](saved-queries.md#query-objects)) |
-| `result:<id>`, `result:<id>#<row>`, `result:<id>.matches` | a kept result, one of its rows, or its match rows |
-| `result:<name>` | the newest kept result saved under that name ([saved-queries.md](saved-queries.md#save)) |
+| `result:<id>`, `result:<id>#<row>`, `result:<id>.matches` | a saved result, one of its rows, or its match rows |
+| `result:<name>` | the newest saved result saved under that name ([saved-queries.md](saved-queries.md#save)) |
 | `run:<id>` | one run of a query, by the lowercase UUID the daemon gave it ([saved-queries.md](saved-queries.md#runs)) |
-| `page:<name>`, `page:<root>[@<rev>]`, `page:<name>@builtin` | a page by name (resolved to its root), by root, one revision of its page record, or the shipped page of that name ([pages.md](pages.md#the-model)); `page:template/<name>` is a template. A name the page carried before a rename still resolves to it ([pages.md](pages.md#names-and-renames)) |
+| `page:<name>`, `page:<root>[@<rev>]`, `page:<name>@builtin` | a page by name (resolved to its root), by root, one revision of its page record, or the built-in page of that name ([pages.md](pages.md#the-model)); `page:template/<name>` is a template. A name the page carried before a rename still resolves to it ([pages.md](pages.md#names-and-renames)) |
 | `page:<name>#<anchor>` | a section or slot of a page. The anchor is a heading's slug (`page:flaky-ci#open-questions`) or a slot's short ID (`page:flaky-ci#7q2m`). It is stored as `page:<root>#<slot root>` when written and printed with the heading's current slug, so renaming the page or the heading breaks no reference |
 | `@<alias>` | the session a member alias resolves to when the line runs ([pages.md](pages.md#members)); `@` and a name starting with a letter, `all` excepted |
 | `delivery:<id>` | one delivery of a brief, message or notice to a session ([agent-context.md](agent-context.md#deliveries)) |
@@ -34,6 +34,27 @@ A reference names one thing in the archive, or one thing outside it, in a form e
 | `repo:<name>`, `cwd:<path>` | a repository, a working directory; used as scopes |
 | `url:<absolute URL>` | an outside page, stored as text; reading the reference never fetches it |
 | `sinex:<kind>/<id>` | a Sinex object in the shared global form, for example `sinex:ev/<event id>`. Sinex owns its kinds and identities ([Sinex query](https://github.com/Sinity/sinex/blob/master/docs/query.md)); Polylogue resolves it through Sinex's API when Sinex is reachable and shows it `unavailable` otherwise |
+
+### Escapes
+
+IDs are opaque and may hold any character, so a part of a reference that is followed by a separator escapes that separator; then every form splits at its first literal separator and `parse(print(r)) == r` for every ID. An escape is `%` and two uppercase hexadecimal digits of the character's UTF-8 byte, the convention of the shared references crate. A `%` followed by two hexadecimal digits is written `%25`; any other `%`, and every character not listed below, `:` and `~` included, is written as it is, so an ID with none of these characters prints unchanged. Reading decodes every `%XX` in an escaped part, in either case; the other parts are read as written.
+
+```
+reference   = kind ":" body
+session id  = origin ":" native            ; origin has no ':', so both split at the first ':'
+message:    = msg-id [ ".." msg-id ]       ; msg-id escapes a '.' followed by '.' or ending the ID
+tool:       = session-id{#} "#" call-id    ; call-id as written
+annotation: = root{@#} [ "@" rev{#} ]      ; also page:, role:
+alternate:  = root{@#} [ "@" rev{#} ] [ "#" n ]
+query:      = key{(} [ "(" name{=,} "=" value{,} *( "," name{=,} "=" value{,} ) ")" ]
+result:     = id{#} [ "#" n ]
+file:       = path{@#} "@" commit          ; commit as written
+block:      = message-id "#" n             ; split at the last '#': the tail is digits
+attachment: = message-id "#" n [ "." k ]
+span:       = reference "#" unit "=" a "-" b
+```
+
+`x{cs}` is the part `x` with the characters `cs` escaped. `session:`, `document:`, `event:`, `run:`, `request:`, `delivery:`, `repo:`, `cwd:` and `url:` hold one part, written as it is. So `tool:ai-studio:a%23b#c#d` names call `c#d` of session `ai-studio:a#b`, and `message:x:a%2E.b..x:c` is the range from `x:a..b` to `x:c`. Saved names, UUIDs and hashes contain no separator; a caller's request ID, and so an annotation root, may. SQL never takes a reference apart: it reads the parts from columns, or through the store's SQL functions that call this parser and printer.
 
 Sinex local forms (`ev:`, `record:`, `key:`, `at:`, `window:`) are refused in Polylogue with the corresponding global form as the correction. A Sinex reference here names a whole object; Sinex resolves revisions and places inside it.
 
@@ -59,7 +80,7 @@ For a local socket caller, `here` includes a shell's logical checkout path when 
 
 ## Text coordinates
 
-Span offsets count in the original stored text, before view filtering or alternates. A message's or document's text is its text bodies (recorded text, thinking and textual tool results) in stored order, joined by two line feeds; a block names only its own body, a tool call names its output text, and an exact annotation revision or alternate part names its own text (an annotation's string value or `text` member; `instructions` for rubrics and roles; `reason` for judgments). Bounds are half-open, `[a,b)`. A byte or UTF-16 bound that splits a character is refused, as is an out-of-range bound. Empty text is text; a missing or unavailable source is not, and never hashes as the empty string. Text hashes are BLAKE3 of the UTF-8 text, separate from a message's source hash. For a tool output span, the mark and trace follow the message that holds the recorded result. Portable fragments and replay use that result's original block reference and message version, so reconnecting a call to a different result cannot change the source of a retained span.
+Span offsets count in the original stored text, before view filtering or alternates. A message's or document's text is its text bodies (recorded text, thinking and textual tool results) in stored order, joined by two line feeds; a block names only its own body, a tool call names its output text, and an exact annotation revision or alternate part names its own text (an annotation's string value or `text` member; `instructions` for rubrics and roles; `reason` for judgments). Bounds are half-open, `[a,b)`. A byte or UTF-16 bound that splits a character is refused, as is an out-of-range bound. Empty text is text; a missing or unavailable source is not, and never hashes as the empty string. Text hashes are BLAKE3 of the UTF-8 text, separate from a message's source hash. For a tool output span, the mark and trace follow the message that holds the recorded result. Portable fragments and re-runs use that result's original block reference and message version, so reconnecting a call to a different result cannot change the source of a retained span.
 
 ## Rules
 
@@ -67,6 +88,6 @@ Span offsets count in the original stored text, before view filtering or alterna
 - **Natural keys only.** No reference contains a row number, so a reference means the same thing in every archive that holds the same data and survives re-parse and rebuild.
 - **One parser resolves pasted provider URLs** through each origin's declaration: `chatgpt.com/c/<id>` becomes `session:chatgpt:<id>`.
 - **Ambiguity is an error.** A name that two current roots carry (`role:<name>`, `query:<name>`, `page:<name>`, an alias other than a member alias, where a global member wins over a page member, [pages.md](pages.md#members)) or a prefix that two IDs share is refused as `ambiguous`, listing the candidates. Time never picks one, because a guess would silently change what an older reference meant.
-- **Stored references name an exact revision where meaning requires it.** Links to annotations in the roles `revises`, `replies_to`, `challenges`, `supports`, `qualifies` and `corrects`, and every judgment, store the exact canonical `annotation:<root>@<rev>` address, displayed as `annotation:<root>@<rev>`. A `derived_from` link names its exact source: an annotation revision, a question or a kept result. A `withdraws` link names a revision, or a root to withdraw the whole family ([annotations.md](annotations.md#current-revisions)). A judgment of one revision therefore never moves to the next.
+- **Stored references name an exact revision where meaning requires it.** Links to annotations in the roles `revises`, `replies_to`, `challenges`, `supports`, `qualifies` and `corrects`, and every judgment, store the exact canonical `annotation:<root>@<rev>` address, displayed as `annotation:<root>@<rev>`. A `derived_from` link names its exact source: an annotation revision, a question or a saved result. A `withdraws` link names a revision, or a root to withdraw the whole family ([annotations.md](annotations.md#current-revisions)). A judgment of one revision therefore never moves to the next.
 - **A reference may name something not stored yet.** It is held as written and attaches, with no rewrite, when the thing arrives; until then it is shown as waiting ([annotations.md](annotations.md#reading)).
 - **A reference names a physical thing exactly**, even where listings group physical sessions into logical ones ([sessions.md](sessions.md#logical-sessions)).

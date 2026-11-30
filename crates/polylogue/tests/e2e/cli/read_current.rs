@@ -1,4 +1,4 @@
-//! Real typed read delivery, independent of the retired rendered-session wire.
+//! Real typed read delivery through the CLI.
 use super::*;
 use polylogue_model::BlobHash;
 use polylogue_model::read::{ItemKind, ReadItem, ReadPage, SelectionLocator};
@@ -41,6 +41,30 @@ impl Items {
                     assert_eq!(BlobHash::of(encoded.as_bytes()), position.item_hash);
                     let item: ReadItem = serde_json::from_str(&encoded).unwrap();
                     assert!(!matches!(item.kind, ItemKind::Fragment { .. }));
+                    assert!(!self.values.contains(&item), "duplicate source item");
+                    self.values.push(item);
+                }
+            } else if let ItemKind::TextPiece {
+                text,
+                position,
+                until,
+                total,
+            } = &item.kind
+            {
+                // A text cut at a page bound: join its pieces, then the item
+                // is the piece's source with the whole text.
+                let key = (position.selection, position.item, position.item_hash);
+                let (joined, characters) = self.partial.entry(key).or_default();
+                assert_eq!(position.character, *characters, "text piece gap");
+                assert_eq!(*until - *characters, text.chars().count() as u64);
+                joined.push_str(text);
+                *characters = *until;
+                if until == total {
+                    let (joined, _) = self.partial.remove(&key).unwrap();
+                    let item = ReadItem {
+                        source: item.source.clone(),
+                        kind: ItemKind::Text { text: joined },
+                    };
                     assert!(!self.values.contains(&item), "duplicate source item");
                     self.values.push(item);
                 }
@@ -163,7 +187,7 @@ fn typed_read_pages_unicode_once_and_writes_a_bundle() {
         panic!("manifest must lead the bundle");
     };
     manifest.validate().unwrap();
-    assert!(manifest.freshness.up_to_date(), "{manifest:?}");
+    assert!(manifest.missing.is_empty(), "{manifest:?}");
     assert!(manifest.incomplete.is_empty(), "{manifest:?}");
     assert!(manifest.coverage.is_empty(), "{manifest:?}");
 

@@ -1,42 +1,79 @@
 //! Optional file pointers. Selection uses the annotation query and
 //! delivery history; only uncommitted coordination lives in memory.
-use crate::brief::Prepared;
-use crate::daemon::{query, scope::SharedScopeIndex};
+use crate::brief::PreparedBrief;
+use crate::daemon::{query, scope::SharedSessionsByDirectory};
 use polylogue_model::user::LeftOut;
 use polylogue_model::{Reference, SessionId, Timestamp, annotation::LinkRole};
 use polylogue_store::{Reader, StoreError};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 pub const BUDGET: Duration = Duration::from_millis(20);
 const COOLDOWN_MS: i64 = 600_000;
 
+/// Each recipient session's advisory cooldown, and the sessions an advisory
+/// is being prepared for. The lock is held only to look and mark, never
+/// while an advisory is prepared, so sessions never wait on each other.
 #[derive(Default)]
-pub struct Cooldowns(Mutex<HashMap<String, i64>>);
+pub struct Cooldowns(Mutex<AdvisoryLog>);
+
+#[derive(Default)]
+struct AdvisoryLog {
+    /// When each session last had an advisory recorded.
+    delivered: HashMap<String, i64>,
+    /// Sessions with an advisory being prepared now.
+    preparing: HashSet<String>,
+}
+
 impl Cooldowns {
-    pub fn available(
-        &self,
-        session: &SessionId,
-        now: i64,
-    ) -> Option<MutexGuard<'_, HashMap<String, i64>>> {
-        let mut recent = match self.0.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return None,
-        };
-        recent.retain(|_, at| now.saturating_sub(*at) < COOLDOWN_MS);
-        if recent.contains_key(&session.to_string()) {
-            None
-        } else {
-            Some(recent)
+    fn advised(&self) -> MutexGuard<'_, AdvisoryLog> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes `session`'s turn for one advisory: `None` within its cooldown
+    /// or while another advisory is being prepared for it.
+    pub fn reserve(&self, session: &SessionId, now: i64) -> Option<Reservation<'_>> {
+        let mut advised = self.advised();
+        advised
+            .delivered
+            .retain(|_, at| now.saturating_sub(*at) < COOLDOWN_MS);
+        let session = session.to_string();
+        if advised.delivered.contains_key(&session) || !advised.preparing.insert(session.clone()) {
+            return None;
         }
+        Some(Reservation {
+            cooldowns: self,
+            session,
+        })
     }
 }
 
-pub fn empty() -> Prepared {
-    Prepared {
+/// One session's turn for an advisory, released when dropped.
+pub struct Reservation<'a> {
+    cooldowns: &'a Cooldowns,
+    session: String,
+}
+
+impl Reservation<'_> {
+    /// The advisory was recorded at `at`: its session's cooldown starts.
+    pub fn delivered(&self, at: i64) {
+        self.cooldowns
+            .advised()
+            .delivered
+            .insert(self.session.clone(), at);
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.cooldowns.advised().preparing.remove(&self.session);
+    }
+}
+
+pub fn empty() -> PreparedBrief {
+    PreparedBrief {
         event: polylogue_model::DeliveryEvent::Advice,
         text: String::new(),
         refs: Vec::new(),
@@ -151,17 +188,10 @@ fn already_given(
     loop {
         let page = query::run(
             reader,
-            query::Ask {
-                text: &text,
+            query::QueryRequest {
                 cursor: cursor.as_deref(),
-                page_size: None,
-                why: false,
-                session: None,
-                context: Arc::clone(context),
-                embeddings: false,
-                ranking_identity: None,
-                near: None,
                 fields: &["id".into()],
+                ..query::QueryRequest::new(&text, Arc::clone(context))
             },
         )
         .and_then(|answer| answer.value.into_rows())
@@ -197,14 +227,14 @@ fn already_given(
 #[allow(clippy::too_many_arguments)]
 pub fn prepare(
     reader: &Reader<'_>,
-    scope: &SharedScopeIndex,
+    scope: &SharedSessionsByDirectory,
     prompt: &str,
     cwd: &Path,
     session: &SessionId,
     delivery: &str,
     pending: &[Vec<String>],
     context: &Arc<polylogue_reading::operation::Context>,
-) -> Result<Prepared, StoreError> {
+) -> Result<PreparedBrief, StoreError> {
     let tokens = paths(prompt);
     if tokens.is_empty() {
         return Ok(empty());
@@ -215,7 +245,7 @@ pub fn prepare(
     let Some(repos) =
         scope.try_read(|index| index.repos_under(&[cwd.to_string_lossy().into_owned()]))
     else {
-        return Ok(Prepared {
+        return Ok(PreparedBrief {
             left_out: vec![LeftOut {
                 item: "advisories".into(),
                 reason: "scope index could not be read".into(),
@@ -281,7 +311,7 @@ pub fn prepare(
             note.fact.kind.as_str(),
             crate::brief::archive_json(&pointer)
         );
-        return Ok(Prepared {
+        return Ok(PreparedBrief {
             event: polylogue_model::DeliveryEvent::Advice,
             text,
             refs: vec![stored_reference, target.to_string()],

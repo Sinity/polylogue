@@ -1,34 +1,27 @@
 //! A reader's displayed position, addressed by target and computed author.
-use crate::{Reader, Result, StoreError, source::Source};
-use polylogue_model::{ChangePosition, Reference, annotation::values, user::SeenMark};
+use crate::{Reader, Result, StoreError};
+use polylogue_model::{ReadPosition, Reference, annotation::values, user::SeenMark};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
 
-fn marks(
-    conn: &Connection,
-    source: Source,
-    author: &str,
-    targets: &[String],
-) -> Result<Vec<SeenMark>> {
+fn marks(conn: &Connection, author: &str, targets: &[String]) -> Result<Vec<SeenMark>> {
     if targets.is_empty() {
         return Ok(Vec::new());
     }
-    let mut statement = conn.prepare_cached(&source.sql(
-        "SELECT a.key,a.value FROM @source.annotation a JOIN @source.revision_state r ON r.id=a.id
+    let mut statement = conn.prepare_cached("SELECT a.key,a.value FROM authored.annotation a JOIN authored.annotation_current r ON r.id=a.id
          WHERE a.kind='seen' AND a.key IN (SELECT value FROM json_each(?1)) AND a.author=?2
-           AND r.current=1 AND r.withdrawn=0 ORDER BY a.key,a.id",
-    ))?;
+           AND r.state='current' ORDER BY a.key,a.id")?;
     let mut rows = statement.query(params![serde_json::to_string(targets)?, author])?;
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {
         let target: String = row.get(0)?;
         let raw: String = row.get(1)?;
-        let value: values::Structured<values::Seen> = serde_json::from_str(&raw)?;
-        let at = ChangePosition::parse(&value.fields.position.at)
+        let value: values::Seen = serde_json::from_str(&raw)?;
+        let at = ReadPosition::parse(&value.position.at)
             .ok_or_else(|| StoreError::stored(1, "invalid seen change position"))?;
         result.push(SeenMark {
             target,
-            item: value.fields.position.item,
+            item: value.position.item,
             at,
         });
     }
@@ -41,7 +34,6 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let result = marks(
             conn,
-            Source::reading(conn)?,
             author,
             &targets.iter().map(ToString::to_string).collect::<Vec<_>>(),
         )?;
@@ -146,8 +138,8 @@ fn advances(conn: &Connection, previous: &SeenMark, next: &SeenMark) -> Result<b
         later_item(conn, &next.target, None, next.item.as_deref())?;
         return Ok(true);
     }
-    let before = (previous.at.archive, previous.at.index);
-    let after = (next.at.archive, next.at.index);
+    let before = (previous.at.inputs, previous.at.authored, previous.at.index);
+    let after = (next.at.inputs, next.at.authored, next.at.index);
     if after > before {
         later_item(conn, &next.target, None, next.item.as_deref())?;
         return Ok(true);
@@ -208,16 +200,13 @@ pub(crate) fn advancing(
         .map(|mark| mark.target.clone())
         .collect::<Vec<_>>();
     let mut current: BTreeMap<String, Vec<SeenMark>> = BTreeMap::new();
-    for mark in marks(authored, Source::of(authored)?, author, &targets)? {
+    for mark in marks(authored, author, &targets)? {
         current.entry(mark.target.clone()).or_default().push(mark);
     }
     let mut accepted = BTreeMap::new();
     for mark in &proposed {
         if mark.at.index_instance != generation {
-            return Err(polylogue_model::Reason::SeenFromAnotherGeneration {}.into());
-        }
-        if ChangePosition::parse(&mark.at.to_string()).is_none() {
-            return Err(StoreError::stored_data("invalid seen change position"));
+            return Err(polylogue_model::Reason::SeenFromAnotherIndexInstance {}.into());
         }
         if !current.contains_key(&mark.target) {
             later_item(index, &mark.target, None, mark.item.as_deref())?;

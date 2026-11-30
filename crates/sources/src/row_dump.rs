@@ -1,13 +1,16 @@
-//! Metadata for tool-database row dumps whose origin has no domain parser.
-//! The archive owns original rows. This parser emits only counts and wire shapes.
+//! Tool-database row dumps: the line format the store writes for every
+//! captured SQLite database, the one reader of that format every database
+//! parser uses ([`Line`]), and the parser for dumps whose origin has no
+//! domain parser, which emits only counts and field shapes. The archive owns
+//! original rows.
 use crate::fields::{ExpectedType as T, Fields, Rule};
-use crate::parse::{Output, Parse, Parser};
+use crate::lines::NoState;
+use crate::parse::{Parse, Parser};
 use crate::{Record, RecordOutcome, Records};
 use polylogue_model::Json;
 use polylogue_model::JsonExt;
-use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 1;
 
 parser_modules! {}
 
@@ -15,9 +18,81 @@ pub fn open() -> Parse {
     Parse::Lines(Box::new(RowDump))
 }
 
-pub struct RowDump;
-#[derive(Clone, Default, Serialize, Deserialize)]
-pub struct NoState {}
+pub(crate) struct RowDump;
+
+/// The outcome of a deleted row for a parser that keeps no record of the
+/// deletion.
+pub(crate) const GONE_SKIPPED: &str =
+    "row deleted in the tool; its last value stays in the stored row dump";
+
+/// One line of a row dump.
+pub(crate) enum Line<'a> {
+    /// The header the store writes when a database's schema changes: each
+    /// table's SQL and, when it was read, each table's column metadata.
+    Schema {
+        schema: &'a serde_json::Map<String, Json>,
+        metadata: Option<&'a serde_json::Map<String, Json>>,
+    },
+    /// A row gone from the database.
+    Gone { table: &'a str },
+    /// A row's columns.
+    Row { table: &'a str, row: &'a Json },
+}
+
+impl<'a> Line<'a> {
+    /// The line's shape, or why it is not a readable row-dump line.
+    pub(crate) fn of(value: &'a Json) -> Result<Self, &'static str> {
+        if let Some(schema) = value.get("schema") {
+            let schema = schema
+                .as_object()
+                .ok_or("row-dump schema is not an object")?;
+            let metadata = match value.get("table_metadata") {
+                None => None,
+                Some(metadata) => Some(
+                    metadata
+                        .as_object()
+                        .ok_or("row-dump table metadata is not an object")?,
+                ),
+            };
+            return Ok(Self::Schema { schema, metadata });
+        }
+        let table = value
+            .str("t")
+            .filter(|table| !table.is_empty())
+            .ok_or("row-dump record has no table identifier")?;
+        if let Some(gone) = value.get("gone") {
+            return if gone == &Json::Bool(true) {
+                Ok(Self::Gone { table })
+            } else {
+                Err("row-dump gone marker is not true")
+            };
+        }
+        let row = value
+            .get("r")
+            .filter(|row| row.is_object())
+            .ok_or("row-dump record has no row object")?;
+        Ok(Self::Row { table, row })
+    }
+
+    /// [`Line::of`], with the line's framing fields checked against the
+    /// declarations below. An unreadable line comes back as its outcome.
+    pub(crate) fn read(value: &'a Json, records: &mut Records) -> Result<Self, RecordOutcome> {
+        let line = Self::of(value);
+        match &line {
+            Ok(Self::Gone { .. }) => records.fields("gone", value, &GONE),
+            Ok(Self::Row { table, .. }) => {
+                records.unknown_table_row_wrapper(table, value, &ROW_ENVELOPE)
+            }
+            _ if value.get("schema").is_some() => records.fields(
+                "schema",
+                &crate::fields::header(value, &["schema", "table_metadata"]),
+                &HEADER,
+            ),
+            _ => records.fields("row", value, &INVALID),
+        }
+        line.map_err(RecordOutcome::unreadable)
+    }
+}
 
 /// The header line the store writes when a database's schema changes.
 static HEADER: Fields = Fields::new(
@@ -35,7 +110,7 @@ static HEADER: Fields = Fields::new(
 );
 /// A row line as the store writes it: table, key, the row's columns, when
 /// the snapshot was read, and how the columns are encoded.
-pub static ROW_ENVELOPE: Fields = Fields::new(
+static ROW_ENVELOPE: Fields = Fields::new(
     "row_wrapper",
     &[
         ("t", Rule::Read(T::String)),
@@ -80,56 +155,35 @@ impl Parser for RowDump {
         _: &mut NoState,
         _: Record<'_>,
         value: &Json,
-        _: &mut Output,
+        _: &mut crate::parse::Output,
         records: &mut Records,
     ) -> RecordOutcome {
-        if let Some(schema) = value.get("schema") {
-            records.fields(
-                "schema",
-                &crate::fields::header(value, &["schema", "table_metadata"]),
-                &HEADER,
-            );
-            let mut invalid = None;
-            if let Some(tables) = schema.as_object() {
-                for (table, definition) in tables {
+        match Line::read(value, records) {
+            Ok(Line::Schema { schema, metadata }) => {
+                for (table, definition) in schema {
                     records.unknown_table_schema(table, definition);
                 }
-            } else {
-                invalid = Some("row-dump schema is not an object");
+                for (table, metadata) in metadata.into_iter().flatten() {
+                    records.table_metadata(table, metadata);
+                }
+                RecordOutcome::Used
             }
-            if let Some(metadata) = value.get("table_metadata") {
-                if let Some(tables) = metadata.as_object() {
+            Ok(Line::Gone { .. }) => RecordOutcome::skipped(GONE_SKIPPED),
+            Ok(Line::Row { table, row }) => {
+                records.unknown_table("row", table, row);
+                RecordOutcome::skipped("tool table has no domain parser")
+            }
+            Err(outcome) => {
+                // Column metadata beside an unreadable schema is still observed.
+                if let Some(tables) = value.get("table_metadata").and_then(Json::as_object) {
                     for (table, metadata) in tables {
                         records.table_metadata(table, metadata);
                     }
-                } else {
-                    records.fields("table metadata", metadata, &INVALID);
-                    invalid.get_or_insert("row-dump table metadata is not an object");
                 }
+                outcome
             }
-            return invalid.map_or(RecordOutcome::Used, RecordOutcome::unreadable);
         }
-        let Some(table) = value.str("t") else {
-            records.fields("row", value, &INVALID);
-            return RecordOutcome::unreadable("row-dump record has no table identifier");
-        };
-        if let Some(gone) = value.get("gone") {
-            records.unknown_table_gone(table, value, &GONE);
-            return if gone == &Json::Bool(true) {
-                RecordOutcome::skipped("upstream row disappeared; original rows remain archived")
-            } else {
-                RecordOutcome::unreadable("row-dump gone marker is not true")
-            };
-        }
-        let Some(row) = value.get("r").filter(|row| row.is_object()) else {
-            records.fields("row", value, &INVALID);
-            return RecordOutcome::unreadable("row-dump record has no row object");
-        };
-        records.unknown_table_row_wrapper(table, value, &ROW_ENVELOPE);
-        records.unknown_table("row", table, row);
-        RecordOutcome::skipped("tool table has no domain parser")
     }
-    fn flush(&self, _: &mut NoState, _: &mut Output) {}
 }
 
 #[cfg(test)]

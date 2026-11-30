@@ -5,9 +5,9 @@
 //! Each thread has one record, made on its first use and registered in a
 //! process-wide list; `status` reads every record ([`threads`]). A thread
 //! says what it is doing with [`doing`] (or [`doing_on`] with a subject such
-//! as an operation or a build step); the returned guard takes the entry away
-//! when dropped. Entries nest: a writer building the index shows the build
-//! and the step inside it. [`progressed`] marks progress inside long work; a
+//! as an operation or an input); the returned guard takes the entry away
+//! when dropped. Entries nest: a writer catching up shows the catch-up and
+//! the step inside it. [`progressed`] marks progress inside long work; a
 //! new entry counts as progress too.
 //!
 //! The statements come from SQLite's own trace hook, installed on the
@@ -111,19 +111,19 @@ pub struct Thread {
     /// The thread's name.
     pub name: String,
     /// What it is doing, outermost first; empty while it is idle.
-    pub doing: Vec<Work>,
+    pub doing: Vec<ThreadActivity>,
     /// Seconds since it last made progress; none while it is idle.
     pub seconds_since_progress: Option<f64>,
     /// The SQL statements it is running, longest first.
     pub statements: Vec<Statement>,
     /// State of commit-following work, including failures while idle.
-    pub worker: Option<crate::follow::Worker>,
+    pub worker: Option<follow::Worker>,
 }
 
 /// One thing a thread is doing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Work {
+pub struct ThreadActivity {
     pub what: String,
     /// What it is done to or for: an operation, a build step, an input.
     pub subject: Option<String>,
@@ -164,24 +164,28 @@ struct Record {
 }
 
 struct State {
-    worker: Option<crate::follow::Worker>,
-    doing: Vec<Entry>,
+    worker: Option<follow::Worker>,
+    /// Statements this thread finished on a writer connection, and their
+    /// virtual machine steps: the index writer's record of its transactions
+    /// reads them before and after each one ([`writer_statements`]).
+    writer_statements: WriterStatements,
+    doing: Vec<ActivityEntry>,
     next_entry: u64,
     last_progress: Instant,
-    statements: Vec<Running>,
+    statements: Vec<RunningStatement>,
     /// Text buffers of ended statements, reused so a statement's start
     /// copies its SQL without allocating.
     spare: Vec<String>,
 }
 
-struct Entry {
+struct ActivityEntry {
     id: u64,
     what: &'static str,
     subject: Option<Cow<'static, str>>,
     since: Instant,
 }
 
-struct Running {
+struct RunningStatement {
     /// The address of the statement's SQL text, which SQLite keeps for the
     /// statement's life: it tells two statements with the same text apart.
     key: usize,
@@ -247,6 +251,7 @@ fn register() -> Arc<Record> {
         name,
         state: Mutex::new(State {
             worker: None,
+            writer_statements: WriterStatements::default(),
             doing: Vec::new(),
             next_entry: 0,
             last_progress: Instant::now(),
@@ -262,12 +267,12 @@ fn register() -> Arc<Record> {
 
 /// Something the current thread is doing, until dropped.
 #[must_use = "the entry ends when the guard is dropped"]
-pub struct Doing {
+pub struct ActivityGuard {
     record: Arc<Record>,
     id: u64,
 }
 
-impl Drop for Doing {
+impl Drop for ActivityGuard {
     fn drop(&mut self) {
         self.record
             .state
@@ -278,22 +283,26 @@ impl Drop for Doing {
 }
 
 /// Records that the current thread is doing `what`.
-pub fn doing(what: &'static str) -> Doing {
+pub fn doing(what: &'static str) -> ActivityGuard {
     begin(what, None, None)
 }
 
 /// Records that the current thread is doing `what` to or for `subject`.
-pub fn doing_on(what: &'static str, subject: impl Into<Cow<'static, str>>) -> Doing {
+pub fn doing_on(what: &'static str, subject: impl Into<Cow<'static, str>>) -> ActivityGuard {
     begin(what, Some(subject.into()), None)
 }
 
 /// Records that the current thread is doing `what`, which began at `since`
 /// (a step that continues across several of the thread's turns).
-pub fn doing_since(what: &'static str, since: Instant) -> Doing {
+pub fn doing_since(what: &'static str, since: Instant) -> ActivityGuard {
     begin(what, None, Some(since))
 }
 
-fn begin(what: &'static str, subject: Option<Cow<'static, str>>, since: Option<Instant>) -> Doing {
+fn begin(
+    what: &'static str,
+    subject: Option<Cow<'static, str>>,
+    since: Option<Instant>,
+) -> ActivityGuard {
     let record = RECORD.with(Arc::clone);
     let id = {
         let mut state = record.state.locked();
@@ -301,7 +310,7 @@ fn begin(what: &'static str, subject: Option<Cow<'static, str>>, since: Option<I
         state.next_entry += 1;
         let now = Instant::now();
         state.last_progress = now;
-        state.doing.push(Entry {
+        state.doing.push(ActivityEntry {
             id,
             what,
             subject,
@@ -309,7 +318,7 @@ fn begin(what: &'static str, subject: Option<Cow<'static, str>>, since: Option<I
         });
         id
     };
-    Doing { record, id }
+    ActivityGuard { record, id }
 }
 
 /// Records that the current thread made progress in what it is doing.
@@ -354,14 +363,14 @@ pub fn threads(statements_over: Duration) -> Vec<Thread> {
                 && state
                     .worker
                     .as_ref()
-                    .is_none_or(|worker| matches!(worker, crate::follow::Worker::Running))
+                    .is_none_or(|worker| matches!(worker, follow::Worker::Running))
             {
                 return None;
             }
             let doing = state
                 .doing
                 .iter()
-                .map(|entry| Work {
+                .map(|entry| ThreadActivity {
                     what: entry.what.to_owned(),
                     subject: entry.subject.as_ref().map(|subject| subject.to_string()),
                     seconds: seconds(entry.since),
@@ -416,6 +425,21 @@ fn single_spaced(sql: &str) -> String {
     sql.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// How many statements the running thread has finished on writer
+/// connections, and their virtual machine steps, since it started.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WriterStatements {
+    pub statements: u64,
+    pub vm_steps: u64,
+}
+
+/// The running thread's [`WriterStatements`] so far.
+pub(crate) fn writer_statements() -> WriterStatements {
+    RECORD
+        .try_with(|record| record.state.locked().writer_statements)
+        .unwrap_or_default()
+}
+
 /// Traces the statements `conn` runs into the running thread's record.
 pub(crate) fn trace_statements(conn: &rusqlite::Connection, connection: Connection) {
     let hook: fn(TraceEvent<'_>) = match connection {
@@ -457,7 +481,7 @@ fn trace_statement<const CONNECTION: usize>(
                 let mut text = state.spare.pop().unwrap_or_default();
                 text.clear();
                 text.push_str(&sql);
-                state.statements.push(Running {
+                state.statements.push(RunningStatement {
                     key,
                     connection: Connection::NAMES[CONNECTION],
                     sql: text,
@@ -481,6 +505,14 @@ fn trace_statement<const CONNECTION: usize>(
                             .position(|running| running.key == key)?;
                         let running = state.statements.swap_remove(at);
                         state.spare.push(running.sql);
+                        if CONNECTION == 0 {
+                            // PROFILE sees the run's final VM steps.
+                            let steps = StatementCounters::read(&statement)
+                                .since(running.counters_at_start)
+                                .vm_steps;
+                            state.writer_statements.statements += 1;
+                            state.writer_statements.vm_steps += u64::from(steps);
+                        }
                         Some(running.counters_at_start)
                     })
                     .ok()
@@ -523,10 +555,17 @@ fn report_slow_statement(
     );
 }
 
+pub mod follow;
+mod stages;
+pub use stages::{
+    EstimateFrom, STALLED_AFTER, Stage, StageHandle, StageRun, Unit, names, set_earlier_runs,
+    stages, take_finished_runs,
+};
+
 #[cfg(test)]
 mod tests;
 
 /// Sets the commit-following worker state on the current thread.
-pub(crate) fn worker(worker: crate::follow::Worker) {
+pub(crate) fn worker(worker: follow::Worker) {
     RECORD.with(|record| record.state.locked().worker = Some(worker));
 }

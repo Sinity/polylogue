@@ -11,16 +11,16 @@ use rusqlite::Connection;
 /// through lineage links: what a link written, removed or retyped, or a
 /// session added, removed or turned to or from a stub, can change. The code
 /// that makes the change calls it in the change's transaction.
-pub(crate) fn mark_due(conn: &Connection, id: &str) -> Result<()> {
-    conn.prepare_cached(
-        "INSERT INTO summary_due(session_pk,from_order,lineage)
+pub(crate) fn mark_pending(conn: &Connection, id: &str) -> Result<()> {
+    conn.prepare_cached(&format!(
+        "INSERT INTO summary_pending(session_pk,from_order,lineage)
          WITH RECURSIVE affected(id) AS (
            SELECT ?1
            UNION SELECT l.child_id FROM session_link l JOIN affected a ON l.parent_id=a.id
-             WHERE l.kind IN ('spawn','fork','continuation','resume')
+             WHERE l.kind IN ({STRUCTURAL_KINDS})
          ) SELECT s.pk,X'FF',1 FROM affected a JOIN session s ON s.id=a.id WHERE true
-         ON CONFLICT(session_pk) DO UPDATE SET lineage=1,marked=marked+1",
-    )?
+         ON CONFLICT(session_pk) DO UPDATE SET lineage=1,marked=marked+1"
+    ))?
     .execute([id])?;
     Ok(())
 }
@@ -55,7 +55,7 @@ pub fn link_reads() -> u64 {
     LINK_READS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// One stored link between two sessions, as the reading needs it.
+/// One stored link between two sessions, as the parse needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionLink {
     pub parent: String,
@@ -320,7 +320,7 @@ fn observed_lineage_sql(session: &str) -> String {
 pub(crate) fn lineage_column_sql(session: &str, column: &str) -> String {
     let valid = format!("v.session_pk={session} AND EXISTS(
       SELECT 1 FROM summary_state ds WHERE ds.session_pk=v.session_pk AND ds.name='lineage' AND pl_summary_current(ds.name,ds.version))
-      AND NOT EXISTS(SELECT 1 FROM summary_due dd WHERE dd.session_pk=v.session_pk AND dd.lineage=1)");
+      AND NOT EXISTS(SELECT 1 FROM summary_pending dd WHERE dd.session_pk=v.session_pk AND dd.lineage=1)");
     format!(
         "(CASE WHEN EXISTS(SELECT 1 FROM session_lineage v WHERE {valid})
       THEN (SELECT v.{column} FROM session_lineage v WHERE v.session_pk={session})
@@ -353,7 +353,7 @@ row! {
     statements {
         const CURRENT = "SELECT v.root, v.depth, v.root_pending, v.issue FROM session_lineage v
             JOIN summary_state ds ON ds.session_pk=v.session_pk AND ds.name='lineage' AND pl_summary_current(ds.name,ds.version)
-            WHERE v.session_pk=?1 AND NOT EXISTS(SELECT 1 FROM summary_due dd WHERE dd.session_pk=v.session_pk AND dd.lineage=1)";
+            WHERE v.session_pk=?1 AND NOT EXISTS(SELECT 1 FROM summary_pending dd WHERE dd.session_pk=v.session_pk AND dd.lineage=1)";
     }
 }
 

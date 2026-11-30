@@ -55,7 +55,7 @@ row! {
             FROM message m
             JOIN record_ranks c ON c.pk=m.pk
             JOIN message_parse s ON s.message_id = m.id
-            JOIN input_ref ir ON ir.pk=s.input_pk
+            JOIN input_key ir ON ir.pk=s.input_pk
             WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL
               AND EXISTS(SELECT 1 FROM shared_prefix p WHERE p.input_pk=s.input_pk AND p.chain=s.chain AND p.child_id=?2 AND p.parent_id=?3 AND p.explicit_members=0)
               AND NOT EXISTS(SELECT 1 FROM shared_prefix p WHERE p.input_pk=s.input_pk AND p.chain=s.chain AND p.child_id=?2 AND p.parent_id=?3 AND p.explicit_members=1)
@@ -158,7 +158,7 @@ impl<'a> Reader<'a> {
     pub fn parent_parts(
         &self,
         id: &SessionId,
-    ) -> Result<(Vec<polylogue_model::read::Part>, Parents, bool)> {
+    ) -> Result<(Vec<polylogue_model::read::CompositionPart>, Parents, bool)> {
         let Some(pk) = self.session_pk(id)? else {
             return Ok((Vec::new(), Parents { issues: Vec::new() }, false));
         };
@@ -188,7 +188,7 @@ impl<'a> Reader<'a> {
         )?;
         let spans =
             statement.query_map([messages], |row| <(usize, usize, usize)>::try_from(row))?;
-        let mut parts: Vec<polylogue_model::read::Part> = Vec::new();
+        let mut parts: Vec<polylogue_model::read::CompositionPart> = Vec::new();
         for span in spans {
             let (item, start, end) = span?;
             let session = &keys[item].session;
@@ -198,7 +198,7 @@ impl<'a> Reader<'a> {
             {
                 last.end = end;
             } else {
-                parts.push(polylogue_model::read::Part {
+                parts.push(polylogue_model::read::CompositionPart {
                     session: session.clone(),
                     start,
                     end,
@@ -533,11 +533,11 @@ fn copied_order(
     child: &SessionId,
     copies: Vec<CopiedKey>,
 ) -> Result<(Vec<Key>, Option<ParentIssue>)> {
-    let mut readings =
+    let mut parses =
         std::collections::BTreeMap::<(String, i64, String), Vec<(u64, u64, MessagePk)>>::new();
     let mut keys = std::collections::BTreeMap::new();
     for copy in copies {
-        readings
+        parses
             .entry((copy.input, copy.chain, copy.version))
             .or_default()
             .push((copy.sequence, copy.position, copy.key.message_pk));
@@ -550,7 +550,7 @@ fn copied_order(
     let message = |key: MessagePk| -> Result<MessageId> {
         MessageId::parse(&keys[&key].id).map_err(|error| StoreError::stored(0, error.to_string()))
     };
-    for positions in readings.values_mut() {
+    for positions in parses.values_mut() {
         positions.sort_unstable_by_key(|(sequence, position, _)| (*sequence, *position));
         positions.dedup();
         for pair in positions.windows(2) {
@@ -673,12 +673,13 @@ impl MessageSelection<'_, '_> {
         let last =
             self.visit_from_selected_blocks(start, true, |message, block_selection, arrival| {
                 match self.reader.conn().and_then(|conn| arrival.record(conn)) {
-                    Ok((committed, ordinal)) => visit(
+                    Ok((committed, ordinal, on_active_path)) => visit(
                         message,
                         MessageParse {
                             blocks: block_selection,
                             committed,
                             ordinal,
+                            on_active_path,
                         },
                     ),
                     Err(err) => {
@@ -722,7 +723,7 @@ impl MessageSelection<'_, '_> {
                 }
             })?;
         if missing {
-            return Err(StoreError::stored_data("the message has no source reading"));
+            return Err(StoreError::stored_data("the message has no source parse"));
         }
         Ok(last)
     }
@@ -772,23 +773,19 @@ impl MessageSelection<'_, '_> {
                 false
             }
         };
-        match (start.key, &self.with_parents) {
-            (Some(key), None) => {
-                self.visit_kept_block_selection(Some(key), 0, ordered, |_| true, visit)
-            }
-            _ => self.visit_kept_block_selection(None, 0, ordered, after_prefix, visit),
+        match start.key {
+            Some(key) => self.visit_own(Some(key), ordered, |_| true, visit),
+            None => self.visit_own(None, ordered, after_prefix, visit),
         }
     }
 
-    /// Visits the selected messages `keep` takes, in order, from the own
-    /// session's message `from` when given; `keep` sees each key before its
-    /// blocks are read.
-    fn visit_kept_block_selection(
+    /// Visits the own session's messages `keep` takes, in order, from message
+    /// `from` when given; `keep` sees each key before its blocks are read.
+    fn visit_own(
         &self,
         from: Option<MessagePk>,
-        skip: usize,
         ordered: bool,
-        mut keep: impl FnMut(MessagePk) -> bool,
+        keep: impl FnMut(MessagePk) -> bool,
         mut visit: impl FnMut(Message, Option<ShownBlocks>, MessageArrival) -> ControlFlow<()>,
     ) -> Result<Option<MessagePk>> {
         let mut last = None;
@@ -796,41 +793,7 @@ impl MessageSelection<'_, '_> {
             last = Some(pk);
             visit(message, block_selection, committed)
         };
-        if let Some(keys) = &self.with_parents {
-            let mut start = skip;
-            while start < keys.len() {
-                let key = &keys[start];
-                let end = start
-                    + keys[start..]
-                        .iter()
-                        .take_while(|k| k.session_pk == key.session_pk)
-                        .count();
-                let set: HashSet<_> = keys[start..end].iter().map(|k| k.message_pk).collect();
-                if self
-                    .reader
-                    .visit_messages_where(
-                        key.session_pk,
-                        &key.session,
-                        Some(key.message_pk),
-                        MessageContent {
-                            order: if ordered {
-                                RecordOrder::OwnSession
-                            } else {
-                                RecordOrder::Skip
-                            },
-                            structured: self.structured,
-                            visibility: self.visibility.as_ref(),
-                        },
-                        |m| set.contains(&m) && keep(m),
-                        &mut visit,
-                    )?
-                    .is_break()
-                {
-                    return Ok(last);
-                }
-                start = end;
-            }
-        } else if let Some((pk, id)) = &self.own {
+        if let Some((pk, id)) = &self.own {
             let _ = self.reader.visit_messages_where(
                 *pk,
                 id,

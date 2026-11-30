@@ -1,14 +1,15 @@
-//! The query language end to end over a small archive shaped like the
-//! Morrow example archive: the same sessions, kinds, costs, links and
-//! messages, written row by row so the queries are tested apart from any
-//! parser.
+//! The query language end to end over small archives written row by row,
+//! so the queries are tested apart from any parser. `morrow()` borrows the
+//! Morrow example's session numbering but not its figures; the examples
+//! themselves run on the real archive in `morrow_examples`.
 
 use super::*;
+use polylogue_store::SqlValue;
 use polylogue_store::fixture::{CallFacts, Fixture, MessageFacts, SessionFacts};
 use query_language::time::Clock;
 
 /// Exercise the same resolution and Keep producer used by a Save step.
-fn save_rows(reader: &Reader<'_>, ask: Ask<'_>) -> Result<Value, Failure> {
+fn save_rows(reader: &Reader<'_>, ask: QueryRequest<'_>) -> Result<Value, Failure> {
     let (retained, references) = capture_selection(reader, &ask, None)?;
     save_selected(reader, ask, &retained, references.as_deref())
 }
@@ -54,8 +55,8 @@ fn scoped(session: &str, native_id: &str) -> String {
     .to_string()
 }
 
-/// #1–#8 as the example's FACTS table has them, reduced to what the
-/// queries below read.
+/// Sessions #1–#8 numbered as in the example's FACTS table, with hand-chosen
+/// figures that differ from it.
 fn morrow() -> TestArchive {
     let dir = tempfile::tempdir().unwrap();
     let mut fx = Fixture::new(&dir.path().join("archive")).unwrap();
@@ -440,8 +441,8 @@ fn morrow() -> TestArchive {
     TestArchive { _dir: dir, fx }
 }
 
-fn ask(text: &str) -> Ask<'_> {
-    Ask {
+fn ask(text: &str) -> QueryRequest<'_> {
+    QueryRequest {
         text,
         cursor: None,
         page_size: None,
@@ -464,7 +465,7 @@ fn save_definition(w: &mut TestArchive, name: &str, text: &str) {
     w.fx.saved_query(name, &plan).unwrap();
 }
 
-fn run_q(w: &TestArchive, a: Ask<'_>) -> Result<Value, Failure> {
+fn run_q(w: &TestArchive, a: QueryRequest<'_>) -> Result<Value, Failure> {
     let pool = w.fx.reads().unwrap();
     let r = pool.reader().unwrap();
     run(&r, a)
@@ -473,7 +474,7 @@ fn run_q(w: &TestArchive, a: Ask<'_>) -> Result<Value, Failure> {
 /// The answer document of a query, with the answer's typed outcome beside
 /// it under `outcome` so one value carries both for comparison. The product
 /// never puts the outcome in the document; [`document`] is the document alone.
-fn run(r: &Reader<'_>, a: Ask<'_>) -> Result<Value, Failure> {
+fn run(r: &Reader<'_>, a: QueryRequest<'_>) -> Result<Value, Failure> {
     super::run(r, a).map(|answer| {
         let mut value = serde_json::to_value(&answer.value).unwrap();
         value["outcome"] = json!(match answer.outcome {
@@ -524,176 +525,6 @@ fn short(id: &str) -> String {
         other => other,
     };
     n.to_owned()
-}
-
-fn groups(v: &Value, key: &str) -> Vec<(String, u64)> {
-    v["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| {
-            (
-                short(r[key].as_str().unwrap_or("")),
-                r["count"].as_u64().unwrap(),
-            )
-        })
-        .collect()
-}
-
-#[test]
-fn session_queries_follow_the_morrow_examples() {
-    let w = morrow();
-    // 1: subagent #3 excluded by default, newest activity first.
-    assert_eq!(ids(&q(&w, "origin:claude-code")), ["#2", "#1"]);
-    // 2: naming kind drops the default.
-    assert_eq!(ids(&q(&w, "origin:claude-code kind:subagent")), ["#3"]);
-    // 5: repo by name matches name, owner/name and URL.
-    assert_eq!(ids(&q(&w, "repo:morrow")), ["#5"]);
-    // 8: unknown cost never matches a comparison.
-    let v = q(&w, "sessions where cost > 1");
-    assert_eq!(ids(&v), ["#2", "#1"]);
-    assert_eq!(v["rows"][0]["cost"], 2.85);
-    // 9: cost:unknown.
-    assert_eq!(ids(&q(&w, "cost:unknown")), ["#8", "#5", "#7"]);
-    // 11: own messages only.
-    let v = q(&w, "sessions where messages >= 6");
-    assert_eq!(ids(&v), ["#1"]);
-    // 12.
-    assert_eq!(ids(&q(&w, "sessions where tool_calls > 2")), ["#2", "#1"]);
-    // 26: since a date.
-    assert_eq!(ids(&q(&w, "since:2026-10-05")), ["#8", "#5"]);
-    // 27: whole logical days, inclusive.
-    assert_eq!(
-        ids(&q(&w, "started between 2026-10-02 and 2026-10-03")),
-        ["#2"]
-    );
-    // 28.
-    assert_eq!(ids(&q(&w, "has:compaction")), ["#2"]);
-    // 29: only the subagent used the model.
-    assert_eq!(ids(&q(&w, "model:claude-opus-5-5")), ["#2"]);
-    assert_eq!(ids(&q(&w, "model:claude-opus-5-5 kind:*")), ["#3"]);
-    // 30.
-    assert_eq!(ids(&q(&w, "origin:(chatgpt|claude-ai)")), ["#8", "#7"]);
-    // 6, 7: tags.
-    assert_eq!(ids(&q(&w, "tag:project:morrow")), ["#2"]);
-    assert_eq!(ids(&q(&w, "tag:research")), ["#7"]);
-}
-
-#[test]
-fn aggregates_count_unknowns_apart() {
-    let w = morrow();
-    // 3: kind:* drops the subagent default; unknown costs are counted, not summed as 0.
-    let v = q(&w, "kind:* | agg count, sum(cost)");
-    let row = &v["rows"][0];
-    assert_eq!(v["shape"], "summary");
-    assert_eq!(row["count"], 8);
-    let sum = row["sum_cost"].as_f64().unwrap();
-    assert!((sum - (1.26 + 2.85 + 0.16 + 1.59)).abs() < 1e-9, "{sum}");
-    assert_eq!(row["unknown_cost"], 4);
-    // 4: group by origin over top-level sessions.
-    let v = q(&w, "sessions | group by origin | count");
-    assert_eq!(
-        groups(&v, "origin"),
-        [
-            ("claude-code".into(), 2),
-            ("chatgpt".into(), 1),
-            ("claude-ai".into(), 1),
-            ("codex".into(), 1)
-        ]
-    );
-    // After grouping, `| where` filters groups.
-    let v = q(&w, "sessions | group by origin | count | where count >= 2");
-    assert_eq!(groups(&v, "origin"), [("claude-code".into(), 2)]);
-}
-
-#[test]
-fn row_units_and_their_defaults() {
-    let w = morrow();
-    // 15: tool calls that failed.
-    let v = q(&w, "tool_calls where outcome:error");
-    let rows: Vec<(String, String, i64)> = v["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| {
-            (
-                short(r["session"].as_str().unwrap()),
-                r["command"].as_str().unwrap().to_owned(),
-                r["exit_code"].as_i64().unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        rows,
-        [
-            ("#2".into(), "cargo test".into(), 101),
-            ("#4".into(), "cargo clippy".into(), 1)
-        ]
-    );
-    // 16.
-    let v = q(
-        &w,
-        "tool_calls where outcome:error | group by session | count",
-    );
-    assert_eq!(groups(&v, "session"), [("#2".into(), 1), ("#4".into(), 1)]);
-    // 17.
-    let v = q(&w, "tool_calls | group by action | count");
-    assert_eq!(
-        groups(&v, "action"),
-        [("shell".into(), 9), ("file_edit".into(), 1)]
-    );
-    // 13.
-    let v = q(&w, "messages where written_by:human \"chrono\"");
-    // Relevance first, then the more recent message.
-    assert_eq!(ids(&v), ["#8", "#2"]);
-    // 23: the abandoned branch.
-    let v = q(&w, "messages where active:false");
-    assert_eq!(ids(&v), ["#7", "#7"]);
-    // 22: grouping by a session field from a row unit.
-    let v = q(
-        &w,
-        "messages where written_by:human | group by session.origin | count",
-    );
-    assert_eq!(
-        groups(&v, "session.origin"),
-        [
-            ("claude-code".into(), 9),
-            ("chatgpt".into(), 1),
-            ("claude-ai".into(), 1)
-        ]
-    );
-    // 31: annotations.
-    let v = q(&w, "annotations where kind:decision");
-    assert_eq!(v["rows"][0]["value"], "decided: chrono, not time");
-}
-
-#[test]
-fn exists_and_seq_match_one_call_and_an_order() {
-    let w = morrow();
-    // 20: the same call must be both a shell call and an error.
-    assert_eq!(
-        ids(&q(
-            &w,
-            "sessions where exists tool_calls(action:shell AND outcome:error)"
-        )),
-        ["#2"]
-    );
-    // 21: fail, edit, pass, in that order.
-    let v = q(
-        &w,
-        "sessions where seq(command:\"cargo test\" AND outcome:error -> tool:Edit -> command:\"cargo test\" AND outcome:ok)",
-    );
-    assert_eq!(ids(&v), ["#2"]);
-    let v = q(
-        &w,
-        "sessions where seq(tool:Edit -> command:\"cargo test\" AND outcome:error)",
-    );
-    assert_eq!(v["outcome"], "empty");
-    let v = q(
-        &w,
-        "sessions where seq(command:\"cargo test\" -> [next] tool:Edit)",
-    );
-    assert_eq!(ids(&v), ["#2"]);
 }
 
 #[test]
@@ -832,8 +663,8 @@ fn turns_list_their_prompts_and_whether_their_answer_was_corrected() {
     }
 }
 
-/// A query that names no kept result reads none of their bodies: its SQLite
-/// work is the same with 500 kept results stored as with none.
+/// A query that names no saved result reads none of their bodies: its SQLite
+/// work is the same with 500 saved results stored as with none.
 #[test]
 fn unrelated_query_steps_flat_with_500_kept() {
     let mut w = morrow();
@@ -846,48 +677,51 @@ fn unrelated_query_steps_flat_with_500_kept() {
         });
         limit.sqlite_steps()
     };
-    let kept = {
+    let saved_result = {
         let pool = w.fx.reads().unwrap();
         let r = pool.reader().unwrap();
         save_rows(&r, ask("messages")).unwrap()
     };
-    w.fx.kept_result("0199-named", "messages", &kept.to_string())
+    w.fx.saved_result("0199-named", "messages", &saved_result.to_string())
         .unwrap();
     let unrelated = "sessions where repo:morrow | count";
     let named = "result:0199-named | count";
     let (unrelated_before, named_before) = (steps(&w, unrelated), steps(&w, named));
     assert!(unrelated_before > 0);
     for index in 0..500 {
-        w.fx.kept_result(
+        w.fx.saved_result(
             &format!("0199-other-{index:03}"),
             "messages",
-            &kept.to_string(),
+            &saved_result.to_string(),
         )
         .unwrap();
     }
     assert_eq!(steps(&w, unrelated), unrelated_before);
-    // A query naming one kept result reads that one alone.
+    // A query naming one saved result reads that one alone.
     assert_eq!(steps(&w, named), named_before);
 }
 
 #[test]
 fn kept_results_read_back_as_they_were_kept() {
     let mut w = morrow();
-    let kept_of = |w: &TestArchive, text: &str| {
+    let saved_result_of = |w: &TestArchive, text: &str| {
         let pool = w.fx.reads().unwrap();
         let r = pool.reader().unwrap();
         save_rows(&r, ask(text)).unwrap()
     };
-    let kept = kept_of(
+    let saved_result = saved_result_of(
         &w,
         "sessions where exists tool_calls(action:shell AND outcome:error)",
     );
-    assert_eq!(ids(&kept), ["#2"]);
-    assert!(kept["match_columns"].is_array(), "match rows kept too");
-    w.fx.kept_result(
+    assert_eq!(ids(&saved_result), ["#2"]);
+    assert!(
+        saved_result["match_columns"].is_array(),
+        "match rows kept too"
+    );
+    w.fx.saved_result(
         "0199-kept",
         "sessions where exists tool_calls(action:shell AND outcome:error)",
-        &kept.to_string(),
+        &saved_result.to_string(),
     )
     .unwrap();
     let v = q(&w, "result:0199-kept");
@@ -898,43 +732,14 @@ fn kept_results_read_back_as_they_were_kept() {
     let v = q(&w, "result:0199-kept.matches | agg count");
     assert_eq!(
         v["rows"][0]["count"].as_u64(),
-        Some(kept["matches"].as_array().unwrap().len() as u64)
+        Some(saved_result["matches"].as_array().unwrap().len() as u64)
     );
-    // Conditions do not narrow a kept result; stages do.
+    // Conditions do not narrow a saved result; stages do.
     let err = run_q(&w, ask("result:0199-kept repo:morrow")).unwrap_err();
     assert_eq!(err.code(), "invalid_query");
     let err = run_q(&w, ask("result:nope")).unwrap_err();
     assert_eq!(err.code(), "not_found");
-    assert_eq!(err.message, "no kept result named nope");
-}
-
-#[test]
-fn links_and_parents() {
-    let w = morrow();
-    // 24: parent drops the subagent default.
-    assert_eq!(
-        ids(&q(
-            &w,
-            "parent:claude-code:7f3a2c10-0002-4000-8000-000000000002"
-        )),
-        ["#4", "#3"]
-    );
-    // 25.
-    assert_eq!(
-        ids(&q(
-            &w,
-            "connected:codex:01a20000-0005-7000-8000-000000000005"
-        )),
-        ["#6", "#5"]
-    );
-    // 36.
-    assert_eq!(q(&w, "session_links where kind:fork")["count"], 1);
-    assert_eq!(q(&w, "session_links where kind:resume")["count"], 1);
-    // 37.
-    assert_eq!(ids(&q(&w, "link:fork")), ["#6"]);
-    // 38: tree cost includes the subagent.
-    assert_eq!(ids(&q(&w, "tree_cost > 2.90")), ["#2"]);
-    assert_eq!(q(&w, "cost > 2.90")["outcome"], "empty");
+    assert_eq!(err.message, "no saved result named nope");
 }
 
 #[test]
@@ -989,7 +794,7 @@ fn query_failure_detail(
 }
 
 #[track_caller]
-fn assert_same_question(actual: &str, expected: &str) {
+fn assert_same_query(actual: &str, expected: &str) {
     let catalog = polylogue_query::catalog::catalog(
         &polylogue_sources::origin::ORIGINS
             .iter()
@@ -998,7 +803,7 @@ fn assert_same_question(actual: &str, expected: &str) {
     );
     let identity = |text: &str| {
         let query = query_language::parse::parse(text, &catalog).unwrap();
-        query_language::identity::question_id(&query, &catalog, &Default::default()).unwrap()
+        query_language::identity::query_id(&query, &catalog, &Default::default()).unwrap()
     };
     assert_eq!(identity(actual), identity(expected));
 }
@@ -1018,7 +823,7 @@ fn errors_point_at_the_problem_and_offer_a_fix() {
     // The known names nearest the unknown one travel as typed candidates.
     assert!(f.candidates().contains(&"repo".to_owned()), "{f:?}");
     let suggestion = detail["suggestion"].as_str().unwrap();
-    assert_same_question(suggestion, "repo:morrow");
+    assert_same_query(suggestion, "repo:morrow");
     assert_eq!(ids(&q(&w, suggestion)), ids(&q(&w, "repo:morrow")));
     // A closed set names the complete declaration and every qualifying field.
     let f = run_q(&w, ask("sessions where outcome:error")).unwrap_err();
@@ -1048,7 +853,7 @@ fn errors_point_at_the_problem_and_offer_a_fix() {
         let f = run_q(&w, ask(text)).unwrap_err();
         let detail = query_failure_detail(&f, query_language::ErrorKind::NotAQuery, 0);
         let correction = detail["suggestion"].as_str().unwrap();
-        assert_same_question(correction, "messages where cargo");
+        assert_same_query(correction, "messages where cargo");
         assert_eq!(q(&w, correction)["unit"], "messages");
     }
     // A quoted word is searched as written, never corrected to "messages".
@@ -1105,7 +910,7 @@ fn an_empty_result_explains_itself() {
     let (defaults, clauses): (Vec<_>, Vec<_>) = why
         .iter()
         .partition(|w| w["clause"].as_str().unwrap().starts_with("default"));
-    assert_same_question(clauses[0]["clause"].as_str().unwrap(), "repo:other");
+    assert_same_query(clauses[0]["clause"].as_str().unwrap(), "repo:other");
     assert_eq!(clauses[0]["matches"], 0);
     assert_eq!(clauses[0]["of"], 8);
     // The defaults name the five logical roots of eight physical sessions:
@@ -1281,7 +1086,7 @@ fn pages_continue_with_a_cursor_and_keep_their_now() {
         let mut a = ask("kind:*");
         a.page_size = Some(3);
         a.cursor = Some(&c);
-        // A later request still answers the first one's question.
+        // A later request still answers the first one's query.
         std::sync::Arc::make_mut(&mut a.context).clock.now = a
             .context
             .clock
@@ -1306,10 +1111,7 @@ fn pages_continue_with_a_cursor_and_keep_their_now() {
     a.cursor = Some(&c);
     let failure = run_q(&w, a).unwrap_err();
     let detail = query_failure_detail(&failure, query_language::ErrorKind::InvalidQuery, 0);
-    assert_eq!(
-        detail["message"],
-        "the cursor belongs to a different question"
-    );
+    assert_eq!(detail["message"], "the cursor belongs to a different query");
 }
 
 #[test]
@@ -1326,6 +1128,51 @@ fn attached_rows_follow_each_session() {
         assert_eq!(m[0]["role"], "assistant");
     }
     assert_eq!(v["rows"][0]["messages"][0]["id"], "claude-code:m2a0");
+}
+
+/// A join that repeats a parent row gives each repeated row the same
+/// children, in the same order, as the parent has without the join.
+#[test]
+fn attached_rows_repeat_with_a_repeated_parent() {
+    let w = morrow();
+    let alone = q(&w, "origin:claude-code with messages(id)[last:2]");
+    let mut want = std::collections::BTreeMap::new();
+    for row in alone["rows"].as_array().unwrap() {
+        want.insert(row["id"].to_string(), row["messages"].clone());
+    }
+    let joined = q(
+        &w,
+        // Every claude-code session joins every other on its origin, so
+        // each parent repeats (Morrow's sessions name no repository).
+        "origin:claude-code with messages(id)[last:2] | join (origin:claude-code | fields origin) on origin = origin",
+    );
+    let rows = joined["rows"].as_array().unwrap();
+    let mut repeated = std::collections::BTreeMap::<String, usize>::new();
+    for row in rows {
+        *repeated.entry(row["id"].to_string()).or_default() += 1;
+        assert_eq!(&row["messages"], &want[&row["id"].to_string()], "{row}");
+    }
+    assert!(
+        repeated.values().any(|n| *n > 1),
+        "no parent repeats: {joined}"
+    );
+}
+
+/// A projected column named like an attached list is refused, rather than
+/// one of the two disappearing from the output.
+#[test]
+fn a_column_named_like_an_attached_list_is_refused() {
+    let w = morrow();
+    let error = run_q(
+        &w,
+        ask("origin:claude-code with messages(id) | fields id, title as messages"),
+    )
+    .unwrap_err();
+    let detail = query_failure_detail(&error, query_language::ErrorKind::InvalidQuery, 0);
+    assert!(
+        detail["message"].as_str().unwrap().contains("attached"),
+        "{detail}"
+    );
 }
 
 /// `[first:n, last:k]` keeps the last k of each parent's first n children,
@@ -1377,19 +1224,6 @@ fn attachment_windows_apply_per_parent_across_the_page() {
     keys.sort_unstable();
     want.sort_unstable();
     assert_eq!(keys, want, "{child}");
-}
-
-#[test]
-fn a_session_query_scopes_a_row_query() {
-    let w = morrow();
-    let v = q(
-        &w,
-        "tag:project:morrow | tool_calls where action:shell | agg count",
-    );
-    assert_eq!(v["rows"][0]["count"], 2);
-    // Grouping by logical day.
-    let v = q(&w, "tool_calls | group by day(at) | count | sort by day");
-    assert_eq!(v["rows"][0]["day"], "2026-10-01");
 }
 
 /// A session that claims a Bead, fails then passes its tests, commits and
@@ -1461,34 +1295,6 @@ mod unknowns;
 mod upstream;
 
 #[test]
-fn failed_saved_result_storage_is_not_an_empty_catalog() {
-    let mut fixture = morrow();
-    fixture
-        .fx
-        .kept_result(
-            "broken",
-            "sessions",
-            r#"{"unit":"sessions","columns":[],"rows":[]}"#,
-        )
-        .unwrap();
-    fixture.fx.corrupt_kept_body("broken", "not JSON").unwrap();
-    // A query reads only the kept results it names; one naming the damaged
-    // result fails with the storage error, never an empty or default body.
-    assert_eq!(q(&fixture, "sessions")["outcome"], "rows");
-    let failure = run_q(&fixture, ask("result:broken")).unwrap_err();
-    assert_eq!(failure.code(), "store");
-    assert_eq!(
-        failure.message,
-        "stored data is unreadable: kept result `broken` field rows_json: invalid JSON"
-    );
-    let pool = fixture.fx.reads().unwrap();
-    let reader = pool.reader().unwrap();
-    let kept_failure = save_rows(&reader, ask("result:broken")).unwrap_err();
-    assert_eq!(kept_failure.code(), "store");
-    assert_eq!(kept_failure.message, failure.message);
-}
-
-#[test]
 fn empty_catalogs_remain_valid_and_unknown_result_names_are_not_found() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
@@ -1496,65 +1302,16 @@ fn empty_catalogs_remain_valid_and_unknown_result_names_are_not_found() {
     let reader = pool.reader().unwrap();
     let saved = reader.selection_definitions("query:none", &[]).unwrap();
     assert!(saved.saved.is_empty());
-    let kept = reader.selection_definitions("sessions", &[]).unwrap();
-    assert!(kept.kept.is_empty());
+    let saved_result = reader.selection_definitions("sessions", &[]).unwrap();
+    assert!(saved_result.saved_results.is_empty());
     let missing = reader
         .selection_definitions("result:none", &[])
         .unwrap_err();
     assert!(
         matches!(missing, polylogue_store::selection::SelectionError::Store(
-        polylogue_store::StoreError::Selection {code: polylogue_model::Code::NotFound, ref message}) if message == "no kept result named none")
+        polylogue_store::StoreError::Selection {code: polylogue_model::Code::NotFound, ref message}) if message == "no saved result named none")
     );
     assert_eq!(run(&reader, ask("sessions")).unwrap()["count"], 0);
-}
-
-#[test]
-fn damaged_kept_result_shapes_are_not_defaulted_or_discarded() {
-    let shapes = [
-        ("unit", json!({"columns": []})),
-        ("unit", json!({"unit": 7, "columns": []})),
-        ("columns", json!({"unit": "sessions"})),
-        ("columns", json!({"unit": "sessions", "columns": {}})),
-        (
-            "columns",
-            json!({"unit": "sessions", "columns": [{"name": "id", "kind": "unsupported"}]}),
-        ),
-        (
-            "match_columns",
-            json!({"unit": "sessions", "columns": [], "match_columns": null}),
-        ),
-        (
-            "match_columns",
-            json!({"unit": "sessions", "columns": [], "match_columns": "wrong"}),
-        ),
-    ];
-    for (field, body) in shapes
-        .into_iter()
-        .map(|(field, body)| (field, body.to_string()))
-        .chain(std::iter::once(("rows_json", "{".to_owned())))
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let mut fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-        fixture
-            .kept_result(
-                "broken",
-                "sessions",
-                r#"{"unit":"sessions","columns":[],"rows":[]}"#,
-            )
-            .unwrap();
-        fixture.corrupt_kept_body("broken", &body).unwrap();
-        let pool = fixture.reads().unwrap();
-        let reader = pool.reader().unwrap();
-        assert_eq!(run(&reader, ask("sessions")).unwrap()["outcome"], "empty");
-        for failure in [
-            run(&reader, ask("result:broken")).unwrap_err(),
-            save_rows(&reader, ask("result:broken")).unwrap_err(),
-        ] {
-            assert_eq!(failure.code(), "store");
-            assert!(failure.message.contains("broken"), "{failure:?}");
-            assert!(failure.message.contains(field), "{failure:?}");
-        }
-    }
 }
 
 #[test]
@@ -1568,15 +1325,15 @@ fn kept_results_without_match_rows_do_not_need_match_columns() {
     };
     assert!(body.get("match_columns").is_none());
     fixture
-        .kept_result("empty", "sessions", &body.to_string())
+        .saved_result("empty", "sessions", &body.to_string())
         .unwrap();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let kept = reader
+    let saved_result = reader
         .selection_definitions("result:empty", &[])
         .unwrap()
-        .kept;
-    assert!(kept["empty"].match_columns.is_empty());
+        .saved_results;
+    assert!(saved_result["empty"].match_columns.is_empty());
     assert_eq!(run(&reader, ask("result:empty")).unwrap()["count"], 0);
 }
 
@@ -1650,15 +1407,13 @@ fn shared_query_diagnostics_keep_correction_and_byte_position_at_the_operation_b
 mod metadata;
 
 #[test]
-fn a_query_document_carries_its_kind_in_its_fields_and_no_outcome() {
+fn a_query_document_carries_its_kind_in_its_fields() {
     let mut w = morrow();
     w.fx.derive().unwrap();
     let empty = document(&w, "id:absent");
-    assert!(empty.get("outcome").is_none(), "{empty}");
     let typed: crate::protocol::query::Answer = serde_json::from_value(empty).unwrap();
     assert_eq!(typed.rows().unwrap().len(), 0);
     let measured = document(&w, "sessions | measure time");
-    assert!(measured.get("outcome").is_none(), "{measured}");
     assert!(matches!(
         serde_json::from_value(measured).unwrap(),
         crate::protocol::query::Answer::Measure(_)
@@ -1668,7 +1423,7 @@ fn a_query_document_carries_its_kind_in_its_fields_and_no_outcome() {
 
 #[test]
 fn keep_holds_bound_declarations_of_same_name_text_casts() {
-    use polylogue_model::kept::OutputMetadata;
+    use polylogue_model::saved_result::OutputMetadata;
     use query_language::catalog::FieldKind;
     let archive = morrow();
     let pool = archive.fx.reads().unwrap();

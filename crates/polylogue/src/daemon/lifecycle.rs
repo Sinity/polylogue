@@ -170,17 +170,17 @@ const REPORT_EVERY: Duration = Duration::from_secs(10);
 /// extending the start timeout, and a process that stops reporting fails it.
 const OPEN_EXTENSION: Duration = Duration::from_secs(60);
 
-/// Opening or stopping, the two phases whose steps are reported.
+/// Opening or stopping, the two stages whose inner stages are reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Phase {
+pub(crate) enum LifecycleStage {
     Opening,
     Stopping,
 }
-impl Phase {
+impl LifecycleStage {
     fn name(self) -> &'static str {
         match self {
-            Self::Opening => "opening",
-            Self::Stopping => "stopping",
+            Self::Opening => polylogue_store::activity::names::OPENING,
+            Self::Stopping => polylogue_store::activity::names::STOPPING,
         }
     }
     fn title(self) -> &'static str {
@@ -192,68 +192,72 @@ impl Phase {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Step {
-    phase: Phase,
+struct StageInProgress {
+    phase: LifecycleStage,
     what: &'static str,
     since: Instant,
 }
 
 /// The step the daemon is in while it opens or stops. The thread doing the
-/// work sets it ([`Steps`]); the supervisor reports it to the service
+/// work sets it ([`StageTracker`]); the supervisor reports it to the service
 /// manager and, while a step runs long, to the journal.
 #[derive(Clone)]
-pub(crate) struct Progress(Arc<watch::Sender<Option<Step>>>);
+pub(crate) struct Progress(Arc<watch::Sender<Option<StageInProgress>>>);
 impl Default for Progress {
     fn default() -> Self {
         Self(Arc::new(watch::channel(None).0))
     }
 }
 impl Progress {
-    pub(crate) fn steps(&self, phase: Phase) -> Steps {
-        Steps {
+    pub(crate) fn steps(&self, phase: LifecycleStage) -> StageTracker {
+        StageTracker {
             progress: self.clone(),
             phase,
+            stage: polylogue_store::activity::StageHandle::start(phase.name()),
             current: None,
         }
     }
-    fn subscribe(&self) -> watch::Receiver<Option<Step>> {
+    fn subscribe(&self) -> watch::Receiver<Option<StageInProgress>> {
         self.0.subscribe()
     }
 }
 
-/// One phase's steps on the thread running them. Each step's end is logged
-/// with its duration; the step is also what `status` shows the thread doing.
-pub(crate) struct Steps {
+/// One stage's inner stages on the thread running them, in the stage
+/// record (`status.work`; each one's end is logged with its duration as
+/// `opening: starting the writer took 0.412 s`); the inner stage is also
+/// what `status` shows the thread doing.
+pub(crate) struct StageTracker {
     progress: Progress,
-    phase: Phase,
-    current: Option<(Step, polylogue_store::activity::Doing)>,
+    phase: LifecycleStage,
+    stage: polylogue_store::activity::StageHandle,
+    current: Option<(
+        polylogue_store::activity::StageHandle,
+        polylogue_store::activity::ActivityGuard,
+    )>,
 }
-impl Steps {
+impl StageTracker {
     /// Ends the step in progress and starts `what`.
     pub(crate) fn next(&mut self, what: &'static str) {
         self.finish();
-        let step = Step {
+        let step = StageInProgress {
             phase: self.phase,
             what,
             since: Instant::now(),
         };
         self.progress.0.send_replace(Some(step));
-        self.current = Some((step, polylogue_store::activity::doing(what)));
+        self.current = Some((
+            self.stage.child(what),
+            polylogue_store::activity::doing(what),
+        ));
     }
-    /// Ends the step in progress.
+    /// Ends the step in progress; its stage logs its time.
     pub(crate) fn finish(&mut self) {
-        if let Some((step, _doing)) = self.current.take() {
-            polylogue_store::log!(
-                info,
-                "{}: {} took {}",
-                step.phase.name(),
-                step.what,
-                seconds(step.since.elapsed().as_secs_f64())
-            );
+        if let Some((stage, _doing)) = self.current.take() {
+            stage.finish();
         }
     }
 }
-impl Drop for Steps {
+impl Drop for StageTracker {
     fn drop(&mut self) {
         self.finish();
     }
@@ -267,8 +271,8 @@ fn seconds(value: f64) -> String {
 /// The journal line for a step that has run at least [`REPORT_EVERY`]:
 /// the step, how long it has run, and what every busy thread is doing,
 /// which names what the step waits on.
-fn slow_step(
-    step: &Step,
+fn slow_stage(
+    step: &StageInProgress,
     now: Instant,
     threads: &[polylogue_store::activity::Thread],
 ) -> Option<String> {
@@ -324,14 +328,15 @@ fn thread_activity(thread: &polylogue_store::activity::Thread) -> String {
 }
 
 /// What the service manager shows as the unit's status: the phase and step.
-fn step_status(step: &Step) -> String {
+fn step_status(step: &StageInProgress) -> String {
     format!("STATUS={}: {}", step.phase.title(), step.what)
 }
 
-/// What the service manager shows while the daemon serves.
-fn serving_status(archive: &polylogue_store::Archive) -> String {
-    match archive.index_build() {
-        Some(build) => format!("STATUS=Serving; {build}"),
+/// What the service manager shows while the daemon serves: `Serving`, and
+/// the headline of `status` while work runs (docs/operations.md, Stages).
+fn serving_status(daemon: &super::service::Daemon) -> String {
+    match super::service::headline(daemon) {
+        Some(headline) => format!("STATUS=Serving; {headline}"),
         None => "STATUS=Serving".into(),
     }
 }
@@ -378,7 +383,7 @@ impl Signals {
 }
 
 // Field order preserves transport-before-runtime cleanup on a startup error or panic.
-struct Started {
+struct StartedServers {
     socket: Server,
     web: Option<crate::web::Server>,
     runtime: Runtime,
@@ -387,7 +392,7 @@ struct Started {
 /// Installs signal handling before startup can block. The independent supervisor
 /// remains responsive while startup and graceful draining run on other threads.
 pub(crate) struct Supervisor {
-    started: Option<oneshot::Sender<Started>>,
+    started: Option<oneshot::Sender<StartedServers>>,
     thread: Option<JoinHandle<io::Result<()>>>,
     progress: Progress,
 }
@@ -455,7 +460,7 @@ impl Supervisor {
         socket: Server,
         web: Option<crate::web::Server>,
     ) -> io::Result<()> {
-        let started = Started {
+        let started = StartedServers {
             socket,
             web,
             runtime,
@@ -497,7 +502,7 @@ enum Stop {
 }
 
 async fn supervise(
-    mut receive: oneshot::Receiver<Started>,
+    mut receive: oneshot::Receiver<StartedServers>,
     mut signals: Signals,
     notifications: Option<Notifications>,
     watchdog: Option<Duration>,
@@ -530,9 +535,9 @@ async fn supervise(
                 if let Some(notifications) = &notifications {
                     notifications.report(&format!("EXTEND_TIMEOUT_USEC={}", OPEN_EXTENSION.as_micros()));
                 }
-                log_slow_step(Phase::Opening, &steps);
+                log_slow_stage(LifecycleStage::Opening, &steps);
             }
-            _ = steps.changed() => report_step(notifications.as_ref(), Phase::Opening, &mut steps),
+            _ = steps.changed() => report_stage(notifications.as_ref(), LifecycleStage::Opening, &mut steps),
         }
     };
     let stop = match app.socket.take_listener_stopped() {
@@ -579,8 +584,8 @@ async fn supervise(
                 first_signal = Some(signal);
             }
             result = &mut drained => break result.map_err(|_| io::Error::other("daemon shutdown panicked"))?,
-            _ = steps.changed() => report_step(notifications.as_ref(), Phase::Stopping, &mut steps),
-            _ = reports.tick() => log_slow_step(Phase::Stopping, &steps),
+            _ = steps.changed() => report_stage(notifications.as_ref(), LifecycleStage::Stopping, &mut steps),
+            _ = reports.tick() => log_slow_stage(LifecycleStage::Stopping, &steps),
         }
     };
     result?;
@@ -591,7 +596,7 @@ async fn supervise(
 }
 
 /// A second signal ends the process at once; the line says what it cut short.
-fn end_at_once(signal: Signal, steps: &watch::Receiver<Option<Step>>) -> ! {
+fn end_at_once(signal: Signal, steps: &watch::Receiver<Option<StageInProgress>>) -> ! {
     match *steps.borrow() {
         Some(step) => polylogue_store::log!(
             warning,
@@ -605,10 +610,10 @@ fn end_at_once(signal: Signal, steps: &watch::Receiver<Option<Step>>) -> ! {
     std::process::exit(128 + signal.number());
 }
 
-fn report_step(
+fn report_stage(
     notifications: Option<&Notifications>,
-    phase: Phase,
-    steps: &mut watch::Receiver<Option<Step>>,
+    phase: LifecycleStage,
+    steps: &mut watch::Receiver<Option<StageInProgress>>,
 ) {
     let step = *steps.borrow_and_update();
     if let Some(notifications) = notifications
@@ -618,10 +623,10 @@ fn report_step(
     }
 }
 
-fn log_slow_step(phase: Phase, steps: &watch::Receiver<Option<Step>>) {
+fn log_slow_stage(phase: LifecycleStage, steps: &watch::Receiver<Option<StageInProgress>>) {
     let step = *steps.borrow();
     if let Some(step) = step.filter(|step| step.phase == phase)
-        && let Some(line) = slow_step(
+        && let Some(line) = slow_stage(
             &step,
             Instant::now(),
             &polylogue_store::activity::threads(polylogue_store::activity::SLOW_STATEMENT),
@@ -632,7 +637,7 @@ fn log_slow_step(phase: Phase, steps: &watch::Receiver<Option<Step>>) {
 }
 
 async fn monitor(
-    app: &Started,
+    app: &StartedServers,
     signals: &mut Signals,
     listener_ended: &mut oneshot::Receiver<()>,
     notifications: Option<&Notifications>,
@@ -640,14 +645,12 @@ async fn monitor(
 ) -> Stop {
     let mut workers = app.runtime.worker_events();
     let mut idle = app.runtime.idle();
+    let address = app.runtime.daemon.address();
     if let Some(failure) = *workers.borrow_and_update() {
         return Stop::Failed(io::Error::other(failure));
     }
     if idle.borrow_and_update().is_some() {
         return Stop::Idle;
-    }
-    if let Some(failure) = app.runtime.worker_failure() {
-        return Stop::Failed(io::Error::other(failure));
     }
     if let Some(notifications) = notifications {
         notifications.report("STATUS=Opening: waiting for the socket to answer");
@@ -656,7 +659,7 @@ async fn monitor(
             _ = &mut *listener_ended => return Stop::Listener,
             changed = workers.changed() => return worker_stop(changed, &mut workers),
             _ = idle.changed() => return Stop::Idle,
-            responsive = probe(&app.runtime.daemon.archive, READINESS_BUDGET) => responsive,
+            responsive = probe(&address, READINESS_BUDGET) => responsive,
         };
         if !responsive {
             return Stop::Failed(io::Error::new(
@@ -664,14 +667,14 @@ async fn monitor(
                 "daemon socket did not answer the readiness probe",
             ));
         }
-        if let Some(failure) = app.runtime.worker_failure() {
+        if let Some(failure) = *workers.borrow_and_update() {
             return Stop::Failed(io::Error::other(failure));
         }
         if let Err(error) = notifications.send(b"READY=1") {
             return Stop::Failed(error);
         }
     }
-    // The status line follows the index build while the daemon serves.
+    // The status line follows the daemon's work while it serves.
     let mut status = notifications.map(|notifications| {
         let mut ticker = tokio::time::interval(REPORT_EVERY);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -688,7 +691,7 @@ async fn monitor(
                 return pending::<bool>().await;
             };
             ticker.tick().await;
-            probe(&app.runtime.daemon.archive, *budget).await
+            probe(&address, *budget).await
         };
         tokio::select! { biased;
             signal = signals.next() => return signal.map_or_else(Stop::Failed, Stop::Signal),
@@ -696,10 +699,9 @@ async fn monitor(
             changed = workers.changed() => return worker_stop(changed, &mut workers),
             _ = idle.changed() => return Stop::Idle,
             responsive = pulse => {
-                if let Some(failure) = app.runtime.worker_failure() { return Stop::Failed(io::Error::other(failure)); }
                 if responsive && let Some(notifications) = notifications && let Err(error) = notifications.send(b"WATCHDOG=1") { return Stop::Failed(error); }
             }
-            () = report_serving(&mut status, &app.runtime.daemon.archive) => {}
+            () = report_serving(&mut status, &app.runtime.daemon) => {}
         }
     }
 }
@@ -708,13 +710,13 @@ async fn monitor(
 /// forever without a service manager.
 async fn report_serving(
     status: &mut Option<(&Notifications, tokio::time::Interval, String)>,
-    archive: &polylogue_store::Archive,
+    daemon: &super::service::Daemon,
 ) {
     let Some((notifications, ticker, sent)) = status else {
         return pending().await;
     };
     ticker.tick().await;
-    let line = serving_status(archive);
+    let line = serving_status(daemon);
     if *sent != line {
         notifications.report(&line);
         *sent = line;
@@ -736,8 +738,8 @@ fn worker_stop(
 /// How long readiness waits for the socket to answer `ping`.
 const READINESS_BUDGET: Duration = Duration::from_secs(2);
 
-async fn probe(archive: &polylogue_store::Archive, budget: Duration) -> bool {
-    let archive = archive.clone();
+async fn probe(daemon: &crate::client::Address, budget: Duration) -> bool {
+    let daemon = daemon.clone();
     tokio::task::spawn_blocking(move || {
         let request = command_surface::Request {
             operation: super::server::PING.into(),
@@ -754,16 +756,16 @@ async fn probe(archive: &polylogue_store::Archive, budget: Duration) -> bool {
             budget: Some(budget),
             ..crate::client::Exchange::new(&request)
         }
-        .call_ready(&archive)
+        .call_ready(&daemon)
         .is_ok_and(|answer| !answer.is_error())
     })
     .await
     .unwrap_or(false)
 }
 
-fn drain(mut app: Started) -> io::Result<()> {
+fn drain(mut app: StartedServers) -> io::Result<()> {
     let started = Instant::now();
-    let mut steps = app.runtime.progress.steps(Phase::Stopping);
+    let mut steps = app.runtime.progress.steps(LifecycleStage::Stopping);
     steps.next("refusing new requests");
     app.runtime.stop_accepting();
     steps.next("socket drain");

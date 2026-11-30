@@ -1,5 +1,37 @@
 use super::*;
 
+/// One coverage entry with the root it belongs to.
+#[derive(Debug)]
+struct Row {
+    root: PathBuf,
+    class: Class,
+    pattern: String,
+    reason: Option<String>,
+    files: u64,
+    bytes: u64,
+    newest_mtime_ms: Option<u64>,
+}
+
+/// Every root's coverage entries, flattened.
+fn coverage(scan: &Scan) -> Vec<Row> {
+    use std::os::unix::ffi::OsStringExt;
+    scan.roots
+        .iter()
+        .flat_map(|root| {
+            let path = PathBuf::from(std::ffi::OsString::from_vec(root.path_bytes.clone()));
+            root.entries.iter().map(move |entry| Row {
+                root: path.clone(),
+                class: entry.class,
+                pattern: entry.pattern.clone(),
+                reason: entry.reason.clone(),
+                files: entry.files,
+                bytes: entry.bytes,
+                newest_mtime_ms: entry.newest_mtime_ms,
+            })
+        })
+        .collect()
+}
+
 #[test]
 fn read_access_does_not_wake_collection_but_changes_and_unknown_events_do() {
     use notify::EventKind;
@@ -145,7 +177,8 @@ fn scans_exactly_the_claude_code_layout() {
     fs::write(p.join("notes.txt"), "x").unwrap();
     fs::write(p.join("s1/subagents/other.jsonl"), "{}\n").unwrap();
     fs::write(p.join("s1/other.jsonl"), "{}\n").unwrap();
-    let (found, unreadable) = scan(&config(home.path()));
+    let scan = scan_with_file_counts(&config(home.path()));
+    let (found, unreadable) = (scan.found, scan.unreadable);
     let names: Vec<_> = found
         .iter()
         .map(|f| f.path.strip_prefix(&p).unwrap().to_owned())
@@ -169,8 +202,9 @@ fn scans_exactly_the_claude_code_layout() {
     names.sort();
     assert_eq!(
         names,
+        // `s1/other.jsonl` lies at a location but is no session the
+        // origin claims: it is declined, not found.
         [
-            PathBuf::from("s1/other.jsonl"),
             PathBuf::from("s1/s1.jsonl"),
             PathBuf::from("s1/subagents/agent-a.jsonl"),
             PathBuf::from("s1/subagents/workflows/wf_1/agent-b.jsonl"),
@@ -210,7 +244,7 @@ fn a_tool_directory_variable_moves_the_root() {
     fs::write(own.join("projects/-proj/s1.jsonl"), "{}\n").unwrap();
     let mut c = config(home.path());
     c.tool_dirs.insert("CLAUDE_CONFIG_DIR".into(), own.clone());
-    let (found, _) = scan(&c);
+    let found = scan_with_file_counts(&c).found;
     assert_eq!(found.len(), 1);
     assert!(found[0].path.starts_with(&own));
     let own_roots: Vec<_> = roots(&c)
@@ -241,9 +275,9 @@ fn classes_partition_files_and_rename_moves_class() {
     fs::write(root.join("auth.json"), "secret").unwrap();
     fs::write(root.join("novel.xyz"), "unknown").unwrap();
     let c = config(home.path());
-    let first = scan_with_coverage(&c);
+    let first = scan_with_file_counts(&c);
     let totals = |scan: &Scan, class| {
-        scan.coverage
+        coverage(scan)
             .iter()
             .filter(|row| row.root == root && row.class == class)
             .map(|row| row.files)
@@ -257,10 +291,12 @@ fn classes_partition_files_and_rename_moves_class() {
         ),
         (1, 1, 1)
     );
-    assert_eq!(first.coverage.iter().map(|row| row.bytes).sum::<u64>(), 19);
+    assert_eq!(
+        coverage(&first).iter().map(|row| row.bytes).sum::<u64>(),
+        19
+    );
     assert!(
-        first
-            .coverage
+        coverage(&first)
             .iter()
             .all(|row| row.newest_mtime_ms.is_some())
     );
@@ -269,7 +305,7 @@ fn classes_partition_files_and_rename_moves_class() {
         root.join("memories/guide.xyz"),
     )
     .unwrap();
-    let second = scan_with_coverage(&c);
+    let second = scan_with_file_counts(&c);
     assert_eq!(
         (
             totals(&second, Class::Collected),
@@ -289,10 +325,10 @@ fn root_follows_tool_variable_and_hermes_profiles_are_full_homes() {
     fs::write(own.join("profiles/research/memories/MEMORY.md"), "memory").unwrap();
     let mut c = config(home.path());
     c.tool_dirs.insert("HERMES_HOME".into(), own.clone());
-    let scan = scan_with_coverage(&c);
+    let scan = scan_with_file_counts(&c);
     assert_eq!(scan.found.len(), 2);
     assert!(scan.found.iter().all(|file| file.path.starts_with(&own)));
-    assert_eq!(scan.coverage.iter().map(|row| row.files).sum::<u64>(), 2);
+    assert_eq!(coverage(&scan).iter().map(|row| row.files).sum::<u64>(), 2);
 }
 
 #[test]
@@ -305,17 +341,16 @@ fn a_symlinked_hermes_profile_is_not_followed_by_the_walk_or_its_coverage() {
     fs::write(own.join("SOUL.md"), "context").unwrap();
     fs::write(outside.join("memories/MEMORY.md"), "memory").unwrap();
     std::os::unix::fs::symlink(&outside, own.join("profiles/linked")).unwrap();
-    let scan = scan_with_coverage(&config(home.path()));
+    let scan = scan_with_file_counts(&config(home.path()));
     let found: Vec<_> = scan.found.iter().map(|file| file.path.clone()).collect();
     assert_eq!(found, [own.join("SOUL.md")]);
-    let links: Vec<_> = scan
-        .coverage
+    let links: Vec<_> = coverage(&scan)
         .iter()
         .filter(|row| row.reason.as_deref() == Some("symbolic link is not followed"))
         .map(|row| (row.root.clone(), row.files))
         .collect();
     assert_eq!(links, [(own, 1)]);
-    assert_eq!(scan.coverage.iter().map(|row| row.files).sum::<u64>(), 2);
+    assert_eq!(coverage(&scan).iter().map(|row| row.files).sum::<u64>(), 2);
 }
 
 #[test]
@@ -324,7 +359,7 @@ fn known_locations_fully_recognized() {
     let c = config(home.path());
     let mut written = std::collections::BTreeSet::new();
     for tool in polylogue_sources::locations::TOOLS {
-        for pattern in tool.locations {
+        for pattern in tool.locations.iter().map(|location| location.pattern) {
             let relative = pattern.replace("**", "nested").replace('*', "one");
             let path = c.root(tool.root).join(relative);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -332,18 +367,21 @@ fn known_locations_fully_recognized() {
             written.insert(path);
         }
     }
-    let scan = scan_with_coverage(&c);
+    let scan = scan_with_file_counts(&c);
+    let rows = coverage(&scan);
     let total = |class| {
-        scan.coverage
-            .iter()
+        rows.iter()
             .filter(|row| row.class == class)
             .map(|row| row.files)
             .sum::<u64>()
     };
-    assert_eq!(total(Class::Collected), written.len() as u64);
+    // A file at a location whose origin does not claim `{}` is declined.
+    assert_eq!(
+        total(Class::Collected) + total(Class::Declined),
+        written.len() as u64
+    );
     assert_eq!(total(Class::Ignored), 0);
-    let unknown: Vec<_> = scan
-        .coverage
+    let unknown: Vec<_> = rows
         .iter()
         .filter(|row| row.class == Class::Unrecognized)
         .collect();
@@ -362,10 +400,10 @@ fn a_user_project_inside_claude_home_is_ignored_with_its_reason() {
     fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
     fs::write(project.join("code.jsonl"), "{}\n").unwrap();
     let c = config(home.path());
-    let scan = scan_with_coverage(&c);
+    let scan = scan_with_file_counts(&c);
     assert!(scan.found.is_empty());
-    let mut rows: Vec<_> = scan
-        .coverage
+    let entries = coverage(&scan);
+    let mut rows: Vec<_> = entries
         .iter()
         .map(|row| {
             (
@@ -415,13 +453,13 @@ fn transcripts_inside_a_git_repository_are_collected() {
         fs::write(path, "{}\n").unwrap();
     }
     let c = config(home.path());
-    let scan = scan_with_coverage(&c);
+    let scan = scan_with_file_counts(&c);
     let found: Vec<_> = scan.found.iter().map(|f| f.path.clone()).collect();
     let mut expected = transcripts.to_vec();
     expected.sort();
     assert_eq!(found, expected);
-    let ignored: Vec<_> = scan
-        .coverage
+    let entries = coverage(&scan);
+    let ignored: Vec<_> = entries
         .iter()
         .filter(|row| row.class != Class::Collected)
         .map(|row| {
@@ -466,7 +504,7 @@ fn completed_walk_distinguishes_accessible_empty_absent_and_unavailable_roots() 
     std::fs::create_dir_all(home.home.join(".codex")).unwrap();
     // A self-referential symlink is a real metadata failure even as root.
     std::os::unix::fs::symlink(".gemini", home.home.join(".gemini")).unwrap();
-    let scan = scan_with_coverage(&config);
+    let scan = scan_with_file_counts(&config);
     let root = |name: &str| {
         scan.roots
             .iter()
@@ -508,17 +546,16 @@ fn unknown_directories_share_a_bounded_bucket_and_links_are_explicitly_ignored()
     let file_link = root.join("sessions/rollout-linked.jsonl");
     std::os::unix::fs::symlink(&external, &directory_link).unwrap();
     std::os::unix::fs::symlink(external.join("rollout-outside.jsonl"), &file_link).unwrap();
-    let scan = scan_with_coverage(&config);
-    let unknown = scan
-        .coverage
+    let scan = scan_with_file_counts(&config);
+    let entries = coverage(&scan);
+    let unknown = entries
         .iter()
         .filter(|row| row.root == root && row.class == Class::Unrecognized)
         .collect::<Vec<_>>();
     assert_eq!(unknown.len(), 1);
     assert_eq!(unknown[0].files, 20);
     assert_eq!(unknown[0].bytes, 140);
-    let ignored = scan
-        .coverage
+    let ignored = entries
         .iter()
         .filter(|row| {
             row.root == root
@@ -538,4 +575,142 @@ fn unknown_directories_share_a_bounded_bucket_and_links_are_explicitly_ignored()
         &std::collections::BTreeSet::from([directory_link, file_link]),
     );
     assert!(found.is_empty());
+}
+
+/// A file at a location its origin does not claim is declined, not
+/// collected, and capture is not handed it; unmatched files are counted by
+/// top directory and extension (docs/capture.md, Every file in one class).
+#[test]
+fn a_located_file_its_origin_declines_is_not_counted_as_collected() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let mut config = crate::test_config();
+    config.home = home.home.clone();
+    config.tool_dirs.clear();
+    let root = home.home.join(".claude");
+    let write = |relative: &str, body: &[u8]| {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body).unwrap();
+        path
+    };
+    let valid = write(
+        "projects/-home-op-w/5f0c1d2e-0000-4000-8000-00000000000a.jsonl",
+        b"{\"type\":\"user\"}\n",
+    );
+    let broken = write(
+        "projects/-home-op-w/5f0c1d2e-0000-4000-8000-00000000000b.jsonl",
+        b"not json\n",
+    );
+    write("stray/a.bin", b"12");
+    write("stray/b.bin", b"345");
+    write("stray/c.txt", b"6");
+    write("notes.md", b"78");
+    let scan = scan_with_file_counts(&config);
+    assert!(scan.found.iter().any(|f| f.path == valid));
+    assert!(scan.found.iter().all(|f| f.path != broken));
+    let rows: Vec<_> = coverage(&scan)
+        .into_iter()
+        .filter(|row| row.root == root && row.class != Class::Ignored)
+        .map(|row| (row.class, row.pattern, row.reason, row.files, row.bytes))
+        .collect();
+    let unmatched = Some("no declared collection or ignore pattern matched".to_owned());
+    for expected in [
+        (
+            Class::Collected,
+            "projects/*/*.jsonl".to_owned(),
+            None,
+            1,
+            16,
+        ),
+        (
+            Class::Declined,
+            "projects/*/*.jsonl".to_owned(),
+            Some("not a claude-code file by its first bytes".to_owned()),
+            1,
+            9,
+        ),
+        (
+            Class::Unrecognized,
+            "stray/**/*.bin".to_owned(),
+            unmatched.clone(),
+            2,
+            5,
+        ),
+        (
+            Class::Unrecognized,
+            "stray/**/*.txt".to_owned(),
+            unmatched.clone(),
+            1,
+            1,
+        ),
+        (
+            Class::Unrecognized,
+            "*.md".to_owned(),
+            unmatched.clone(),
+            1,
+            2,
+        ),
+    ] {
+        assert!(rows.contains(&expected), "{expected:?} in {rows:?}");
+    }
+}
+
+/// Codex's ignored list applies in its SQLite home as in its home: its
+/// databases are collected there and its diagnostic and derived databases
+/// are ignored with their reasons, none unrecognized (docs/capture.md,
+/// Roots, locations and the ignored list).
+#[test]
+fn codex_s_sqlite_home_is_classified_with_codex_s_ignored_list() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let mut config = crate::test_config();
+    config.home = home.home.clone();
+    config.tool_dirs.clear();
+    let sqlite = home.dir.path().join("state/codex-sqlite");
+    config
+        .tool_dirs
+        .insert("CODEX_SQLITE_HOME".into(), sqlite.clone());
+    let codex = home.home.join(".codex");
+    for (dir, name) in [
+        (&sqlite, "state_5.sqlite"),
+        (&sqlite, "state_5.sqlite-wal"),
+        (&sqlite, "logs_2.sqlite"),
+        (&sqlite, "logs_2.sqlite-shm"),
+        (&sqlite, "thread_history_1.sqlite"),
+        (&codex, "log/codex-tui.log"),
+    ] {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"x").unwrap();
+    }
+    let scan = scan_with_file_counts(&config);
+    assert!(
+        scan.found
+            .iter()
+            .any(|f| f.path == sqlite.join("state_5.sqlite"))
+    );
+    let mut rows: Vec<_> = coverage(&scan)
+        .into_iter()
+        .filter(|row| row.root == sqlite || row.root == codex)
+        .map(|row| (row.class, row.pattern, row.reason, row.files))
+        .collect();
+    rows.sort();
+    let ignored = |pattern: &str, reason: &str, files| {
+        (
+            Class::Ignored,
+            pattern.to_owned(),
+            Some(reason.to_owned()),
+            files,
+        )
+    };
+    assert_eq!(
+        rows,
+        [
+            (Class::Collected, "state_*.sqlite".to_owned(), None, 1),
+            ignored("**/*-shm", "database sidecar", 1),
+            ignored("**/*-wal", "database sidecar", 1),
+            ignored("log/**", "diagnostic log", 1),
+            ignored("logs_*.sqlite*", "diagnostic log", 1),
+            ignored("thread_history_*.sqlite*", "derived copy of rollouts", 1),
+        ]
+    );
 }

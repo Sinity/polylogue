@@ -49,31 +49,6 @@ fn annotation_revision_patch_distinguishes_inherit_clear_and_replace() {
 }
 
 #[test]
-fn setting_target_ignores_python_polylogue_fields() {
-    let mut fact: AnnotationFact=serde_json::from_value(serde_json::json!({
-        "id":"setting","root":"setting","kind":"setting","key":"signal.quiet_hours",
-        "value":{"machine":null,"value":{"type":"quiet_hours","value":null},"predecessor":{"machine":"declared-host"}},
-        "author":"unattributed","via":"import","machine":"importing-host","created_at":"2026-01-01T00:00:00Z","valid_until":null,"links":[]
-    })).unwrap();
-    assert!(matches!(
-        fact.validate(),
-        Err(AssertionError::Setting(
-            crate::settings::Error::Invalid { .. }
-        ))
-    ));
-    fact.value.as_mut().unwrap()["machine"] = "actual-target".into();
-    fact.validate().unwrap();
-    assert_eq!(fact.machine, "importing-host");
-    fact.key = Some("unknown.setting".into());
-    assert!(matches!(
-        fact.validate(),
-        Err(AssertionError::Setting(crate::settings::Error::UnknownKey(
-            _
-        )))
-    ));
-}
-
-#[test]
 fn withdrawal_identity_has_no_text_binding() {
     let mut fact: AnnotationFact = serde_json::from_value(serde_json::json!({
         "id":"withdrawal","root":"withdrawal","kind":"withdrawal","key":null,
@@ -120,7 +95,7 @@ fn annotation_text_keeps_declared_fields_and_empty_strings() {
         (
             AnnotationKind::Setting,
             Some("browser.actions"),
-            serde_json::json!({"machine":null,"value":{"type":"boolean","value":true},"predecessor":{"text":"declared metadata is not the body"}}),
+            serde_json::json!({"machine":null,"value":{"type":"boolean","value":true}}),
             None,
         ),
     ];

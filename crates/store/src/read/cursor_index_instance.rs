@@ -5,10 +5,11 @@
 //! JSON continuation, and a 32-byte keyed signature. An index instance read here is
 //! unauthenticated and only distinguishes a cursor sealed by an earlier index
 //! instance from one that was never a cursor.
+use polylogue_model::unhex;
 use query_language::cursor::{
     AuthenticatedCursor, Continuation, CursorContext, CursorSeal, SealedCursor,
 };
-use query_language::identity::QuestionId;
+use query_language::identity::QueryId;
 use query_language::time::ClockWire;
 use query_language::{Error, ErrorKind};
 
@@ -24,14 +25,14 @@ pub fn open_cursor(
     seal: &CursorSeal,
     current: &str,
     cursor: &SealedCursor,
-    question: QuestionId,
+    query_id: QueryId,
     resolve_zone: impl FnOnce(&str) -> Result<jiff::tz::TimeZone, Error>,
     available: impl FnOnce(&CursorContext) -> bool,
 ) -> Result<Continuation, Error> {
-    authenticate(seal, current, cursor)?.bind(question, resolve_zone, available)
+    authenticate(seal, current, cursor)?.bind(query_id, resolve_zone, available)
 }
 
-/// Authenticate a cursor before resolving the run that owns its question.
+/// Authenticate a cursor before resolving the run that owns its query.
 pub fn authenticate(
     seal: &CursorSeal,
     current: &str,
@@ -64,19 +65,4 @@ fn sealed_index_instance(cursor: &SealedCursor) -> Option<String> {
         .read_positions
         .get("index_instance")
         .cloned()
-}
-
-fn unhex(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
-        return None;
-    }
-    text.as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&[high, low]| {
-            let digit = |byte: u8| (byte as char).to_digit(16);
-            Some(((digit(high)? << 4) | digit(low)?) as u8)
-        })
-        .collect()
 }

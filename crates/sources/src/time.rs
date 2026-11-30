@@ -2,7 +2,7 @@
 //! Units and precision come from the representation the source wrote, never the clock.
 
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 1;
 
 parser_modules! {}
 
@@ -75,7 +75,7 @@ impl std::fmt::Display for SourceTime {
     }
 }
 
-pub fn parts(time: Option<SourceTime>) -> (Option<Timestamp>, TimeAccuracy) {
+pub(crate) fn parts(time: Option<SourceTime>) -> (Option<Timestamp>, TimeAccuracy) {
     time.map_or((None, TimeAccuracy::UNKNOWN), |time| {
         (Some(time.at), time.accuracy)
     })

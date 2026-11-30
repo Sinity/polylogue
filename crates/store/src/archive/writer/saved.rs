@@ -3,7 +3,7 @@
 use super::*;
 use polylogue_model::annotation::AnnotationKind;
 
-impl Inner {
+impl WriterThread {
     pub(super) fn preflight_saved(
         &mut self,
         index: &Connection,
@@ -34,10 +34,16 @@ impl Inner {
         };
         scoped::require_current(&self.shared.location, Some(&selected))?;
         let mut provisional = crate::selection::ProvisionalQueries::default();
-        let prepared = crate::authored_records::with_overlay(index, |authored| {
+        // References resolve against one snapshot of the index, as in the
+        // real write.
+        let source_snapshot =
+            rusqlite::Transaction::new_unchecked(index, rusqlite::TransactionBehavior::Deferred)?;
+        // A savepoint on this writer's own connection, always rolled back,
+        // before the real write of the same request on this thread.
+        let prepared = crate::authored_records::trial(&self.conn, |authored| {
             crate::user_writes::apply_resolving(
                 authored,
-                index,
+                &source_snapshot,
                 request,
                 // Copied and pending baseline records use zero. Keep the
                 // proposal separate when capturing its private effects.
@@ -46,8 +52,11 @@ impl Inner {
             )?;
             super::query_objects::PreparedObjects::validate(authored, selected, provisional)
         })?;
+        drop(source_snapshot);
         // No SQLite statement, transaction or borrowed source body survives
         // this boundary. Only validated owned question requirements remain.
-        self.write_prepared_objects(prepared).map(Some)
+        ArchiveSender(Arc::clone(&self.shared))
+            .write_prepared_objects(prepared)
+            .map(Some)
     }
 }

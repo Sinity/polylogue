@@ -16,15 +16,15 @@ fn a_zip_group_commits_all_member_links_or_retries_after_an_uncommitted_tail() {
         assert!(outcomes.iter().all(Result::is_err), "{point}: {outcomes:?}");
         fault::clear();
         let committed = point == "capture.after_commit";
-        let db = crate::archive::open_read(&archive.archive_db()).unwrap();
+        let db = crate::archive::open_read(&archive.paths.inputs_db()).unwrap();
         for table in ["input", "revision", "extent", "blob", "observation"] {
             let count: i64 = db
                 .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(count, if committed { 2 } else { 0 }, "{point} {table}");
+            assert_eq!(count, i64::from(committed), "{point} {table}");
         }
         assert_eq!(
-            db.query_row("SELECT count(*) FROM observation_container", [], |r| r
+            db.query_row("SELECT count(*) FROM container_member", [], |r| r
                 .get::<_, i64>(0))
                 .unwrap(),
             i64::from(committed)
@@ -38,17 +38,17 @@ fn a_zip_group_commits_all_member_links_or_retries_after_an_uncommitted_tail() {
         assert!(
             results
                 .iter()
-                .all(|result| result.as_ref().unwrap().already_stored == committed)
+                .all(|result| result.as_ref().unwrap().stored.already_stored == committed)
         );
         assert_eq!(
             db.query_row("SELECT count(*) FROM blob", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            2
+            1
         );
         let extent = store
-            .extent(&hashed_blobs::Hash(BlobHash::of(ORIGINAL).0))
+            .extent(&hashed_blobs::Hash(BlobHash::of(MEMBER).0))
             .unwrap();
-        let length = std::fs::metadata(archive.root.join(&extent.segment))
+        let length = std::fs::metadata(archive.paths.archive_dir().join(&extent.segment))
             .unwrap()
             .len();
         let results = writer
@@ -56,7 +56,7 @@ fn a_zip_group_commits_all_member_links_or_retries_after_an_uncommitted_tail() {
             .unwrap();
         assert!(results.iter().all(Result::is_ok));
         assert_eq!(
-            std::fs::metadata(archive.root.join(&extent.segment))
+            std::fs::metadata(archive.paths.archive_dir().join(&extent.segment))
                 .unwrap()
                 .len(),
             length

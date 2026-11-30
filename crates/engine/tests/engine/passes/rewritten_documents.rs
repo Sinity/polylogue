@@ -51,7 +51,7 @@ fn stored_blobs(w: &ClaudeHome) -> BTreeSet<String> {
     w.reads()
         .reader()
         .unwrap()
-        .query("SELECT lower(hex(hash)) AS hash FROM a.blob", &[])
+        .query("SELECT lower(hex(hash)) AS hash FROM inputs.blob", &[])
         .unwrap()
         .into_iter()
         .map(|row| row["hash"].as_str().unwrap().to_owned())
@@ -103,8 +103,8 @@ fn a_rewritten_document_stores_only_its_changed_chunks_and_reads_back_whole() {
     let reader = pool.reader().unwrap();
     let latest = &reader
         .query(
-            "SELECT r.input, r.chain, r.length FROM a.revision r
-             JOIN a.observation o ON o.input = r.input AND CAST(o.path_bytes AS TEXT) LIKE '%export.json'
+            "SELECT r.input, r.chain, r.length FROM inputs.revision r
+             JOIN inputs.observation o ON o.input = r.input AND CAST(o.path_bytes AS TEXT) LIKE '%export.json'
              ORDER BY r.number DESC LIMIT 1",
             &[],
         )
@@ -115,8 +115,8 @@ fn a_rewritten_document_stores_only_its_changed_chunks_and_reads_back_whole() {
     let extents: Vec<(String, u64, i64)> = reader
         .query(
             &format!(
-                "SELECT lower(hex(blob)) AS blob, length, blob_offset FROM a.extent
-                 WHERE input = '{input}' AND chain = {chain} ORDER BY offset"
+                "SELECT lower(hex(blob)) AS blob, length, blob_offset FROM inputs.extent
+                 WHERE input = '{input}' AND chain = {chain} ORDER BY chain_offset"
             ),
             &[],
         )

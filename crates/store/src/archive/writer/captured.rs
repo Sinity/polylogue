@@ -4,10 +4,12 @@
 
 use super::*;
 use crate::ConnExt as _;
+use crate::OptionExt as _;
 use crate::blobs::Change;
-use crate::input_rows::{Extent, InputRows, ObservationRow, Produced, Revision, Seen};
+use crate::input_rows::{
+    Extent, InputRows, ObservationEffect, ObservationRow, Revision, RevisionKind,
+};
 use crate::row::{Rows as _, row};
-use crate::source::Source;
 use crate::{ImportMember, NewBlob};
 use polylogue_model::BlobHash;
 use rusqlite::{Transaction, params};
@@ -19,7 +21,7 @@ row! {
         length: i64,
     }
     statements {
-        const LATEST = "SELECT chain, length FROM revision WHERE input = ?1
+        const LATEST = "SELECT chain, length FROM inputs.revision WHERE input = ?1
             ORDER BY number DESC LIMIT 1";
     }
 }
@@ -32,14 +34,14 @@ row! {
     }
     statements {
         const MATCHING = "SELECT r.chain,r.length,
-               EXISTS(SELECT 1 FROM observation o WHERE o.input=?1 AND o.machine=?4 AND o.path_bytes=?5 AND o.class='imported' AND json_extract(o.details_json,'$.import') IS json_extract(?6,'$.import') AND json_extract(o.details_json,'$.import_format') IS json_extract(?6,'$.import_format')) AS observed
-             FROM revision r WHERE r.input=?1
-               AND r.number=(SELECT max(number) FROM revision WHERE input=?1)
+               EXISTS(SELECT 1 FROM inputs.observation o WHERE o.input=?1 AND o.machine=?4 AND o.path_bytes=?5 AND o.kind='imported' AND json_extract(o.details_json,'$.import') IS json_extract(?6,'$.import') AND json_extract(o.details_json,'$.import_format') IS json_extract(?6,'$.import_format')) AS observed
+             FROM inputs.revision r WHERE r.input=?1
+               AND r.number=(SELECT max(number) FROM inputs.revision WHERE input=?1)
                AND r.length=?2
-               AND (SELECT count(*) FROM extent WHERE input=?1 AND chain=r.chain)=1
-               AND EXISTS(SELECT 1 FROM extent x JOIN blob b ON b.hash=x.blob
-                   WHERE x.input=?1 AND x.chain=r.chain AND x.offset=0
-                     AND x.length=?2 AND x.blob_offset=0 AND x.blob=?3 AND b.size=?2)";
+               AND (SELECT count(*) FROM inputs.extent WHERE input=?1 AND chain=r.chain)=1
+               AND EXISTS(SELECT 1 FROM inputs.extent x JOIN inputs.blob b ON b.hash=x.blob
+                   WHERE x.input=?1 AND x.chain=r.chain AND x.chain_offset=0
+                     AND x.length=?2 AND x.blob_offset=0 AND x.blob=?3 AND b.length=?2)";
     }
 }
 
@@ -48,20 +50,9 @@ row! {
         present: bool,
     }
     statements {
-        const OF_LENGTH = "SELECT EXISTS(SELECT 1 FROM revision
+        const OF_LENGTH = "SELECT EXISTS(SELECT 1 FROM inputs.revision
             WHERE input=?1 AND chain=?2 AND length>=?3) AS present";
     }
-}
-
-macro_rules! latest_revision {
-    ($table:literal) => {
-        concat!(
-            "SELECT number, chain, length, produced FROM ",
-            $table,
-            " WHERE input = ?1
-            ORDER BY number DESC LIMIT 1"
-        )
-    };
 }
 
 row! {
@@ -72,19 +63,9 @@ row! {
         produced: String,
     }
     statements {
-        const OF_INPUT = latest_revision!("revision");
-        const SOURCE_OF_INPUT = latest_revision!("source_revision");
+        const OF_INPUT = "SELECT number, chain, length, kind AS produced FROM inputs.revision
+            WHERE input = ?1 ORDER BY number DESC LIMIT 1";
     }
-}
-
-macro_rules! observation_ordinal {
-    ($table:literal) => {
-        concat!(
-            "SELECT count(*)+1 AS ordinal FROM ",
-            $table,
-            " WHERE commit_seq = ?1"
-        )
-    };
 }
 
 row! {
@@ -92,12 +73,11 @@ row! {
         ordinal: i64,
     }
     statements {
-        const NEXT = observation_ordinal!("observation");
-        const SOURCE_NEXT = observation_ordinal!("source_observation");
+        const NEXT = "SELECT count(*)+1 AS ordinal FROM inputs.observation WHERE commit_number = ?1";
     }
 }
 
-impl Inner {
+impl WriterThread {
     /// Commits the rows of `batches`, whose blobs are put, in one
     /// transaction, and answers where each batch's bytes are. A batch that
     /// only parses stored bytes, and an import already recorded the same
@@ -107,29 +87,34 @@ impl Inner {
         mut batches: Vec<Batch>,
         mut added: BTreeMap<BlobHash, u64>,
         agreements: Vec<Option<super::agreement::Agreement>>,
+        staged: &super::Staged,
     ) -> Result<Committed<Vec<StoredInput>>> {
         for batch in &batches {
             check(&self.conn, batch)?;
         }
-        if let Some(stored) = repeated_imports(&self.conn, &batches)? {
+        // Staged blob rows always need the transaction below.
+        let nothing_staged = staged.extents.is_empty() && staged.end.is_none();
+        if nothing_staged && let Some(stored) = repeated_imports(&self.conn, &batches)? {
             return Ok(Committed {
                 position: self.position()?,
                 outcome: stored,
             });
         }
-        if batches.iter().all(|batch| {
-            matches!(batch.change, Change::Reparse { .. })
-                && batch.new_blob.is_none()
-                && batch.observation.is_none()
-                && batch.blobs.is_empty()
-                && batch.capture_read.is_none()
-        }) {
+        if nothing_staged
+            && batches.iter().all(|batch| {
+                matches!(batch.change, Change::Reparse { .. })
+                    && batch.new_blob.is_none()
+                    && batch.observation.is_none()
+                    && batch.blobs.is_empty()
+                    && batch.capture_read.is_none()
+            })
+        {
             let stored = batches
                 .iter()
                 .map(|b| {
                     Ok(StoredInput {
                         input: b.input.id.clone(),
-                        chain: stored_reading_chain(&self.conn, b)?,
+                        chain: stored_parse_chain(&self.conn, b)?,
                         length: b.length,
                         already_stored: true,
                         bytes_written: 0,
@@ -141,21 +126,22 @@ impl Inner {
                 outcome: stored,
             });
         }
-        // A member read from a container needs its container stored, earlier
-        // in this group or before.
-        let staged: BTreeSet<&str> = batches.iter().map(|b| b.input.id.as_str()).collect();
-        for batch in &batches {
-            if let Some(zip) = crate::container_members::container_of(batch)
-                && !staged.contains(zip.input.as_str())
-            {
-                crate::container_members::require_original(&self.conn, &zip.input)?;
-            }
-        }
         let committing = std::time::Instant::now();
         let tx = self.begin()?;
         tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
-        let seq = bump_counter(&tx)?;
+        let seq = self.bump(&tx)?;
+        // Staged blob rows are changes of their own: a commit holding only
+        // them still commits.
         let counted = tx.total_changes();
+        // The staged blobs' rows commit with the capture rows that cite them.
+        for extent in &staged.extents {
+            if crate::blobs::insert_extent(&tx, extent)? {
+                added.insert(BlobHash(extent.hash.0), extent.decoded_len);
+            }
+        }
+        if let Some((segment, end)) = &staged.end {
+            crate::blobs::record_committed_end(&tx, segment, *end)?;
+        }
         let mut stored = Vec::new();
         let mut seen = BTreeSet::new();
         for (b, agreement) in batches
@@ -181,8 +167,8 @@ impl Inner {
                 let new_blob = b.new_blob.as_ref().expect("checked new_blob");
                 // Empty bytes are stored with no extent.
                 let same: bool = tx.scalar("SELECT CASE WHEN ?2 <> ?3 THEN 0 WHEN ?3 = 0 THEN count(*) = 0
-                            ELSE count(*) = 1 AND min(offset) = 0 AND min(length) = ?3 AND min(blob) = ?4 END
-                     FROM extent WHERE input = ?1 AND chain = (SELECT chain FROM revision WHERE input = ?1 ORDER BY number DESC LIMIT 1)", params![b.input.id, known.map_or(b.length as i64, |row| row.length), b.length as i64, &new_blob.hash.0[..]])?;
+                            ELSE count(*) = 1 AND min(chain_offset) = 0 AND min(length) = ?3 AND min(blob) = ?4 END
+                     FROM inputs.extent WHERE input = ?1 AND chain = (SELECT chain FROM inputs.revision WHERE input = ?1 ORDER BY number DESC LIMIT 1)", params![b.input.id, known.map_or(b.length as i64, |row| row.length), b.length as i64, &new_blob.hash.0[..]])?;
                 if !same {
                     return Err(StoreError::Conflict(
                         "an import named by its bytes holds other bytes".into(),
@@ -218,8 +204,12 @@ impl Inner {
         crate::fault::check("write.archive_commit", "")?;
         // The parsing census reads these input facts, independently of later
         // commits that only add history or authored records.
-        crate::meta_set(&tx, "capture_position", seq)?;
-        let position = self.commit(tx, seq, crate::completion::Committed::CONTENT)?;
+        tx.execute(
+            "INSERT INTO inputs.meta(key,value) VALUES ('capture_commit',?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [seq.to_string()],
+        )?;
+        let position = self.commit(tx, seq, crate::completion::CommittedParts::CONTENT)?;
         let seconds = committing.elapsed().as_secs_f64();
         let mut report = self.shared.report.locked();
         report.batches += batches.iter().filter(|b| b.parse.is_empty()).count() as u64;
@@ -320,15 +310,15 @@ pub(crate) fn write_bytes(
     seq: i64,
     agreement: Option<super::agreement::Agreement>,
 ) -> Result<(Option<i64>, Option<InputRows>)> {
-    tx.prepare_cached("INSERT OR IGNORE INTO input(id, origin) VALUES (?1, ?2)")?
+    tx.prepare_cached("INSERT OR IGNORE INTO inputs.input(id, origin) VALUES (?1, ?2)")?
         .execute(params![b.input.id, b.input.format])?;
     for part in b.blobs.iter().flat_map(NewBlob::parts) {
         check_blob_size(tx, part)?;
     }
     if matches!(b.change, Change::Reparse { .. }) {
-        return Ok((Some(stored_reading_chain(tx, b)?), None));
+        return Ok((Some(stored_parse_chain(tx, b)?), None));
     }
-    let (chain, mut rows) = input_rows(tx, b, seq)?;
+    let (chain, mut rows) = input_rows(tx, b, seq, agreement)?;
     if rows
         .revision
         .as_ref()
@@ -346,10 +336,10 @@ pub(crate) fn write_bytes(
 // A chain only grows. Seek the latest revision first so replay of
 // a long append history does not revisit that history for every parsed chunk.
 // Older chains keep their original existence check, including sparse inputs.
-pub(crate) fn stored_reading_chain(conn: &Connection, batch: &Batch) -> Result<i64> {
+pub(crate) fn stored_parse_chain(conn: &Connection, batch: &Batch) -> Result<i64> {
     let Change::Reparse { chain } = batch.change else {
         return Err(StoreError::Invalid(
-            "a stored reading must name its chain".into(),
+            "a stored parse must name its chain".into(),
         ));
     };
     let length = crate::to_i64(batch.length, "input exceeds archive address space")?;
@@ -376,13 +366,14 @@ pub(crate) fn stored_reading_chain(conn: &Connection, batch: &Batch) -> Result<i
 /// What one step of an input adds to the archive, from the input's latest
 /// revision and the step's change.
 /// Returns it with the revision chain the step's records are in.
-fn input_rows(tx: &Connection, b: &Batch, seq: i64) -> Result<(Option<i64>, InputRows)> {
-    let statement = match Source::of(tx)? {
-        Source::Standalone => &LatestRevision::OF_INPUT,
-        Source::Cache => &LatestRevision::SOURCE_OF_INPUT,
-    };
+fn input_rows(
+    tx: &Connection,
+    b: &Batch,
+    seq: i64,
+    agreement: Option<super::agreement::Agreement>,
+) -> Result<(Option<i64>, InputRows)> {
     let latest = tx
-        .maybe(statement, [&b.input.id])?
+        .maybe(&LatestRevision::OF_INPUT, [&b.input.id])?
         .map(
             |LatestRevision {
                  number,
@@ -390,21 +381,21 @@ fn input_rows(tx: &Connection, b: &Batch, seq: i64) -> Result<(Option<i64>, Inpu
                  length,
                  produced,
              }| {
-                Produced::from_name(&produced)
+                RevisionKind::from_name(&produced)
                     .map(|produced| (number, chain, length, produced))
                     .ok_or_else(|| StoreError::stored(3, format!("revision produced {produced:?}")))
             },
         )
         .transpose()?;
-    input_rows_at(tx, b, seq, latest, &std::collections::BTreeSet::new())
+    input_rows_at(tx, b, seq, latest, agreement)
 }
 
 fn input_rows_at(
     tx: &Connection,
     b: &Batch,
     seq: i64,
-    latest: Option<(i64, i64, i64, Produced)>,
-    staged: &std::collections::BTreeSet<String>,
+    latest: Option<(i64, i64, i64, RevisionKind)>,
+    agreement: Option<super::agreement::Agreement>,
 ) -> Result<(Option<i64>, InputRows)> {
     let next = latest.as_ref().map_or(1, |l| l.0 + 1);
     let mut rows = InputRows {
@@ -437,19 +428,18 @@ fn input_rows_at(
                     .into(),
             ));
         }
-        let source = crate::source::Source::of(tx)?;
         let length = b.length as i64;
-        let exact: bool = tx.scalar(&source.sql("SELECT EXISTS(SELECT 1 FROM @source.revision WHERE input=?1 AND number=?2 AND chain=?3 AND length=?4)"),params![b.input.id,number,chain,length])?;
+        let exact: bool = tx.scalar("SELECT EXISTS(SELECT 1 FROM inputs.revision WHERE input=?1 AND number=?2 AND chain=?3 AND length=?4)",params![b.input.id,number,chain,length])?;
         if !exact {
             return Err(StoreError::Invalid(
                 "observed revision point is not stored".into(),
             ));
         }
-        let seen = Seen::Back {
+        let seen = ObservationEffect::Back {
             revision: number,
             length,
         };
-        rows.observation = observation(tx, b, seen, seq, staged)?;
+        rows.observation = observation(tx, b, seen, seq)?;
         return Ok((Some(chain), rows));
     }
     if let Change::Shorter { chain } = b.change {
@@ -465,15 +455,14 @@ fn input_rows_at(
                 "a file seen holding a prefix of its chain stores no bytes or rows".into(),
             ));
         }
-        let source = crate::source::Source::of(tx)?;
         let length = b.length as i64;
-        let longer: bool = tx.scalar(&source.sql("SELECT EXISTS(SELECT 1 FROM @source.revision WHERE input=?1 AND chain=?2 AND length>?3)"),params![b.input.id,chain,length])?;
+        let longer: bool = tx.scalar("SELECT EXISTS(SELECT 1 FROM inputs.revision WHERE input=?1 AND chain=?2 AND length>?3)",params![b.input.id,chain,length])?;
         if !longer {
             return Err(StoreError::Invalid(
                 "a file seen holding a prefix names a chain no longer than it".into(),
             ));
         }
-        rows.observation = observation(tx, b, Seen::Prefix { chain, length }, seq, staged)?;
+        rows.observation = observation(tx, b, ObservationEffect::Prefix { chain, length }, seq)?;
         return Ok((Some(chain), rows));
     }
     let revision = |number, produced, chain| Revision {
@@ -497,7 +486,7 @@ fn input_rows_at(
     // never land on a stored extent. `None` when they are stored already.
     let (number, chain, offset) = match (&b.change, b.continues, latest) {
         (Change::Disappeared, _, latest) => {
-            rows.observation = observation(tx, b, Seen::Deleted, seq, staged)?;
+            rows.observation = observation(tx, b, ObservationEffect::Deleted, seq)?;
             return Ok((latest.map(|l| l.1), rows));
         }
         (_, true, Some((number, chain, length, produced))) => {
@@ -524,10 +513,8 @@ fn input_rows_at(
                 // prefix over later bytes.
                 let retry = b.length == length as u64
                     && tx.scalar::<bool>(
-                        &crate::source::Source::of(tx)?.sql(
-                            "SELECT EXISTS(SELECT 1 FROM @source.extent WHERE input=?1 AND chain=?2
-                         AND offset=?3 AND length=?4 AND blob=?5 AND blob_offset=0)",
-                        ),
+                        "SELECT EXISTS(SELECT 1 FROM inputs.extent WHERE input=?1 AND chain=?2
+                         AND chain_offset=?3 AND length=?4 AND blob=?5 AND blob_offset=0)",
                         params![
                             b.input.id,
                             chain,
@@ -543,14 +530,24 @@ fn input_rows_at(
                 }
                 offset = None;
             }
-            rows.revision = Some(revision(next, Produced::Appended, chain));
+            rows.revision = Some(revision(next, RevisionKind::Appended, chain));
             (next, chain, offset)
+        }
+        // A rewrite whose bytes are exactly an earlier chain's continues that
+        // chain: a revision of it with no new extent, instead of a second
+        // chain of the same bytes.
+        (Change::Rewritten, false, Some(_))
+            if !b.input.route.is_imported()
+                && let Some(earlier) = same_as_earlier_chain(tx, b, agreement)? =>
+        {
+            rows.revision = Some(revision(next, RevisionKind::Rewritten, earlier));
+            (next, earlier, None)
         }
         (change, _, _) => {
             let produced = match (change, b.input.route.is_imported()) {
-                (_, true) => Produced::Imported,
-                (Change::First, _) => Produced::First,
-                _ => Produced::Rewritten,
+                (_, true) => RevisionKind::Imported,
+                (Change::First, _) => RevisionKind::First,
+                _ => RevisionKind::Rewritten,
             };
             rows.revision = Some(revision(next, produced, next));
             (next, next, Some(0))
@@ -561,19 +558,19 @@ fn input_rows_at(
     }
     if b.observation.is_some() && !b.continues {
         let length = b.length as i64;
-        let stored = |produced| Seen::Stored {
+        let stored = |produced| ObservationEffect::Stored {
             produced,
             revision: number,
             length,
         };
         let seen = match &b.change {
             Change::First | Change::Unchanged if b.input.route.is_imported() => {
-                stored(Produced::Imported)
+                stored(RevisionKind::Imported)
             }
-            Change::First => stored(Produced::First),
-            Change::Appended { .. } => stored(Produced::Appended),
-            Change::Rewritten => stored(Produced::Rewritten),
-            Change::Unchanged => Seen::Back {
+            Change::First => stored(RevisionKind::First),
+            Change::Appended { .. } => stored(RevisionKind::Appended),
+            Change::Rewritten => stored(RevisionKind::Rewritten),
+            Change::Unchanged => ObservationEffect::Back {
                 revision: number,
                 length,
             },
@@ -607,10 +604,36 @@ fn input_rows_at(
                         })
             });
         if !unmoved {
-            rows.observation = observation(tx, b, seen, seq, staged)?;
+            rows.observation = observation(tx, b, seen, seq)?;
         }
     }
     Ok((Some(chain), rows))
+}
+
+/// The earlier chain of the step's input whose bytes are exactly the step's:
+/// its agreement with the new bytes reaches their end and its latest
+/// revision is as long as they are.
+fn same_as_earlier_chain(
+    tx: &Connection,
+    b: &Batch,
+    agreement: Option<super::agreement::Agreement>,
+) -> Result<Option<i64>> {
+    let Some(super::agreement::Agreement {
+        begins_like: Some(chain),
+        agrees_to,
+    }) = agreement
+    else {
+        return Ok(None);
+    };
+    if agrees_to < b.length {
+        return Ok(None);
+    }
+    let length: Option<i64> = tx.scalar_optional(
+        "SELECT length FROM inputs.revision WHERE input = ?1 AND chain = ?2
+         ORDER BY number DESC LIMIT 1",
+        params![b.input.id, chain],
+    )?;
+    Ok((length == Some(b.length as i64)).then_some(chain))
 }
 
 /// A chain only grows: a step that continues or appends to it reaches at
@@ -652,7 +675,7 @@ pub(crate) fn extents(new_blob: &NewBlob, chain: i64, offset: u64) -> Vec<Extent
 /// blob's row is written by the segment log, not here.
 fn check_blob_size(tx: &Transaction<'_>, new_blob: crate::Chunk) -> Result<()> {
     let size: Option<i64> = tx.scalar_optional(
-        "SELECT size FROM blob WHERE hash=?1",
+        "SELECT length FROM inputs.blob WHERE hash=?1",
         [&new_blob.hash.0[..]],
     )?;
     if size.is_some_and(|size| size != new_blob.size as i64) {
@@ -661,15 +684,11 @@ fn check_blob_size(tx: &Transaction<'_>, new_blob: crate::Chunk) -> Result<()> {
     Ok(())
 }
 
-/// New IDs sort by insertion: the write counter, then the observation's
+/// New IDs sort by insertion: the commit number, then the observation's
 /// place among those of its commit, both in fixed-width hex. A UUID
 /// distinguishes independent archives with equal local counters.
 pub(crate) fn observation_id(tx: &Connection, seq: i64, input: &str) -> Result<String> {
-    let statement = match Source::of(tx)? {
-        Source::Standalone => &ObservationOrdinal::NEXT,
-        Source::Cache => &ObservationOrdinal::SOURCE_NEXT,
-    };
-    let ordinal = tx.one(statement, [seq])?.ordinal;
+    let ordinal = tx.one(&ObservationOrdinal::NEXT, [seq])?.ordinal;
     Ok(format!(
         "{seq:016x}-{ordinal:016x}-{}-{input}",
         uuid::Uuid::now_v7()
@@ -687,9 +706,9 @@ pub(crate) fn check_import_format(
     else {
         return Ok(());
     };
-    let competing: bool = tx.scalar(&crate::source::Source::of(tx)?.sql("SELECT EXISTS(SELECT 1 FROM @source.input WHERE id=?1 AND origin NOT IN ('export-file',?2))
-        OR EXISTS(SELECT 1 FROM @source.observation WHERE input=?1 AND class='imported' AND json_valid(details_json)
-            AND json_type(details_json,'$.import_format')='text' AND json_extract(details_json,'$.import_format') NOT IN ('export-file',?2))"),
+    let competing: bool = tx.scalar("SELECT EXISTS(SELECT 1 FROM inputs.input WHERE id=?1 AND origin NOT IN ('export-file',?2))
+        OR EXISTS(SELECT 1 FROM inputs.observation WHERE input=?1 AND kind='imported' AND json_valid(details_json)
+            AND json_type(details_json,'$.import_format')='text' AND json_extract(details_json,'$.import_format') NOT IN ('export-file',?2))",
         params![input,format])?;
     if competing {
         return Err(StoreError::Conflict(
@@ -698,17 +717,6 @@ pub(crate) fn check_import_format(
         ));
     }
     Ok(())
-}
-
-macro_rules! last_location {
-    ($table:literal) => {
-        concat!(
-            "SELECT machine, path_bytes, class, device, inode FROM ",
-            $table,
-            "
-            WHERE input = ?1 ORDER BY commit_seq DESC, id DESC LIMIT 1"
-        )
-    };
 }
 
 row! {
@@ -721,40 +729,33 @@ row! {
         inode: Option<i64>,
     }
     statements {
-        const OF_INPUT = last_location!("observation");
-        const SOURCE_OF_INPUT = last_location!("source_observation");
+        const OF_INPUT = "SELECT machine, path_bytes, kind AS class, file_device AS device,
+            file_inode AS inode FROM inputs.observation
+            WHERE input = ?1 ORDER BY commit_number DESC, id DESC LIMIT 1";
     }
 }
 
 fn last_location(tx: &Connection, input: &str) -> Result<Option<LastLocation>> {
-    let statement = match Source::of(tx)? {
-        Source::Standalone => &LastLocation::OF_INPUT,
-        Source::Cache => &LastLocation::SOURCE_OF_INPUT,
-    };
-    tx.maybe(statement, [input])
+    tx.maybe(&LastLocation::OF_INPUT, [input])
 }
 
 /// The observation a step records, checked against what the archive
-/// already holds for the input. `staged` holds the inputs staged earlier in
-/// this capture group, which are not in the archive yet.
+/// already holds for the input.
 pub(crate) fn observation(
     tx: &Connection,
     b: &Batch,
-    seen: Seen,
+    seen: ObservationEffect,
     seq: i64,
-    staged: &std::collections::BTreeSet<String>,
 ) -> Result<Option<ObservationRow>> {
     let Some(o) = &b.observation else {
         return Ok(None);
     };
     check_import_format(tx, &b.input.id, o.import.as_ref())?;
-    let container = match o.container.as_ref() {
-        Some(container) if staged.contains(&container.input) => Some(
-            crate::container_members::check_shape(&b.input.id, container)?,
-        ),
-        Some(container) => Some(crate::container_members::check(tx, &b.input.id, container)?),
-        None => None,
-    };
+    let container = o
+        .container
+        .as_ref()
+        .map(crate::container_members::check_shape)
+        .transpose()?;
     let f = o.facts;
     Ok(Some(ObservationRow {
         id: observation_id(tx, seq, &b.input.id)?,

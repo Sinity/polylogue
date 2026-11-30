@@ -13,7 +13,8 @@ fn plan(home: &ClaudeHome, bytes: &[u8]) -> (Engine, polylogue_store::ArchiveLoc
     let path = home.dir.path().join("conversations.json");
     fs::write(&path, bytes).unwrap();
     let (mut engine, lock) = engine(home, 16);
-    let captured = Captured::stream(&engine.archive, &mut fs::File::open(&path).unwrap()).unwrap();
+    let captured =
+        StagedImport::stream(&engine.archive, &mut fs::File::open(&path).unwrap()).unwrap();
     let origin = polylogue_sources::origin::by_name("chatgpt").unwrap();
     let plan = engine
         .import_plan(&path, origin, captured, None, &mut ImportReport::default())
@@ -226,17 +227,17 @@ fn malformed_scan_refuses_once_without_a_checkpoint() {
             1
         );
         assert_eq!(home.count("SELECT count(*) AS n FROM message"), 0);
-        assert_eq!(home.count("SELECT parsed_to AS n FROM parse_state"), 0);
+        assert_eq!(home.count("SELECT parsed_length AS n FROM parse_state"), 0);
         assert_eq!(
             home.count("SELECT sum(unreadable) AS n FROM parse_state"),
             1
         );
         assert_eq!(
-            home.count("SELECT count(*) AS n FROM parse_state WHERE resume IS NOT NULL"),
+            home.count("SELECT count(*) AS n FROM parse_state WHERE parser_state IS NOT NULL"),
             0
         );
         assert_eq!(
-            home.count("SELECT count(*) AS n FROM wire_parse WHERE json_extract(state,'$.refused_export')=1 AND json_extract(state,'$.export_cursor') IS NULL AND json_extract(state,'$.refused')=1 AND json_extract(state,'$.last.covered.source.kind')='container_header'"),
+            home.count("SELECT count(*) AS n FROM field_shape_parse WHERE json_extract(state,'$.refused_export')=1 AND json_extract(state,'$.export_cursor') IS NULL AND json_extract(state,'$.refused')=1 AND json_extract(state,'$.last.covered.source.kind')='container_header'"),
             1
         );
         let wire = engine
@@ -250,7 +251,7 @@ fn malformed_scan_refuses_once_without_a_checkpoint() {
         // coverage names over the source's unreadable record.
         assert_eq!(
             wire.coverage[0].status(),
-            polylogue_store::wire_shapes::CoverageStatus::Refused
+            polylogue_store::wire_shapes::ParseStatus::Refused
         );
         fs::remove_file(&plan.path).unwrap();
         let (progress, stored) = {
@@ -267,9 +268,9 @@ fn malformed_scan_refuses_once_without_a_checkpoint() {
             .unwrap();
         assert_eq!(kept, raw.as_bytes());
         let archived_counts = [
-            home.count("SELECT count(*) AS n FROM a.revision"),
-            home.count("SELECT count(*) AS n FROM a.blob"),
-            home.count("SELECT sum(length) AS n FROM a.extent"),
+            home.count("SELECT count(*) AS n FROM inputs.revision"),
+            home.count("SELECT count(*) AS n FROM inputs.blob"),
+            home.count("SELECT sum(length) AS n FROM inputs.extent"),
         ];
         // A replacement is planned from the archive's immutable chain,
         // independently of the original import plan's capture outcome.
@@ -289,20 +290,20 @@ fn malformed_scan_refuses_once_without_a_checkpoint() {
         );
         let mut replay = Pass::default();
         engine
-            .execute_pool(Vec::new(), vec![replacement], &[], &mut replay)
+            .execute_pool(Vec::new(), vec![replacement], Vec::new(), &[], &mut replay)
             .unwrap();
         assert!(replay.errors.is_empty(), "{replay:?}");
         assert_eq!(replay.bytes_stored, 0);
         assert!(pass.errors.is_empty(), "{pass:?}");
         assert_eq!(
             [
-                home.count("SELECT count(*) AS n FROM a.revision"),
-                home.count("SELECT count(*) AS n FROM a.blob"),
-                home.count("SELECT sum(length) AS n FROM a.extent"),
+                home.count("SELECT count(*) AS n FROM inputs.revision"),
+                home.count("SELECT count(*) AS n FROM inputs.blob"),
+                home.count("SELECT sum(length) AS n FROM inputs.extent"),
             ],
             archived_counts
         );
-        assert_eq!(home.count("SELECT parsed_to AS n FROM parse_state"), 0);
+        assert_eq!(home.count("SELECT parsed_length AS n FROM parse_state"), 0);
         assert_eq!(
             home.count("SELECT sum(unreadable) AS n FROM parse_state"),
             1
@@ -312,11 +313,11 @@ fn malformed_scan_refuses_once_without_a_checkpoint() {
             1
         );
         assert_eq!(
-            home.count("SELECT count(*) AS n FROM parse_state WHERE resume IS NOT NULL"),
+            home.count("SELECT count(*) AS n FROM parse_state WHERE parser_state IS NOT NULL"),
             0
         );
         assert_eq!(
-            home.count("SELECT count(*) AS n FROM wire_parse WHERE json_extract(state,'$.refused_export')=1 AND json_extract(state,'$.export_cursor') IS NULL AND json_extract(state,'$.refused')=1 AND json_extract(state,'$.last.covered.source.kind')='container_header'"),
+            home.count("SELECT count(*) AS n FROM field_shape_parse WHERE json_extract(state,'$.refused_export')=1 AND json_extract(state,'$.export_cursor') IS NULL AND json_extract(state,'$.refused')=1 AND json_extract(state,'$.last.covered.source.kind')='container_header'"),
             1
         );
     }
@@ -422,7 +423,7 @@ fn changed_executable_extends_the_committed_export_prefix_without_recounting() {
             home.count("SELECT sum(used+skipped+unreadable) AS n FROM parse_state"),
             2
         );
-        assert_eq!(home.count("SELECT parsed_to AS n FROM parse_state"), 0);
+        assert_eq!(home.count("SELECT parsed_length AS n FROM parse_state"), 0);
         engine
             .reads
             .reader()
@@ -442,7 +443,7 @@ fn changed_executable_extends_the_committed_export_prefix_without_recounting() {
         home.count("SELECT sum(used+skipped+unreadable) AS n FROM parse_state"),
         2
     );
-    polylogue_store::fixture::older_reading(&engine.archive, "chatgpt").unwrap();
+    polylogue_store::fixture::older_parse(&engine.archive, "chatgpt").unwrap();
     let pass = engine.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(pass.bytes_stored, 0, "{pass:?}");
@@ -453,10 +454,10 @@ fn changed_executable_extends_the_committed_export_prefix_without_recounting() {
         4
     );
     assert_eq!(
-        home.count("SELECT parsed_to AS n FROM parse_state"),
+        home.count("SELECT parsed_length AS n FROM parse_state"),
         raw.len() as i64
     );
-    assert_eq!(home.count("SELECT count(*) AS n FROM a.extent"), 1);
+    assert_eq!(home.count("SELECT count(*) AS n FROM inputs.extent"), 1);
     assert_eq!(
         engine
             .reads

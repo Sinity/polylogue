@@ -1,10 +1,31 @@
 use super::*;
+use DeliveryOutcome::*;
 
 #[test]
-fn delivery_states_are_prepared_then_the_outcome_names() {
-    assert_eq!(
-        DELIVERY_STATES,
-        ["prepared", "delivered", "failed", "not_sent", "used"]
-    );
-    assert_eq!(&DELIVERY_STATES[1..], DeliveryOutcome::NAMES);
+fn delivery_states_are_prepared_then_the_deciding_outcomes_by_precedence() {
+    let mut deciding: Vec<_> = DeliveryOutcome::ALL
+        .iter()
+        .filter_map(|outcome| Some((outcome.precedence()?, outcome.as_str())))
+        .collect();
+    deciding.sort();
+    let names: Vec<&str> = std::iter::once("prepared")
+        .chain(deciding.into_iter().map(|(_, name)| name))
+        .collect();
+    assert_eq!(names, DELIVERY_STATES);
+}
+
+#[test]
+fn the_state_is_the_furthest_stage_of_the_hand_over_in_any_order() {
+    assert_eq!(state([]), None);
+    assert_eq!(state([Used]), None);
+    // A claim's `unknown`, then the hook's receipt, in either order.
+    assert_eq!(state([Unknown, Delivered]), Some(Delivered));
+    assert_eq!(state([Delivered, Unknown]), Some(Delivered));
+    // A claimed message the hook could not write.
+    assert_eq!(state([Unknown, NotSent]), Some(NotSent));
+    // A delivered headless run that then exited unsuccessfully.
+    assert_eq!(state([Failed, Delivered]), Some(Failed));
+    // A use record does not change whether the hand-over succeeded.
+    assert_eq!(state([Unknown, Used]), Some(Unknown));
+    assert_eq!(state([Used, NotSent]), Some(NotSent));
 }

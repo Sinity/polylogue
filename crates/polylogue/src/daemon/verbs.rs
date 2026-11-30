@@ -28,17 +28,9 @@ pub(crate) trait Verb {
     const ACCESS: ToolAccess;
     /// It needs a person at a terminal, so no MCP tool offers it.
     const NEEDS_A_PERSON: bool = false;
-    fn run(
-        step: Self::Step,
-        selection: &Selection,
-        call: &StepCall<'_>,
-    ) -> Result<StepDone, Failure>;
+    fn run(step: Self::Step, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure>;
     /// What the step would do on these rows; the dry run writes and sends nothing.
-    fn would(
-        step: &Self::Step,
-        selection: &Selection,
-        call: &StepCall<'_>,
-    ) -> Result<String, Failure> {
+    fn would(step: &Self::Step, selection: &Selection, call: &Call<'_>) -> Result<String, Failure> {
         let _ = (step, call);
         Ok(format!("would {} {}", Self::NAME, selection.described()))
     }
@@ -82,7 +74,7 @@ macro_rules! verbs {
             pub(crate) fn run(
                 self,
                 selection: &Selection,
-                call: &StepCall<'_>,
+                call: &Call<'_>,
             ) -> Result<StepDone, Failure> {
                 match self {
                     $(Self::$variant(step) => {
@@ -96,7 +88,7 @@ macro_rules! verbs {
             pub(crate) fn would(
                 &self,
                 selection: &Selection,
-                call: &StepCall<'_>,
+                call: &Call<'_>,
             ) -> Result<String, Failure> {
                 match self {
                     $(Self::$variant(step) => <$verb as Verb>::would(step, selection, call),)+
@@ -188,7 +180,9 @@ impl StepDone {
                 value: (),
                 missing: missing.clone(),
             },
-            Outcome::Error(error) => Outcome::Error(error.clone()),
+            Outcome::Error(error) | Outcome::ErrorAfter { error, .. } => {
+                Outcome::Error(error.clone())
+            }
         }
     }
 }
@@ -203,30 +197,9 @@ impl From<Answer<StepAnswer>> for StepDone {
     }
 }
 
-/// What a step receives: the line's call with the step's own request ID.
-pub(crate) struct StepCall<'a> {
-    pub call: Call<'a>,
-}
-
-impl<'a> StepCall<'a> {
-    /// The step's call with a request ID of its own; the line's cursor
-    /// belongs to its listing, so a step starts without it. The line's budget
-    /// carries over unless the step sets its own.
-    pub(crate) fn new(line: &Call<'a>, request_id: &'a str) -> Self {
-        Self {
-            call: Call {
-                request_id,
-                cursor: None,
-                budget: line.budget,
-                ..line.copy()
-            },
-        }
-    }
-}
-
 /// The selection as the line gave it and the rows it resolved to.
 pub(crate) struct Selection {
-    pub given: Given,
+    pub given: LineSubject,
     /// The rows, resolved once before the first step; absent when the line
     /// does not resolve (a single read-only step streams as it reads).
     pub resolved: Option<Vec<Reference>>,
@@ -237,7 +210,7 @@ pub(crate) struct Selection {
 
 /// What the line names.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Given {
+pub(crate) enum LineSubject {
     None,
     Query(String),
     Reference(Reference),
@@ -252,10 +225,10 @@ impl Selection {
             return Some(joined(resolved));
         }
         match &self.given {
-            Given::None => None,
-            Given::Query(text) => Some(text.clone()),
-            Given::Reference(reference) => Some(reference.to_string()),
-            Given::References(references) => Some(joined(references)),
+            LineSubject::None => None,
+            LineSubject::Query(text) => Some(text.clone()),
+            LineSubject::Reference(reference) => Some(reference.to_string()),
+            LineSubject::References(references) => Some(joined(references)),
         }
     }
 
@@ -263,10 +236,10 @@ impl Selection {
     pub fn references(&self) -> Result<&[Reference], Failure> {
         match (&self.resolved, &self.given) {
             (Some(resolved), _) => Ok(resolved),
-            (None, Given::Reference(reference)) => Ok(std::slice::from_ref(reference)),
-            (None, Given::References(references)) => Ok(references),
-            (None, Given::None) => Err(Reason::StepNeedsRows {}.into()),
-            (None, Given::Query(_)) => Err(Failure::internal(
+            (None, LineSubject::Reference(reference)) => Ok(std::slice::from_ref(reference)),
+            (None, LineSubject::References(references)) => Ok(references),
+            (None, LineSubject::None) => Err(Reason::StepNeedsRows {}.into()),
+            (None, LineSubject::Query(_)) => Err(Failure::internal(
                 "a step over a query's rows ran before the line resolved them",
             )),
         }
@@ -286,12 +259,12 @@ impl Selection {
             count => format!("{count} rows"),
         };
         match (&self.given, self.count()) {
-            (Given::None, _) => "with no selection".into(),
-            (Given::Reference(reference), _) => reference.to_string(),
-            (Given::Query(text), Some(count)) => format!("{} of {text:?}", rows(count)),
-            (Given::Query(text), None) => format!("the rows of {text:?}"),
-            (Given::References(_), Some(count)) => rows(count),
-            (Given::References(_), None) => "the named rows".into(),
+            (LineSubject::None, _) => "with no selection".into(),
+            (LineSubject::Reference(reference), _) => reference.to_string(),
+            (LineSubject::Query(text), Some(count)) => format!("{} of {text:?}", rows(count)),
+            (LineSubject::Query(text), None) => format!("the rows of {text:?}"),
+            (LineSubject::References(_), Some(count)) => rows(count),
+            (LineSubject::References(_), None) => "the named rows".into(),
         }
     }
 }
@@ -302,6 +275,29 @@ fn joined(references: &[Reference]) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(" OR ")
+}
+
+/// A committed write as a finished step: `reply` turns its result into the
+/// step's reply, and the step carries the position the next step reads
+/// after and the line that withdraws what it wrote.
+pub(crate) fn committed_step(
+    answer: Answer<
+        polylogue_store::archive::writer::Committed<polylogue_store::user_writes::WriteResult>,
+    >,
+    request_id: &str,
+    reply: impl FnOnce(polylogue_store::user_writes::WriteResult) -> StepAnswer,
+) -> Result<StepDone, Failure> {
+    let mut written = Vec::new();
+    let mut position = None;
+    let answer = answer.map(|committed| {
+        position = Some(committed.position);
+        written.clone_from(&committed.outcome.written);
+        reply(committed.outcome)
+    });
+    let mut done = StepDone::from(answer).checked()?;
+    done.position = position;
+    done.undo.extend(undo_line(request_id, &written)?);
+    Ok(done)
 }
 
 /// The command that withdraws exactly the revisions this write created.
@@ -370,10 +366,10 @@ impl Verb for Pick {
     const ROWS: RowRule = RowRule::Any;
     const ACCESS: ToolAccess = ToolAccess::Read;
     const NEEDS_A_PERSON: bool = true;
-    fn run(_: Self::Step, _: &Selection, _: &StepCall<'_>) -> Result<StepDone, Failure> {
+    fn run(_: Self::Step, _: &Selection, _: &Call<'_>) -> Result<StepDone, Failure> {
         Err(refused_pick())
     }
-    fn would(_: &Self::Step, selection: &Selection, _: &StepCall<'_>) -> Result<String, Failure> {
+    fn would(_: &Self::Step, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
         Ok(format!(
             "would open the picker over {}",
             selection.described()
@@ -395,7 +391,7 @@ pub(crate) fn gather<T>(
     envelope.notes.extend(answer.envelope.notes);
     envelope.next.extend(answer.envelope.next);
     match answer.outcome {
-        Outcome::Error(error) => Err(Failure::from(error)),
+        Outcome::Error(error) | Outcome::ErrorAfter { error, .. } => Err(Failure::from(error)),
         Outcome::Ok(value) => {
             merge_outcome(outcome, Outcome::Ok(()));
             Ok(value)

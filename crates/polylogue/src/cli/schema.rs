@@ -123,7 +123,13 @@ fn run(
         };
         polylogue_render::schema::render(&value, format, &mut bytes).map_err(|e| e.to_string())?;
         match destination(values)? {
-            Some(path) => std::fs::write(path, bytes).map_err(|e| e.to_string()),
+            // The file replaces its target only once it is complete.
+            Some(path) => super::staged_file::StagedFile::new(std::path::Path::new(&path))
+                .and_then(|mut file| {
+                    io::Write::write_all(&mut file, &bytes)?;
+                    file.commit().map(drop)
+                })
+                .map_err(|e| e.to_string()),
             None => io::stdout()
                 .lock()
                 .write_all(&bytes)

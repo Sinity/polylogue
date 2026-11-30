@@ -1,5 +1,4 @@
 use super::*;
-use crate::fixture::Fixture;
 use polylogue_model::{Role, SessionId};
 use proptest::prelude::*;
 
@@ -12,8 +11,8 @@ row! {
         route: polylogue_model::Route,
     }
     statements {
-        const INSERT = "INSERT INTO input_ref(pk, id, origin, route) VALUES (?1, ?2, ?3, ?4)";
-        const ALL = "SELECT pk, id, origin, route FROM input_ref ORDER BY pk";
+        const INSERT = "INSERT INTO input_key(pk, id, origin, route) VALUES (?1, ?2, ?3, ?4)";
+        const ALL = "SELECT pk, id, origin, route FROM input_key ORDER BY pk";
     }
 }
 
@@ -24,16 +23,16 @@ row! {
         pk: InputPk,
     }
     statements {
-        const READ = "SELECT pk, id FROM input_ref";
-        const INSERT = "INSERT INTO input_ref(pk, id) VALUES (?1, ?2)";
+        const READ = "SELECT pk, id FROM input_key";
+        const INSERT = "INSERT INTO input_key(pk, id) VALUES (?1, ?2)";
     }
 }
 
 #[test]
 fn every_declared_statement_prepares_and_names_its_struct_fields() {
     let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let pool = fixture.reads().unwrap();
+    let (archive, _lock) = crate::Archive::open_or_create(&dir.path().join("archive")).unwrap();
+    let pool = crate::ReadPool::open(&archive).unwrap();
     let reader = pool.reader().unwrap();
     let mut check = Check {
         conn: reader.conn().unwrap(),
@@ -60,8 +59,20 @@ fn every_declared_statement_prepares_and_names_its_struct_fields() {
     crate::import_jobs::declared_rows(&mut check);
     crate::tool_databases::declared_rows(&mut check);
 
+    // The vector statements name `vectors.<table>`: the file is attached
+    // under that name on a `:memory:` main, as the vector handle opens it.
+    let vectors_file = dir.path().join("vectors.db");
+    rusqlite::Connection::open(&vectors_file)
+        .unwrap()
+        .execute_batch(include_str!("../schema/vectors.sql"))
+        .unwrap();
     let embeddings = rusqlite::Connection::open_in_memory().unwrap();
-    crate::schema::ensure_embeddings(&embeddings).unwrap();
+    embeddings
+        .execute(
+            "ATTACH DATABASE ?1 AS vectors",
+            [vectors_file.to_string_lossy().as_ref()],
+        )
+        .unwrap();
     let mut embedding_check = Check {
         conn: &embeddings,
         checked: 0,
@@ -101,8 +112,8 @@ fn every_declared_statement_prepares_and_names_its_struct_fields() {
 #[test]
 fn a_statement_whose_columns_differ_from_its_fields_is_reported() {
     let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let pool = fixture.reads().unwrap();
+    let (archive, _lock) = crate::Archive::open_or_create(&dir.path().join("archive")).unwrap();
+    let pool = crate::ReadPool::open(&archive).unwrap();
     let reader = pool.reader().unwrap();
     let mut check = Check {
         conn: reader.conn().unwrap(),
@@ -123,7 +134,7 @@ fn a_statement_whose_columns_differ_from_its_fields_is_reported() {
 fn a_row_inserted_through_its_statement_reads_back_equal() {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     conn.execute_batch(
-        "CREATE TABLE input_ref (pk INTEGER PRIMARY KEY, id TEXT NOT NULL, origin TEXT NOT NULL,
+        "CREATE TABLE input_key (pk INTEGER PRIMARY KEY, id TEXT NOT NULL, origin TEXT NOT NULL,
          route TEXT NOT NULL) STRICT",
     )
     .unwrap();
@@ -150,7 +161,7 @@ fn a_row_inserted_through_its_statement_reads_back_equal() {
         Some(&rows[0])
     );
     assert_eq!(
-        conn.value::<InputPk>("SELECT max(pk) FROM input_ref", [])
+        conn.value::<InputPk>("SELECT max(pk) FROM input_key", [])
             .unwrap(),
         Some(InputPk(9))
     );
@@ -160,8 +171,8 @@ fn a_row_inserted_through_its_statement_reads_back_equal() {
 fn a_stored_value_the_field_cannot_hold_names_the_field() {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     conn.execute_batch(
-        "CREATE TABLE input_ref (pk INTEGER, id TEXT, origin TEXT, route TEXT);
-         INSERT INTO input_ref VALUES (1, 'input:a', 'codex', 'sideways');",
+        "CREATE TABLE input_key (pk INTEGER, id TEXT, origin TEXT, route TEXT);
+         INSERT INTO input_key VALUES (1, 'input:a', 'codex', 'sideways');",
     )
     .unwrap();
     let error = conn.all(&InputRefRow::ALL, []).unwrap_err();
@@ -301,3 +312,5 @@ fn a_truncated_byte_form_is_refused() {
     }
     assert_eq!(InputRefRow::from_bytes(&mut bytes.as_slice()).unwrap(), row);
 }
+
+mod columns;

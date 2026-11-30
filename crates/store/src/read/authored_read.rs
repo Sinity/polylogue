@@ -163,7 +163,7 @@ impl Reader<'_> {
             }));
         };
         let commit: i64 = conn.scalar(
-            "SELECT commit_seq FROM source_client_request WHERE id=?1",
+            "SELECT commit_number FROM authored.request WHERE id=?1",
             [&prepared.request.id],
         )?;
         if commit <= 0 {
@@ -186,7 +186,7 @@ impl Reader<'_> {
     fn whole_authored_request(&self, id: &str) -> Result<Option<AuthoredRead>> {
         let conn = self.conn()?;
         let commit: Option<i64> = conn.scalar_optional(
-            "SELECT commit_seq FROM source_client_request WHERE id=?1",
+            "SELECT commit_number FROM authored.request WHERE id=?1",
             [id],
         )?;
         let Some(commit) = commit else {
@@ -228,7 +228,7 @@ impl Reader<'_> {
                     return Ok(Err(AuthoredReadIssue::UnresolvedRevision));
                 };
                 if !conn
-                    .prepare_cached("SELECT 1 FROM source_annotation WHERE id=?1 AND root=?2")?
+                    .prepare_cached("SELECT 1 FROM authored.annotation WHERE id=?1 AND root=?2")?
                     .exists(rusqlite::params![id, revision.root])?
                 {
                     return Ok(Ok(None));
@@ -244,7 +244,7 @@ impl Reader<'_> {
 
             Reference::Result { id, .. } => {
                 if !conn
-                    .prepare_cached("SELECT 1 FROM source_saved_rows WHERE id=?1")?
+                    .prepare_cached("SELECT 1 FROM authored.saved_result WHERE id=?1")?
                     .exists([id])?
                 {
                     return Ok(Ok(None));
@@ -256,7 +256,7 @@ impl Reader<'_> {
             }
             Reference::Delivery(id) => {
                 if !conn
-                    .prepare_cached("SELECT 1 FROM source_delivery WHERE id=?1")?
+                    .prepare_cached("SELECT 1 FROM authored.delivery WHERE id=?1")?
                     .exists([id])?
                 {
                     return Ok(Ok(None));

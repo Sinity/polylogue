@@ -1,6 +1,10 @@
 use super::*;
 use serde_json::json;
 
+fn identity(text: &str, options: &Options) -> Result<QueryId, Failure> {
+    Ok(polylogue_query::compile(text, options)?.query_id())
+}
+
 fn options() -> Options {
     Options {
         clock: query_language::time::Clock::new(
@@ -20,15 +24,17 @@ fn options() -> Options {
         seen_marks_of: None,
         saved: Default::default(),
         fields: vec![],
-        kept: Default::default(),
+        saved_results: Default::default(),
         provider_catalog: None,
     }
 }
-fn position() -> ChangePosition {
-    ChangePosition {
+fn position() -> ReadPosition {
+    ReadPosition {
         index_instance: "synthetic-generation".into(),
         index: 3,
-        archive: 2,
+        inputs: 2,
+        authored: 2,
+        queries: 2,
     }
 }
 
@@ -38,9 +44,9 @@ fn continuation_authenticates_question_clock_seed_and_read_context() {
     let text = "since:7d | sort by id";
     let program = polylogue_store::query::compile(text, &options).unwrap();
     assert_eq!(program.resolved_times.len(), 1);
-    let question = identity(text, &options).unwrap();
+    let query_id = identity(text, &options).unwrap();
     let seal = CursorSeal::new([7; 32]);
-    let context = context(question, &position(), (1, 2), &options, &program, 9, false).unwrap();
+    let context = context(query_id, &position(), (1, 2), &options, &program, 9, false).unwrap();
     let row: serde_json::Map<String, Value> = program
         .order
         .iter()
@@ -57,7 +63,7 @@ fn continuation_authenticates_question_clock_seed_and_read_context() {
         },
     )
     .unwrap();
-    let opened = open(&token, &seal, question, &position(), (1, 2), &options).unwrap();
+    let opened = open(&token, &seal, query_id, &position(), (1, 2), &options).unwrap();
     assert_eq!(opened.context.clock, options.clock);
     assert_eq!(opened.context.random_seed, 9);
     assert!(opened.context.resolved_times.is_empty());
@@ -80,12 +86,14 @@ fn continuation_authenticates_question_clock_seed_and_read_context() {
     // different index file, does not.
     let mut ahead = position();
     ahead.index = 4;
-    ahead.archive = 3;
-    open(&token, &seal, question, &ahead, (1, 2), &options).unwrap();
+    ahead.inputs = 3;
+    ahead.authored = 3;
+    ahead.queries = 3;
+    open(&token, &seal, query_id, &ahead, (1, 2), &options).unwrap();
     let mut behind_index = position();
     behind_index.index = 2;
     let mut behind_archive = position();
-    behind_archive.archive = 1;
+    behind_archive.authored = 1;
     for (read_position, index_file) in [
         (behind_index, (1, 2)),
         (behind_archive, (1, 2)),
@@ -95,7 +103,7 @@ fn continuation_authenticates_question_clock_seed_and_read_context() {
             open(
                 &token,
                 &seal,
-                question,
+                query_id,
                 &read_position,
                 index_file,
                 &options
@@ -120,7 +128,7 @@ fn continuation_authenticates_question_clock_seed_and_read_context() {
         open(
             std::str::from_utf8(&tampered).unwrap(),
             &seal,
-            question,
+            query_id,
             &position(),
             (1, 2),
             &options
@@ -135,9 +143,9 @@ fn continuation_authenticates_question_clock_seed_and_read_context() {
 fn authenticated_retired_context_and_changed_definitions_refuse_continuation() {
     let options = options();
     let program = polylogue_store::query::compile("sessions", &options).unwrap();
-    let question = identity("sessions", &options).unwrap();
+    let query_id = identity("sessions", &options).unwrap();
     let seal = CursorSeal::new([8; 32]);
-    let context = context(question, &position(), (1, 2), &options, &program, 9, false).unwrap();
+    let context = context(query_id, &position(), (1, 2), &options, &program, 9, false).unwrap();
     let continuation = Continuation {
         context,
         after: OrderPosition {
@@ -149,7 +157,7 @@ fn authenticated_retired_context_and_changed_definitions_refuse_continuation() {
     let mut newer = position();
     newer.index_instance = "rebuilt-generation".into();
     assert_eq!(
-        open(token.as_str(), &seal, question, &newer, (1, 2), &options)
+        open(token.as_str(), &seal, query_id, &newer, (1, 2), &options)
             .unwrap_err()
             .code(),
         "stale_cursor"
@@ -162,7 +170,7 @@ fn authenticated_retired_context_and_changed_definitions_refuse_continuation() {
         open(
             token.as_str(),
             &rebuilt_seal,
-            question,
+            query_id,
             &newer,
             (1, 2),
             &options
@@ -175,7 +183,7 @@ fn authenticated_retired_context_and_changed_definitions_refuse_continuation() {
         open(
             token.as_str(),
             &rebuilt_seal,
-            question,
+            query_id,
             &position(),
             (1, 2),
             &options
@@ -186,7 +194,7 @@ fn authenticated_retired_context_and_changed_definitions_refuse_continuation() {
         "a cursor naming the current generation that does not authenticate was never sealed here"
     );
     assert_eq!(
-        open("broken", &rebuilt_seal, question, &newer, (1, 2), &options)
+        open("broken", &rebuilt_seal, query_id, &newer, (1, 2), &options)
             .unwrap_err()
             .code(),
         "invalid_query"
@@ -261,8 +269,8 @@ fn resolution_vector_size_does_not_grow_the_authenticated_continuation() {
     let mut program = polylogue_store::query::compile("since:7d | sort by id", &options).unwrap();
     let time = program.resolved_times[0].clone();
     program.resolved_times = vec![time; 2000];
-    let question = identity("since:7d | sort by id", &options).unwrap();
-    let context = context(question, &position(), (1, 2), &options, &program, 9, false).unwrap();
+    let query_id = identity("since:7d | sort by id", &options).unwrap();
+    let context = context(query_id, &position(), (1, 2), &options, &program, 9, false).unwrap();
     let continuation = Continuation {
         context,
         after: OrderPosition {

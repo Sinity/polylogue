@@ -326,10 +326,8 @@ fn shared_message_document_text_keeps_vectors_after_both_sources_disappear() {
         )
         .unwrap();
     drop(index);
-    let vectors =
-        crate::archive::open_write(&w.archive.embeddings_db(), crate::archive::cache::SETUP)
-            .unwrap();
-    vectors.execute("INSERT INTO embedded(text_hash,model,chunk,dims,vector,embedded_at) VALUES (?1,'synthetic/model/1/document/unit',0,1,?2,1)",rusqlite::params![hash,1.25f32.to_le_bytes().to_vec()]).unwrap();
+    let vectors = rusqlite::Connection::open(w.archive.paths.vectors_db()).unwrap();
+    vectors.execute("INSERT INTO vector(text_hash,embedding_key,chunk,chunk_chars,dims,vector,embedded_at) VALUES (?1,'synthetic/model/1/document/unit',0,4000,1,?2,1)",rusqlite::params![hash,1.25f32.to_le_bytes().to_vec()]).unwrap();
     drop(vectors);
     for input in ["message-input", "document-input"] {
         let mut gone = batch(input, Route::Capture, 0, vec![], &[]);
@@ -338,10 +336,10 @@ fn shared_message_document_text_keeps_vectors_after_both_sources_disappear() {
         w.writer.send(gone).unwrap();
     }
     assert!(w.writer.flush().unwrap().errors.is_empty());
-    let vectors = crate::archive::open_read(&w.archive.embeddings_db()).unwrap();
+    let vectors = rusqlite::Connection::open(w.archive.paths.vectors_db()).unwrap();
     assert_eq!(
         vectors
-            .query_row("SELECT count(*) FROM embedded", [], |r| r.get::<_, i64>(0))
+            .query_row("SELECT count(*) FROM vector", [], |r| r.get::<_, i64>(0))
             .unwrap(),
         1
     );
@@ -418,7 +416,7 @@ fn a_later_record_of_the_same_chain_can_supply_a_newer_document_time() {
 
 /// The search worker can hold a prepared batch while ordinary summaries
 /// and more parsed rows commit. An explicit finish takes the already
-/// committed range, publishes its change, and leaves later text to upkeep.
+/// committed range, publishes its change, and leaves later text to catch-up.
 #[cfg(feature = "faults")]
 #[test]
 fn search_completion_leaves_later_rows_to_upkeep() {
@@ -438,6 +436,10 @@ fn search_completion_leaves_later_rows_to_upkeep() {
     };
     write("project:a:doc:first", "walrus tusk");
     assert!(fault::wait_held_within(std::time::Duration::from_secs(30)));
+    // Each full-text file has its own search thread; the others' ordinary
+    // catch-up is kept from running too, so only a finish request writes
+    // entries from here on.
+    fault::arm("search.read_queue", "background", Action::Fail, 0, u32::MAX);
 
     w.store_reading(
         batch(
@@ -453,7 +455,16 @@ fn search_completion_leaves_later_rows_to_upkeep() {
         Some(&SOURCE_RECORD),
     )
     .unwrap();
-    assert_eq!(w.writer.derive_summaries().unwrap(), 1);
+    // The summary worker runs after the commit while search is held; `derive`
+    // would wait for search too, so this waits for the summaries alone.
+    let started = std::time::Instant::now();
+    while w.writer.summaries_pending().unwrap() > 0 {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the summary worker did not finish while search was held"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     let pool = ReadPool::open(&w.archive).unwrap();
     let reader = pool.reader().unwrap();
     assert_eq!(reader.status(&[]).unwrap().sessions, 1);
@@ -461,13 +472,16 @@ fn search_completion_leaves_later_rows_to_upkeep() {
     drop(reader);
 
     let (reply, finished) = sync_channel(1);
-    w.writer.sender().0.send(Msg::FinishSearch(reply)).unwrap();
+    w.writer
+        .sender()
+        .0
+        .send(IndexWriterMessage::FinishSearch(reply))
+        .unwrap();
     // This follows the writer taking the boundary while search remains held.
     w.writer.flush_rows().unwrap();
     assert!(matches!(finished.try_recv(), Err(TryRecvError::Empty)));
     write("project:a:doc:later", "porpoise fin");
     let commits = w.writer.completion_commits();
-    fault::arm("search.read_queue", "background", Action::Fail, 0, 30);
     fault::release();
     finished
         .recv_timeout(std::time::Duration::from_secs(30))
@@ -481,7 +495,14 @@ fn search_completion_leaves_later_rows_to_upkeep() {
     assert!(commits.try_recv().is_ok_and(|change| change.content));
     drop(reader);
 
-    fault::arm("search.read_queue", "finish", Action::Fail, 0, 1);
+    // Each file's thread walks its own part of the queue: each fails.
+    fault::arm(
+        "search.read_queue",
+        "finish",
+        Action::Fail,
+        0,
+        crate::search::files::FILES as u32,
+    );
     assert!(w.writer.finish_search().is_err());
     assert!(pool.reader().unwrap().status(&[]).unwrap().search_pending > 0);
 
@@ -536,7 +557,11 @@ fn stopped_search_completion_replays_the_pending_entry_on_reopen() {
 
     let (reply, finished) = sync_channel(1);
     fault::arm("search.before_apply", "finish", Action::Hold, 0, 1);
-    w.writer.sender().0.send(Msg::FinishSearch(reply)).unwrap();
+    w.writer
+        .sender()
+        .0
+        .send(IndexWriterMessage::FinishSearch(reply))
+        .unwrap();
     assert!(fault::wait_held_within(std::time::Duration::from_secs(30)));
     w.archive.stop().cancel();
     fault::release();
@@ -558,7 +583,7 @@ fn stopped_search_completion_replays_the_pending_entry_on_reopen() {
     drop(archive);
     drop(_lock);
     fault::clear();
-    let (archive, _lock) = Archive::open_for_serving(&root).unwrap();
+    let (archive, _lock) = Archive::open_or_create(&root).unwrap();
     let pool = ReadPool::open(&archive).unwrap();
     assert_eq!(
         pool.reader().unwrap().status(&[]).unwrap().search_pending,
@@ -591,7 +616,7 @@ fn superseded_search_entry(pause: &str) {
     let w = test_archive();
     fault::clear();
     let _release = ReleaseSearch;
-    fault::arm("search.read_queue", "background", Action::Fail, 0, 30);
+    fault::arm("search.read_queue", "background", Action::Fail, 0, u32::MAX);
     w.store_reading(
         doc_batch("changing", document("changing", "walrus", 1), true),
         Some(&SOURCE_RECORD),
@@ -600,8 +625,20 @@ fn superseded_search_entry(pause: &str) {
     w.writer.flush_rows().unwrap();
 
     let (reply, finished) = sync_channel(1);
-    fault::arm(pause, "finish", Action::Hold, 0, 1);
-    w.writer.sender().0.send(Msg::FinishSearch(reply)).unwrap();
+    // Every file thread is held at its first step of the finish walk, so
+    // none writes an entry before the later write supersedes it.
+    fault::arm(
+        pause,
+        "finish",
+        Action::Hold,
+        0,
+        crate::search::files::FILES as u32,
+    );
+    w.writer
+        .sender()
+        .0
+        .send(IndexWriterMessage::FinishSearch(reply))
+        .unwrap();
     assert!(fault::wait_held_within(std::time::Duration::from_secs(30)));
 
     let mut newer = doc_batch("changing", document("changing", "porpoise", 2), true);

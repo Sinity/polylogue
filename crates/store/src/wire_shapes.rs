@@ -1,6 +1,6 @@
 //! Wire shape observations from the parser's existing full-depth walk.
 //!
-//! A reading's coverage and counts commit with its parsed rows. The saved
+//! A parse's coverage and counts commit with its parsed rows. The saved
 //! cursor accepts each byte range once; a new parse version gets separate
 //! rows. Occurrences state order, identity and optional time.
 use crate::{OptionExt as _, ResultExt as _};
@@ -13,12 +13,10 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const SCHEMA: &str = include_str!("schema/wire_shapes.sql");
-
-/// The commit that confirmed the reading's source. Sequence is the archive
+/// The commit that confirmed the parse's source. Sequence is the inputs.db
 /// commit order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ReadingCommit {
+pub struct ParseCommit {
     pub sequence: i64,
     pub id: Option<String>,
     pub observation: Option<String>,
@@ -41,7 +39,7 @@ pub struct Source<'a> {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Occurrence {
-    pub write_counter: i64,
+    pub commit_number: i64,
     pub id: Option<String>,
     pub input: String,
     pub chain: i64,
@@ -52,7 +50,7 @@ pub struct Occurrence {
 impl From<Source<'_>> for Occurrence {
     fn from(source: Source<'_>) -> Self {
         Self {
-            write_counter: source.commit_sequence,
+            commit_number: source.commit_sequence,
             id: source.commit_id.map(str::to_owned),
             input: source.input.to_owned(),
             chain: source.chain,
@@ -78,7 +76,7 @@ pub struct PathShape {
     pub record_kind: String,
     pub path: String,
     pub table: Option<String>,
-    pub readings: u64,
+    pub parses: u64,
     pub types: BTreeMap<String, TypeObservation>,
     pub expected: Vec<String>,
     pub dynamic_map: bool,
@@ -105,7 +103,7 @@ impl PathShape {
 
 polylogue_model::stored_names! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-    pub enum CoverageStatus {
+    pub enum ParseStatus {
         Complete => "complete",
         Incomplete => "incomplete",
         Partial => "partial",
@@ -116,33 +114,33 @@ polylogue_model::stored_names! {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Coverage {
+pub struct ParseTotals {
     pub format: String,
     pub parse_version: String,
-    pub readings: u64,
+    pub parses: u64,
     pub inputs: u64,
-    pub current_readings: u64,
-    pub states: BTreeMap<CoverageStatus, u64>,
+    pub current_parses: u64,
+    pub states: BTreeMap<ParseStatus, u64>,
     pub parsed_bytes: u64,
     pub known_source_bytes: u64,
     pub unknown_lengths: u64,
     pub first: Option<Occurrence>,
     pub last: Option<Occurrence>,
 }
-impl Coverage {
-    pub fn status(&self) -> CoverageStatus {
+impl ParseTotals {
+    pub fn status(&self) -> ParseStatus {
         if self.states.len() == 1 {
             self.states
                 .keys()
                 .next()
                 .copied()
-                .unwrap_or(CoverageStatus::Unknown)
+                .unwrap_or(ParseStatus::Unknown)
         } else {
-            CoverageStatus::Incomplete
+            ParseStatus::Incomplete
         }
     }
 }
-/// Reads the active readings of each chain by default; history is an explicit request.
+/// Reads the active parses of each chain by default; history is an explicit request.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Scope<'a> {
     pub format: Option<&'a str>,
@@ -190,19 +188,19 @@ pub enum DriftReason {
 pub struct Drift {
     pub kind: Kind,
     pub shape: PathShape,
-    pub coverage: CoverageStatus,
+    pub coverage: ParseStatus,
     pub reason: DriftReason,
-    pub compared_with: Vec<Coverage>,
+    pub compared_with: Vec<ParseTotals>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Report {
     pub shapes: Vec<PathShape>,
     pub drift: Vec<Drift>,
-    pub coverage: Vec<Coverage>,
+    pub coverage: Vec<ParseTotals>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
-struct Reading {
+struct ChainParse {
     input: String,
     parsed_to: u64,
     length: u64,
@@ -222,17 +220,17 @@ struct Reading {
     export_cursor: Option<ExportCursor>,
     #[serde(default)]
     refused_export: bool,
-    /// The latest occurrence at which this reading, since its last reset,
+    /// The latest occurrence at which this parse, since its last reset,
     /// covered its whole source: a path counted now and first seen at or
-    /// before it was present in a complete reading.
+    /// before it was present in a complete parse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     completed: Option<Occurrence>,
     /// The latest completion before the last reset: a path the reset left
-    /// uncounted and last seen at or before it was present in a complete reading.
+    /// uncounted and last seen at or before it was present in a complete parse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     completed_before_reset: Option<Occurrence>,
 }
-/// The number of an occurrence among its reading's occurrences, numbered from 1 in
+/// The number of an occurrence among its parse's occurrences, numbered from 1 in
 /// the order they were first cited.
 fn occurrence_number(
     tx: &Connection,
@@ -243,19 +241,19 @@ fn occurrence_number(
     let json = serde_json::to_string(occurrence)?;
     let key = params![source.input_pk, source.chain, version, json];
     if let Some(number) = tx
-        .prepare_cached("SELECT position FROM wire_occurrence WHERE input_pk=?1 AND chain=?2 AND parser_version=?3 AND occurrence=?4")?
+        .prepare_cached("SELECT position FROM field_shape_occurrence WHERE input_pk=?1 AND chain=?2 AND parser_version=?3 AND occurrence=?4")?
         .query_row(key, |row| row.get(0))
         .optional()?
     {
         return Ok(number);
     }
     Ok(tx
-        .prepare_cached("INSERT INTO wire_occurrence(input_pk,chain,parser_version,position,occurrence) SELECT ?1,?2,?3,coalesce(max(position),0)+1,?4 FROM wire_occurrence WHERE input_pk=?1 AND chain=?2 AND parser_version=?3 RETURNING position")?
+        .prepare_cached("INSERT INTO field_shape_occurrence(input_pk,chain,parser_version,position,occurrence) SELECT ?1,?2,?3,coalesce(max(position),0)+1,?4 FROM field_shape_occurrence WHERE input_pk=?1 AND chain=?2 AND parser_version=?3 RETURNING position")?
         .query_row(key, |row| row.get(0))?)
 }
 
-impl Reading {
-    /// Records that the reading now covers its whole source.
+impl ChainParse {
+    /// Records that the parse now covers its whole source.
     fn complete(&mut self, source: Source<'_>, occurrence: &Occurrence) {
         self.completed = Some(if matches!(occurrence.covered, ReadRange::Bytes { .. }) {
             Occurrence::from(source)
@@ -264,31 +262,31 @@ impl Reading {
         });
     }
 
-    fn status(&self) -> CoverageStatus {
+    fn status(&self) -> ParseStatus {
         if self.unreadable > 0 {
-            CoverageStatus::Unreadable
+            ParseStatus::Unreadable
         } else if self.refused {
-            CoverageStatus::Refused
+            ParseStatus::Refused
         } else if self.reached_end && !self.prefix_missing && self.parsed_to >= self.length {
-            CoverageStatus::Complete
+            ParseStatus::Complete
         } else {
-            CoverageStatus::Partial
+            ParseStatus::Partial
         }
     }
 }
 
-/// The stored state of one chain's reading under a parse version.
-fn stored_reading(tx: &Connection, source: Source<'_>, version: &str) -> Result<Option<Reading>> {
+/// The stored state of one chain's parse under a parse version.
+fn stored_parse(tx: &Connection, source: Source<'_>, version: &str) -> Result<Option<ChainParse>> {
     let state: Option<String> = tx
         .prepare_cached(
-            "SELECT state FROM wire_parse WHERE input_pk=?1 AND chain=?2 AND parser_version=?3",
+            "SELECT state FROM field_shape_parse WHERE input_pk=?1 AND chain=?2 AND parser_version=?3",
         )?
         .query_row(params![source.input_pk, source.chain, version], |row| {
             row.get(0)
         })
         .optional()?;
     Ok(state
-        .map(|json| serde_json::from_str::<Reading>(&json))
+        .map(|json| serde_json::from_str::<ChainParse>(&json))
         .transpose()?)
 }
 
@@ -368,10 +366,10 @@ fn apply_inner(
     let hash = step
         .delivery
         .map_or(computed_hash, |delivery| delivery.body_hash.to_string());
-    let previous = stored_reading(tx, source, &step.parse_version)?;
-    // The observations are of the reading's rows and follow them. A step
+    let previous = stored_parse(tx, source, &step.parse_version)?;
+    // The observations are of the parse's rows and follow them. A step
     // from the chain's first byte that ends before the observations do
-    // starts the reading again: the row writer drops the chain's rows and
+    // starts the parse again: the row writer drops the chain's rows and
     // takes its parse position back to this step's end, so the observations
     // start again here too. Taken as seen already, they would stay ahead of
     // the rows they describe.
@@ -408,7 +406,7 @@ fn apply_inner(
             let reaches_end = step.at_end && step.parsed_upto >= source.length;
             // A partial append can move the observed end without adding
             // a record. Keep the previous completion and update the length
-            // inspected by this reading, without letting a retry shrink it.
+            // inspected by this parse, without letting a retry shrink it.
             let inspected_more = at_checkpoint && step.at_end && source.length > old.length;
             if coverage_changed
                 || inspected_more
@@ -419,16 +417,16 @@ fn apply_inner(
                 }
                 old.length = old.length.max(source.length);
                 old.last = occurrence.clone();
-                if old.status() == CoverageStatus::Complete {
+                if old.status() == ParseStatus::Complete {
                     old.complete(source, &occurrence);
                 }
-                tx.prepare_cached("UPDATE wire_parse SET state=?4 WHERE input_pk=?1 AND chain=?2 AND parser_version=?3")?.execute(params![source.input_pk,source.chain,step.parse_version,serde_json::to_string(&old)?])?;
+                tx.prepare_cached("UPDATE field_shape_parse SET state=?4 WHERE input_pk=?1 AND chain=?2 AND parser_version=?3")?.execute(params![source.input_pk,source.chain,step.parse_version,serde_json::to_string(&old)?])?;
             }
         }
         return Ok(());
     }
     let export_refusal = export_delivery && export::is_refusal(step);
-    let mut reading = Reading {
+    let mut chain_parse = ChainParse {
         input: source.input.to_owned(),
         parsed_to: step.parsed_upto,
         length: source.length,
@@ -485,125 +483,206 @@ fn apply_inner(
     if let Some(old) = &previous
         && !reset
     {
-        reading.unreadable = add(old.unreadable, reading.unreadable)?;
+        chain_parse.unreadable = add(old.unreadable, chain_parse.unreadable)?;
     }
     // A missing prefix is incomplete even if this suffix reached EOF.
     if previous.is_none() && step.start != 0 && !step.reset && !export_delivery {
-        reading.reached_end = false;
+        chain_parse.reached_end = false;
     }
-    if reading.status() == CoverageStatus::Complete {
-        reading.complete(source, &occurrence);
+    if chain_parse.status() == ParseStatus::Complete {
+        chain_parse.complete(source, &occurrence);
     }
     tx.prepare_cached(
-        "UPDATE wire_parse SET active=0 WHERE input_pk=?1 AND chain=?2 AND active=1",
+        "UPDATE field_shape_parse SET active=0 WHERE input_pk=?1 AND chain=?2 AND active=1",
     )?
     .execute(params![source.input_pk, source.chain])?;
-    tx.prepare_cached("INSERT INTO wire_parse(input_pk,chain,parser_version,origin,active,state) VALUES (?1,?2,?3,?4,1,?5) ON CONFLICT(input_pk,chain,parser_version) DO UPDATE SET origin=excluded.origin,active=1,state=excluded.state")?.execute(params![source.input_pk,source.chain,step.parse_version,source.format,serde_json::to_string(&reading)?])?;
-    let reading_key = params![source.input_pk, source.chain, step.parse_version];
+    tx.prepare_cached("INSERT INTO field_shape_parse(input_pk,chain,parser_version,origin,active,state) VALUES (?1,?2,?3,?4,1,?5) ON CONFLICT(input_pk,chain,parser_version) DO UPDATE SET origin=excluded.origin,active=1,state=excluded.state")?.execute(params![source.input_pk,source.chain,step.parse_version,source.format,serde_json::to_string(&chain_parse)?])?;
+    if !reset && step.counts.wire_shapes.is_empty() {
+        return Ok(());
+    }
+    let parse_key = params![source.input_pk, source.chain, step.parse_version];
+    let stored: String = tx
+        .prepare_cached(
+            "SELECT shapes FROM field_shape_parse WHERE input_pk=?1 AND chain=?2 AND parser_version=?3",
+        )?
+        .query_row(parse_key, |row| row.get(0))?;
+    let mut shapes: BTreeMap<(String, String, String), PackedShape> =
+        serde_json::from_str::<Vec<PackedShape>>(&stored)?
+            .into_iter()
+            .map(|shape| ((shape.k.clone(), shape.p.clone(), shape.t.clone()), shape))
+            .collect();
     if reset {
         // A reset replaces the counts; where each path was first and last
         // seen stays.
-        tx.prepare_cached("UPDATE wire_shape SET unknown_kinds=0,unknown_tables=0,unused=0 WHERE input_pk=?1 AND chain=?2 AND parser_version=?3")?
-            .execute(reading_key)?;
-        tx.prepare_cached(
-            "UPDATE wire_type SET count=0 WHERE input_pk=?1 AND chain=?2 AND parser_version=?3",
-        )?
-        .execute(reading_key)?;
-    }
-    if step.counts.wire_shapes.is_empty() {
-        return Ok(());
-    }
-    let number = occurrence_number(tx, source, &step.parse_version, &occurrence)?;
-    for observation in step.counts.wire_shapes.values() {
-        validate(observation)?;
-        let table_key = serde_json::to_string(&observation.table)?;
-        declare(
-            tx,
-            source.format,
-            &step.parse_version,
-            observation,
-            &table_key,
-        )?;
-        tx.prepare_cached("INSERT INTO wire_shape(input_pk,chain,parser_version,record_kind,path,table_key,unknown_kinds,unknown_tables,unused,first_position,last_position) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10) ON CONFLICT(input_pk,chain,parser_version,record_kind,path,table_key) DO UPDATE SET unknown_kinds=unknown_kinds+excluded.unknown_kinds,unknown_tables=unknown_tables+excluded.unknown_tables,unused=unused+excluded.unused,last_position=excluded.last_position")?
-            .execute(params![
-                source.input_pk,
-                source.chain,
-                step.parse_version,
-                observation.record_kind,
-                observation.path,
-                table_key,
-                stored_count(observation.unknown_kind_count)?,
-                stored_count(observation.unknown_table_count)?,
-                stored_count(observation.unused_count)?,
-                number,
-            ])?;
-        for (json_type, &count) in &observation.types {
-            if count == 0 {
-                continue;
+        for shape in shapes.values_mut() {
+            shape.uk = 0;
+            shape.ut = 0;
+            shape.u = 0;
+            for counted in shape.ty.values_mut() {
+                counted.0 = 0;
             }
-            tx.prepare_cached("INSERT INTO wire_type(input_pk,chain,parser_version,record_kind,path,table_key,json_type,count,first_position,last_position) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9) ON CONFLICT(input_pk,chain,parser_version,record_kind,path,table_key,json_type) DO UPDATE SET count=count+excluded.count,last_position=excluded.last_position")?
-                .execute(params![
-                    source.input_pk,
-                    source.chain,
-                    step.parse_version,
-                    observation.record_kind,
-                    observation.path,
-                    table_key,
-                    json_type,
-                    stored_count(count)?,
-                    number,
-                ])?;
         }
     }
+    if !step.counts.wire_shapes.is_empty() {
+        let number = occurrence_number(tx, source, &step.parse_version, &occurrence)?;
+        let mut declared = Vec::with_capacity(step.counts.wire_shapes.len());
+        for observation in step.counts.wire_shapes.values() {
+            validate(observation)?;
+            let table_key = serde_json::to_string(&observation.table)?;
+            let shape = shapes
+                .entry((
+                    observation.record_kind.clone(),
+                    observation.path.clone(),
+                    table_key.clone(),
+                ))
+                .or_insert_with(|| PackedShape {
+                    k: observation.record_kind.clone(),
+                    p: observation.path.clone(),
+                    t: table_key.clone(),
+                    f: number,
+                    ..PackedShape::default()
+                });
+            shape.uk = shape
+                .uk
+                .checked_add(stored_count(observation.unknown_kind_count)?)
+                .ok_or_else(overflow)?;
+            shape.ut = shape
+                .ut
+                .checked_add(stored_count(observation.unknown_table_count)?)
+                .ok_or_else(overflow)?;
+            shape.u = shape
+                .u
+                .checked_add(stored_count(observation.unused_count)?)
+                .ok_or_else(overflow)?;
+            shape.l = number;
+            for (json_type, &count) in &observation.types {
+                if count == 0 {
+                    continue;
+                }
+                let counted = shape
+                    .ty
+                    .entry(json_type.clone())
+                    .or_insert((0, number, number));
+                counted.0 = counted
+                    .0
+                    .checked_add(stored_count(count)?)
+                    .ok_or_else(overflow)?;
+                counted.2 = number;
+            }
+            declared.push((observation, table_key));
+        }
+        declare(tx, source.format, &step.parse_version, &declared)?;
+    }
+    let packed: Vec<&PackedShape> = shapes.values().collect();
+    tx.prepare_cached(
+        "UPDATE field_shape_parse SET shapes=?4 WHERE input_pk=?1 AND chain=?2 AND parser_version=?3",
+    )?
+    .execute(params![
+        source.input_pk,
+        source.chain,
+        step.parse_version,
+        serde_json::to_string(&packed)?
+    ])?;
     Ok(())
 }
 
-/// Records what a parse version declares about a path, once per format;
-/// the same version declaring otherwise is refused.
+/// One path of one record kind in a chain's parse as `field_shape_parse.shapes`
+/// packs it (read through the views `field_shape` and `field_shape_type`):
+/// record kind, path and table key; unknown kinds, unknown tables and unused
+/// counts; the positions of the occurrences it was first and last seen at;
+/// and per JSON type its count and first and last positions.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+struct PackedShape {
+    k: String,
+    p: String,
+    t: String,
+    uk: i64,
+    ut: i64,
+    u: i64,
+    f: i64,
+    l: i64,
+    ty: BTreeMap<String, (i64, i64, i64)>,
+}
+
+fn overflow() -> StoreError {
+    StoreError::internal("a field-shape count leaves SQLite's integer range")
+}
+
+/// Records what a parse version declares about each observed path, once per
+/// format; the same version declaring otherwise is refused. One read of the
+/// version's declarations and one insert of the new ones per step.
 fn declare(
     tx: &Connection,
     format: &str,
     version: &str,
-    observation: &WireShape,
-    table_key: &str,
+    observed: &[(&WireShape, String)],
 ) -> Result<()> {
-    let expected = serde_json::to_string(&observation.expected)?;
-    let known_kinds = serde_json::to_string(&observation.known_kinds)?;
-    let stored: Option<(String, bool, String)> = tx
-        .prepare_cached("SELECT expected,dynamic_map,known_kinds FROM wire_declaration WHERE origin=?1 AND parser_version=?2 AND record_kind=?3 AND path=?4 AND table_key=?5")?
-        .query_row(
-            params![format, version, observation.record_kind, observation.path, table_key],
-            |row| <(_, _, _)>::try_from(row),
-        )
-        .optional()?;
-    match stored {
-        Some((stored_expected, stored_dynamic_map, stored_known_kinds))
-            if stored_expected == expected
-                && stored_dynamic_map == observation.dynamic_map
-                && stored_known_kinds == known_kinds =>
-        {
-            Ok(())
-        }
-        Some(_) => Err(StoreError::internal(format!(
-            "wire declarations changed without a parse version change: {format} {version} \
-             declares {} {} {table_key} otherwise",
-            observation.record_kind, observation.path
-        ))),
-        None => {
-            tx.prepare_cached("INSERT INTO wire_declaration(origin,parser_version,record_kind,path,table_key,expected,dynamic_map,known_kinds) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)")?
-                .execute(params![
-                    format,
-                    version,
-                    observation.record_kind,
-                    observation.path,
-                    table_key,
-                    expected,
-                    observation.dynamic_map,
-                    known_kinds,
-                ])?;
-            Ok(())
+    let mut stored = BTreeMap::<(String, String, String), (String, bool, String)>::new();
+    {
+        let mut statement = tx.prepare_cached(
+            "SELECT record_kind,path,table_key,expected,dynamic_map,known_kinds
+             FROM field_shape_declaration WHERE origin=?1 AND parser_version=?2",
+        )?;
+        let mut rows = statement.query(params![format, version])?;
+        while let Some(row) = rows.next()? {
+            stored.insert(
+                (row.get(0)?, row.get(1)?, row.get(2)?),
+                (row.get(3)?, row.get(4)?, row.get(5)?),
+            );
         }
     }
+    let mut new = Vec::new();
+    for (observation, table_key) in observed {
+        let expected = serde_json::to_string(&observation.expected)?;
+        let known_kinds = serde_json::to_string(&observation.known_kinds)?;
+        let key = (
+            observation.record_kind.clone(),
+            observation.path.clone(),
+            table_key.clone(),
+        );
+        match stored.get(&key) {
+            Some((stored_expected, stored_dynamic_map, stored_known_kinds))
+                if *stored_expected == expected
+                    && *stored_dynamic_map == observation.dynamic_map
+                    && *stored_known_kinds == known_kinds => {}
+            Some(_) => {
+                return Err(StoreError::internal(format!(
+                    "wire declarations changed without a parse version change: {format} {version} \
+                     declares {} {} {table_key} otherwise",
+                    observation.record_kind, observation.path
+                )));
+            }
+            None => {
+                stored.insert(
+                    key,
+                    (
+                        expected.clone(),
+                        observation.dynamic_map,
+                        known_kinds.clone(),
+                    ),
+                );
+                new.push(vec![
+                    rusqlite::types::Value::Text(format.to_owned()),
+                    rusqlite::types::Value::Text(version.to_owned()),
+                    rusqlite::types::Value::Text(observation.record_kind.clone()),
+                    rusqlite::types::Value::Text(observation.path.clone()),
+                    rusqlite::types::Value::Text(table_key.clone()),
+                    rusqlite::types::Value::Text(expected),
+                    rusqlite::types::Value::Integer(i64::from(observation.dynamic_map)),
+                    rusqlite::types::Value::Text(known_kinds),
+                ]);
+            }
+        }
+    }
+    for chunk in new.chunks(100) {
+        let sql = format!(
+            "INSERT INTO field_shape_declaration(origin,parser_version,record_kind,path,table_key,expected,dynamic_map,known_kinds) VALUES {}",
+            vec!["(?,?,?,?,?,?,?,?)"; chunk.len()].join(",")
+        );
+        tx.prepare_cached(&sql)?
+            .execute(rusqlite::params_from_iter(chunk.iter().flatten()))?;
+    }
+    Ok(())
 }
 
 /// A count as SQLite stores it; sums that leave the range are refused there.
@@ -623,18 +702,16 @@ fn validate(shape: &WireShape) -> Result<()> {
         .chain(shape.expected.iter())
         .any(|kind| !TYPES.contains(&kind.as_str()))
     {
-        return Err(StoreError::stored_data(
-            "wire shape has an unknown JSON type",
-        ));
+        return Err(StoreError::internal("wire shape has an unknown JSON type"));
     }
     if !shape.path.is_empty() && !shape.path.starts_with('/') {
-        return Err(StoreError::stored_data("wire path is not canonical"));
+        return Err(StoreError::internal("wire path is not canonical"));
     }
     for part in shape.path.split('/').skip(1) {
         let mut chars = part.chars();
         while let Some(ch) = chars.next() {
             if ch == '~' && !matches!(chars.next(), Some('0' | '1' | '2' | '3')) {
-                return Err(StoreError::stored_data("wire path has an invalid escape"));
+                return Err(StoreError::internal("wire path has an invalid escape"));
             }
         }
     }

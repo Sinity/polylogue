@@ -80,7 +80,7 @@ fn projected(items: Vec<ReadItem>, template: &ReadPage) -> ReadPage {
 #[test]
 fn saved_history_pages_preserve_text_actions_rows_and_both_directions_after_restart() {
     let mut d = test_daemon::start("history page source");
-    d.pause_signals();
+    d.pause_notices();
     for n in 0..3 {
         let text = format!(
             "sessions where title:{} OR kind:*",
@@ -115,7 +115,7 @@ fn saved_history_pages_preserve_text_actions_rows_and_both_directions_after_rest
     );
     let mut forward = vec![start];
     d.restart();
-    d.pause_signals();
+    d.pause_notices();
     for _ in 0..128 {
         let Some(call) = forward.last().unwrap().document.footer.next.clone() else {
             break;
@@ -126,32 +126,6 @@ fn saved_history_pages_preserve_text_actions_rows_and_both_directions_after_rest
         forward.last().unwrap().document.footer.next.is_none(),
         "finite history must finish"
     );
-    // Old saved-history cursors omit the per-reading seed. Decode them,
-    // then refuse the obsolete layout explicitly after daemon reopen.
-    let mut old = forward[0]
-        .document
-        .footer
-        .next
-        .as_ref()
-        .unwrap()
-        .request
-        .clone();
-    let reader = d.daemon.reads.reader().unwrap();
-    let seal = CursorSeal {
-        key: reader.cursor_key().unwrap(),
-        index_instance: reader.change_position().unwrap().index_instance,
-    };
-    let mut cursor =
-        PageCursor::open(old.arguments["steps"][0]["cursor"].as_str().unwrap(), &seal).unwrap();
-    let PagePosition::Record { history_seed, .. } = &mut cursor.position else {
-        panic!("row cursor")
-    };
-    *history_seed = None;
-    old.arguments["steps"][0]["cursor"] = json!(cursor.seal(&seal));
-    old.request_id = "old-saved-history-layout".into();
-    drop(reader);
-    let failure = crate::test_answers::refusal(Call::from_request(&old).answer(&d.daemon));
-    assert_eq!(failure.code.as_deref(), Some("stale_cursor"));
     let complete = projected(joined(&forward), &forward[0]);
     assert_eq!(history(&complete), expected);
     let commands = resaves(&complete);
@@ -204,7 +178,7 @@ fn saved_history_pages_preserve_text_actions_rows_and_both_directions_after_rest
 #[test]
 fn saved_history_cursor_rejects_changed_history_and_retains_authored_self_aliases() {
     let mut d = test_daemon::start("history identity");
-    d.pause_signals();
+    d.pause_notices();
     let long = format!(
         "sessions where title:{} OR kind:*",
         json!("x".repeat(10_000))
@@ -239,7 +213,7 @@ fn saved_history_cursor_rejects_changed_history_and_retains_authored_self_aliase
 #[test]
 fn a_saved_empty_selection_still_delivers_its_history() {
     let mut d = test_daemon::start("empty saved selection");
-    d.pause_signals();
+    d.pause_notices();
     save(
         &d.daemon,
         "empty-focus",
@@ -257,7 +231,7 @@ fn a_saved_empty_selection_still_delivers_its_history() {
 #[test]
 fn saved_query_stream_emits_history_records_before_selected_rows() {
     let mut d = test_daemon::start("saved history stream");
-    d.pause_signals();
+    d.pause_notices();
     save(&d.daemon, "stream-focus", "focus", "sessions", false);
     let expected = read(&d.daemon, "query:focus");
     let request = crate::daemon::verbs::read::request_for(

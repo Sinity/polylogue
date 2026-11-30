@@ -43,9 +43,6 @@ fn a_spool_file_arriving_mid_pass_is_stored_before_the_backlog_ends() {
     let spool = config.spool_dir(polylogue_sources::hook_spool::ORIGIN);
     // Backlog files end in `.jsonl`; the hook spool file does not.
     let (archive, lock) = Archive::open_or_create(&w.root).unwrap();
-    let writer = polylogue_store::Writer::start(&archive).unwrap();
-    polylogue_store::fixture::install_empty_rebuild(&archive, &writer.sender()).unwrap();
-    drop(writer);
     fault::arm("parse", ".jsonl", Action::Hold, HELD_AT, 1);
     let mut engine = Engine::new(config, archive).unwrap();
     let pass = std::thread::spawn(move || {
@@ -82,10 +79,10 @@ fn a_spool_file_arriving_mid_pass_is_stored_before_the_backlog_ends() {
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    let behind = sessions(&w);
+    let parsed_sessions = sessions(&w);
     assert!(
-        behind <= i64::from(HELD_AT) + POOL + GROUP,
-        "the hook event waited behind {behind} of {BACKLOG} backlog sessions"
+        parsed_sessions <= i64::from(HELD_AT) + POOL + GROUP,
+        "the hook event waited behind {parsed_sessions} of {BACKLOG} backlog sessions"
     );
     let done = pass.join().unwrap().unwrap();
     assert!(done.errors.is_empty(), "{:?}", done.errors);

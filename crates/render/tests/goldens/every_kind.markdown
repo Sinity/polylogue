@@ -23,38 +23,22 @@ block:test:session:message#0
 · as recorded
 · as recorded
 ▸ result for unknown call call-0  unknown  ok
-```json
-null
-```
-
 ```
 out
 ```
 
 ▸ result for unknown call call-1  unknown  error  exit 2
 exit 2
-```json
-null
-```
-
 ```
 out
 ```
 
 ▸ result for unknown call call-2  unknown  unknown (status field unreadable)
-```json
-null
-```
-
 ```
 out
 ```
 
 ▸ result for unknown call call-3  unknown  unknown (running in the background)
-```json
-null
-```
-
 ```
 out
 ```

@@ -1,5 +1,4 @@
 use super::*;
-use crate::daemon::service::ArchiveMode;
 use crate::protocol::line::{LineAnswer, StepAnswer, StepOutcome};
 use polylogue_model::{
     AlternateKind, AlternateRelation, Code, NewAlternate, NewAlternatePart, Reference,
@@ -7,18 +6,17 @@ use polylogue_model::{
 };
 use polylogue_store::{
     fixture::authored::operator_request,
-    read::{Lane, limit::ReadLimit},
+    read::{ConnectionClass, limit::ReadLimit},
 };
-use polylogue_testkit::{Morrow, Set};
+use polylogue_testkit::{Morrow, MorrowSet};
 use std::time::Duration;
 
 #[test]
 fn checkout_after_a_write_reads_the_alternate_search_entry() {
-    let morrow = Morrow::build(Set::Main);
-    let runtime =
-        test_daemon::start_runtime(&morrow.root, morrow.config(), ArchiveMode::Standalone).unwrap();
+    let morrow = Morrow::build(MorrowSet::Main);
+    let runtime = test_daemon::start_runtime(&morrow.root, morrow.config()).unwrap();
     let daemon = &runtime.daemon;
-    let writer = daemon.writes.as_ref().unwrap();
+    let writer = &daemon.writes;
     let source = "message:claude-code:c1000000-0000-4000-8000-000000000001";
     let part = "block:claude-code:c1000000-0000-4000-8000-000000000001#0";
     let alternate = {
@@ -61,7 +59,7 @@ fn checkout_after_a_write_reads_the_alternate_search_entry() {
             limit.scope(|| {
                 let reader = daemon
                     .reads
-                    .checkout_after(writer, written.position, Lane::Ordinary, &limit)
+                    .checkout_after(writer, written.position, ConnectionClass::Ordinary, &limit)
                     .unwrap();
                 let mut bodies = Vec::new();
                 reader
@@ -87,9 +85,8 @@ fn checkout_after_a_write_reads_the_alternate_search_entry() {
 
 #[test]
 fn read_after_a_write_times_out_and_the_line_keeps_the_write_result() {
-    let morrow = Morrow::build(Set::Main);
-    let runtime =
-        test_daemon::start_runtime(&morrow.root, morrow.config(), ArchiveMode::Standalone).unwrap();
+    let morrow = Morrow::build(MorrowSet::Main);
+    let runtime = test_daemon::start_runtime(&morrow.root, morrow.config()).unwrap();
     let daemon = &runtime.daemon;
     let index = rusqlite::Connection::open(daemon.archive.index_db()).unwrap();
     index.execute_batch("BEGIN IMMEDIATE").unwrap();

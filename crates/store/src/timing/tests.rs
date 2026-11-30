@@ -1,12 +1,12 @@
 use super::*;
 
-/// Each stage's time is kept in the slot its position in `Stage::ALL` names.
+/// Each stage's time is kept in the slot its position in `PassStage::ALL` names.
 #[test]
 fn stage_slots_follow_the_stage_list() {
-    for (slot, stage) in Stage::ALL.iter().enumerate() {
+    for (slot, stage) in PassStage::ALL.iter().enumerate() {
         assert_eq!(stage.index(), slot, "{}", stage.name());
     }
-    assert_eq!(Stage::ALL.len(), NANOS.len());
+    assert_eq!(PassStage::ALL.len(), NANOS.len());
 }
 
 #[test]
@@ -26,9 +26,6 @@ fn stage_seconds_keeps_its_names_and_order() {
             "rows",
             "writer",
             "commit",
-            "search_index",
-            "trigram_index",
-            "secondary_indexes",
             "sync",
             "derive",
         ]

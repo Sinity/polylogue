@@ -1,7 +1,7 @@
 use super::*;
 use crate::output;
 use polylogue_model::{BlobHash, Document, DocumentPurpose, DocumentRow, Output, read::*};
-use polylogue_render::pager::{PageBuilder, Push};
+use polylogue_render::pager::{PageBuilder, PagerPush};
 use polylogue_store::{ReadPool, StoreError, fixture::writer::WriterArchive};
 
 fn fixture() -> (WriterArchive, DocumentId) {
@@ -103,7 +103,7 @@ fn a_document_page_stops_before_corrupt_later_blocks_but_full_transfer_refuses()
         },
         None,
         ReadFraming::Query {
-            query_id: QuestionId([7; 32]),
+            query_id: QueryId([7; 32]),
         },
     )
     .unwrap();
@@ -118,7 +118,7 @@ fn a_document_page_stops_before_corrupt_later_blocks_but_full_transfer_refuses()
             &mut |record, at, local| {
                 let value = item(record);
                 seen.push((value.clone(), at, local));
-                Ok(page.push_at(at, local.unwrap(), value).unwrap() != Push::Full)
+                Ok(page.push_at(at, local.unwrap(), value).unwrap() != PagerPush::Full)
             }
         )
         .unwrap()
@@ -131,7 +131,7 @@ fn a_document_page_stops_before_corrupt_later_blocks_but_full_transfer_refuses()
         ]
     );
     assert_eq!(page.position().unwrap().selection, position(7, 2));
-    let page = page.finish(ReadFooter::default()).unwrap();
+    let page = page.finish_with(|_| Ok(ReadFooter::default())).unwrap();
     assert_eq!(page.items, vec![expected(&id, 0, "first")]);
     let mut visited = 0;
     let refusal = super::super::records::reference(
@@ -182,7 +182,7 @@ fn document_after_and_before_seek_original_blocks_and_keep_full_item_digest_chec
             item_hash: BlobHash::of(&serde_json::to_vec(&original).unwrap()),
         };
         let framing = ReadFraming::Query {
-            query_id: QuestionId([7; 32]),
+            query_id: QueryId([7; 32]),
         };
         let mut page = if backwards {
             PageBuilder::new_before(header(&id), PageBudget::default(), start, framing)
@@ -202,14 +202,14 @@ fn document_after_and_before_seek_original_blocks_and_keep_full_item_digest_chec
                 &mut |record, at, local| {
                     assert_eq!(
                         page.push_at(at, local.unwrap(), item(record)).unwrap(),
-                        Push::Accepted
+                        PagerPush::Accepted
                     );
                     Ok(true)
                 }
             )
             .unwrap()
         );
-        let document = page.finish(ReadFooter::default()).unwrap();
+        let document = page.finish_with(|_| Ok(ReadFooter::default())).unwrap();
         assert_eq!(
             document.items,
             vec![if backwards {
@@ -221,7 +221,7 @@ fn document_after_and_before_seek_original_blocks_and_keep_full_item_digest_chec
         let mut changed = start;
         changed.item_hash = BlobHash::of(b"another complete item");
         let framing = ReadFraming::Query {
-            query_id: QuestionId([7; 32]),
+            query_id: QueryId([7; 32]),
         };
         let mut page = if backwards {
             PageBuilder::new_before(header(&id), PageBudget::default(), changed, framing)
@@ -274,7 +274,7 @@ fn document_block_decode_obeys_cancellation_and_generation_changes_between_items
                     assert_eq!(item(record), expected(&id, 0, "first"));
                     emitted += 1;
                     if reset {
-                        writer.archive.advance_generation_for_test().unwrap();
+                        writer.archive.advance_index_instance_for_test().unwrap();
                     } else {
                         cancellation.cancel();
                     }

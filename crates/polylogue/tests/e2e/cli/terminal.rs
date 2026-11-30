@@ -64,15 +64,14 @@ fn archived_controls_are_data_in_pipes_and_terminals() {
         query: format!("query:{}", "a".repeat(64)),
         query_text: "sessions".into(),
         ran_at: polylogue_model::Timestamp::from_unix_ms(1).unwrap(),
-        read_position: polylogue_model::ChangePosition {
+        read_position: polylogue_model::ReadPosition {
             index_instance: "synthetic".into(),
             index: 1,
-            archive: 1,
+            inputs: 1,
+            authored: 1,
+            queries: 1,
         },
-        freshness: polylogue_model::freshness::ReadFreshness {
-            local: polylogue_model::freshness::ReadCompleteness::empty(),
-            sinex: polylogue_model::freshness::IndexFreshness::Standalone,
-        },
+        missing: Vec::new(),
         counts: bundle::Counts {
             sessions: 1,
             messages: 1,
@@ -142,11 +141,11 @@ fn archived_controls_are_data_in_pipes_and_terminals() {
     assert!(imported.status.success(), "{imported:?}");
     wait_status(&env, |status| status["store"]["search_pending"] == 0);
     let status = wait_status(&env, |status| {
-        status["signals"]["rules"]
+        status["notice_rules"]["rules"]
             .as_array()
             .is_some_and(|rules| rules.iter().any(|rule| rule["name"] == HOSTILE))
     });
-    assert_eq!(status["signals"]["rules"][0]["name"], HOSTILE);
+    assert_eq!(status["notice_rules"]["rules"][0]["name"], HOSTILE);
     for args in [
         vec!["session:claude-code:hostile", "read"],
         vec![

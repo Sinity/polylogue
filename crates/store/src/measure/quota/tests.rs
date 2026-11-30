@@ -1,5 +1,7 @@
 use super::*;
 
+pub(crate) const FIVE_HOURS: i64 = 300;
+pub(crate) const WEEK: i64 = 10_080;
 const T0: i64 = 1_790_000_000_000;
 
 #[test]
@@ -24,21 +26,21 @@ fn current_quota_tracks_replaced_readings_and_time_in_pinned_snapshots() {
     let known = [("claude-code", limits.as_slice())];
     let messages = |used_percent| {
         let mut messages = bash("quota-status", 1, T0, "true", true, "");
-        messages[0].production.quota = Some(QuotaReading {
+        messages[0].production.quota = Some(QuotaSample {
             windows: vec![QuotaWindow {
                 limit: five_hour.clone(),
                 used_percent: Some(used_percent),
                 resets_at: Timestamp::from_unix_ms(T0 + HOUR),
                 status: None,
             }],
-            ..QuotaReading::default()
+            ..QuotaSample::default()
         });
         messages
     };
     archive.write_snapshot("quota-status", messages(20.0));
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let old = pool.reader().unwrap();
-    let mut cache = CurrentReadings::default();
+    let mut cache = CurrentQuotaSamples::default();
     let before = current_cached(&old, T0, &known, &mut cache).unwrap();
     assert!(
         matches!(before[0].state, CurrentUse::Measured { used_percent, .. } if used_percent == 20.0)
@@ -54,7 +56,10 @@ fn current_quota_tracks_replaced_readings_and_time_in_pinned_snapshots() {
     assert!(
         matches!(after[0].state, CurrentUse::Measured { used_percent, .. } if used_percent == 60.0)
     );
-    assert_eq!(after, current(&new, T0, &known).unwrap());
+    assert_eq!(
+        after,
+        current_cached(&new, T0, &known, &mut CurrentQuotaSamples::default()).unwrap()
+    );
     assert_eq!(
         current_cached(&old, T0, &known, &mut cache).unwrap(),
         before
@@ -62,7 +67,7 @@ fn current_quota_tracks_replaced_readings_and_time_in_pinned_snapshots() {
     let later = T0 + WEEK * MINUTE + 1;
     assert_eq!(
         current_cached(&new, later, &known, &mut cache).unwrap(),
-        current(&new, later, &known).unwrap()
+        current_cached(&new, later, &known, &mut CurrentQuotaSamples::default()).unwrap()
     );
 }
 
@@ -185,8 +190,8 @@ fn a_lower_reading_restarts_the_burn() {
         resets_at: None,
         status: None,
     };
-    let readings = [o(0, 10.0), o(1, 50.0), o(2, 20.0), o(3, 40.0)];
-    let inside: Vec<&Observation> = readings.iter().collect();
+    let observations = [o(0, 10.0), o(1, 50.0), o(2, 20.0), o(3, 40.0)];
+    let inside: Vec<&Observation> = observations.iter().collect();
     // From the 20% reading: 20 points in one hour.
     assert_eq!(percent_burn(&inside[..]), Some(10.0 * 2.0));
 }

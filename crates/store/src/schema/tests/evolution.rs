@@ -1,0 +1,577 @@
+//! Every recorded schema snapshot opens with this build (docs/archive.md,
+//! "How the stored layout changes"). A snapshot is the declared SQL of the
+//! four archive files and of every index group as one release had it, with
+//! the files' format numbers and the groups' rule versions, under
+//! `src/schema/snapshots/<n>/`. From each snapshot this test builds an
+//! archive file and an index and opens them with the current code:
+//!
+//! - every archive file opens, gains this build's additions in place, keeps
+//!   its rows, and then equals a file this build creates;
+//! - only the index groups whose rule version moved (and the groups that
+//!   depend on them) are recomputed, and the index then equals a fresh one;
+//! - any other change fails, naming the table, index or column.
+//!
+//! The newest snapshot must also equal the current declarations, so a schema
+//! edit is recorded as a snapshot: run `record_the_schema_snapshot` (the
+//! command is in docs/archive.md); see [`FIRST_RELEASE_LANDED`].
+use super::*;
+use crate::index::file::ArchiveId;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// Whether the first release has landed. Until it has, nothing was ever
+/// stored at format 1, so snapshot 1 is recorded again whenever a schema file
+/// changes, with every version left at 1. The commit that lands the first
+/// release sets this to `true`; from then on snapshot 1 is frozen and every
+/// change is an addition, a raised rule version or an in-place step,
+/// followed by the next snapshot.
+const FIRST_RELEASE_LANDED: bool = false;
+
+/// The command that records the current schema as a snapshot.
+const RECORD: &str = "cargo test -p polylogue-store --lib --features fixture -- --ignored --exact \
+     schema::tests::evolution::record_the_schema_snapshot";
+
+/// What a developer does about a schema change the snapshots refuse.
+fn what_to_do(after_release: &str) -> String {
+    if FIRST_RELEASE_LANDED {
+        format!("{after_release}, then record the next snapshot with `{RECORD}`")
+    } else {
+        format!(
+            "Before the first release (FIRST_RELEASE_LANDED is false in \
+             crates/store/src/schema/tests/evolution.rs): record snapshot 1 again with \
+             `{RECORD}`, leaving every version at 1"
+        )
+    }
+}
+
+/// The directory holding the snapshots, one numbered directory each.
+fn snapshots_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("src/schema/snapshots")
+}
+
+/// One recorded snapshot.
+struct Snapshot {
+    number: u32,
+    /// Archive file name to (format, the file's whole SQL at that format).
+    files: BTreeMap<String, (u32, String)>,
+    /// Group name to (rule version, its SQL), in creation order.
+    groups: Vec<(String, u32, String)>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+struct Numbers {
+    formats: BTreeMap<String, u32>,
+    rules: Vec<(String, u32)>,
+}
+
+/// The SQL an archive file of this build holds at its current format.
+fn current_file_sql(file: &ArchiveFile) -> String {
+    std::iter::once(file.base)
+        .chain(file.additions.iter().copied())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The current declarations, as a snapshot would record them.
+fn current() -> Snapshot {
+    Snapshot {
+        number: 0,
+        files: ARCHIVE_FILES
+            .iter()
+            .map(|file| {
+                (
+                    file.schema.name().to_owned(),
+                    (file.format(), current_file_sql(file)),
+                )
+            })
+            .collect(),
+        groups: GROUPS
+            .iter()
+            .map(|group| (group.name.to_owned(), group.rule, group.sql.to_owned()))
+            .collect(),
+    }
+}
+
+fn read_snapshot(dir: &Path) -> Snapshot {
+    let number = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.parse().ok())
+        .unwrap_or_else(|| panic!("{} is not a numbered snapshot", dir.display()));
+    let numbers: Numbers =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("numbers.json")).unwrap()).unwrap();
+    let files = numbers
+        .formats
+        .iter()
+        .map(|(name, format)| {
+            let sql =
+                std::fs::read_to_string(dir.join("archive").join(format!("{name}.sql"))).unwrap();
+            (name.clone(), (*format, sql))
+        })
+        .collect();
+    let groups = numbers
+        .rules
+        .iter()
+        .map(|(name, rule)| {
+            let sql =
+                std::fs::read_to_string(dir.join("index").join(format!("{name}.sql"))).unwrap();
+            (name.clone(), *rule, sql)
+        })
+        .collect();
+    Snapshot {
+        number,
+        files,
+        groups,
+    }
+}
+
+fn snapshots() -> Vec<Snapshot> {
+    let mut all: Vec<Snapshot> = std::fs::read_dir(snapshots_dir())
+        .unwrap()
+        .map(|entry| read_snapshot(&entry.unwrap().path()))
+        .collect();
+    all.sort_by_key(|snapshot| snapshot.number);
+    assert!(!all.is_empty(), "no schema snapshot is recorded");
+    all
+}
+
+fn archive_id() -> ArchiveId {
+    ArchiveId("0123456789abcdef0123456789abcdef".into())
+}
+
+/// How the tables of `schema` on `conn` differ from those of `fresh` on
+/// `other`, column by column: what a refusal names.
+fn columns_differ(conn: &Connection, schema: &str, other: &Connection, fresh: &str) -> String {
+    let tables = |conn: &Connection, schema: &str| -> BTreeMap<String, Vec<(String, String)>> {
+        let names: Vec<String> = conn
+            .prepare(&format!(
+                "SELECT name FROM \"{schema}\".sqlite_master WHERE type = 'table'
+                 AND name NOT LIKE 'sqlite~_%' ESCAPE '~'"
+            ))
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        names
+            .into_iter()
+            .map(|name| {
+                let columns = conn
+                    .prepare("SELECT name, type FROM pragma_table_info(?1, ?2)")
+                    .unwrap()
+                    .query_map([&name, &schema.to_owned()], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                (name, columns)
+            })
+            .collect()
+    };
+    let (stored, declared) = (tables(conn, schema), tables(other, fresh));
+    let mut out = Vec::new();
+    for (table, columns) in &declared {
+        let Some(had) = stored.get(table) else {
+            out.push(format!("table {table} is new"));
+            continue;
+        };
+        for (column, kind) in columns {
+            match had.iter().find(|(name, _)| name == column) {
+                None => out.push(format!("column {table}.{column} is new")),
+                Some((_, was)) if was != kind => out.push(format!(
+                    "column {table}.{column} changed from {was} to {kind}"
+                )),
+                Some(_) => {}
+            }
+        }
+        for (column, _) in had {
+            if !columns.iter().any(|(name, _)| name == column) {
+                out.push(format!("column {table}.{column} is gone"));
+            }
+        }
+    }
+    for table in stored.keys().filter(|table| !declared.contains_key(*table)) {
+        out.push(format!("table {table} is gone"));
+    }
+    out.join("; ")
+}
+
+/// Every row of every table of `schema`, as text.
+fn all_rows(conn: &Connection, schema: &str) -> BTreeMap<String, Vec<String>> {
+    let names: Vec<String> = conn
+        .prepare(&format!(
+            "SELECT name FROM \"{schema}\".sqlite_master WHERE type = 'table'
+             AND name NOT LIKE 'sqlite~_%' ESCAPE '~'"
+        ))
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    names
+        .into_iter()
+        .map(|table| {
+            let mut statement = conn
+                .prepare(&format!("SELECT * FROM \"{schema}\".\"{table}\""))
+                .unwrap();
+            let width = statement.column_count();
+            let mut rows: Vec<String> = statement
+                .query_map([], |row| {
+                    Ok((0..width)
+                        .map(|n| format!("{:?}", row.get_ref(n).unwrap()))
+                        .collect::<Vec<_>>()
+                        .join("|"))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            rows.sort();
+            (table, rows)
+        })
+        .collect()
+}
+
+/// An archive file written by the snapshot's SQL opens with this build,
+/// keeps its rows and equals a file this build creates. `Err` names what
+/// differs.
+fn archive_file_opens(
+    snapshot: &Snapshot,
+    file: &ArchiveFile,
+    dir: &Path,
+) -> std::result::Result<(), String> {
+    let name = file.schema.name();
+    let Some((format, sql)) = snapshot.files.get(name) else {
+        return Err(format!("{name}.db is not in snapshot {}", snapshot.number));
+    };
+    let path = dir.join(format!("{name}-{}.db", snapshot.number));
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute(
+        "ATTACH DATABASE ?1 AS ?2",
+        rusqlite::params![path.to_str().unwrap(), name],
+    )
+    .unwrap();
+    conn.execute_batch(&qualified(sql, name)).unwrap();
+    conn.pragma_update(Some(name), "application_id", FORMAT_ID)
+        .unwrap();
+    conn.pragma_update(Some(name), "user_version", format)
+        .unwrap();
+    conn.execute(
+        &format!(
+            "INSERT INTO {name}.meta(key, value) VALUES ('archive_id', ?1), ('commit_number', '3'),
+             ('snapshot-row', 'kept')"
+        ),
+        [&archive_id().0],
+    )
+    .unwrap();
+    let rows = all_rows(&conn, name);
+
+    let fresh_path = dir.join(format!("{name}-fresh.db"));
+    let created = fresh_path.exists();
+    let fresh = Connection::open_in_memory().unwrap();
+    fresh
+        .execute(
+            "ATTACH DATABASE ?1 AS ?2",
+            rusqlite::params![fresh_path.to_str().unwrap(), name],
+        )
+        .unwrap();
+    if !created {
+        archive_file::open(&fresh, file, None, &archive_id()).unwrap();
+    }
+
+    let opened = archive_file::open(&conn, file, Some(*format), &archive_id());
+    let explain = |what: String| {
+        let columns = columns_differ(&conn, name, &fresh, name);
+        let detail = if columns.is_empty() {
+            what
+        } else {
+            format!("{what} ({columns})")
+        };
+        format!(
+            "{name}.db of schema snapshot {} does not open with this build: {detail}. {}.",
+            snapshot.number,
+            what_to_do(&format!(
+                "After the first release an archive file changes only by an addition appended \
+                 to `{}.additions` in crates/store/src/schema.rs, never by editing its base or \
+                 an earlier addition",
+                name.to_uppercase()
+            ))
+        )
+    };
+    match opened {
+        Ok(now) if now == file.format() => {}
+        Ok(now) => return Err(explain(format!("it opened at format {now}"))),
+        Err(error) => return Err(explain(error.to_string())),
+    }
+    let stored = schema_rows(&conn, name).unwrap();
+    let declared = schema_rows(&fresh, name).unwrap();
+    if stored != declared {
+        return Err(explain(nearest_difference(&stored, &[declared])));
+    }
+    let mut after = all_rows(&conn, name);
+    for table in rows.keys() {
+        let kept = after.remove(table).unwrap_or_default();
+        if kept != rows[table] {
+            return Err(format!(
+                "{name}.db of schema snapshot {}: the rows of table {table} changed when it opened",
+                snapshot.number
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The groups that must be recomputed when going from `snapshot` to this
+/// build: those whose rule version moved, and those depending on them.
+fn moved_groups(snapshot: &Snapshot) -> BTreeSet<&'static str> {
+    let mut moved = BTreeSet::new();
+    for group in GROUPS {
+        let rule_moved = snapshot
+            .groups
+            .iter()
+            .find(|(name, _, _)| name == group.name)
+            .is_none_or(|(_, rule, _)| *rule != group.rule);
+        if rule_moved || group.depends_on.iter().any(|d| moved.contains(d)) {
+            moved.insert(group.name);
+        }
+    }
+    moved
+}
+
+/// An index created by the snapshot's group SQL opens with this build:
+/// exactly the groups whose rule version moved are recomputed, rows of the
+/// others stay, and the index then equals a fresh one. `Err` names what
+/// differs.
+fn index_opens(snapshot: &Snapshot) -> std::result::Result<(), String> {
+    let conn = Connection::open_in_memory().unwrap();
+    crate::sql_functions::register(&conn).unwrap();
+    let mut versions = BTreeMap::new();
+    for (name, rule, sql) in &snapshot.groups {
+        conn.execute_batch(sql).unwrap();
+        let recorded = Group {
+            name: Box::leak(name.clone().into_boxed_str()),
+            sql: Box::leak(sql.clone().into_boxed_str()),
+            rule: *rule,
+            depends_on: &[],
+        };
+        versions.insert(name.clone(), identity(&recorded));
+    }
+    conn.pragma_update(None, "application_id", FORMAT_ID)
+        .unwrap();
+    crate::meta_set(
+        &conn,
+        "group_versions",
+        serde_json::to_string(&versions).unwrap(),
+    )
+    .unwrap();
+    crate::meta_set(&conn, "snapshot-row", "kept").unwrap();
+    conn.execute(
+        "INSERT INTO input_key(pk, id) VALUES (1, 'snapshot-input')",
+        [],
+    )
+    .unwrap();
+
+    let fresh = Connection::open_in_memory().unwrap();
+    crate::sql_functions::register(&fresh).unwrap();
+    for group in GROUPS {
+        fresh.execute_batch(group.sql).unwrap();
+    }
+
+    let moved = moved_groups(snapshot);
+    let base_moved = moved.contains(GROUPS[0].name);
+    // Read before the check recreates any group.
+    let columns = columns_differ(&conn, "main", &fresh, "main");
+    let named = |group: &str| {
+        format!(
+            "index group `{group}` of schema snapshot {} changed without a new rule version or an \
+             in-place step{}. {}.",
+            snapshot.number,
+            if columns.is_empty() {
+                String::new()
+            } else {
+                format!(" ({columns})")
+            },
+            what_to_do(
+                "After the first release, raise its rule version in \
+                 crates/store/src/schema/groups.rs (its rows are then recomputed) or add a step \
+                 to crates/store/src/schema/steps.rs"
+            )
+        )
+    };
+    let check = check_groups(&conn).map_err(|error| error.to_string())?;
+    match check {
+        GroupCheck::BaseChanged if base_moved => return Ok(()),
+        GroupCheck::BaseChanged => return Err(named(GROUPS[0].name)),
+        GroupCheck::Current => {
+            if let Some(group) = moved.first() {
+                return Err(format!(
+                    "index group `{group}` of schema snapshot {} has another rule version but was \
+                     not recomputed",
+                    snapshot.number
+                ));
+            }
+        }
+        GroupCheck::Recompute(recomputed) => {
+            if let Some(group) = recomputed.iter().find(|group| !moved.contains(*group)) {
+                return Err(named(group));
+            }
+            if let Some(group) = moved.iter().find(|group| !recomputed.contains(group)) {
+                return Err(format!(
+                    "index group `{group}` of schema snapshot {} has another rule version but was \
+                     not recomputed",
+                    snapshot.number
+                ));
+            }
+        }
+    }
+    let stored = schema_rows(&conn, "main").unwrap();
+    let declared = schema_rows(&fresh, "main").unwrap();
+    if stored != declared {
+        return Err(format!(
+            "the index of schema snapshot {} differs from a fresh one after opening: {}",
+            snapshot.number,
+            nearest_difference(&stored, &[declared])
+        ));
+    }
+    let kept = crate::meta_get(&conn, "snapshot-row").unwrap();
+    let input: i64 = conn
+        .query_row("SELECT count(*) FROM input_key", [], |r| r.get(0))
+        .unwrap();
+    if kept.as_deref() != Some("kept") || input != 1 {
+        return Err(format!(
+            "the index of schema snapshot {} lost rows of its base group when it opened",
+            snapshot.number
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn every_recorded_schema_snapshot_opens_with_this_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut failures = Vec::new();
+    for snapshot in snapshots() {
+        for file in ARCHIVE_FILES {
+            if let Err(failure) = archive_file_opens(&snapshot, file, dir.path()) {
+                failures.push(failure);
+            }
+        }
+        if let Err(failure) = index_opens(&snapshot) {
+            failures.push(failure);
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The numbers and SQL of `snapshot`, comparable with another's.
+fn recorded(snapshot: &Snapshot) -> (Numbers, Vec<String>) {
+    (
+        Numbers {
+            formats: snapshot
+                .files
+                .iter()
+                .map(|(name, (format, _))| (name.clone(), *format))
+                .collect(),
+            rules: snapshot
+                .groups
+                .iter()
+                .map(|(name, rule, _)| (name.clone(), *rule))
+                .collect(),
+        },
+        snapshot
+            .files
+            .values()
+            .map(|(_, sql)| sql.clone())
+            .chain(snapshot.groups.iter().map(|(_, _, sql)| sql.clone()))
+            .collect(),
+    )
+}
+
+#[test]
+fn the_newest_snapshot_is_the_current_schema() {
+    let mut all = snapshots();
+    assert!(
+        FIRST_RELEASE_LANDED || all.len() == 1,
+        "before the first release only snapshot 1 is recorded"
+    );
+    let newest = all.pop().unwrap();
+    assert!(
+        recorded(&newest) == recorded(&current()),
+        "the schema files differ from schema snapshot {}. {} (docs/archive.md, \
+         \"How the stored layout changes\").",
+        newest.number,
+        what_to_do(
+            "After the first release, make the change an addition, a raised rule version or a step"
+        )
+    );
+}
+
+/// Writes the current declarations as a snapshot: before the first release
+/// over snapshot 1, in place (removing the files of archive files or groups
+/// that no longer exist); after it as the next numbered snapshot, when they
+/// differ from the newest one. Run on demand (`--ignored`), never by the
+/// ordinary suite.
+#[test]
+#[ignore = "writes a schema snapshot; run on demand"]
+fn record_the_schema_snapshot() {
+    let now = current();
+    let existing: Vec<Snapshot> = if snapshots_dir().exists() {
+        snapshots()
+    } else {
+        Vec::new()
+    };
+    if existing
+        .last()
+        .is_some_and(|newest| recorded(newest) == recorded(&now))
+    {
+        println!("the newest schema snapshot already is the current schema");
+        return;
+    }
+    let number = if FIRST_RELEASE_LANDED {
+        existing.last().map_or(1, |newest| newest.number + 1)
+    } else {
+        assert!(
+            existing.len() <= 1,
+            "before the first release there is only snapshot 1"
+        );
+        1
+    };
+    let dir = snapshots_dir().join(number.to_string());
+    let write = |part: &str, names: Vec<(&String, &String)>| {
+        let part = dir.join(part);
+        std::fs::create_dir_all(&part).unwrap();
+        let keep: BTreeSet<String> = names
+            .iter()
+            .map(|(name, _)| format!("{name}.sql"))
+            .collect();
+        for entry in std::fs::read_dir(&part).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !keep.contains(&name) {
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+        for (name, sql) in names {
+            std::fs::write(part.join(format!("{name}.sql")), sql).unwrap();
+        }
+    };
+    write(
+        "archive",
+        now.files
+            .iter()
+            .map(|(name, (_, sql))| (name, sql))
+            .collect(),
+    );
+    write(
+        "index",
+        now.groups
+            .iter()
+            .map(|(name, _, sql)| (name, sql))
+            .collect(),
+    );
+    let (numbers, _) = recorded(&now);
+    std::fs::write(
+        dir.join("numbers.json"),
+        serde_json::to_string_pretty(&numbers).unwrap() + "\n",
+    )
+    .unwrap();
+    println!("recorded schema snapshot {number} in {}", dir.display());
+}

@@ -1,18 +1,10 @@
 //! A chain's state in the index, what the archive says of it, and the one
-//! answer to whether it is due and how it is shown. The index stores the
+//! answer to whether it is pending and how it is shown. The index stores the
 //! state (`parse_state`); the facts are read from the archive and never
 //! copied into the index, so no reader judges a chain from a second copy.
 
 use crate::{ChainFailure, ChainFailureKind, Json};
 use serde::{Deserialize, Serialize};
-
-/// One chain of one input, as the archive names it: the input's ID and the
-/// number of the revision that started the chain.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct ChainKey {
-    pub input: String,
-    pub chain: i64,
-}
 
 /// What a parser carries from its last complete record to the next one,
 /// stored with the chain's state at the byte it stands after. `None` is a
@@ -140,7 +132,7 @@ pub struct ChainFacts {
 
 /// What a chain needs, from its state and the archive's facts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Due {
+pub enum ParseNeed {
     No,
     /// Parse on from the stored state at `from`.
     Extend {
@@ -152,38 +144,38 @@ pub enum Due {
     Remove,
 }
 
-/// The one answer to whether a chain is due. A chain is read when its
+/// The one answer to whether a chain is pending. A chain is read when its
 /// stored length or its parser's version differs from what its state
 /// names, and for no other cause; a repeated chain has no parse.
-pub fn due(state: &ChainState, facts: &ChainFacts) -> Due {
+pub fn parse_need(state: &ChainState, facts: &ChainFacts) -> ParseNeed {
     if facts.repeated_by.is_some() {
         return match state {
-            ChainState::Unparsed => Due::No,
-            _ => Due::Remove,
+            ChainState::Unparsed => ParseNeed::No,
+            _ => ParseNeed::Remove,
         };
     }
     let Some(parser) = facts.parser.as_deref() else {
-        return Due::No;
+        return ParseNeed::No;
     };
     match state {
-        ChainState::Unparsed if facts.stored == 0 => Due::No,
-        ChainState::Unparsed => Due::Whole,
+        ChainState::Unparsed if facts.stored == 0 => ParseNeed::No,
+        ChainState::Unparsed => ParseNeed::Whole,
         ChainState::Parsed { version, .. } | ChainState::Failed { version, .. }
             if version != parser =>
         {
-            Due::Whole
+            ParseNeed::Whole
         }
         ChainState::Parsed { seen_to, .. } | ChainState::Failed { seen_to, .. }
             if *seen_to == facts.stored =>
         {
-            Due::No
+            ParseNeed::No
         }
         ChainState::Parsed {
             parsed_to,
             resume: Some(_),
             ..
-        } if *parsed_to <= facts.stored => Due::Extend { from: *parsed_to },
-        _ => Due::Whole,
+        } if *parsed_to <= facts.stored => ParseNeed::Extend { from: *parsed_to },
+        _ => ParseNeed::Whole,
     }
 }
 
@@ -247,7 +239,7 @@ pub fn status(state: &ChainState, facts: &ChainFacts) -> ChainStatus {
     if facts.parser.is_none() {
         return ChainStatus::NoParser;
     }
-    if due(state, facts) != Due::No {
+    if parse_need(state, facts) != ParseNeed::No {
         return ChainStatus::Parsing;
     }
     match state {

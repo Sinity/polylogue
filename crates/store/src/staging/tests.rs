@@ -16,7 +16,7 @@ fn writer_never_decodes_staged_input() {
     let (new_blob, file) = archive.prepare_blob(bytes).unwrap();
     let mut file = file.expect("a new blob has a staged file");
     let undecodable = vec![0xa5u8; usize::try_from(file.descriptor.stored_len).unwrap()];
-    std::fs::write(file.staged_path(), &undecodable).unwrap();
+    file.replace_encoding(&undecodable);
     file.descriptor.encoded_hash = hashed_blobs::Hash::of(&undecodable);
     let batch = Batch {
         input: InputKey {
@@ -51,7 +51,10 @@ fn writer_never_decodes_staged_input() {
         }])
         .unwrap();
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0].as_ref().unwrap().length, bytes.len() as u64);
+    assert_eq!(
+        results[0].as_ref().unwrap().stored.length,
+        bytes.len() as u64
+    );
     let read = archive
         .blobs()
         .unwrap()

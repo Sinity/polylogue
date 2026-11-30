@@ -6,7 +6,7 @@ use super::*;
 pub(crate) struct PreparedRows {
     pub(crate) messages: Vec<PreparedMessage>,
     pub(in crate::writer) documents: Vec<PreparedDocument>,
-    pub(in crate::writer) fragments: crate::fragment::PreparedFragments,
+    pub(in crate::writer) fragments: crate::writer::fragment::PreparedFragments,
     pub(in crate::writer) texts: crate::text_rows::PreparedTexts,
     pub(in crate::writer) events: Vec<crate::encoding::PreparedEvent>,
     /// The groups holding the messages' and events' content.
@@ -55,7 +55,7 @@ impl PreparedRows {
     pub(in crate::writer) fn validate(&self, output: &Output) -> Result<()> {
         self.fragments.validate(output)?;
         if !self.released {
-            return Err(StoreError::Invalid("reading rows were not prepared".into()));
+            return Err(StoreError::Invalid("parse rows were not prepared".into()));
         }
         for (&index, block_selection) in &output.block_selections {
             let row = output
@@ -93,7 +93,7 @@ impl PreparedRows {
                 source.input.is_empty() || source.chain < 1 || source.parse_version.is_empty()
             }) {
                 return Err(StoreError::Invalid(
-                    "copied-prefix member names no source reading".into(),
+                    "copied-prefix member names no source parse".into(),
                 ));
             }
         }
@@ -209,7 +209,8 @@ impl ParsePart {
         let Ok(content) = content.finish() else {
             return;
         };
-        let Ok(fragments) = crate::fragment::PreparedFragments::prepare(&self.output) else {
+        let Ok(fragments) = crate::writer::fragment::PreparedFragments::prepare(&self.output)
+        else {
             return;
         };
         let Ok(texts) = crate::text_rows::PreparedTexts::pack(
@@ -272,6 +273,27 @@ impl ParsePart {
     }
 }
 impl ParsePart {
+    /// Takes the next part of a chain parsed whole into a sink (a
+    /// replacement or a rebuild worker): its values are complete and its
+    /// decoded bytes already stored; the chain's first part replaces the
+    /// earlier parse. Packs its rows.
+    pub(crate) fn start_chain_part(&mut self, first: bool) -> Result<()> {
+        if self.prepared != PreparedRows::default() {
+            return Err(StoreError::Invalid(
+                "a chain parse needs complete parsed values".into(),
+            ));
+        }
+        if !self.output.blobs.is_empty() {
+            return Err(StoreError::Invalid(
+                "decoded bytes must be stored before their chain parse".into(),
+            ));
+        }
+        self.counts.check()?;
+        self.reset = first;
+        self.prepare();
+        Ok(())
+    }
+
     pub(in crate::writer) fn message_position(&self, index: usize) -> Result<Option<i64>> {
         let order =
             match self.output.message_order.get(&index) {
@@ -345,7 +367,7 @@ impl ParsePart {
         Ok(())
     }
 
-    /// Event identities are derived once from the complete reading. Portable
+    /// Event identities are derived once from the complete parse. Portable
     /// imports keep the IDs they were given.
     pub fn event_identities(&self, input: &str, chain: i64) -> Result<Vec<String>> {
         self.prepared.validate(&self.output)?;
@@ -376,13 +398,7 @@ impl ParsePart {
                 if let Some(identity) = self.output.imported_events.get(&index) {
                     return Ok(identity.id.clone());
                 }
-                super::super::readings::event_id(
-                    input,
-                    chain,
-                    event,
-                    &packed.content_id,
-                    occurrence,
-                )
+                super::super::parses::event_id(input, chain, event, &packed.content_id, occurrence)
             })
             .collect()
     }

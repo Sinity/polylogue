@@ -6,8 +6,8 @@
 //! beside it, the search index and the record are compared with a delivery
 //! of the files whole.
 
-use polylogue_testkit::activity::{Part, ToolResult};
-use polylogue_testkit::schedule::{Schedule, Step, WHOLE_FILES, store_pass};
+use polylogue_testkit::activity::{ActivityPart, ToolResult};
+use polylogue_testkit::schedule::{Schedule, ScheduleStep, WHOLE_FILES, store_pass};
 use polylogue_testkit::{Activity, ClaudeHome, Transcript, View, delete_index};
 
 use super::generate::{activity, delivered_activity};
@@ -28,8 +28,8 @@ fn a_copied_record_is_stored_once() {
         Some("a1"),
         at + 1_000,
         vec![
-            Part::text("running them"),
-            Part::call("toolu_1", "cargo test"),
+            ActivityPart::text("running them"),
+            ActivityPart::call("toolu_1", "cargo test"),
         ],
     );
     parent.results(
@@ -38,7 +38,12 @@ fn a_copied_record_is_stored_once() {
         at + 2_000,
         vec![ToolResult::error("toolu_1", "one test fails")],
     );
-    parent.response("a4", Some("a3"), at + 3_000, vec![Part::text("fixed")]);
+    parent.response(
+        "a4",
+        Some("a3"),
+        at + 3_000,
+        vec![ActivityPart::text("fixed")],
+    );
     let mut first = Transcript::resuming(
         "5e551000-0000-4000-8000-000000000002",
         "/home/op/morrow",
@@ -107,7 +112,12 @@ fn a_first_line_written_in_three_pieces_is_stored() {
     let at = 1_772_359_200_000;
     let mut session = Transcript::new("5e551000-0000-4000-8000-000000000001", "/home/op/morrow");
     session.prompt("a1", None, at, "parse the dates");
-    session.response("a2", Some("a1"), at + 1_000, vec![Part::text("done")]);
+    session.response(
+        "a2",
+        Some("a1"),
+        at + 1_000,
+        vec![ActivityPart::text("done")],
+    );
     let activity = Activity {
         sessions: vec![session],
     };
@@ -116,12 +126,12 @@ fn a_first_line_written_in_three_pieces_is_stored() {
     let schedule = Schedule {
         chunk: WHOLE_FILES,
         steps: vec![
-            Step::Write { file: 0, end: 10 },
-            Step::Store,
-            Step::Write { file: 0, end: 20 },
-            Step::Store,
-            Step::Write { file: 0, end },
-            Step::Store,
+            ScheduleStep::Write { file: 0, end: 10 },
+            ScheduleStep::Store,
+            ScheduleStep::Write { file: 0, end: 20 },
+            ScheduleStep::Store,
+            ScheduleStep::Write { file: 0, end },
+            ScheduleStep::Store,
         ],
     };
     let home = ClaudeHome::new();

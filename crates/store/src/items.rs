@@ -1,7 +1,7 @@
 //! Reading transcript lines (`transcript_line`, `transcript_call`), which the
 //! session summary writes ([`crate::summary::lines`]): a session's lines in
 //! a range either way, their counts before a place, the lines of one kind,
-//! and a call's lines. A read of a session whose summary is due asks the
+//! and a call's lines. A read of a session whose summary is pending asks the
 //! summary worker for that session first and waits for it, so a read made
 //! right after a commit shows what the commit wrote.
 use crate::ConnExt as _;
@@ -26,7 +26,7 @@ pub struct StoredItems {
     pub entries: Vec<IndexEntry>,
 }
 
-/// What a session reading needs of a session before reading its lines.
+/// What a session parse needs of a session before reading its lines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemState {
     pub session_pk: i64,
@@ -45,7 +45,7 @@ pub struct StoredEntry {
     pub entry: IndexEntry,
 }
 
-/// The kinds of line a reading finds through their own index.
+/// The kinds of line a parse finds through their own index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItemLookup {
     Prompt,
@@ -54,7 +54,7 @@ pub enum ItemLookup {
 }
 
 /// Lines decoded by transcript reads in this process: what a test counts
-/// to show a reading reads only near its page.
+/// to show a parse reads only near its page.
 #[cfg(any(test, feature = "fixture"))]
 static ENTRIES_DECODED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -121,7 +121,7 @@ pub(crate) fn read_entries(
          WHERE i.session_pk = ?1 AND i.position >= ?2 AND i.position < ?3 ORDER BY i.position{order}"
     ))?;
     let mut rows = statement.query(params![session_pk, range.start, range.end])?;
-    let mut run = Run::new(conn, session_pk);
+    let mut run = ItemRun::new(conn, session_pk);
     while run.rows.len() < limit
         && let Some(row) = rows.next()?
     {
@@ -160,7 +160,7 @@ struct KeptRow {
 /// first row: the nearest unit start at or before it in the run, or, for
 /// the entries before the run's first unit start, the one the index holds
 /// before the run.
-struct Run<'c> {
+struct ItemRun<'c> {
     conn: &'c Connection,
     session_pk: i64,
     /// Every unit start the run passed, by place: a message's first row,
@@ -169,7 +169,7 @@ struct Run<'c> {
     rows: Vec<KeptRow>,
 }
 
-impl<'c> Run<'c> {
+impl<'c> ItemRun<'c> {
     fn new(conn: &'c Connection, session_pk: i64) -> Self {
         Self {
             conn,
@@ -445,12 +445,12 @@ impl Reader<'_> {
         let table = table.name();
         let conn = self.conn()?;
         // input pk, input ID, then the record's chain, start and end.
-        type Located = (i64, String, Option<i64>, Option<i64>, Option<i64>);
-        let found: Option<Located> = conn
+        type LocatedRow = (i64, String, Option<i64>, Option<i64>, Option<i64>);
+        let found: Option<LocatedRow> = conn
             .query_row(
                 &format!(
-                    "SELECT x.input_pk, i.id, x.source_chain, x.source_start, x.source_end
-                     FROM {table} x JOIN input_ref i ON i.pk = x.input_pk WHERE x.id = ?1"
+                    "SELECT x.input_pk, i.id, x.source_chain, x.source_start, x.source_start + x.source_length
+                     FROM {table} x JOIN input_key i ON i.pk = x.input_pk WHERE x.id = ?1"
                 ),
                 [id],
                 |row| <(_, _, _, _, _)>::try_from(row),
@@ -466,7 +466,7 @@ impl Reader<'_> {
                         SELECT source_start AS s FROM message_parse WHERE input_pk = ?1 AND chain = ?2 AND source_start > ?3
                         UNION ALL
                         SELECT source_start FROM event WHERE input_pk = ?1 AND source_chain = ?2 AND source_start > ?3)),
-                    (SELECT parsed_to FROM parse_state WHERE input_pk = ?1 AND chain = ?2),
+                    (SELECT parsed_length FROM parse_state WHERE input_pk = ?1 AND chain = ?2),
                     ?3)", params![input_pk, chain, start])?,
         };
         let (Ok(start), Ok(end)) = (u64::try_from(start), u64::try_from(end)) else {
@@ -493,15 +493,20 @@ impl Reader<'_> {
     }
 
     /// A session's lines, or `None` when the session is not stored. One
-    /// range scan, after the session's summary when it is due.
+    /// range scan, after the session's summary when it is pending. A stored
+    /// session with no lines (none summarized, or its last line moved to
+    /// another session) reads as empty.
     pub fn item_index(&self, id: &SessionId) -> Result<Option<StoredItems>> {
         let Some(pk) = self.summarized(id)? else {
             return Ok(None);
         };
         let Some(state) = crate::summary::lines::state(self.conn()?, pk)? else {
-            return Err(StoreError::stored_data(format!(
-                "session {id} has no transcript lines"
-            )));
+            return Ok(Some(StoredItems {
+                session_pk: pk,
+                append_seq: 0,
+                rewrite_version: 0,
+                entries: Vec::new(),
+            }));
         };
         let versions = ItemVersions::of(&state)?;
         Ok(Some(StoredItems {
@@ -512,17 +517,23 @@ impl Reader<'_> {
         }))
     }
 
-    /// What a session reading needs of a session before reading any of its
+    /// What a session parse needs of a session before reading any of its
     /// lines, or `None` when the session is not stored: read after the
-    /// session's summary when it is due.
+    /// session's summary when it is pending.
     pub fn item_state(&self, id: &SessionId) -> Result<Option<ItemState>> {
         let Some(pk) = self.summarized(id)? else {
             return Ok(None);
         };
         let Some(state) = crate::summary::lines::state(self.conn()?, pk)? else {
-            return Err(StoreError::stored_data(format!(
-                "session {id} has no transcript lines"
-            )));
+            return Ok(Some(ItemState {
+                session_pk: pk,
+                versions: ItemVersions {
+                    append_seq: 0,
+                    rewrite_version: 0,
+                },
+                entries: 0,
+                counts: ItemCounts::default(),
+            }));
         };
         Ok(Some(ItemState {
             session_pk: pk,
@@ -532,21 +543,22 @@ impl Reader<'_> {
         }))
     }
 
-    /// Waits for the summary of a session that is due: the summary worker
+    /// Waits for the summary of a session that is pending: the summary worker
     /// of this process is asked for it, this reader's read ends, and the
     /// next access starts a read that sees what the summary wrote. Without
-    /// a worker (no writer in this process, or a build in progress), the
-    /// lines are read as stored. The wait ends with the reader's limit.
+    /// a worker (no writer in this process), the lines are read as stored. The wait ends with the reader's limit.
     fn summarized(&self, session: &SessionId) -> Result<Option<i64>> {
         while self.restarts() < SUMMARY_WAITS {
             let Some(crate::row::SessionPk(session_pk)) = self.session_pk(session)? else {
                 return Ok(None);
             };
-            let due: bool = self
+            let pending: bool = self
                 .conn()?
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM summary_due WHERE session_pk = ?1)")?
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM summary_pending WHERE session_pk = ?1)",
+                )?
                 .query_row([session_pk], |row| row.get(0))?;
-            if !due {
+            if !pending {
                 return Ok(Some(session_pk));
             }
             let Some(answer) = self.archive().summaries.ask(session.clone()) else {
@@ -700,7 +712,7 @@ impl Reader<'_> {
     }
 
     /// The first (or with `forward` false, the last) entry in `range` of
-    /// one kind a reading looks up: a person's prompt, a compaction or a
+    /// one kind a parse looks up: a person's prompt, a compaction or a
     /// microcompaction.
     pub fn item_find(
         &self,
@@ -725,7 +737,7 @@ impl Reader<'_> {
         found.map(counter).transpose()
     }
 
-    /// Every entry in `range` of one kind a reading looks up, in order.
+    /// Every entry in `range` of one kind a parse looks up, in order.
     pub fn item_find_all(
         &self,
         session_pk: i64,
@@ -768,7 +780,7 @@ impl Reader<'_> {
             let row = rows.next()?.ok_or_else(|| {
                 StoreError::stored_data(format!("transcript call line {seq} is not stored"))
             })?;
-            let mut run = Run::new(conn, session_pk);
+            let mut run = ItemRun::new(conn, session_pk);
             run.visit(row, &|_| true)?;
             drop(rows);
             out.extend(run.finish()?);

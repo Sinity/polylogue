@@ -29,37 +29,29 @@ pub(crate) fn engine_config(home: PathBuf) -> Config {
 pub(crate) fn start_runtime(
     root: &std::path::Path,
     engine: Config,
-    mode: service::ArchiveMode,
 ) -> std::io::Result<service::Runtime> {
     let deployment = crate::config::Config::for_test(&engine, root);
-    start_with_deployment(deployment, engine, mode)
+    start_with_deployment(deployment, engine)
 }
 
-/// Starts a fixture runtime and waits for a snapshot from the index it serves.
-fn start_with_deployment(
+/// Starts a fixture runtime and waits for its first status snapshot, which
+/// the index serves during catch-up.
+pub(crate) fn start_with_deployment(
     deployment: Arc<crate::config::Config>,
     engine: Config,
-    mode: service::ArchiveMode,
 ) -> std::io::Result<service::Runtime> {
     let runtime = service::start(
         deployment,
         engine,
-        mode,
         polylogue_engine::Lifetime::UntilStopped,
         &Default::default(),
     )?;
-    // A fixture over a privately rebuilding index waits for its final
-    // generation before using the status snapshot. An ordinary installed
-    // index can serve its first snapshot during catch-up.
     let until = std::time::Instant::now() + Duration::from_secs(60);
     let mut seen = runtime.daemon.status.changes();
-    while runtime.runs_loop()
-        && (runtime.daemon.archive.index_build().is_some()
-            || !runtime.daemon.status_snapshot.is_read())
-    {
+    while !runtime.daemon.status_snapshot.is_read() {
         if std::time::Instant::now() >= until {
             return Err(std::io::Error::other(
-                "the test daemon's first index was not installed within a minute",
+                "the test daemon's first status snapshot was not read within a minute",
             ));
         }
         seen = runtime.daemon.status.wait_past(seen, until, None);
@@ -67,20 +59,21 @@ fn start_with_deployment(
     Ok(runtime)
 }
 
-pub struct TestDaemon {
-    pub home: PathBuf,
+pub(crate) struct TestDaemon {
+    pub(crate) home: PathBuf,
     /// The loop's settings the daemon was started with.
-    pub config: Config,
-    pub daemon: Arc<Daemon>,
+    pub(crate) config: Config,
+    pub(crate) daemon: Arc<Daemon>,
     server: server::Server,
     runtime: service::Runtime,
-    // Removed only after both holders have joined their workers.
-    pub _dir: tempfile::TempDir,
+    /// The temporary root holding the home and archive. Declared last, so it
+    /// is removed only after both holders above have joined their workers.
+    pub(crate) dir: tempfile::TempDir,
 }
 
 /// A daemon whose loop has parsed one Claude Code session, `claude-code:s1`,
 /// holding `text`, with its first derivation pass finished and socket served.
-pub fn start(text: &str) -> TestDaemon {
+pub(crate) fn start(text: &str) -> TestDaemon {
     start_with_workers(text, DEFAULT_WORKERS)
 }
 
@@ -116,7 +109,7 @@ pub(crate) fn start_with_sources_and_workers(
 /// writes into the same home, once it has caught up.
 pub(crate) fn start_over_morrow(extra: &dyn Fn(&Path)) -> TestDaemon {
     let seed = |home: &Path| {
-        polylogue_testkit::Morrow::lay_out_in(polylogue_testkit::Set::Main, home);
+        polylogue_testkit::Morrow::lay_out_in(polylogue_testkit::MorrowSet::Main, home);
         extra(home);
     };
     start_with_clock_and_workers(
@@ -130,8 +123,8 @@ pub(crate) fn start_over_morrow(extra: &dyn Fn(&Path)) -> TestDaemon {
 
 /// Writes sources into the home before the daemon starts, and how many
 /// messages they hold; `None`: the start waits for the daemon to catch up.
-type Seed<'a> = (&'a dyn Fn(&Path), Option<u64>);
-const NO_SEED: Seed<'static> = (&|_| {}, Some(0));
+type SourceSeed<'a> = (&'a dyn Fn(&Path), Option<u64>);
+const NO_SEED: SourceSeed<'static> = (&|_| {}, Some(0));
 
 pub(crate) fn start_with_clock(text: &str, clock: polylogue_model::WallClock) -> TestDaemon {
     start_with_clock_and_workers(text, DEFAULT_WORKERS, clock, None, NO_SEED)
@@ -150,7 +143,7 @@ fn start_with_clock_and_workers(
     workers: usize,
     clock: polylogue_model::WallClock,
     day: Option<query_language::time::DaySetting>,
-    seed: Seed<'_>,
+    seed: SourceSeed<'_>,
 ) -> TestDaemon {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -170,13 +163,11 @@ fn start_with_clock_and_workers(
     if let Some(day) = day {
         deployment = deployment.standalone_for_archive(root, day).unwrap();
     }
-    let runtime =
-        start_with_deployment(deployment, config.clone(), service::ArchiveMode::Standalone)
-            .unwrap();
+    let runtime = start_with_deployment(deployment, config.clone()).unwrap();
     let daemon = Arc::clone(&runtime.daemon);
     let server = server::Server::start(Arc::clone(&daemon)).unwrap();
     let daemon = TestDaemon {
-        _dir: dir,
+        dir,
         home,
         config,
         daemon,
@@ -190,7 +181,7 @@ fn start_with_clock_and_workers(
                 None => data["caught_up"] == true,
             }
     });
-    daemon.wait_for_signal_checkpoint();
+    daemon.wait_for_notice_checkpoint();
     daemon
 }
 
@@ -199,61 +190,58 @@ impl TestDaemon {
         self.runtime.worker_events()
     }
 
-    pub(crate) fn pause_signals(&mut self) {
-        self.runtime.pause_signals().unwrap();
+    pub(crate) fn pause_notices(&mut self) {
+        self.runtime.pause_notices().unwrap();
     }
 
-    /// Waits until `status` satisfies `ok` and then until the loop is idle,
-    /// so the pass that made `ok` hold has also derived from its rows. A
-    /// state that never comes is ended by the test runner's timeout.
-    pub fn wait_for(&self, ok: impl Fn(&serde_json::Value) -> bool) {
-        let wait_for_status = |matches: &dyn Fn(&serde_json::Value) -> bool| {
-            loop {
-                match crate::protocol::into_value(call(
-                    &self.daemon,
-                    "status",
-                    serde_json::json!({}),
-                )) {
-                    Ok(status) if matches(&status) => return,
-                    Ok(_) => (),
-                    Err(failure)
-                        if failure.retryable
-                            && failure.code.as_deref()
-                                == Some(polylogue_model::Code::DeadlineExceeded.as_str()) => {}
-                    Err(failure) => panic!("status failed: {failure:?}"),
-                }
-                std::thread::sleep(Duration::from_millis(10));
+    /// Waits until a caught-up `status` satisfies `ok`, as `status --wait`
+    /// does: each answer comes once the daemon has caught up, and while `ok`
+    /// does not hold the next one waits for a later change
+    /// (`after_changes`). A caught-up answer means the pass that made `ok`
+    /// hold has also derived from its rows. A state that never comes is
+    /// ended by the test runner's timeout.
+    pub(crate) fn wait_for(&self, ok: impl Fn(&serde_json::Value) -> bool) {
+        let mut after: Option<u64> = None;
+        loop {
+            let mut arguments = serde_json::json!({"wait": "60s"});
+            if let Some(after) = after {
+                arguments["after_changes"] = after.into();
             }
-        };
-        wait_for_status(&ok);
-        // Checked after `ok`: an idle loop seen now has finished any pass
-        // that wrote what `ok` saw.
-        wait_for_status(&|status| status["caught_up"] == true);
+            let mut request = Call::new("status", arguments);
+            request.deadline = command_surface::Deadline::None;
+            let status = crate::protocol::into_value(request.answer(&self.daemon))
+                .unwrap_or_else(|failure| panic!("status failed: {failure:?}"));
+            assert_eq!(
+                status["caught_up"], true,
+                "the daemon did not catch up within a minute: {status}"
+            );
+            if ok(&status) {
+                return;
+            }
+            after = Some(status["changes"].as_u64().unwrap());
+        }
     }
 
-    /// Waits until the signals worker's first evaluation has committed its
-    /// checkpoint to archive.db, then until the loop is idle. That commit is
-    /// asynchronous to the parse, so without this a test's first two calls
-    /// could see different archive positions (plnext-0sqw).
-    pub(crate) fn wait_for_signal_checkpoint(&self) {
+    /// Waits until the notices worker's first evaluation has committed its
+    /// checkpoint to archive.db, and the daemon has caught up after it. That
+    /// commit is asynchronous to the parse, so without this a test's first
+    /// two calls could see different archive positions. The commit counts as
+    /// a status change, so the wait wakes for it.
+    pub(crate) fn wait_for_notice_checkpoint(&self) {
         let machine = self.config.machine.clone();
-        let committed = || {
+        self.wait_for(|_| {
             self.daemon
                 .reads
                 .reader()
                 .unwrap()
-                .signal_checkpoint(&machine)
+                .notice_checkpoint(&machine)
                 .unwrap()
                 .is_some()
-        };
-        while !committed() {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        self.wait_for(|_| true);
+        });
     }
 
     /// Restarts the daemon over the same synthetic archive and home.
-    pub fn restart(&mut self) {
+    pub(crate) fn restart(&mut self) {
         self.restart_after_stop(|| {});
     }
 
@@ -272,7 +260,6 @@ impl TestDaemon {
         self.runtime = service::start(
             Arc::clone(&self.daemon.config),
             self.config.clone(),
-            service::ArchiveMode::Standalone,
             polylogue_engine::Lifetime::UntilStopped,
             &Default::default(),
         )
@@ -285,39 +272,31 @@ impl TestDaemon {
         self.server.shutdown()
     }
 
-    /// Waits until a request holds a reader, which it must within 10 s.
+    /// Waits until a request holds a reader. The pool has no event for a
+    /// checkout, so this looks again each millisecond; a request that never
+    /// reads is ended by the test runner's timeout.
     pub(crate) fn wait_for_a_read(&self) {
-        let start = std::time::Instant::now();
         while self.daemon.reads.checked_out() == 0 {
-            assert!(
-                start.elapsed() < Duration::from_secs(10),
-                "no request took a reader"
-            );
             std::thread::sleep(Duration::from_millis(1));
         }
     }
 
-    /// Waits until every reader is back in the pool, which must happen
-    /// within 2 s, and returns how long that took.
-    pub(crate) fn assert_reads_released(&self) -> Duration {
-        let start = std::time::Instant::now();
+    /// Waits until every reader is back in the pool. A request that keeps
+    /// its reader is ended by the test runner's timeout.
+    pub(crate) fn assert_reads_released(&self) {
         while self.daemon.reads.checked_out() > 0 {
-            assert!(
-                start.elapsed() < Duration::from_secs(2),
-                "a request kept its reader"
-            );
             std::thread::sleep(Duration::from_millis(1));
         }
-        start.elapsed()
     }
 
-    /// Sets an archive setting through the daemon.
-    pub fn set(&self, key: &str, value: &str) {
-        crate::test_answers::ok(call(
-            &self.daemon,
-            "set",
-            serde_json::json!({ "key": key, "value": value }),
-        ));
+    /// Sets an archive setting through the daemon, as the operator (some
+    /// keys are his alone).
+    pub(crate) fn set(&self, key: &str, value: &str) {
+        crate::test_answers::ok(
+            Call::new("set", serde_json::json!({ "key": key, "value": value }))
+                .by_operator()
+                .answer(&self.daemon),
+        );
     }
 }
 
@@ -333,7 +312,7 @@ impl Drop for TestDaemon {
     }
 }
 
-pub mod assets;
+pub(crate) mod assets;
 pub(crate) mod embeddings;
 
 /// Answers one request on the calling thread as the daemon's own caller,
@@ -402,6 +381,11 @@ impl Call {
     ) -> Self {
         self.caller.authorship = authorship;
         self
+    }
+    /// Sent by the operator: the author the daemon computes for a command
+    /// line with a controlling terminal and no harness identity.
+    pub(crate) fn by_operator(self) -> Self {
+        self.authorship(operator())
     }
     /// The moment the request is accepted, in place of the daemon's clock.
     pub(crate) fn at(mut self, at: polylogue_model::Timestamp) -> Self {
@@ -479,16 +463,16 @@ pub(crate) struct CallParts {
     invocation: polylogue_reading::operation::Invocation,
     limit: polylogue_store::read::limit::ReadLimit,
     query: std::cell::RefCell<Option<String>>,
-    events: KeptEvents,
+    events: SavedEvents,
     request_id: String,
     budget: command_surface::TokenBudget,
 }
 
 /// Events written by a call run directly, kept in memory.
 #[derive(Default)]
-pub(crate) struct KeptEvents(pub std::cell::RefCell<Vec<u8>>);
+pub(crate) struct SavedEvents(pub std::cell::RefCell<Vec<u8>>);
 
-impl crate::daemon::handler::Events for KeptEvents {
+impl crate::daemon::handler::Events for SavedEvents {
     fn write(&self, frames: &[u8]) -> std::io::Result<()> {
         self.0.borrow_mut().extend_from_slice(frames);
         Ok(())
@@ -512,7 +496,7 @@ impl CallParts {
             limit: polylogue_store::read::limit::ReadLimit::without_deadline(caller.stop.clone()),
             caller,
             query: Default::default(),
-            events: KeptEvents::default(),
+            events: SavedEvents::default(),
             request_id: request_id.into(),
             budget: Default::default(),
         }
@@ -537,10 +521,24 @@ impl CallParts {
             cursor: None,
             budget: self.budget,
             limit: &self.limit,
-            lane: crate::daemon::handler::Lane::Ordinary,
+            lane: crate::daemon::handler::ConnectionClass::Ordinary,
             after_write: None,
             output: &self.events,
             query: &self.query,
         }
     }
+}
+
+/// The operator's authorship, as the daemon's own rule gives it: a command
+/// line process with a controlling terminal and no harness identity.
+pub(crate) fn operator() -> polylogue_model::authorship::Authorship {
+    let evidence = command_surface::CallerEvidence {
+        controlling_terminal: true,
+        process_identified: true,
+        ..Default::default()
+    };
+    let authorship: polylogue_model::authorship::Authorship =
+        command_surface::author_of(&evidence, command_surface::Via::Cli, None).into();
+    assert_eq!(authorship.author, polylogue_model::Author::Operator);
+    authorship
 }

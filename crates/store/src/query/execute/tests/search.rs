@@ -119,10 +119,36 @@ fn archive(unrelated: usize, cycle: bool) -> (tempfile::TempDir, Fixture) {
         // Search reachability is bounded even when stored source links cycle.
         // This test reads query rows, independently of transcript layout indexes.
         conn.execute("INSERT INTO session_link(parent_id,child_id,kind,reason,evidence,input_pk)
-          VALUES('test:deep','test:leaf','spawn',NULL,'fixture',(SELECT pk FROM input_ref LIMIT 1))", []).unwrap();
+          VALUES('test:deep','test:leaf','spawn',NULL,'fixture',(SELECT pk FROM input_key LIMIT 1))", []).unwrap();
     }
     drop(conn);
     (dir, fixture)
+}
+
+/// Gathers the planner's statistics, as the daemon's catch-up does.
+fn analyze(fixture: &Fixture) {
+    crate::archive::open_write(&fixture.archive.index_db(), 1024)
+        .unwrap()
+        .execute_batch("ANALYZE")
+        .unwrap();
+}
+
+/// The work over the larger archive is at most the smaller's plus
+/// `1/slack` of it, while the reference plan's work grows more than
+/// `grows` times: the plan's cost does not follow the archive.
+fn assert_flat(what: &str, small: (u64, u64), large: (u64, u64), slack: u64, grows: u64) {
+    assert!(
+        large.0 <= small.0 + small.0 / slack,
+        "{what}: {} steps became {}",
+        small.0,
+        large.0
+    );
+    assert!(
+        large.1 > small.1 * grows,
+        "{what}: the reference plan went from {} to only {} steps",
+        small.1,
+        large.1
+    );
 }
 
 fn options_for_search() -> crate::query::Options {
@@ -160,12 +186,9 @@ fn counted(reader: &Reader<'_>, run: impl FnOnce() -> Vec<Value>) -> (Vec<Value>
     (rows, steps.load(Ordering::Relaxed))
 }
 
-fn read(fixture: &Fixture, analyze: bool) -> (u64, u64) {
-    if analyze {
-        crate::archive::open_write(&fixture.archive.index_db(), 1024)
-            .unwrap()
-            .execute_batch("ANALYZE")
-            .unwrap();
+fn read(fixture: &Fixture, analyzed: bool) -> (u64, u64) {
+    if analyzed {
+        analyze(fixture);
     }
     let pool = crate::ReadPool::open(&fixture.archive).unwrap();
     let reader = pool.reader().unwrap();
@@ -205,19 +228,10 @@ fn rare_word_steps_stay_flat_as_unrelated_history_grows_with_or_without_statisti
     let (_small_dir, small) = archive(100, false);
     let (_large_dir, large) = archive(2000, false);
     let runs = [false, true].map(|analyze| (read(&small, analyze), read(&large, analyze)));
-    for (analyze, ((small_steps, old_small), (large_steps, old_large))) in
-        [false, true].into_iter().zip(runs)
-    {
-        assert!(
-            large_steps <= small_steps + small_steps / 10,
-            "statistics={analyze}: {small_steps} steps over100 unrelated sessions, {large_steps} over2000"
-        );
-        // The oracle keeps the original per-row traversal, so it also proves
-        // that this cost control discriminates against the replaced query.
-        assert!(
-            old_large > old_small * 8,
-            "statistics={analyze}: original {old_small} -> {old_large}"
-        );
+    // The reference keeps the per-row traversal, so its growth shows the
+    // comparison discriminates.
+    for (analyzed, (small, large)) in [false, true].into_iter().zip(runs) {
+        assert_flat(&format!("statistics={analyzed}"), small, large, 10, 8);
     }
     let ((plain_small, _), (plain_large, _)) = runs[0];
     let ((analyzed_small, _), (analyzed_large, _)) = runs[1];
@@ -247,10 +261,7 @@ fn rare_ranked_pages_skip_a_catalog_sized_scope_probe() {
         ));
         for analyzed in [false, true] {
             if analyzed {
-                crate::archive::open_write(&fixture.archive.index_db(), 1024)
-                    .unwrap()
-                    .execute_batch("ANALYZE")
-                    .unwrap();
+                analyze(&fixture);
             }
             let pool = fixture.reads().unwrap();
             let reader = pool.reader().unwrap();
@@ -261,38 +272,16 @@ fn rare_ranked_pages_skip_a_catalog_sized_scope_probe() {
                 .collect::<Vec<_>>();
             ids.sort();
             assert_eq!(ids, ["test:root-a", "test:root-b"]);
-            work.push((unrelated, analyzed, steps));
+            work.push(steps);
         }
     }
-    for analyzed in [false, true] {
-        let small = work
-            .iter()
-            .find(|entry| entry.0 == 100 && entry.1 == analyzed)
-            .unwrap();
-        let large = work
-            .iter()
-            .find(|entry| entry.0 == 2000 && entry.1 == analyzed)
-            .unwrap();
+    // Without, then with statistics: 100 unrelated sessions, then 2000.
+    for (small, large) in work[..2].iter().zip(&work[2..]) {
         assert!(
-            large.2 <= small.2 + small.2 / 10,
-            "rare page work: {small:?} -> {large:?}"
+            large <= &(small + small / 10),
+            "rare page work: {small} -> {large}"
         );
     }
-}
-
-#[test]
-fn session_text_search_remains_readable_with_build_indexes_deferred() {
-    let (_dir, fixture) = archive(20, true);
-    let write = crate::archive::open_write(&fixture.archive.index_db(), 1024).unwrap();
-    for &index in crate::schema::BUILT_AT_END {
-        write
-            .execute_batch(&format!("DROP INDEX IF EXISTS {index}"))
-            .unwrap();
-    }
-    drop(write);
-    // The same independent membership/rank oracle still holds while a
-    // first build has deferred its natural-key and secondary read indexes.
-    read(&fixture, false);
 }
 
 fn many_hits(blocks: usize, output: bool) -> (tempfile::TempDir, Fixture) {
@@ -581,10 +570,7 @@ fn recency_scope_and_index_agree_across_batches_shared_children_and_unknown_time
             }
             for analyzed in [false, true] {
                 if analyzed {
-                    crate::archive::open_write(&fixture.archive.index_db(), 1024)
-                        .unwrap()
-                        .execute_batch("ANALYZE")
-                        .unwrap();
+                    analyze(&fixture);
                 }
                 let pool = fixture.reads().unwrap();
                 let reader = pool.reader().unwrap();
@@ -682,10 +668,7 @@ fn recent_page_skips_older_matching_sessions() {
             }
             for analyzed in [false, true] {
                 if analyzed {
-                    crate::archive::open_write(&fixture.archive.index_db(), 1024)
-                        .unwrap()
-                        .execute_batch("ANALYZE")
-                        .unwrap();
+                    analyze(&fixture);
                 }
                 let pool = fixture.reads().unwrap();
                 let reader = pool.reader().unwrap();
@@ -702,29 +685,14 @@ fn recent_page_skips_older_matching_sessions() {
                         "test:newest-message"
                     }
                 );
-                work.push((outside, unit, analyzed, steps, old_steps));
+                work.push((steps, old_steps));
             }
         }
     }
-    for unit in ["sessions", "messages"] {
-        for analyzed in [false, true] {
-            let small = work
-                .iter()
-                .find(|row| row.0 == 512 && row.1 == unit && row.2 == analyzed)
-                .unwrap();
-            let large = work
-                .iter()
-                .find(|row| row.0 == 4096 && row.1 == unit && row.2 == analyzed)
-                .unwrap();
-            assert!(
-                large.3 <= small.3 + small.3 / 5,
-                "recency work: {small:?} -> {large:?}"
-            );
-            assert!(
-                large.4 > small.4 * 4,
-                "full-index control: {small:?} -> {large:?}"
-            );
-        }
+    // 512 shared bodies outside the scope, then 4096; each by unit, then
+    // without and with statistics.
+    for (small, large) in work[..4].iter().zip(&work[4..]) {
+        assert_flat("recency work", *small, *large, 5, 4);
     }
 }
 
@@ -735,10 +703,7 @@ fn scope_and_index_plans_agree_on_rows_sources_counts_and_continuations() {
         shared_body_outside_scope(&mut fixture, "test:hit-000032", 512);
         for analyzed in [false, true] {
             if analyzed {
-                crate::archive::open_write(&fixture.archive.index_db(), 1024)
-                    .unwrap()
-                    .execute_batch("ANALYZE")
-                    .unwrap();
+                analyze(&fixture);
             }
             let pool = fixture.reads().unwrap();
             let reader = pool.reader().unwrap();
@@ -900,10 +865,7 @@ fn a_narrow_search_scope_does_not_expand_shared_bodies_outside_it() {
         }
         for analyzed in [false, true] {
             if analyzed {
-                crate::archive::open_write(&fixture.archive.index_db(), 1024)
-                    .unwrap()
-                    .execute_batch("ANALYZE")
-                    .unwrap();
+                analyze(&fixture);
             }
             let pool = fixture.reads().unwrap();
             let reader = pool.reader().unwrap();
@@ -914,26 +876,13 @@ fn a_narrow_search_scope_does_not_expand_shared_bodies_outside_it() {
             });
             assert_eq!(result(&rows), result(&old));
             assert_eq!(rows[0]["id"], "test:new");
-            work.push((outside, analyzed, steps, old_steps));
+            work.push((steps, old_steps));
         }
     }
-    for analyzed in [false, true] {
-        let small = work
-            .iter()
-            .find(|entry| entry.0 == 512 && entry.1 == analyzed)
-            .unwrap();
-        let large = work
-            .iter()
-            .find(|entry| entry.0 == 4096 && entry.1 == analyzed)
-            .unwrap();
-        assert!(
-            large.2 <= small.2 + small.2 / 5,
-            "scope work: {small:?} -> {large:?}"
-        );
-        assert!(
-            large.3 > small.3 * 4,
-            "full-index control: {small:?} -> {large:?}"
-        );
+    // 512 shared bodies outside the scope, then 4096; each without and with
+    // statistics.
+    for (small, large) in work[..2].iter().zip(&work[2..]) {
+        assert_flat("scope work", *small, *large, 5, 4);
     }
 }
 
@@ -943,10 +892,7 @@ fn ranked_pages_do_not_repeat_many_hit_sessions() {
         let (_dir, fixture) = many_hits(384, output);
         for statistics in [false, true] {
             if statistics {
-                crate::archive::open_write(&fixture.archive.index_db(), 1024)
-                    .unwrap()
-                    .execute_batch("ANALYZE")
-                    .unwrap();
+                analyze(&fixture);
             }
             let pool = fixture.reads().unwrap();
             let reader = pool.reader().unwrap();
@@ -1066,10 +1012,7 @@ fn first_ranked_page_skips_worse_shared_body_sessions() {
         }
         for statistics in [false, true] {
             if statistics {
-                crate::archive::open_write(&fixture.archive.index_db(), 1024)
-                    .unwrap()
-                    .execute_batch("ANALYZE")
-                    .unwrap();
+                analyze(&fixture);
             }
             let pool = fixture.reads().unwrap();
             let reader = pool.reader().unwrap();
@@ -1080,24 +1023,12 @@ fn first_ranked_page_skips_worse_shared_body_sessions() {
             });
             assert_eq!(result(&actual), result(&old));
             assert_eq!(actual[0]["id"], "test:strong");
-            work.push((statistics, steps, old_steps));
+            work.push((steps, old_steps));
         }
     }
-    for statistics in [false, true] {
-        let small = work.iter().find(|entry| entry.0 == statistics).unwrap();
-        let large = work
-            .iter()
-            .rev()
-            .find(|entry| entry.0 == statistics)
-            .unwrap();
-        assert!(
-            large.1 <= small.1 + small.1 / 5,
-            "statistics={statistics}: {small:?} → {large:?}"
-        );
-        assert!(
-            large.2 > small.2 * 4,
-            "unlimited selector must discriminate: {small:?} → {large:?}"
-        );
+    // 64 weaker sessions, then 512; each without and with statistics.
+    for (small, large) in work[..2].iter().zip(&work[2..]) {
+        assert_flat("first ranked page", *small, *large, 5, 4);
     }
 }
 

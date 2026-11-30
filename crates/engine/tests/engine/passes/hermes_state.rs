@@ -1,7 +1,7 @@
 use super::*;
 use polylogue_model::{Block, ErrorReason, PromptKind, Role, ToolOutcome};
 
-fn tool_database(path: &Path, id: &str, question: &str) {
+fn tool_database(path: &Path, id: &str, prompt: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let connection = rusqlite::Connection::open(path).unwrap();
     connection.execute_batch("CREATE TABLE schema_version(version INTEGER); INSERT INTO schema_version VALUES(16);
@@ -11,7 +11,7 @@ fn tool_database(path: &Path, id: &str, question: &str) {
     connection
         .execute(
             "INSERT INTO messages VALUES(1,?1,'user',?2,NULL,NULL,NULL,NULL,1712000001,1,0,0)",
-            rusqlite::params![id, question],
+            rusqlite::params![id, prompt],
         )
         .unwrap();
     connection.execute("INSERT INTO messages VALUES(2,?1,'assistant','answer λ🙂',NULL,NULL,?2,'native reasoning',1712000002,1,0,0)", rusqlite::params![id,r#"[{"id":"ok-call","function":{"name":"terminal","arguments":"{\"command\":\"printf x\"}"}},{"id":"bad-call","function":{"name":"terminal","arguments":"{}"}}]"#]).unwrap();
@@ -172,4 +172,171 @@ fn hermes_many_messages_in_records_keep_supplied_subagent_metadata() {
         .unwrap();
     println!("Hermes128 messages: counts={counts:?}");
     assert_eq!(counts[0]["records"], 130);
+}
+
+/// Hermes' conversation snapshots are captured as their own format, merge
+/// with the profile database by unique identical content, keep the text
+/// only a snapshot holds, and read the same after the sources are gone
+/// (docs/capture.md, Hermes; carried over from #7570).
+#[test]
+fn hermes_snapshots_merge_with_the_profile_database_and_restore_from_the_record() {
+    use serde_json::json;
+    let w = ClaudeHome::new();
+    let profile = w.home.join(".hermes/profiles/research");
+    let snapshot = profile.join("sessions/session_sample.json");
+    let saved = profile.join("sessions/saved/hermes_conversation_20260618.json");
+    let request = profile.join("sessions/request_dump_sample.json");
+    let usage = profile.join("observability/nemo-relay/usage.json");
+    let messages = json!([
+        {"role":"user","content":"distinct request","timestamp":100},
+        {"role":"assistant","content":"distinct reply","timestamp":101},
+        {"role":"user","content":"text held only by the snapshot","timestamp":102}
+    ]);
+    let bytes = serde_json::to_vec(
+        &json!({"session_id":"sample","model":"sample-model","messages":messages}),
+    )
+    .unwrap();
+    let saved_bytes = serde_json::to_vec(
+        &json!({"session_id":"saved","model":"sample-model","messages":[
+            {"role":"user","content":"independent saved prompt"}
+        ]}),
+    )
+    .unwrap();
+    for (path, data) in [
+        (&snapshot, bytes.as_slice()),
+        (&saved, saved_bytes.as_slice()),
+        (
+            &request,
+            br#"{"request":{"model":"sample-model"}}"#.as_slice(),
+        ),
+        (&usage, br#"{"runs":3}"#.as_slice()),
+    ] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, data).unwrap();
+    }
+    let db = rusqlite::Connection::open(profile.join("state.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE sessions(id TEXT PRIMARY KEY,source TEXT,model TEXT,started_at REAL,title TEXT);
+         CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id TEXT,role TEXT,content TEXT,timestamp REAL,
+                               active INTEGER,compacted INTEGER);
+         INSERT INTO sessions VALUES('sample','cli','sample-model',99,'Native title');
+         INSERT INTO messages VALUES(1,'sample','user','distinct request',100,1,0),
+                                    (2,'sample','assistant','distinct reply',101,1,0);",
+    )
+    .unwrap();
+    drop(db);
+    let mut before = None;
+    for restoring in [false, true] {
+        if restoring {
+            fs::remove_dir_all(w.home.join(".hermes")).unwrap();
+            delete_index(&w.root);
+        }
+        let (mut engine, _lock) = w.engine(64 << 20);
+        engine.config.reads_sources = !restoring;
+        let pass = engine.run_pass().unwrap();
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        let pool = w.reads();
+        let reader = pool.reader().unwrap();
+        let sample = SessionId::parse("hermes:sample@profile-research").unwrap();
+        let rows = reader.messages(&sample, false).unwrap();
+        assert_eq!(
+            rows.iter().map(|m| m.text()).collect::<Vec<_>>(),
+            [
+                "distinct request",
+                "distinct reply",
+                "text held only by the snapshot"
+            ]
+        );
+        let saved_id = SessionId::parse("hermes:saved@profile-research").unwrap();
+        assert_eq!(
+            reader.messages(&saved_id, false).unwrap()[0].text(),
+            "independent saved prompt"
+        );
+        let marks = reader
+            .query(
+                "SELECT r.origin,m.duplicate_reason,m.on_active_path FROM message m
+                 JOIN input_key r ON r.pk=m.input_pk JOIN session s ON s.pk=m.session_pk
+                 WHERE s.id='hermes:sample@profile-research' ORDER BY m.id",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            marks
+                .iter()
+                .filter(|row| row["duplicate_reason"].is_string())
+                .count(),
+            2
+        );
+        assert_eq!(
+            marks
+                .iter()
+                .filter(|row| row["origin"] == "hermes-snapshot"
+                    && row["duplicate_reason"].is_null()
+                    && row["on_active_path"].is_null())
+                .count(),
+            1
+        );
+        let store = polylogue_store::Archive::at(&w.root).blobs().unwrap();
+        for (path, expected, origin) in [
+            (&snapshot, bytes.as_slice(), "hermes-snapshot"),
+            (&saved, saved_bytes.as_slice(), "hermes-snapshot"),
+            (
+                &request,
+                br#"{"request":{"model":"sample-model"}}"#.as_slice(),
+                "tool-context",
+            ),
+            (&usage, br#"{"runs":3}"#.as_slice(), "tool-context"),
+        ] {
+            let captured = reader
+                .known_input_at("test-machine", path.as_os_str().as_encoded_bytes())
+                .unwrap()
+                .unwrap();
+            let recorded = reader
+                .query(
+                    "SELECT origin FROM inputs.input WHERE id=?1",
+                    &[polylogue_store::SqlValue::Text(captured.input_id.clone())],
+                )
+                .unwrap();
+            assert_eq!(recorded[0]["origin"], origin);
+            assert_eq!(
+                reader
+                    .stored_range(&captured.input_id, 1, 0, expected.len() as u64, &store)
+                    .unwrap(),
+                expected
+            );
+        }
+        if let Some(before) = before.take() {
+            assert_eq!(rows, before);
+        } else {
+            before = Some(rows);
+        }
+    }
+}
+
+/// A Hermes session snapshot is a record of its own: with no `state.db`
+/// beside it, the snapshot alone yields its session and messages
+/// (docs/capture.md, "the snapshot is the record").
+#[test]
+fn a_hermes_snapshot_alone_yields_its_session() {
+    let w = ClaudeHome::new();
+    let sessions = w.home.join(".hermes/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::write(
+        sessions.join("session_alone.json"),
+        br#"{"messages":[{"role":"user","content":"snapshot request"},{"role":"assistant","content":"snapshot reply"}],"session_id":"alone","session_start":"2026-01-02T03:04:05"}"#,
+    )
+    .unwrap();
+    let (mut engine, _lock) = w.engine(64 << 20);
+    let pass = engine.run_pass().unwrap();
+    assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+    let sessions =
+        w.read(|reader| reader.query("SELECT id FROM session WHERE id LIKE 'hermes:%alone%'", &[]));
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    let id = polylogue_model::SessionId::parse(sessions[0]["id"].as_str().unwrap()).unwrap();
+    let texts: Vec<String> = w
+        .read(|reader| reader.messages(&id, false))
+        .iter()
+        .map(polylogue_model::Message::text)
+        .collect();
+    assert_eq!(texts, ["snapshot request", "snapshot reply"]);
 }

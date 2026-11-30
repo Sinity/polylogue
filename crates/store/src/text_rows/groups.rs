@@ -29,7 +29,7 @@ pub(crate) struct PreparedText {
 
 /// A prepared text with its group, as the writer stores them.
 #[derive(Clone, Copy)]
-pub(crate) struct Prepared<'a> {
+pub(crate) struct PreparedTextInGroup<'a> {
     pub(crate) text: &'a PreparedText,
     pub(crate) group: &'a Group,
 }
@@ -68,9 +68,9 @@ impl PreparedTexts {
         Ok(())
     }
 
-    pub(crate) fn get(&self, hash: &[u8; 32]) -> Option<Prepared<'_>> {
+    pub(crate) fn get(&self, hash: &[u8; 32]) -> Option<PreparedTextInGroup<'_>> {
         let text = self.texts.get(hash)?;
-        Some(Prepared {
+        Some(PreparedTextInGroup {
             text,
             group: &self.groups[text.group],
         })
@@ -122,7 +122,11 @@ row! {
 
 /// Inserts a prepared text and returns its key. Its group is stored once
 /// ([`crate::content::store`]).
-pub(crate) fn insert(conn: &Connection, hash: &[u8; 32], prepared: Prepared<'_>) -> Result<i64> {
+pub(crate) fn insert(
+    conn: &Connection,
+    hash: &[u8; 32],
+    prepared: PreparedTextInGroup<'_>,
+) -> Result<i64> {
     let row = NewText {
         hash: *hash,
         normalized_hash: prepared.text.normalized_hash,
@@ -153,7 +157,7 @@ pub(crate) fn column(row: &rusqlite::Row<'_>, at: usize) -> Result<Option<String
     else {
         return Ok(None);
     };
-    slice(body, row.get(at + 1)?, row.get(at + 2)?)
+    crate::content::text(body, row.get(at + 1)?, row.get(at + 2)?)
         .map(Some)
         .map_err(|error| match error {
             // The error names the column the text was read from.
@@ -183,25 +187,7 @@ row! {
 /// One stored text.
 pub(crate) fn read(conn: &Connection, id: i64) -> Result<String> {
     let text = conn.one(&StoredText::OF_ID, [id])?;
-    slice(&text.body, text.start, text.length)
-}
-
-/// The text at `start..start + length` of the group `body`. Consecutive reads
-/// from one group decode it once.
-pub(crate) fn slice(body: &[u8], start: i64, length: i64) -> Result<String> {
-    crate::content::text(body, start, length)
-}
-
-pub(super) fn decode(body: &[u8]) -> Result<Vec<u8>> {
-    crate::content::decode(body)
-}
-
-pub(super) fn slice_decoded(group: &[u8], start: i64, length: i64) -> Result<String> {
-    let bytes = group
-        .get(crate::content::range(start, length)?)
-        .ok_or_else(|| StoreError::stored(0, "a stored text lies outside its group"))?;
-    String::from_utf8(bytes.to_vec())
-        .map_err(|_| StoreError::stored(0, "a stored text is not valid UTF-8"))
+    crate::content::text(&text.body, text.start, text.length)
 }
 
 #[cfg(test)]

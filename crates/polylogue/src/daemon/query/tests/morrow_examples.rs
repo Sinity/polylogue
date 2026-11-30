@@ -9,7 +9,7 @@
 use super::fixture_context;
 use super::run;
 use crate::daemon::query::*;
-use polylogue_testkit::{Morrow, Set, morrow_dir, short};
+use polylogue_testkit::{Morrow, MorrowSet, morrow_dir, short};
 use std::collections::BTreeMap;
 
 /// 2026-10-08 12:00 Europe/Warsaw (`FACTS.md`, the examples' clock).
@@ -30,12 +30,11 @@ const GAPS: &[(&str, &str)] = &[
 ];
 
 fn archive_with_notes() -> Morrow {
-    use crate::daemon::service::ArchiveMode;
     use polylogue_model::annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink};
     use polylogue_model::{Block, Reference};
     use polylogue_testkit::session;
 
-    let archive = Morrow::build(Set::Main);
+    let archive = Morrow::build(MorrowSet::Main);
     let decision = {
         let pool = archive.reads();
         let reader = pool.reader().unwrap();
@@ -52,9 +51,7 @@ fn archive_with_notes() -> Morrow {
             .unwrap()
             .id
     };
-    let mut runtime =
-        crate::test_daemon::start_runtime(&archive.root, archive.config(), ArchiveMode::Standalone)
-            .unwrap();
+    let mut runtime = crate::test_daemon::start_runtime(&archive.root, archive.config()).unwrap();
     for (id, kind, key, value, targets) in [
         (
             "morrow-project",
@@ -112,8 +109,8 @@ fn archive_with_notes() -> Morrow {
     archive
 }
 
-fn ask(text: &str) -> Ask<'_> {
-    Ask {
+fn ask(text: &str) -> QueryRequest<'_> {
+    QueryRequest {
         text,
         cursor: None,
         page_size: Some(1000),
@@ -169,7 +166,7 @@ fn compare(
             if number == "35" {
                 let detail =
                     super::query_failure_detail(f, query_language::ErrorKind::UnknownField, 0);
-                super::assert_same_question(detail["suggestion"].as_str().unwrap(), "repo:morrow");
+                super::assert_same_query(detail["suggestion"].as_str().unwrap(), "repo:morrow");
             }
             return Ok(());
         }
@@ -335,7 +332,7 @@ fn compare(
 
 #[test]
 fn codex_message_counts_include_script_commands() {
-    let archive = Morrow::build(Set::Main);
+    let archive = Morrow::build(MorrowSet::Main);
     let pool = archive.reads();
     let reader = pool.reader().unwrap();
     let result = run(
@@ -448,7 +445,7 @@ fn pages_of_every_size_concatenate_to_the_whole_answer() {
                 loop {
                     let page = run(
                         &r,
-                        Ask {
+                        QueryRequest {
                             page_size: Some(size),
                             cursor: cursor.as_deref(),
                             ..ask(&text)
@@ -481,14 +478,12 @@ fn pages_of_every_size_concatenate_to_the_whole_answer() {
 /// session (docs/query.md, References).
 #[test]
 fn a_query_on_an_absent_id_answers_empty() {
-    use crate::daemon::service::ArchiveMode;
-    let archive = Morrow::build(Set::Main);
+    let archive = Morrow::build(MorrowSet::Main);
     let mut config = archive.config();
     // This fixture supplies a complete durable record. Watching its home
     // would introduce a separate discovery phase with unknown coverage.
     config.reads_sources = false;
-    let mut runtime =
-        crate::test_daemon::start_runtime(&archive.root, config, ArchiveMode::Standalone).unwrap();
+    let mut runtime = crate::test_daemon::start_runtime(&archive.root, config).unwrap();
     let mut server =
         crate::daemon::server::Server::start(std::sync::Arc::clone(&runtime.daemon)).unwrap();
     let absent = "sessions where id:claude-code:7f3a2c10-0009-4000-8000-000000000009";

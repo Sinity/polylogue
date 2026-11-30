@@ -1,9 +1,9 @@
 //! Printing the change feed. A completion line is forwarded only after every
 //! preceding line has been validated and written, then stdout is flushed.
-use super::{Archive, fail};
+use super::fail;
 use crate::daemon::query::feed::Line;
-use polylogue_model::ChangePosition;
 use polylogue_model::JsonExt as _;
+use polylogue_model::ReadPosition;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
@@ -17,11 +17,11 @@ pub fn run(
     let timeout = call
         .deadline
         .duration(Some(crate::daemon::execution::default_read_deadline()));
-    let archive = Archive::at(&client.archive);
+    let daemon = crate::client::Address::of(&client.paths, &client.archive);
     let mut request = call.clone();
     // The feed's arguments: only the last applied position.
     request.arguments = values.request.arguments.clone();
-    match send(&archive, &request, &mut io::stdout().lock(), timeout) {
+    match send(&daemon, &request, &mut io::stdout().lock(), timeout) {
         Ok(code) => ExitCode::from(code),
         Err(e)
             if matches!(
@@ -46,14 +46,14 @@ pub fn run(
 }
 
 fn send(
-    archive: &Archive,
+    daemon: &crate::client::Address,
     request: &command_surface::RunnableRequest,
     output: &mut impl Write,
     timeout: Option<std::time::Duration>,
 ) -> io::Result<u8> {
     let previous = request.arguments.str("after");
     consume(output, previous, |callback| {
-        crate::client::call_streaming(archive, request, timeout, callback)
+        crate::client::call_streaming(daemon, request, timeout, callback)
     })
 }
 
@@ -93,7 +93,7 @@ fn consume(
                 position,
                 index_instance,
                 replacement,
-                index_instance_changed,
+                ..
             } => {
                 if begun.is_some() {
                     return Err(io::Error::new(
@@ -101,15 +101,7 @@ fn consume(
                         "the change feed repeated its header",
                     ));
                 }
-                let old = previous.and_then(ChangePosition::parse);
-                let changed = old
-                    .as_ref()
-                    .is_some_and(|p| p.index_instance != index_instance);
-                if position.as_deref() != previous
-                    || index_instance.is_empty()
-                    || index_instance_changed != changed
-                    || replacement != (old.is_none() || changed)
-                {
+                if position.as_deref() != previous || index_instance.is_empty() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "the feed header does not continue the requested position",
@@ -147,7 +139,7 @@ fn consume(
                         "the change feed omitted its header",
                     ));
                 };
-                let target = ChangePosition::parse(&position).ok_or_else(|| {
+                let target = ReadPosition::parse(&position).ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         "the completed change position is invalid",
@@ -165,11 +157,13 @@ fn consume(
                 if !replacement
                     && previous
                         .as_ref()
-                        .and_then(|p| ChangePosition::parse(p))
+                        .and_then(|p| ReadPosition::parse(p))
                         .is_some_and(|p| {
                             p.index_instance != target.index_instance
                                 || p.index > target.index
-                                || p.archive > target.archive
+                                || p.inputs > target.inputs
+                                || p.authored > target.authored
+                                || p.queries > target.queries
                         })
                 {
                     return Err(io::Error::new(

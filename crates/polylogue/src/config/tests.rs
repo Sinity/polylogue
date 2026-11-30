@@ -37,12 +37,12 @@ fn explicit_configuration_selects_its_auxiliary_files_without_changing_xdg_paths
     deployment(root.path(), "invalid = [");
     let defaults = root.path().join("config/polylogue");
     std::fs::write(defaults.join("sinex.toml"), "invalid = [").unwrap();
-    std::fs::write(defaults.join("signals.toml"), "invalid = [").unwrap();
+    std::fs::write(defaults.join("notices.toml"), "invalid = [").unwrap();
     let selected = root.path().join("deployment");
     std::fs::create_dir(&selected).unwrap();
     std::fs::write(selected.join("polylogue.toml"), "archive='archive'\n").unwrap();
     std::fs::write(
-        selected.join("signals.toml"),
+        selected.join("notices.toml"),
         "[action_commands.refresh]\nprogram='bin/refresh'\narguments=['two words']\n",
     )
     .unwrap();
@@ -55,25 +55,22 @@ fn explicit_configuration_selects_its_auxiliary_files_without_changing_xdg_paths
     assert_eq!(startup.config.archive, selected.join("archive"));
     assert_eq!(startup.config.paths.config, root.path().join("config"));
     assert_eq!(startup.config.paths.home, root.path().join("home"));
-    assert!(matches!(
-        startup.mode,
-        crate::daemon::service::ArchiveMode::Standalone
-    ));
-    let command = &startup.config.signals.action_commands["refresh"];
+    assert!(startup.mode_refusal.is_none());
+    let command = &startup.config.notices.action_commands["refresh"];
     assert_eq!(command.program, selected.join("bin/refresh"));
     assert_eq!(command.arguments, ["two words"]);
-    let signals = selected.join("signals.toml");
-    std::fs::write(&signals, "[notifications]\ndeadline_ms==100").unwrap();
+    let notices = selected.join("notices.toml");
+    std::fs::write(&notices, "[notifications]\ndeadline_ms==100").unwrap();
     match loaded(&process, options()) {
         Err(Error::Invalid(message)) => assert_eq!(
             message,
             format!(
                 "{}: TOML parse error at line 2, column 13\n  |\n2 | deadline_ms==100\n  |             ^\nextra `=`, expected nothing\n",
-                signals.display()
+                notices.display()
             )
         ),
-        Err(error) => panic!("expected invalid signals configuration, got {error:?}"),
-        Ok(_) => panic!("accepted an extra equals sign in signals configuration"),
+        Err(error) => panic!("expected invalid notices configuration, got {error:?}"),
+        Ok(_) => panic!("accepted an extra equals sign in notices configuration"),
     }
 }
 
@@ -186,27 +183,46 @@ fn configuration_precedence_is_file_then_flags_then_meaningful_environment() {
     assert_eq!(startup.engine.machine, "synthetic-machine");
     assert_eq!(startup.config.requests.now(), process.clock.now().into());
 }
+/// A certificate and key for `localhost`, written under `root`.
+fn tls_pair(root: &Path) -> TlsFiles {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let files = TlsFiles {
+        cert: root.join("cert.pem"),
+        key: root.join("key.pem"),
+    };
+    std::fs::write(&files.cert, cert.pem()).unwrap();
+    std::fs::write(&files.key, key.serialize_pem()).unwrap();
+    files
+}
 #[test]
-fn remote_listen_requires_a_loaded_token_and_never_reads_it_again() {
+fn remote_listen_requires_a_loaded_token_and_a_tls_pair() {
     let root = tempfile::tempdir().unwrap();
     let process = process(root.path());
     let overrides = || Overrides {
         listen: Some("0.0.0.0:8765".parse().unwrap()),
         ..Overrides::default()
     };
-    match loaded(&process, overrides()) {
-        Err(Error::Invalid(message)) => assert_eq!(
-            message,
-            "a non-loopback listen address requires an authentication token file"
-        ),
+    let refused = |overrides: Overrides| match loaded(&process, overrides) {
+        Err(Error::Invalid(message)) => message,
         Err(error) => panic!("expected an invalid listen address, got {error:?}"),
-        Ok(_) => panic!("accepted a non-loopback listen address without a token"),
-    }
+        Ok(_) => panic!("accepted a non-loopback listen address"),
+    };
+    assert_eq!(refused(overrides()), OFF_LOOPBACK);
     let token = root.path().join("token");
     std::fs::write(&token, "synthetic-token\n").unwrap();
     let mut options = overrides();
     options.auth_token_file = Some(token.clone());
+    // The token alone is not enough off loopback.
+    assert_eq!(refused(options.clone()), OFF_LOOPBACK);
+    let pair = tls_pair(root.path());
+    options.tls_cert = Some(pair.cert.clone());
+    options.tls_key = Some(pair.key.clone());
     let startup = loaded(&process, options).unwrap();
+    assert_eq!(startup.config.http.tls, Some(pair));
     std::fs::write(token, "changed-token").unwrap();
     assert_eq!(
         startup.config.http.token.as_ref().unwrap().expose(),
@@ -216,6 +232,72 @@ fn remote_listen_requires_a_loaded_token_and_never_reads_it_again() {
         format!("{:?}", startup.config.http.token.as_ref().unwrap()),
         "BearerToken([redacted])"
     );
+}
+/// The certificate and key come from the file, the flags and the
+/// environment like the token file; one without the other is refused by
+/// the key's name, and a pair that does not load is refused at start.
+#[test]
+fn tls_files_come_as_a_pair_and_must_load() {
+    let root = tempfile::tempdir().unwrap();
+    let pair = tls_pair(root.path());
+    deployment(
+        root.path(),
+        "archive='file-archive'\n[http]\ntls_cert='/elsewhere/cert.pem'\ntls_key='/elsewhere/key.pem'\n",
+    );
+    let mut process = process(root.path());
+    process
+        .environment
+        .values
+        .insert("POLYLOGUE_TLS_CERT".into(), pair.cert.clone().into());
+    let flags = Overrides {
+        tls_key: Some(pair.key.clone()),
+        ..Overrides::default()
+    };
+    let startup = loaded(&process, flags.clone()).unwrap();
+    assert_eq!(startup.config.http.tls, Some(pair.clone()));
+    // Loopback with TLS is accepted too.
+    assert!(startup.config.http.listen.ip().is_loopback());
+
+    let half = |overrides: Overrides, file: &str| {
+        let root = tempfile::tempdir().unwrap();
+        deployment(root.path(), file);
+        match loaded(&self::process(root.path()), overrides) {
+            Err(Error::Invalid(message)) => message,
+            Err(error) => panic!("expected a refusal, got {error:?}"),
+            Ok(_) => panic!("accepted half a TLS pair"),
+        }
+    };
+    assert!(
+        half(
+            Overrides::default(),
+            "archive='a'\n[http]\ntls_cert='/synthetic/cert.pem'\n"
+        )
+        .starts_with("tls_cert is set without tls_key"),
+    );
+    assert!(
+        half(
+            Overrides {
+                tls_key: Some("/synthetic/key.pem".into()),
+                ..Overrides::default()
+            },
+            "archive='a'\n"
+        )
+        .starts_with("tls_key is set without tls_cert"),
+    );
+    // A key that belongs to another certificate.
+    let other = tempfile::tempdir().unwrap();
+    let other = tls_pair(other.path());
+    let mismatched = Overrides {
+        tls_key: Some(other.key),
+        ..Overrides::default()
+    };
+    match loaded(&process, mismatched) {
+        Err(Error::Invalid(message)) => {
+            assert!(message.contains("does not serve certificate"), "{message}")
+        }
+        Err(error) => panic!("expected a refusal, got {error:?}"),
+        Ok(_) => panic!("accepted a mismatched TLS pair"),
+    }
 }
 #[test]
 fn output_and_grammar_inputs_need_no_deployment_or_machine_identity() {
@@ -229,25 +311,17 @@ fn output_and_grammar_inputs_need_no_deployment_or_machine_identity() {
         ("VOYAGE_API_KEY".into(), "synthetic-secret".into()),
     ]);
     assert_eq!(
-        environment
-            .caller_environment()
-            .get("CODEX_THREAD_ID")
-            .map(String::as_str),
+        environment.text("CODEX_THREAD_ID").unwrap(),
         Some("synthetic-thread")
-    );
-    assert!(
-        !environment
-            .caller_environment()
-            .contains_key("POLYLOGUE_AUTH_TOKEN_FILE")
     );
     assert!(!format!("{environment:?}").contains("synthetic-secret"));
 }
 #[test]
 fn outlets_use_typed_arguments_and_stable_resolved_identity() {
     let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("signals.toml");
+    let path = root.path().join("notices.toml");
     std::fs::write(&path, "[notifications]\naway_command={program='./bin/../notify',arguments=['a b','literal;$HOME']}\n[value_targets.answer]\npath='./state/../answer'\n[action_commands.refresh]\nprogram='bin/refresh'\narguments=['--mode','once']\n").unwrap();
-    let config = SignalDeployment::read(&path).unwrap();
+    let config = NoticeDeployment::read(&path).unwrap();
     assert_eq!(
         config
             .notifications
@@ -273,7 +347,7 @@ fn outlets_use_typed_arguments_and_stable_resolved_identity() {
     );
     assert_eq!(
         config.identity().unwrap(),
-        SignalDeployment::read(&path).unwrap().identity().unwrap()
+        NoticeDeployment::read(&path).unwrap().identity().unwrap()
     );
     let before = config.identity().unwrap();
     std::fs::write(
@@ -282,11 +356,11 @@ fn outlets_use_typed_arguments_and_stable_resolved_identity() {
     )
     .unwrap();
     assert_ne!(
-        SignalDeployment::read(&path).unwrap().identity().unwrap(),
+        NoticeDeployment::read(&path).unwrap().identity().unwrap(),
         before
     );
     std::fs::write(&path, "[notifications]\nroute='command'\n").unwrap();
-    match SignalDeployment::read(&path).unwrap_err() {
+    match NoticeDeployment::read(&path).unwrap_err() {
         Error::Invalid(message) => assert_eq!(
             message,
             format!(
@@ -307,9 +381,9 @@ fn outlets_use_typed_arguments_and_stable_resolved_identity() {
         ),
     ] {
         std::fs::write(&path, text).unwrap();
-        match SignalDeployment::read(&path).unwrap_err() {
+        match NoticeDeployment::read(&path).unwrap_err() {
             Error::Invalid(message) => assert_eq!(message, expected),
-            error => panic!("expected invalid signals configuration, got {error:?}"),
+            error => panic!("expected invalid notices configuration, got {error:?}"),
         }
     }
 }
@@ -320,10 +394,7 @@ fn unreadable_primary_deployment_stays_blocked_without_local_day() {
     // A directory gives a deterministic read failure even under a privileged test runner.
     std::fs::create_dir_all(root.path().join("home/.local/share/polylogue/sinex.toml")).unwrap();
     let startup = loaded(&process(root.path()), Overrides::default()).unwrap();
-    assert!(matches!(
-        startup.mode,
-        crate::daemon::service::ArchiveMode::Blocked { .. }
-    ));
+    assert!(startup.mode_refusal.is_some());
     assert!(matches!(
         startup.config.standalone_day(),
         Err(Error::SinexDay)
@@ -348,8 +419,8 @@ fn fixture_configuration_uses_explicit_engine_inputs_and_has_no_external_outlets
     assert_eq!(startup.client.clock.now(), engine.clock.now());
     assert_eq!(startup.config.standalone_day().unwrap().zone_name(), "UTC");
     assert!(startup.config.notification_bus_address.is_none());
-    assert!(startup.config.signals.action_commands.is_empty());
-    assert!(startup.config.signals.value_targets.is_empty());
+    assert!(startup.config.notices.action_commands.is_empty());
+    assert!(startup.config.notices.value_targets.is_empty());
 }
 
 #[test]
@@ -360,7 +431,7 @@ fn the_client_loads_without_identity_clock_or_daemon_files() {
         "archive='file-archive'\n[http]\nauth_token_file='missing-token'\n[day]\nzone='Invalid/Zone'\nstart='04:00:00'\n",
     );
     let defaults = root.path().join("config/polylogue");
-    std::fs::write(defaults.join("signals.toml"), "invalid = [").unwrap();
+    std::fs::write(defaults.join("notices.toml"), "invalid = [").unwrap();
     std::fs::create_dir_all(root.path().join("config/polylogue/file-archive")).unwrap();
     std::fs::write(
         root.path().join("config/polylogue/file-archive/sinex.toml"),
@@ -452,7 +523,7 @@ fn synthetic_archive_gets_an_explicit_day_without_operator_outlets() {
     assert_eq!(separate.archive, root.path().join("sample"));
     assert_eq!(separate.standalone_day().unwrap(), &day);
     assert!(separate.notification_bus_address.is_none());
-    assert!(separate.signals.action_commands.is_empty());
+    assert!(separate.notices.action_commands.is_empty());
     match startup
         .config
         .standalone_for_archive("relative".into(), day)
@@ -512,19 +583,16 @@ fn archive_override_selects_its_own_mode_configuration() {
         .unwrap()
     };
     let broken = load(first.clone());
-    let crate::daemon::service::ArchiveMode::Blocked { path, error, .. } = broken.mode else {
+    let Some(refused) = broken.mode_refusal else {
         panic!("invalid archive configuration was accepted")
     };
-    assert_eq!(path, first.join("sinex.toml"));
-    assert!(!error.is_empty());
+    assert_eq!(refused.path, first.join("sinex.toml"));
+    assert!(!refused.problem.is_empty());
     assert!(matches!(
         broken.config.standalone_day(),
         Err(Error::SinexDay)
     ));
-    assert!(matches!(
-        load(second).mode,
-        crate::daemon::service::ArchiveMode::Standalone
-    ));
+    assert!(load(second).mode_refusal.is_none());
 }
 
 #[test]
@@ -575,4 +643,32 @@ fn an_empty_xdg_variable_is_unset() {
     let paths = Paths::resolve(&environment).unwrap();
     assert_eq!(paths.config, PathBuf::from("/home/op/.config"));
     assert_eq!(paths.data, PathBuf::from("/data"));
+}
+
+/// Codex's database root follows `sqlite_home` in Codex's own config file,
+/// so its databases are found where Codex keeps them (docs/capture.md,
+/// Roots, locations and the ignored list).
+#[test]
+fn codex_s_sqlite_home_setting_moves_its_database_root() {
+    let root = tempfile::tempdir().unwrap();
+    let codex = root.path().join("codex home");
+    std::fs::create_dir_all(&codex).unwrap();
+    let mut process = process(root.path());
+    process
+        .environment
+        .values
+        .insert("CODEX_HOME".into(), codex.clone().into_os_string());
+    let database_root = |process: &ProcessInputs| {
+        loaded(process, Overrides::default())
+            .unwrap()
+            .engine
+            .root(polylogue_sources::codex::database::ROOT)
+    };
+    assert_eq!(database_root(&process), codex);
+    std::fs::write(
+        codex.join("config.toml"),
+        "model = \"m\"\nsqlite_home = \"/data/codex-sqlite\"\n",
+    )
+    .unwrap();
+    assert_eq!(database_root(&process), PathBuf::from("/data/codex-sqlite"));
 }

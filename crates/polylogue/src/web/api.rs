@@ -41,11 +41,15 @@ pub fn routes() -> Router<Arc<Web>> {
                     )
                         .into_response();
                 }
-                match body_request(c, &body) {
-                    Ok((request, evidence)) => {
-                        respond(&web, request, lifetime.caller(&evidence)).await
+                let authorship = lifetime.authorship(&web.daemon.callers, c.writes);
+                match body_request(c, &body, &authorship.author) {
+                    Ok((request, claimed)) => {
+                        respond(&web, request, lifetime.caller(&claimed, authorship)).await
                     }
-                    Err(error) => refused(&web, error, unbuilt_in_body(c, &body)),
+                    Err(error) => json_answer(
+                        &web,
+                        crate::daemon::service::error(polylogue_model::Code::BadRequest, error),
+                    ),
                 }
             },
         )
@@ -55,7 +59,11 @@ pub fn routes() -> Router<Arc<Web>> {
                   Query(pairs): Query<Vec<(String, String)>>| async move {
                 match get_request(c, &pairs) {
                     Ok(request) => {
-                        respond(&web, request, lifetime.caller(&Default::default())).await
+                        let caller = lifetime.caller(
+                            &Default::default(),
+                            lifetime.authorship(&web.daemon.callers, false),
+                        );
+                        respond(&web, request, caller).await
                     }
                     Err(failure) => json_answer(&web, Answer::error(failure)),
                 }
@@ -66,41 +74,12 @@ pub fn routes() -> Router<Arc<Web>> {
     router.layer(axum::extract::DefaultBodyLimit::disable())
 }
 
-/// A refused request: `not_built` when it names an option on the list of
-/// what is designed and not built, else a bad request.
-fn refused(web: &Web, error: String, unbuilt: Option<command_surface::Failure>) -> HttpResponse {
-    match unbuilt {
-        Some(failure) => json_answer(web, command_surface::Answer::<Value>::error(failure)),
-        None => json_answer(
-            web,
-            crate::daemon::service::error(polylogue_model::Code::BadRequest, error),
-        ),
-    }
-}
-
-/// A listed option among a POST body's arguments.
-fn unbuilt_in_body(c: &Command, body: &str) -> Option<command_surface::Failure> {
-    let body: Value = serde_json::from_str(body).ok()?;
-    crate::unbuilt::in_arguments(c.name, body.get("arguments").unwrap_or(&body))
-}
-
-/// A listed option among a GET's query names, of the row or of its step.
-fn unbuilt_in_query(c: &Command, pairs: &[(String, String)]) -> Option<command_surface::Failure> {
-    let verb = pairs
-        .iter()
-        .find(|(name, _)| name == "steps")
-        .map(|(_, verb)| verb.as_str());
-    pairs.iter().find_map(|(name, _)| {
-        verb.and_then(|verb| crate::unbuilt::option(verb, name))
-            .or_else(|| crate::unbuilt::option(c.name, name))
-    })
-}
-
 /// A POST takes the shared request or the operation's arguments. The calling
 /// session belongs to the transport, outside those arguments.
 fn body_request(
     c: &Command,
     body: &str,
+    author: &command_surface::Author,
 ) -> Result<
     (
         command_surface::RunnableRequest,
@@ -142,9 +121,8 @@ fn body_request(
         object = call;
     }
     object.entry("operation").or_insert_with(|| json!(c.name));
-    let author = command_surface::author_of(&caller, command_surface::Via::Web, None).author;
     let request = crate::commands::declarations()
-        .parse_http_call(Value::Object(object), &author)
+        .parse_http_call(Value::Object(object), author)
         .map_err(|failure| failure.message)?;
     if request.operation != c.name {
         return Err("route does not match operation".into());
@@ -158,9 +136,8 @@ pub(super) fn get_request(
     c: &Command,
     pairs: &[(String, String)],
 ) -> Result<command_surface::RunnableRequest, Failure> {
-    let request = query_request(c, pairs).map_err(|message| {
-        unbuilt_in_query(c, pairs).unwrap_or_else(|| Failure::new(FailureKind::BadRequest, message))
-    })?;
+    let request = query_request(c, pairs)
+        .map_err(|message| Failure::new(FailureKind::BadRequest, message))?;
     if request.operation != c.name {
         return Err(Failure::new(
             FailureKind::BadRequest,
@@ -298,18 +275,18 @@ fn step_query_declarations(row: &Command) -> &'static command_surface::Operation
 }
 
 /// One piece of a reply on its way from the blocking task to the response.
-enum Piece {
+enum ReplyPiece {
     Bytes(Vec<u8>),
     /// A reply with no events, and the failure its reply carries inside it.
     Answer(Box<Answer<Value>>, Option<StatusCode>),
 }
 
 /// The response side of a reply as a [`Sink`].
-struct Channel(mpsc::Sender<Piece>);
+struct Channel(mpsc::Sender<ReplyPiece>);
 
 impl Sink for Channel {
     fn try_send(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        match self.0.try_send(Piece::Bytes(bytes.to_vec())) {
+        match self.0.try_send(ReplyPiece::Bytes(bytes.to_vec())) {
             Ok(()) => Ok(bytes.len()),
             Err(mpsc::error::TrySendError::Full(_)) => Ok(0),
             Err(mpsc::error::TrySendError::Closed(_)) => Err(gone()),
@@ -317,7 +294,7 @@ impl Sink for Channel {
     }
     fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         self.0
-            .blocking_send(Piece::Bytes(bytes.to_vec()))
+            .blocking_send(ReplyPiece::Bytes(bytes.to_vec()))
             .map_err(|_| gone())
     }
 }
@@ -353,7 +330,7 @@ impl Output for Reply {
                 .and_then(FailureKind::http_status)
                 .and_then(|status| StatusCode::from_u16(status).ok());
             sender
-                .blocking_send(Piece::Answer(Box::new(answer), step_status))
+                .blocking_send(ReplyPiece::Answer(Box::new(answer), step_status))
                 .map_err(|_| gone())
         }
     }
@@ -384,12 +361,12 @@ pub(super) async fn execute(
         crate::daemon::handler::answer(&daemon, &request, &caller, &mut reply);
     });
     match pieces.recv().await {
-        Some(Piece::Answer(answer, step_status)) => {
+        Some(ReplyPiece::Answer(answer, step_status)) => {
             let mut cancel = cancel;
             cancel.disarm();
             HttpReply::Answer(answer, step_status)
         }
-        Some(Piece::Bytes(first)) => HttpReply::Stream(
+        Some(ReplyPiece::Bytes(first)) => HttpReply::Stream(
             (
                 [
                     (header::CONTENT_TYPE, "text/event-stream"),
@@ -435,7 +412,7 @@ pub(super) async fn respond(
 /// The body of a streamed response; dropping it, as when the browser goes
 /// away, cancels the request.
 struct EventBody {
-    pieces: mpsc::Receiver<Piece>,
+    pieces: mpsc::Receiver<ReplyPiece>,
     pending: Vec<u8>,
     offset: usize,
     _cancel: polylogue_store::cancellation::CancelOnDrop,
@@ -459,11 +436,11 @@ impl tokio::io::AsyncRead for EventBody {
                 return std::task::Poll::Ready(Ok(()));
             }
             match std::task::ready!(this.pieces.poll_recv(context)) {
-                Some(Piece::Bytes(bytes)) => {
+                Some(ReplyPiece::Bytes(bytes)) => {
                     this.pending = bytes;
                     this.offset = 0;
                 }
-                Some(Piece::Answer(..)) | None => return std::task::Poll::Ready(Ok(())),
+                Some(ReplyPiece::Answer(..)) | None => return std::task::Poll::Ready(Ok(())),
             }
         }
     }

@@ -25,28 +25,28 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
         }],
     );
     let empty = source_message("shared", "session", Role::Assistant, 20, vec![]);
-    let readings = [
-        MessageReading {
+    let parses = [
+        ComposeMessageParse {
             input: "capture",
             route: Route::Capture,
             main: true,
-            completion: Completion::Finished,
+            completion: FinishState::Finished,
             hash: &[0; 32],
             message: &capture,
         },
-        MessageReading {
+        ComposeMessageParse {
             input: "live",
             route: Route::Live,
             main: true,
-            completion: Completion::Finished,
+            completion: FinishState::Finished,
             hash: &[1; 32],
             message: &live,
         },
-        MessageReading {
+        ComposeMessageParse {
             input: "sparse",
             route: Route::Live,
             main: false,
-            completion: Completion::InProgress,
+            completion: FinishState::InProgress,
             hash: &[2; 32],
             message: &empty,
         },
@@ -56,14 +56,14 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
     let winners = [1, 0, 1, 1, 2, 0, 1, 1];
     for (mask, expected) in winners.into_iter().enumerate() {
         let mut inspected = Vec::new();
-        let result = message(&readings, |n| {
+        let result = message(&parses, |n| {
             inspected.push(n);
             Ok(mask & (1 << n) != 0)
         })
         .unwrap()
         .unwrap();
         assert_eq!(result.main, expected);
-        assert_eq!(result.message.blocks, readings[expected].message.blocks);
+        assert_eq!(result.message.blocks, parses[expected].message.blocks);
         assert_eq!(result.message.model.as_deref(), Some("captured-model"));
         assert_eq!(result.message.at, Timestamp::from_unix_ms(30));
         let expected_reads = if mask & 2 != 0 {
@@ -88,25 +88,25 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
             text: "same".into(),
         }],
     );
-    let readings = [
-        MessageReading {
+    let parses = [
+        ComposeMessageParse {
             input: "first",
             route: Route::Live,
             main: true,
-            completion: Completion::Finished,
+            completion: FinishState::Finished,
             hash: &[0; 32],
             message: &body,
         },
-        MessageReading {
+        ComposeMessageParse {
             input: "second",
             route: Route::Live,
             main: true,
-            completion: Completion::Finished,
+            completion: FinishState::Finished,
             hash: &[0; 32],
             message: &body,
         },
     ];
-    let result = message(&readings, |n| {
+    let result = message(&parses, |n| {
         if n == 0 {
             Ok(true)
         } else {
@@ -117,14 +117,14 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
     .unwrap();
     assert_eq!(result.main, 0);
     assert!(matches!(
-        message(&readings, |_| Err(crate::StoreError::Invalid(
+        message(&parses, |_| Err(crate::StoreError::Invalid(
             "needed fact".into()
         ))),
         Err(crate::StoreError::Invalid(reason)) if reason == "needed fact"
     ));
     assert!(message(&[], |_| unreachable!()).unwrap().is_none());
     assert_eq!(
-        message(std::slice::from_ref(&readings[0]), |_| unreachable!())
+        message(std::slice::from_ref(&parses[0]), |_| unreachable!())
             .unwrap()
             .unwrap()
             .main,

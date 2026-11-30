@@ -8,7 +8,7 @@
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 1;
 
 parser_modules! {}
 
@@ -17,7 +17,7 @@ use crate::document::{Sink, first_key, message_id, session_id};
 use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
-use crate::parse::{MessageRow, Output, Parse};
+use crate::parse::{Output, Parse};
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
     Attachment, AttachmentDirection, Block, Json, Message, PromptKind, Role, Session, SessionKind,
@@ -44,7 +44,7 @@ pub fn open(_path: &Path) -> Option<Parse> {
     })))
 }
 
-pub struct OpenAiChat {
+pub(crate) struct OpenAiChat {
     state: ChatState,
 }
 
@@ -120,7 +120,7 @@ impl ExportParser for OpenAiChat {
         &mut self,
         length: u64,
         _first: Option<&[u8]>,
-    ) -> Result<Option<crate::parse::Step>, String> {
+    ) -> Result<Option<crate::parse::ParseStep>, String> {
         let (fallback, doc) = self
             .state
             .metadata
@@ -129,7 +129,7 @@ impl ExportParser for OpenAiChat {
         let mut output = Output::default();
         let mut records = Records::default();
         self.start_session(&doc, &fallback, &mut Sink::new(&mut output, &mut records));
-        Ok(Some(crate::parse::Step {
+        Ok(Some(crate::parse::ParseStep {
             output,
             counts: records.finish().map_err(|e| e.to_string())?,
             start: 0,
@@ -217,15 +217,7 @@ impl ExportParser for OpenAiChat {
                 production: Default::default(),
             }
         };
-        let offset = sink.position();
-        sink.out.messages.push(MessageRow {
-            response: None,
-            page_text: false,
-            id_kind,
-            offset,
-            end: offset + 1,
-            message,
-        });
+        sink.push_message(id_kind, message);
         sink.records.record(&kind, &RecordOutcome::Used);
         Ok(())
     }

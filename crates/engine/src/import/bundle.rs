@@ -33,9 +33,6 @@ fn stage_record(
             .map_err(|error| error.to_string())?;
     }
     if let Record::Authored(authored) = &record {
-        if authored.prepared.outcome.pending {
-            return Err("a bundle cannot contain an unconfirmed authored outcome".into());
-        }
         polylogue_store::authored_records::validate(&authored.prepared)
             .map_err(|error| error.to_string())?;
     }
@@ -237,9 +234,14 @@ pub(super) fn preflight(members: &mut [package::Member]) -> std::io::Result<()> 
             ));
         }
         for (index, member) in members.iter().enumerate() {
-            if !member.container
-                && member.path.starts_with(&root)
-                && member.parent.map(|p| p.0) == members[primary].parent.map(|p| p.0)
+            let container = |member: &package::Member| {
+                member
+                    .in_container
+                    .as_ref()
+                    .map(|container| container.container)
+            };
+            if member.path.starts_with(&root)
+                && container(member) == container(&members[primary])
                 && !listed.contains(&index)
             {
                 return Err(std::io::Error::new(

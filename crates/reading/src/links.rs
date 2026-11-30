@@ -24,7 +24,7 @@ struct Frame {
 }
 
 /// One step of the walk.
-enum Step {
+enum WalkStep {
     Node {
         session: String,
         /// The node whose link reached it, with that link's kind and reason.
@@ -187,7 +187,7 @@ impl<'r, 'a> Walk<'r, 'a> {
     }
 
     /// The next step, or `None` at the end of the walk.
-    fn forward(&mut self) -> Result<Option<Step>, Error> {
+    fn forward(&mut self) -> Result<Option<WalkStep>, Error> {
         loop {
             let Some(top) = self.frames.last_mut() else {
                 return Ok(None);
@@ -207,7 +207,7 @@ impl<'r, 'a> Walk<'r, 'a> {
                 if parent.is_none() {
                     continue;
                 }
-                return Ok(Some(Step::Cross { link }));
+                return Ok(Some(WalkStep::Cross { link }));
             }
             let (links, references) = links_of(self.reader, &link.child)?;
             // A starting position is a virtual incoming link for deduplication.
@@ -223,7 +223,7 @@ impl<'r, 'a> Walk<'r, 'a> {
                 taken: 0,
             });
             self.before += 1;
-            return Ok(Some(Step::Node {
+            return Ok(Some(WalkStep::Node {
                 session: link.child.clone(),
                 joined: parent.map(|_| link),
                 references,
@@ -233,7 +233,7 @@ impl<'r, 'a> Walk<'r, 'a> {
     }
 
     /// The step before the place, or `None` at the start of the walk.
-    fn backward(&mut self) -> Result<Option<Step>, Error> {
+    fn backward(&mut self) -> Result<Option<WalkStep>, Error> {
         loop {
             let depth = self.frames.len();
             let top = self.frames.last_mut().expect("the walk's top");
@@ -251,7 +251,7 @@ impl<'r, 'a> Walk<'r, 'a> {
                 self.before -= 1;
                 let (_, references) = links_of(self.reader, &session)?;
                 let parents = structural_parents(self.reader, &session)?;
-                return Ok(Some(Step::Node {
+                return Ok(Some(WalkStep::Node {
                     session,
                     joined: parent.map(|_| link),
                     references,
@@ -272,7 +272,7 @@ impl<'r, 'a> Walk<'r, 'a> {
                 if parent.is_none() {
                     continue;
                 }
-                return Ok(Some(Step::Cross { link }));
+                return Ok(Some(WalkStep::Cross { link }));
             }
             // Its subtree ends just before here: go back from its end.
             let (links, _) = links_of(self.reader, &link.child)?;
@@ -287,7 +287,7 @@ impl<'r, 'a> Walk<'r, 'a> {
 }
 
 /// The items of one step.
-fn items(reader: &Reader<'_>, seed: &SessionId, step: &Step) -> Result<Vec<ReadItem>, Error> {
+fn items(reader: &Reader<'_>, seed: &SessionId, step: &WalkStep) -> Result<Vec<ReadItem>, Error> {
     let edge = |link: &SessionLink, cross| ReadItem {
         source: Source::record(format!("session:{}", link.parent)),
         kind: ItemKind::Card {
@@ -297,15 +297,18 @@ fn items(reader: &Reader<'_>, seed: &SessionId, step: &Step) -> Result<Vec<ReadI
                 relation: link.kind.clone(),
                 reason: link.reason.clone(),
                 cross_link: cross,
-                branch_point: link.branch_point.as_ref().map(|at| format!("message:{at}")),
+                branch_point: link
+                    .branch_point
+                    .as_ref()
+                    .map(|at| polylogue_model::message_reference(&at.to_string())),
                 spawning_call: link.spawning_call.clone(),
                 copies_prefix: link.copies_prefix,
             }),
         },
     };
     let (session, joined, references, parents) = match step {
-        Step::Cross { link } => return Ok(vec![edge(link, true)]),
-        Step::Node {
+        WalkStep::Cross { link } => return Ok(vec![edge(link, true)]),
+        WalkStep::Node {
             session,
             joined,
             references,
@@ -379,7 +382,7 @@ fn walk_items(
     seed: &SessionId,
     walk: &mut Walk<'_, '_>,
     direction: ReadDirection,
-    mut each: impl FnMut(&Step, Vec<ReadItem>, LinksPlace) -> Result<bool, Error>,
+    mut each: impl FnMut(&WalkStep, Vec<ReadItem>, LinksPlace) -> Result<bool, Error>,
 ) -> Result<bool, Error> {
     loop {
         let step = match direction {
@@ -428,7 +431,7 @@ pub(super) fn page(
         cursor,
         ..
     } = request;
-    let (format, limits, digest) = super::page_terms(request)?;
+    let (format, limits, digest) = super::page_terms(request);
     let key = super::cursor_seal(reader)?;
     let graph_version = reader.lineage_version()?;
     let seed = &scope.session;
@@ -470,7 +473,7 @@ pub(super) fn page(
         &mut walk,
         direction,
         |step, step_items, place| {
-            let node = matches!(step, Step::Node { .. });
+            let node = matches!(step, WalkStep::Node { .. });
             let (size, cost) = encoded_size(&step_items);
             if !steps.is_empty()
                 && (used + size > limits.bytes.get()
@@ -537,8 +540,8 @@ pub(super) fn page(
     let snapshot = ReadPageSnapshot {
         query: target.clone(),
         ran_at: operation.ran_at,
-        read_position: reader.change_position()?,
-        freshness: services.freshness(reader)?,
+        read_position: reader.read_position()?,
+        missing: services.missing(reader)?,
         incomplete: Vec::new(),
     };
     Ok(ReadPage {
@@ -583,7 +586,7 @@ pub(super) fn stream(
         &mut walk,
         ReadDirection::After,
         |step, items, _| {
-            if let Step::Node { session, .. } = step
+            if let WalkStep::Node { session, .. } = step
                 && let Ok(id) = SessionId::parse(session)
                 && reader.session(&id)?.is_some()
             {

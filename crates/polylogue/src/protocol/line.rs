@@ -87,14 +87,14 @@ impl LineAnswer {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StepsAnswer {
-    pub resolved: Option<Resolved>,
+    pub resolved: Option<ResolvedRows>,
     pub steps: Vec<StepReport>,
 }
 
 /// The rows the line acted on, resolved once.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Resolved {
+pub struct ResolvedRows {
     /// The selection's query text, when it is a query
     pub query: Option<String>,
     pub count: u64,
@@ -149,14 +149,13 @@ pub enum StepAnswer {
     Streamed(Box<polylogue_model::read::ReadFooter>),
     /// The follow's events were delivered through these final marks.
     Followed(Box<super::follow::Marks>),
-    Picked(Vec<String>),
     Brief(Box<crate::brief::BriefReply>),
     Wrote(UserOutcome),
     WroteEach(AssertQueryOutcome),
     Saved(SaveReport),
     Sent(super::acts::SendReport),
     /// What `answer`, `interrupt` and `resume --in` did to each session.
-    Acted(Vec<super::acts::Acted>),
+    Acted(Vec<super::acts::ActReply>),
     Resume(Box<super::resume::Answer>),
 }
 
@@ -204,6 +203,6 @@ polylogue_model::stored_names! {
         Query => "query",
         Reference => "reference",
         References => "references",
-        KeptResult => "kept_result",
+        SavedResult => "saved_result",
     }
 }

@@ -7,22 +7,16 @@ fn manifest() -> Manifest {
         query: format!("query:{}", "a".repeat(64)),
         query_text: "sessions".into(),
         ran_at: Timestamp::from_unix_ms(1).unwrap(),
-        read_position: ChangePosition {
+        read_position: ReadPosition {
             index_instance: "generation".into(),
             index: 2,
-            archive: 3,
+            inputs: 3,
+            authored: 4,
+            queries: 5,
         },
-        freshness: crate::freshness::ReadFreshness {
-            local: crate::freshness::ReadCompleteness {
-                search: crate::freshness::CompletenessDimension::Incomplete(vec![
-                    crate::freshness::CountedReason::new(
-                        crate::freshness::CompletenessReason::SearchPending,
-                    ),
-                ]),
-                ..crate::freshness::ReadCompleteness::empty()
-            },
-            sinex: crate::freshness::IndexFreshness::Standalone,
-        },
+        missing: vec![crate::missing::Missing::new(
+            crate::missing::MissingKind::SearchText,
+        )],
         counts: Counts::default(),
         flags: Flags {
             format: Format::Json,
@@ -42,7 +36,7 @@ fn manifest() -> Manifest {
 fn bundle_header_refuses_earlier_and_newer_formats() {
     let mut value = manifest();
     assert_eq!(value.validate(), Ok(()));
-    for version in [0, 1, 2, 3, 4, 5, 6, 8, u32::MAX] {
+    for version in [0, 2, u32::MAX] {
         value.version = version;
         assert_eq!(
             value.validate(),
@@ -70,7 +64,13 @@ fn manifest_refuses_a_query_that_is_no_question_or_run_and_a_bad_position() {
     value.read_position.index = -1;
     assert_eq!(value.validate(), Err(BundleError::InvalidPosition));
     let mut value = manifest();
-    value.read_position.archive = -1;
+    value.read_position.inputs = -1;
+    assert_eq!(value.validate(), Err(BundleError::InvalidPosition));
+    let mut value = manifest();
+    value.read_position.authored = -1;
+    assert_eq!(value.validate(), Err(BundleError::InvalidPosition));
+    let mut value = manifest();
+    value.read_position.queries = -1;
     assert_eq!(value.validate(), Err(BundleError::InvalidPosition));
 }
 
@@ -417,15 +417,15 @@ fn hook_injection_keeps_message_and_imports_as_declared() {
 fn declared_blob_records_require_blob_transfer() {
     let mut value: Manifest = serde_json::from_str(
         r#"{
-        "format":"polylogue-bundle","version":7,
+        "format":"polylogue-bundle","version":1,
         "query":"query:0000000000000000000000000000000000000000000000000000000000000000",
         "query_text":"synthetic","ran_at":"2026-01-01T00:00:00Z",
-        "read_position":{"index_instance":"synthetic","index":0,"archive":0},
+        "read_position":{"index_instance":"synthetic","index":0,"inputs":0,"authored":0,"queries":0},
         "counts":{"sessions":0,"messages":0,"documents":0,"events":0,"links":0,
                   "authored":0,"annotations":0,"text_fragments":0,"alternates":0,"alternate_parts":0,"blobs":1},
         "flags":{"format":"jsonl","with_blobs":false,
                  "read":{"view":"transcript","hide":["annotations"]}},
-        "enabled_alternates":[],"author":"script:fixture","freshness":{"local":{"parsing":{"state":"complete"},"derivation":{"state":"complete"},"search":{"state":"complete"},"confirmed_stream":{"state":"not_applicable"},"kept_chains":0,"raw_only_chains":0},"sinex":{"mode":"standalone"}}
+        "enabled_alternates":[],"author":"script:fixture"
     }"#,
     )
     .unwrap();
@@ -448,9 +448,7 @@ fn annotation_record_carries_no_invented_request() {
         root: "imported-root".into(),
         kind: AnnotationKind::Note,
         key: None,
-        value: Some(
-            serde_json::json!({"text":"original text","predecessor":{"id":"old-17","extra":["preserved",2]}}),
-        ),
+        value: Some(serde_json::json!("original text")),
         author: Author::Operator,
         via: crate::authorship::Channel::Import,
         machine: "importing-host".into(),

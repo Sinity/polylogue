@@ -1,6 +1,6 @@
 //! An export imported into a fresh archive gives the same sessions and IDs,
 //! and the same user state: notes with their revisions, withdrawals and
-//! judgments, settings, kept results, deliveries, chat actions, import_job
+//! judgments, settings, saved results, deliveries, chat actions, import_job
 //! jobs, restored as recorded historical effects through the bundle.
 use super::*;
 use polylogue_model::annotation::{
@@ -16,18 +16,25 @@ use polylogue_model::user::{ImportJobCounts, ImportJobReport, NewImportJob};
 use polylogue_model::{Author, DeliveryOutcome, Reference, Timestamp};
 use std::io::Write;
 
-/// The user-state tables, row by row, without the write counter, which
-/// counts this archive's own transactions. Whether an action may run here is
+/// The user-state tables, row by row, without commit numbers, which
+/// count this archive's own transactions. Whether an action may run here is
 /// checked separately: imported chat and import job histories are historical.
 const USER_STATE: &[(&str, &str)] = &[
-    ("client_request", "id, content_hash, created_at, request"),
+    (
+        "request",
+        "id, content_hash, created_at, request, outcome, effect",
+    ),
     (
         "annotation",
         "id,root,kind,key,value,author,via,machine,created_at,valid_until",
     ),
     ("annotation_link", "annotation,role,ref,seen_hash,quote"),
-    ("revision_state", "*"),
-    ("saved_rows", "*"),
+    ("annotation_current", "*"),
+    (
+        "saved_result",
+        "id, name, query, ran_at, read_position, unit, shape, columns_json, match_columns_json, output_json, row_identity, coverage_json, row_count",
+    ),
+    ("saved_result_row", "*"),
     (
         "delivery",
         "id, recipient_kind, recipient_id, sender, event, cwd, at, content_hash, bytes, body, refs_json, left_out_json",
@@ -40,12 +47,12 @@ const USER_STATE: &[(&str, &str)] = &[
     ("chat_action_attachment", "*"),
     (
         "chat_action_event",
-        "action, position, at, kind, phase, detail, by, receipt_json",
+        "action, at, kind, phase, detail, by, receipt_json",
     ),
     ("import_job", "id, provider, since, created_at"),
     (
         "import_job_event",
-        "job, position, at, kind, by, provider_position, listed, captured, unchanged, failed, detail",
+        "job, at, kind, by, provider_position, listed, captured, unchanged, failed, detail",
     ),
 ];
 
@@ -56,7 +63,7 @@ fn user_state(w: &ClaudeHome) -> Vec<(String, serde_json::Value)> {
         .iter()
         .map(|(table, columns)| {
             let mut rows: Vec<String> = reader
-                .query(&format!("SELECT {columns} FROM a.{table}"), &[])
+                .query(&format!("SELECT {columns} FROM authored.{table}"), &[])
                 .unwrap()
                 .iter()
                 .map(ToString::to_string)
@@ -180,13 +187,13 @@ fn export_file(w: &ClaudeHome, sessions: &[&str]) -> std::path::PathBuf {
         }
     }
     let commits: std::collections::BTreeMap<_, _> = reader
-        .query("SELECT id,commit_seq FROM source_client_request", &[])
+        .query("SELECT id,commit_number FROM authored.request", &[])
         .unwrap()
         .into_iter()
         .map(|row| {
             (
                 row["id"].as_str().unwrap().to_owned(),
-                row["commit_seq"].as_u64().unwrap(),
+                row["commit_number"].as_u64().unwrap(),
             )
         })
         .collect();
@@ -207,11 +214,8 @@ fn export_file(w: &ClaudeHome, sessions: &[&str]) -> std::path::PathBuf {
             query: format!("query:{}", "0".repeat(64)),
             query_text: "synthetic session and authored state".into(),
             ran_at: Timestamp::from_unix_ms(1_790_000_000_000).unwrap(),
-            read_position: reader.change_position().unwrap(),
-            freshness: polylogue_model::freshness::ReadFreshness {
-                local: polylogue_model::freshness::ReadCompleteness::empty(),
-                sinex: polylogue_model::freshness::IndexFreshness::Standalone,
-            },
+            read_position: reader.read_position().unwrap(),
+            missing: Vec::new(),
             enabled_alternates: Vec::new(),
             author: Author::Operator,
             notes: Vec::new(),
@@ -256,7 +260,7 @@ fn an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_
         n.set(n.get() + 1);
         writes
             .archive()
-            .user(polylogue_store::writer::UserSubmission {
+            .user(polylogue_store::writer::CheckedRequest {
                 request: request(n.get(), w, author),
                 scope: None,
                 preparation: Some(polylogue_store::user_writes::PreparationContext::new(vec![
@@ -332,7 +336,7 @@ fn an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_
         text: "a synthetic brief".into(),
         refs: vec!["session:claude-code:s1".into()],
         left_out: vec![],
-        prepared_position: None,
+        read_position: None,
     }));
     write(UserWrite::DeliveryEvent {
         delivery,
@@ -407,11 +411,11 @@ fn an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_
     assert_eq!(user_state(&fresh), source_state);
     assert_eq!(stored_authored(&fresh), source_authored);
     assert_eq!(
-        fresh.count("SELECT count(*) AS n FROM a.chat_action WHERE execution='historical'"),
+        fresh.count("SELECT count(*) AS n FROM authored.chat_action WHERE execution='historical'"),
         1
     );
     assert_eq!(
-        fresh.count("SELECT count(*) AS n FROM a.import_job WHERE execution='historical'"),
+        fresh.count("SELECT count(*) AS n FROM authored.import_job WHERE execution='historical'"),
         1
     );
 

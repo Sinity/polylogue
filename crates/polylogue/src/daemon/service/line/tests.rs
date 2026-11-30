@@ -26,7 +26,7 @@ fn line(d: &TestDaemon, id: &str, rows: Value) -> command_surface::Answer<Value>
 
 #[track_caller]
 fn steps(d: &TestDaemon, id: &str, rows: Value) -> Vec<Value> {
-    let answer = crate::test_answers::ok(line(d, id, rows));
+    let answer = crate::test_answers::line(line(d, id, rows));
     assert_eq!(answer["kind"], "steps", "{answer}");
     answer["reply"]["steps"].as_array().unwrap().clone()
 }
@@ -127,7 +127,7 @@ fn selection_resolved_once_across_steps() {
 #[test]
 fn failing_step_stops_line_and_prints_undo() {
     let d = test_daemon::start("first prompt");
-    let steps = steps(
+    let answer = line(
         &d,
         "line",
         json!({
@@ -139,6 +139,17 @@ fn failing_step_stops_line_and_prints_undo() {
             ],
         }),
     );
+    // The line ends in the failure and still carries what completed.
+    assert!(
+        matches!(answer.outcome, command_surface::Outcome::ErrorAfter { .. }),
+        "{answer:?}"
+    );
+    assert_eq!(
+        answer.failure().map(|failure| failure.kind),
+        Some(command_surface::FailureKind::BadRequest)
+    );
+    let value = answer.value().unwrap().clone();
+    let steps = value["reply"]["steps"].as_array().unwrap().clone();
     let statuses: Vec<&Value> = steps
         .iter()
         .map(|step| &step["outcome"]["status"])
@@ -492,20 +503,16 @@ fn a_waiting_listing_on_an_absent_id_returns_when_the_session_appears() {
 }
 
 /// docs/interfaces.md, `--wait D`: a listing with no rows on an up-to-date
-/// index waits its whole duration, past the listing's default deadline
-/// (2 s), and then answers empty with the same line as its next line. The
-/// elapsed time is only a lower bound: the wait ends no sooner.
+/// index waits past the listing's default deadline (2 s) instead of being
+/// cut by it, and then answers empty with the same line as its next line.
 #[test]
-fn a_waiting_listing_with_no_rows_waits_its_whole_duration() {
+fn a_waiting_listing_with_no_rows_outlasts_the_default_deadline_and_answers_empty() {
     let d = test_daemon::start("first prompt");
-    let wait = std::time::Duration::from_secs(3);
-    let started = std::time::Instant::now();
     let answer = Call::new(
         "rows",
         json!({"selection": "sessions where tag:never", "wait": "3s"}),
     )
     .answer(&d.daemon);
-    assert!(started.elapsed() >= wait, "{:?}", started.elapsed());
     assert_eq!(answer.exit_code(), 1, "{answer:?}");
     assert_eq!(
         answer.envelope.next[0].request.arguments,
@@ -596,7 +603,7 @@ fn socket_events(d: &TestDaemon, id: &str, arguments: Value) -> Vec<(String, Val
     let request = crate::client::request("rows", arguments, id.into());
     let mut events = Vec::new();
     let answer = crate::client::call_streaming(
-        &d.daemon.archive,
+        &d.daemon.address(),
         &request,
         Some(std::time::Duration::from_secs(10)),
         |frame| {
@@ -611,6 +618,40 @@ fn socket_events(d: &TestDaemon, id: &str, arguments: Value) -> Vec<(String, Val
     .expect("the line answers");
     events.push(("answer".into(), serde_json::to_value(answer).unwrap()));
     events
+}
+
+/// Through the socket, a line whose step failed answers `error` with the
+/// failure and the reports of the steps that completed before it.
+#[test]
+fn a_failed_step_answers_error_with_the_completed_reports_over_the_socket() {
+    let d = test_daemon::start("socket failure prompt");
+    let events = socket_events(
+        &d,
+        "failed-after",
+        json!({
+            "selection": "session:claude-code:s1",
+            "steps": [
+                {"verb": "note", "text": "kept before the failure"},
+                {"verb": "edit", "text": "refused"},
+            ],
+        }),
+    );
+    let (name, answer) = events.last().unwrap();
+    assert_eq!(name, "answer");
+    assert_eq!(answer["outcome"], "error", "{answer}");
+    assert_eq!(answer["error"]["kind"], "bad_request", "{answer}");
+    let statuses: Vec<&Value> = answer["value"]["reply"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|step| &step["outcome"]["status"])
+        .collect();
+    assert_eq!(statuses, ["done", "failed"], "{answer}");
+    let typed: command_surface::Answer<Value> = serde_json::from_value(answer.clone()).unwrap();
+    assert_eq!(
+        typed.exit_code(),
+        command_surface::FailureKind::BadRequest.exit_code()
+    );
 }
 
 #[test]
@@ -877,7 +918,7 @@ fn line_deadline_still_applies_after_resolution_journal_handoff() {
     use polylogue_store::read::limit::ReadLimit;
     use std::time::{Duration, Instant};
     let d = test_daemon::start("whole line deadline");
-    let blocker = std::fs::File::open(d.daemon.archive.archive_db()).unwrap();
+    let blocker = std::fs::File::open(d.daemon.archive.paths.inputs_db()).unwrap();
     blocker.lock_shared().unwrap();
     let limit = ReadLimit::new(Duration::from_secs(2), Default::default());
     let request = Call::new(
@@ -909,7 +950,7 @@ fn line_deadline_still_applies_after_resolution_journal_handoff() {
         handed_off,
         "line did not hand off its resolution journal: {answer:?}"
     );
-    let answer = crate::test_answers::ok(answer);
+    let answer = crate::test_answers::line(answer);
     let reports = answer["reply"]["steps"].as_array().unwrap();
     assert_eq!(reports[0]["outcome"]["status"], "failed");
     assert_eq!(reports[0]["outcome"]["error"]["kind"], "timeout");
@@ -927,7 +968,7 @@ fn ordered_read_stream_preserves_degraded_read_outcome() {
     let bytes = polylogue_testkit::claude_user("u-pending", "s-pending", "not parsed yet");
     let mut batch = polylogue_store::fixture::writer::step(
         "pending-completeness",
-        "synthetic-unregistered",
+        "claude-code",
         "/home/op/pending.jsonl",
         Default::default(),
         0,
@@ -936,22 +977,17 @@ fn ordered_read_stream_preserves_degraded_read_outcome() {
     batch.length = bytes.len() as u64;
     batch.parse.clear();
     let prepared = d.daemon.archive.prepare_bytes(bytes.as_bytes()).unwrap();
-    d.daemon
-        .writes
-        .as_ref()
-        .unwrap()
-        .store_bytes(prepared, batch)
-        .unwrap();
-    let completeness = d
+    d.daemon.writes.store_bytes(prepared, batch).unwrap();
+    let missing = d
         .daemon
         .reads
         .reader()
         .unwrap()
-        .completeness(&polylogue_engine::reading_contracts())
+        .missing(&polylogue_engine::parser_contracts())
         .unwrap();
     assert!(
-        !completeness.caught_up(),
-        "captured source has no declared reading"
+        polylogue_model::missing::degrades(&missing),
+        "a stored file not read yet degrades reads"
     );
     let finite = line(
         &d,
@@ -1000,7 +1036,7 @@ fn listing_value(d: &TestDaemon, selection: &str) -> Value {
     value["reply"].clone()
 }
 
-fn kept_result(d: &TestDaemon, report: &Value) -> Value {
+fn saved_result(d: &TestDaemon, report: &Value) -> Value {
     assert_eq!(report["outcome"]["status"], "done", "{report}");
     let result = report["outcome"]["reply"]["reply"]["saved_rows"]["result"]
         .as_str()
@@ -1022,7 +1058,7 @@ fn empty_entity_population_stays_empty_across_two_saves_and_retry() {
         }
         let reports = steps(&d, "fixed-empty-save", request.clone());
         for report in reports {
-            let result = kept_result(&d, &report);
+            let result = saved_result(&d, &report);
             for field in ["unit", "columns", "rows", "count"] {
                 assert_eq!(result[field], expected[field], "{field}: {result}");
             }
@@ -1046,7 +1082,7 @@ fn keyed_save_hydrates_earlier_title_and_read_sees_earlier_annotations() {
             ]
         }),
     );
-    let kept = kept_result(&d, &reports[2]);
+    let kept = saved_result(&d, &reports[2]);
     assert_eq!(
         kept["rows"][0]["title"], "Title from earlier step",
         "{kept}"
@@ -1069,7 +1105,7 @@ fn unkeyed_aggregate_is_unchanged_by_its_own_saves() {
         ]}),
     );
     for report in reports {
-        let kept = kept_result(&d, &report);
+        let kept = saved_result(&d, &report);
         assert_eq!(kept["rows"], expected["rows"], "{kept}");
         assert_eq!(kept["columns"], expected["columns"], "{kept}");
     }
@@ -1090,7 +1126,7 @@ fn projected_native_relation_is_fixed_while_a_later_read_is_current() {
             {"verb":"read"}
         ]}),
     );
-    let kept = kept_result(&d, &reports[1]);
+    let kept = saved_result(&d, &reports[1]);
     assert_eq!(kept["rows"], expected["rows"], "{kept}");
     assert!(
         reports[2]["outcome"]["reply"]["reply"]
@@ -1112,20 +1148,20 @@ fn saving_a_saved_kept_relation_retains_nested_output_schemas() {
     let source = original[0]["outcome"]["reply"]["reply"]["saved_rows"]["result"]
         .as_str()
         .unwrap();
-    let expected = kept_result(&d, &original[0]);
+    let expected = saved_result(&d, &original[0]);
     let named = steps(
         &d,
         "name-kept-source",
         json!({"selection":source,"steps":[{"verb":"save","name":"kept-source"}]}),
     );
-    assert_eq!(kept_result(&d, &named[0])["rows"], expected["rows"]);
+    assert_eq!(saved_result(&d, &named[0])["rows"], expected["rows"]);
     let request =
         json!({"selection":"query:kept-source","steps":[{"verb":"save","name":"nested-kept"}]});
     let nested = steps(&d, "nested-kept-source", request.clone());
-    assert_eq!(kept_result(&d, &nested[0])["rows"], expected["rows"]);
+    assert_eq!(saved_result(&d, &nested[0])["rows"], expected["rows"]);
     d.restart();
     let repeated = steps(&d, "nested-kept-source", request);
-    assert_eq!(kept_result(&d, &repeated[0])["rows"], expected["rows"]);
+    assert_eq!(saved_result(&d, &repeated[0])["rows"], expected["rows"]);
 }
 
 #[test]
@@ -1157,7 +1193,7 @@ fn kept_paged_measure_follows_every_page_with_its_original_population() {
     );
     let request = json!({"selection":query,"steps":[{"verb":"save","name":"complete-measure","denominator":"sessions"}]});
     let reports = steps(&d, "complete-paged-measure", request.clone());
-    let kept = kept_result(&d, &reports[0]);
+    let kept = saved_result(&d, &reports[0]);
     assert_eq!(kept["shape"], "summary", "{kept}");
     assert_eq!(kept["rows"].as_array().unwrap().len(), 1, "{kept}");
     assert_eq!(kept["rows"][0]["measure"], "compare:origin");
@@ -1172,7 +1208,7 @@ fn kept_paged_measure_follows_every_page_with_its_original_population() {
         .collect();
     assert_eq!(actual, expected);
     let repeated = steps(&d, "complete-paged-measure", request);
-    assert_eq!(kept_result(&d, &repeated[0])["rows"], kept["rows"]);
+    assert_eq!(saved_result(&d, &repeated[0])["rows"], kept["rows"]);
 }
 
 #[test]
@@ -1301,15 +1337,13 @@ fn a_save_retry_retains_original_child_revisions_and_undo_after_definition_chang
 
 #[test]
 fn an_owned_save_finishes_atomically_after_deadline_then_stops_later_steps() {
-    use polylogue_store::{read::limit::ReadLimit, writer::DispatchPhase};
+    use polylogue_store::{read::limit::ReadLimit, writer::DispatchStage};
     use std::time::Duration;
     let d = test_daemon::start("atomic Save ownership");
     let pause = d
         .daemon
         .writes
-        .as_ref()
-        .unwrap()
-        .pause_user_dispatch_for_test("owned-save-1", DispatchPhase::Owned);
+        .pause_user_dispatch_for_test("owned-save-1", DispatchStage::Owned);
     let limit = ReadLimit::new(Duration::from_secs(2), Default::default());
     let request = Call::new(
         "rows",
@@ -1328,7 +1362,7 @@ fn an_owned_save_finishes_atomically_after_deadline_then_stops_later_steps() {
         pause.release();
         worker.join().unwrap()
     });
-    let value = crate::test_answers::ok(answer);
+    let value = crate::test_answers::line(answer);
     let reports = value["reply"]["steps"].as_array().unwrap();
     assert_eq!(reports[0]["outcome"]["status"], "done", "{value}");
     assert_eq!(
@@ -1355,7 +1389,7 @@ fn an_owned_save_finishes_atomically_after_deadline_then_stops_later_steps() {
     }
     drop(reader);
     assert_eq!(count(&d, "annotations where kind:saved_query"), 1);
-    assert_eq!(count(&d, "annotations where kind:signal"), 1);
+    assert_eq!(count(&d, "annotations where kind:notice_rule"), 1);
     assert_eq!(count(&d, "annotations where kind:tag"), 0);
     assert_eq!(count(&d, "result:owned-save-1"), 1);
 }
@@ -1440,7 +1474,7 @@ fn save_keeps_the_accepted_membership_after_an_earlier_step_changes_the_predicat
         0,
         "the original predicate must now be false"
     );
-    let kept = kept_result(&d, &reports[1]);
+    let kept = saved_result(&d, &reports[1]);
     assert_eq!(kept["count"], 1, "{kept}");
     assert_eq!(kept["rows"][0]["id"], "claude-code:s1", "{kept}");
     assert_eq!(

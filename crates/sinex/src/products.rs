@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 mod ai;
 mod record;
 pub use record::{
-    Material, Product, ProductWrite, Reading, SourceLocation, SourceRecord, ToolCall, parse,
+    Material, ParseSource, Product, ProductWrite, SourceLocation, SourceRecord, ToolCall, parse,
 };
 
 /// Decode a confirmed event whose kind definition is the one Polylogue declares.
@@ -30,7 +30,6 @@ pub fn decode_source(
 pub fn kind(product: &Product) -> &'static str {
     match product {
         Product::Interpreted { .. } => "polylogue.interpreted",
-        Product::AttachmentBinding { .. } => "polylogue.attachment_binding",
         Product::Input { .. } => crate::kinds::INPUT_KIND,
         Product::Blob(_) => "polylogue.blob",
         Product::Session { .. } => "polylogue.session",
@@ -64,19 +63,18 @@ pub fn kind(product: &Product) -> &'static str {
             | UserWrite::ReviseAnnotations { .. }
             | UserWrite::WithdrawAnnotations { .. }
             | UserWrite::SetSetting { .. } => "polylogue.annotation",
-            UserWrite::Deliver(_) | UserWrite::DeliveredAdvice(_) => "polylogue.delivery",
+            UserWrite::Deliver(_) | UserWrite::Delivered(_) => "polylogue.delivery",
             UserWrite::DeliveryEvent { .. } => "polylogue.delivery_outcome",
             _ => "polylogue.request",
         },
     }
 }
 
-/// Source copies remain separate readings of one natural record. This keeps
+/// Source copies remain separate parses of one natural record. This keeps
 /// every source rank and provider attribute when another copy arrives.
-pub fn key(product: &Product, _occurrence: u64) -> Result<String> {
+pub fn key(product: &Product) -> Result<String> {
     let natural = match product {
         Product::Interpreted { record, .. } => json!([record.reference, record.value_hash]),
-        Product::AttachmentBinding { record } => json!([record.selection()]),
         Product::Input { rows, .. } => json!([
             rows.input,
             rows.revision,
@@ -98,7 +96,7 @@ pub fn key(product: &Product, _occurrence: u64) -> Result<String> {
         Product::PrefixMember { facts, .. } => json!([facts]),
         Product::Background { facts, .. } => json!([facts.session, facts.task_id]),
         Product::Repository { facts, .. } => json!([facts.path]),
-        Product::ParseProgress { reading, .. } => json!([reading.start]),
+        Product::ParseProgress { parse, .. } => json!([parse.start]),
         Product::Request(request) => json!([request.request.id]),
         Product::RestoredRequest { prepared } => json!([prepared.request.id]),
         Product::RestoredAnnotation { fact, import } => match import {
@@ -110,19 +108,19 @@ pub fn key(product: &Product, _occurrence: u64) -> Result<String> {
         Product::QueryRunOutcome { outcome } => json!([outcome.run]),
         Product::Coverage(coverage) => json!([coverage.machine]),
     };
-    let source = product.reading().map(|reading| match &reading.delivery {
+    let source = product.parse().map(|parse| match &parse.delivery {
         Some(delivery) => json!([
-            reading.input.id,
-            reading.chain,
+            parse.input.id,
+            parse.chain,
             [
                 "export_delivery",
                 delivery.version,
                 delivery.ordinal,
                 delivery.prefix_hash,
-                reading.source_length
+                parse.source_length
             ]
         ]),
-        None => json!([reading.input.id, reading.chain]),
+        None => json!([parse.input.id, parse.chain]),
     });
     Ok(
         blake3::hash(&serde_json::to_vec(&(kind(product), source, natural))?)
@@ -132,7 +130,7 @@ pub fn key(product: &Product, _occurrence: u64) -> Result<String> {
 }
 
 /// A Sinex event payload carries its declared domain values whatever the local index holds.
-pub fn payload(product: &Product, occurrence: u64) -> Result<Value> {
+pub fn payload(product: &Product) -> Result<Value> {
     let mut payload = match product {
         Product::Interpreted { .. } => unreachable!("a contribution is local metadata"),
         Product::ToolCall { facts, .. } => serde_json::to_value(ai::ToolFields {
@@ -233,7 +231,7 @@ pub fn payload(product: &Product, occurrence: u64) -> Result<Value> {
                 | UserWrite::SetSetting { .. } => {
                     value["annotations"] = serde_json::to_value(&prepared.effect.annotations)?;
                 }
-                UserWrite::Deliver(delivery) | UserWrite::DeliveredAdvice(delivery) => {
+                UserWrite::Deliver(delivery) | UserWrite::Delivered(delivery) => {
                     value["delivery"] = request.id.clone().into();
                     value["recipient_kind"] = delivery.recipient_kind.clone().into();
                     value["recipient_id"] = serde_json::to_value(&delivery.recipient_id)?;
@@ -268,19 +266,16 @@ pub fn payload(product: &Product, occurrence: u64) -> Result<Value> {
         Product::QueryRunOutcome { outcome } => json!({
             "run": outcome.run, "binding_hash": outcome.binding_hash, "run_hash": outcome.run_hash, "at": outcome.at,
         }),
-        Product::AttachmentBinding { record } => {
-            json!({"message":record.context().message,"binding":record.selection()})
-        }
         Product::Coverage(_) => json!({}),
         Product::Input { rows, .. } => json!({"input": rows.input}),
         Product::Blob(material) => json!({"blob": material.hash}),
-        Product::ParseProgress { reading, counts } => json!({
-            "input": reading.input.id, "counts": counts,
+        Product::ParseProgress { parse, counts } => json!({
+            "input": parse.input.id, "counts": counts,
         }),
     };
-    payload["record_key"] = key(product, occurrence)?.into();
-    if let Some(reading) = product.reading() {
-        payload["source"] = serde_json::to_value(reading)?;
+    payload["record_key"] = key(product)?.into();
+    if let Some(parse) = product.parse() {
+        payload["source"] = serde_json::to_value(parse)?;
         payload["interpretation"] =
             serde_json::to_value(SourceRecord::of(product)?.expect("source fact identity"))?;
     } else {
@@ -325,34 +320,34 @@ pub fn decode(event_kind: &sinex_model::KindRef, payload: Value) -> Result<Produ
     }
     let event_type = event_kind.name.as_str();
     if source_kind(event_type) {
-        let reading: Reading = serde_json::from_value(payload["source"].clone())?;
+        let parse: ParseSource = serde_json::from_value(payload["source"].clone())?;
         let record: SourceRecord = serde_json::from_value(payload["interpretation"].clone())?;
-        if reading.chain < 1
-            || reading.input.id.is_empty()
-            || reading.input.format.is_empty()
-            || reading.parse_version.is_empty()
-            || reading.start > reading.parsed_upto
-            || reading
+        if parse.chain < 1
+            || parse.input.id.is_empty()
+            || parse.input.format.is_empty()
+            || parse.parse_version.is_empty()
+            || parse.start > parse.parsed_upto
+            || parse
                 .source_length
-                .is_some_and(|length| reading.parsed_upto > length)
+                .is_some_and(|length| parse.parsed_upto > length)
             || record.family != event_type.trim_start_matches("polylogue.")
             || record.reference.is_empty()
             || record.start > record.end
-            || record.end > reading.parsed_upto
+            || record.end > parse.parsed_upto
         {
             return Err(Error::invalid(
                 "parsed event differs from its original source",
             ));
         }
-        if let Some(delivery) = &reading.delivery {
+        if let Some(delivery) = &parse.delivery {
             delivery
                 .validate()
                 .map_err(|error| Error::invalid(error.to_string()))?;
-            if reading.source_length.is_none() {
-                return Err(Error::invalid("export reading has no actual source length"));
+            if parse.source_length.is_none() {
+                return Err(Error::invalid("export parse has no actual source length"));
             }
         }
-        return Ok(Product::Interpreted { reading, record });
+        return Ok(Product::Interpreted { parse, record });
     }
     let product: Product =
         serde_json::from_value(payload.get("record").cloned().ok_or_else(|| {
@@ -412,7 +407,6 @@ pub(crate) fn declarations(producer: &str) -> Vec<sinex_model::KindDeclaration> 
     use sinex_model::kinds::{FieldHint, KeyRule, Normalization, RemovedRule, Search, TimeRule};
     use sinex_model::{Class, KindDeclaration, KindRef, ReplaceRule, TimeQuality};
     const KINDS: &[(&str, &str)] = &[
-        ("polylogue.attachment_binding", "attachment_binding"),
         (crate::kinds::INPUT_KIND, "input"),
         ("polylogue.blob", "blob"),
         ("polylogue.session", "session"),
@@ -534,10 +528,7 @@ pub(crate) fn declarations(producer: &str) -> Vec<sinex_model::KindDeclaration> 
                     .expect("source contribution schema");
                 let fields = schema["properties"].as_object_mut().expect("domain fields");
                 fields.insert("record_key".into(), json!({"type":"string","minLength":1}));
-                fields.insert(
-                    "source".into(),
-                    interpreted["properties"]["reading"].clone(),
-                );
+                fields.insert("source".into(), interpreted["properties"]["parse"].clone());
                 fields.insert(
                     "interpretation".into(),
                     interpreted["properties"]["record"].clone(),
@@ -641,32 +632,32 @@ pub(crate) fn declarations(producer: &str) -> Vec<sinex_model::KindDeclaration> 
                 kind: KindRef {
                     name: (*name).into(),
                     version: if *name == "polylogue.annotation_restore" {
-                        2
-                    } else if *name == "polylogue.annotation" {
                         3
+                    } else if *name == "polylogue.annotation" {
+                        4
                     } else if matches!(*name, "polylogue.line_save" | "polylogue.line_save_restore")
                     {
-                        6
+                        7
                     } else if matches!(
                         *name,
                         "polylogue.line_resolution" | "polylogue.line_resolution_restore"
                     ) {
-                        10
+                        11
                     } else {
                         match *product {
-                            "message" => 12,
-                            "request" | "restored_request" => 12,
-                            "session" | "parse_progress" => 9,
-                            "link" => 10,
-                            "input" => 8,
-                            "document" => 9,
-                            "event" | "background" | "repository" => 8,
-                            "fragment" => 6,
-                            "query_run" => 12,
-                            "tool_call" | "prefix_copy" | "prefix_member" => 4,
-                            "query" => 4,
+                            "message" => 13,
+                            "request" | "restored_request" => 13,
+                            "session" | "parse_progress" => 10,
+                            "link" => 11,
+                            "input" => 9,
+                            "document" => 10,
+                            "event" | "background" | "repository" => 9,
+                            "fragment" => 7,
+                            "query_run" => 13,
+                            "tool_call" | "prefix_copy" | "prefix_member" => 5,
+                            "query" => 5,
                             "query_run_outcome" => 2,
-                            "attachment_binding" => 2,
+                            "coverage" => 4,
                             "restored_history" => 1,
                             _ => 3,
                         }
@@ -681,8 +672,7 @@ pub(crate) fn declarations(producer: &str) -> Vec<sinex_model::KindDeclaration> 
                 replace_rule: Some(
                     if matches!(
                         *product,
-                        "attachment_binding"
-                            | "request"
+                        "request"
                             | "restored_request"
                             | "restored_annotation"
                             | "blob"
@@ -714,7 +704,7 @@ pub(crate) fn declarations(producer: &str) -> Vec<sinex_model::KindDeclaration> 
                             }
                             .into(),
                         }
-                    } else if source || *product == "attachment_binding" {
+                    } else if source {
                         TimeRule::Unknown
                     } else {
                         TimeRule::FirstPresent {
@@ -778,7 +768,7 @@ pub fn events(writes: &[ProductWrite]) -> Result<Vec<sinex_protocol::ProducerEve
     writes
         .iter()
         .map(|write| {
-            let mut payload = payload(&write.product, write.output_index)?;
+            let mut payload = payload(&write.product)?;
             let mut source = write.location.clone();
             let session = match &write.product {
                 Product::Session { facts, .. } => Some((&facts.id, true)),

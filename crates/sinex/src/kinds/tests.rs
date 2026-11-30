@@ -1,11 +1,11 @@
 use super::*;
 use crate::products;
-use crate::products::{Product, Reading};
+use crate::products::{ParseSource, Product};
 use serde_json::json;
 mod ai;
 
-fn reading(input: &str, start: u64) -> Reading {
-    Reading {
+fn parse(input: &str, start: u64) -> ParseSource {
+    ParseSource {
         delivery: None,
         source_length: None,
         input: polylogue_store::InputKey {
@@ -22,12 +22,12 @@ fn reading(input: &str, start: u64) -> Reading {
     }
 }
 fn message(input: &str, start: u64) -> Product {
-    Product::Message {stated_fields:None,declared_injections:None,declared_attachment_bindings:None,reading:reading(input,start),order:Some(6),projection:None,facts:Box::new(serde_json::from_value(json!({"offset":50,"end":100,"message":{"id":"codex:m","session":"codex:s","role":"assistant","attrs":{"nested":{"citation":["source"]}},"production":{"phase":"final","server_tool_use":{"web_search_requests":0}},"blocks":[{"type":"tool_result","call_id":"native","outcome":{"kind":"ok"},"output":"done","reported_duration_ms":17}]}})).unwrap())}
+    Product::Message {stated_fields:None,declared_injections:None,declared_attachment_bindings:None,parse:parse(input,start),order:Some(6),projection:None,facts:Box::new(serde_json::from_value(json!({"offset":50,"end":100,"message":{"id":"codex:m","session":"codex:s","role":"assistant","attrs":{"nested":{"citation":["source"]}},"production":{"phase":"final","server_tool_use":{"web_search_requests":0}},"blocks":[{"type":"tool_result","call_id":"native","outcome":{"kind":"ok"},"output":"done","reported_duration_ms":17}]}})).unwrap())}
 }
 
 fn interpreted_record(product: &Product) -> Product {
     Product::Interpreted {
-        reading: product.reading().unwrap().clone(),
+        parse: product.parse().unwrap().clone(),
         record: crate::products::SourceRecord::of(product).unwrap().unwrap(),
     }
 }
@@ -38,14 +38,14 @@ fn source_copies_have_distinct_keys_and_chunk_boundaries_do_not_rename_a_record(
     let later = message("input-a", 25);
     let copy = message("input-b", 0);
     assert_eq!(
-        products::key(&first, 0).unwrap(),
-        products::key(&later, 0).unwrap()
+        products::key(&first).unwrap(),
+        products::key(&later).unwrap()
     );
     assert_ne!(
-        products::key(&first, 0).unwrap(),
-        products::key(&copy, 0).unwrap()
+        products::key(&first).unwrap(),
+        products::key(&copy).unwrap()
     );
-    let payload = products::payload(&first, 0).unwrap();
+    let payload = products::payload(&first).unwrap();
     assert_eq!(
         products::decode(
             &crate::kinds::kind_reference("polylogue.message").unwrap(),
@@ -87,18 +87,14 @@ fn richer_and_weaker_link_contributions_keep_their_own_retry_stable_keys() {
     weak.branch_point = None;
     weak.evidence = "agentId".into();
     let contribution = |facts, start| Product::Link {
-        reading: reading("subagent-source", start),
+        parse: parse("subagent-source", start),
         facts,
     };
     let rich = contribution(strong.clone(), 0);
     let weak = contribution(weak, 0);
-    let rich_key = products::key(&rich, 0).unwrap();
-    assert_ne!(rich_key, products::key(&weak, 1).unwrap());
-    assert_eq!(rich_key, products::key(&rich, 99).unwrap());
-    assert_eq!(
-        rich_key,
-        products::key(&contribution(strong, 75), 0).unwrap()
-    );
+    let rich_key = products::key(&rich).unwrap();
+    assert_ne!(rich_key, products::key(&weak).unwrap());
+    assert_eq!(rich_key, products::key(&contribution(strong, 75)).unwrap());
     let reference = contribution(
         serde_json::from_value(json!({
             "kind":"reference", "reason":"send", "parent":"claude-code:parent",
@@ -108,7 +104,7 @@ fn richer_and_weaker_link_contributions_keep_their_own_retry_stable_keys() {
         0,
     );
     for product in [rich, weak, reference] {
-        let payload = products::payload(&product, 0).unwrap();
+        let payload = products::payload(&product).unwrap();
         let declaration = declarations("polylogue")
             .into_iter()
             .find(|declaration| declaration.kind.name == "polylogue.link")
@@ -127,7 +123,7 @@ fn richer_and_weaker_link_contributions_keep_their_own_retry_stable_keys() {
         assert_eq!(
             products::decode(
                 &crate::kinds::kind_reference("polylogue.link").unwrap(),
-                products::payload(&product, 0).unwrap()
+                products::payload(&product).unwrap()
             )
             .unwrap(),
             interpreted_record(&product)
@@ -161,26 +157,27 @@ fn declarations_guard_complete_records_and_reject_unknown_kind_names() {
         assert_eq!(
             declaration.kind.version,
             match declaration.kind.name.as_str() {
-                "polylogue.message" => 12,
+                "polylogue.message" => 13,
                 "polylogue.delivery"
                 | "polylogue.delivery_outcome"
                 | "polylogue.request"
-                | "polylogue.request_restore" => 12,
-                "polylogue.session" | "polylogue.parse_progress" | "polylogue.document" => 9,
-                "polylogue.link" => 10,
-                "polylogue.input_observation" => 8,
-                "polylogue.event" | "polylogue.background" | "polylogue.repository" => 8,
-                "polylogue.query_run" => 12,
+                | "polylogue.request_restore" => 13,
+                "polylogue.session" | "polylogue.parse_progress" | "polylogue.document" => 10,
+                "polylogue.link" => 11,
+                "polylogue.input_observation" => 9,
+                "polylogue.event" | "polylogue.background" | "polylogue.repository" => 9,
+                "polylogue.query_run" => 13,
                 "polylogue.query_run_outcome" => 2,
-                "polylogue.blob" | "polylogue.coverage" => 3,
-                "polylogue.fragment" => 6,
-                "polylogue.annotation" => 3,
-                "polylogue.attachment_binding" | "polylogue.annotation_restore" => 2,
+                "polylogue.blob" => 3,
+                "polylogue.coverage" => 4,
+                "polylogue.fragment" => 7,
+                "polylogue.annotation" => 4,
+                "polylogue.annotation_restore" => 3,
                 "polylogue.historical_restore" => 1,
-                "polylogue.query" => 4,
-                "polylogue.tool_call" | "polylogue.prefix_copy" | "polylogue.prefix_member" => 4,
-                "polylogue.line_resolution" | "polylogue.line_resolution_restore" => 10,
-                "polylogue.line_save" | "polylogue.line_save_restore" => 6,
+                "polylogue.query" => 5,
+                "polylogue.tool_call" | "polylogue.prefix_copy" | "polylogue.prefix_member" => 5,
+                "polylogue.line_resolution" | "polylogue.line_resolution_restore" => 11,
+                "polylogue.line_save" | "polylogue.line_save_restore" => 7,
                 other => panic!("undeclared successor kind/version expectation: {other}"),
             }
         );
@@ -213,7 +210,7 @@ fn declarations_guard_complete_records_and_reject_unknown_kind_names() {
 #[test]
 fn partial_fragment_has_its_own_kind_and_retains_the_receiving_record_range() {
     use polylogue_model::bundle::fragments::{
-        TextCoverage, TextFragment, TextFragmentRecord, TextFragmentSource, TextSourceVersion,
+        TextFragment, TextFragmentRange, TextFragmentRecord, TextFragmentSource, TextSourceVersion,
         TextSpanOrigin,
     };
     use polylogue_model::{BlobHash, Reference};
@@ -225,7 +222,7 @@ fn partial_fragment_has_its_own_kind_and_retains_the_receiving_record_range() {
             record: container,
             hash: BlobHash::of(b"original source value"),
         },
-        coverage: TextCoverage {
+        coverage: TextFragmentRange {
             start: 7,
             end: 10,
             total_bytes: None,
@@ -250,19 +247,19 @@ fn partial_fragment_has_its_own_kind_and_retains_the_receiving_record_range() {
     };
     record.validate().unwrap();
     let product = Product::Fragment {
-        reading: reading("input-fragment", 12),
+        parse: parse("input-fragment", 12),
         facts: Box::new(polylogue_model::batch::FragmentRow {
             offset: 12,
             end: 47,
             record,
         }),
     };
-    let payload = products::payload(&product, 0).unwrap();
+    let payload = products::payload(&product).unwrap();
     let declaration = declarations("polylogue")
         .into_iter()
         .find(|declaration| declaration.kind.name == "polylogue.fragment")
         .unwrap();
-    assert_eq!(declaration.kind.version, 6);
+    assert_eq!(declaration.kind.version, 7);
     jsonschema::validator_for(declaration.payload_schema.as_ref().unwrap())
         .unwrap()
         .validate(&payload)
@@ -291,12 +288,12 @@ fn sinex_message_keeps_numbers_and_source_identity() {
         stated_fields: None,
         declared_injections: None,
         declared_attachment_bindings: None,
-        reading: reading("input-a", 0),
+        parse: parse("input-a", 0),
         order: None,
         projection: None,
         facts: Box::new(facts),
     };
-    let wire = serde_json::to_vec(&products::payload(&product, 0).unwrap()).unwrap();
+    let wire = serde_json::to_vec(&products::payload(&product).unwrap()).unwrap();
     let returned: serde_json::Value = serde_json::from_slice(&wire).unwrap();
     assert_eq!(returned["attrs"]["x"].to_string(), "1.50");
     assert_eq!(
@@ -330,7 +327,7 @@ fn an_input_payload_at_an_earlier_kind_version_is_refused() {
         material: None,
     };
     let current = kind_reference(crate::kinds::INPUT_KIND).unwrap();
-    let payload = products::payload(&product, 0).unwrap();
+    let payload = products::payload(&product).unwrap();
     assert_eq!(
         products::decode(&current, payload.clone()).unwrap(),
         product
@@ -467,7 +464,7 @@ fn assert_versioned_transition(
     retired: &[&str],
 ) {
     let old = previous["kinds"].as_array().unwrap();
-    assert_eq!(current.len(), old.len());
+    assert_eq!(current.len() + retired.len(), old.len() + introduced.len());
     let mut wrong = Vec::new();
     for (name, version, hash) in current {
         let expected = match old.iter().find(|old| old["name"] == name.as_str()) {
@@ -562,12 +559,31 @@ fn stored_keys_version_every_changed_declaration() {
 /// Source 18 names link reasons and adds message windows. Source 19 adds
 /// attachment failures to the previously unchanged message and document kinds.
 #[test]
-fn current_source_versions_declarations_that_changed_after_source17() {
-    let previous: serde_json::Value =
+fn source19_versions_declarations_that_changed_after_source17() {
+    let source17: serde_json::Value =
         serde_json::from_str(include_str!("tests/source17-kind-hashes.json")).unwrap();
+    let source19: serde_json::Value =
+        serde_json::from_str(include_str!("tests/source19-kind-hashes.json")).unwrap();
+    assert_eq!(
+        source19["source"]["version"].as_u64().unwrap(),
+        source17["source"]["version"].as_u64().unwrap() + 2
+    );
+    assert_versioned_transition(&source17, &recorded_kinds(&source19), &[], &[]);
+}
+
+/// Source 20 follows Polylogue's fresh archive layout: input observations
+/// without their container membership, the five-part read position in
+/// requests and query runs, annotation values without Python Polylogue's
+/// `predecessor`, write outcomes without `pending`, a `declined` coverage
+/// class, and no attachment binding kind (Polylogue keeps no binding table of
+/// its own).
+#[test]
+fn current_source_versions_declarations_that_changed_after_source19() {
+    let previous: serde_json::Value =
+        serde_json::from_str(include_str!("tests/source19-kind-hashes.json")).unwrap();
     assert_eq!(
         u64::from(crate::source_reference().version),
-        previous["source"]["version"].as_u64().unwrap() + 2
+        previous["source"]["version"].as_u64().unwrap() + 1
     );
     let current: Vec<_> = declarations("polylogue")
         .iter()
@@ -579,5 +595,5 @@ fn current_source_versions_declarations_that_changed_after_source17() {
             )
         })
         .collect();
-    assert_versioned_transition(&previous, &current, &[], &[]);
+    assert_versioned_transition(&previous, &current, &[], &["polylogue.attachment_binding"]);
 }

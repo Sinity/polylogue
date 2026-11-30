@@ -1,8 +1,8 @@
 //! The index is a function of the record (docs/architecture.md, one path):
-//! the same readings give the same replies through the reader whatever order
+//! the same parses give the same replies through the reader whatever order
 //! their inputs arrive in and however their records are divided into steps.
 //! The reference reads every input whole in one transaction, which composes
-//! every session from all its readings at once.
+//! every session from all its parses at once.
 use super::*;
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
@@ -363,8 +363,8 @@ fn stored_step(
 }
 
 /// Each content is stored once and named by what shows it: every content
-/// group is named by a text or a reading, every shown block names a piece of
-/// a message reading's content, and every shown event names an event
+/// group is named by a text or a parse, every shown block names a piece of
+/// a message parse's content, and every shown event names an event
 /// reading's piece (docs/archive.md, content).
 fn assert_content_named_once(w: &TestArchive) {
     let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
@@ -385,7 +385,7 @@ fn assert_content_named_once(w: &TestArchive) {
              AND b.content_start+b.content_length+coalesce(b.data_length,0)<=r.content_start+r.content_length)"
         ),
         0,
-        "shown blocks outside every message reading's content"
+        "shown blocks outside every message parse's content"
     );
     assert_eq!(
         count(
@@ -394,7 +394,7 @@ fn assert_content_named_once(w: &TestArchive) {
              AND r.content_length=e.content_length AND r.data_length=e.data_length)"
         ),
         0,
-        "shown events naming no event reading's content"
+        "shown events naming no event parse's content"
     );
 }
 
@@ -435,14 +435,8 @@ fn replies(w: &TestArchive) -> Vec<String> {
             }
         }
         // The session's entries in reading order, events placed by the
-        // messages they follow. A session left with no rows reads the same
-        // with an empty index or none.
-        let items = r
-            .item_index(&id)
-            .ok()
-            .flatten()
-            .map(|items| items.entries)
-            .unwrap_or_default();
+        // messages they follow; a stored session with no lines reads empty.
+        let items = r.item_index(&id).unwrap().map(|items| items.entries);
         out.push(format!("  items {items:?}"));
         let mut events = Vec::new();
         r.visit_event_records(&id, 0, |mut event| {
@@ -475,10 +469,10 @@ fn replies(w: &TestArchive) -> Vec<String> {
 
 /// How a capture's steps are read.
 #[derive(Clone, Copy)]
-enum Reading {
+enum Parsing {
     /// Bytes only.
     Never,
-    /// Each step's rows with its bytes (upkeep).
+    /// Each step's rows with its bytes (catch-up).
     Each,
     /// Bytes only for the first steps; then the index is built from the
     /// record, and each later step's rows come with its bytes.
@@ -493,7 +487,7 @@ fn capture(
     inputs: &[Input],
     cuts: &[bool],
     picks: &[u32],
-    reading: Reading,
+    parsing: Parsing,
 ) -> (TestArchive, std::collections::BTreeMap<(usize, usize), i64>) {
     let mut steps: Vec<std::collections::VecDeque<(usize, usize, usize)>> = inputs
         .iter()
@@ -521,13 +515,13 @@ fn capture(
     let mut pick = picks.iter().cycle();
     let mut taken = 0;
     while steps.iter().any(|ranges| !ranges.is_empty()) {
-        if matches!(reading, Reading::BuildAfter(k) if k == taken) && taken > 0 {
+        if matches!(parsing, Parsing::BuildAfter(k) if k == taken) && taken > 0 {
             w = build_from_record(w, inputs, &chains, &stored_records);
         }
-        let parse = match reading {
-            Reading::Never => false,
-            Reading::Each => true,
-            Reading::BuildAfter(k) => taken >= k,
+        let parse = match parsing {
+            Parsing::Never => false,
+            Parsing::Each => true,
+            Parsing::BuildAfter(k) => taken >= k,
         };
         taken += 1;
         let waiting: Vec<usize> = (0..steps.len()).filter(|&n| !steps[n].is_empty()).collect();
@@ -541,19 +535,20 @@ fn capture(
         let [Ok(stored)] = &results[..] else {
             panic!("{results:?}");
         };
-        chains.insert((n, chain), stored.chain);
+        chains.insert((n, chain), stored.stored.chain);
         stored_records.insert((n, chain), to);
         w.writer.flush().unwrap();
     }
-    if matches!(reading, Reading::BuildAfter(k) if k >= taken) && taken > 0 {
+    if matches!(parsing, Parsing::BuildAfter(k) if k >= taken) && taken > 0 {
         w = build_from_record(w, inputs, &chains, &stored_records);
     }
     (w, chains)
 }
 
-/// Opens the archive again without its index, so a build is due, and
-/// builds it from the stored record: each chain read whole, as the record
-/// holds it, into one of two runs, then loaded, composed and installed.
+/// Opens the archive again without its index, so the index starts empty,
+/// and brings it to the stored record the one way an index is built: the
+/// ordinary writer reading each chain whole, as the record holds it, in one
+/// transaction and in the reverse of [`reference`]'s order.
 fn build_from_record(
     w: TestArchive,
     inputs: &[Input],
@@ -561,39 +556,29 @@ fn build_from_record(
     stored_records: &std::collections::BTreeMap<(usize, usize), usize>,
 ) -> TestArchive {
     let w = w.reopened_without_index();
-    let sender = w.writer.sender();
-    let mut runs = [
-        crate::index::rebuild::RebuildWorker::create(&w.archive, 0, 32 << 20).unwrap(),
-        crate::index::rebuild::RebuildWorker::create(&w.archive, 1, 32 << 20).unwrap(),
-    ];
-    for (i, (&(n, chain), &stored)) in chains.iter().enumerate() {
-        let records = stored_records[&(n, chain)];
-        let mut batch = step(n, &inputs[n], chain, 0, records);
-        let mut open = runs[i % 2]
-            .begin(&sender, &batch.input, stored, batch.length)
-            .unwrap();
-        for step in std::mem::take(&mut batch.parse) {
-            crate::parse::ParseSink::part(&mut open, step).unwrap();
-        }
-        crate::parse::ParseSink::end(Box::new(open)).unwrap();
-    }
-    let paths = runs
-        .into_iter()
-        .flat_map(|run| run.finish().unwrap())
+    let group = chains
+        .iter()
+        .rev()
+        .map(|(&(n, chain), &stored)| {
+            let mut batch = step(n, &inputs[n], chain, 0, stored_records[&(n, chain)]);
+            batch.change = Change::Reparse { chain: stored };
+            batch.observation = None;
+            crate::staging::PreparedBatch {
+                batch,
+                files: Vec::new(),
+            }
+        })
         .collect();
-    let phases = crate::fixture::rebuild_from_runs(&w.archive, &w.writer.sender(), paths).unwrap();
-    assert_eq!(
-        phases.iter().map(|p| p.stage).collect::<Vec<_>>(),
-        crate::index::rebuild::RebuildStage::ALL
-    );
-    assert!(w.archive.index_build().is_none());
+    let results = w.writer.store_group(group).unwrap();
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    w.writer.flush().unwrap();
     w
 }
 
 /// The same captures, then every chain read whole in one transaction, which
-/// composes every session from all its readings at once.
+/// composes every session from all its parses at once.
 fn reference(inputs: &[Input], cuts: &[bool], picks: &[u32]) -> Vec<String> {
-    let (w, chains) = capture(test_archive(), inputs, cuts, picks, Reading::Never);
+    let (w, chains) = capture(test_archive(), inputs, cuts, picks, Parsing::Never);
     let group = chains
         .iter()
         .map(|(&(n, chain), &stored)| {
@@ -616,19 +601,19 @@ fn reference(inputs: &[Input], cuts: &[bool], picks: &[u32]) -> Vec<String> {
 /// The inputs' records divided at `cuts` and sent in the order `picks`
 /// chooses, each step its own transaction.
 fn upkeep(inputs: &[Input], cuts: &[bool], picks: &[u32]) -> Vec<String> {
-    let (w, _) = capture(test_archive(), inputs, cuts, picks, Reading::Each);
+    let (w, _) = capture(test_archive(), inputs, cuts, picks, Parsing::Each);
     replies(&w)
 }
 
 /// The index built from the record after the first `built` steps, the
-/// rest read by upkeep.
+/// rest read by catch-up.
 fn built_then_upkeep(inputs: &[Input], cuts: &[bool], picks: &[u32], built: usize) -> Vec<String> {
     let (w, _) = capture(
         test_archive(),
         inputs,
         cuts,
         picks,
-        Reading::BuildAfter(built),
+        Parsing::BuildAfter(built),
     );
     replies(&w)
 }
@@ -688,8 +673,8 @@ proptest! {
         prop_assert_eq!(upkeep(&inputs, &cuts, &picks), expected);
     }
 
-    /// A build reads the record at one position and upkeep reads what
-    /// arrived after it; together they give the replies upkeep alone gives
+    /// A build reads the record at one position and catch-up reads what
+    /// arrived after it; together they give the replies catch-up alone gives
     /// (docs/architecture.md, one path).
     #[test]
     fn a_build_equals_upkeep_for_the_same_record(
@@ -704,7 +689,7 @@ proptest! {
 }
 
 /// Two sessions state one quota reading: the build shows it once, from both
-/// sessions' readings, as upkeep does.
+/// sessions' parses, as catch-up does.
 #[test]
 fn a_reading_two_sessions_state_is_built_once() {
     let input = |session: usize, version: u8| Input {
@@ -834,7 +819,7 @@ fn an_absent_parent_reads_unresolved_and_its_arrival_writes_nothing_into_the_chi
     let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
     let row = |conn: &rusqlite::Connection| -> (i64, String, i64) {
         conn.query_row(
-            "SELECT m.pk, m.parent_id, s.changed FROM message m JOIN session s ON s.pk=m.session_pk WHERE m.id='claude-code:m1'",
+            "SELECT m.pk, m.parent_id, s.commit_number FROM message m JOIN session s ON s.pk=m.session_pk WHERE m.id='claude-code:m1'",
             [],
             |r| <(i64, String, i64)>::try_from(r),
         )
@@ -855,10 +840,10 @@ fn an_absent_parent_reads_unresolved_and_its_arrival_writes_nothing_into_the_chi
     assert_eq!(row(&conn), before);
 }
 
-/// A link is shown while a reading states it. The session it names leaving
-/// the index (its one reading replaced by a reading that no longer states
+/// A link is shown while a parse states it. The session it names leaving
+/// the index (its one parse replaced by a parse that no longer states
 /// it) takes the session's rows and leaves the link another input states,
-/// as a build from the same readings shows it.
+/// as a build from the same parses shows it.
 #[test]
 fn a_link_stays_while_a_reading_states_it_when_the_session_it_names_leaves() {
     let input = |records| Input {
@@ -913,7 +898,7 @@ fn a_link_stays_while_a_reading_states_it_when_the_session_it_names_leaves() {
     assert_eq!(rows(LINKS), ["claude-code:s0 > claude-code:s1"]);
 }
 
-/// A text leaves the index with the last reading row that holds it, and
+/// A text leaves the index with the last parse row that holds it, and
 /// its search entries with it.
 #[test]
 fn a_text_leaves_with_its_last_row_and_its_search_entries() {
@@ -946,7 +931,7 @@ fn a_text_leaves_with_its_last_row_and_its_search_entries() {
         .unwrap()
     };
     assert_eq!(held(&conn), (1, 1));
-    // The chain read again from its start without the message: its reading
+    // The chain read again from its start without the message: its parse
     // is replaced, and the text has no holder left.
     let mut empty = step(
         0,
@@ -969,7 +954,7 @@ fn a_text_leaves_with_its_last_row_and_its_search_entries() {
     w.writer.flush().unwrap();
     assert_eq!(held(&conn), (0, 0));
     assert!(texts(&w, "s0").is_empty());
-    // The message's content leaves with its reading, and its text's group
+    // The message's content leaves with its parse, and its text's group
     // with the text.
     let groups: i64 = conn
         .query_row("SELECT count(*) FROM content_group", [], |r| r.get(0))

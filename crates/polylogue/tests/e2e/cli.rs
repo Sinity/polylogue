@@ -40,7 +40,7 @@ fn follow(
     use std::io::Write as _;
     use std::os::unix::net::UnixStream;
     assert_eq!(call.request.operation, "rows");
-    let mut socket = UnixStream::connect(env.archive().join("daemon.sock")).unwrap();
+    let mut socket = UnixStream::connect(env.socket()).unwrap();
     socket.set_read_timeout(Some(READY_DEADLINE)).unwrap();
     serde_json::to_writer(&mut socket, &call.request).unwrap();
     socket.write_all(b"\n").unwrap();
@@ -838,6 +838,8 @@ mod terminal;
 mod index_open;
 
 mod entry;
+
+mod again;
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -1752,7 +1754,7 @@ fn saved_query_retry_and_printed_undo_keep_immutable_results() {
         String::from_utf8_lossy(&plain.stdout),
         String::from_utf8_lossy(&plain.stderr)
     );
-    assert!(shown.contains("same question; no new revision"), "{shown}");
+    assert!(shown.contains("same query; no new revision"), "{shown}");
     assert!(shown.contains("result:save-plain-1"), "{shown}");
     assert!(!shown.contains("undo:"), "{shown}");
     for _ in 0..2 {
@@ -1945,7 +1947,7 @@ fn grammar_and_feed_failures_show_the_correction_and_exit_two() {
     assert_eq!(failure.kind, command_surface::FailureKind::BadValue);
     assert_eq!(
         failure.message,
-        "after takes a position INDEX_INSTANCE:INDEX:ARCHIVE"
+        "after takes a position INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES"
     );
 }
 
@@ -1979,4 +1981,36 @@ fn streamed_read_deadline_prints_its_hint_and_next_command() {
         next,
         "polylogue --why=false --all=false --dry-run=false --explain=false --request-id follow-deadline --deadline none -- session:claude-code:s1 read --follow"
     );
+}
+
+/// A setting that grants a power is the operator's: a command line without
+/// a terminal (a script, an agent's shell) is refused with the line the
+/// operator runs, and the same command on the operator's terminal is
+/// written.
+#[test]
+fn an_operator_only_setting_needs_the_operators_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let env = crate::Fixture::new(
+        &dir.path().join("archive"),
+        &home,
+        &dir.path().join("config"),
+    );
+    let _daemon = start_daemon(&env);
+    let refused = cli(&env, &["--json", "set", "browser.actions", "on"]);
+    assert!(!refused.status.success(), "{refused:?}");
+    let answer: command_surface::Answer<serde_json::Value> =
+        serde_json::from_slice(&refused.stdout).unwrap();
+    let failure = answer.failure().unwrap();
+    assert_eq!(failure.code.as_deref(), Some("operator_required"));
+    assert!(
+        failure
+            .message
+            .contains("polylogue set browser.actions VALUE"),
+        "{}",
+        failure.message
+    );
+    let written = env.operator_output(&["--json", "set", "browser.actions", "on"]);
+    assert!(written.status.success(), "{written:?}");
 }

@@ -14,12 +14,6 @@ fn outside(problem: impl ToString) -> crate::StoreError {
 fn instant(ms: i64) -> Result<Timestamp> {
     Timestamp::from_millisecond(ms).map_err(outside)
 }
-/// Integer timestamps satisfying a precise boundary start at its ceiling.
-pub fn boundary_ms(at: Timestamp) -> i64 {
-    let ns = at.as_nanosecond();
-    let ms = ns.div_euclid(1_000_000) + i128::from(ns.rem_euclid(1_000_000) != 0);
-    i64::try_from(ms).expect("jiff timestamps fit the millisecond index")
-}
 pub fn date(day: &DaySetting, ms: i64) -> Result<Date> {
     day.logical_day(instant(ms)?).map_err(outside)
 }

@@ -8,9 +8,7 @@ fn reference(value: &str) -> Reference {
     Reference::parse(value).unwrap()
 }
 fn db() -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(&crate::schema::ARCHIVE).unwrap();
-    conn
+    crate::authored_records::test_db::archive()
 }
 fn setting(
     root: &str,
@@ -87,7 +85,7 @@ fn setting_history_follows_withdrawal_and_restoration_by_writer_clock() {
             Some(2),
             Some("annotation:setting@first"),
         ),
-        setting("other", "other", "drive.ai-studio", true, None, None),
+        setting("other", "other", "embed.calls", true, None, None),
         withdraw("withdraw", "annotation:setting@second", Some(3)),
         setting("setting", "first", "browser.actions", true, Some(1), None),
     ];

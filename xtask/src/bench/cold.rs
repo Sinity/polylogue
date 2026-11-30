@@ -1,0 +1,1163 @@
+//! `bench cold` and `bench restart`: the shipped daemon converging a sample
+//! from nothing.
+//!
+//! Each run reflinks the sample's home and exports into a run directory (so
+//! the daemon may write into its home without changing the sample, and
+//! every input starts with no cached pages), starts the daemon on a fresh
+//! archive in a transient unit under the run's memory limit and CPU set,
+//! offers the exports in order, and polls every `--poll-seconds`:
+//! `status --details`, the session count per origin, and each origin's most
+//! recently active session. The run ends when status shows the archive
+//! caught up with parsing, search and session summaries complete twice in a
+//! row after the imports returned, or at `--timeout-seconds`.
+//!
+//! `bench restart --at CONDITION` kills the daemon (SIGKILL) when a
+//! condition is first met and starts it again on the same archive, then
+//! records whether what status showed before the kill was still there,
+//! and what the restarted daemon spent before it was back where it was.
+//!
+//! `bench reindex --archive DIR` starts instead from a copy of an archive a
+//! cold run kept, with its index removed: the daemon rebuilds the index
+//! from the stored originals through its ordinary catch-up, timed to
+//! converged the same way.
+use super::daemon::{self, Accounting, Client, Limits, Unit, Wrapper};
+use super::results::{self, Figures, Results};
+use super::sample::Sample;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ffi::OsString,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::Command,
+    str::FromStr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct ColdArgs {
+    /// A sample directory from `bench sample`.
+    #[arg(long)]
+    pub sample: PathBuf,
+    /// The `polylogue` executable to measure.
+    #[arg(long)]
+    pub binary: Option<PathBuf>,
+    /// Where run directories and results files go (default: SAMPLE/runs).
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// The daemon unit's memory limit, systemd syntax (`8G`); no swap.
+    #[arg(long)]
+    pub memory_max: Option<String>,
+    /// The CPUs the daemon may run on, systemd syntax (`0,2,4,6` or `0-7`).
+    #[arg(long)]
+    pub cpus: Option<String>,
+    #[command(flatten)]
+    pub priority: super::daemon::Priority,
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
+    pub poll_seconds: u64,
+    /// Reads (a listing, a session read and a search, in turn) per minute
+    /// during the run, timed as reads under load; 0 for none.
+    #[arg(long, default_value_t = 0)]
+    pub reads_per_minute: u32,
+    #[arg(long, default_value_t = 86_400)]
+    pub timeout_seconds: u64,
+    /// Keep the run's archive and home copy (by default only the logs,
+    /// progress record and results stay).
+    #[arg(long)]
+    pub keep_archive: bool,
+}
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct RestartArgs {
+    /// When to kill the daemon: `seconds:N`, `stored:FRACTION` (of the
+    /// sample's bytes stored), `messages:N`, or `doing:TEXT` (a daemon
+    /// thread's current work contains TEXT). Repeat for several stops.
+    #[arg(long = "at", required = true)]
+    pub at: Vec<StopAt>,
+    #[command(flatten)]
+    pub cold: ColdArgs,
+}
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct ReindexArgs {
+    /// An archive kept by `bench cold --keep-archive` on the same sample.
+    /// It is copied; the copy's index is removed.
+    #[arg(long)]
+    pub archive: PathBuf,
+    /// An entry of the archive directory that belongs to the index: a name,
+    /// or a prefix ending in `*`. Repeat to replace the defaults.
+    #[arg(long = "index", default_values = ["index", "index.db*", "search-*"])]
+    pub index: Vec<String>,
+    #[command(flatten)]
+    pub cold: ColdArgs,
+}
+
+/// Whether a directory entry's name matches an index pattern.
+pub fn index_entry(name: &str, pattern: &str) -> bool {
+    match pattern.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => name == pattern,
+    }
+}
+
+/// Removes the index entries of `archive`; their names, or an error when
+/// none matched.
+pub fn remove_index(archive: &Path, patterns: &[String]) -> Result<Vec<String>, String> {
+    let mut removed = Vec::new();
+    for entry in fs::read_dir(archive).map_err(|e| format!("{}: {e}", archive.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !patterns.iter().any(|p| index_entry(&name, p)) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        }
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+        removed.push(name);
+    }
+    if removed.is_empty() {
+        return Err(format!(
+            "nothing in {} matched the index patterns {patterns:?}",
+            archive.display()
+        ));
+    }
+    removed.sort();
+    Ok(removed)
+}
+
+/// A point at which `bench restart` kills the daemon, read from its status.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StopAt {
+    Seconds(f64),
+    Stored(f64),
+    Messages(u64),
+    Doing(String),
+}
+
+impl FromStr for StopAt {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let (kind, value) = text
+            .split_once(':')
+            .ok_or_else(|| format!("{text:?} is not KIND:VALUE"))?;
+        let number = |v: &str| v.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0);
+        match kind {
+            "seconds" => number(value).map(StopAt::Seconds),
+            "stored" => number(value).filter(|n| *n <= 1.0).map(StopAt::Stored),
+            "messages" => value.parse().ok().map(StopAt::Messages),
+            "doing" if !value.is_empty() => Some(StopAt::Doing(value.to_owned())),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            format!("{text:?} is not seconds:N, stored:FRACTION, messages:N or doing:TEXT")
+        })
+    }
+}
+
+impl std::fmt::Display for StopAt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StopAt::Seconds(n) => write!(f, "seconds:{n}"),
+            StopAt::Stored(n) => write!(f, "stored:{n}"),
+            StopAt::Messages(n) => write!(f, "messages:{n}"),
+            StopAt::Doing(t) => write!(f, "doing:{t}"),
+        }
+    }
+}
+
+impl StopAt {
+    pub fn reached(&self, seconds: f64, status: &Value, input_bytes: u64) -> bool {
+        match self {
+            StopAt::Seconds(n) => seconds >= *n,
+            StopAt::Stored(fraction) => status["store"]["stored_bytes"]
+                .as_u64()
+                .is_some_and(|b| b as f64 >= fraction * input_bytes as f64),
+            StopAt::Messages(n) => status["store"]["messages"]
+                .as_u64()
+                .is_some_and(|m| m >= *n),
+            StopAt::Doing(text) => status["threads"].as_array().is_some_and(|threads| {
+                threads.iter().any(|thread| {
+                    thread["doing"].as_array().is_some_and(|doing| {
+                        doing.iter().any(|d| {
+                            d["what"]
+                                .as_str()
+                                .is_some_and(|w| w.contains(text.as_str()))
+                        })
+                    })
+                })
+            }),
+        }
+    }
+}
+
+/// Whether status lists missing work of any of `kinds` (its `missing`
+/// list: what a reply would lack, by kind, origin and count).
+fn missing_any(status: &Value, kinds: &[&str]) -> bool {
+    // Status leaves `missing` out when nothing is missing.
+    status["missing"].as_array().is_some_and(|missing| {
+        missing
+            .iter()
+            .any(|m| m["kind"].as_str().is_some_and(|k| kinds.contains(&k)))
+    })
+}
+
+/// Missing work that means some stored or discovered file is not read.
+const UNREAD: &[&str] = &[
+    "folders_being_checked",
+    "files_not_read",
+    "files_read_again",
+    "new_lines_not_read",
+    "index_building",
+    "sessions_rebuilt",
+];
+
+/// Whether status shows the watched folders being checked.
+pub fn checking(status: &Value) -> bool {
+    missing_any(status, &["folders_being_checked"])
+}
+
+/// What a poll is judged by: its status, and whether an earlier poll (or
+/// this one) showed the first check of the watched folders finished. The
+/// daemon checks the folders again every few seconds, and status names
+/// each later check `folders_being_checked` too, which is not missing work
+/// once the first check is done.
+#[derive(Debug, Clone, Copy)]
+pub struct Judged<'a> {
+    pub status: &'a Value,
+    pub walked: bool,
+}
+
+impl Judged<'_> {
+    fn unread(&self) -> &'static [&'static str] {
+        if self.walked { &UNREAD[1..] } else { UNREAD }
+    }
+
+    /// Every discovered input is read: nothing unread missing, and caught
+    /// up unless the only thing in the way is a later check of the folders.
+    /// Status judges this against what it has found so far; the caller
+    /// adds that the imports have returned.
+    pub fn parsed(&self) -> bool {
+        (self.status["caught_up"] == true || (self.walked && checking(self.status)))
+            && !missing_any(self.status, self.unread())
+    }
+
+    pub fn searched(&self) -> bool {
+        self.parsed()
+            && !missing_any(self.status, &["search_text"])
+            && self.status["store"]["search_pending"] == 0
+    }
+
+    pub fn summarized(&self) -> bool {
+        self.parsed()
+            && !missing_any(self.status, &["session_details"])
+            && self.status["store"]["summaries_pending"]
+                .as_u64()
+                .is_none_or(|n| n == 0)
+    }
+
+    /// Everything read, searchable and summarized, with nothing else
+    /// missing but notes that never degrade a reply.
+    pub fn converged(&self) -> bool {
+        self.searched()
+            && self.summarized()
+            && self.status["missing"].as_array().is_none_or(|missing| {
+                missing.iter().all(|m| {
+                    m["kind"] == "count_from_previous_run"
+                        || (self.walked && m["kind"] == "folders_being_checked")
+                })
+            })
+    }
+}
+
+/// Whether a run of polls has seen the first check of the folders end.
+pub fn walked<'a>(statuses: impl IntoIterator<Item = &'a Value>) -> bool {
+    statuses
+        .into_iter()
+        .any(|status| status.is_object() && !checking(status))
+}
+
+/// One poll of a running daemon.
+#[derive(Debug, Clone, Default)]
+pub struct Observation {
+    pub seconds: f64,
+    pub status: Option<Value>,
+    pub origins: BTreeMap<String, u64>,
+    pub newest: BTreeMap<String, String>,
+    /// Bytes of each top-level entry of the archive directory (databases,
+    /// their logs, search files, segments), for write rates per file.
+    pub archive_files: BTreeMap<String, u64>,
+}
+
+impl Observation {
+    fn to_json(&self) -> Value {
+        json!({"seconds": self.seconds, "status": self.status,
+               "sessions_by_origin": self.origins, "newest_session_by_origin": self.newest,
+               "archive_files": self.archive_files})
+    }
+}
+
+/// When each end state was first seen.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Milestones {
+    pub parsed: Option<f64>,
+    pub search_complete: Option<f64>,
+    pub summaries_complete: Option<f64>,
+    /// The first of two polls in a row that showed everything complete.
+    pub converged: Option<f64>,
+    /// When an origin first had a readable session.
+    pub first_session: BTreeMap<String, f64>,
+    /// When an origin's most recently active session first read as it does
+    /// at the end of the run.
+    pub newest_session_complete: BTreeMap<String, f64>,
+}
+
+/// The milestones of a run's polls. Status milestones count only from
+/// `imports_done` (`None`: the imports never returned).
+pub fn milestones(observations: &[Observation], imports_done: Option<f64>) -> Milestones {
+    let mut found = Milestones::default();
+    let last_newest = observations
+        .iter()
+        .rev()
+        .find(|o| !o.newest.is_empty())
+        .map(|o| &o.newest);
+    for (index, observation) in observations.iter().enumerate() {
+        for (origin, count) in &observation.origins {
+            if *count > 0 {
+                found
+                    .first_session
+                    .entry(origin.clone())
+                    .or_insert(observation.seconds);
+            }
+        }
+        if let Some(last) = last_newest {
+            for (origin, newest) in &observation.newest {
+                if last.get(origin) == Some(newest) {
+                    found
+                        .newest_session_complete
+                        .entry(origin.clone())
+                        .or_insert(observation.seconds);
+                }
+            }
+        }
+        let Some(done) = imports_done else { continue };
+        let Some(status) = observation
+            .status
+            .as_ref()
+            .filter(|_| observation.seconds >= done)
+        else {
+            continue;
+        };
+        let first = |slot: &mut Option<f64>, reached: bool| {
+            if reached && slot.is_none() {
+                *slot = Some(observation.seconds);
+            }
+        };
+        let walked = walked(
+            observations[..=index]
+                .iter()
+                .filter_map(|o| o.status.as_ref()),
+        );
+        let judged = Judged { status, walked };
+        first(&mut found.parsed, judged.parsed());
+        first(&mut found.search_complete, judged.searched());
+        first(&mut found.summaries_complete, judged.summarized());
+        let next_converged = observations
+            .get(index + 1)
+            .and_then(|next| next.status.as_ref())
+            .is_some_and(|status| {
+                Judged {
+                    status,
+                    walked: true,
+                }
+                .converged()
+            });
+        first(&mut found.converged, judged.converged() && next_converged);
+    }
+    found
+}
+
+/// How status's time-left estimate (`time_left.left_seconds`, soonest and
+/// latest) compared with the time actually left until convergence: at 10%,
+/// 50% and 90% of the run, the estimate shown by the last poll at or before
+/// that point, whether the actual time left fell inside it, and the actual
+/// over the estimate's midpoint; the share of polls that gave no number,
+/// and when the first number came. For the kind counted in messages, its
+/// pending messages against the messages the daemon wrote from that poll to
+/// convergence (`since_start.messages_written`).
+pub fn time_left_check(observations: &[Observation], converged: Option<f64>) -> Value {
+    let Some(end) = converged else {
+        return Value::Null;
+    };
+    let polls: Vec<(&Observation, &Value)> = observations
+        .iter()
+        .filter(|o| o.seconds <= end)
+        .filter_map(|o| Some((o, o.status.as_ref()?.get("time_left")?)))
+        .collect();
+    let range = |left: &Value| -> Option<(f64, f64)> {
+        let pair = left["left_seconds"].as_array()?;
+        Some((pair.first()?.as_f64()?, pair.get(1)?.as_f64()?))
+    };
+    let written = |o: &Observation| {
+        o.status
+            .as_ref()
+            .and_then(|s| s["since_start"]["messages_written"].as_f64())
+    };
+    let written_at_end = observations
+        .iter()
+        .filter(|o| o.seconds >= end)
+        .find_map(written);
+    let mut at = serde_json::Map::new();
+    for (name, fraction) in [("10", 0.1), ("50", 0.5), ("90", 0.9)] {
+        let point = end * fraction;
+        let Some((poll, left)) = polls
+            .iter()
+            .rev()
+            .find(|(o, l)| o.seconds <= point && range(l).is_some())
+        else {
+            continue;
+        };
+        let (soonest, latest) = range(left).expect("found with a range");
+        let actual = end - poll.seconds;
+        let messages = left["kinds"].as_array().and_then(|kinds| {
+            kinds.iter().find(|k| k["unit"] == "messages").map(|k| {
+                json!({"pending": k["pending"], "estimated": k["estimated"],
+                       "written_until_converged": written_at_end.zip(written(poll)).map(|(e, p)| e - p)})
+            })
+        });
+        at.insert(
+            name.into(),
+            json!({
+                "poll_seconds": poll.seconds, "soonest": soonest, "latest": latest,
+                "actual_left": actual, "inside": soonest <= actual && actual <= latest,
+                "actual_over_midpoint": actual / ((soonest + latest) / 2.0).max(1e-9),
+                "messages": messages,
+            }),
+        );
+    }
+    let without = polls.iter().filter(|(_, l)| range(l).is_none()).count();
+    json!({
+        "at": at,
+        "polls": polls.len(),
+        "share_without_a_number": without as f64 / polls.len().max(1) as f64,
+        "first_number_seconds": polls.iter().find(|(_, l)| range(l).is_some()).map(|(o, _)| o.seconds),
+    })
+}
+
+/// A run directory with its copy of the sample and its daemon's
+/// environment.
+pub struct Run {
+    pub id: String,
+    pub dir: PathBuf,
+    pub out: PathBuf,
+    pub home: PathBuf,
+    pub archive: PathBuf,
+    pub log: PathBuf,
+    pub client: Client,
+    pub limits: Limits,
+    pub wrapper: Wrapper,
+    pub segments: usize,
+}
+
+fn reflink(source: &Path, destination: &Path) -> Result<(), String> {
+    let output = Command::new("cp")
+        .args(["-a", "--reflink=always"])
+        .arg(source)
+        .arg(destination)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "reflink copy of {} into {} failed (the run directory must be on the sample's filesystem): {}",
+            source.display(),
+            destination.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Copies an archive. Its files are kept without copy-on-write, so a
+/// reflink is refused and the copy is a full one (a new file, so its pages
+/// start uncached all the same).
+pub fn copy_archive(source: &Path, destination: &Path) -> Result<(), String> {
+    let output = Command::new("cp")
+        .args(["-a", "--reflink=auto"])
+        .arg(source)
+        .arg(destination)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "copy of {} into {} failed: {}",
+            source.display(),
+            destination.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+impl Run {
+    pub fn prepare(
+        workload: &str,
+        sample: &Sample,
+        out: &Path,
+        binary: &Path,
+        limits: Limits,
+        wrapper: Wrapper,
+    ) -> Result<Run, String> {
+        let id = super::run_id(workload);
+        let out = std::path::absolute(out).map_err(|e| e.to_string())?;
+        let dir = out.join(&id);
+        // Copies of private inputs and their archive: readable by their
+        // owner only.
+        for private in [&out, &dir] {
+            fs::create_dir_all(private).map_err(|e| format!("{}: {e}", private.display()))?;
+            fs::set_permissions(private, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .map_err(|e| format!("{}: {e}", private.display()))?;
+        }
+        let home = dir.join("home");
+        let source_home = sample.dir.join("home");
+        if source_home.is_dir() {
+            reflink(&source_home, &home)?;
+        } else {
+            fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+        }
+        for rel in &sample.exports {
+            let destination = dir.join(rel);
+            fs::create_dir_all(destination.parent().expect("an export has a directory"))
+                .map_err(|e| e.to_string())?;
+            reflink(&sample.dir.join(rel), &destination)?;
+        }
+        let archive = dir.join("archive");
+        daemon::check_socket_path(&archive)?;
+        let environment = daemon::environment(&dir, &home)?;
+        Ok(Run {
+            log: dir.join("daemon.log"),
+            client: Client {
+                binary: std::path::absolute(binary).map_err(|e| e.to_string())?,
+                archive: archive.clone(),
+                environment,
+            },
+            id,
+            dir,
+            out,
+            home,
+            archive,
+            limits,
+            wrapper,
+            segments: 0,
+        })
+    }
+
+    /// Starts the next daemon of the run.
+    pub fn launch(&mut self, extra: &[&str]) -> Result<Unit, String> {
+        let mut program = self.wrapper.prefix(&self.dir, self.segments);
+        program.push(self.client.binary.clone().into_os_string());
+        program.push("--archive".into());
+        program.push(self.archive.clone().into_os_string());
+        program.push("daemon".into());
+        program.extend(extra.iter().map(OsString::from));
+        let name = format!("polylogue-bench-{}-{}.service", self.id, self.segments);
+        self.segments += 1;
+        Unit::start(
+            &name,
+            &program,
+            &self.client.environment,
+            &self.limits,
+            &self.log,
+            &self.dir,
+        )
+    }
+
+    /// Polls status until the daemon answers; its status and when it first
+    /// answered, from `started`.
+    pub fn wait_ready(
+        &self,
+        unit: &Unit,
+        started: Instant,
+        limit: Duration,
+    ) -> Result<(Value, f64), String> {
+        let began = Instant::now();
+        while began.elapsed() < limit {
+            if let Some(status) = self.client.status().filter(|s| s["pid"].is_u64()) {
+                return Ok((status, started.elapsed().as_secs_f64()));
+            }
+            if !unit.running() {
+                return Err(format!(
+                    "the daemon exited at startup; see {}",
+                    self.log.display()
+                ));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        Err(format!("the daemon did not answer status within {limit:?}"))
+    }
+
+    /// Removes the run's archive, home and export copies unless kept.
+    pub fn clean(&self, keep_archive: bool) {
+        if keep_archive {
+            return;
+        }
+        for name in ["archive", "home", "exports", "env"] {
+            let _ = fs::remove_dir_all(self.dir.join(name));
+        }
+    }
+
+    pub fn conditions(&self, extra: Value) -> Value {
+        let mut conditions = json!({
+            "memory_max": self.limits.memory_max, "cpus": self.limits.cpus,
+            "priority": self.limits.priority.to_json(), "wrapper": self.wrapper.name(),
+        });
+        if let (Some(base), Some(extra)) = (conditions.as_object_mut(), extra.as_object()) {
+            base.extend(extra.clone());
+        }
+        conditions
+    }
+}
+
+pub fn signal(pid: Option<u32>, signal: i32) {
+    if let Some(pid) = pid {
+        // SAFETY: kill sends a signal to the daemon's own process.
+        unsafe {
+            libc::kill(pid as libc::pid_t, signal);
+        }
+    }
+}
+
+fn pid_of(status: &Value) -> Option<u32> {
+    status["pid"].as_u64().map(|p| p as u32)
+}
+
+/// The numbers in a status object, one level of nesting flattened with a
+/// dot (`archive_write.blob_append_seconds`).
+pub fn product_counters(object: &Value) -> Vec<(String, f64)> {
+    let mut counters = Vec::new();
+    for (name, value) in object.as_object().into_iter().flatten() {
+        match value {
+            Value::Number(n) => counters.extend(n.as_f64().map(|v| (name.clone(), v))),
+            Value::Object(inner) => counters.extend(
+                inner
+                    .iter()
+                    .filter_map(|(k, v)| Some((format!("{name}.{k}"), v.as_f64()?))),
+            ),
+            _ => {}
+        }
+    }
+    counters.sort_by(|a, b| a.0.cmp(&b.0));
+    counters
+}
+
+/// The size of each top-level entry of `dir`.
+pub fn entry_sizes(dir: &Path) -> BTreeMap<String, u64> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return BTreeMap::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let size = match entry.file_type() {
+                Ok(kind) if kind.is_dir() => dir_size(&entry.path()),
+                _ => entry.metadata().map_or(0, |m| m.len()),
+            };
+            (entry.file_name().to_string_lossy().into_owned(), size)
+        })
+        .collect()
+}
+
+/// Total size of the files under `dir`.
+pub fn dir_size(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => dir_size(&entry.path()),
+            Ok(_) => entry.metadata().map_or(0, |m| m.len()),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// Offers each export in turn, again after a failure (the daemon may be
+/// restarting), until it returns or the run stops.
+fn import_all(
+    client: Client,
+    exports: Vec<(String, PathBuf, Option<String>)>,
+    started: Instant,
+    stop: Arc<AtomicBool>,
+    log: Arc<Mutex<Vec<Value>>>,
+    done: Arc<Mutex<Option<f64>>>,
+) {
+    for (rel, path, origin) in exports {
+        let offered = started.elapsed().as_secs_f64();
+        // Offered again only when no reply came (the daemon restarting);
+        // a reply of any outcome ends the export's turn.
+        let mut attempts = Vec::new();
+        let reply = loop {
+            let mut args = vec![
+                OsString::from("import"),
+                path.clone().into_os_string(),
+                "--deadline".into(),
+                "none".into(),
+            ];
+            if let Some(origin) = &origin {
+                args.extend(["--origin".into(), origin.into()]);
+            }
+            let reply = client.request(&args);
+            attempts.push(json!({"exit_code": reply.code, "seconds": reply.seconds,
+                                 "answered": reply.value.is_some(), "stderr": reply.error}));
+            if reply.value.is_some() || stop.load(Ordering::Relaxed) || attempts.len() >= 30 {
+                break reply;
+            }
+            thread::sleep(Duration::from_secs(2));
+        };
+        let packages = reply
+            .value
+            .as_ref()
+            .and_then(|v| v["value"]["packages"].as_array().cloned())
+            .unwrap_or_default();
+        log.lock().expect("import log").push(json!({
+            "export": rel, "offered_seconds": offered,
+            "returned_seconds": started.elapsed().as_secs_f64(),
+            "exit_code": reply.code, "outcome": reply.value.as_ref().map(|v| v["outcome"].clone()),
+            "attempts": attempts,
+            "sessions": packages.iter().filter_map(|p| p["sessions"].as_u64()).sum::<u64>(),
+            "refused": reply.value.as_ref().and_then(|v| v["value"]["refused"].as_array().map(Vec::len)),
+        }));
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+    }
+    *done.lock().expect("import end") = Some(started.elapsed().as_secs_f64());
+}
+
+/// A word worth searching for in a title: its longest alphabetic run of
+/// five letters or more.
+pub fn search_word(title: &str) -> Option<String> {
+    title
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| w.chars().count() >= 5)
+        .max_by_key(|w| w.chars().count())
+        .map(str::to_lowercase)
+}
+
+/// One timed read: its kind, its seconds and its exit code.
+type ReadTiming = (&'static str, f64, Option<i32>);
+
+/// Reads at a fixed rate: a listing, a read of its first session, a search
+/// for a word from that session's title, in turn.
+fn read_load(
+    client: Client,
+    per_minute: u32,
+    stop: Arc<AtomicBool>,
+    timings: Arc<Mutex<Vec<ReadTiming>>>,
+) {
+    let interval = Duration::from_secs_f64(60.0 / f64::from(per_minute));
+    let mut session: Option<(String, Option<String>)> = None;
+    let mut turn = 0usize;
+    while !stop.load(Ordering::Relaxed) {
+        let began = Instant::now();
+        let (class, reply) = match (turn % 3, &session) {
+            (1, Some((id, _))) => (
+                "read",
+                client.request(&[
+                    format!("session:{id}").as_str(),
+                    "read",
+                    "--budget",
+                    "4000",
+                    "--deadline",
+                    "5000",
+                ]),
+            ),
+            (2, Some((_, Some(word)))) => (
+                "search",
+                client.request(&[
+                    format!("messages where \"{word}\"").as_str(),
+                    "--page-size",
+                    "5",
+                    "--deadline",
+                    "5000",
+                ]),
+            ),
+            _ => {
+                let reply =
+                    client.request(&["sessions", "--page-size", "20", "--deadline", "5000"]);
+                if let Some(row) = reply
+                    .value
+                    .as_ref()
+                    .and_then(daemon::rows)
+                    .and_then(|rows| rows.first())
+                    && let Some(id) = row["id"].as_str()
+                {
+                    session = Some((id.to_owned(), row["title"].as_str().and_then(search_word)));
+                }
+                ("list", reply)
+            }
+        };
+        timings
+            .lock()
+            .expect("read timings")
+            .push((class, reply.seconds, reply.code));
+        turn += 1;
+        if let Some(rest) = interval.checked_sub(began.elapsed()) {
+            thread::sleep(rest);
+        }
+    }
+}
+
+/// Read latency figures by class: p50, p95 and largest.
+pub fn read_figures(figures: &mut Figures, timings: &[ReadTiming]) -> Value {
+    let mut by_class: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+    let mut failed: BTreeMap<&str, usize> = BTreeMap::new();
+    for (class, seconds, code) in timings {
+        if matches!(code, Some(0 | 1 | 5)) {
+            by_class.entry(class).or_default().push(*seconds);
+        } else {
+            *failed.entry(class).or_default() += 1;
+        }
+    }
+    for (class, values) in &by_class {
+        let (p50, p95, max) = results::percentiles(values).expect("a class has values");
+        figures.time(format!("read.{class}.p50_seconds"), Some(p50));
+        figures.time(format!("read.{class}.p95_seconds"), Some(p95));
+        figures.time(format!("read.{class}.max_seconds"), Some(max));
+    }
+    json!({"answered": by_class.iter().map(|(k, v)| (k.to_string(), v.len())).collect::<BTreeMap<_, _>>(),
+           "failed": failed})
+}
+
+/// Figures every daemon workload reports from its units' accounting.
+pub fn accounting_figures(
+    figures: &mut Figures,
+    accounting: Accounting,
+    instructions: Option<f64>,
+    input_bytes: u64,
+) {
+    let per_input = |bytes: Option<u64>| bytes.map(|b| b as f64 / input_bytes.max(1) as f64);
+    figures.work("cpu_seconds", accounting.cpu_seconds);
+    figures.work("instructions", instructions);
+    figures.work("read_per_input_byte", per_input(accounting.read_bytes));
+    figures.work(
+        "written_per_input_byte",
+        per_input(accounting.written_bytes),
+    );
+    figures.work(
+        "memory_peak_bytes",
+        accounting.memory_peak.map(|b| b as f64),
+    );
+}
+
+fn store_number(status: &Value, field: &str) -> Option<u64> {
+    status["store"][field].as_u64()
+}
+
+struct Regain {
+    index: usize,
+    stored_bytes: u64,
+    messages: u64,
+    launched: f64,
+}
+
+pub fn run(
+    args: &ColdArgs,
+    stops: &[StopAt],
+    from: Option<&ReindexArgs>,
+    binary: &Path,
+    wrapper: Wrapper,
+    out: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let sample = Sample::load(&args.sample)?;
+    let out = out
+        .map(Path::to_owned)
+        .or_else(|| args.out.clone())
+        .unwrap_or_else(|| args.sample.join("runs"));
+    let limits = Limits {
+        memory_max: args.memory_max.clone(),
+        cpus: args.cpus.clone(),
+        priority: args.priority.clone(),
+    };
+    let workload = match (from, stops.is_empty()) {
+        (Some(_), _) => "reindex",
+        (None, true) => "cold",
+        (None, false) => "restart",
+    };
+    let mut run = Run::prepare(workload, &sample, &out, binary, limits, wrapper)?;
+    // A reindex starts from stored originals, exports included: nothing is
+    // imported again.
+    let mut removed_index = Vec::new();
+    if let Some(from) = from {
+        copy_archive(&from.archive, &run.archive)?;
+        removed_index = remove_index(&run.archive, &from.index)?;
+    }
+    let exports: Vec<String> = if from.is_some() {
+        Vec::new()
+    } else {
+        sample.exports.clone()
+    };
+    let binary_json = results::binary(&run.client.binary, true)?;
+    let load = devkit::bench::LoadMonitor::start()?;
+    let (host_before, host_pressure_before) = (daemon::Host::now(), daemon::Pressure::host());
+    let mut unit_pressure = daemon::Pressure::default();
+    let started = Instant::now();
+    let mut unit = run.launch(&[])?;
+    let (first, first_status_seconds) = run.wait_ready(&unit, started, Duration::from_secs(600))?;
+    let mut pid = pid_of(&first);
+    let stop = Arc::new(AtomicBool::new(false));
+    let imports = Arc::new(Mutex::new(Vec::new()));
+    let imports_done = Arc::new(Mutex::new(exports.is_empty().then_some(0.0)));
+    let importer = (!exports.is_empty()).then(|| {
+        let exports = exports
+            .iter()
+            .map(|rel| {
+                (
+                    rel.clone(),
+                    run.dir.join(rel),
+                    sample.export_origins.get(rel).cloned(),
+                )
+            })
+            .collect();
+        let (client, stop, imports, done) = (
+            run.client.clone(),
+            stop.clone(),
+            imports.clone(),
+            imports_done.clone(),
+        );
+        thread::spawn(move || import_all(client, exports, started, stop, imports, done))
+    });
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let reader = (args.reads_per_minute > 0).then(|| {
+        let (client, stop, reads) = (run.client.clone(), stop.clone(), reads.clone());
+        let per_minute = args.reads_per_minute;
+        thread::spawn(move || read_load(client, per_minute, stop, reads))
+    });
+    let mut progress =
+        fs::File::create(run.dir.join("progress.jsonl")).map_err(|e| e.to_string())?;
+    let mut observations: Vec<Observation> = Vec::new();
+    let mut accounting = Accounting::default();
+    let mut pending: VecDeque<StopAt> = stops.iter().cloned().collect();
+    let mut restarts: Vec<Value> = Vec::new();
+    let mut regain: Option<Regain> = None;
+    let mut probes = 0u64;
+    let outcome = loop {
+        thread::sleep(Duration::from_secs(args.poll_seconds));
+        let seconds = started.elapsed().as_secs_f64();
+        let status = run.client.status();
+        let origins = run.client.sessions_by_origin().unwrap_or_default();
+        let newest: BTreeMap<String, String> = origins
+            .iter()
+            .filter(|(_, count)| **count > 0)
+            .filter_map(|(origin, _)| Some((origin.clone(), run.client.newest_session(origin)?)))
+            .collect();
+        probes += 2 + origins.len() as u64;
+        let observation = Observation {
+            archive_files: entry_sizes(&run.archive),
+            seconds,
+            status,
+            origins,
+            newest,
+        };
+        writeln!(progress, "{}", observation.to_json()).map_err(|e| e.to_string())?;
+        let status = observation.status.clone().unwrap_or(Value::Null);
+        observations.push(observation);
+        if let Some(back) = &regain
+            && store_number(&status, "stored_bytes").is_some_and(|b| b >= back.stored_bytes)
+            && store_number(&status, "messages").is_some_and(|m| m >= back.messages)
+        {
+            let spent = unit.accounting();
+            restarts[back.index]["back_where_it_was_seconds"] = json!(seconds - back.launched);
+            restarts[back.index]["spent_getting_back"] = json!({
+                "cpu_seconds": spent.cpu_seconds, "read_bytes": spent.read_bytes,
+                "written_bytes": spent.written_bytes,
+            });
+            regain = None;
+        }
+        if let Some(at) = pending.pop_front_if(|at| at.reached(seconds, &status, sample.bytes)) {
+            signal(pid, libc::SIGKILL);
+            unit.wait_exited(Duration::from_secs(60));
+            unit_pressure = unit_pressure.add(unit.pressure().unwrap_or_default());
+            accounting = accounting.add(unit.finish(None, Duration::from_secs(5)));
+            let launched = started.elapsed().as_secs_f64();
+            unit = run.launch(&[])?;
+            let (after, ready) = run.wait_ready(&unit, started, Duration::from_secs(600))?;
+            pid = pid_of(&after);
+            let before_bytes = store_number(&status, "stored_bytes").unwrap_or(0);
+            let before_messages = store_number(&status, "messages").unwrap_or(0);
+            let kept = store_number(&after, "stored_bytes").is_some_and(|b| b >= before_bytes)
+                && store_number(&after, "messages").is_some_and(|m| m >= before_messages);
+            restarts.push(json!({
+                "at": at.to_string(), "killed_seconds": seconds,
+                "before": {"stored_bytes": before_bytes, "messages": before_messages,
+                           "sessions": store_number(&status, "sessions")},
+                "after_restart": {"stored_bytes": store_number(&after, "stored_bytes"),
+                                  "messages": store_number(&after, "messages"),
+                                  "sessions": store_number(&after, "sessions")},
+                "answered_seconds_after_restart": ready - launched,
+                "committed_work_kept": kept,
+            }));
+            regain = Some(Regain {
+                index: restarts.len() - 1,
+                stored_bytes: before_bytes,
+                messages: before_messages,
+                launched,
+            });
+            continue;
+        }
+        let imported = imports_done.lock().expect("import end").is_some();
+        let walked = walked(observations.iter().filter_map(|o| o.status.as_ref()));
+        let settled = observations.len() >= 2
+            && observations[observations.len() - 2..].iter().all(|o| {
+                o.status
+                    .as_ref()
+                    .is_some_and(|status| Judged { status, walked }.converged())
+            });
+        if imported && settled && pending.is_empty() {
+            break "completed";
+        }
+        if seconds > args.timeout_seconds as f64 {
+            break "timeout";
+        }
+        if !unit.running() {
+            break "daemon_exited";
+        }
+    };
+    let end_seconds = started.elapsed().as_secs_f64();
+    let log_mark = daemon::log_length(&run.log);
+    stop.store(true, Ordering::Relaxed);
+    unit_pressure = unit_pressure.add(unit.pressure().unwrap_or_default());
+    let (host_after, host_pressure_after) = (daemon::Host::now(), daemon::Pressure::host());
+    accounting = accounting.add(unit.finish(pid, Duration::from_secs(600)));
+    // What else ran over the run, from the host's totals less the unit's.
+    let others = host_after.others(host_before, accounting, end_seconds);
+    let quiet = daemon::quiet(&others);
+    for worker in [importer, reader].into_iter().flatten() {
+        let _ = worker.join();
+    }
+    let load = load.finish()?;
+    let imports_done = *imports_done.lock().expect("import end");
+    let found = milestones(&observations, imports_done);
+    let instructions = run.wrapper.instructions(&run.dir, run.segments);
+    let last_status = observations
+        .iter()
+        .rev()
+        .find_map(|o| o.status.clone())
+        .unwrap_or(Value::Null);
+    let mut figures = Figures::default();
+    accounting_figures(&mut figures, accounting, instructions, sample.bytes);
+    if let Some(files) = observations.last().map(|o| &o.archive_files) {
+        for (name, bytes) in files {
+            figures.work(
+                format!("files.{name}_per_input_byte"),
+                Some(*bytes as f64 / sample.bytes.max(1) as f64),
+            );
+        }
+    }
+    // The daemon's own counters since it started, as it reports them.
+    for (name, value) in product_counters(&last_status["since_start"]) {
+        figures.work(format!("product.{name}"), Some(value));
+    }
+    figures.work(
+        "archive_bytes_per_input_byte",
+        Some(dir_size(&run.archive) as f64 / sample.bytes.max(1) as f64),
+    );
+    figures.work(
+        "sessions",
+        store_number(&last_status, "sessions").map(|n| n as f64),
+    );
+    figures.work(
+        "messages",
+        store_number(&last_status, "messages").map(|n| n as f64),
+    );
+    figures.time("first_status_seconds", Some(first_status_seconds));
+    figures.time("parsed_seconds", found.parsed);
+    figures.time("search_complete_seconds", found.search_complete);
+    figures.time("summaries_complete_seconds", found.summaries_complete);
+    figures.time("converged_seconds", found.converged);
+    for (origin, seconds) in &found.first_session {
+        figures.time(format!("first_session.{origin}"), Some(*seconds));
+    }
+    for (origin, seconds) in &found.newest_session_complete {
+        figures.time(format!("newest_session_complete.{origin}"), Some(*seconds));
+    }
+    let imports = imports.lock().expect("import log").clone();
+    for (index, import) in imports.iter().enumerate() {
+        let took = import["returned_seconds"]
+            .as_f64()
+            .zip(import["offered_seconds"].as_f64())
+            .map(|(r, o)| r - o);
+        figures.time(format!("import.{index}.seconds"), took);
+    }
+    for (index, restart) in restarts.iter().enumerate() {
+        figures.time(
+            format!("restart.{index}.back_where_it_was_seconds"),
+            restart["back_where_it_was_seconds"].as_f64(),
+        );
+        figures.work(
+            format!("restart.{index}.cpu_seconds_getting_back"),
+            restart["spent_getting_back"]["cpu_seconds"].as_f64(),
+        );
+        figures.work(
+            format!("restart.{index}.read_bytes_getting_back"),
+            restart["spent_getting_back"]["read_bytes"].as_f64(),
+        );
+    }
+    let reads = read_figures(&mut figures, &reads.lock().expect("read timings"));
+    let time_left = time_left_check(&observations, found.converged);
+    for (point, check) in time_left["at"].as_object().into_iter().flatten() {
+        figures.time(
+            format!("time_left.at_{point}.actual_over_midpoint"),
+            check["actual_over_midpoint"].as_f64(),
+        );
+    }
+    figures.time("wall_seconds", Some(found.converged.unwrap_or(end_seconds)));
+    let results = Results {
+        workload,
+        run: run.id.clone(),
+        binary: binary_json,
+        sample: sample.to_json(),
+        conditions: run.conditions(json!({
+            "poll_seconds": args.poll_seconds, "reads_per_minute": args.reads_per_minute,
+            "stops": stops.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        })),
+        outcome: outcome.into(),
+        quiet: Some(quiet),
+        figures,
+        detail: json!({
+            "run_directory": run.dir,
+            "index_removed": removed_index,
+            "imports": imports,
+            "imports_returned_seconds": imports_done,
+            "restarts": restarts,
+            "reads": reads,
+            "probes": probes,
+            "sessions_by_origin": observations.last().map(|o| o.origins.clone()),
+            "final_status": last_status,
+            "opening_steps": daemon::opening_stages(&daemon::log_after(&run.log, 0)),
+            "log_after_stop": daemon::log_after(&run.log, log_mark).lines().collect::<Vec<_>>(),
+            "time_left": time_left,
+            "host_load": load.to_json(),
+            "beside": {
+                "others": others,
+                "quiet": quiet,
+                "rule": format!("others below {} cores and {} MB/s of disk", daemon::QUIET_CPU_CORES, daemon::QUIET_DISK_MB_PER_S),
+                "host_pressure": host_pressure_after.shares(host_pressure_before, end_seconds),
+                "unit_pressure": unit_pressure.shares(daemon::Pressure::default(), end_seconds),
+            },
+        }),
+    };
+    let path = results.write(&run.out)?;
+    run.clean(args.keep_archive);
+    Ok(path)
+}

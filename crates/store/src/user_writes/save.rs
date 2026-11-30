@@ -2,7 +2,8 @@
 use super::*;
 use crate::annotations::{SavedInput, SavedResolver, WriteContext, single_named_current};
 use polylogue_model::Reason;
-use polylogue_model::user::{KeptPart, SaveReport, SavedPart, WatchPart};
+use polylogue_model::saved_queries::SavedResultSummary;
+use polylogue_model::user::{SaveReport, SavedPart, WatchPart};
 use polylogue_model::{
     Reference, RevisionReference,
     annotation::{Annotation, AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink, values},
@@ -105,12 +106,8 @@ pub(super) fn apply(
     {
         return Err(Reason::WatchDuration { text: hold.clone() }.into());
     }
-    crate::kept::validate_body(&request.id, &save.rows_json)?;
-    crate::selection::check_kept_body(conn, &request.id, &save.rows_json)?;
-    let body: serde_json::Value = serde_json::from_str(&save.rows_json)?;
-    let rows = body["rows"]
-        .as_array()
-        .ok_or(Reason::KeptRowsMissing {})?
+    let rows = crate::selection::decode_saved_result_body(&request.id, &save.rows_json)?
+        .rows
         .len() as u64;
     let mut statements = Vec::new();
     let mut saved_part = None;
@@ -256,9 +253,9 @@ pub(super) fn apply(
             part.new_rule = !parts[index].repeat;
         }
     }
-    crate::authored_records::insert_kept(
+    crate::authored_records::insert_saved_result(
         conn,
-        &polylogue_model::authored::KeptResult {
+        &polylogue_model::authored::SavedResult {
             id: request.id.clone(),
             name: save.name.clone(),
             query: save.query.clone(),
@@ -266,17 +263,21 @@ pub(super) fn apply(
             read_position: save.read_position.clone(),
             rows_json: save.rows_json.clone(),
         },
+        context.counter,
     )?;
     Ok(SaveReport {
         request: request.id.clone(),
         saved: saved_part,
-        saved_rows: KeptPart {
-            result: format!("result:{}", request.id),
+        saved_rows: SavedResultSummary {
+            result: polylogue_model::Reference::Result {
+                id: request.id.clone(),
+                row: None,
+            }
+            .to_string(),
             rows,
             at: request.at,
         },
         watch: watch_part,
         repeat: false,
-        pending: false,
     })
 }

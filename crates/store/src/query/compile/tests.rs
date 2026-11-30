@@ -4,25 +4,14 @@ use super::*;
 
 fn opts(saved: &[(&str, &str)]) -> Options {
     Options {
-        clock: query_language::time::Clock::new(
-            jiff::Timestamp::from_millisecond(1_790_000_000_000).unwrap(),
-            query_language::time::DaySetting::new(
-                jiff::tz::TimeZone::get("Europe/Warsaw").unwrap(),
-                jiff::civil::Time::constant(4, 0, 0, 0),
-            )
-            .unwrap(),
-        ),
-        origins: vec!["claude-code".into(), "codex".into()],
-        page_size: None,
-        random_seed: None,
-        embeddings: false,
-        self_session: None,
-        here: None,
-        seen_marks_of: None,
         saved: saved_bindings(saved),
-        kept: Default::default(),
-        fields: vec![],
-        provider_catalog: None,
+        // 1_790_000_000_000 milliseconds, as `tests/extension_units.rs` `NOW`.
+        ..crate::fixture::options::query_options(
+            "2026-09-21T14:13:20Z",
+            "Europe/Warsaw",
+            4,
+            &["claude-code", "codex"],
+        )
     }
 }
 
@@ -39,7 +28,7 @@ fn saved_bindings(
                 text: (*text).into(),
                 revision: format!("{name}-revision"),
                 root: format!("{name}-first"),
-                hash: query_language::identity::QuestionId([0; 32]),
+                hash: query_language::identity::QueryId([0; 32]),
                 denominator: None,
                 conflicts: vec![],
                 body: polylogue_query::SavedQueryBody::Available {
@@ -219,22 +208,25 @@ fn fields_choose_the_columns() {
 
 #[test]
 fn changes_continue_from_a_feed_position() {
-    let p = c("feed where after:generation:12:3");
+    let p = c("feed where after:generation:12:9:3:1");
     let sql = statements(&p);
-    // Annotations follow the archive counter, removals and sessions the index.
+    // Annotations follow the authored.db commit, removals and sessions the index.
     assert!(sql.contains(".seq > 3) OR ("), "{sql}");
     assert!(sql.contains(".seq > 12) OR"), "{sql}");
     assert!(sql.contains(".changed > 12 OR"), "{sql}");
-    assert!(compile_err("feed where after:12").contains("INDEX_INSTANCE:INDEX:ARCHIVE"));
+    assert!(
+        compile_err("feed where after:generation:12:3")
+            .contains("INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES")
+    );
 }
 
 #[test]
 fn deliveries_take_their_outcome_from_the_latest_event() {
-    let p = c("deliveries where sender:signal | sort by at desc");
+    let p = c("deliveries where sender:notice | sort by at desc");
     let sql = statements(&p);
     // The outcome is the latest event's, not a column of the delivery.
     assert!(
-        sql.contains("SELECT e.outcome FROM source_delivery_event e"),
+        sql.contains("SELECT e.outcome FROM authored.delivery_event e"),
         "{sql}"
     );
 }
@@ -293,7 +285,7 @@ fn change_selections_are_output_arrays_not_scalar_operands() {
     ] {
         assert!(compile_err(text).contains("selection array"), "{text}");
     }
-    let generations = c("feed where after:generation:1:2 | limit 1").change_generations;
+    let generations = c("feed where after:generation:1:2:3:4 | limit 1").index_instance_changes;
     assert!(!generations.is_empty());
     assert!(
         generations
@@ -312,19 +304,30 @@ fn not_built_what(text: &str) -> String {
 }
 
 #[test]
-fn designed_units_answer_not_built() {
+fn a_unit_without_a_producer_is_an_unknown_unit() {
+    // docs/query.md marks these units not built; the catalog has only the
+    // units the build produces, so each is the ordinary unknown-unit error.
+    // (A bare leading word before `|` is a search of sessions, so the unit
+    // is named with `where`.)
     for (text, unit) in [
-        ("pastes", "pastes"),
-        ("pastes | group by hash | count", "pastes"),
+        ("pastes where hash:abc", "pastes"),
         ("attachments where supplied_by:model", "attachments"),
-        ("origin:codex | attachments", "attachments"),
     ] {
-        let what = not_built_what(text);
-        assert!(what.contains(unit), "{text}: {what}");
+        let error = compile(text, &opts(&[])).unwrap_err();
+        assert!(
+            !matches!(error, QueryError::NotBuilt { .. }),
+            "{text}: {error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("`{unit}` is not a unit")),
+            "{text}: {error}"
+        );
     }
-    // A unit nobody designed is still a spelling error, with candidates.
-    let error = compile("pasties", &opts(&[])).unwrap_err();
-    assert_eq!(error.suggestion(), Some("pastes"));
+    // A misspelt built unit is corrected from the units that exist.
+    let error = compile("sesions", &opts(&[])).unwrap_err();
+    assert_eq!(error.suggestion(), Some("sessions"));
 }
 
 #[test]
@@ -339,8 +342,8 @@ fn a_run_outcome_is_ok_or_error() {
 #[test]
 fn a_session_outcome_accepts_the_note_values_and_absence() {
     for state in ["solved", "partial", "abandoned", "none"] {
-        let question = format!("sessions where outcome:{state}");
-        assert!(compile(&question, &opts(&[])).is_ok(), "{question}");
+        let query = format!("sessions where outcome:{state}");
+        assert!(compile(&query, &opts(&[])).is_ok(), "{query}");
     }
     assert!(
         compile_err("sessions where outcome:pending").contains("solved, partial, abandoned, none")
@@ -427,9 +430,9 @@ fn column_references_follow_shown_fields() {
 #[test]
 fn kept_rows_preserve_only_recorded_reference_metadata() {
     let mut options = opts(&[]);
-    options.kept.insert(
+    options.saved_results.insert(
         "docs".into(),
-        Kept {
+        SavedResultSource {
             output_metadata: Default::default(),
             shape: None,
             row_identity: false,
@@ -458,9 +461,9 @@ fn kept_rows_preserve_only_recorded_reference_metadata() {
             serde::de::value::Error,
         >::new(fields))
         .unwrap();
-    options.kept.insert(
+    options.saved_results.insert(
         "plain".into(),
-        Kept {
+        SavedResultSource {
             output_metadata: Default::default(),
             shape: None,
             row_identity: false,
@@ -473,9 +476,9 @@ fn kept_rows_preserve_only_recorded_reference_metadata() {
         compile("result:plain", &options).unwrap().columns[0].reference,
         None
     );
-    options.kept.insert(
+    options.saved_results.insert(
         "group".into(),
-        Kept {
+        SavedResultSource {
             output_metadata: Default::default(),
             shape: None,
             row_identity: false,
@@ -557,9 +560,9 @@ fn kept_references_use_query_literals_without_splitting_their_ids() {
     let mut options = opts(&[]);
     let id = "source:λ | \"reader\".matches";
     let columns = c("sessions").columns;
-    options.kept.insert(
+    options.saved_results.insert(
         id.into(),
-        Kept {
+        SavedResultSource {
             output_metadata: Default::default(),
             shape: None,
             row_identity: false,
@@ -576,15 +579,15 @@ fn kept_references_use_query_literals_without_splitting_their_ids() {
             .iter()
             .any(|p| matches!(p,Param::Text(value) if value==id))
     );
-    assert!(statements(&program).contains("$.rows"));
-    assert!(!statements(&program).contains("$.matches"));
+    assert!(statements(&program).contains("j.part='rows'"));
+    assert!(!statements(&program).contains("j.part='matches'"));
     assert!(matches!(
         compile(&format!("{reference} title:other"), &options),
         Err(QueryError::Invalid { .. })
     ));
-    options.kept.insert(
+    options.saved_results.insert(
         "simple".into(),
-        Kept {
+        SavedResultSource {
             output_metadata: Default::default(),
             shape: None,
             row_identity: false,
@@ -595,7 +598,7 @@ fn kept_references_use_query_literals_without_splitting_their_ids() {
     );
     assert!(
         statements(&compile("result:simple.matches | count", &options).unwrap())
-            .contains("$.matches")
+            .contains("j.part='matches'")
     );
 }
 
@@ -621,9 +624,9 @@ fn nested_saved_condition_uses_its_own_source_coordinates() {
 #[test]
 fn saved_kept_source_records_its_resolved_definition() {
     let mut options = opts(&[]);
-    options.kept.insert(
+    options.saved_results.insert(
         "example".into(),
-        Kept {
+        SavedResultSource {
             output_metadata: Default::default(),
             shape: None,
             row_identity: false,
@@ -767,7 +770,7 @@ fn pull_request_filter_forms() {
         ("o/n#abc", None),
         ("https://github.com/o/n/issues/42", None),
     ] {
-        assert_eq!(parse_pr(text), expected, "{text}");
+        assert_eq!(custom_fields::parse_pr(text), expected, "{text}");
     }
 }
 
@@ -776,4 +779,35 @@ fn a_random_seed_that_is_not_a_number_is_a_bad_value() {
     let refusal = compile("sessions | sort by random(\"alpha\")", &opts(&[])).unwrap_err();
     assert_eq!(refusal.kind(), polylogue_model::Code::BadValue);
     assert!(refusal.to_string().contains("alpha"), "{refusal}");
+}
+
+/// A field a top-level comparison tests is shown beside the rows, but never
+/// under an attached list's name: only a column the query asks for by that
+/// name is refused (docs/query.md, attached rows).
+#[test]
+fn a_tested_field_never_takes_an_attached_lists_name() {
+    let names = |program: &Program| -> Vec<String> {
+        program
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect()
+    };
+    assert!(names(&c("sessions where messages >= 0")).contains(&"messages".to_owned()));
+    let attached = c(
+        "sessions where kind:* ((origin:claude-code AND messages >= 0)) with messages(id)[role:assistant]",
+    );
+    assert!(!names(&attached).contains(&"messages".to_owned()));
+    assert_eq!(
+        attached
+            .attach
+            .iter()
+            .map(|list| list.name.as_str())
+            .collect::<Vec<_>>(),
+        ["messages"]
+    );
+    assert!(
+        compile_err("sessions with messages(id) | fields id, title as messages")
+            .contains("has the name of the attached messages list")
+    );
 }

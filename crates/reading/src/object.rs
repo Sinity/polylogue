@@ -60,7 +60,7 @@ fn execute<T>(
     let record = prepared.into_record()?;
     let is_run = matches!(&record, polylogue_store::read::ObjectRecord::Run(_));
     let scope = reader.scope_token();
-    let positions = reader.change_position()?;
+    let positions = reader.read_position()?;
     let binding = ObjectExecutionBinding {
         reference: reference.clone(),
         content_hash,
@@ -109,7 +109,7 @@ fn execute<T>(
                 query_text: reference.to_string(),
                 ran_at: operation.ran_at,
                 read_position: positions,
-                freshness: services.freshness(reader)?,
+                missing: services.missing(reader)?,
                 enabled_alternates: vec![],
                 author: operation.authorship.author.clone(),
                 notes: vec![],
@@ -135,7 +135,6 @@ fn execute<T>(
                 authored: if matches!(&reference, Reference::Request(_)) {
                     Some(AuthoredSelection {
                         selected: reference.clone(),
-                        coverage: AuthoredCoverage::WholeRequest,
                     })
                 } else {
                     None
@@ -164,11 +163,11 @@ fn execute<T>(
                             data: serde_json::to_value(&record).map_err(Error::internal)?,
                         }
                     } else {
-                        if let Some(question) = record.run.query_id
-                            && reader.query_object(&question.to_string())?.is_some()
+                        if let Some(query_id) = record.run.query_id
+                            && reader.query_object(&query_id.to_string())?.is_some()
                         {
                             let query = Reference::Query {
-                                key: question.to_string(),
+                                key: query_id.to_string(),
                                 parameters: vec![],
                             };
                             footer.next = Some(ReadyCall {
@@ -181,8 +180,8 @@ fn execute<T>(
                         }
                         ItemKind::Card {
                             card: Box::new(Card::Run {
-                                query_id: record.run.query_id.map(|question| Reference::Query {
-                                    key: question.to_string(),
+                                query_id: record.run.query_id.map(|query_id| Reference::Query {
+                                    key: query_id.to_string(),
                                     parameters: vec![],
                                 }),
                                 read_position: record.run.read_position.clone(),
@@ -215,7 +214,7 @@ fn execute<T>(
             )?;
             reader.check()?;
             scope.check()?;
-            Ok(crate::execution::Completed {
+            Ok(crate::execution::InvocationResult {
                 value,
                 count: Some(if hidden { 0 } else { 1 }),
                 exact: true,

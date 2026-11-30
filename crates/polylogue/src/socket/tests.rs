@@ -67,16 +67,23 @@ fn private_publication_keeps_a_long_archive_socket_path_supported() {
 }
 
 #[test]
-fn a_socket_path_no_client_can_connect_to_is_refused() {
+fn a_socket_path_longer_than_an_address_is_bound_and_reached_through_its_directory() {
     let dir = tempfile::tempdir().unwrap();
     let padding = 108 - dir.path().as_os_str().as_bytes().len() - "/daemon.sock".len() - 1;
     let archive = dir.path().join("a".repeat(padding));
     std::fs::create_dir(&archive).unwrap();
     let path = archive.join("daemon.sock");
     assert_eq!(path.as_os_str().as_bytes().len(), 108);
-    let error = bind(&path).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-    assert!(!path.exists());
+    let _listener = bind(&path).unwrap();
+    crate::socket::connect(&path).unwrap();
+}
+
+/// The daemon address of the archive at `dir`, with its socket at `path`.
+fn address(dir: &std::path::Path, path: &std::path::Path) -> crate::client::Address {
+    crate::client::Address {
+        archive: Archive::at(dir),
+        socket: path.to_owned(),
+    }
 }
 
 #[test]
@@ -84,15 +91,22 @@ fn an_already_published_socket_connects_on_the_first_attempt() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("daemon.sock");
     let _listener = bind(&path).unwrap();
-    crate::client::wait_for_socket(&path, Some(Instant::now() + Duration::from_secs(2))).unwrap();
+    crate::client::wait_for_socket(
+        &address(dir.path(), &path),
+        Some(Instant::now() + Duration::from_secs(2)),
+    )
+    .unwrap();
 }
 
 /// Waits on another thread, which must still be waiting after a moment.
-fn waiting(path: &std::path::Path) -> std::sync::mpsc::Receiver<io::Result<()>> {
+fn waiting(
+    dir: &std::path::Path,
+    path: &std::path::Path,
+) -> std::sync::mpsc::Receiver<io::Result<()>> {
     let (done, result) = std::sync::mpsc::channel();
-    let path = path.to_owned();
+    let daemon = address(dir, path);
     std::thread::spawn(move || {
-        let _ = done.send(crate::client::wait_for_socket(&path, None));
+        let _ = done.send(crate::client::wait_for_socket(&daemon, None));
     });
     assert!(
         matches!(
@@ -109,7 +123,7 @@ fn socket_publication_wakes_an_already_waiting_client() {
     let dir = tempfile::tempdir().unwrap();
     let (_archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
     let path = dir.path().join("daemon.sock");
-    let result = waiting(&path);
+    let result = waiting(dir.path(), &path);
     let _listener = bind(&path).unwrap();
     result
         .recv_timeout(Duration::from_secs(2))
@@ -122,7 +136,7 @@ fn failed_archive_startup_wakes_an_unlimited_client() {
     let dir = tempfile::tempdir().unwrap();
     let (_archive, lock) = Archive::open_or_create(dir.path()).unwrap();
     let path = dir.path().join("daemon.sock");
-    let result = waiting(&path);
+    let result = waiting(dir.path(), &path);
     drop(lock);
     let error = result
         .recv_timeout(Duration::from_secs(2))
@@ -136,9 +150,10 @@ fn socket_wait_times_out_at_its_deadline_and_returns_a_startup_failure_at_once()
     let dir = tempfile::tempdir().unwrap();
     let (_archive, lock) = Archive::open_or_create(dir.path()).unwrap();
     let path = dir.path().join("daemon.sock");
-    let error = crate::client::wait_for_socket(&path, Some(Instant::now())).unwrap_err();
+    let error = crate::client::wait_for_socket(&address(dir.path(), &path), Some(Instant::now()))
+        .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     drop(lock);
-    let error = crate::client::wait_for_socket(&path, None).unwrap_err();
+    let error = crate::client::wait_for_socket(&address(dir.path(), &path), None).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
 }

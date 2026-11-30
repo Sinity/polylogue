@@ -29,7 +29,14 @@ pub struct Declaration {
     pub scope: Scope,
     /// Primary mode receives this value only from Sinex's public context.
     pub standalone_only: bool,
+    /// Why only the operator writes, revises or withdraws this setting: it
+    /// grants a power or spends. `None`: every author may.
+    pub operator_only: Option<&'static str>,
 }
+
+const ACTS_IN_WEB_CHATS: &str =
+    "it lets the extension act in web chats under the operator's accounts";
+const SENDS_OR_SPENDS: &str = "it decides where texts are sent to be embedded and what that costs";
 pub const CATALOG: &[Declaration] = &[
     Declaration {
         key: "browser.actions",
@@ -37,6 +44,7 @@ pub const CATALOG: &[Declaration] = &[
         default: Some("off"),
         scope: Scope::Archive,
         standalone_only: false,
+        operator_only: Some(ACTS_IN_WEB_CHATS),
     },
     Declaration {
         key: "drive.client_id",
@@ -44,6 +52,18 @@ pub const CATALOG: &[Declaration] = &[
         default: None,
         scope: Scope::Archive,
         standalone_only: false,
+        operator_only: None,
+    },
+    // Google issues a Desktop client a secret it does not treat as
+    // confidential (an installed app cannot keep one); its token endpoint
+    // asks for it beside PKCE.
+    Declaration {
+        key: "drive.client_secret",
+        kind: Kind::Text,
+        default: None,
+        scope: Scope::Archive,
+        standalone_only: false,
+        operator_only: None,
     },
     Declaration {
         key: "reading.alternates",
@@ -51,6 +71,7 @@ pub const CATALOG: &[Declaration] = &[
         default: Some("[]"),
         scope: Scope::Archive,
         standalone_only: false,
+        operator_only: None,
     },
     Declaration {
         key: "signal.quiet_hours",
@@ -58,13 +79,15 @@ pub const CATALOG: &[Declaration] = &[
         default: Some("null"),
         scope: Scope::Host,
         standalone_only: true,
+        operator_only: None,
     },
     Declaration {
-        key: "signal.interrupts_per_hour",
+        key: "notice.interrupts_per_hour",
         kind: Kind::InterruptBudget,
         default: Some("4"),
         scope: Scope::Host,
         standalone_only: true,
+        operator_only: None,
     },
     Declaration {
         key: "embed.provider",
@@ -72,6 +95,7 @@ pub const CATALOG: &[Declaration] = &[
         default: Some("off"),
         scope: Scope::Archive,
         standalone_only: false,
+        operator_only: Some(SENDS_OR_SPENDS),
     },
     Declaration {
         key: "embed.calls",
@@ -79,6 +103,7 @@ pub const CATALOG: &[Declaration] = &[
         default: Some("off"),
         scope: Scope::Archive,
         standalone_only: false,
+        operator_only: Some(SENDS_OR_SPENDS),
     },
     Declaration {
         key: "embed.endpoint",
@@ -86,6 +111,7 @@ pub const CATALOG: &[Declaration] = &[
         default: None,
         scope: Scope::Archive,
         standalone_only: false,
+        operator_only: Some(SENDS_OR_SPENDS),
     },
     Declaration {
         key: "embed.model",
@@ -93,6 +119,7 @@ pub const CATALOG: &[Declaration] = &[
         default: None,
         scope: Scope::Archive,
         standalone_only: false,
+        operator_only: Some(SENDS_OR_SPENDS),
     },
     Declaration {
         key: "embed.price_per_mtok",
@@ -100,6 +127,7 @@ pub const CATALOG: &[Declaration] = &[
         default: None,
         scope: Scope::Archive,
         standalone_only: false,
+        operator_only: Some(SENDS_OR_SPENDS),
     },
     Declaration {
         key: "plan.*",
@@ -107,6 +135,7 @@ pub const CATALOG: &[Declaration] = &[
         default: None,
         scope: Scope::Archive,
         standalone_only: false,
+        operator_only: None,
     },
 ];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,24 +221,22 @@ impl Declaration {
         }
     }
 }
-/// One typed setting answer. A missing primary attention value names
-/// Sinex instead of exposing a Polylogue default.
+/// One typed setting answer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Current {
+pub struct SettingValue {
     pub key: String,
     pub kind: Kind,
     pub default: Option<Value>,
     pub scope: Scope,
-    pub supplier: String,
     pub value: Option<Value>,
-    pub authored: Option<Authored>,
+    pub authored: Option<SettingAuthorship>,
     pub conflicts: Vec<crate::Reference>,
 }
 /// The selected setting, its declared choices and every stored revision.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Details {
     #[serde(flatten)]
-    pub current: Current,
+    pub current: SettingValue,
     /// The host the setting applies to; none for archive-scoped keys.
     pub machine: Option<String>,
     /// The declaration's finite choices; empty for an open value type.
@@ -220,7 +247,7 @@ pub struct Details {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct HistoryEntry {
-    pub authored: Authored,
+    pub authored: SettingAuthorship,
     pub value: Value,
     /// A current revision in its family, including conflicting heads.
     pub current: bool,
@@ -228,7 +255,7 @@ pub struct HistoryEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Authored {
+pub struct SettingAuthorship {
     pub reference: crate::Reference,
     pub machine: String,
     pub author: crate::Author,
@@ -251,27 +278,9 @@ pub enum Error {
     #[error("runtime setting {0:?} is owned by Sinex in primary mode")]
     SinexOwned(String),
 }
-// These declarations interpret retained authored intent, not current controls.
-const HISTORICAL: &[(Declaration, &str)] = &[(
-    Declaration {
-        key: "drive.ai-studio",
-        kind: Kind::Boolean,
-        default: Some("off"),
-        scope: Scope::Archive,
-        standalone_only: false,
-    },
-    "This setting is historical. Use `polylogue install drive` to authorize collection or `polylogue install drive --remove` to revoke it.",
-)];
-pub fn historical_hint(key: &str) -> Option<&'static str> {
-    HISTORICAL
-        .iter()
-        .find(|(declaration, _)| declaration.key == key)
-        .map(|(_, hint)| *hint)
-}
 pub fn declaration(key: &str) -> Result<&'static Declaration, Error> {
     CATALOG
         .iter()
-        .chain(HISTORICAL.iter().map(|(declaration, _)| declaration))
         .find(|declaration| {
             if let Some(prefix) = declaration.key.strip_suffix('*') {
                 key.strip_prefix(prefix).is_some_and(|name| {
@@ -418,7 +427,7 @@ enum SnapshotValue {
     Conflict(Vec<crate::Reference>),
 }
 impl Snapshot {
-    pub fn new(entries: impl IntoIterator<Item = Current>) -> Self {
+    pub fn new(entries: impl IntoIterator<Item = SettingValue>) -> Self {
         Self {
             values: entries
                 .into_iter()
@@ -466,7 +475,7 @@ impl Snapshot {
     pub fn standalone_attention(&self) -> Result<(Option<[u16; 2]>, usize), Error> {
         match (
             self.get("signal.quiet_hours")?,
-            self.get("signal.interrupts_per_hour")?,
+            self.get("notice.interrupts_per_hour")?,
         ) {
             (Some(Value::QuietHours(quiet)), Some(Value::InterruptBudget(limit))) => {
                 Ok((*quiet, *limit))

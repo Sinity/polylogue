@@ -15,12 +15,12 @@ fn wire(lines: &[Value]) -> Vec<u8> {
 
 fn example() -> Vec<Value> {
     vec![
-        json!({"type":"begin","position":"g:1:1","index_instance":"g","replacement":false,"index_instance_changed":false}),
-        json!({"type":"change","position":"g:1:1","component":"archive","change":{"kind":"note","ref":"a","seq":2}}),
-        json!({"type":"change","position":"g:1:1","component":"archive","change":{"kind":"note","ref":"b","seq":2}}),
-        json!({"type":"change","position":"g:1:1","component":"index","change":{"kind":"session","ref":"test:a","seq":2}}),
-        json!({"type":"change","position":"g:1:1","component":"index","change":{"kind":"session","ref":"test:b","seq":2}}),
-        json!({"type":"complete","position":"g:2:2","count":4,"replacement":false}),
+        json!({"type":"begin","position":"g:1:1:1:1","index_instance":"g","replacement":false,"index_instance_changed":false}),
+        json!({"type":"change","position":"g:1:1:1:1","component":"archive","change":{"kind":"note","ref":"a","seq":2}}),
+        json!({"type":"change","position":"g:1:1:1:1","component":"archive","change":{"kind":"note","ref":"b","seq":2}}),
+        json!({"type":"change","position":"g:1:1:1:1","component":"index","change":{"kind":"session","ref":"test:a","seq":2}}),
+        json!({"type":"change","position":"g:1:1:1:1","component":"index","change":{"kind":"session","ref":"test:b","seq":2}}),
+        json!({"type":"complete","position":"g:2:2:2:2","count":4,"replacement":false}),
     ]
 }
 
@@ -40,16 +40,16 @@ fn every_stopped_prefix_keeps_the_previous_position_and_retry_delivers_every_lin
         let mut output = Vec::new();
         // A reply that ends before its answer: the daemon went away (exit 6).
         assert_eq!(
-            receive(&wire(&lines[..prefix])[..], &mut output, Some("g:1:1")).unwrap(),
+            receive(&wire(&lines[..prefix])[..], &mut output, Some("g:1:1:1:1")).unwrap(),
             6
         );
         assert!(completed(&output).is_empty(), "prefix {prefix}");
         let mut retry = Vec::new();
         assert_eq!(
-            receive(&wire(&lines)[..], &mut retry, Some("g:1:1")).unwrap(),
+            receive(&wire(&lines)[..], &mut retry, Some("g:1:1:1:1")).unwrap(),
             0
         );
-        assert_eq!(completed(&retry)[0]["position"], "g:2:2");
+        assert_eq!(completed(&retry)[0]["position"], "g:2:2:2:2");
         assert_eq!(
             retry
                 .split(|b| *b == b'\n')
@@ -62,7 +62,7 @@ fn every_stopped_prefix_keeps_the_previous_position_and_retry_delivers_every_lin
     for cutoff in 0..encoded.len() {
         let mut output = Vec::new();
         assert_eq!(
-            receive(&encoded[..cutoff], &mut output, Some("g:1:1")).unwrap(),
+            receive(&encoded[..cutoff], &mut output, Some("g:1:1:1:1")).unwrap(),
             6,
             "cutoff {cutoff}"
         );
@@ -96,14 +96,17 @@ impl Write for Stops {
 fn stopped_output_never_forwards_a_complete_new_checkpoint() {
     let input = wire(&example());
     let mut full = Vec::new();
-    assert_eq!(receive(&input[..], &mut full, Some("g:1:1")).unwrap(), 0);
+    assert_eq!(
+        receive(&input[..], &mut full, Some("g:1:1:1:1")).unwrap(),
+        0
+    );
     for cutoff in 0..full.len() {
         let mut output = Stops {
             bytes: Vec::new(),
             left: cutoff,
         };
         assert_eq!(
-            receive(&input[..], &mut output, Some("g:1:1"))
+            receive(&input[..], &mut output, Some("g:1:1:1:1"))
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::BrokenPipe,
@@ -117,10 +120,10 @@ fn stopped_output_never_forwards_a_complete_new_checkpoint() {
 fn inconsistent_completion_or_premature_event_advancement_refuses_before_the_new_checkpoint() {
     let mut output = Vec::new();
     assert_eq!(
-        receive(&wire(&example())[..], &mut output, Some("g:1:1")).unwrap(),
+        receive(&wire(&example())[..], &mut output, Some("g:1:1:1:1")).unwrap(),
         0
     );
-    assert_eq!(completed(&output)[0]["position"], "g:2:2");
+    assert_eq!(completed(&output)[0]["position"], "g:2:2:2:2");
     for (field, message) in [
         (
             "count",
@@ -143,16 +146,16 @@ fn inconsistent_completion_or_premature_event_advancement_refuses_before_the_new
         let mut lines = example();
         match field {
             "count" => lines.last_mut().unwrap()["count"] = json!(3),
-            "generation" => lines.last_mut().unwrap()["position"] = json!("other:2:2"),
+            "generation" => lines.last_mut().unwrap()["position"] = json!("other:2:2:2:2"),
             "replacement" => lines.last_mut().unwrap()["replacement"] = json!(true),
-            "row-position" => lines[1]["position"] = json!("g:2:2"),
+            "row-position" => lines[1]["position"] = json!("g:2:2:2:2"),
             "no-header" => {
                 lines.remove(0);
             }
             _ => unreachable!(),
         }
         let mut output = Vec::new();
-        let error = receive(&wire(&lines)[..], &mut output, Some("g:1:1")).unwrap_err();
+        let error = receive(&wire(&lines)[..], &mut output, Some("g:1:1:1:1")).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{field}");
         assert_eq!(error.to_string(), message, "{field}");
         assert!(completed(&output).is_empty(), "{field}");
@@ -167,7 +170,7 @@ fn the_command_socket_and_cli_receiver_deliver_one_finite_batch() {
     assert_eq!(request.arguments, serde_json::json!({}));
     let mut output = Vec::new();
     assert_eq!(
-        send(&daemon.daemon.archive, &request, &mut output, None).unwrap(),
+        send(&daemon.daemon.address(), &request, &mut output, None).unwrap(),
         0
     );
     let entries: Vec<Value> = output
@@ -191,7 +194,7 @@ fn the_command_socket_and_cli_receiver_deliver_one_finite_batch() {
     );
     let mut again = Vec::new();
     assert_eq!(
-        send(&daemon.daemon.archive, &request, &mut again, None).unwrap(),
+        send(&daemon.daemon.address(), &request, &mut again, None).unwrap(),
         0
     );
     let end = completed(&again);
@@ -241,12 +244,16 @@ fn a_receiver_stages_the_replacement_references_until_complete_after_a_rebuild()
     }
     // The sessions a batch lists (docs/operations.md, The change feed: a full
     // listing names every current reference).
+    // Sorted: the feed orders by commit, and catch-up stores the newest file
+    // first, so the order of two files written together is not fixed.
     fn sessions(lines: &[Value]) -> Vec<&str> {
-        lines
+        let mut sessions: Vec<&str> = lines
             .iter()
             .filter(|line| line["change"]["kind"] == "session")
             .map(|line| line["change"]["ref"].as_str().unwrap())
-            .collect()
+            .collect();
+        sessions.sort_unstable();
+        sessions
     }
     let home = ClaudeHome::new();
     for id in ["a", "b"] {
@@ -291,8 +298,8 @@ fn a_receiver_stages_the_replacement_references_until_complete_after_a_rebuild()
     );
     let next = current.last().unwrap()["position"].as_str().unwrap();
     assert_ne!(
-        ChangePosition::parse(next).unwrap().index_instance,
-        ChangePosition::parse(&checkpoint).unwrap().index_instance
+        ReadPosition::parse(next).unwrap().index_instance,
+        ReadPosition::parse(&checkpoint).unwrap().index_instance
     );
 }
 
@@ -323,13 +330,16 @@ fn failed_final_flush_is_an_unknown_delivery_outcome_and_can_replay_from_the_pri
     }
     let input = wire(&example());
     let mut output = FlushFails(Vec::new());
-    let error = receive(&input[..], &mut output, Some("g:1:1")).unwrap_err();
+    let error = receive(&input[..], &mut output, Some("g:1:1:1:1")).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Other);
     assert_eq!(error.to_string(), "synthetic flush failure");
     // Bytes may have escaped. Failure does not prove the receiver rejected
     // them; replay sends the same IDs and the previous completed position.
     let mut replay = Vec::new();
-    assert_eq!(receive(&input[..], &mut replay, Some("g:1:1")).unwrap(), 0);
+    assert_eq!(
+        receive(&input[..], &mut replay, Some("g:1:1:1:1")).unwrap(),
+        0
+    );
     assert_eq!(replay, output.0);
 }
 
@@ -350,11 +360,22 @@ fn feed_refuses_query_page_and_field_flags_instead_of_ignoring_global_arguments(
         argv.extend(suffix);
         let matches = crate::cli::command().try_get_matches_from(&argv).unwrap();
         assert_eq!(
-            crate::cli::run(&matches, &startup.client),
+            crate::cli::run_command(
+                &matches,
+                startup.client.output,
+                || Ok(startup.client.clone()),
+                || panic!("dev feed needs no deployment"),
+            ),
             ExitCode::from(2),
             "{argv:?}"
         );
-        assert!(!startup.config.archive.join("daemon.sock").exists());
+        assert!(
+            !startup
+                .config
+                .paths
+                .socket(&startup.config.archive)
+                .exists()
+        );
     }
     let error = crate::cli::command()
         .try_get_matches_from(["polylogue", "dev", "feed", "--fresh"])

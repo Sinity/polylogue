@@ -10,25 +10,38 @@
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 1;
 
 parser_modules! {}
 
 use super::session_id;
-use crate::lines::Record;
-use crate::origin::Root;
+use crate::fields::{ExpectedType as T, Fields, Rule};
+use crate::lines::{NoState, Record};
 use crate::parse::{Output, Parse, Parser};
+use crate::row_dump::{GONE_SKIPPED, Line};
 use crate::time;
 use crate::{RecordOutcome, Records};
 use polylogue_model::{Event, Json, Link, LinkKind, Session, SessionKind, TitleSource};
-use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-pub const ROOT: Root = super::ROOT;
-
-/// The databases captured, by file name prefix (`state_5.sqlite`). The
-/// Diagnostic logs and thread-history projections are outside this declaration.
+/// The databases captured, by file name prefix (`state_5.sqlite`). Codex's
+/// diagnostic log databases are not captured.
 const DATABASES: &[&str] = &["state_", "goals_", "memories_", "queue_"];
+
+/// Codex's SQLite home: `sqlite_home` in `$CODEX_HOME/config.toml`, then
+/// `$CODEX_SQLITE_HOME`, then `$CODEX_HOME` (Codex's `config_toml.rs`).
+pub const ROOT: crate::origin::Root = crate::origin::Root {
+    env: Some("CODEX_SQLITE_HOME"),
+    default: ".codex",
+};
+
+pub const SQLITE_HOME: crate::origin::RootSetting = crate::origin::RootSetting {
+    root: ROOT,
+    file_root: super::ROOT,
+    file: "config.toml",
+    key: "sqlite_home",
+    otherwise: super::ROOT,
+};
 
 pub const LOCATIONS: &[&str] = &[
     "state_*.sqlite",
@@ -57,7 +70,7 @@ pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
 }
 
 /// Whether `path` is a database this origin exports.
-pub fn is_database(path: &Path) -> bool {
+pub(crate) fn is_database(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "sqlite") && database(path).is_some()
 }
 
@@ -69,10 +82,7 @@ pub fn open(path: &Path) -> Option<Parse> {
     is_row_dump(path).then(|| Parse::Lines(Box::new(Database)))
 }
 
-pub struct Database;
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct NoState {}
+pub(crate) struct Database;
 
 fn row_session(row: &Json, field: &str) -> Option<polylogue_model::SessionId> {
     row.str(field)
@@ -80,78 +90,33 @@ fn row_session(row: &Json, field: &str) -> Option<polylogue_model::SessionId> {
         .and_then(session_id)
 }
 
-static THREAD_FIELDS: crate::fields::Fields = crate::fields::Fields::new(
+static THREAD_FIELDS: Fields = Fields::new(
     "thread",
     &[
-        (
-            "id",
-            crate::fields::Rule::Read(crate::fields::ExpectedType::String),
-        ),
-        (
-            "name",
-            crate::fields::Rule::Read(crate::fields::ExpectedType::String),
-        ),
-        (
-            "title",
-            crate::fields::Rule::Read(crate::fields::ExpectedType::String),
-        ),
-        (
-            "first_user_message",
-            crate::fields::Rule::Read(crate::fields::ExpectedType::String),
-        ),
-        (
-            "agent_nickname",
-            crate::fields::Rule::Read(crate::fields::ExpectedType::String),
-        ),
-        (
-            "cwd",
-            crate::fields::Rule::Read(crate::fields::ExpectedType::String),
-        ),
-        (
-            "git_branch",
-            crate::fields::Rule::Read(crate::fields::ExpectedType::String),
-        ),
-        (
-            "cli_version",
-            crate::fields::Rule::Read(crate::fields::ExpectedType::String),
-        ),
-        (
-            "thread_source",
-            crate::fields::Rule::Read(crate::fields::ExpectedType::String),
-        ),
-        (
-            "source",
-            crate::fields::Rule::Read(crate::fields::ExpectedType::String),
-        ),
-        (
-            "created_at_ms",
-            crate::fields::Rule::Read(crate::fields::ExpectedType::Number),
-        ),
-        (
-            "created_at",
-            crate::fields::Rule::Read(crate::fields::ExpectedType::Number),
-        ),
+        ("id", Rule::Read(T::String)),
+        ("name", Rule::Read(T::String)),
+        ("title", Rule::Read(T::String)),
+        ("first_user_message", Rule::Read(T::String)),
+        ("agent_nickname", Rule::Read(T::String)),
+        ("cwd", Rule::Read(T::String)),
+        ("git_branch", Rule::Read(T::String)),
+        ("cli_version", Rule::Read(T::String)),
+        ("thread_source", Rule::Read(T::String)),
+        ("source", Rule::Read(T::String)),
+        ("created_at_ms", Rule::Read(T::Number)),
+        ("created_at", Rule::Read(T::Number)),
     ],
 );
-static EDGE_FIELDS: crate::fields::Fields = crate::fields::Fields::new(
+static EDGE_FIELDS: Fields = Fields::new(
     "spawn_edge",
     &[
-        (
-            "parent_thread_id",
-            crate::fields::Rule::Read(crate::fields::ExpectedType::String),
-        ),
-        (
-            "child_thread_id",
-            crate::fields::Rule::Read(crate::fields::ExpectedType::String),
-        ),
+        ("parent_thread_id", Rule::Read(T::String)),
+        ("child_thread_id", Rule::Read(T::String)),
     ],
 );
-static EVENT_FIELDS: crate::fields::Fields = crate::fields::Fields::new(
+static EVENT_FIELDS: Fields = Fields::new(
     "thread_event",
-    &[(
-        "",
-        crate::fields::Rule::Kept("complete captured row in the event data"),
-    )],
+    &[("", Rule::Kept("complete captured row in the event data"))],
 );
 
 impl Parser for Database {
@@ -177,23 +142,12 @@ impl Parser for Database {
         out: &mut Output,
         records: &mut Records,
     ) -> RecordOutcome {
-        if v.get("schema").is_some() {
-            return RecordOutcome::Used;
-        }
-        let Some(table) = v.str("t").filter(|s| !s.is_empty()) else {
-            return RecordOutcome::unreadable("row dump line without a table");
+        let (table, row) = match Line::read(v, records) {
+            Err(outcome) => return outcome,
+            Ok(Line::Schema { .. }) => return RecordOutcome::Used,
+            Ok(Line::Gone { .. }) => return RecordOutcome::skipped(GONE_SKIPPED),
+            Ok(Line::Row { table, row }) => (table, row),
         };
-        if v.get("gone").is_some() {
-            return RecordOutcome::skipped(
-                "row deleted in the tool; the row dump keeps its last value",
-            );
-        }
-        let row = v.get("r").unwrap_or(&Json::Null);
-        records.fields(
-            table,
-            &crate::fields::header(v, &["r"]),
-            &crate::row_dump::ROW_ENVELOPE,
-        );
         match table {
             "threads" => {
                 records.fields("threads", row, &THREAD_FIELDS);
@@ -309,8 +263,6 @@ impl Parser for Database {
             }
         }
     }
-
-    fn flush(&self, _: &mut NoState, _: &mut Output) {}
 }
 
 #[cfg(test)]

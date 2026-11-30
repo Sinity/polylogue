@@ -3,12 +3,15 @@ use super::*;
 fn connection() -> Connection {
     let c = Connection::open_in_memory().unwrap();
     crate::schema::create_index(&c).unwrap();
+    // The writer's connection has inputs.db attached: a chain's state
+    // records its latest revision from it.
+    crate::authored_records::test_db::attach(&c, "inputs", crate::schema::INPUTS.base);
     crate::sql_functions::register(&c).unwrap();
     c.pragma_update(None, "foreign_keys", true).unwrap();
     c
 }
 /// Writes `b`'s rows in one transaction, then computes the summaries of
-/// the sessions it marked due; each session's stored counts then equal
+/// the sessions it marked pending; each session's stored counts then equal
 /// those computed from all its rows.
 fn apply(c: &mut Connection, b: Batch) {
     let step = b.parse[0].clone();
@@ -102,14 +105,14 @@ fn counts_follow_script_calls_and_late_results() {
         .unwrap();
     c.execute("UPDATE tool_call SET run_by_script=0", [])
         .unwrap();
-    crate::summary::mark(&c, pk, &crate::summary::Key::start()).unwrap();
+    crate::summary::mark(&c, pk, &crate::summary::Key::start(), None).unwrap();
     summarize(&mut c);
     assert_eq!(calls(&c), (2, 1));
 }
 
 /// An event moved to another session, or removed, outside a re-parse:
 /// what the change summary records of it before the change marks both
-/// sessions due from where it was.
+/// sessions pending from where it was.
 #[test]
 fn a_moved_or_removed_compaction_is_counted_where_it_is() {
     for remove in [false, true] {
@@ -154,7 +157,7 @@ fn a_moved_or_removed_compaction_is_counted_where_it_is() {
                 )
                 .unwrap();
             }
-            changes.mark_due(&tx, 2).unwrap();
+            changes.mark_pending(&tx, 2).unwrap();
             tx.commit().unwrap();
         }
         summarize(&mut c);

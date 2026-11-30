@@ -99,6 +99,30 @@
     $("problems").replaceChildren(...shown);
   }
 
+  /** Each refused capture with its refusal and a button that saves its JSON. */
+  function showRefused(refused) {
+    $("refused-section").hidden = refused.length === 0;
+    $("refused").replaceChildren(...refused.map((capture) => {
+      const li = item(
+        `${words.providerName(capture.provider)} conversation ${capture.conversation || "unknown"}`,
+        `${capture.error} (${words.ago(capture.refused_at)})`,
+      );
+      const save = document.createElement("button");
+      save.textContent = "Export";
+      save.addEventListener("click", async () => {
+        const { text } = await chrome.runtime.sendMessage({ type: "polylogue.export-refused", key: capture.key });
+        if (typeof text !== "string") return;
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+        link.download = `polylogue-refused-${capture.provider}-${capture.key}.json`;
+        link.click();
+        URL.revokeObjectURL(link.href);
+      });
+      li.append(save);
+      return li;
+    }));
+  }
+
   async function refresh() {
     const state = await chrome.runtime.sendMessage({ type: "polylogue.popup", tabId });
     if (!state || state.error) {
@@ -109,6 +133,7 @@
     showPage(state.page);
     showApprovals(state.approvals);
     showImportJobs(state.importJob);
+    showRefused(state.refused || []);
     showProblems(state.problems);
     $("automatic").checked = state.settings.automatic;
     $("panel").checked = state.settings.panel;

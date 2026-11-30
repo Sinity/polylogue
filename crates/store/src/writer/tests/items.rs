@@ -140,10 +140,10 @@ fn equal_length_context_boundary_changes_refresh_typed_event_items() {
         input.parse[0].output.events[0].data = after;
         input.parse[0].parse_version = "synthetic=2".into();
         let expected = input.parse[0].output.events[0].clone();
-        let mut reading = Replacement::new().unwrap();
-        reading.push(&mut input.parse[0]).unwrap();
+        let mut replacement = Replacement::new().unwrap();
+        replacement.push(&mut input.parse[0]).unwrap();
         w.writer
-            .replace_chain(input.input.clone(), 1, 100, reading)
+            .replace_chain(input.input.clone(), 1, 100, replacement)
             .unwrap();
         w.writer.derive().unwrap();
         let pool = ReadPool::open(&w.archive).unwrap();
@@ -213,10 +213,10 @@ fn selected_event_changes_keep_their_payload_fields_and_placement() {
         }
         input.parse[0].parse_version = "synthetic=2".into();
         let expected = input.parse[0].output.events[0].clone();
-        let mut reading = Replacement::new().unwrap();
-        reading.push(&mut input.parse[0]).unwrap();
+        let mut replacement = Replacement::new().unwrap();
+        replacement.push(&mut input.parse[0]).unwrap();
         w.writer
-            .replace_chain(input.input, 1, 100, reading)
+            .replace_chain(input.input, 1, 100, replacement)
             .unwrap();
         w.writer.derive().unwrap();
         let pool = ReadPool::open(&w.archive).unwrap();
@@ -264,7 +264,7 @@ fn identical_lower_priority_messages_leave_items_unchanged() {
         "CREATE TABLE test_message_updates(n INTEGER NOT NULL);
          INSERT INTO test_message_updates VALUES(0);
          CREATE TRIGGER test_message_updates AFTER UPDATE OF
-         input_pk,source_chain,source_start,source_end,session_order,in_progress ON message
+         input_pk,source_chain,source_start,source_length,session_order,in_progress ON message
          BEGIN UPDATE test_message_updates SET n=n+1; END;",
     )
     .unwrap();
@@ -368,7 +368,7 @@ fn unchanged_shown_message_still_moves_events_to_its_new_source_sequence() {
     w.writer.flush().unwrap();
     let pool = ReadPool::open(&w.archive).unwrap();
     let shown = || {
-        pool.reader().unwrap().query("SELECT input_pk,source_chain,source_start,source_end,session_order,in_progress FROM message", &[]).unwrap()
+        pool.reader().unwrap().query("SELECT input_pk,source_chain,source_start,source_length,session_order,in_progress FROM message", &[]).unwrap()
     };
     let before = shown();
     assert_eq!(
@@ -379,9 +379,11 @@ fn unchanged_shown_message_still_moves_events_to_its_new_source_sequence() {
         9
     );
     main.parse[0].order_from = Some(1);
-    let mut reading = Replacement::new().unwrap();
-    reading.push(&mut main.parse[0]).unwrap();
-    w.writer.replace_chain(main.input, 1, 100, reading).unwrap();
+    let mut replacement = Replacement::new().unwrap();
+    replacement.push(&mut main.parse[0]).unwrap();
+    w.writer
+        .replace_chain(main.input, 1, 100, replacement)
+        .unwrap();
     w.writer.derive().unwrap();
     assert_eq!(shown(), before);
     assert_eq!(
@@ -397,7 +399,7 @@ fn unchanged_shown_message_still_moves_events_to_its_new_source_sequence() {
 #[test]
 fn removing_a_redundant_source_invalidates_derivations() {
     let w = test_archive();
-    let reading = MessageRow {
+    let replacement = MessageRow {
         id_kind: polylogue_model::IdKind::Content,
         ..row(10, message("shared", Role::User, "same prompt"))
     };
@@ -407,7 +409,7 @@ fn removing_a_redundant_source_invalidates_derivations() {
         ("z-copy", Route::Capture, &[][..]),
     ] {
         w.store_reading(
-            batch(input, route, 0, vec![reading.clone()], sessions),
+            batch(input, route, 0, vec![replacement.clone()], sessions),
             Some(&SOURCE_RECORD),
         )
         .unwrap();
@@ -417,7 +419,7 @@ fn removing_a_redundant_source_invalidates_derivations() {
     let before = stored(&w, "s").entries;
     let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
     assert_eq!(
-        conn.query_row("SELECT count(*) FROM summary_due", [], |r| r
+        conn.query_row("SELECT count(*) FROM summary_pending", [], |r| r
             .get::<_, i64>(0))
             .unwrap(),
         0
@@ -426,7 +428,7 @@ fn removing_a_redundant_source_invalidates_derivations() {
         "CREATE TABLE test_message_updates(n INTEGER NOT NULL);
          INSERT INTO test_message_updates VALUES(0);
          CREATE TRIGGER test_message_updates AFTER UPDATE OF
-         input_pk,source_chain,source_start,source_end,session_order,in_progress ON message
+         input_pk,source_chain,source_start,source_length,session_order,in_progress ON message
          BEGIN UPDATE test_message_updates SET n=n+1; END;",
     )
     .unwrap();
@@ -436,7 +438,7 @@ fn removing_a_redundant_source_invalidates_derivations() {
     let report = w.writer.flush_rows().unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(
-        conn.query_row("SELECT count(*) FROM held_message_parse", [], |r| r
+        conn.query_row("SELECT count(*) FROM current_message_parse", [], |r| r
             .get::<_, i64>(0))
             .unwrap(),
         1
@@ -449,7 +451,7 @@ fn removing_a_redundant_source_invalidates_derivations() {
     );
     assert_eq!(
         conn.query_row(
-            "SELECT count(*) FROM summary_due WHERE from_order < X'FF'",
+            "SELECT count(*) FROM summary_pending WHERE from_order < X'FF'",
             [],
             |r| r.get::<_, i64>(0)
         )
@@ -805,7 +807,7 @@ fn transcript_uses_event_time_until_its_anchor_is_shown() {
     );
     w.store_reading(export, Some(&SOURCE_RECORD)).unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
-    // The archive now shows the other reading of the same turn.
+    // The archive now shows the other parse of the same turn.
     assert_eq!(
         units(),
         [
@@ -822,7 +824,7 @@ fn transcript_uses_event_time_until_its_anchor_is_shown() {
 #[test]
 fn long_session_append_visits_only_suffix() {
     let w = test_archive();
-    // 300 timed messages, with hook lines between them, in one reading.
+    // 300 timed messages, with hook lines between them, in one parse.
     let rows = (0..300u64)
         .map(|n| {
             let mut m = message(&format!("m{n}"), Role::Assistant, "earlier work");
@@ -892,6 +894,9 @@ fn settling_an_old_call_rewrites_none_of_its_session_lines() {
         .unwrap();
         let report = w.writer.flush().unwrap();
         assert!(report.errors.is_empty(), "{report:?}");
+        // The summary worker runs on its own after each commit: settle the
+        // history's summaries so the window below counts only the append's.
+        w.writer.derive().unwrap();
         let before = stored(&w, "s");
 
         let settled = polylogue_model::batch::BackgroundUpdate {
@@ -910,8 +915,12 @@ fn settling_an_old_call_rewrites_none_of_its_session_lines() {
         next.at = Timestamp::from_unix_ms(100_000);
         let mut append = batch("i1", Route::Live, 100, vec![row(110, next)], &["s"]);
         append.parse[0].output.background.push(settled.clone());
-        w.store_reading(append, Some(&SOURCE_RECORD)).unwrap();
-        let (report, counted) = lines_counted(|| w.writer.flush().unwrap());
+        let (report, counted) = lines_counted(|| {
+            w.store_reading(append, Some(&SOURCE_RECORD)).unwrap();
+            let report = w.writer.flush().unwrap();
+            w.writer.derive().unwrap();
+            report
+        });
         assert!(report.errors.is_empty(), "{report:?}");
         // The settled call's message is reached, so the session's rows from
         // it are placed again; only the new message is read from its
@@ -1101,6 +1110,8 @@ fn an_append_reads_no_event_rows_of_stored_history() {
         w.store_reading(side, Some(&SOURCE_RECORD)).unwrap();
         let report = w.writer.flush().unwrap();
         assert!(report.errors.is_empty(), "{report:?}");
+        // As above: the window counts only the append's summary work.
+        w.writer.derive().unwrap();
         let before = stored(&w, "s");
 
         let mut appended = message("next", Role::User, "one more question");
@@ -1110,8 +1121,12 @@ fn an_append_reads_no_event_rows_of_stored_history() {
             .output
             .events
             .push(hook_event(5_005, (115, 116)));
-        w.store_reading(append, Some(&SOURCE_RECORD)).unwrap();
-        let (report, counted) = lines_counted(|| w.writer.flush().unwrap());
+        let (report, counted) = lines_counted(|| {
+            w.store_reading(append, Some(&SOURCE_RECORD)).unwrap();
+            let report = w.writer.flush().unwrap();
+            w.writer.derive().unwrap();
+            report
+        });
         assert!(report.errors.is_empty(), "{report:?}");
         counts.push([counted[0], counted[2], counted[3]]);
 

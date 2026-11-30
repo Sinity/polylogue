@@ -24,7 +24,10 @@ fn first_word_order_matches_design() {
         (vec!["chrono"], 9),
     ] {
         let args = words.into_iter().map(str::to_owned).collect::<Vec<_>>();
-        assert_eq!(parse(&args, &saved, true).unwrap().first.rule(), rule);
+        assert_eq!(
+            first_word_rule(&parse(&args, &saved, true).unwrap().first).0,
+            rule
+        );
     }
 }
 #[test]
@@ -366,14 +369,14 @@ fn generated_cli_next_and_previous_requests_reach_the_real_reader() {
     let request = super::super::run_line::request(&first).unwrap();
     let mut unsupported = request.clone();
     unsupported.fresh = true;
-    let refused = crate::client::call_ready(&daemon.daemon.archive, &unsupported).unwrap();
+    let refused = crate::client::call_ready(&daemon.daemon.address(), &unsupported).unwrap();
     assert_eq!(refused.exit_code(), 2);
     assert!(
         matches!(refused.outcome, command_surface::Outcome::Error(ref error) if error.message == "polylogue does not take fresh")
     );
     let read = |request: &command_surface::RunnableRequest| {
         let request = formatted(request);
-        let answer = crate::client::call_ready(&daemon.daemon.archive, &request).unwrap();
+        let answer = crate::client::call_ready(&daemon.daemon.address(), &request).unwrap();
         let line: crate::protocol::line::LineAnswer =
             serde_json::from_value(crate::test_answers::ok(answer)).unwrap();
         let crate::protocol::line::LineAnswer::Steps(mut steps) = line else {

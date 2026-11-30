@@ -5,10 +5,11 @@
 
 use super::*;
 use polylogue_model::{CallOutcome, LINK_KIND_NAMES, LINK_REASON_NAMES, query_objects::RunOutcome};
-use polylogue_query::filter::{Special, Test, TimeTest, closed_set_message};
+use polylogue_query::filter::{SpecialCondition, Test, TimeTest, closed_set_message};
 
 /// A special field's compile rule.
-pub(crate) type Custom = fn(&mut Compiler<'_>, &Call<'_, '_, '_>) -> Result<String, QueryError>;
+pub(crate) type CustomFieldRule =
+    fn(&mut Compiler<'_>, &Call<'_, '_, '_>) -> Result<String, QueryError>;
 
 /// One condition on a special field, as its rule receives it.
 pub(crate) struct Call<'q, 's, 'l> {
@@ -20,12 +21,12 @@ pub(crate) struct Call<'q, 's, 'l> {
     pub scope: &'s RowContext,
     pub span: Span,
     /// Where the condition stands.
-    pub cx: Cx<'l>,
+    pub cx: LoweringContext<'l>,
 }
 
 impl Call<'_, '_, '_> {
     /// The special field's bound value.
-    fn special(&self) -> Option<&Special> {
+    fn special(&self) -> Option<&SpecialCondition> {
         match self.test {
             Test::Special(special) => Some(special),
             _ => None,
@@ -34,7 +35,7 @@ impl Call<'_, '_, '_> {
 
     fn one(&self) -> Option<String> {
         match self.special() {
-            Some(Special::One { text, .. }) => Some(text.clone()),
+            Some(SpecialCondition::One { text, .. }) => Some(text.clone()),
             _ => None,
         }
     }
@@ -60,11 +61,13 @@ impl Call<'_, '_, '_> {
     }
 
     fn values(&self) -> Vec<String> {
-        self.special().map(Special::listed).unwrap_or_default()
+        self.special()
+            .map(SpecialCondition::listed)
+            .unwrap_or_default()
     }
 
     fn unknown(&self) -> bool {
-        matches!(self.special(), Some(Special::Unknown))
+        matches!(self.special(), Some(SpecialCondition::Unknown))
     }
 
     fn bad(&self, value: String, message: String) -> QueryError {
@@ -127,7 +130,7 @@ impl Compiler<'_> {
     /// (docs/search.md: Forms and meaning).
     pub(super) fn similarity(
         &mut self,
-        near: &Near,
+        near: &SemanticMatch,
         scope: &RowContext,
         rows: &RowContext,
         where_sql: &[String],
@@ -214,18 +217,23 @@ fn words_in(
     index: Index,
 ) -> Result<String, QueryError> {
     let text = x.value()?;
-    let quoted = matches!(x.special(), Some(Special::One { quoted: true, .. }));
+    let quoted = matches!(
+        x.special(),
+        Some(SpecialCondition::One { quoted: true, .. })
+    );
     c.text(&[(text, quoted, x.span)], x.scope, index, x.cx)
 }
 
 pub(crate) fn since(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
-    if matches!(x.special(), Some(Special::SinceSeen)) {
+    if matches!(x.special(), Some(SpecialCondition::SinceSeen)) {
         return since_seen(c, x);
     }
     let t = x.time(c)?;
     if x.cx.is_top() && x.unit == Unit::Sessions {
-        // Conditions joined by AND narrow: the latest start wins.
-        let start = crate::session_sql::message_time_ms(t.start());
+        // Conditions joined by AND narrow: the latest start wins. The
+        // window rounds as the condition does, so a measure reads the
+        // messages of the sessions it selects.
+        let start = time::ceil_ms(t.start());
         c.session_window.0 = Some(c.session_window.0.map_or(start, |s| s.max(start)));
     }
     let window = units::spec(x.unit)
@@ -255,7 +263,7 @@ pub(crate) fn since(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
 pub(crate) fn until(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
     let t = x.time(c)?;
     if x.cx.is_top() && x.unit == Unit::Sessions {
-        let bound = crate::session_sql::message_time_ms(t.until_bound());
+        let bound = time::ceil_ms(t.until_bound());
         c.session_window.1 = Some(c.session_window.1.map_or(bound, |u| u.min(bound)));
     }
     let window = units::spec(x.unit)
@@ -271,7 +279,7 @@ pub(crate) fn until(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
             x.cx.is_top(),
         ));
     }
-    let bound = crate::calendar::boundary_ms(t.until_bound());
+    let bound = time::ceil_ms(t.until_bound());
     Ok(x.scope.a.expand(window).replace("{v}", &bound.to_string()))
 }
 
@@ -297,7 +305,7 @@ pub(crate) fn seen_by(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<Stri
         }
         // A session's counts, cost, times and title as they stood then
         // would each need recomputing from those rows; the rows of that
-        // time answer the question instead.
+        // time answer the query instead.
         other => {
             return Err(QueryError::Invalid {
                 message: format!(
@@ -323,20 +331,21 @@ pub(crate) fn changes_after(
 ) -> Result<String, QueryError> {
     let position = x
         .one()
-        .and_then(|text| polylogue_model::ChangePosition::parse(&text));
+        .and_then(|text| polylogue_model::ReadPosition::parse(&text));
     let Some(position) = position else {
         return Err(QueryError::Invalid {
-            message: "after: takes a feed position `INDEX_INSTANCE:INDEX:ARCHIVE`".into(),
+            message: "after: takes a feed position `INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES`"
+                .into(),
             position: x.span.start,
         });
     };
-    c.change_generations.push(position.index_instance);
+    c.index_instance_changes.push(position.index_instance);
     Ok(format!(
-        "(({r}.kind = 'annotation' AND {r}.seq > {archive}) OR ({r}.kind = 'removed' AND {r}.seq > {index}) \
+        "(({r}.kind = 'annotation' AND {r}.seq > {authored}) OR ({r}.kind = 'removed' AND {r}.seq > {index}) \
          OR ({r}.kind = 'session' AND ({r}.changed > {index} OR {r}.live_changed > {index} OR {r}.summary_changed > {index})))",
         r = x.row(),
         index = position.index,
-        archive = position.archive,
+        authored = position.authored,
     ))
 }
 
@@ -435,6 +444,28 @@ pub(crate) fn commit(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<Strin
     ))
 }
 
+/// A pull request as `N`, `owner/name#N` or its GitHub URL: the repository
+/// when named, and the number.
+pub(super) fn parse_pr(v: &str) -> Option<(Option<String>, i64)> {
+    if let Ok(n) = v.parse::<i64>() {
+        return Some((None, n));
+    }
+    // https://github.com/owner/name/pull/42, with any path, query or fragment after the number
+    if let Some((_, rest)) = v.split_once("github.com/") {
+        let path = rest.split(['?', '#']).next().unwrap_or(rest);
+        let parts: Vec<&str> = path.split('/').collect();
+        if parts.len() >= 4 && parts[2] == "pull" {
+            return Some((
+                Some(format!("{}/{}", parts[0], parts[1])),
+                parts[3].parse().ok()?,
+            ));
+        }
+        return None;
+    }
+    let (repo, n) = v.rsplit_once('#')?;
+    Some((Some(repo.to_owned()), n.parse().ok()?))
+}
+
 pub(crate) fn pr(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
     let v = x.value()?;
     let Some((repo, number)) = parse_pr(&v) else {
@@ -468,9 +499,9 @@ pub(crate) fn cwd(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, 
         }
         // A key range over every directory the session recorded, its last
         // one included.
-        let range = c.directory_range("session_cwd_member.cwd", &v);
+        let range = c.directory_range("session_directory.cwd", &v);
         parts.push(format!(
-            "{s}.pk IN (SELECT session_cwd_member.session_pk FROM session_cwd_member WHERE {range})"
+            "{s}.pk IN (SELECT session_directory.session_pk FROM session_directory WHERE {range})"
         ));
     }
     any_of(x, parts)
@@ -566,7 +597,7 @@ pub(crate) fn tag(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, 
     for v in x.values() {
         let p = c.text_param(&v.to_lowercase());
         parts.push(format!(
-            "EXISTS (SELECT 1 FROM source_annotation tn JOIN source_annotation_link tt ON tt.annotation = tn.id AND tt.role = 'about' \
+            "EXISTS (SELECT 1 FROM authored.annotation tn JOIN authored.annotation_link tt ON tt.annotation = tn.id AND tt.role = 'about' \
              WHERE tn.kind = 'tag' AND tt.ref = 'session:' || {s}.id AND {} \
              AND ((tn.key IS NULL AND lower(json_extract(tn.value,'$.value')) = {p}) \
                OR lower(tn.key) || ':' || lower(json_extract(tn.value,'$.value')) = {p} \
@@ -618,7 +649,7 @@ pub(crate) fn root(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String,
     if x.unknown() {
         return Ok(format!("{root} IS NULL"));
     }
-    if matches!(x.special(), Some(Special::Known)) {
+    if matches!(x.special(), Some(SpecialCondition::Known)) {
         return Ok(format!("{root} IS NOT NULL"));
     }
     Ok(c.session_reference(&root, "id", &x.value()?, false))
@@ -679,6 +710,31 @@ pub(crate) fn connected(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<St
     ))
 }
 
+/// `family:X`: X's parents in the session tree and their other children,
+/// never X itself. Reference links (a mention) are not part of the tree.
+pub(crate) fn family(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    let s = x.s();
+    let value = x.value()?;
+    // From a subagent, `family:self` is the query this field answers.
+    let reference = if value == "self" {
+        let me = c
+            .opts
+            .self_session
+            .clone()
+            .ok_or_else(|| QueryError::NotFound {
+                message: "`self` names the calling session, and this caller is not one".into(),
+            })?;
+        format!("l.child_id = {}", c.text_param(&me))
+    } else {
+        c.session_reference("l.child_id", "id", &value, false)
+    };
+    Ok(format!(
+        "EXISTS (SELECT 1 FROM session_link l WHERE l.kind <> 'reference' AND {reference} \
+         AND ({s}.id = l.parent_id OR ({s}.id <> l.child_id AND EXISTS (SELECT 1 FROM session_link m \
+         WHERE m.kind <> 'reference' AND m.parent_id = l.parent_id AND m.child_id = {s}.id))))"
+    ))
+}
+
 /// `path:`, `tool:` and `action:` on sessions: the session made such a tool
 /// call.
 pub(crate) fn session_tool_call(
@@ -692,7 +748,7 @@ pub(crate) fn session_tool_call(
             ..x.scope.a.clone()
         },
     };
-    let Some(Special::ToolCalls(filter)) = x.special() else {
+    let Some(SpecialCondition::ToolCalls(filter)) = x.special() else {
         return Err(x.need_value());
     };
     let cond = c.lower(filter, &inner, x.cx.inner())?;
@@ -829,7 +885,7 @@ pub(crate) fn annotation_about(
         })?;
     let p = c.text_param(&reference.to_string());
     Ok(format!(
-        "EXISTS(SELECT 1 FROM source_annotation_link nt WHERE nt.annotation={r}.id AND nt.role='about' AND nt.ref={p})",
+        "EXISTS(SELECT 1 FROM authored.annotation_link nt WHERE nt.annotation={r}.id AND nt.role='about' AND nt.ref={p})",
         r = x.row()
     ))
 }
@@ -882,10 +938,20 @@ pub(crate) fn links_to(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<Str
         let reference = polylogue_model::Reference::parse(&value)
             .map_err(|error| x.bad(value.clone(), error.to_string()))?;
         let p = c.text_param(&reference.to_string());
+        // A root names its record's revisions too; any other reference only itself.
+        let names = match &reference {
+            polylogue_model::Reference::Annotation(root)
+            | polylogue_model::Reference::Page(root)
+            | polylogue_model::Reference::Role(root)
+            | polylogue_model::Reference::Alternate {
+                revision: root,
+                part: None,
+            } if root.revision.is_none() => crate::session_sql::names_record("l.ref", &p),
+            _ => format!("l.ref={p}"),
+        };
         clauses.push(format!(
-            "EXISTS(SELECT 1 FROM source_annotation_link l WHERE l.annotation={}.id AND l.role<>'about' AND {})",
+            "EXISTS(SELECT 1 FROM authored.annotation_link l WHERE l.annotation={}.id AND l.role<>'about' AND {names})",
             x.row(),
-            crate::session_sql::names_record("l.ref", &p)
         ));
     }
     any_of(x, clauses)
@@ -918,9 +984,9 @@ pub(crate) fn here(
     })?;
     let mut parts = Vec::new();
     for path in scope.paths {
-        let range = c.directory_range("session_cwd_member.cwd", &path);
+        let range = c.directory_range("session_directory.cwd", &path);
         parts.push(format!(
-            "{}.pk IN (SELECT session_pk FROM session_cwd_member WHERE {range})",
+            "{}.pk IN (SELECT session_pk FROM session_directory WHERE {range})",
             x.s()
         ));
     }
@@ -942,7 +1008,7 @@ fn since_seen(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, Quer
     let author = c.text_param(&author);
     let target = match x.unit {
         Unit::Sessions => format!("'session:'||{}.id", x.s()),
-        Unit::Annotations => format!("'annotation:'||{}.root", x.row()),
+        Unit::Annotations => format!("pl_reference('annotation',{}.root)", x.row()),
         Unit::Feed => format!("{}.target", x.row()),
         _ => unreachable!("the binder restricts since:seen to supported units"),
     };
@@ -950,26 +1016,31 @@ fn since_seen(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, Quer
     let index = format!(
         "CAST(substr({at},instr({at},':')+1,instr(substr({at},instr({at},':')+1),':')-1) AS INTEGER)"
     );
-    let archive = format!(
-        "CAST(substr(substr({at},instr({at},':')+1),instr(substr({at},instr({at},':')+1),':')+1) AS INTEGER)"
+    // The mark's position is `INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES`;
+    // an annotation is compared by the authored.db commit (the fourth part).
+    let after_index = format!("substr({at},instr({at},':')+1)");
+    let after_inputs = format!("substr({after_index},instr({after_index},':')+1)");
+    let after_authored_start = format!("substr({after_inputs},instr({after_inputs},':')+1)");
+    let authored = format!(
+        "CAST(substr({after_authored_start},1,instr({after_authored_start},':')-1) AS INTEGER)"
     );
     let same_index = format!(
         "substr({at},1,instr({at},':')-1)=(SELECT value FROM main.meta WHERE key='index_instance')"
     );
     let unchanged = match x.unit {
         Unit::Sessions => format!(
-            "{same_index} AND {s}.changed<={index} AND COALESCE({s}.live_changed,0)<={index} AND COALESCE({s}.summary_changed,0)<={index}",
+            "{same_index} AND {s}.commit_number<={index} AND COALESCE({s}.live_commit_number,0)<={index} AND COALESCE({s}.summary_commit_number,0)<={index}",
             s = x.s()
         ),
-        Unit::Annotations => format!("{}.commit_seq<={archive}", x.row()),
+        Unit::Annotations => format!("{}.commit_number<={authored}", x.row()),
         Unit::Feed => format!(
-            "(({r}.kind='annotation' AND {r}.seq<={archive}) OR ({r}.kind IN ('session','removed') AND {same_index} AND {r}.seq<={index}))",
+            "(({r}.kind='annotation' AND {r}.seq<={authored}) OR ({r}.kind IN ('session','removed') AND {same_index} AND {r}.seq<={index}))",
             r = x.row()
         ),
         _ => unreachable!(),
     };
     Ok(format!(
-        "NOT EXISTS(SELECT 1 FROM source_annotation mark JOIN source_revision_state ms ON ms.id=mark.id AND ms.current=1 AND ms.withdrawn=0 WHERE mark.kind='seen' AND mark.author={author} AND mark.key={target} AND {unchanged})"
+        "NOT EXISTS(SELECT 1 FROM authored.annotation mark JOIN authored.annotation_current ms ON ms.id=mark.id AND ms.state='current' WHERE mark.kind='seen' AND mark.author={author} AND mark.key={target} AND {unchanged})"
     ))
 }
 
@@ -980,7 +1051,7 @@ pub(crate) fn alternate_lang(
     let mut clauses = Vec::new();
     for lang in x.values() {
         let p = c.text_param(&lang);
-        clauses.push(format!("EXISTS(SELECT 1 FROM source_alternate_part vp JOIN source_alternate v ON v.id=vp.alternate WHERE v.to_lang={p} AND {} AND {})",crate::alternates::current_sql("v"),fields::message_alternate_match("v","vp",&x.scope.a.m)));
+        clauses.push(format!("EXISTS(SELECT 1 FROM authored.alternate_part vp JOIN authored.alternate v ON v.id=vp.alternate WHERE v.to_lang={p} AND {} AND {})",crate::alternates::current_sql("v"),fields::message_alternate_match("v","vp",&x.scope.a.m)));
     }
     any_of(x, clauses)
 }

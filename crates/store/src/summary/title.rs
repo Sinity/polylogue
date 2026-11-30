@@ -5,7 +5,7 @@
 //! is never replaced by this display fallback in exports.
 
 use super::Output;
-use super::fold::{Context, Flow, Fold, SessionRow};
+use super::ordered::{Context, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
 use rusqlite::{Transaction, params};
 
@@ -23,33 +23,38 @@ pub(crate) enum State {
     Seen(Option<String>),
 }
 
-impl Fold for Title {
+impl OrderedSummary for Title {
     type State = State;
     const NAME: &'static str = "title";
-    const VERSION: i64 = 8;
+    const VERSION: i64 = 1;
 
-    fn step(state: &mut State, row: &SessionRow, cx: &Context<'_>, _: &mut Output) -> Result<Flow> {
+    fn step(
+        state: &mut State,
+        row: &SessionRow,
+        cx: &Context<'_>,
+        _: &mut Output,
+    ) -> Result<ResumeCheck> {
         if matches!(state, State::Seen(_)) {
-            return Ok(Flow::Continue);
+            return Ok(ResumeCheck::Continue);
         }
         let SessionRow::Message(m) = row else {
-            return Ok(Flow::Continue);
+            return Ok(ResumeCheck::Continue);
         };
         if m.duplicate
             || m.written_by != "human"
             || m.prompt_kind.as_deref().unwrap_or("prose") != "prose"
         {
-            return Ok(Flow::Continue);
+            return Ok(ResumeCheck::Continue);
         }
         let Some(block) = m.blocks.iter().find(|b| b.kind == "text") else {
-            return Ok(Flow::Continue);
+            return Ok(ResumeCheck::Continue);
         };
         let prompt = crate::ordered_blocks::one(cx.conn, block.pk)?;
         *state = State::Seen(match prompt.text() {
             Some(text) if !is_fork_instructions(text) => title_of(text),
             _ => None,
         });
-        Ok(Flow::Continue)
+        Ok(ResumeCheck::Continue)
     }
 
     fn end(state: &State, _: &Context<'_>, out: &mut Output) -> Result<()> {

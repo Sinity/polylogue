@@ -128,7 +128,7 @@ fn withdrawal_names_its_family_and_keeps_facts_readable() {
         .conn()
         .unwrap()
         .query_row(
-            "SELECT ref FROM a.annotation_link WHERE annotation=?1 AND role='withdraws'",
+            "SELECT ref FROM authored.annotation_link WHERE annotation=?1 AND role='withdraws'",
             [&withdrawal.id],
             |row| row.get(0),
         )
@@ -216,7 +216,7 @@ fn unsupported_annotation_metadata_returns_an_error_instead_of_invented_facts() 
             },
         ))
         .unwrap();
-    let conn = rusqlite::Connection::open(archive.archive_db()).unwrap();
+    let conn = rusqlite::Connection::open(archive.paths.authored_db()).unwrap();
     // Times are integer milliseconds; i64::MAX is past the last representable year.
     let recorded: i64 = 1;
     for (kind, author, time, until) in [
@@ -281,10 +281,10 @@ fn query_annotation_retries_and_replay_keep_the_original_resolved_targets() {
         writer.archive().user(changed_query),
         Err(StoreError::Conflict(_))
     ));
-    let (_replay_dir, _replay_archive, _replay_lock, replay_writer, replay_reads) = setup();
-    replay_writer.archive().user(request).unwrap();
+    let (_replay_dir, _replay_archive, _replay_lock, catch_up_writer, catch_up_reads) = setup();
+    catch_up_writer.archive().user(request).unwrap();
     assert_eq!(
-        replay_reads
+        catch_up_reads
             .reader()
             .unwrap()
             .annotation(&exact)
@@ -311,7 +311,7 @@ fn kept_result_retries_ignore_resolved_rows_and_time_but_preserve_intent() {
     );
     writer
         .archive()
-        .user(crate::writer::UserSubmission {
+        .user(crate::writer::CheckedRequest {
             request: request.clone(),
             scope: None,
             preparation: Some(crate::user_writes::PreparationContext::new(vec![
@@ -371,7 +371,7 @@ fn resolved_saved_revisions_repeat_but_explicit_revisions_conflict() {
     };
     writer
         .archive()
-        .user(crate::writer::UserSubmission {
+        .user(crate::writer::CheckedRequest {
             request: save("first", "sessions"),
             scope: None,
             preparation: Some(context()),
@@ -381,7 +381,7 @@ fn resolved_saved_revisions_repeat_but_explicit_revisions_conflict() {
     let resolved = save("resolved", "messages");
     writer
         .archive()
-        .user(crate::writer::UserSubmission {
+        .user(crate::writer::CheckedRequest {
             request: resolved.clone(),
             scope: None,
             preparation: Some(context()),
@@ -408,7 +408,7 @@ fn resolved_saved_revisions_repeat_but_explicit_revisions_conflict() {
                 value: Change::Set(
                     serde_json::to_value(SavedQuery {
                         text: "events".into(),
-                        hash: BlobHash(plan.question_id().0),
+                        hash: BlobHash(plan.query_id().0),
                         denominator: None,
                     })
                     .unwrap(),
@@ -419,7 +419,7 @@ fn resolved_saved_revisions_repeat_but_explicit_revisions_conflict() {
     );
     writer
         .archive()
-        .user(crate::writer::UserSubmission {
+        .user(crate::writer::CheckedRequest {
             request: explicit.clone(),
             scope: None,
             preparation: Some(context()),
@@ -448,14 +448,13 @@ fn resolved_saved_revisions_repeat_but_explicit_revisions_conflict() {
             revision: 2,
             new_revision: true,
         }),
-        saved_rows: polylogue_model::user::KeptPart {
+        saved_rows: polylogue_model::saved_queries::SavedResultSummary {
             result: "result:resolved".into(),
             rows: 0,
             at: recorded.at,
         },
         watch: None,
         repeat: false,
-        pending: false,
     });
     assert_eq!(
         reads.reader().unwrap().user_request("resolved").unwrap(),
@@ -465,8 +464,8 @@ fn resolved_saved_revisions_repeat_but_explicit_revisions_conflict() {
         reads.reader().unwrap().user_request("explicit").unwrap(),
         Some(explicit)
     );
-    let (_dir2, archive2, _lock2, _replay, replay_reads) = setup();
-    let mut destination = crate::archive::open_write(&archive2.archive_db(), 1).unwrap();
+    let (_dir2, archive2, _lock2, _replay, catch_up_reads) = setup();
+    let mut destination = crate::authored_records::test_db::writer(&archive2.paths);
     let tx = destination.transaction().unwrap();
     reads
         .reader()
@@ -482,7 +481,7 @@ fn resolved_saved_revisions_repeat_but_explicit_revisions_conflict() {
         revision: Some("resolved".into()),
     };
     let original = reads.reader().unwrap().annotation(&exact).unwrap().unwrap();
-    let restored = replay_reads
+    let restored = catch_up_reads
         .reader()
         .unwrap()
         .annotation(&exact)
@@ -490,7 +489,7 @@ fn resolved_saved_revisions_repeat_but_explicit_revisions_conflict() {
         .unwrap();
     assert_eq!(restored.fact, original.fact);
     let mut found = false;
-    replay_reads
+    catch_up_reads
         .reader()
         .unwrap()
         .visit_authored(&mut |prepared| {
@@ -521,17 +520,14 @@ fn a_missing_request_is_absent_and_request_content_cannot_be_removed() {
         },
     );
     writer.archive().user(request).unwrap();
-    let refusal = rusqlite::Connection::open(archive.archive_db())
+    let refusal = rusqlite::Connection::open(archive.paths.authored_db())
         .unwrap()
-        .execute(
-            "UPDATE client_request SET request = NULL WHERE id = 'kept'",
-            [],
-        )
+        .execute("UPDATE request SET request = NULL WHERE id = 'kept'", [])
         .unwrap_err();
     assert!(
         refusal
             .to_string()
-            .contains("NOT NULL constraint failed: client_request.request"),
+            .contains("NOT NULL constraint failed: request.request"),
         "unexpected refusal: {refusal}"
     );
     assert!(
@@ -560,7 +556,7 @@ fn expiry_check_does_not_load_the_annotation_body() {
         .unwrap();
     // A body that cannot decode discriminates metadata reads from loading the
     // whole annotation. Expiry and identity remain valid synthetic metadata.
-    let conn = rusqlite::Connection::open(archive.archive_db()).unwrap();
+    let conn = rusqlite::Connection::open(archive.paths.authored_db()).unwrap();
     conn.execute(
         "UPDATE annotation SET value='malformed-json' WHERE id=?1",
         [&created.id],

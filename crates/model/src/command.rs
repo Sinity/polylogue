@@ -3,7 +3,7 @@
 //! Nothing here reads meaning from a command's text; it only finds its shape.
 
 /// Version of command normalization used while parsing.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 1;
 
 /// Programs whose exit code 1 means that no match was found.
 pub const NO_MATCH_PROGRAMS: &[&str] =
@@ -12,7 +12,7 @@ pub const NO_MATCH_PROGRAMS: &[&str] =
 /// One pipeline or list element: the program run and its arguments, with
 /// leading `NAME=value` assignments and wrapper programs removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Stage {
+pub struct PipelineCommand {
     /// The program's base name (`/usr/bin/git` → `git`).
     pub program: String,
     /// The arguments after the program, unquoted.
@@ -23,7 +23,7 @@ pub struct Stage {
 /// subshell or heredoc, which has no single program.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Line {
-    Stages(Vec<Stage>),
+    Stages(Vec<PipelineCommand>),
     Script,
 }
 
@@ -224,7 +224,7 @@ struct Script;
 
 /// One stage's program and arguments; `None` for a stage of assignments
 /// or redirections only.
-fn stage(words: Vec<String>) -> Option<Result<Stage, Script>> {
+fn stage(words: Vec<String>) -> Option<Result<PipelineCommand, Script>> {
     let mut rest = without_redirections(words).into_iter().peekable();
     // Leading assignments.
     while rest.next_if(|w| is_assignment(w)).is_some() {}
@@ -268,7 +268,7 @@ fn stage(words: Vec<String>) -> Option<Result<Stage, Script>> {
             }
             continue;
         }
-        return Some(Ok(Stage {
+        return Some(Ok(PipelineCommand {
             program: base.to_owned(),
             args: rest.collect(),
         }));
@@ -328,7 +328,7 @@ fn base_name(program: &str) -> &str {
     program.rsplit('/').next().unwrap_or(program)
 }
 
-impl Stage {
+impl PipelineCommand {
     /// The position of the subcommand among the arguments, after the global
     /// options of a multi-command program.
     fn subcommand_at(&self) -> Option<usize> {
@@ -401,7 +401,7 @@ impl Stage {
     }
 }
 
-impl Stage {
+impl PipelineCommand {
     /// The command a runner stage runs, when it is one: `nix develop
     /// --command …`, `nix shell … -c …`, `flock FILE …`, `bash -c '…'`.
     /// The normalized command keeps the runner; what a
@@ -455,8 +455,8 @@ fn shell_join(words: &[String]) -> String {
 
 /// Every stage of a line, with the commands runner stages run in their
 /// place, in order.
-pub fn effective_stages(line: &str) -> Vec<Stage> {
-    fn walk(line: Line, out: &mut Vec<Stage>, depth: u8) {
+pub fn effective_commands(line: &str) -> Vec<PipelineCommand> {
+    fn walk(line: Line, out: &mut Vec<PipelineCommand>, depth: u8) {
         let Line::Stages(stages) = line else {
             return;
         };

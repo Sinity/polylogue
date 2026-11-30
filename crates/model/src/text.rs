@@ -52,12 +52,14 @@ pub fn fold(text: &str) -> String {
 }
 
 /// The comparison key of one token: stroke-folded, accents removed,
-/// lower-cased, as the index compares it.
+/// case-folded, as the index compares it. The index's tokenizer folds a
+/// final sigma to sigma, which lower-casing alone leaves apart.
 pub fn key(token: &str) -> String {
     fold(token)
         .nfd()
         .filter(|c| !is_combining_mark(*c))
         .flat_map(char::to_lowercase)
+        .map(|c| if c == 'ς' { 'σ' } else { c })
         .collect()
 }
 

@@ -11,5 +11,13 @@
       "kind": "prompt",
       "at": "2025-08-11T16:59:28Z"
     }
-  ]
+  ],
+  "counts": {
+    "records": 2,
+    "used": {
+      "prompt": 2
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

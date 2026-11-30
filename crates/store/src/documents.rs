@@ -33,9 +33,9 @@ row! {
 }
 
 row! {
-    /// A reading of a document: its input, byte range and version, and
+    /// A parse of a document: its input, byte range and version, and
     /// whether it is the shown one.
-    struct DocumentReading {
+    struct DocumentParse {
         input: String,
         chain: i64,
         source_start: i64,
@@ -46,7 +46,7 @@ row! {
     statements {
         const OF_DOCUMENT = "SELECT r.id AS input, s.chain, s.source_start, s.source_start + s.source_length AS source_end, s.hash,
             (s.input_pk=d.input_pk AND s.chain=d.source_chain) AS shown
-            FROM document d JOIN document_parse s ON s.document_id=d.id JOIN input_ref r ON r.pk=s.input_pk
+            FROM document d JOIN document_parse s ON s.document_id=d.id JOIN input_key r ON r.pk=s.input_pk
             WHERE d.pk=?1 ORDER BY r.id, s.chain, s.source_start, s.hash";
     }
 }
@@ -59,7 +59,7 @@ row! {
         seen_at: i64,
     }
     statements {
-        const OF_INPUT = "SELECT machine, path_bytes, seen_at FROM source_observation WHERE input=?1
+        const OF_INPUT = "SELECT machine, path_bytes, seen_at FROM inputs.observation WHERE input=?1
             ORDER BY seen_at, machine, path_bytes";
     }
 }
@@ -164,21 +164,21 @@ impl DocumentRead<'_, '_> {
     pub fn sources(&self) -> Result<Vec<DocumentSource>> {
         let conn = self.reader.conn()?;
         let mut out = Vec::new();
-        for reading in conn.all(&DocumentReading::OF_DOCUMENT, [self.pk])? {
+        for parse in conn.all(&DocumentParse::OF_DOCUMENT, [self.pk])? {
             let locations = conn
-                .all(&InputLocation::OF_INPUT, [&reading.input])?
+                .all(&InputLocation::OF_INPUT, [&parse.input])?
                 .into_iter()
                 .map(|seen| {
                     serde_json::json!({"machine": seen.machine, "path": String::from_utf8_lossy(&seen.path_bytes), "seen_at_ms": seen.seen_at})
                 })
                 .collect();
             out.push(DocumentSource {
-                input: reading.input,
-                chain: reading.chain,
-                start: reading.source_start,
-                end: reading.source_end,
-                version: hex(&reading.hash),
-                shown: reading.shown,
+                input: parse.input,
+                chain: parse.chain,
+                start: parse.source_start,
+                end: parse.source_end,
+                version: hex(&parse.hash),
+                shown: parse.shown,
                 locations,
             });
         }
@@ -189,7 +189,7 @@ impl DocumentRead<'_, '_> {
 fn decoded_block(row: DocumentBlockRow) -> Result<Block> {
     let mut block = unpack_block(&row.body)?;
     if let Some(body) = row.group_body {
-        let text = crate::text_rows::slice(
+        let text = crate::content::text(
             &body,
             row.start.unwrap_or_default(),
             row.length.unwrap_or_default(),
@@ -288,6 +288,6 @@ fn visit_blocks_selected_from(
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<DocumentHead>();
-    check.row::<DocumentReading>();
+    check.row::<DocumentParse>();
     check.row::<InputLocation>();
 }

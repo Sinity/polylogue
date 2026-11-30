@@ -1,28 +1,27 @@
-//! Read-only schema operations over pinned stored revisions. Selection and
-//! payload observation release their SQL readers independently.
+//! Read-only schema operations over pinned stored revisions, at idle
+//! priority. Selection and payload observation release their SQL readers
+//! independently.
+use super::idle::{IdleGate, check};
 use super::service::{Daemon, error, store_error};
 use command_surface::Answer;
-use polylogue_model::LockExt as _;
 use polylogue_sources::{
     Parse,
     schema::{Framing, Observer, Schema, Selection},
 };
-use polylogue_store::{
-    ReadPool, StoreError, blobs::ChainReader, read::limit::ReadLimit, schema_inputs::InputRevision,
-};
+use polylogue_store::{ReadPool, StoreError, blobs::ChainReader, schema_inputs::InputRevision};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, BufRead, BufReader, Read},
     path::Path,
-    sync::{Arc, Condvar, Mutex},
+    sync::Arc,
 };
 
 /// Inputs read per store page while inferring a schema.
 const INPUTS_PER_PAGE: usize = 128;
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Infer {
+pub struct InferArguments {
     pub origin: Option<String>,
     #[serde(default)]
     pub inputs: BTreeSet<String>,
@@ -31,7 +30,7 @@ pub struct Infer {
     #[serde(default)]
     pub fields: BTreeSet<String>,
 }
-impl Infer {
+impl InferArguments {
     pub fn validate(&self) -> Result<(), String> {
         if self
             .origin
@@ -80,103 +79,6 @@ pub struct Inference {
     pub origins: BTreeMap<String, Schema>,
 }
 
-/// Ordinary work enters immediately. One idle-priority job (a schema
-/// inference or a verification) runs at a time and waits for ordinary work
-/// at each streaming read and before opening a SQL reader; waiting holds no
-/// reader and no chain read transaction.
-#[derive(Default)]
-pub(super) struct IdleGate(Arc<Shared>);
-#[derive(Default)]
-pub(super) struct Shared {
-    state: Mutex<Activity>,
-    changed: Condvar,
-}
-impl std::ops::Deref for IdleGate {
-    type Target = Shared;
-    fn deref(&self) -> &Shared {
-        &self.0
-    }
-}
-#[derive(Default)]
-struct Activity {
-    foreground: usize,
-    background: bool,
-}
-pub(super) struct Foreground<'a>(&'a IdleGate);
-impl Drop for Foreground<'_> {
-    fn drop(&mut self) {
-        let mut s = self.0.state.locked();
-        s.foreground -= 1;
-        self.0.changed.notify_all();
-    }
-}
-pub(super) struct BackgroundTurn<'a>(&'a IdleGate);
-impl Drop for BackgroundTurn<'_> {
-    fn drop(&mut self) {
-        self.0.state.locked().background = false;
-        self.0.changed.notify_all();
-    }
-}
-impl IdleGate {
-    pub(super) fn foreground(&self) -> Foreground<'_> {
-        self.state.locked().foreground += 1;
-        Foreground(self)
-    }
-    /// Waits on this thread until `ready` holds, then runs `claim` under the
-    /// same lock. A cancellation wakes the wait and the request's deadline
-    /// bounds it; activity changes notify it. Nothing polls.
-    fn wait(
-        &self,
-        ready: impl Fn(&Activity) -> bool,
-        before_waiting: impl FnOnce(),
-        claim: impl FnOnce(&mut Activity),
-    ) -> Result<(), StoreError> {
-        let limit = ReadLimit::current();
-        let _wake = limit.as_ref().map(|limit| {
-            let shared = Arc::clone(&self.0);
-            limit.cancellation.on_cancel(move || {
-                let _held = shared.state.locked();
-                shared.changed.notify_all();
-            })
-        });
-        let mut state = self.state.locked();
-        let mut before_waiting = Some(before_waiting);
-        while !ready(&state) {
-            if let Some(release) = before_waiting.take() {
-                release();
-            }
-            check()?;
-            state = match limit.as_ref().and_then(ReadLimit::remaining) {
-                Some(left) => polylogue_model::unpoisoned(self.changed.wait_timeout(state, left)).0,
-                None => polylogue_model::unpoisoned(self.changed.wait(state)),
-            };
-        }
-        check()?;
-        claim(&mut state);
-        Ok(())
-    }
-    pub(super) fn background(&self) -> Result<BackgroundTurn<'_>, StoreError> {
-        // Test and claim under the same lock: two waiters cannot both enter.
-        self.wait(
-            |s| !s.background && s.foreground == 0,
-            || (),
-            |s| s.background = true,
-        )?;
-        Ok(BackgroundTurn(self))
-    }
-    pub(super) fn idle(&self) -> Result<(), StoreError> {
-        self.idle_releasing(|| ())
-    }
-    /// Waits like [`IdleGate::idle`]; when it has to wait, `release` runs
-    /// first, so a streaming read gives up its read transaction for the wait.
-    pub(super) fn idle_releasing(&self, release: impl FnOnce()) -> Result<(), StoreError> {
-        self.wait(|s| s.foreground == 0, release, |_| ())
-    }
-}
-fn check() -> Result<(), StoreError> {
-    ReadLimit::current().map_or(Ok(()), |limit| limit.check())
-}
-
 struct IdleRead<'a> {
     source: ChainReader,
     gate: &'a IdleGate,
@@ -194,7 +96,7 @@ impl Read for IdleRead<'_> {
     }
 }
 
-pub(super) fn infer(d: &Daemon, selection: Infer) -> Answer<Inference> {
+pub(super) fn infer(d: &Daemon, selection: InferArguments) -> Answer<Inference> {
     if let Err(message) = selection.validate() {
         return error(polylogue_model::Code::BadRequest, message);
     }
@@ -208,7 +110,11 @@ pub(super) fn infer(d: &Daemon, selection: Infer) -> Answer<Inference> {
     }
 }
 
-fn observe(pool: &ReadPool, gate: &IdleGate, selection: Infer) -> Result<Inference, StoreError> {
+fn observe(
+    pool: &ReadPool,
+    gate: &IdleGate,
+    selection: InferArguments,
+) -> Result<Inference, StoreError> {
     let mut summary = SelectionSummary {
         origin: selection.origin.clone(),
         explicit_inputs: !selection.inputs.is_empty(),
@@ -287,7 +193,7 @@ fn observe(pool: &ReadPool, gate: &IdleGate, selection: Infer) -> Result<Inferen
 fn observe_input(
     pool: &ReadPool,
     gate: &IdleGate,
-    selection: &Infer,
+    selection: &InferArguments,
     stored: InputRevision,
     observers: &mut BTreeMap<String, (Observer, Vec<Selection>)>,
     summary: &mut SelectionSummary,

@@ -10,10 +10,10 @@
 //! before keeps its earlier evidence.
 
 use super::Output;
-use super::fold::{Context, Flow, Fold, Key, SessionRow};
+use super::ordered::{Context, Key, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
 use polylogue_model::Block;
-use polylogue_model::command::{Stage, effective_stages};
+use polylogue_model::command::{PipelineCommand, effective_commands};
 use rusqlite::{Connection, Transaction, params};
 use std::collections::BTreeMap;
 
@@ -22,35 +22,40 @@ pub(crate) struct Links;
 /// The links the calls of a run's rows made, each with the row that first
 /// reported it.
 #[derive(Debug, Default, Clone)]
-pub(crate) struct Found {
+pub(crate) struct CallLinks {
     /// Each commit hash a call reported, with the first such call's block.
     commits: BTreeMap<String, (i64, Key)>,
     /// Each pull request a call created: `(owner/repo, number, url)`.
     pulls: BTreeMap<(String, i64, String), Key>,
 }
 
-impl Found {
+impl CallLinks {
     #[cfg(test)]
     pub(crate) fn commits(&self) -> &BTreeMap<String, (i64, Key)> {
         &self.commits
     }
 }
 
-impl Fold for Links {
+impl OrderedSummary for Links {
     type State = ();
     const NAME: &'static str = "links";
-    const VERSION: i64 = 5;
+    const VERSION: i64 = 1;
 
-    fn step(_: &mut (), row: &SessionRow, cx: &Context<'_>, out: &mut Output) -> Result<Flow> {
+    fn step(
+        _: &mut (),
+        row: &SessionRow,
+        cx: &Context<'_>,
+        out: &mut Output,
+    ) -> Result<ResumeCheck> {
         let SessionRow::Message(m) = row else {
-            return Ok(Flow::Continue);
+            return Ok(ResumeCheck::Continue);
         };
         let state = out.links.get_or_insert_default();
         for call in &m.calls {
             let Some(command) = call.command.as_deref().filter(|_| call.outcome == "ok") else {
                 continue;
             };
-            let stages = effective_stages(command);
+            let stages = effective_commands(command);
             let output = if stages.iter().any(makes_artifact) {
                 result(cx.conn, call.pk)?
             } else {
@@ -75,7 +80,7 @@ impl Fold for Links {
                 }
             }
         }
-        Ok(Flow::Continue)
+        Ok(ResumeCheck::Continue)
     }
 
     fn end(_: &(), _: &Context<'_>, out: &mut Output) -> Result<()> {
@@ -87,7 +92,7 @@ impl Fold for Links {
 /// The stored output of a call. Only commands that make a commit or pull
 /// request read it.
 fn result(conn: &Connection, call_pk: i64) -> Result<Option<String>> {
-    let (text, piece): (Option<String>, Option<crate::content::Piece>) = conn
+    let (text, piece): (Option<String>, Option<crate::content::ContentPiece>) = conn
         .prepare_cached(
             "SELECT rg.body, rt.start, rt.length, rb.content_group, rb.content_start,
                  rb.content_length, rb.data_length FROM tool_call t
@@ -98,7 +103,7 @@ fn result(conn: &Connection, call_pk: i64) -> Result<Option<String>> {
         )?
         .query_and_then([call_pk], |r| {
             let piece = match r.get::<_, Option<i64>>(3)? {
-                Some(_) => Some(crate::content::Piece::of(r, 3)?),
+                Some(_) => Some(crate::content::ContentPiece::of(r, 3)?),
                 None => None,
             };
             Ok::<_, crate::StoreError>((crate::text_rows::column(r, 0)?, piece))
@@ -166,7 +171,7 @@ pub(super) fn apply(
     tx: &Transaction<'_>,
     session_pk: i64,
     after: &Key,
-    found: &Found,
+    found: &CallLinks,
 ) -> Result<()> {
     tx.prepare_cached(
         "DELETE FROM commit_link
@@ -194,12 +199,12 @@ pub(super) fn apply(
     Ok(())
 }
 
-fn is_create(stage: &Stage) -> bool {
+fn is_create(stage: &PipelineCommand) -> bool {
     stage.operands().first().is_some_and(|o| o == "create")
 }
 
 /// Only artifact-producing commands read their output.
-fn makes_artifact(stage: &Stage) -> bool {
+fn makes_artifact(stage: &PipelineCommand) -> bool {
     (stage.program == "git" && stage.subcommand() == Some("commit"))
         || (stage.program == "gh" && stage.subcommand() == Some("pr") && is_create(stage))
 }

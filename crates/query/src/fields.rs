@@ -311,14 +311,15 @@ fields! {
     QueriesRevision = f(Queries,"revision",Prefix,""),
     QueriesText = f(Queries,"text",Substring,""),
     QueriesSavedAt = f(Queries,"saved_at",Time,""),
-    QueriesKept = f(Queries,"kept",Match,""),
+    QueriesSavedResult = f(Queries,"saved_result",Match,""),
     QueriesWatched = f(Queries,"watched",Bool,""),
     QueriesSince = sp(Queries,"since","Time of this row"),
     QueriesUntil = sp(Queries,"until","Time of this row"),
     RunsId = f(Runs,"id",Prefix,""),
     RunsQuery = f(Runs,"query",Match,""),
-    RunsAt = f(Runs,"at",Time,""),
-    RunsReadAt = f(Runs,"read_at",Match,""),
+    RunsStartedAt = f(Runs,"started_at",Time,"when the run began"),
+    RunsFinishedAt = f(Runs,"finished_at",Time,"when the run ended; empty while it runs or when only its begin is stored"),
+    RunsReadPosition = f(Runs,"read_position",Match,"the read position the run answered from: INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES"),
     RunsAuthor = f(Runs,"author",Match,""),
     RunsVia = f(Runs,"via",Match,""),
     RunsCount = f(Runs,"count",Number,""),
@@ -753,6 +754,11 @@ fields! {
         Sessions,
         "connected",
         "every session connected to the given one through links",
+    ),
+    SessionsFamily = sp(
+        Sessions,
+        "family",
+        "the given session's parent and the parent's other children",
     ),
     SessionsPath = sp(
         Sessions,
@@ -1434,6 +1440,16 @@ pub fn lookup(unit: Unit, name: &str) -> Option<FieldId> {
     FieldId::ALL.iter().copied().find(|id| {
         let field = id.declaration();
         field.unit == unit && field.name.eq_ignore_ascii_case(name)
+    })
+}
+
+/// The field a unit declares under `name`, else the same field of the
+/// row's session when the unit's rows belong to a session.
+pub fn lookup_with_session(unit: Unit, name: &str) -> Option<FieldId> {
+    lookup(unit, name).or_else(|| {
+        has_session(unit)
+            .then(|| lookup(Unit::Sessions, name))
+            .flatten()
     })
 }
 

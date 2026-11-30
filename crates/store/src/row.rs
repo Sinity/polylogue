@@ -1,5 +1,5 @@
 //! Rows as typed structs. [`row!`] declares a row: plain data whose one field
-//! list gives the column names, the reading of a result row by position, the
+//! list gives the column names, the parse of a result row by position, the
 //! binding of an insert, and a compact byte form for sorted files. The
 //! statements that read or insert a row are declared in the same [`row!`],
 //! and the every-statement test prepares each one against a fresh index and
@@ -37,7 +37,7 @@ use std::ops::ControlFlow;
 /// ```
 ///
 /// The struct derives `Debug`, `Clone` and `PartialEq`; further derives go
-/// in its attributes. A reading statement names its columns as the fields,
+/// in its attributes. A parse statement names its columns as the fields,
 /// in field order (`AS` where a column or expression is named otherwise); an
 /// inserting statement is `INSERT ... INTO table(fields...) ...` with one
 /// parameter per field, bound in field order. Each row type is listed in the
@@ -71,17 +71,18 @@ macro_rules! row {
 
         impl $crate::row::Row for $name {
             const FIELDS: &'static [&'static str] = &[$(stringify!($field)),+];
+            #[cfg(test)]
             const STATEMENTS: &'static [$crate::row::Statement<Self>] = &[$($(Self::$statement),*)?];
 
             fn from_row(row: &::rusqlite::Row<'_>) -> ::rusqlite::Result<Self> {
-                let mut at = $crate::row::Place::default();
+                let mut at = $crate::row::ColumnIndex::default();
                 Ok(Self {
                     $($field: $crate::row::read::<$type>(row, at.next(), stringify!($field))?,)+
                 })
             }
 
             fn bind(&self, statement: &mut ::rusqlite::Statement<'_>) -> ::rusqlite::Result<()> {
-                let mut at = $crate::row::Place::default();
+                let mut at = $crate::row::ColumnIndex::default();
                 $($crate::row::bind(statement, at.next() + 1, &self.$field)?;)+
                 Ok(())
             }
@@ -105,6 +106,7 @@ pub trait Row: Sized + 'static {
     /// The field names, which are the column names, in order.
     const FIELDS: &'static [&'static str];
     /// The statements declared with the row, for the every-statement test.
+    #[cfg(test)]
     const STATEMENTS: &'static [Statement<Self>];
     /// Reads a result row whose columns are the fields in order.
     fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self>;
@@ -145,15 +147,8 @@ impl<R> Statement<R> {
         }
     }
 
-    pub(crate) fn at_source(&self, source: crate::source::Source) -> Self {
-        Self {
-            name: self.name,
-            sql: Cow::Owned(source.sql(self.sql())),
-            row: PhantomData,
-        }
-    }
-
-    pub fn name(&self) -> &'static str {
+    #[cfg(test)]
+    pub(crate) fn name(&self) -> &'static str {
         self.name
     }
 
@@ -285,7 +280,7 @@ impl Rows for rusqlite::Connection {
     }
 }
 
-/// Whether a reading statement's columns are `R`'s fields in order.
+/// Whether a parse statement's columns are `R`'s fields in order.
 pub(crate) fn check_reads<R: Row>(
     name: &str,
     prepared: &rusqlite::Statement<'_>,
@@ -345,15 +340,6 @@ impl Check<'_> {
     pub(crate) fn row<R: Row>(&mut self) {
         for statement in R::STATEMENTS {
             self.checked += 1;
-            let source_statement;
-            let statement = if statement.sql().contains("@source.") {
-                let source =
-                    crate::source::Source::reading(self.conn).expect("read statement database");
-                source_statement = statement.at_source(source);
-                &source_statement
-            } else {
-                statement
-            };
             let checked = match self.conn.prepare(statement.sql()) {
                 Err(error) => Err(format!("{} does not prepare: {error}", statement.name())),
                 Ok(prepared) if prepared.column_count() > 0 => {
@@ -384,9 +370,9 @@ fn inserted_columns(sql: &str) -> Option<Vec<&str>> {
 /// The next column of a row being read or bound.
 #[doc(hidden)]
 #[derive(Default)]
-pub struct Place(usize);
+pub struct ColumnIndex(usize);
 
-impl Place {
+impl ColumnIndex {
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> usize {
         self.0 += 1;
@@ -408,23 +394,162 @@ pub fn read<T: Column>(
     index: usize,
     field: &'static str,
 ) -> rusqlite::Result<T> {
-    let value = row.get_ref(index)?;
-    T::from_sql(value).map_err(|error| match error {
-        FromSqlError::InvalidType => {
-            rusqlite::Error::InvalidColumnType(index, field.to_owned(), value.data_type())
+    decode(row.get_ref(index)?, index, Some(field), T::from_sql)
+}
+
+/// A value of column `index` decoded by `from`; a value that does not decode
+/// is a column error naming the column (and the field, when there is one),
+/// never a default.
+fn decode<T>(
+    value: ValueRef<'_>,
+    index: usize,
+    field: Option<&'static str>,
+    from: impl FnOnce(ValueRef<'_>) -> FromSqlResult<T>,
+) -> rusqlite::Result<T> {
+    from(value).map_err(|error| match (error, field) {
+        (FromSqlError::InvalidType, field) => rusqlite::Error::InvalidColumnType(
+            index,
+            field.unwrap_or("column").to_owned(),
+            value.data_type(),
+        ),
+        (FromSqlError::OutOfRange(n), _) => rusqlite::Error::IntegralValueOutOfRange(index, n),
+        (FromSqlError::Other(error), None) => {
+            rusqlite::Error::FromSqlConversionFailure(index, value.data_type(), error)
         }
-        FromSqlError::OutOfRange(n) => rusqlite::Error::IntegralValueOutOfRange(index, n),
-        error => rusqlite::Error::FromSqlConversionFailure(
+        (error, field) => rusqlite::Error::FromSqlConversionFailure(
             index,
             value.data_type(),
-            Box::new(FieldError { field, error }),
+            Box::new(FieldError {
+                field: field.unwrap_or("column"),
+                error,
+            }),
         ),
     })
 }
 
-struct Bound<'a, T>(&'a T);
+// The one decoder of each stored kind, used by [`Column`] and [`Columns`].
 
-impl<T: Column> ToSql for Bound<'_, T> {
+fn stored_name<T: StoredName>(value: ValueRef<'_>) -> FromSqlResult<T> {
+    let name = value.as_str()?;
+    T::from_name(name).ok_or_else(|| other(format!("unknown stored name {name:?}")))
+}
+
+fn stored_id<T: StoredId>(value: ValueRef<'_>) -> FromSqlResult<T> {
+    let text = value.as_str()?;
+    T::parse_stored(text)
+        .map_err(|error| other(format!("stored identity {text:?} does not parse: {error}")))
+}
+
+fn stored_hash(value: ValueRef<'_>) -> FromSqlResult<[u8; 32]> {
+    let bytes = value.as_blob()?;
+    bytes
+        .try_into()
+        .map_err(|_| other(format!("a stored hash has {} bytes, not 32", bytes.len())))
+}
+
+fn stored_time(value: ValueRef<'_>) -> FromSqlResult<Timestamp> {
+    let ms = value.as_i64()?;
+    Timestamp::from_unix_ms(ms).ok_or_else(|| other(format!("stored time {ms} ms is out of range")))
+}
+
+fn optional<T>(
+    value: ValueRef<'_>,
+    from: impl FnOnce(ValueRef<'_>) -> FromSqlResult<T>,
+) -> FromSqlResult<Option<T>> {
+    match value {
+        ValueRef::Null => Ok(None),
+        value => from(value).map(Some),
+    }
+}
+
+/// An identity the archive stores as its text form: an ID or an author.
+pub(crate) trait StoredId: Sized {
+    fn parse_stored(text: &str) -> std::result::Result<Self, String>;
+}
+
+macro_rules! stored_id {
+    ($($ty:ty),+) => {$(
+        impl StoredId for $ty {
+            fn parse_stored(text: &str) -> std::result::Result<Self, String> {
+                <$ty>::parse(text).map_err(|error| error.to_string())
+            }
+        }
+    )+};
+}
+
+stored_id!(
+    polylogue_model::SessionId,
+    polylogue_model::MessageId,
+    polylogue_model::DocumentId,
+    polylogue_model::RunId,
+    polylogue_model::Author
+);
+
+/// Typed reads of columns a [`row!`] struct does not declare: any
+/// `stored_names!` enum, any stored identity, a hash or a time.
+pub(crate) trait Columns {
+    fn name<T: StoredName>(&self, column: usize) -> rusqlite::Result<T>;
+    fn optional_name<T: StoredName>(&self, column: usize) -> rusqlite::Result<Option<T>>;
+    fn id<T: StoredId>(&self, column: usize) -> rusqlite::Result<T>;
+    fn optional_id<T: StoredId>(&self, column: usize) -> rusqlite::Result<Option<T>>;
+    fn hash(&self, column: usize) -> rusqlite::Result<[u8; 32]>;
+    fn time_ms(&self, column: usize) -> rusqlite::Result<Timestamp>;
+    fn optional_time_ms(&self, column: usize) -> rusqlite::Result<Option<Timestamp>>;
+}
+
+impl Columns for rusqlite::Row<'_> {
+    fn name<T: StoredName>(&self, column: usize) -> rusqlite::Result<T> {
+        decode(self.get_ref(column)?, column, None, stored_name)
+    }
+    fn optional_name<T: StoredName>(&self, column: usize) -> rusqlite::Result<Option<T>> {
+        decode(self.get_ref(column)?, column, None, |value| {
+            optional(value, stored_name)
+        })
+    }
+    fn id<T: StoredId>(&self, column: usize) -> rusqlite::Result<T> {
+        decode(self.get_ref(column)?, column, None, stored_id)
+    }
+    fn optional_id<T: StoredId>(&self, column: usize) -> rusqlite::Result<Option<T>> {
+        decode(self.get_ref(column)?, column, None, |value| {
+            optional(value, stored_id)
+        })
+    }
+    fn hash(&self, column: usize) -> rusqlite::Result<[u8; 32]> {
+        decode(self.get_ref(column)?, column, None, stored_hash)
+    }
+    fn time_ms(&self, column: usize) -> rusqlite::Result<Timestamp> {
+        decode(self.get_ref(column)?, column, None, stored_time)
+    }
+    fn optional_time_ms(&self, column: usize) -> rusqlite::Result<Option<Timestamp>> {
+        decode(self.get_ref(column)?, column, None, |value| {
+            optional(value, stored_time)
+        })
+    }
+}
+
+/// A stored name already read as text, decoded as column `column`.
+pub(crate) fn decode_name<T: StoredName>(column: usize, name: String) -> rusqlite::Result<T> {
+    decode(ValueRef::Text(name.as_bytes()), column, None, stored_name)
+}
+
+/// A stored identity already read as text, decoded as column `column`.
+pub(crate) fn decode_id<T: StoredId>(column: usize, text: String) -> rusqlite::Result<T> {
+    decode(ValueRef::Text(text.as_bytes()), column, None, stored_id)
+}
+
+/// A stored hash already read as bytes, decoded as column `column`.
+pub(crate) fn decode_hash(column: usize, bytes: Vec<u8>) -> rusqlite::Result<[u8; 32]> {
+    decode(ValueRef::Blob(&bytes), column, None, stored_hash)
+}
+
+/// A stored time already read as milliseconds, decoded as column `column`.
+pub(crate) fn decode_time(column: usize, ms: i64) -> rusqlite::Result<Timestamp> {
+    decode(ValueRef::Integer(ms), column, None, stored_time)
+}
+
+struct BoundColumn<'a, T>(&'a T);
+
+impl<T: Column> ToSql for BoundColumn<'_, T> {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
         self.0.to_sql()
     }
@@ -436,7 +561,7 @@ pub fn bind<T: Column>(
     index: usize,
     value: &T,
 ) -> rusqlite::Result<()> {
-    statement.raw_bind_parameter(index, Bound(value))
+    statement.raw_bind_parameter(index, BoundColumn(value))
 }
 
 #[doc(hidden)]
@@ -453,15 +578,16 @@ fn other(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> FromSqlE
 // The byte form: integers as LEB128 varints (signed ones zigzagged), lengths
 // before byte strings, one tag byte before an optional value.
 
-fn put_varint(mut value: u64, out: &mut Vec<u8>) {
+pub(crate) fn put_varint(mut value: u64, out: &mut Vec<u8>) {
     while value >= 0x80 {
-        out.push(value as u8 | 0x80);
+        out.push((value as u8) | 0x80);
         value >>= 7;
     }
     out.push(value as u8);
 }
 
-fn take_varint(input: &mut &[u8]) -> Option<u64> {
+/// Reads one LEB128 varint from the front of `input` and advances it.
+pub(crate) fn take_varint(input: &mut &[u8]) -> Option<u64> {
     let mut value = 0u64;
     for (i, byte) in input.iter().enumerate().take(10) {
         value |= u64::from(byte & 0x7f) << (7 * i);
@@ -596,10 +722,7 @@ impl Column for Vec<u8> {
 /// A hash: a BLOB of exactly 32 bytes.
 impl Column for [u8; 32] {
     fn from_sql(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        let bytes = value.as_blob()?;
-        bytes
-            .try_into()
-            .map_err(|_| other(format!("a stored hash has {} bytes, not 32", bytes.len())))
+        stored_hash(value)
     }
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
         Ok(ToSqlOutput::Borrowed(ValueRef::Blob(self)))
@@ -650,9 +773,7 @@ impl<T: Column> Column for Option<T> {
 /// An instant stored as Unix milliseconds.
 impl Column for Timestamp {
     fn from_sql(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        let ms = value.as_i64()?;
-        Timestamp::from_unix_ms(ms)
-            .ok_or_else(|| other(format!("stored time {ms} ms is out of range")))
+        stored_time(value)
     }
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
         Ok(ToSqlOutput::Owned(Value::Integer(self.unix_ms())))
@@ -694,9 +815,7 @@ macro_rules! text_columns {
     ($($type:ty),+) => {$(
         impl Column for $type {
             fn from_sql(value: ValueRef<'_>) -> FromSqlResult<Self> {
-                let text = value.as_str()?;
-                <$type>::parse(text)
-                    .map_err(|error| other(format!("stored identity {text:?} does not parse: {error}")))
+                stored_id(value)
             }
             fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
                 Ok(ToSqlOutput::Owned(Value::Text(self.to_string())))
@@ -722,9 +841,7 @@ macro_rules! name_columns {
     ($($type:ty),+) => {$(
         impl Column for $type {
             fn from_sql(value: ValueRef<'_>) -> FromSqlResult<Self> {
-                let name = value.as_str()?;
-                <$type as StoredName>::from_name(name)
-                    .ok_or_else(|| other(format!("unknown stored name {name:?}")))
+                stored_name(value)
             }
             fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
                 Ok(ToSqlOutput::Borrowed(ValueRef::Text(StoredName::as_str(*self).as_bytes())))
@@ -738,14 +855,47 @@ macro_rules! name_columns {
         }
     )+};
 }
+// Every closed set a stored column holds. No stored schema lists the names
+// (no `CHECK ... IN (...)`), so a column of one of these types is checked here:
+// a typed value binds only its own names, a name read back must be one of
+// them, and a writer holding text checks it with [`known_name`].
 name_columns!(
     polylogue_model::Role,
     polylogue_model::PromptKind,
     polylogue_model::CallOutcome,
     polylogue_model::Route,
     polylogue_model::ChainFailureKind,
-    crate::parse_state::StateWord
+    crate::parse_state::StateWord,
+    crate::input_rows::RevisionKind,
+    crate::input_rows::ObservationClass,
+    polylogue_model::DeliveryOutcome,
+    polylogue_model::authored::RunsHere,
+    polylogue_model::query_objects::QueryEdgeKind,
+    polylogue_model::batch::IdKind,
+    polylogue_model::FinishState,
+    polylogue_model::FieldGroup,
+    crate::measure::time::Party,
+    polylogue_model::SessionKind,
+    polylogue_model::WrittenBy,
+    polylogue_model::BlockKind,
+    polylogue_model::ToolAction,
+    polylogue_model::LinkKind,
+    polylogue_model::ReferenceReason
 );
+
+/// `name` when it is one of `T`'s stored names, for a writer that holds the
+/// name as text; any other text is refused before it is written.
+#[cfg(any(test, feature = "fixture"))]
+pub(crate) fn known_name<T: StoredName>(name: &str) -> Result<&str> {
+    if T::from_name(name).is_some() {
+        Ok(name)
+    } else {
+        Err(StoreError::internal(format!(
+            "{name:?} is not a stored name of {}",
+            std::any::type_name::<T>()
+        )))
+    }
+}
 
 /// Store keys: the integer primary key of a row, typed by its table, bound
 /// and read as an SQLite integer.
@@ -793,14 +943,15 @@ keys! {
     MessagePk;
     /// `block.pk`.
     BlockPk;
-    /// `event.pk`.
-    EventPk;
-    /// `input_ref.pk`.
-    InputPk;
     /// `text.id`.
     TextKey;
     /// `content_group.id`.
     GroupKey;
+}
+#[cfg(test)]
+keys! {
+    /// `input_ref.pk`, the key of the row tests' rows.
+    InputPk;
 }
 
 #[cfg(test)]

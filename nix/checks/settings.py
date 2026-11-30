@@ -17,10 +17,12 @@ assert files(sys.argv[1]) == {
         "http": {
             "listen": "127.0.0.1:7788",
             "auth_token_file": "/run/credentials/http",
+            "tls_cert": "/run/credentials/http-cert.pem",
+            "tls_key": "/run/credentials/http-key.pem",
         },
         "day": {"zone": "Europe/Warsaw", "start": "03:00:00"},
     },
-    "signals": {
+    "notices": {
         "notifications": {
             "away_command": {"program": "/bin/notify", "arguments": ["two words", "--"]},
             "deadline_ms": 1200,
@@ -31,6 +33,6 @@ assert files(sys.argv[1]) == {
 }
 assert files(sys.argv[2]) == {
     "polylogue": {"archive": "/srv/primary", "http": {}},
-    "signals": {"notifications": {}, "value_targets": {}, "action_commands": {}},
+    "notices": {"notifications": {}, "value_targets": {}, "action_commands": {}},
     "sinex": {"mode": "primary"},
 }

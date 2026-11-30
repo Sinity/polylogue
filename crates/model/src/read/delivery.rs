@@ -44,8 +44,9 @@ pub struct ReadPage {
 pub struct ReadPageSnapshot {
     pub query: String,
     pub ran_at: crate::Timestamp,
-    pub read_position: crate::ChangePosition,
-    pub freshness: crate::freshness::ReadFreshness,
+    pub read_position: crate::ReadPosition,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<crate::missing::Missing>,
     /// A semantic ranking that could not run.
     pub incomplete: Vec<String>,
 }
@@ -55,7 +56,7 @@ impl From<&crate::bundle::ReadSnapshot> for ReadPageSnapshot {
             query: snapshot.query.clone(),
             ran_at: snapshot.ran_at,
             read_position: snapshot.read_position.clone(),
-            freshness: snapshot.freshness.clone(),
+            missing: snapshot.missing.clone(),
             incomplete: snapshot.incomplete.clone(),
         }
     }

@@ -1,10 +1,26 @@
 use super::*;
 use crate::ReadPool;
+use parses::ChangedNames;
 use polylogue_model::{
     Json, LinkKind, MessageId, MessageRow, PromptKind, RecordOutcome, Role, Route, SessionKind,
     TitleSource, Usage,
 };
-use readings::Touched;
+
+impl WriterSender {
+    /// Replaces one chain's parsed rows in one index transaction and waits
+    /// for its commit, as a replacement's `ParseSink::end` does.
+    pub(crate) fn replace_chain(
+        &self,
+        input: InputKey,
+        chain: i64,
+        length: u64,
+        parse: Replacement,
+    ) -> Result<u64> {
+        let (reply, wait) = sync_channel(1);
+        self.send_chain(input, chain, length, parse, reply)?;
+        wait.recv().map_err(|_| StoreError::WriterGone)?
+    }
+}
 
 mod annotations;
 mod append_cost;
@@ -16,6 +32,7 @@ mod input_events;
 mod items;
 mod parent_order;
 mod parity;
+mod recompute;
 mod relationships;
 mod routes;
 mod saved;
@@ -44,12 +61,12 @@ fn write_test_rows(
     batch.parse[0].prepare();
     normalize_attachments_with(tx, &mut batch)?;
     let changes = crate::change_summary::ChangeSummary::start(tx)?;
-    let mut touched = Touched::default();
-    rows::write_step(
+    let mut touched = ChangedNames::default();
+    rows::write_append(
         tx,
         &batch,
         &batch.parse[0],
-        rows::StepWrite {
+        rows::AppendWrite {
             chain,
             source_commit: &fixture_commit(),
             replacement: false,
@@ -73,8 +90,8 @@ fn normalize_attachments_with(tx: &Transaction<'_>, batch: &mut Batch) -> Result
     super::attachments::normalize(batch, tx, &pending)
 }
 
-fn fixture_commit() -> crate::wire_shapes::ReadingCommit {
-    crate::wire_shapes::ReadingCommit {
+fn fixture_commit() -> crate::wire_shapes::ParseCommit {
+    crate::wire_shapes::ParseCommit {
         sequence: 1,
         id: Some("fixture-confirmation".into()),
         observation: None,
@@ -90,7 +107,8 @@ struct TestArchive {
 }
 
 impl TestArchive {
-    /// The archive opened again without its index file, so a build is due.
+    /// The archive opened again without its index file, so it starts with
+    /// an empty index that the ordinary writer fills.
     fn reopened_without_index(self) -> Self {
         let Self {
             mut writer,
@@ -101,15 +119,15 @@ impl TestArchive {
         writer.stop();
         drop(writer);
         let root = archive.root.clone();
+        let index = archive.paths.index_db();
         drop(archive);
         drop(_lock);
         for suffix in ["", "-wal", "-shm"] {
-            let mut name = root.join("index.db").into_os_string();
+            let mut name = index.clone().into_os_string();
             name.push(suffix);
             let _ = std::fs::remove_file(name);
         }
         let (archive, lock) = Archive::open_or_create(&root).unwrap();
-        assert!(archive.index_build().is_some());
         let writer = Writer::start(&archive).unwrap();
         Self {
             writer,
@@ -137,36 +155,35 @@ impl TestArchive {
             .store_group(vec![crate::staging::PreparedBatch { batch, files }])?
             .into_iter()
             .next()
-            .expect("one source reading")
+            .expect("one source parse")
+            .map(|committed| committed.stored)
     }
 
     /// Separate storing the bytes from queued parsing when a test observes asynchronous work.
-    fn commit_source(&self, mut reading: Batch, bytes: &[u8]) -> Result<Batch> {
-        let mut bytes_only = reading.clone();
+    fn commit_source(&self, mut parse: Batch, bytes: &[u8]) -> Result<Batch> {
+        let mut bytes_only = parse.clone();
         bytes_only.parse.clear();
         let prepared = self.archive.prepare_bytes(bytes)?;
         let stored = self.writer.store_bytes(prepared, bytes_only)?;
-        reading.change = Change::Reparse {
+        parse.change = Change::Reparse {
             chain: stored.chain,
         };
-        reading.observation = None;
-        reading.continues = false;
-        Ok(reading)
+        parse.observation = None;
+        parse.continues = false;
+        Ok(parse)
     }
 }
 
 // Each synthetic writer reading occupies the test's declared 100-byte chunk.
 const SOURCE_RECORD: [u8; 100] = [b'r'; 100];
 
-/// A new archive with its empty build installed, as a daemon's first pass
-/// over nothing leaves it: its index is in WAL, where a reader keeps its
-/// snapshot while the writer commits. A build file has a rollback journal,
-/// where a held read blocks the writer (docs/architecture.md, Durability).
+/// A new archive and its writers: the open leaves an empty index in WAL,
+/// where a reader keeps its snapshot while the writer commits
+/// (docs/architecture.md, Durability).
 fn test_archive() -> TestArchive {
     let dir = tempfile::tempdir().unwrap();
     let (archive, lock) = Archive::open_or_create(&dir.path().join("archive")).unwrap();
     let writer = Writer::start(&archive).unwrap();
-    crate::fixture::install_empty_rebuild(&archive, &writer.sender()).unwrap();
     TestArchive {
         _dir: dir,
         archive,
@@ -782,25 +799,28 @@ fn revisions_extents_and_parse_state_follow_appends() {
     let r = pool.reader().unwrap();
     let revs = r
         .query(
-            "SELECT number, chain, produced, length FROM a.revision ORDER BY number",
+            "SELECT number, chain, kind, length FROM inputs.revision ORDER BY number",
             &[],
         )
         .unwrap();
     assert_eq!(
         revs,
         vec![
-            serde_json::json!({"number": 1, "chain": 1, "produced": "first", "length": 9}),
-            serde_json::json!({"number": 2, "chain": 1, "produced": "appended", "length": 25}),
+            serde_json::json!({"number": 1, "chain": 1, "kind": "first", "length": 9}),
+            serde_json::json!({"number": 2, "chain": 1, "kind": "appended", "length": 25}),
         ]
     );
     let ext = r
-        .query("SELECT offset, length FROM a.extent ORDER BY offset", &[])
+        .query(
+            "SELECT chain_offset, length FROM inputs.extent ORDER BY chain_offset",
+            &[],
+        )
         .unwrap();
     assert_eq!(
         ext,
         vec![
-            serde_json::json!({"offset": 0, "length": 9}),
-            serde_json::json!({"offset": 9, "length": 16}),
+            serde_json::json!({"chain_offset": 0, "length": 9}),
+            serde_json::json!({"chain_offset": 9, "length": 16}),
         ]
     );
     let known = r.known_inputs("m").unwrap();
@@ -1016,6 +1036,125 @@ fn call_message(id: &str, call: &str) -> Message {
     m
 }
 
+/// A call whose source does not name its tool is stored with no tool, not
+/// with a word a real tool could have: `tool:unknown` cannot match it, and
+/// the session's tool counts leave it out (plnext-sjuf.48).
+#[test]
+fn a_tool_the_source_does_not_name_is_stored_as_unknown() {
+    let w = test_archive();
+    let mut unnamed = call_message("unnamed", "c1");
+    if let Block::ToolCall { tool, .. } = &mut unnamed.blocks[0] {
+        *tool = None;
+    }
+    let named = call_message("named", "c2");
+    w.store_reading(
+        batch(
+            "calls",
+            Route::Live,
+            0,
+            vec![row(1, unnamed), row(2, named)],
+            &["s"],
+        ),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    w.writer.derive().unwrap();
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let r = pool.reader().unwrap();
+    assert_eq!(
+        r.query("SELECT tool FROM tool_call ORDER BY tool", &[])
+            .unwrap(),
+        vec![
+            serde_json::json!({"tool": null}),
+            serde_json::json!({"tool": "Bash"})
+        ]
+    );
+    assert_eq!(
+        r.query(
+            "SELECT value, count FROM session_field_count WHERE field = 'tool'",
+            &[]
+        )
+        .unwrap(),
+        vec![serde_json::json!({"value": "Bash", "count": 1})]
+    );
+}
+
+/// A title and its source, and a tool result's message and block, are
+/// each stored as one fact: present whole or absent whole, and read back as
+/// written (plnext-sjuf.59).
+#[test]
+fn titles_and_tool_results_are_stored_whole_or_not_at_all() {
+    let w = test_archive();
+    let mut result = text_message("result", "s", Role::User, "", None);
+    result.blocks = vec![Block::ToolResult {
+        reported_duration_ms: None,
+        call_id: Some("answered".into()),
+        outcome: ToolOutcome::Ok,
+        output: Some("done".into()),
+        data: None,
+        attachments: Vec::new(),
+    }];
+    let mut b = batch(
+        "titles",
+        Route::Live,
+        0,
+        vec![
+            row(1, call_message("answered-call", "answered")),
+            row(2, call_message("open-call", "open")),
+            row(3, result),
+        ],
+        &["s", "untitled"],
+    );
+    b.parse[0].output.sessions[0].title = Some(polylogue_model::Title {
+        text: "a stated title".into(),
+        source: polylogue_model::TitleSource::Generated,
+    });
+    w.store_reading(b, Some(&SOURCE_RECORD)).unwrap();
+    w.writer.derive().unwrap();
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let r = pool.reader().unwrap();
+    let title = |id: &str| r.session(&sid(id)).unwrap().unwrap().title;
+    assert_eq!(
+        title("s"),
+        Some(polylogue_model::Title {
+            text: "a stated title".into(),
+            source: polylogue_model::TitleSource::Generated,
+        })
+    );
+    assert_eq!(title("untitled"), None);
+    assert_eq!(
+        r.query(
+            "SELECT call_id, result_message_id, result_position FROM tool_call ORDER BY call_id",
+            &[]
+        )
+        .unwrap(),
+        vec![
+            serde_json::json!({"call_id": "answered", "result_message_id": "claude-code:result", "result_position": 0}),
+            serde_json::json!({"call_id": "open", "result_message_id": null, "result_position": null}),
+        ]
+    );
+    drop(r);
+    drop(pool);
+    // Half of either fact is refused by the index itself.
+    let index = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
+    assert!(
+        index
+            .execute(
+                "UPDATE session SET title_source = NULL WHERE title IS NOT NULL",
+                []
+            )
+            .is_err()
+    );
+    assert!(
+        index
+            .execute(
+                "UPDATE tool_call SET result_position = NULL WHERE call_id = 'answered'",
+                []
+            )
+            .is_err()
+    );
+}
+
 fn reasons(w: &TestArchive) -> Vec<(String, String)> {
     // Outcome reasons of calls left behind are derived.
     w.writer.derive().unwrap();
@@ -1071,6 +1210,53 @@ fn a_call_the_session_went_past_without_a_result_will_never_get_one() {
 }
 
 #[test]
+fn pairing_a_call_again_keeps_the_reason_its_summary_gave() {
+    let w = test_archive();
+    w.store_reading(
+        batch(
+            "i1",
+            Route::Live,
+            0,
+            vec![
+                row(10, call_message("a", "c1")),
+                row(20, call_message("b", "c2")),
+            ],
+            &["s"],
+        ),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    w.writer.flush().unwrap();
+    let summarized: Vec<(String, String)> = vec![
+        ("c1".into(), "passed_without_result".into()),
+        ("c2".into(), "no_result".into()),
+    ];
+    assert_eq!(reasons(&w), summarized);
+    // Another input states only that c1 has no result. Composition pairs
+    // the call again; with no summary run in between, its reason stays.
+    let mut notice = batch("i2", Route::Live, 0, Vec::new(), &["s"]);
+    notice.parse[0]
+        .output
+        .background
+        .push(polylogue_model::batch::BackgroundUpdate {
+            result_at: None,
+            result_at_evidence: Default::default(),
+            reported_duration_ms: None,
+            session: sid("s"),
+            task_id: "synthetic-process".into(),
+            call_id: Some("c1".into()),
+            outcome: ToolOutcome::NoResult,
+            output_file: None,
+        });
+    w.store_reading(notice, Some(&SOURCE_RECORD)).unwrap();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    assert_eq!(reasons(&w), summarized);
+    // The summary, run again, reaches the same reasons.
+    w.writer.flush().unwrap();
+    assert_eq!(reasons(&w), summarized);
+}
+
+#[test]
 fn dropping_the_writer_drains_accepted_work_with_sender_clones_alive() {
     let w = test_archive();
     let queued = w
@@ -1096,9 +1282,9 @@ fn dropping_the_writer_drains_accepted_work_with_sender_clones_alive() {
     } = w;
     let sender = writer.sender();
     sender.send(queued).unwrap();
-    let crate::writer::Queued::Committing(received) = sender
+    let crate::writer::SubmitOutcome::Committing(received) = sender
         .archive()
-        .try_submit(crate::writer::UserSubmission {
+        .try_submit(crate::writer::CheckedRequest {
             request: crate::fixture::authored::operator_request(
                 crate::user_writes::new_request_id(),
                 polylogue_model::user::UserWrite::SetSetting {
@@ -1218,14 +1404,15 @@ mod observation_order;
 
 mod parse_positions;
 
-pub(super) mod private_build;
-
 mod authorship;
 
 mod hash_order;
 
 mod documents;
 
+/// User writes commit on the authored writer, not behind the index writer's
+/// queue: one submitted while the index writer is held inside a batch, with
+/// more batches queued behind it, commits before the index writer goes on.
 #[test]
 fn a_user_write_goes_ahead_of_queued_batches() {
     let w = test_archive();
@@ -1237,26 +1424,11 @@ fn a_user_write_goes_ahead_of_queued_batches() {
     let mut a = w
         .commit_source(batch("a", Route::Live, 0, vec![], &[]), &SOURCE_RECORD)
         .unwrap();
-    let (committed, completed) = sync_channel(5);
     let queued_batches: Vec<_> = ["b", "c", "d", "e", "f"]
         .into_iter()
         .map(|name| {
-            let mut reading = w
-                .commit_source(batch(name, Route::Live, 0, vec![], &[]), &SOURCE_RECORD)
-                .unwrap();
-            let committed = committed.clone();
-            let archive = w.archive.archive_db();
-            reading.release = InFlight::new(move || {
-                let db = crate::archive::open_read(&archive).unwrap();
-                let value = db
-                    .query_row("SELECT json_extract(value,'$.value.value') FROM annotation WHERE kind='setting' AND key='browser.actions'", [], |r| {
-                        r.get::<_, bool>(0)
-                    })
-                    .optional()
-                    .unwrap();
-                committed.send(value).unwrap();
-            });
-            reading
+            w.commit_source(batch(name, Route::Live, 0, vec![], &[]), &SOURCE_RECORD)
+                .unwrap()
         })
         .collect();
     a.release = InFlight::new(move || {
@@ -1265,44 +1437,47 @@ fn a_user_write_goes_ahead_of_queued_batches() {
     });
     sender.send(a).unwrap();
     inside.recv().unwrap();
-    // The source bytes already exist; parsed batches fill the queue behind it.
-    // Each completion observes whether the saved setting was already committed.
-    let queued = std::thread::spawn({
-        let sender = sender.clone();
-        move || {
-            for reading in queued_batches {
-                sender.send(reading).unwrap();
-            }
-        }
-    });
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    let user = std::thread::spawn({
-        let sender = sender.clone();
-        move || {
-            sender
-                .archive()
-                .user(crate::fixture::authored::operator_request(
-                    crate::user_writes::new_request_id(),
-                    polylogue_model::user::UserWrite::SetSetting {
-                        key: "browser.actions".into(),
-                        value: "on".into(),
-                        machine: None,
-                    },
-                ))
-        }
-    });
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    open.send(()).unwrap();
-    assert!(user.join().unwrap().is_ok());
-    queued.join().unwrap();
-    w.writer.flush().unwrap();
-    for _ in 0..5 {
-        assert_eq!(
-            completed.recv().unwrap(),
-            Some(true),
-            "the user write must commit before every queued batch finishes"
-        );
+    // The source bytes already exist; parsed batches fill the queue behind it
+    // (it has room for them, so each send returns once queued).
+    for parse in queued_batches {
+        sender.send(parse).unwrap();
     }
+    let crate::writer::SubmitOutcome::Committing(user) = sender
+        .archive()
+        .try_submit(crate::writer::CheckedRequest {
+            request: crate::fixture::authored::operator_request(
+                crate::user_writes::new_request_id(),
+                polylogue_model::user::UserWrite::SetSetting {
+                    key: "browser.actions".into(),
+                    value: "on".into(),
+                    machine: None,
+                },
+            ),
+            scope: None,
+            preparation: None,
+            parent: None,
+        })
+        .unwrap()
+    else {
+        panic!("the user queue has room")
+    };
+    let answer = user.recv_timeout(std::time::Duration::from_secs(30));
+    open.send(()).unwrap();
+    assert!(
+        matches!(answer, Ok(Ok(_))),
+        "the user write must commit while the index writer is held: {answer:?}"
+    );
+    let authored = Connection::open(w.archive.paths.authored_db()).unwrap();
+    let value: Option<bool> = authored
+        .query_row(
+            "SELECT json_extract(value,'$.value.value') FROM annotation WHERE kind='setting' AND key='browser.actions'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap();
+    assert_eq!(value, Some(true));
+    assert!(w.writer.flush().unwrap().errors.is_empty());
 }
 
 mod attachments;
@@ -1368,27 +1543,6 @@ fn parse_positions_and_rows_commit_atomically_during_build() {
             .parsed_to(),
         100
     );
-}
-
-#[test]
-fn a_completed_empty_index_does_not_begin_another_build() {
-    let dir = tempfile::tempdir().unwrap();
-    let (archive, lock) = crate::Archive::open_or_create(dir.path()).unwrap();
-    let writer = Writer::start(&archive).unwrap();
-    assert!(
-        archive.index_build().is_some(),
-        "a new archive's index is built"
-    );
-    crate::fixture::install_empty_rebuild(&archive, &writer.sender()).unwrap();
-    assert!(archive.index_build().is_none());
-    drop(writer);
-    drop(lock);
-    let (archive, _lock) = crate::Archive::open_or_create(dir.path()).unwrap();
-    let writer = Writer::start(&archive).unwrap();
-    assert!(archive.index_build().is_none());
-    let index = crate::archive::open_read(&archive.index_db()).unwrap();
-    assert!(crate::schema::same_schema(&index, &*crate::schema::INDEX_SCHEMA).unwrap());
-    drop(writer);
 }
 
 #[test]
@@ -1460,7 +1614,7 @@ fn a_refused_reading_in_a_group_of_independent_inputs_costs_only_itself() {
         ("refused-group-input", "refused", "refused body", b'a'),
         ("accepted-group-input", "accepted", "accepted body", b'b'),
     ] {
-        let mut reading = batch(
+        let mut parse = batch(
             input,
             Route::Live,
             0,
@@ -1477,9 +1631,9 @@ fn a_refused_reading_in_a_group_of_independent_inputs_costs_only_itself() {
             &[session],
         );
         let (blob, file) = w.archive.prepare_blob(&[byte; 100]).unwrap();
-        reading.new_blob = Some(blob);
+        parse.new_blob = Some(blob);
         group.push(crate::staging::PreparedBatch {
-            batch: reading,
+            batch: parse,
             files: file.into_iter().collect(),
         });
     }
@@ -1497,7 +1651,10 @@ fn a_refused_reading_in_a_group_of_independent_inputs_costs_only_itself() {
         "{results:?}"
     );
     assert_eq!(
-        results[1].as_ref().map(|stored| stored.input.as_str()).ok(),
+        results[1]
+            .as_ref()
+            .map(|committed| committed.stored.input.as_str())
+            .ok(),
         Some("accepted-group-input"),
         "{results:?}"
     );
@@ -1534,4 +1691,60 @@ fn a_user_write_wakes_an_idle_writer_while_the_bulk_queue_lock_is_held() {
     let committed = finished.recv_timeout(std::time::Duration::from_secs(30));
     drop(held);
     assert_eq!(committed, Ok(true));
+}
+
+/// A session whose chain is still being parsed is not summarized after
+/// every parse batch: the summary worker leaves it until the parse reaches
+/// the end of the stored bytes (or a few seconds pass), then folds it once.
+/// A caller that waits for every summary (`derive`) takes it at once.
+#[test]
+fn a_session_mid_parse_waits_for_its_chain_before_its_summary() {
+    let w = test_archive();
+    let mut first = batch(
+        "long",
+        Route::Live,
+        0,
+        vec![row(
+            1,
+            text_message("a", "s", Role::User, "first part", None),
+        )],
+        &["s"],
+    );
+    first.parse[0].at_end = false;
+    w.store_reading(first, Some(&SOURCE_RECORD)).unwrap();
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let waiting = |pool: &ReadPool| {
+        pool.reader()
+            .unwrap()
+            .query(
+                "SELECT d.waiting_since IS NOT NULL AS waiting FROM summary_pending d
+                 JOIN session s ON s.pk = d.session_pk WHERE s.id = 'claude-code:s'",
+                &[],
+            )
+            .unwrap()
+    };
+    assert_eq!(waiting(&pool), [serde_json::json!({"waiting": 1})]);
+    // The parse reaches the end of the stored bytes: the session is settled
+    // and summarized without a caller asking.
+    let mut rest = batch(
+        "long",
+        Route::Live,
+        100,
+        vec![row(
+            110,
+            text_message("b", "s", Role::User, "last part", None),
+        )],
+        &["s"],
+    );
+    rest.parse[0].at_end = true;
+    w.store_reading(rest, Some(&SOURCE_RECORD)).unwrap();
+    let started = std::time::Instant::now();
+    while w.writer.summaries_pending().unwrap() > 0 {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "a settled session was not summarized"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(waiting(&pool).is_empty());
 }

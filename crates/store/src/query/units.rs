@@ -365,6 +365,12 @@ impl UnitSpec {
     pub fn relation(&self, prefix: &str) -> Option<&'static Relation> {
         self.relations.iter().find(|r| r.prefix == prefix)
     }
+
+    /// The unit's rows are a table's rows, read in an index's order, not
+    /// computed from other rows.
+    pub(crate) fn reads_a_table(&self) -> bool {
+        matches!(self.from, Expr::Template(t) if !t.starts_with('('))
+    }
 }
 
 /// A relation template over the outer aliases `a` and the target's `n`.
@@ -381,14 +387,6 @@ pub fn expand_pair(template: &str, a: &Aliases, n: &Aliases) -> String {
 
 /// How the store reads each unit; exhaustive, so a declared unit fails the
 /// build until it has rows here.
-impl UnitSpec {
-    /// The unit's rows are a table's rows, read in an index's order, not
-    /// computed from other rows.
-    pub(crate) fn reads_a_table(&self) -> bool {
-        matches!(self.from, Expr::Template(t) if !t.starts_with('('))
-    }
-}
-
 pub fn spec(unit: Unit) -> &'static UnitSpec {
     match unit {
         Unit::Sessions => &SESSIONS,
@@ -716,7 +714,7 @@ static FILES: UnitSpec = UnitSpec {
 
 static EVENTS: UnitSpec = UnitSpec {
     from: Expr::Template(
-        "event {r} LEFT JOIN session {s} ON {s}.pk = {r}.session_pk JOIN input_ref {r}i ON {r}i.pk={r}.input_pk",
+        "event {r} LEFT JOIN session {s} ON {s}.pk = {r}.session_pk JOIN input_key {r}i ON {r}i.pk={r}.input_pk",
     ),
     key: "{r}.pk",
     identity: &["{r}.id"],
@@ -747,14 +745,14 @@ static EVENTS: UnitSpec = UnitSpec {
 };
 
 static ANNOTATIONS: UnitSpec = UnitSpec {
-    from: Expr::Template("source_annotation {r}"),
+    from: Expr::Template("authored.annotation {r}"),
     key: "{r}.rowid",
     identity: &["{r}.id", "{r}.root"],
     columns: &[
         ("id", T("{r}.id"), Text),
         (
             "reference",
-            Expr::Template("pl_annotation_ref({r}.root,{r}.id)"),
+            Expr::Template("pl_reference('annotation',{r}.root,{r}.id)"),
             Text,
         ),
         ("kind", T("{r}.kind"), Text),
@@ -770,7 +768,7 @@ static ANNOTATIONS: UnitSpec = UnitSpec {
         (
             "about",
             T(
-                "(SELECT group_concat(ref, ' ') FROM (SELECT nt.ref FROM source_annotation_link nt WHERE nt.annotation = {r}.id AND nt.role = 'about' ORDER BY nt.ref))",
+                "(SELECT group_concat(ref, ' ') FROM (SELECT nt.ref FROM authored.annotation_link nt WHERE nt.annotation = {r}.id AND nt.role = 'about' ORDER BY nt.ref))",
             ),
             Text,
         ),
@@ -783,7 +781,7 @@ static ANNOTATIONS: UnitSpec = UnitSpec {
     until: Some("{r}.created_at < {v}"),
     session_pk: "{r}.session_pk",
     session_scope: Some(
-        "EXISTS (SELECT 1 FROM source_annotation_link snt JOIN session ss ON 'session:' || ss.id = snt.ref \
+        "EXISTS (SELECT 1 FROM authored.annotation_link snt JOIN session ss ON 'session:' || ss.id = snt.ref \
          WHERE snt.annotation = {r}.id AND snt.role = 'about' AND ss.pk IN ({sessions}))",
     ),
     search: Search::Substring("{r}.value"),
@@ -883,7 +881,9 @@ static TURNS: UnitSpec = UnitSpec {
 };
 
 static DELIVERIES: UnitSpec = UnitSpec {
-    from: Expr::Template("source_delivery {r} LEFT JOIN session {s} ON {s}.id = {r}.recipient_id"),
+    from: Expr::Template(
+        "authored.delivery {r} LEFT JOIN session {s} ON {s}.id = {r}.recipient_id",
+    ),
     key: "{r}.rowid",
     identity: &["{r}.id"],
     columns: &[
@@ -941,7 +941,7 @@ static LIVE_INTERVALS: UnitSpec = UnitSpec {
 };
 
 static PROCESSES: UnitSpec = UnitSpec {
-    from: Expr::Template("process {r} JOIN session {s} ON {s}.pk = {r}.session_pk"),
+    from: Expr::Template("live_process {r} JOIN session {s} ON {s}.pk = {r}.session_pk"),
     key: "{r}.rowid",
     identity: &["{s}.id", "{r}.boot_id", "{r}.pid", "{r}.start"],
     columns: &[
@@ -978,13 +978,13 @@ static PROCESSES: UnitSpec = UnitSpec {
 static CHANGES: UnitSpec = UnitSpec {
     from: Expr::Template(
         "(SELECT 'session' AS kind, cs.id AS ref, cs.pk AS session_pk, \
-           MAX(cs.changed, COALESCE(cs.live_changed, 0), COALESCE(cs.summary_changed, 0)) AS seq, \
-           cs.changed AS changed, cs.live_changed AS live_changed, cs.summary_changed AS summary_changed, \
+           MAX(cs.commit_number, COALESCE(cs.live_commit_number, 0), COALESCE(cs.summary_commit_number, 0)) AS seq, \
+           cs.commit_number AS changed, cs.live_commit_number AS live_changed, cs.summary_commit_number AS summary_changed, \
            NULL AS annotation_kind, 'session:' || cs.id AS target FROM session cs \
-         UNION ALL SELECT 'removed', rs.session_id, NULL, rs.changed, rs.changed, NULL, NULL, NULL, 'session:' || rs.session_id \
+         UNION ALL SELECT 'removed', rs.session_id, NULL, rs.commit_number, rs.commit_number, NULL, NULL, NULL, 'session:' || rs.session_id \
            FROM removed_session rs \
-         UNION ALL SELECT 'annotation', cn.id, NULL, cn.commit_seq, NULL, NULL, NULL, cn.kind, 'annotation:' || cn.root \
-           FROM source_annotation cn \
+         UNION ALL SELECT 'annotation', cn.id, NULL, cn.commit_number, NULL, NULL, NULL, cn.kind, pl_reference('annotation', cn.root) \
+           FROM authored.annotation cn \
 ) {r}",
     ),
     key: "({r}.kind || ':' || {r}.ref)",
@@ -1013,7 +1013,7 @@ fn current_alternate(a: &Aliases) -> String {
     crate::alternates::current_sql(&a.row)
 }
 static ALTERNATES: UnitSpec = UnitSpec {
-    from: T("source_alternate {r}"),
+    from: T("authored.alternate {r}"),
     key: "{r}.rowid",
     identity: &["{r}.id"],
     columns: &[
@@ -1027,18 +1027,14 @@ static ALTERNATES: UnitSpec = UnitSpec {
         ("author", T("{r}.author"), Text),
         ("via", T("{r}.via"), Text),
         ("method", T("{r}.method"), Text),
-        (
-            "created_at",
-            T("CAST(unixepoch({r}.created_at,'subsec')*1000 AS INTEGER)"),
-            Time,
-        ),
+        ("created_at", T("{r}.created_at"), Time),
     ],
-    time: "CAST(unixepoch({r}.created_at,'subsec')*1000 AS INTEGER)",
+    time: "{r}.created_at",
     newest_first: true,
     session_order: false,
     order: None,
-    since: Some("CAST(unixepoch({r}.created_at,'subsec')*1000 AS INTEGER)>={v}"),
-    until: Some("CAST(unixepoch({r}.created_at,'subsec')*1000 AS INTEGER)<{v}"),
+    since: Some("{r}.created_at>={v}"),
+    until: Some("{r}.created_at<{v}"),
     session_pk: "",
     session_scope: None,
     search: Search::Substring(
@@ -1049,7 +1045,7 @@ static ALTERNATES: UnitSpec = UnitSpec {
 };
 static QUERIES: UnitSpec = UnitSpec {
     from: T(
-        "(SELECT q.hash,q.commit_seq,a.key AS name,CASE WHEN count(DISTINCT a.id)=1 THEN min(a.id) END AS revision,coalesce(CASE WHEN count(DISTINCT a.id)<=1 THEN min(json_extract(a.value,'$.text')) END,q.normal_form) AS text,CASE WHEN count(DISTINCT a.id)=1 THEN min(a.created_at) END AS saved_at FROM source_query q LEFT JOIN source_annotation a ON a.kind='saved_query' AND json_extract(a.value,'$.hash')=q.hash AND EXISTS(SELECT 1 FROM source_revision_state rs WHERE rs.id=a.id AND rs.current=1 AND rs.withdrawn=0) GROUP BY q.hash,a.key) {r}",
+        "(SELECT q.hash,q.commit_number,a.key AS name,CASE WHEN count(DISTINCT a.id)=1 THEN min(a.id) END AS revision,coalesce(CASE WHEN count(DISTINCT a.id)<=1 THEN min(json_extract(a.value,'$.text')) END,q.normal_form) AS text,CASE WHEN count(DISTINCT a.id)=1 THEN min(a.created_at) END AS saved_at FROM queries.query q LEFT JOIN authored.annotation a ON a.kind='saved_query' AND json_extract(a.value,'$.hash')=q.hash AND EXISTS(SELECT 1 FROM authored.annotation_current rs WHERE rs.id=a.id AND rs.state='current') GROUP BY q.hash,a.key) {r}",
     ),
     key: "({r}.hash || ':' || coalesce({r}.name,''))",
     identity: &["{r}.hash", "coalesce({r}.name,'')"],
@@ -1060,21 +1056,21 @@ static QUERIES: UnitSpec = UnitSpec {
         ("text", T("{r}.text"), Text),
         ("saved_at", T("{r}.saved_at"), Time),
         (
-            "kept",
+            "saved_result",
             T(
-                "(SELECT 'result:'||k.id FROM source_saved_rows k WHERE k.name={r}.name ORDER BY k.id DESC LIMIT 1)",
+                "(SELECT 'result:'||k.id FROM authored.saved_result k WHERE k.name={r}.name ORDER BY k.id DESC LIMIT 1)",
             ),
             Text,
         ),
         (
             "watched",
             T(
-                "EXISTS(SELECT 1 FROM source_annotation w JOIN source_revision_state ws ON ws.id=w.id AND ws.current=1 AND ws.withdrawn=0 WHERE w.kind='signal' AND w.key={r}.name)",
+                "EXISTS(SELECT 1 FROM authored.annotation w JOIN authored.annotation_current ws ON ws.id=w.id AND ws.state='current' WHERE w.kind='notice_rule' AND w.key={r}.name)",
             ),
             Bool,
         ),
     ],
-    time: "coalesce({r}.saved_at,{r}.commit_seq)",
+    time: "coalesce({r}.saved_at,{r}.commit_number)",
     newest_first: true,
     session_order: false,
     order: None,
@@ -1087,26 +1083,27 @@ static QUERIES: UnitSpec = UnitSpec {
     parents: &[],
 };
 static RUNS: UnitSpec = UnitSpec {
-    from: T("source_query_run {r}"),
+    from: T("queries.query_run {r}"),
     key: "{r}.id",
     identity: &["'run:'||{r}.id"],
     columns: &[
         ("id", T("'run:'||{r}.id"), Text),
         ("query", T("'query:'||{r}.query"), Text),
-        ("at", T("(CAST({r}.at AS INTEGER)/1000000)"), Time),
-        ("read_at", T("{r}.read_position"), Text),
+        ("started_at", T("{r}.started_at"), Time),
+        ("finished_at", T("{r}.finished_at"), Time),
+        ("read_position", T("{r}.read_position"), Text),
         ("author", T("json_extract({r}.author,'$')"), Text),
         ("via", T("{r}.via"), Text),
         ("count", T("CAST({r}.count AS INTEGER)"), Number),
         ("exact", T("{r}.exact"), Bool),
         ("outcome", T("{r}.outcome"), Json),
     ],
-    time: "(CAST({r}.at AS INTEGER)/1000000)",
+    time: "{r}.started_at",
     newest_first: true,
     session_order: false,
     order: None,
-    since: Some("(CAST({r}.at AS INTEGER)/1000000)>={v}"),
-    until: Some("(CAST({r}.at AS INTEGER)/1000000)<{v}"),
+    since: Some("{r}.started_at>={v}"),
+    until: Some("{r}.started_at<{v}"),
     session_pk: "",
     session_scope: None,
     search: Search::None,
@@ -1114,7 +1111,7 @@ static RUNS: UnitSpec = UnitSpec {
     parents: &[],
 };
 static RESULTS: UnitSpec = UnitSpec {
-    from: T("source_saved_rows {r}"),
+    from: T("authored.saved_result {r}"),
     key: "{r}.rowid",
     identity: &["{r}.id"],
     columns: &[
@@ -1122,11 +1119,7 @@ static RESULTS: UnitSpec = UnitSpec {
         ("name", T("{r}.name"), Text),
         ("query", T("{r}.query"), Text),
         ("ran_at", T("{r}.ran_at"), Time),
-        (
-            "rows",
-            T("coalesce(json_array_length({r}.rows_json,'$.rows'),0)"),
-            Number,
-        ),
+        ("rows", T("{r}.row_count"), Number),
     ],
     time: "{r}.ran_at",
     newest_first: true,
@@ -1145,8 +1138,8 @@ static RESULTS: UnitSpec = UnitSpec {
 /// over its events in order. A job always has its `started` event.
 pub(crate) fn import_job_part(a: &Aliases, now: i64, part: &str) -> String {
     let fold = a.expand(&format!(
-        "(SELECT pl_import_job('{part}',{now},{{r}}_ev.kind,{{r}}_ev.by,{{r}}_ev.at ORDER BY {{r}}_ev.position) \
-         FROM source_import_job_event {{r}}_ev WHERE {{r}}_ev.job={{r}}.id)"
+        "(SELECT pl_import_job('{part}',{now},{{r}}_ev.kind,{{r}}_ev.by,{{r}}_ev.at ORDER BY {{r}}_ev.at, {{r}}_ev.request) \
+         FROM authored.import_job_event {{r}}_ev WHERE {{r}}_ev.job={{r}}.id)"
     ));
     if part == "state" {
         format!("coalesce({fold},'waiting')")
@@ -1163,8 +1156,8 @@ pub(crate) fn import_job_holder(a: &Aliases, now: i64) -> String {
 /// Where a chat action stands at `now`, or its holder, by the model's rule.
 pub(crate) fn chat_action_part(a: &Aliases, now: i64, part: &str) -> String {
     let fold = a.expand(&format!(
-        "(SELECT pl_chat_action('{part}',{now},{{r}}.needs_approval,{{r}}_ev.kind,{{r}}_ev.phase,{{r}}_ev.by,{{r}}_ev.at ORDER BY {{r}}_ev.position) \
-         FROM source_chat_action_event {{r}}_ev WHERE {{r}}_ev.action={{r}}.id)"
+        "(SELECT pl_chat_action('{part}',{now},{{r}}.needs_approval,{{r}}_ev.kind,{{r}}_ev.phase,{{r}}_ev.by,{{r}}_ev.at ORDER BY {{r}}_ev.at, {{r}}_ev.request) \
+         FROM authored.chat_action_event {{r}}_ev WHERE {{r}}_ev.action={{r}}.id)"
     ));
     if part == "state" {
         a.expand(&format!(
@@ -1180,11 +1173,11 @@ pub(crate) fn chat_action_state(a: &Aliases, now: i64) -> String {
 pub(crate) fn chat_action_holder(a: &Aliases, now: i64) -> String {
     chat_action_part(a, now, "claimed_by")
 }
-pub(crate) const IMPORT_JOB_POSITION: &str = "(SELECT {r}_ev.provider_position FROM source_import_job_event {r}_ev WHERE {r}_ev.job={r}.id AND {r}_ev.provider_position IS NOT NULL ORDER BY {r}_ev.position DESC LIMIT 1)";
-pub(crate) const IMPORT_JOB_UPDATED: &str = "coalesce((SELECT max({r}_ev.at) FROM source_import_job_event {r}_ev WHERE {r}_ev.job={r}.id),{r}.created_at)";
-pub(crate) const CHAT_ACTION_UPDATED: &str = "coalesce((SELECT max({r}_ev.at) FROM source_chat_action_event {r}_ev WHERE {r}_ev.action={r}.id),{r}.created_at)";
-pub(crate) const CHAT_ACTION_PHASE: &str = "coalesce((SELECT {r}_ev.phase FROM source_chat_action_event {r}_ev WHERE {r}_ev.action={r}.id ORDER BY {r}_ev.position DESC LIMIT 1),'queued')";
-pub(crate) const CHAT_ACTION_DETAIL: &str = "(SELECT {r}_ev.detail FROM source_chat_action_event {r}_ev WHERE {r}_ev.action={r}.id ORDER BY {r}_ev.position DESC LIMIT 1)";
+pub(crate) const IMPORT_JOB_POSITION: &str = "(SELECT {r}_ev.provider_position FROM authored.import_job_event {r}_ev WHERE {r}_ev.job={r}.id AND {r}_ev.provider_position IS NOT NULL ORDER BY {r}_ev.at DESC, {r}_ev.request DESC LIMIT 1)";
+pub(crate) const IMPORT_JOB_UPDATED: &str = "coalesce((SELECT max({r}_ev.at) FROM authored.import_job_event {r}_ev WHERE {r}_ev.job={r}.id),{r}.created_at)";
+pub(crate) const CHAT_ACTION_UPDATED: &str = "coalesce((SELECT max({r}_ev.at) FROM authored.chat_action_event {r}_ev WHERE {r}_ev.action={r}.id),{r}.created_at)";
+pub(crate) const CHAT_ACTION_PHASE: &str = "coalesce((SELECT {r}_ev.phase FROM authored.chat_action_event {r}_ev WHERE {r}_ev.action={r}.id ORDER BY {r}_ev.at DESC, {r}_ev.request DESC LIMIT 1),'queued')";
+pub(crate) const CHAT_ACTION_DETAIL: &str = "(SELECT {r}_ev.detail FROM authored.chat_action_event {r}_ev WHERE {r}_ev.action={r}.id ORDER BY {r}_ev.at DESC, {r}_ev.request DESC LIMIT 1)";
 pub(crate) const CHAT_ACTION_KIND: &str = "CASE WHEN {r}.stage_only THEN 'draft' ELSE 'submit' END";
 
 /// One of a job's counts as its latest event reports it.
@@ -1193,14 +1186,14 @@ macro_rules! import_job_count {
         concat!(
             "(SELECT {r}_ev.",
             $column,
-            " FROM source_import_job_event {r}_ev WHERE {r}_ev.job={r}.id ORDER BY {r}_ev.position DESC LIMIT 1)"
+            " FROM authored.import_job_event {r}_ev WHERE {r}_ev.job={r}.id ORDER BY {r}_ev.at DESC, {r}_ev.request DESC LIMIT 1)"
         )
     };
 }
 pub(crate) use import_job_count;
 
 static IMPORT_JOBS: UnitSpec = UnitSpec {
-    from: T("source_import_job {r}"),
+    from: T("authored.import_job {r}"),
     key: "{r}.rowid",
     identity: &["{r}.id"],
     columns: &[
@@ -1232,7 +1225,7 @@ static IMPORT_JOBS: UnitSpec = UnitSpec {
 };
 
 static CHAT_ACTIONS: UnitSpec = UnitSpec {
-    from: T("source_chat_action {r}"),
+    from: T("authored.chat_action {r}"),
     key: "{r}.rowid",
     identity: &["{r}.id"],
     columns: &[

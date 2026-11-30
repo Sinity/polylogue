@@ -37,12 +37,36 @@ fn a_long_word_cannot_make_the_snippet_long() {
     // The long word beside the match is dropped from the cut.
     let (t, marks) = cut(&format!("{blob} needle after"), &["needle"]);
     assert_eq!(marked(&t, marks[0]), "needle");
-    assert!(t.chars().count() <= 402);
-    // The matching word itself is cut, and its mark stays inside the text.
+    assert!(t.chars().count() <= 400);
+    // The matching word itself is cut, its ellipses within the limit, and
+    // its mark stays inside the text.
     let (t, marks) = cut(&format!("before {blob}needle"), &["aaaaaaaaaaaaaaaaa*"]);
-    assert_eq!(t.chars().count(), 402);
+    assert_eq!(t.chars().count(), 400);
     assert!(t.starts_with('…') && t.ends_with('…'));
-    assert_eq!(marks, vec![(1, 401)]);
+    assert_eq!(marks, vec![(1, 399)]);
+    // A long word after the match is cut the same way.
+    let (t, marks) = cut(&format!("needle {blob} after"), &["needle"]);
+    assert!(t.chars().count() <= 400);
+    assert_eq!(marked(&t, marks[0]), "needle");
+}
+
+#[test]
+fn a_phrase_marks_its_first_match_not_a_lone_word_before_it() {
+    let (t, marks) = cut(
+        "parser alpha beta gamma delta epsilon zeta parser state",
+        &["parser state"],
+    );
+    assert!(t.starts_with('…'), "{t}");
+    assert_eq!(marks.len(), 2);
+    assert_eq!(marked(&t, marks[0]), "parser");
+    assert_eq!(marked(&t, marks[1]), "state");
+}
+
+#[test]
+fn a_final_sigma_marks_as_the_index_folds_it() {
+    let (t, marks) = cut("ΟΔΥΣΣΕΥΣ ταξίδεψε", &["οδυσσευς"]);
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marked(&t, marks[0]), "ΟΔΥΣΣΕΥΣ");
 }
 
 #[test]

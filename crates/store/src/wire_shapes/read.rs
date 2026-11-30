@@ -4,25 +4,25 @@ use rusqlite::functions::{Aggregate, Context, FunctionFlags};
 use serde_json::Value;
 const FLAGS: FunctionFlags = FunctionFlags::SQLITE_UTF8.union(FunctionFlags::SQLITE_DETERMINISTIC);
 const READINGS: &str = r#"
-WITH readings AS (
+WITH parses AS (
  SELECT r.input_pk,r.chain,r.parser_version,r.origin,r.active,r.state,
    pl_wire_status(r.state,CASE WHEN p.state='failed' AND p.failure_kind='refused' THEN 'refused'
      WHEN p.state='failed' THEN 'failed' WHEN p.waiting>0 THEN 'waiting' WHEN p.state='parsed' THEN 'done' END) AS status
- FROM wire_parse r LEFT JOIN parse_state p ON r.active=1 AND p.input_pk=r.input_pk
+ FROM field_shape_parse r LEFT JOIN parse_state p ON r.active=1 AND p.input_pk=r.input_pk
    AND p.chain=r.chain AND p.parser_version=r.parser_version
  WHERE (?1 IS NULL OR r.origin=?1) AND (?2 IS NULL OR r.parser_version=?2)
    AND (?3 OR r.active=1)
  UNION ALL
  SELECT p.input_pk,p.chain,p.parser_version,i.origin,1,
-   json_object('input',i.id,'parsed_to',p.parsed_to,'length',NULL,'first',NULL,'last',NULL),
+   json_object('input',i.id,'parsed_to',p.parsed_length,'length',NULL,'first',NULL,'last',NULL),
    CASE WHEN p.state='failed' AND p.failure_kind='refused' THEN 'refused'
      WHEN p.state='failed' THEN 'failed' WHEN p.waiting>0 THEN 'waiting' ELSE 'unknown' END
- FROM parse_state p JOIN input_ref i ON i.pk=p.input_pk
+ FROM parse_state p JOIN input_key i ON i.pk=p.input_pk
  WHERE (?1 IS NULL OR i.origin=?1) AND (?2 IS NULL OR p.parser_version=?2)
-   AND NOT EXISTS(SELECT 1 FROM wire_parse r WHERE r.input_pk=p.input_pk AND r.chain=p.chain AND r.active=1)
+   AND NOT EXISTS(SELECT 1 FROM field_shape_parse r WHERE r.input_pk=p.input_pk AND r.chain=p.chain AND r.active=1)
 ), latest AS (
- SELECT origin,parser_version,MAX(json_extract(state,'$.last.write_counter')) AS occurrence
- FROM readings GROUP BY origin,parser_version
+ SELECT origin,parser_version,MAX(json_extract(state,'$.last.commit_number')) AS occurrence
+ FROM parses GROUP BY origin,parser_version
 )
 "#;
 type Key = (String, String, String, String, Option<String>);
@@ -42,7 +42,7 @@ fn for_each_row(
     Ok(())
 }
 
-/// Aggregate active readings by default, keeping only schema-shaped results
+/// Aggregate active parses by default, keeping only schema-shaped results
 /// and first/last source references in memory. SQLite owns grouping and spill.
 /// Every source reference stays in the tables; history must be requested.
 pub fn read(conn: &Connection, scope: Scope<'_>) -> Result<Report> {
@@ -50,18 +50,18 @@ pub fn read(conn: &Connection, scope: Scope<'_>) -> Result<Report> {
     let mut report = Report::default();
     let mut coverage_keys = BTreeMap::new();
     let sql = format!(
-        "{READINGS} SELECT origin,parser_version,COUNT(*),COUNT(DISTINCT input_pk),SUM(active),pl_wire_sum(state,'parsed_to'),pl_wire_sum(state,'length'),SUM(json_extract(state,'$.length') IS NULL),pl_wire_first(state,'first'),pl_wire_last(state,'last') FROM readings GROUP BY origin,parser_version ORDER BY origin,parser_version"
+        "{READINGS} SELECT origin,parser_version,COUNT(*),COUNT(DISTINCT input_pk),SUM(active),pl_wire_sum(state,'parsed_to'),pl_wire_sum(state,'length'),SUM(json_extract(state,'$.length') IS NULL),pl_wire_first(state,'first'),pl_wire_last(state,'last') FROM parses GROUP BY origin,parser_version ORDER BY origin,parser_version"
     );
     for_each_row(conn, &sql, scope, |row| {
         let format: String = row.get(0)?;
         let version: String = row.get(1)?;
         coverage_keys.insert((format.clone(), version.clone()), report.coverage.len());
-        report.coverage.push(Coverage {
+        report.coverage.push(ParseTotals {
             format,
             parse_version: version,
-            readings: integer(row, 2)?,
+            parses: integer(row, 2)?,
             inputs: integer(row, 3)?,
-            current_readings: integer(row, 4)?,
+            current_parses: integer(row, 4)?,
             states: BTreeMap::new(),
             parsed_bytes: decimal(row, 5)?,
             known_source_bytes: decimal(row, 6)?,
@@ -72,7 +72,7 @@ pub fn read(conn: &Connection, scope: Scope<'_>) -> Result<Report> {
         Ok(())
     })?;
     let sql = format!(
-        "{READINGS} SELECT origin,parser_version,status,COUNT(*) FROM readings GROUP BY origin,parser_version,status ORDER BY origin,parser_version,status"
+        "{READINGS} SELECT origin,parser_version,status,COUNT(*) FROM parses GROUP BY origin,parser_version,status ORDER BY origin,parser_version,status"
     );
     for_each_row(conn, &sql, scope, |row| {
         let format: String = row.get(0)?;
@@ -85,8 +85,8 @@ pub fn read(conn: &Connection, scope: Scope<'_>) -> Result<Report> {
             .or_default() += integer(row, 3)?;
         Ok(())
     })?;
-    // A path is present in a complete reading when it is counted and was
-    // first seen at or before the reading's latest completion, or, when a
+    // A path is present in a complete parse when it is counted and was
+    // first seen at or before the parse's latest completion, or, when a
     // reset left it uncounted, was last seen at or before the completion
     // preceding that reset.
     let sql = format!(
@@ -95,22 +95,22 @@ SELECT r.origin,s.parser_version,s.record_kind,s.path,json_extract(s.table_key,'
  MIN(d.expected),MAX(d.dynamic_map),MIN(d.known_kinds),
  SUM(s.unknown_kinds),SUM(s.unknown_tables),
  pl_wire_first(first_occurrence.occurrence),pl_wire_last(last_occurrence.occurrence),
- pl_wire_last(CASE WHEN EXISTS(SELECT 1 FROM wire_type t WHERE t.input_pk=s.input_pk AND t.chain=s.chain
+ pl_wire_last(CASE WHEN EXISTS(SELECT 1 FROM field_shape_type t WHERE t.input_pk=s.input_pk AND t.chain=s.chain
      AND t.parser_version=s.parser_version AND t.record_kind=s.record_kind AND t.path=s.path
      AND t.table_key=s.table_key AND t.count>0)
-   THEN CASE WHEN json_extract(first_occurrence.occurrence,'$.write_counter')<=json_extract(r.state,'$.completed.write_counter')
+   THEN CASE WHEN json_extract(first_occurrence.occurrence,'$.commit_number')<=json_extract(r.state,'$.completed.commit_number')
      THEN json_extract(r.state,'$.completed') END
-   ELSE CASE WHEN json_extract(last_occurrence.occurrence,'$.write_counter')<=json_extract(r.state,'$.completed_before_reset.write_counter')
+   ELSE CASE WHEN json_extract(last_occurrence.occurrence,'$.commit_number')<=json_extract(r.state,'$.completed_before_reset.commit_number')
      THEN json_extract(r.state,'$.completed_before_reset') END END),
- MAX(CASE WHEN json_extract(r.state,'$.last.write_counter')=l.occurrence AND EXISTS(
-   SELECT 1 FROM wire_type t WHERE t.input_pk=s.input_pk AND t.chain=s.chain AND t.parser_version=s.parser_version
+ MAX(CASE WHEN json_extract(r.state,'$.last.commit_number')=l.occurrence AND EXISTS(
+   SELECT 1 FROM field_shape_type t WHERE t.input_pk=s.input_pk AND t.chain=s.chain AND t.parser_version=s.parser_version
      AND t.record_kind=s.record_kind AND t.path=s.path AND t.table_key=s.table_key AND t.count>0)
    THEN 1 ELSE 0 END),SUM(s.unused)
-FROM wire_shape s JOIN readings r ON r.input_pk=s.input_pk AND r.chain=s.chain AND r.parser_version=s.parser_version
+FROM field_shape s JOIN parses r ON r.input_pk=s.input_pk AND r.chain=s.chain AND r.parser_version=s.parser_version
 JOIN latest l ON l.origin=r.origin AND l.parser_version=r.parser_version
-JOIN wire_declaration d ON d.origin=r.origin AND d.parser_version=s.parser_version AND d.record_kind=s.record_kind AND d.path=s.path AND d.table_key=s.table_key
-JOIN wire_occurrence first_occurrence ON first_occurrence.input_pk=s.input_pk AND first_occurrence.chain=s.chain AND first_occurrence.parser_version=s.parser_version AND first_occurrence.position=s.first_position
-JOIN wire_occurrence last_occurrence ON last_occurrence.input_pk=s.input_pk AND last_occurrence.chain=s.chain AND last_occurrence.parser_version=s.parser_version AND last_occurrence.position=s.last_position
+JOIN field_shape_declaration d ON d.origin=r.origin AND d.parser_version=s.parser_version AND d.record_kind=s.record_kind AND d.path=s.path AND d.table_key=s.table_key
+JOIN field_shape_occurrence first_occurrence ON first_occurrence.input_pk=s.input_pk AND first_occurrence.chain=s.chain AND first_occurrence.parser_version=s.parser_version AND first_occurrence.position=s.first_position
+JOIN field_shape_occurrence last_occurrence ON last_occurrence.input_pk=s.input_pk AND last_occurrence.chain=s.chain AND last_occurrence.parser_version=s.parser_version AND last_occurrence.position=s.last_position
 GROUP BY r.origin,s.parser_version,s.record_kind,s.path,s.table_key
 ORDER BY r.origin,s.parser_version,s.record_kind,s.path,json_extract(s.table_key,'$')"#
     );
@@ -137,7 +137,7 @@ ORDER BY r.origin,s.parser_version,s.record_kind,s.path,json_extract(s.table_key
             record_kind: kind,
             path,
             table,
-            readings: integer(row, 5)?,
+            parses: integer(row, 5)?,
             types: BTreeMap::new(),
             expected: declarations(row, 6)?,
             dynamic_map: row.get(7)?,
@@ -156,9 +156,9 @@ ORDER BY r.origin,s.parser_version,s.record_kind,s.path,json_extract(s.table_key
         r#"{READINGS}
 SELECT r.origin,t.parser_version,t.record_kind,t.path,json_extract(t.table_key,'$'),t.json_type,
  SUM(t.count),pl_wire_first(first_occurrence.occurrence),pl_wire_last(last_occurrence.occurrence)
-FROM wire_type t JOIN readings r ON r.input_pk=t.input_pk AND r.chain=t.chain AND r.parser_version=t.parser_version
-JOIN wire_occurrence first_occurrence ON first_occurrence.input_pk=t.input_pk AND first_occurrence.chain=t.chain AND first_occurrence.parser_version=t.parser_version AND first_occurrence.position=t.first_position
-JOIN wire_occurrence last_occurrence ON last_occurrence.input_pk=t.input_pk AND last_occurrence.chain=t.chain AND last_occurrence.parser_version=t.parser_version AND last_occurrence.position=t.last_position
+FROM field_shape_type t JOIN parses r ON r.input_pk=t.input_pk AND r.chain=t.chain AND r.parser_version=t.parser_version
+JOIN field_shape_occurrence first_occurrence ON first_occurrence.input_pk=t.input_pk AND first_occurrence.chain=t.chain AND first_occurrence.parser_version=t.parser_version AND first_occurrence.position=t.first_position
+JOIN field_shape_occurrence last_occurrence ON last_occurrence.input_pk=t.input_pk AND last_occurrence.chain=t.chain AND last_occurrence.parser_version=t.parser_version AND last_occurrence.position=t.last_position
 GROUP BY r.origin,t.parser_version,t.record_kind,t.path,t.table_key,t.json_type
 ORDER BY r.origin,t.parser_version,t.record_kind,t.path,json_extract(t.table_key,'$'),t.json_type"#
     );
@@ -220,13 +220,13 @@ ORDER BY r.origin,t.parser_version,t.record_kind,t.path,json_extract(t.table_key
         if !shape.path.is_empty()
             && shape.complete_presence.is_some()
             && !shape.present_in_latest
-            && source.status() == CoverageStatus::Complete
+            && source.status() == ParseStatus::Complete
             && latest_kinds.contains(&shape.record_key())
         {
             report.drift.push(Drift {
                 kind: Kind::StoppedField,
                 shape: shape.clone(),
-                coverage: CoverageStatus::Complete,
+                coverage: ParseStatus::Complete,
                 reason: DriftReason::MaybeOptional,
                 compared_with: vec![source.clone()],
             });
@@ -244,31 +244,31 @@ ORDER BY r.origin,t.parser_version,t.record_kind,t.path,json_extract(t.table_key
     });
     Ok(report)
 }
-fn status_of(status: &str) -> CoverageStatus {
+fn status_of(status: &str) -> ParseStatus {
     match status {
-        "complete" | "done" => CoverageStatus::Complete,
-        "partial" | "waiting" | "parsing" => CoverageStatus::Partial,
-        "unreadable" => CoverageStatus::Unreadable,
-        "refused" => CoverageStatus::Refused,
-        "failed" => CoverageStatus::Failed,
-        _ => CoverageStatus::Unknown,
+        "complete" | "done" => ParseStatus::Complete,
+        "partial" | "waiting" | "parsing" => ParseStatus::Partial,
+        "unreadable" => ParseStatus::Unreadable,
+        "refused" => ParseStatus::Refused,
+        "failed" => ParseStatus::Failed,
+        _ => ParseStatus::Unknown,
     }
 }
 // Parser activity may withhold completeness, but does not erase source
 // diagnostics. Explicit parser failure/refusal remains visible as its own cause.
-fn coverage_status(wire: CoverageStatus, parser: Option<&str>) -> CoverageStatus {
+fn field_shape_count_status(wire: ParseStatus, parser: Option<&str>) -> ParseStatus {
     let parser = parser.map(status_of);
-    if let Some(status @ (CoverageStatus::Failed | CoverageStatus::Refused)) = parser {
+    if let Some(status @ (ParseStatus::Failed | ParseStatus::Refused)) = parser {
         return status;
     }
     if matches!(
         wire,
-        CoverageStatus::Unreadable | CoverageStatus::Refused | CoverageStatus::Failed
+        ParseStatus::Unreadable | ParseStatus::Refused | ParseStatus::Failed
     ) {
         return wire;
     }
     match parser {
-        None | Some(CoverageStatus::Complete) => wire,
+        None | Some(ParseStatus::Complete) => wire,
         Some(status) => status,
     }
 }
@@ -281,10 +281,10 @@ fn latest_occurrence(drift: &Drift) -> i64 {
             source
                 .last
                 .as_ref()
-                .map(|occurrence| occurrence.write_counter)
+                .map(|occurrence| occurrence.commit_number)
         })
         .max()
-        .unwrap_or(drift.shape.last.write_counter)
+        .unwrap_or(drift.shape.last.commit_number)
 }
 fn integer(row: &rusqlite::Row<'_>, at: usize) -> Result<u64> {
     u64::try_from(row.get::<_, i64>(at)?).or_stored("negative wire count in index")
@@ -361,7 +361,7 @@ impl Aggregate<Option<Occurrence>, Option<String>> for OccurrenceOrder {
         let next: Occurrence = serde_json::from_value(value).map_err(error)?;
         let key = |occurrence: &Occurrence| {
             (
-                occurrence.write_counter,
+                occurrence.commit_number,
                 occurrence.input.clone(),
                 occurrence.chain,
                 occurrence.observation.clone(),
@@ -408,11 +408,13 @@ fn register(conn: &Connection) -> Result<()> {
     }
     conn.create_scalar_function("pl_wire_status", 2, FLAGS, |ctx| {
         let json: String = ctx.get(0)?;
-        let reading: Reading = serde_json::from_str(&json).map_err(error)?;
+        let chain_parse: ChainParse = serde_json::from_str(&json).map_err(error)?;
         let parser: Option<String> = ctx.get(1)?;
-        Ok(coverage_status(reading.status(), parser.as_deref())
-            .as_str()
-            .to_owned())
+        Ok(
+            field_shape_count_status(chain_parse.status(), parser.as_deref())
+                .as_str()
+                .to_owned(),
+        )
     })?;
     Ok(())
 }

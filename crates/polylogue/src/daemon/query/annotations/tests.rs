@@ -71,7 +71,7 @@ fn notes_are_listed_by_their_current_revision_and_withdrawals_leave_them_out() {
         .unwrap();
     let context = std::sync::Arc::new(
         captured
-            .replay_clock(query_language::time::Clock::new(
+            .rerun_clock(query_language::time::Clock::new(
                 now.into(),
                 captured.clock.day.clone(),
             ))

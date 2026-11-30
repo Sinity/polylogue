@@ -33,16 +33,16 @@ pub struct Lookup {
 /// unchanged. Missing history is retried because a fetch can fill it.
 #[derive(Default)]
 pub struct Cache {
-    lookups: HashMap<PathBuf, Cached>,
+    lookups: HashMap<PathBuf, RepositoryLookupCache>,
 }
 
-struct Cached {
+struct RepositoryLookupCache {
     head: Option<String>,
     files: Vec<(PathBuf, Option<(SystemTime, u64)>)>,
     lookup: Lookup,
 }
 
-pub use git_identity::{repository_of, without_credentials};
+use git_identity::repository_of;
 
 fn git(repo: &Path, args: &[&str]) -> Option<String> {
     let mut command = Command::new("git");
@@ -153,7 +153,7 @@ fn read_with(
     };
     cache.lookups.insert(
         repo.to_path_buf(),
-        Cached {
+        RepositoryLookupCache {
             head,
             files,
             lookup: lookup.clone(),
@@ -292,7 +292,7 @@ fn write_lookup(
     });
     fs::create_dir_all(dir)?;
     let bytes = serde_json::to_vec(&doc)?;
-    polylogue_model::atomic_write::write_atomic(&file, &bytes, None)?;
+    polylogue_sources::atomic_write::write_atomic(&file, &bytes, None)?;
     Ok(true)
 }
 

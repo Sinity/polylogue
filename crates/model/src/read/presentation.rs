@@ -30,7 +30,7 @@ pub struct AlternateText {
     pub alignment: Vec<TextAlignment>,
 }
 
-/// Checked construction rejects ambiguity. The private index is derived from
+/// PresentationMapVisitor construction rejects ambiguity. The private index is derived from
 /// the one public reference map, so a record with N bodies needs N body lookups.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, schemars::JsonSchema)]
 #[serde(transparent)]
@@ -237,8 +237,8 @@ fn overlap(a: &Patch, b: &Patch) -> bool {
 }
 impl<'de> Deserialize<'de> for PresentationMap {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Checked;
-        impl<'de> serde::de::Visitor<'de> for Checked {
+        struct PresentationMapVisitor;
+        impl<'de> serde::de::Visitor<'de> for PresentationMapVisitor {
             type Value = PresentationMap;
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("a map of distinct original references to non-overlapping alternates")
@@ -256,7 +256,7 @@ impl<'de> Deserialize<'de> for PresentationMap {
                 Ok(result)
             }
         }
-        deserializer.deserialize_map(Checked)
+        deserializer.deserialize_map(PresentationMapVisitor)
     }
 }
 #[cfg(test)]

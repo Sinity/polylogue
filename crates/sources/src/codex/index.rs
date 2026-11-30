@@ -10,7 +10,8 @@ pub const VERSION: u32 = 1;
 parser_modules! {}
 
 use super::session_id;
-use crate::lines::Record;
+use crate::fields::{ExpectedType as T, Fields, Rule};
+use crate::lines::{NoState, Record};
 use crate::parse::{Output, Parser};
 use crate::time;
 use crate::{RecordOutcome, Records};
@@ -19,28 +20,19 @@ use polylogue_model::{Event, Json, Session, SessionKind, TitleSource};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-static NAME_FIELDS: crate::fields::Fields = crate::fields::Fields::new(
+static NAME_FIELDS: Fields = Fields::new(
     "name",
     &[
-        (
-            "id",
-            crate::fields::Rule::Read(crate::fields::ExpectedType::String),
-        ),
-        (
-            "thread_name",
-            crate::fields::Rule::Read(crate::fields::ExpectedType::String),
-        ),
+        ("id", Rule::Read(T::String)),
+        ("thread_name", Rule::Read(T::String)),
         (
             "updated_at",
-            crate::fields::Rule::Excluded("Codex index edit time; commit order chooses the name"),
+            Rule::Excluded("Codex index edit time; commit order chooses the name"),
         ),
     ],
 );
 
-pub struct History;
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct NoState {}
+pub(crate) struct History;
 
 impl Parser for History {
     type ParserState = NoState;
@@ -83,14 +75,12 @@ impl Parser for History {
         });
         RecordOutcome::Used
     }
-
-    fn flush(&self, _: &mut NoState, _: &mut Output) {}
 }
 
-pub struct SessionIndex;
+pub(crate) struct SessionIndex;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct Names {
+pub(crate) struct Names {
     /// The latest name per thread, resent in full after every step so the
     /// writer's merge sees the newest.
     names: BTreeMap<String, String>,

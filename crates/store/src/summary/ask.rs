@@ -1,5 +1,5 @@
 //! How a reader asks the summary worker of its process for one session's
-//! summary and waits for it: a transcript read of a session that is due
+//! summary and waits for it: a transcript read of a session that is pending
 //! shows what the last commit wrote ([`crate::Reader::item_state`]).
 
 use crate::Result;
@@ -11,45 +11,46 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// A session a reader waits for, and where the worker answers: `true` once
 /// it computed the session's summaries (applied, or refused because its
-/// rows changed meanwhile, which leaves it due), `false` when it was not
+/// rows changed meanwhile, which leaves it pending), `false` when it was not
 /// due where the worker reads or the worker cannot compute now.
-pub(crate) struct Asked {
+pub(crate) struct SummaryRequest {
     pub session: SessionId,
     pub reply: SyncSender<Result<bool>>,
 }
 
-impl Asked {
+impl SummaryRequest {
     pub(crate) fn answer(self, answer: Result<bool>) {
         let _ = self.reply.send(answer);
     }
 }
 
-type Send = dyn Fn(Asked) + std::marker::Send;
+type SummarySubmit = dyn Fn(SummaryRequest) + std::marker::Send;
 
 /// The summary worker of one archive in this process, shared by every
 /// [`crate::archive::Archive`] value for the same root; set while a
 /// writer runs.
 #[derive(Default)]
-pub(crate) struct Asking {
-    worker: Mutex<Option<(u64, Box<Send>)>>,
+pub(crate) struct SummaryWorkerHandle {
+    worker: Mutex<Option<(u64, Box<SummarySubmit>)>>,
 }
 
-impl std::fmt::Debug for Asking {
+impl std::fmt::Debug for SummaryWorkerHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Asking").finish_non_exhaustive()
     }
 }
 
-pub(crate) fn state(root: &Path) -> Arc<Asking> {
-    static ARCHIVES: OnceLock<Mutex<std::collections::HashMap<std::path::PathBuf, Weak<Asking>>>> =
-        OnceLock::new();
+pub(crate) fn state(root: &Path) -> Arc<SummaryWorkerHandle> {
+    static ARCHIVES: OnceLock<
+        Mutex<std::collections::HashMap<std::path::PathBuf, Weak<SummaryWorkerHandle>>>,
+    > = OnceLock::new();
     let key = crate::read::scope::root_key(root);
     let mut archives = ARCHIVES.get_or_init(Default::default).locked();
     archives.retain(|_, state| state.strong_count() > 0);
     if let Some(state) = archives.get(&key).and_then(Weak::upgrade) {
         return state;
     }
-    let state = Arc::new(Asking::default());
+    let state = Arc::new(SummaryWorkerHandle::default());
     archives.insert(key, Arc::downgrade(&state));
     state
 }
@@ -60,10 +61,10 @@ pub(crate) struct Answer {
     answer: Receiver<Result<bool>>,
 }
 
-impl Asking {
+impl SummaryWorkerHandle {
     /// The worker from now on: `send` delivers a question to it. Returns
     /// the registration that [`Self::end`] takes back.
-    pub(crate) fn serve(&self, send: impl Fn(Asked) + std::marker::Send + 'static) -> u64 {
+    pub(crate) fn serve(&self, send: impl Fn(SummaryRequest) + std::marker::Send + 'static) -> u64 {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         *self.worker.locked() = Some((id, Box::new(send)));
@@ -83,7 +84,7 @@ impl Asking {
         let worker = self.worker.locked();
         let (_, send) = worker.as_ref()?;
         let (reply, answer) = sync_channel(1);
-        send(Asked {
+        send(SummaryRequest {
             session,
             reply: reply.clone(),
         });

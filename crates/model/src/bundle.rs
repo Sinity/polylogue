@@ -1,17 +1,17 @@
 //! Portable readings over the domain records. Provider bytes stay
 //! in their archive; imported stated sources never become local byte extents.
 
-use crate::{Author, BlobHash, ChangePosition, Document, Event, Link, Message, Session, Timestamp};
+use crate::{Author, BlobHash, Document, Event, Link, Message, ReadPosition, Session, Timestamp};
 use serde::{Deserialize, Serialize};
 
 pub mod fragments;
 pub use fragments::{
-    TextCoverage, TextFragment, TextFragmentError, TextFragmentRecord, TextFragmentSource,
+    TextFragment, TextFragmentError, TextFragmentRange, TextFragmentRecord, TextFragmentSource,
     TextSourceVersion, TextSpanOrigin,
 };
 
 pub const FORMAT: &str = "polylogue-bundle";
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 1;
 
 /// One reader's immutable context. Streaming batches share this snapshot;
 /// delivery computes record counts without collecting the complete selection.
@@ -21,8 +21,10 @@ pub struct ReadSnapshot {
     pub query: String,
     pub query_text: String,
     pub ran_at: Timestamp,
-    pub read_position: ChangePosition,
-    pub freshness: crate::freshness::ReadFreshness,
+    pub read_position: ReadPosition,
+    /// The work the daemon had not finished when this was written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<crate::missing::Missing>,
     pub enabled_alternates: Vec<String>,
     pub author: Author,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -41,8 +43,10 @@ pub struct Manifest {
     pub query: String,
     pub query_text: String,
     pub ran_at: Timestamp,
-    pub read_position: ChangePosition,
-    pub freshness: crate::freshness::ReadFreshness,
+    pub read_position: ReadPosition,
+    /// The work the daemon had not finished when this was written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<crate::missing::Missing>,
     pub counts: Counts,
     pub flags: Flags,
     pub enabled_alternates: Vec<String>,
@@ -54,7 +58,7 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inventory: Option<FileDescriptor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub coverage: Vec<crate::read::Coverage>,
+    pub coverage: Vec<crate::read::OmissionCount>,
 }
 
 #[derive(
@@ -146,7 +150,7 @@ pub struct MessageRecord {
     #[serde(rename = "ref")]
     pub reference: String,
     /// Immutable admission of the selected source body; metadata sidecars
-    /// are covered by the enclosing read snapshot's freshness.
+    /// are covered by the enclosing read snapshot's `missing` list.
     pub commit: u64,
     /// Snapshot ordinal over the canonical, unfiltered physical session's full
     /// display order, including native ordering ties. Subsets never renumber it;
@@ -320,7 +324,14 @@ impl Record {
                 Ok(())
             }
             Self::Alternate(r) => {
-                if r.reference != format!("alternate:{}@{}", r.alternate.root, r.alternate.id) {
+                let printed = crate::Reference::Alternate {
+                    revision: crate::RevisionReference::exact(
+                        r.alternate.root.clone(),
+                        r.alternate.id.clone(),
+                    ),
+                    part: None,
+                };
+                if r.reference != printed.to_string() {
                     return Err(BundleError::ReferenceMismatch);
                 }
                 Ok(())
@@ -491,7 +502,7 @@ impl Manifest {
             query_text: snapshot.query_text,
             ran_at: snapshot.ran_at,
             read_position: snapshot.read_position,
-            freshness: snapshot.freshness,
+            missing: snapshot.missing,
             enabled_alternates: snapshot.enabled_alternates,
             author: snapshot.author,
             notes: snapshot.notes,
@@ -515,14 +526,16 @@ impl Manifest {
         if !crate::Reference::parse(&self.query)
             .ok()
             .is_some_and(|reference| {
-                reference.question_id().is_some() || matches!(reference, crate::Reference::Run(_))
+                reference.query_id().is_some() || matches!(reference, crate::Reference::Run(_))
             })
         {
             return Err(BundleError::InvalidQuery);
         }
         if self.read_position.index_instance.is_empty()
             || self.read_position.index < 0
-            || self.read_position.archive < 0
+            || self.read_position.inputs < 0
+            || self.read_position.authored < 0
+            || self.read_position.queries < 0
         {
             return Err(BundleError::InvalidPosition);
         }
@@ -566,7 +579,7 @@ impl SessionRecord {
 
 impl MessageRecord {
     pub fn validate(&self) -> Result<(), BundleError> {
-        if self.reference != format!("message:{}", self.message.id) {
+        if self.reference != crate::Reference::Message(self.message.id.clone()).to_string() {
             return Err(BundleError::ReferenceMismatch);
         }
         self.message.time_accuracy().validate(self.message.at)?;

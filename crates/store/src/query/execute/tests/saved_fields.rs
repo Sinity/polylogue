@@ -185,7 +185,7 @@ fn answered_and_open_follow_links() {
     let d = tempfile::tempdir().unwrap();
     let mut f = Fixture::new(d.path()).unwrap();
     session(&mut f, "test:work");
-    let question = f
+    let query_id = f
         .user(UserWrite::Assert {
             annotations: vec![statement(
                 AnnotationKind::Question,
@@ -196,7 +196,7 @@ fn answered_and_open_follow_links() {
         .unwrap();
     assert_eq!(
         rows(&f, "annotations where kind:question open:true", &["id"])[0]["id"],
-        question
+        query_id
     );
     assert_eq!(
         rows(
@@ -204,17 +204,17 @@ fn answered_and_open_follow_links() {
             "annotations where kind:question answered:false",
             &["id"]
         )[0]["id"],
-        question
+        query_id
     );
     f.user(UserWrite::Assert {
         annotations: vec![statement(
             AnnotationKind::Note,
             "because",
             &[
-                (LinkRole::About, format!("annotation:{question}@{question}")),
+                (LinkRole::About, format!("annotation:{query_id}@{query_id}")),
                 (
                     LinkRole::RepliesTo,
-                    format!("annotation:{question}@{question}"),
+                    format!("annotation:{query_id}@{query_id}"),
                 ),
             ],
         )],
@@ -223,7 +223,7 @@ fn answered_and_open_follow_links() {
     assert!(rows(&f, "annotations where kind:question open:true", &["id"]).is_empty());
     assert_eq!(
         rows(&f, "annotations where kind:question answered:true", &["id"])[0]["id"],
-        question
+        query_id
     );
     let blocker = f
         .user(UserWrite::Assert {
@@ -232,10 +232,10 @@ fn answered_and_open_follow_links() {
                 "blocked",
                 &[
                     (LinkRole::About, "session:test:work".into()),
-                    (LinkRole::About, format!("annotation:{question}@{question}")),
+                    (LinkRole::About, format!("annotation:{query_id}@{query_id}")),
                     (
                         LinkRole::Blocks,
-                        format!("annotation:{question}@{question}"),
+                        format!("annotation:{query_id}@{query_id}"),
                     ),
                 ],
             )],
@@ -244,10 +244,10 @@ fn answered_and_open_follow_links() {
     assert_eq!(
         rows(
             &f,
-            &format!("annotations where id:{question} open:true"),
+            &format!("annotations where id:{query_id} open:true"),
             &["id"]
         )[0]["id"],
-        question
+        query_id
     );
     f.user(UserWrite::WithdrawAnnotations {
         targets: vec![Reference::parse(&format!("annotation:{blocker}@{blocker}")).unwrap()],
@@ -257,7 +257,7 @@ fn answered_and_open_follow_links() {
     assert!(
         rows(
             &f,
-            &format!("annotations where id:{question} open:true"),
+            &format!("annotations where id:{query_id} open:true"),
             &["id"]
         )
         .is_empty()
@@ -743,18 +743,21 @@ fn queries_runs_results_units_list_rows() {
     )
     .unwrap();
     f.saved_query("example", &plan).unwrap();
-    f.kept_result("018f0000-0000-7000-8000-000000000001","sessions",r#"{"unit":"sessions","columns":[{"name":"id","kind":"text"}],"rows":[{"id":"test:work"}]}"#).unwrap();
+    f.saved_result("018f0000-0000-7000-8000-000000000001","sessions",r#"{"unit":"sessions","columns":[{"name":"id","kind":"text"}],"rows":[{"id":"test:work"}]}"#).unwrap();
     let named = rows(&f, "queries where name:*", &["name", "text", "query"]);
     assert_eq!(named.len(), 1);
     assert_eq!(named[0]["name"], "example");
     assert_eq!(named[0]["text"], "sessions");
-    assert_eq!(named[0]["query"], format!("query:{}", plan.question_id()));
-    let kept = rows(&f, "results", &["id", "query", "rows"]);
-    assert_eq!(kept.len(), 1);
-    assert_eq!(kept[0]["id"], "result:018f0000-0000-7000-8000-000000000001");
-    assert_eq!(kept[0]["rows"], 1);
+    assert_eq!(named[0]["query"], format!("query:{}", plan.query_id()));
+    let saved_result = rows(&f, "results", &["id", "query", "rows"]);
+    assert_eq!(saved_result.len(), 1);
+    assert_eq!(
+        saved_result[0]["id"],
+        "result:018f0000-0000-7000-8000-000000000001"
+    );
+    assert_eq!(saved_result[0]["rows"], 1);
     assert!(
-        rows(&f, "runs", &["id", "query", "at"]).is_empty(),
+        rows(&f, "runs", &["id", "query", "started_at"]).is_empty(),
         "the fixture has no executed run; listing must not invent one"
     );
 }
@@ -815,9 +818,7 @@ fn recorded_unit_objects_execute_with_original_hash_and_body() {
         let object: polylogue_model::query_objects::QueryObject =
             serde_json::from_str(original).unwrap();
         assert_eq!(object.id.to_string(), record["hash"].as_str().unwrap());
-        let plan =
-            polylogue_query::plan::replay(&object, polylogue_query::plan::catalog_fingerprint())
-                .unwrap();
+        let plan = polylogue_query::plan::rerun(&object).unwrap();
         assert_eq!(plan.query_object().unwrap(), object);
         f.saved_query(&format!("recorded-{n}"), &plan).unwrap();
         let pool = f.reads().unwrap();
@@ -831,9 +832,7 @@ fn recorded_unit_objects_execute_with_original_hash_and_body() {
             original,
             "original sealed body bytes survive persistence"
         );
-        let restored_plan =
-            polylogue_query::plan::replay(&restored, polylogue_query::plan::catalog_fingerprint())
-                .unwrap();
+        let restored_plan = polylogue_query::plan::rerun(&restored).unwrap();
         let program = crate::query::lower(&restored_plan, &all_columns_options()).unwrap();
         let mut got = reader.query_rows(&program).unwrap();
         for row in &mut got {
@@ -842,12 +841,7 @@ fn recorded_unit_objects_execute_with_original_hash_and_body() {
         let named = reader
             .prepare_query_plan(&format!("query:recorded-{n}"), &all_columns_options())
             .unwrap();
-        assert!(
-            named
-                .definitions()
-                .iter()
-                .any(|d| d.question_id == object.id)
-        );
+        assert!(named.definitions().iter().any(|d| d.query_id == object.id));
         let named_program = reader.lower_plan(&named, &all_columns_options()).unwrap();
         let mut named_rows = reader.query_rows(&named_program).unwrap();
         for row in &mut named_rows {
@@ -859,7 +853,7 @@ fn recorded_unit_objects_execute_with_original_hash_and_body() {
         );
         assert_eq!(got.len(), 1);
         assert_eq!(got[0]["value"], "retained interpretation");
-        assert_eq!(restored_plan.question_id(), object.id);
+        assert_eq!(restored_plan.query_id(), object.id);
     }
 }
 
@@ -1095,7 +1089,7 @@ fn since_seen_tracks_the_computed_author_and_new_source_or_authored_work() {
         .unwrap()
         .reader()
         .unwrap()
-        .change_position()
+        .read_position()
         .unwrap();
     archive
         .writer
@@ -1181,7 +1175,7 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
         Author, RunId, Timestamp,
         authorship::{Authorship, Channel},
         query_objects::{
-            ExecutionBinding, ExecutionPresentation, QueryRun, QueryRunOutcome, ReplayBinding,
+            ExecutionBinding, ExecutionPresentation, QueryRun, QueryRunOutcome, RerunBinding,
             RunBinding, RunOutcome,
         },
     };
@@ -1211,7 +1205,7 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
         .query_object(object.clone(), None)
         .unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let position = pool.reader().unwrap().change_position().unwrap();
+    let position = pool.reader().unwrap().read_position().unwrap();
     drop(pool);
     let expected = QueryRun {
         id: RunId::parse("018f0000-0000-7000-8000-000000000011").unwrap(),
@@ -1230,19 +1224,21 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
                 accepted_request: Some(
                     serde_json::json!({"id":"accepted-run","operation":"rows","arguments":{"selection":"sessions where since:1d"}}),
                 ),
-                replay: ReplayBinding {
+                replay: RerunBinding {
                     bound_ast: object.query.clone(),
                     source_outputs: object.source_outputs.clone(),
                     definitions: vec![],
                     context: query_language::cursor::CursorContext {
-                        question: object.id,
+                        query: object.id,
                         clock: opts.clock.wire(),
                         resolved_times: vec![],
                         random_seed: 7,
                         read_positions: BTreeMap::from([
                             ("index_instance".into(), position.index_instance.clone()),
                             ("index".into(), position.index.to_string()),
-                            ("archive".into(), position.archive.to_string()),
+                            ("inputs".into(), position.inputs.to_string()),
+                            ("authored".into(), position.authored.to_string()),
+                            ("queries".into(), position.queries.to_string()),
                         ]),
                         versions: BTreeMap::from([("compiler".into(), "shared-query-v1".into())]),
                     },
@@ -1273,9 +1269,10 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
     assert_eq!(begun[0]["query"], format!("query:{}", object.id));
     assert_eq!(begun[0]["author"], "operator");
     assert_eq!(begun[0]["via"], "mcp");
-    assert_eq!(begun[0]["read_at"], position.to_string());
+    assert_eq!(begun[0]["read_position"], position.to_string());
+    assert!(begun[0]["finished_at"].is_null());
     assert_eq!(
-        serde_json::from_value::<Timestamp>(begun[0]["at"].clone()).unwrap(),
+        serde_json::from_value::<Timestamp>(begun[0]["started_at"].clone()).unwrap(),
         expected.at
     );
     assert!(begun[0]["count"].is_null());
@@ -1355,7 +1352,7 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
     let selected = reader
         .prepare_selection(&format!("run:{}", expected.id), &current)
         .unwrap();
-    assert_eq!(selected.question_id(), object.id);
+    assert_eq!(selected.query_id(), object.id);
     let mut rerun = reader.query_rows(selected.program()).unwrap();
     for row in &mut rerun {
         present(selected.program(), row).unwrap();
@@ -1409,12 +1406,12 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
         .unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let reader = pool.reader().unwrap();
-    let no_question = reader
+    let no_query = reader
         .prepare_query_selection(&format!("run:{}", object_run.id), &current)
         .err()
         .expect("an original-object read has no question");
-    assert_eq!(no_question.code(), polylogue_model::Code::BadRequest);
-    assert!(no_question.to_string().contains("has no query question"));
+    assert_eq!(no_query.code(), polylogue_model::Code::BadRequest);
+    assert!(no_query.to_string().contains("has no query"));
     assert_eq!(reader.query_run(&object_run.id).unwrap(), Some(object_run));
 }
 
@@ -1426,32 +1423,46 @@ fn original_kept_bodies_retain_their_recorded_units_and_reference_columns() {
     .unwrap();
     let d = tempfile::tempdir().unwrap();
     let mut fixture = Fixture::new(d.path()).unwrap();
-    for record in original["kept"].as_array().unwrap() {
+    for record in original["saved_results"].as_array().unwrap() {
         let id = record["id"].as_str().unwrap();
         let query = record["query"].as_str().unwrap();
         let bytes = record["rows_json"].as_str().unwrap();
         let body: Value = serde_json::from_str(bytes).unwrap();
-        fixture.kept_result(id, query, bytes).unwrap();
+        fixture.saved_result(id, query, bytes).unwrap();
         let pool = fixture.reads().unwrap();
         let reader = pool.reader().unwrap();
-        // The query surface exposes decoded rows, not the immutable stored body.
-        let stored: String = reader
-            .conn()
-            .unwrap()
-            .query_row(
-                "SELECT rows_json FROM source_saved_rows WHERE id=?1",
-                [id],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(
-            stored, bytes,
-            "original kept bytes and ID survive admission"
-        );
         use sha2::{Digest, Sha256};
         assert_eq!(
-            format!("{:x}", Sha256::digest(stored.as_bytes())),
+            format!("{:x}", Sha256::digest(bytes.as_bytes())),
             record["rows_sha256"].as_str().unwrap()
+        );
+        // Each row is stored as the exact text the original body held.
+        #[derive(serde::Deserialize)]
+        struct Rows<'a> {
+            #[serde(borrow)]
+            rows: Vec<&'a serde_json::value::RawValue>,
+        }
+        let original_rows: Vec<String> = serde_json::from_str::<Rows<'_>>(bytes)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| row.get().to_owned())
+            .collect();
+        let stored: Vec<String> = reader
+            .conn()
+            .unwrap()
+            .prepare(
+                "SELECT values_json FROM authored.saved_result_row
+                 WHERE result=?1 AND part='rows' ORDER BY ordinal",
+            )
+            .unwrap()
+            .query_map([id], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            stored, original_rows,
+            "original row bytes survive admission"
         );
         let prepared = reader
             .prepare_query_selection(&format!("result:{id}"), &all_columns_options())
@@ -1637,7 +1648,7 @@ fn resolved_result_name_is_disclosed_with_its_immutable_id() {
     let d = tempfile::tempdir().unwrap();
     let mut fixture = Fixture::new(d.path()).unwrap();
     let id = "018f0000-0000-7000-8000-000000000021";
-    fixture.kept_result(id,"sessions",r#"{"unit":"sessions","columns":[{"name":"id","kind":"text"}],"rows":[{"id":"test:fixed"}]}"#).unwrap();
+    fixture.saved_result(id,"sessions",r#"{"unit":"sessions","columns":[{"name":"id","kind":"text"}],"rows":[{"id":"test:fixed"}]}"#).unwrap();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let opts = all_columns_options();
@@ -1645,15 +1656,15 @@ fn resolved_result_name_is_disclosed_with_its_immutable_id() {
         .selection_definitions(&format!("result:{id}"), &opts.origins)
         .unwrap();
     // The name resolver owns this mapping; lowering must carry its decision
-    // into the existing reply field without putting the alias in question identity.
+    // into the existing reply field without putting the alias in query identity.
     bindings
-        .kept_names
+        .saved_result_names
         .insert("latest-report".into(), id.into());
     let named =
         polylogue_query::plan::prepare("result:latest-report", &bindings, |_| Ok(())).unwrap();
     let direct =
         polylogue_query::plan::prepare(&format!("result:{id}"), &bindings, |_| Ok(())).unwrap();
-    assert_eq!(named.question_id(), direct.question_id());
+    assert_eq!(named.query_id(), direct.query_id());
     let program = reader.lower_plan(&named, &opts).unwrap();
     assert!(program.definitions.contains(&polylogue_query::Definition {
         name: "result:latest-report".into(),
@@ -1736,7 +1747,7 @@ fn since_seen_returns_a_session_whose_live_or_derived_counter_passed_the_mark() 
         .unwrap()
         .reader()
         .unwrap()
-        .change_position()
+        .read_position()
         .unwrap();
     archive
         .writer
@@ -1759,7 +1770,10 @@ fn since_seen_returns_a_session_whose_live_or_derived_counter_passed_the_mark() 
     // changed again (docs/live-sessions.md: live-state changes are session
     // changes on the change feed).
     let index = crate::archive::open_write(&archive.archive.index_db(), 16).unwrap();
-    for (column, name) in [("live_changed", "live"), ("summary_changed", "derived")] {
+    for (column, name) in [
+        ("live_commit_number", "live"),
+        ("summary_commit_number", "derived"),
+    ] {
         index
             .execute(
                 &format!("UPDATE session SET {column} = ?1 WHERE id = ?2"),

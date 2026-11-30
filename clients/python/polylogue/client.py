@@ -73,9 +73,11 @@ class Client:
     request ID and pass it again through the declared command's arguments.
     """
 
-    def __init__(self, archive=None, *, executable="polylogue"):
+    def __init__(self, archive=None, *, executable="polylogue", socket=None):
         self.executable = os.fspath(executable)
         self.archive = None if archive is None else str(Path(archive).expanduser().absolute())
+        # The daemon's socket for continuations; its status names it.
+        self.socket = None if socket is None else os.fspath(socket)
 
     def _arguments(self, *arguments):
         command = [self.executable]
@@ -177,11 +179,10 @@ class Client:
         }
         if unknown:
             raise ValueError(f"unknown read follow-up fields: {sorted(unknown)}")
-        archive = self.archive
-        if archive is None:
-            archive = self.status().json()["value"]["archive"]
+        if self.socket is None:
+            self.socket = self.status().json()["value"]["socket"]
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            connection.connect(os.path.join(archive, "daemon.sock"))
+            connection.connect(self.socket)
             connection.sendall(json.dumps(request, ensure_ascii=False).encode("utf-8") + b"\n")
             with connection.makefile("rb") as response:
                 answer = read_answer(response)

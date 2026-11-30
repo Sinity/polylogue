@@ -26,7 +26,7 @@ fn deployment_flags_preserve_daemon_signal_policy() {
 /// consumer produces; a key nothing reads does not belong in the catalog.
 #[test]
 fn every_catalog_key_changes_an_output() {
-    use polylogue_model::settings::{CATALOG, Current, SettingMode, Snapshot, Value, current};
+    use polylogue_model::settings::{CATALOG, SettingMode, SettingValue, Snapshot, Value, current};
     let snapshot = |overrides: &[(&str, &str)]| {
         let mut keys: Vec<&str> = CATALOG
             .iter()
@@ -44,14 +44,13 @@ fn every_catalog_key_changes_an_output() {
                 .iter()
                 .find(|(name, _)| *name == key)
                 .map(|(_, value)| *value);
-            Current {
+            SettingValue {
                 key: key.into(),
                 kind: declaration.kind,
                 default: declaration.default.map(|text| {
                     polylogue_model::settings::parse(key, text, SettingMode::Standalone).unwrap()
                 }),
                 scope: declaration.scope,
-                supplier: "polylogue".into(),
                 value: current(key, stored, SettingMode::Standalone).unwrap(),
                 authored: None,
                 conflicts: vec![],
@@ -89,6 +88,22 @@ fn every_catalog_key_changes_an_output() {
             .unwrap()
             .to_string()
         }),
+        ("drive.client_secret", "synthetic-secret", &[], |settings| {
+            let secret = match settings.get("drive.client_secret") {
+                Ok(Some(Value::Text(value))) => Some(value.to_string()),
+                _ => None,
+            };
+            format!(
+                "{:?}",
+                crate::auth::exchange_form(
+                    "synthetic-client",
+                    secret.as_deref(),
+                    "code",
+                    "verifier",
+                    "http://127.0.0.1:1234/",
+                )
+            )
+        }),
         ("reading.alternates", r#"["translation:pl"]"#, &[], |s| {
             format!("{:?}", s.reading_alternates())
         }),
@@ -98,7 +113,7 @@ fn every_catalog_key_changes_an_output() {
             &[],
             |s| format!("{:?}", s.standalone_attention()),
         ),
-        ("signal.interrupts_per_hour", "9", &[], |s| {
+        ("notice.interrupts_per_hour", "9", &[], |s| {
             format!("{:?}", s.standalone_attention())
         }),
         ("embed.provider", "local", &[], provider_output),

@@ -112,7 +112,7 @@ pub(super) fn append(directory: &Path, process: u32, line: &[u8]) -> io::Result<
         head.set_len(state.len() as u64)?;
         head.sync_data()?;
         File::open(writers)?.sync_all()?;
-        match polylogue_model::atomic_write::write_atomic_if_absent(
+        match polylogue_sources::atomic_write::write_atomic_if_absent(
             &path(directory, process, number),
             line,
         ) {

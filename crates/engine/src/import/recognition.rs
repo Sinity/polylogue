@@ -3,7 +3,7 @@
 //! structure, so field order and a long first value do not matter.
 use super::*;
 use polylogue_sources::document::{Head, Shape, read_head, rewind_past_byte_order_mark};
-use polylogue_sources::origin::Alone;
+use polylogue_sources::origin::StandaloneRule;
 
 /// A refusal's structures tried that no single origin declares.
 const BUNDLE: &str = "Polylogue bundle";
@@ -19,7 +19,9 @@ pub(super) fn structures() -> Vec<String> {
             ORIGINS
                 .iter()
                 .filter_map(|origin| match origin.import.alone {
-                    Alone::Structure(name) => Some(name),
+                    StandaloneRule::Structure(name) | StandaloneRule::LayoutOrRecordedId(name) => {
+                        Some(name)
+                    }
                     _ => None,
                 }),
         )
@@ -51,20 +53,38 @@ pub(super) fn declared(
     };
     if let Some(name) = named_origin {
         return Ok(polylogue_sources::origin::by_name(name).filter(|o| {
-            importable(o) && ((o.recognize)(path, &head) || o.arrival == Arrival::Import)
+            o.importable() && ((o.recognize)(path, &head) || o.arrival == Arrival::Import)
         }));
     }
     // A declared structure wherever it lies; then a tool's file outside its
     // root, by its preserved layout.
-    let structure = ORIGINS.iter().find(|o| {
-        matches!(o.import.alone, Alone::Structure(_)) && importable(o) && (o.recognize)(path, &head)
+    let mut structure = ORIGINS.iter().find(|o| {
+        matches!(o.import.alone, StandaloneRule::Structure(_))
+            && o.importable()
+            && (o.recognize)(path, &head)
     });
+    for origin in ORIGINS {
+        if structure.is_some() {
+            break;
+        }
+        if matches!(origin.import.alone, StandaloneRule::LayoutOrRecordedId(_))
+            && origin.importable()
+        {
+            rewind_past_byte_order_mark(file)?;
+            if origin.states_its_id(path, &mut std::io::BufReader::new(&mut *file))? {
+                structure = Some(origin);
+            }
+        }
+    }
+    rewind_past_byte_order_mark(file)?;
     // A path that keeps the tool's own directory with the location
     // (`.codex/history.jsonl`) names that tool before a bare location match.
     let layout = |rooted: bool| {
         ORIGINS.iter().find(|o| {
-            matches!(o.import.alone, Alone::Layout)
-                && importable(o)
+            matches!(
+                o.import.alone,
+                StandaloneRule::Layout | StandaloneRule::LayoutOrRecordedId(_)
+            ) && o.importable()
                 && o.locations.iter().any(|p| {
                     if rooted {
                         !o.root.default.is_empty()
@@ -77,15 +97,6 @@ pub(super) fn declared(
         })
     };
     Ok(structure.or_else(|| layout(true)).or_else(|| layout(false)))
-}
-
-/// An origin whose files an import stores: a parsed one, or one whose
-/// files are kept as bytes until it has a parser, as the live path keeps
-/// them. A row-dump origin is a database read row by row, never a file.
-fn importable(origin: &OriginSpec) -> bool {
-    origin.support == Support::Parsed
-        || (origin.support == Support::NoParser
-            && matches!(origin.capture, polylogue_sources::Capture::Bytes))
 }
 
 pub(super) fn refuse(report: &mut ImportReport, path: &Path, reason: impl Into<String>) {

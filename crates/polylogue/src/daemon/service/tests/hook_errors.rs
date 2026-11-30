@@ -31,6 +31,21 @@ impl Items {
                     self.values.push(complete);
                     self.pending.clear();
                 }
+            } else if let ItemKind::TextPiece {
+                text, until, total, ..
+            } = &item.kind
+            {
+                // A text cut at a page bound: the item is its source with the
+                // joined text.
+                self.pending.push_str(text);
+                if until == total {
+                    self.values.push(ReadItem {
+                        source: item.source.clone(),
+                        kind: ItemKind::Text {
+                            text: std::mem::take(&mut self.pending),
+                        },
+                    });
+                }
             } else {
                 assert!(
                     self.pending.is_empty(),
@@ -151,12 +166,12 @@ fn hook_failures_reach_mcp_reads_and_budgeted_pages() {
         json!({"selection":"session:claude-code:s1", "steps":[{"verb":"read", "show":["harness:full"], "budget":1}]}),
     );
     assert_eq!(page.snapshot.query, full.snapshot.query);
-    let question = page.snapshot.query.clone();
+    let query = page.snapshot.query.clone();
     let mut items = Items::default();
     let mut seen = std::collections::BTreeSet::new();
     let mut root = None;
     loop {
-        assert_eq!(page.snapshot.query, question);
+        assert_eq!(page.snapshot.query, query);
         assert!(serde_json::to_vec(&page).unwrap().len() <= 25_000);
         items.push(&page);
         let Some(next) = page.document.footer.next else {

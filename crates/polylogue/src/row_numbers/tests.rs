@@ -2,7 +2,7 @@ use super::*;
 #[test]
 fn row_number_ranges_and_hits_resolve() {
     let shown = ShownRows {
-        question: "clock".into(),
+        selection: "clock".into(),
         shown_at: 0,
         rows: vec![
             Row {
@@ -11,14 +11,17 @@ fn row_number_ranges_and_hits_resolve() {
                     "message:codex:first#1".into(),
                     "message:codex:first#2".into(),
                 ],
+                title: None,
             },
             Row {
                 reference: "session:codex:second".into(),
                 hits: vec![],
+                title: None,
             },
             Row {
                 reference: "session:codex:third".into(),
                 hits: vec![],
+                title: None,
             },
         ],
     };
@@ -77,7 +80,7 @@ fn row_selection_words_are_recognised() {
 #[test]
 fn all_of_an_empty_list_is_refused() {
     let shown = ShownRows {
-        question: "clock".into(),
+        selection: "clock".into(),
         shown_at: 0,
         rows: vec![],
     };
@@ -92,15 +95,16 @@ fn failed_row_write_leaves_no_stale_listing() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("rows-pts-3");
     let listing = |reference: &str| ShownRows {
-        question: "clock".into(),
+        selection: "clock".into(),
         shown_at: 0,
         rows: vec![Row {
             reference: reference.into(),
             hits: vec![],
+            title: Some("Back off on 429".into()),
         }],
     };
     replace_listing(&path, &listing("session:codex:older"), |path, bytes| {
-        polylogue_model::atomic_write::write_atomic(path, bytes, None)
+        polylogue_sources::atomic_write::write_atomic(path, bytes, None)
     });
     let stored: ShownRows = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(
@@ -114,4 +118,39 @@ fn failed_row_write_leaves_no_stale_listing() {
         fs::read(&path).unwrap_err().kind(),
         std::io::ErrorKind::NotFound
     );
+}
+
+#[test]
+fn at_completes_the_rows_of_the_last_list_with_their_titles() {
+    let row = |reference: &str, title: Option<&str>| Row {
+        reference: reference.into(),
+        hits: vec![],
+        title: title.map(str::to_owned),
+    };
+    let shown = ShownRows {
+        selection: "repo:sinex since:7d".into(),
+        shown_at: 0,
+        rows: vec![
+            row("session:codex:a", Some("Back off on 429")),
+            row("session:codex:b", None),
+        ],
+    };
+    assert_eq!(
+        offered(&shown, "@"),
+        [
+            ("@1".to_owned(), "Back off on 429".to_owned()),
+            ("@2".to_owned(), "session:codex:b".to_owned()),
+            (
+                "@all".to_owned(),
+                "every row of 'repo:sinex since:7d'".to_owned()
+            ),
+        ]
+    );
+    assert_eq!(offered(&shown, "@2").len(), 1);
+    let empty = ShownRows {
+        selection: "nothing".into(),
+        shown_at: 0,
+        rows: vec![],
+    };
+    assert!(offered(&empty, "@").is_empty());
 }

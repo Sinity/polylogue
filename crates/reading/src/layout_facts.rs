@@ -114,20 +114,14 @@ struct PairAt {
     /// selected result, keeping the rest of that result at its own position.
     at_result: bool,
 }
-fn check(reader: &Reader<'_>) -> Result<(), Error> {
-    reader.scope_token().check()?;
-    if let Some(limit) = polylogue_store::read::limit::ReadLimit::current() {
-        limit.check()?;
-    }
-    Ok(())
-}
+use crate::still_wanted;
 fn visible(reader: &Reader<'_>, source: &Source, options: &ReadOptions) -> Result<bool, Error> {
     let (Some(message), Some(session)) = (&source.message, &source.source_session) else {
         return Err(Error::internal(
             "a stored tool call has no message identity",
         ));
     };
-    check(reader)?;
+    still_wanted(reader)?;
     let selected = reader
         .select_messages(session, false)?
         .for_blocks(&[], false);
@@ -174,7 +168,7 @@ fn segments(
         if matches!(item.kind, ItemKind::Call { .. })
             && let (Some(message), Some(ordinal)) = (&item.source.message, item.source.block)
         {
-            check(reader)?;
+            still_wanted(reader)?;
             if let Some((call, result)) = reader.message_tool_pair_sources(message, ordinal)?
                 && (call.reference == item.source.reference
                     || visible(reader, &call, layout.options)?)
@@ -252,7 +246,7 @@ fn pair_parts(
     let Some(at) = &segment.pair else {
         return visit(segment.item.clone(), segment.attachment_index);
     };
-    check(reader)?;
+    still_wanted(reader)?;
     let pair = match (layout.options.tools() == Expansion::Full, at.at_result) {
         (true, true) => reader.message_tool_pair_result(&at.message, at.block),
         (true, false) => reader.message_tool_pair(&at.message, at.block),
@@ -314,7 +308,7 @@ fn pair_parts(
         } else {
             None
         };
-        let result = check(reader).and_then(|()| visit(item, index));
+        let result = still_wanted(reader).and_then(|()| visit(item, index));
         match result {
             Ok(keep) => {
                 continuing = keep;
@@ -338,7 +332,7 @@ pub(super) fn visit_parts(
     layout: &Layout<'_>,
     mut visit: impl FnMut(ReadItem, u64) -> Result<bool, Error>,
 ) -> Result<bool, Error> {
-    check(reader)?;
+    still_wanted(reader)?;
     let segments = segments(reader, record, layout)?;
     if layout.backwards {
         for segment in segments.iter().rev() {

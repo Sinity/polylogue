@@ -7,17 +7,17 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Position {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub freshness: Option<polylogue_model::freshness::ReadFreshness>,
     pub index_instance: String,
     pub index: u64,
-    pub archive: u64,
+    pub inputs: u64,
+    pub authored: u64,
+    pub queries: u64,
     pub cursor: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Resolved {
+pub struct ResolvedQuery {
     pub context: polylogue_model::context::RunContext,
     #[serde(default)]
     pub times: Vec<query_language::time::ResolvedTime>,
@@ -32,8 +32,9 @@ pub use polylogue_store::query::execute::Explanation;
 
 /// The query answer's shape is fixed. Row keys follow the declared columns;
 /// measure data belongs to the named measure's own result contract. The
-/// variants differ by their fields, and whether an answer is empty or
-/// incomplete is the answer's outcome, never a field here.
+/// variants differ by their fields. Whether an answer is empty is its
+/// outcome; a row answer also names what it could not finish in
+/// `Rows::incomplete`, and that list makes the outcome degraded.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum Answer {
@@ -84,15 +85,6 @@ impl Answer {
             Self::Measure(_) => {}
         }
     }
-
-    /// The index position the answer was read at.
-    pub fn read_position_mut(&mut self) -> &mut Position {
-        match self {
-            Self::Rows(rows) => &mut rows.read_position,
-            Self::PagedMeasure(measure) => &mut measure.read_position,
-            Self::Measure(measure) => &mut measure.read_position,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -111,7 +103,7 @@ pub struct Rows {
     pub ranked: bool,
     pub notes: Vec<String>,
     pub incomplete: Vec<String>,
-    pub resolved: Resolved,
+    pub resolved: ResolvedQuery,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub definitions: Vec<polylogue_query::Definition>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -126,7 +118,7 @@ pub struct PagedMeasure {
     pub measure: String,
     pub data: Value,
     pub read_position: Position,
-    pub resolved: Resolved,
+    pub resolved: ResolvedQuery,
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(required, schema_with = "Option::<u64>::json_schema")]
     pub count: Option<u64>,
@@ -141,7 +133,7 @@ pub struct Measure {
     pub measure: String,
     pub data: Value,
     pub read_position: Position,
-    pub resolved: Resolved,
+    pub resolved: ResolvedQuery,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

@@ -1,8 +1,8 @@
 //! A chain's committed rows, read to settle the names that belong to the
-//! chain when its reading is extended (`polylogue_sources::chain_names`),
+//! chain when its parse is extended (`polylogue_sources::chain_names`),
 //! and the alias rows readers resolve a record's name through.
 //!
-//! Three things a reading's rows keep for this, each as the source wrote
+//! Three things a parse's rows keep for this, each as the source wrote
 //! it: the response key of a message (`message_parse.response_key`), the
 //! content name of a content-named message (`message_parse.content_name`)
 //! and the alias rows (`message_alias`).
@@ -20,9 +20,9 @@ pub struct ChainRows {
 }
 
 impl ChainRows {
-    /// The rows of `chain` of `input`, when its committed reading is under
+    /// The rows of `chain` of `input`, when its committed parse is under
     /// `parse_version` and stands exactly at `cursor`. `None` otherwise:
-    /// the step does not continue that reading and is read from the start.
+    /// the step does not continue that parse and is read from the start.
     pub fn open(
         archive: &Archive,
         input: &str,
@@ -32,11 +32,11 @@ impl ChainRows {
     ) -> Result<Option<Self>> {
         let conn = archive.open_index_read()?;
         let cursor = i64::try_from(cursor)
-            .map_err(|_| StoreError::Invalid("a cursor exceeds SQLite's integer range".into()))?;
+            .map_err(|_| StoreError::internal("a cursor exceeds SQLite's integer range"))?;
         let input_pk = conn
             .query_row(
-                "SELECT i.pk FROM input_ref i JOIN parse_state p ON p.input_pk=i.pk
-                 WHERE i.id=?1 AND p.chain=?2 AND p.parser_version=?3 AND p.parsed_to=?4",
+                "SELECT i.pk FROM input_key i JOIN parse_state p ON p.input_pk=i.pk
+                 WHERE i.id=?1 AND p.chain=?2 AND p.parser_version=?3 AND p.parsed_length=?4",
                 params![input, chain, parse_version, cursor],
                 |row| row.get::<_, i64>(0),
             )
@@ -67,7 +67,7 @@ impl ChainRows {
             return Ok(None);
         };
         let (message, _) = crate::writer::read_message(&self.conn, self.input_pk, self.chain, &id)?
-            .ok_or_else(|| StoreError::Invalid("a response's reading is absent".into()))?;
+            .ok_or_else(|| StoreError::internal("a response's reading is absent"))?;
         let position = |value: i64| {
             u64::try_from(value).map_err(|_| StoreError::stored(0, "negative source position"))
         };
@@ -110,7 +110,7 @@ impl ChainRows {
         target
             .map(|target| {
                 target
-                    .map(|target| MessageId::parse(&target).map_err(StoreError::invalid))
+                    .map(|target| MessageId::parse(&target).map_err(StoreError::stored_data))
                     .transpose()
             })
             .transpose()
@@ -141,7 +141,7 @@ impl ChainRows {
                 |row| row.get::<_, String>(0),
             )
             .optional()?;
-        id.map(|id| MessageId::parse(&id).map_err(StoreError::invalid))
+        id.map(|id| MessageId::parse(&id).map_err(StoreError::stored_data))
             .transpose()
     }
 
@@ -158,7 +158,7 @@ impl ChainRows {
                 |row| row.get::<_, String>(0),
             )
             .optional()?;
-        id.map(|id| SessionId::parse(&id).map_err(StoreError::invalid))
+        id.map(|id| SessionId::parse(&id).map_err(StoreError::stored_data))
             .transpose()
     }
 
@@ -178,7 +178,7 @@ impl ChainRows {
 
 /// The content name of a settled content ID (`<name>-<number>`), which the
 /// chain's rows keep to number the next message with that name.
-pub(crate) fn content_name(row: &MessageRow) -> Option<&str> {
+pub(crate) fn unnumbered_message_id(row: &MessageRow) -> Option<&str> {
     (row.id_kind == IdKind::Content)
         .then(|| row.message.id.native().as_str().rsplit_once('-'))
         .flatten()
@@ -209,5 +209,5 @@ pub(crate) fn resolved_message(conn: &Connection, id: &MessageId) -> Result<Mess
         &format!("SELECT {expression}"),
         rusqlite::params_from_iter(params),
     )?;
-    MessageId::parse(&value).map_err(StoreError::invalid)
+    MessageId::parse(&value).map_err(StoreError::stored_data)
 }

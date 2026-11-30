@@ -1,9 +1,4 @@
 use super::*;
-use crate::archive::writer::Position;
-
-/// Derived text only. Lifecycle and normal derive transactions maintain it
-/// alongside their source position, using the same source rows.
-pub const SCHEMA: &str = include_str!("../schema/alternates-index.sql");
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AlternateMatch {
@@ -11,31 +6,26 @@ pub struct AlternateMatch {
     pub part: AlternatePart,
 }
 
-pub fn project(conn: &Connection) -> Result<()> {
-    project_through(conn, None)
-}
-
-pub(crate) fn project_through(conn: &Connection, cut: Option<Position>) -> Result<()> {
-    let through = cut.map(|position| position.0);
+/// Brings the index's `alternate_text` (derived, searchable) up to the
+/// alternates stored in authored.db; `alternate_indexed` records the
+/// authored commit each alternate was taken in at, so repeating is a no-op.
+pub(crate) fn project(conn: &Connection) -> Result<()> {
     conn.execute(
         "DELETE FROM alternate_text WHERE NOT EXISTS(
-             SELECT 1 FROM source_alternate v WHERE v.id=alternate_text.alternate
-             AND (?1 IS NULL OR v.commit_seq<=?1))",
-        [through],
+             SELECT 1 FROM authored.alternate v WHERE v.id=alternate_text.alternate)",
+        [],
     )?;
     conn.execute(
         "DELETE FROM alternate_indexed WHERE NOT EXISTS(
-             SELECT 1 FROM source_alternate v WHERE v.id=alternate_indexed.alternate
-             AND (?1 IS NULL OR v.commit_seq<=?1))",
-        [through],
+             SELECT 1 FROM authored.alternate v WHERE v.id=alternate_indexed.alternate)",
+        [],
     )?;
     let mut statement = conn.prepare(
-        "SELECT v.id,v.commit_seq FROM source_alternate v
+        "SELECT v.id,v.commit_number FROM authored.alternate v
          LEFT JOIN alternate_indexed i ON i.alternate=v.id
-         WHERE (i.commit_seq IS NULL OR i.commit_seq!=v.commit_seq)
-         AND (?1 IS NULL OR v.commit_seq<=?1) ORDER BY v.id",
+         WHERE i.commit_number IS NULL OR i.commit_number!=v.commit_number ORDER BY v.id",
     )?;
-    let mut rows = statement.query([through])?;
+    let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
         let counter: i64 = row.get(1)?;
@@ -51,7 +41,7 @@ pub(crate) fn project_through(conn: &Connection, cut: Option<Position>) -> Resul
             )?;
             Ok(())
         })?;
-        conn.execute("INSERT INTO alternate_indexed(alternate,commit_seq) VALUES(?1,?2) ON CONFLICT(alternate) DO UPDATE SET commit_seq=excluded.commit_seq",params![id,counter])?;
+        conn.execute("INSERT INTO alternate_indexed(alternate,commit_number) VALUES(?1,?2) ON CONFLICT(alternate) DO UPDATE SET commit_number=excluded.commit_number",params![id,counter])?;
     }
     Ok(())
 }
@@ -66,7 +56,7 @@ impl Reader<'_> {
         mut visit: impl FnMut(AlternateMatch) -> Result<()>,
     ) -> Result<()> {
         let conn = self.conn()?;
-        let mut statement=conn.prepare("SELECT t.alternate,t.position FROM alternate_fts JOIN alternate_text t ON t.rowid=alternate_fts.rowid JOIN source_alternate v ON v.id=t.alternate WHERE alternate_fts MATCH ?1 AND (?2 IS NULL OR v.to_lang=?2) ORDER BY rank,t.alternate,t.position")?;
+        let mut statement=conn.prepare("SELECT t.alternate,t.position FROM alternate_fts JOIN alternate_text t ON t.rowid=alternate_fts.rowid JOIN authored.alternate v ON v.id=t.alternate WHERE alternate_fts MATCH ?1 AND (?2 IS NULL OR v.to_lang=?2) ORDER BY rank,t.alternate,t.position")?;
         let mut rows = statement.query(params![text, language])?;
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;

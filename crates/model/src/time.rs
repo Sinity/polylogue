@@ -96,6 +96,35 @@ pub(crate) const fn unknown_quality() -> TimeQuality {
     TimeQuality::Unknown
 }
 
+/// The time accessors of a record that keeps a source time as four fields:
+/// the timestamp, its quality, precision and upper bound.
+macro_rules! source_time {
+    ($ty:ty, $at:ident, $quality:ident, $precision:ident, $until:ident) => {
+        impl $ty {
+            pub fn time_accuracy(&self) -> crate::TimeAccuracy {
+                crate::TimeAccuracy {
+                    quality: self.$quality,
+                    precision: self.$precision,
+                    until: self.$until,
+                }
+            }
+
+            pub fn set_time(
+                &mut self,
+                at: Option<crate::Timestamp>,
+                accuracy: crate::TimeAccuracy,
+            ) -> Result<(), crate::TimeAccuracyError> {
+                accuracy.validate(at)?;
+                self.$at = at;
+                self.$quality = accuracy.quality;
+                self.$precision = accuracy.precision;
+                self.$until = accuracy.until;
+                Ok(())
+            }
+        }
+    };
+}
+
 /// A point in time as a source stated it. Unknown times are `None` at the
 /// use site, never a zero or a guess.
 #[derive(

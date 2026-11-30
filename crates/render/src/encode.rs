@@ -56,12 +56,7 @@ pub struct Encoder<'a> {
 }
 impl<'a> Encoder<'a> {
     fn call_text(&self, call: &ReadyCall) -> io::Result<String> {
-        let commands = self.options.commands.ok_or_else(|| {
-            io::Error::other("rendering a ready call requires operation declarations")
-        })?;
-        commands
-            .follow_up(self.options.via, &call.request)
-            .map_err(io::Error::other)
+        follow_up_text(self.options, call)
     }
 
     pub fn new(
@@ -108,9 +103,6 @@ impl<'a> Encoder<'a> {
                         "<p class=\"archive-notice\">{ARCHIVE_NOTICE}</p>"
                     )?;
                 }
-                if let Some(line) = saved_query_header_line(&header.kind) {
-                    write!(encoder.out, "<p>{}</p>", html::escape(&line))?;
-                }
             }
             Format::Terminal | Format::Markdown => {
                 if options.model_facing {
@@ -140,17 +132,7 @@ impl<'a> Encoder<'a> {
                     encoder.line(&line)?;
                 }
                 for figure in &header.figures {
-                    let text = format!(
-                        "{}: {}{}",
-                        figure.name,
-                        value_text(&figure.value),
-                        figure
-                            .unit
-                            .as_ref()
-                            .map(|s| format!(" {s}"))
-                            .unwrap_or_default()
-                    );
-                    encoder.line(&text)?;
+                    encoder.line(&figure_line(figure))?;
                 }
                 if let Some(zone) = header
                     .zone
@@ -228,12 +210,15 @@ impl<'a> Encoder<'a> {
                 Ok(())
             }
             Format::Terminal | Format::Markdown => {
-                let (out, format, commands, via) = (
-                    self.out,
-                    self.format,
-                    self.options.commands,
-                    self.options.via,
-                );
+                let (out, format, options) = (self.out, self.format, self.options);
+                if let (Some(ended), Some(_)) = (&footer.ended_by, &footer.next) {
+                    let line = format!("\n… the page ended at {ended}; the next page continues");
+                    if format == Format::Markdown {
+                        writeln!(out, "{}", markdown_escape(&line))?;
+                    } else {
+                        writeln!(out, "{}", terminal::escape(&line))?;
+                    }
+                }
                 if footer.referenced_by.is_empty() {
                     return Ok(());
                 }
@@ -251,15 +236,7 @@ impl<'a> Encoder<'a> {
                         writeln!(out, "{}", terminal::escape(&line))?;
                     }
                     if let Some(call) = &reference.open {
-                        let commands = commands.ok_or_else(|| {
-                            io::Error::other(
-                                "rendering a ready call requires operation declarations",
-                            )
-                        })?;
-                        let text = commands
-                            .follow_up(via, &call.request)
-                            .map_err(io::Error::other)?;
-                        writeln!(out, "{text}")?;
+                        writeln!(out, "{}", follow_up_text(options, call)?)?;
                     }
                 }
                 Ok(())
@@ -305,23 +282,10 @@ impl<'a> Encoder<'a> {
                     text.push_str(" · inherited");
                 }
                 if let Some(context) = &header.context {
-                    let tokens = crate::measures::tokens;
-                    text.push_str(&match context {
-                        ValueState::Value { value } => format!(" · ctx {}", tokens(*value)),
-                        ValueState::Inferred { value } => format!(" · ctx ≈{}", tokens(*value)),
-                        other => format!(" · ctx {}", value_text(other)),
-                    });
+                    text.push_str(&format!(" · {}", context_note(context)));
                 }
-                match &header.branch {
-                    BranchState::Abandoned { n, total } => text.push_str(&format!(
-                        " · abandoned branch {} of {}",
-                        n.map_or_else(|| "unknown".into(), |n| n.to_string()),
-                        total.map_or_else(|| "unknown".into(), |n| n.to_string())
-                    )),
-                    BranchState::Unknown { versions: Some(n) } => {
-                        text.push_str(&format!(" · active version unknown: {n} versions"))
-                    }
-                    _ => {}
+                if let Some(note) = branch_note(&header.branch) {
+                    text.push_str(&format!(" · {note}"));
                 }
                 if let Some(alternate) = &header.alternate {
                     text.push_str(&format!(
@@ -383,9 +347,7 @@ impl<'a> Encoder<'a> {
                             OutputPart::Text { text, .. } => self.literal(text, "")?,
                             OutputPart::Omission {
                                 lines, characters, ..
-                            } => self.line(&format!(
-                                "… {lines} lines / {characters} characters skipped"
-                            ))?,
+                            } => self.line(&skipped_text(*lines, *characters))?,
                         }
                     }
                     if let Some(open) = &excerpt.open {
@@ -424,13 +386,9 @@ impl<'a> Encoder<'a> {
                     "Selected source text · {} · bytes {}..{}",
                     record.reference, fragment.coverage.start, fragment.coverage.end
                 ))?;
-                self.line(&format!(
-                    "Source classification: {} · recorded source length: {}",
-                    value_text(origin),
-                    fragment
-                        .coverage
-                        .total_bytes
-                        .map_or_else(|| "unknown".into(), |total| total.to_string())
+                self.line(&source_classification(
+                    origin,
+                    fragment.coverage.total_bytes,
                 ))?;
                 self.literal(&fragment.text, "text")?;
             }
@@ -480,6 +438,27 @@ impl<'a> Encoder<'a> {
                     }
                 }
             }
+            ItemKind::TextPiece {
+                text,
+                position,
+                until,
+                total,
+            } => {
+                if position.character > 0 {
+                    self.line(&format!(
+                        "… {} characters of this text came before",
+                        position.character
+                    ))?;
+                }
+                self.line(text)?;
+                if until < total {
+                    self.line(&format!(
+                        "… {} more characters of this text follow (characters {}..{until} of {total} shown)",
+                        total - until,
+                        position.character
+                    ))?;
+                }
+            }
             ItemKind::Fragment {
                 text,
                 position,
@@ -489,24 +468,16 @@ impl<'a> Encoder<'a> {
                 self.line("Encoded ReadItem JSON fragment")?;
                 self.literal(text, "json-fragment")?;
                 self.line(&format!(
-                    "… encoded characters {}..{until} of {total} · {}",
-                    position.character, item.source.reference
+                    "{} · {}",
+                    fragment_position(position, *until, *total),
+                    item.source.reference
                 ))?;
             }
         }
         Ok(())
     }
     fn edit(&mut self, edit: &EditView) -> io::Result<()> {
-        self.line(&format!(
-            "{} · {} · {} failed edits",
-            edit.path,
-            if edit.applied {
-                "applied"
-            } else {
-                "failed, may have changed the file"
-            },
-            edit.failed_edits
-        ))?;
+        self.line(&format!("{} · {}", edit.path, edit_status(edit)))?;
         self.literal(&value_text(&edit.diff), "diff")
     }
     fn card(&mut self, card: &Card) -> io::Result<()> {
@@ -549,16 +520,7 @@ impl<'a> Encoder<'a> {
             Card::Fields { title, figures } => {
                 self.line(title)?;
                 for figure in figures {
-                    self.line(&format!(
-                        "{}: {}{}",
-                        figure.name,
-                        value_text(&figure.value),
-                        figure
-                            .unit
-                            .as_ref()
-                            .map(|s| format!(" {s}"))
-                            .unwrap_or_default()
-                    ))?;
+                    self.line(&figure_line(figure))?;
                 }
             }
             Card::Session {
@@ -570,15 +532,7 @@ impl<'a> Encoder<'a> {
                 if lineage_complete == &ValueState::known(false) {
                     self.line("Parents incomplete")?;
                 }
-                self.line(&format!(
-                    "session:{} · {}",
-                    session.id,
-                    session
-                        .title
-                        .as_ref()
-                        .map(|title| title.text.as_str())
-                        .unwrap_or("title unknown")
-                ))?;
+                self.line(&session_heading(session))?;
                 for line in session_lines(session, &self.zone) {
                     self.line(&line)?;
                 }
@@ -676,17 +630,26 @@ impl<'a> Encoder<'a> {
         Ok(())
     }
 }
+/// A ready call as the command the reader runs.
+fn follow_up_text(options: EncodeOptions<'_>, call: &ReadyCall) -> io::Result<String> {
+    let commands = options.commands.ok_or_else(|| {
+        io::Error::other("rendering a ready call requires operation declarations")
+    })?;
+    commands
+        .follow_up(options.via, &call.request)
+        .map_err(io::Error::other)
+}
 pub(crate) fn trace_lines(card: &polylogue_model::read::TraceCard) -> Vec<String> {
-    use polylogue_model::read::ChainStep;
+    use polylogue_model::read::TraceStep;
     let mut lines = vec![format!("Trace: {}", card.item)];
     for step in &card.chain {
         lines.push(match step {
-            ChainStep::Record{reference}=>format!("Record: {reference}"),
-            ChainStep::InputRecord{input,chain,start,end,route,shown}=>format!("Input: {input}, chain {chain}, bytes {start}..{end}, route {}{}",route.as_str(),if *shown {" (shown source)"}else{" (additional source)"}),
-            ChainStep::MatchingInputBytes { input, chains, start, end } => format!("Matching bytes: {input}, chains {}, bytes {start}..{end}", chains.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")),
-            ChainStep::StoredBytes{blob,size,offset,length,blob_offset}=>format!("Stored bytes: b3:{blob}, {size} bytes; chain offset {offset}, length {length}, blob offset {blob_offset}"),
-            ChainStep::ReaderVersion{parse_version,status,parsed_upto}=>format!("Reader checkpoint: {parse_version}, {status}, parsed through byte {parsed_upto}"),
-            ChainStep::Unavailable{reason}=>format!("Unavailable: {reason}"),
+            TraceStep::Record{reference}=>format!("Record: {reference}"),
+            TraceStep::InputRecord{input,chain,start,end,route,shown}=>format!("Input: {input}, chain {chain}, bytes {start}..{end}, route {}{}",route.as_str(),if *shown {" (shown source)"}else{" (additional source)"}),
+            TraceStep::MatchingInputBytes { input, chains, start, end } => format!("Matching bytes: {input}, chains {}, bytes {start}..{end}", chains.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")),
+            TraceStep::StoredBytes{blob,size,offset,length,blob_offset}=>format!("Stored bytes: b3:{blob}, {size} bytes; chain offset {offset}, length {length}, blob offset {blob_offset}"),
+            TraceStep::ReaderVersion{parse_version,status,parsed_upto}=>format!("Reader checkpoint: {parse_version}, {status}, parsed through byte {parsed_upto}"),
+            TraceStep::Unavailable{reason}=>format!("Unavailable: {reason}"),
         });
     }
     for missing in &card.missing {
@@ -697,7 +660,7 @@ pub(crate) fn trace_lines(card: &polylogue_model::read::TraceCard) -> Vec<String
 
 pub(crate) fn run_lines(
     query_id: Option<&polylogue_model::Reference>,
-    read_position: &polylogue_model::ChangePosition,
+    read_position: &polylogue_model::ReadPosition,
     author: &polylogue_model::Author,
     count: Option<u64>,
     exact: Option<bool>,
@@ -744,7 +707,7 @@ pub(crate) fn run_lines(
 }
 
 /// All encoders share this state vocabulary. HTML adds semantic attributes.
-pub fn value_text<T: Display>(value: &ValueState<T>) -> String {
+pub(crate) fn value_text<T: Display>(value: &ValueState<T>) -> String {
     match value {
         ValueState::Value { value } => value.to_string(),
         ValueState::Unknown { reason } => reason
@@ -855,15 +818,6 @@ fn html_entities(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// One Markdown table cell: as [`markdown_escape`] without the heading rule,
-/// with line breaks as spaces and `|` escaped so the cell stays one cell.
-pub(crate) fn markdown_cell(text: &str) -> String {
-    html_entities(&terminal::escape(text))
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace('|', "\\|")
-}
 pub(crate) fn fence(text: &str, language: &str) -> String {
     let text = terminal::escape(text);
     let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
@@ -1098,16 +1052,9 @@ pub(crate) fn attachment_line(
     availability: &ValueState<String>,
 ) -> String {
     let mut line = format!(
-        "▣ {} ({}, {})",
+        "▣ {} ({})",
         attachment.name.as_deref().unwrap_or("unnamed attachment"),
-        attachment
-            .media_type
-            .as_deref()
-            .unwrap_or("media type unknown"),
-        attachment
-            .size
-            .map(|n| format!("{n} bytes"))
-            .unwrap_or_else(|| "size unknown".into())
+        attachment_details(attachment)
     );
     attachment_notes(supplied_by, availability, |note| {
         line.push_str(" · ");
@@ -1128,6 +1075,115 @@ pub(crate) fn attachment_notes(
     if availability.value().is_none_or(|state| state != "present") {
         note(value_text(availability));
     }
+}
+
+/// `media type, size` of an attachment, each `unknown` when not recorded.
+pub(crate) fn attachment_details(attachment: &polylogue_model::Attachment) -> String {
+    format!(
+        "{}, {}",
+        attachment
+            .media_type
+            .as_deref()
+            .unwrap_or("media type unknown"),
+        attachment
+            .size
+            .map(|n| format!("{n} bytes"))
+            .unwrap_or_else(|| "size unknown".into())
+    )
+}
+
+/// The branch note of a message header, when its branch is not the plain
+/// active one.
+pub(crate) fn branch_note(branch: &BranchState) -> Option<String> {
+    let known = |n: Option<u64>| n.map_or_else(|| "unknown".into(), |n| n.to_string());
+    match branch {
+        BranchState::Abandoned { n, total } => Some(format!(
+            "abandoned branch {} of {}",
+            known(*n),
+            known(*total)
+        )),
+        BranchState::Unknown { versions: Some(n) } => {
+            Some(format!("active version unknown: {n} versions"))
+        }
+        _ => None,
+    }
+}
+
+/// The context meter of a model message: tokens reported, `≈` estimated,
+/// or the state that stands for an unknown figure.
+pub(crate) fn context_note(context: &ValueState<u64>) -> String {
+    let tokens = crate::measures::tokens;
+    match context {
+        ValueState::Value { value } => format!("ctx {}", tokens(*value)),
+        ValueState::Inferred { value } => format!("ctx ≈{}", tokens(*value)),
+        other => format!("ctx {}", value_text(other)),
+    }
+}
+
+/// An edit's outcome: applied or not, and how many of its edits failed.
+pub(crate) fn edit_status(edit: &EditView) -> String {
+    format!(
+        "{} · {} failed edits",
+        if edit.applied {
+            "applied"
+        } else {
+            "failed, may have changed the file"
+        },
+        edit.failed_edits
+    )
+}
+
+/// The line that stands for the omitted middle of a tool's output.
+pub(crate) fn skipped_text(lines: u64, characters: u64) -> String {
+    format!("… {lines} lines / {characters} characters skipped")
+}
+
+/// Where a fragment of a large item lies in that item's JSON encoding.
+pub(crate) fn fragment_position(position: &ItemPlace, until: u64, total: u64) -> String {
+    format!(
+        "… encoded characters {}..{until} of {total}",
+        position.character
+    )
+}
+
+/// The second line of a selected source text: its classification and the
+/// recorded length of its source.
+pub(crate) fn source_classification<T: Display>(
+    origin: &ValueState<T>,
+    total_bytes: Option<u64>,
+) -> String {
+    format!(
+        "Source classification: {} · recorded source length: {}",
+        value_text(origin),
+        total_bytes.map_or_else(|| "unknown".into(), |total| total.to_string())
+    )
+}
+
+/// A session card's heading: its reference and title.
+pub(crate) fn session_heading(session: &polylogue_model::Session) -> String {
+    format!(
+        "session:{} · {}",
+        session.id,
+        session
+            .title
+            .as_ref()
+            .map(|title| title.text.as_str())
+            .unwrap_or("title unknown")
+    )
+}
+
+/// `name: value unit`.
+fn figure_line(figure: &Figure) -> String {
+    format!(
+        "{}: {}{}",
+        figure.name,
+        value_text(&figure.value),
+        figure
+            .unit
+            .as_ref()
+            .map(|unit| format!(" {unit}"))
+            .unwrap_or_default()
+    )
 }
 
 /// The mark an indicator line starts with.
@@ -1187,7 +1243,7 @@ pub(crate) fn annotation_text(annotation: &AnnotationMark, format: Format) -> St
     }
 }
 
-fn saved_query_header_line(kind: &HeaderKind) -> Option<String> {
+pub(crate) fn saved_query_header_line(kind: &HeaderKind) -> Option<String> {
     let HeaderKind::SavedQuery(saved) = kind else {
         return None;
     };
@@ -1216,8 +1272,8 @@ pub(crate) fn saved_query_item_lines(
             ),
             revision.text.clone(),
         ],
-        SavedQueryItem::Kept(kept) => vec![format!(
-            "Kept: {} · {} rows · {}",
+        SavedQueryItem::SavedResult(kept) => vec![format!(
+            "Saved result: {} · {} rows · {}",
             kept.result,
             kept.rows,
             polylogue_model::local_minute(kept.at, zone)

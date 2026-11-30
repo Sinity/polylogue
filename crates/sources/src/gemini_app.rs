@@ -10,7 +10,7 @@
 //! own. Responses are HTML in the export and are kept as text.
 
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 1;
 
 parser_modules! {
     mod stream;
@@ -19,7 +19,7 @@ parser_modules! {
 use crate::RecordOutcome;
 use crate::document::{Sink, session_id};
 use crate::export::{ExportParser, ExportState};
-use crate::parse::{MessageRow, Parse};
+use crate::parse::Parse;
 use polylogue_model::{
     Attachment, AttachmentDirection, Block, Event, Json, Message, PromptKind, Role, Session,
     SessionKind, Usage,
@@ -40,7 +40,7 @@ pub fn open(_path: &Path) -> Option<Parse> {
 }
 
 #[derive(Default)]
-pub struct GeminiApp {
+pub(crate) struct GeminiApp {
     /// Turns named so far, which the activity page gives no IDs: tells
     /// their written names apart ([`crate::content_ids`]).
     named: u64,
@@ -50,7 +50,7 @@ const CELL: &str = "<div class=\"outer-cell";
 const BODY: &str = "mdl-typography--body-1\">";
 const APP: &str = "https://gemini.google.com/app/";
 
-struct Entry {
+struct GeminiActivity {
     verb: String,
     prompt: String,
     at: Option<crate::time::SourceTime>,
@@ -201,15 +201,7 @@ impl ExportParser for GeminiApp {
             rows.push(reply);
         }
         for row in rows {
-            let offset = sink.position();
-            sink.out.messages.push(MessageRow {
-                response: None,
-                page_text: false,
-                id_kind: polylogue_model::IdKind::Content,
-                offset,
-                end: offset + 1,
-                message: row,
-            });
+            sink.push_message(polylogue_model::IdKind::Content, row);
         }
         state.set_last_message(&sid, &last)?;
         sink.records.record("Prompted", &RecordOutcome::Used);
@@ -250,7 +242,7 @@ fn message(
 
 /// One activity cell: the first body cell up to its closing `</div>`, and
 /// the caption's conversation link.
-fn entry(cell: &str) -> Option<Entry> {
+fn entry(cell: &str) -> Option<GeminiActivity> {
     let start = cell.find(BODY)? + BODY.len();
     let body = &cell[start..];
     let body = &body[..body.find("</div>").unwrap_or(body.len())];
@@ -301,7 +293,7 @@ fn entry(cell: &str) -> Option<Entry> {
             .take_while(char::is_ascii_alphanumeric)
             .collect::<String>()
     });
-    Some(Entry {
+    Some(GeminiActivity {
         verb,
         prompt,
         at,
@@ -320,7 +312,7 @@ fn text_of(segment: &str) -> String {
 /// HTML to readable text: block ends become newlines, list items keep a
 /// dash, the common named entities and numeric references are decoded, other
 /// tags dropped.
-pub fn html_text(html: &str) -> String {
+fn html_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
     while let Some(lt) = rest.find('<') {

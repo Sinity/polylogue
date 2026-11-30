@@ -40,7 +40,7 @@ fn options(fields: Vec<String>) -> Options {
         seen_marks_of: None,
         saved: Default::default(),
         fields,
-        kept: Default::default(),
+        saved_results: Default::default(),
         provider_catalog: None,
     }
 }
@@ -610,7 +610,7 @@ impl compiler_cases::Executor<Plan> for Execution {
         let loaded = &self.loaded[index];
         let answer = run(
             &loaded.reads.reader().map_err(error)?,
-            Ask {
+            QueryRequest {
                 text: &plan.text,
                 cursor: request.cursor.as_ref().map(SealedCursor::as_str),
                 page_size: Some(request.page_size.get() as u64),

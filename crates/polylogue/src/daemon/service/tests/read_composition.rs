@@ -1,16 +1,14 @@
 //! A stream of a reading and the pages of the same reading come from one
 //! composition (docs/reading.md, Paging and budgets), over the Morrow archive.
-use crate::daemon::service::{ArchiveMode, Daemon, Runtime};
+use crate::daemon::service::{Daemon, Runtime};
 use crate::test_daemon::{Call, read_call};
 use polylogue_model::Reference;
 use polylogue_model::read::*;
-use polylogue_testkit::{Morrow, Set, session};
+use polylogue_testkit::{Morrow, MorrowSet, session};
 
 fn morrow() -> (Morrow, Runtime) {
-    let archive = Morrow::build(Set::Main);
-    let runtime =
-        crate::test_daemon::start_runtime(&archive.root, archive.config(), ArchiveMode::Standalone)
-            .unwrap();
+    let archive = Morrow::build(MorrowSet::Main);
+    let runtime = crate::test_daemon::start_runtime(&archive.root, archive.config()).unwrap();
     (archive, runtime)
 }
 
@@ -51,6 +49,21 @@ fn joined(items: Vec<ReadItem>, pending: &mut String, out: &mut Vec<ReadItem>) {
                 if until == total {
                     out.push(serde_json::from_str(pending).unwrap());
                     pending.clear();
+                }
+            }
+            // A text cut at a page bound: the item is its source with the
+            // joined text.
+            ItemKind::TextPiece {
+                text, until, total, ..
+            } => {
+                pending.push_str(&text);
+                if until == total {
+                    out.push(ReadItem {
+                        source: item.source,
+                        kind: ItemKind::Text {
+                            text: std::mem::take(pending),
+                        },
+                    });
                 }
             }
             _ => {

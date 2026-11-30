@@ -155,7 +155,7 @@ fn memory_scope_and_setting_target_host_are_part_of_the_slot() {
     );
     let setting = input(
         AnnotationKind::Setting,
-        Some("signal.interrupts_per_hour"),
+        Some("notice.interrupts_per_hour"),
         serde_json::json!({"value":{"type":"interrupt_budget","value":4}}),
         &[],
     );
@@ -168,21 +168,20 @@ fn memory_scope_and_setting_target_host_are_part_of_the_slot() {
     let values::Value::Setting(raw) = value else {
         panic!("setting shape")
     };
-    value = values::Value::Setting(Box::new(values::Structured::plain(
-        raw.fields
-            .resolve(
-                "signal.interrupts_per_hour",
-                "first-host",
-                crate::settings::SettingMode::Standalone,
-            )
-            .unwrap(),
-    )));
+    value = values::Value::Setting(Box::new(
+        raw.resolve(
+            "notice.interrupts_per_hour",
+            "first-host",
+            crate::settings::SettingMode::Standalone,
+        )
+        .unwrap(),
+    ));
     let first = setting.unique(&value, &Author::Operator, None).unwrap();
     let values::Value::Setting(raw) = value else {
         unreachable!()
     };
     let mut other = *raw;
-    other.fields.machine = Some("second-host".into());
+    other.machine = Some("second-host".into());
     let second = setting
         .unique(
             &values::Value::Setting(Box::new(other)),
@@ -196,7 +195,7 @@ fn memory_scope_and_setting_target_host_are_part_of_the_slot() {
             parts: vec![
                 (
                     "key".into(),
-                    SlotValue::One("signal.interrupts_per_hour".into()),
+                    SlotValue::One("notice.interrupts_per_hour".into()),
                 ),
                 ("machine".into(), SlotValue::One(machine.into())),
             ],

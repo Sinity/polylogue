@@ -29,17 +29,21 @@ except Refused as error:
 integer precision and complete refusals survive. Regular calls keep the whole
 shared `outcome`/`value` envelope. Empty and degraded answers keep their payloads;
 refusals expose the complete error answer. Query cursors belong to query pages.
-Read continuations use `client.follow_read(request)` for generated `rows` and
-`attachment` actions, including previous pages. A listing is the `rows` reply with `kind: "listing"`. It preserves the original
-arguments, request ID, cursor and omitted-versus-null deadline/budget fields,
-and rejects unsupported operation kinds. The daemon checks request options against its declarations. A socket refusal has `returncode=None`; CLI refusals retain their process exit code.
+A listing is the `rows` reply with `kind: "listing"`.
+
+A read page's next and previous calls are generated `rows` requests;
+`client.follow_read(request)` sends one unchanged to the daemon socket, keeping
+its arguments, request ID, cursor and omitted-versus-null deadline and budget
+fields. Any other operation is refused with `ValueError`. The daemon checks the
+request's options against its declarations. A socket refusal has
+`returncode=None`; CLI refusals keep their process exit code.
 Use `client.read(identity, page_tokens=600)` to choose the number of tokens transferred in one page.
 
 `client.call(*arguments)` takes the same words as a CLI command, without
 `polylogue --json`. It covers the other declared operations. A write is sent
 once. For retries, give the same `--request-id` and identical arguments; the
 client never invents a second write after a lost answer. An explicit archive is
-passed as the CLI's `--archive` argument for regular calls and change feeds, and selects `ARCHIVE/daemon.sock` for continuations. Without an explicit archive, the status reply supplies that path.
+passed as the CLI's `--archive` argument for regular calls and change feeds, and continuations go to the daemon's socket, which the status reply names (`socket`) unless `Client(socket=...)` gives it.
 Relative paths are made absolute when `Client` is constructed; declared path
 aliases are preserved, including short aliases used for Unix sockets.
 
@@ -69,4 +73,4 @@ ends the whole line. A failed step raises `Refused` after the preceding events
 have been delivered. Its `answer` retains the complete failed-step report.
 Closing the iterator terminates and reaps the CLI process.
 
-`status` returns one text path and count summary per watched root in `store.capture_coverage`. Call `client.call("status", "--details")` for pattern entries and unread field details. `client.call("status", "--log")` also includes grouped `slow_statements`; `--wait D --after-changes N` waits beyond an earlier reply's `changes` count.
+`status` returns one text path and count summary per watched root in `store.file_walks`. Call `client.call("status", "--details")` for pattern entries and unread field details. `client.call("status", "--log")` also includes grouped `slow_statements`; `--wait D --after-changes N` waits beyond an earlier reply's `changes` count.

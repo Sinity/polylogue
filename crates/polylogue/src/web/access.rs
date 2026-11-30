@@ -20,18 +20,64 @@ pub fn new_token() -> io::Result<String> {
     Ok(polylogue_model::hex(&bytes))
 }
 
-/// Writes the token and port files (mode 0600) for clients that open the
-/// reader. A new daemon writes a new token, so pages from a previous run
-/// must authenticate again.
-pub fn write_access_files(dir: &Path, token: &str, port: u16) -> io::Result<()> {
+/// Where a browser reaches the listener.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Origin {
+    pub tls: bool,
+    /// A DNS name, an IPv4 address or a bracketed IPv6 address.
+    pub host: String,
+    pub port: u16,
+}
+
+impl Origin {
+    /// The listener's origin. Under TLS a browser checks the name against
+    /// the certificate, so off loopback the host is the certificate's first
+    /// DNS name and on loopback `localhost` when the certificate names it;
+    /// otherwise it is the bound address (loopback for a wildcard bind).
+    pub fn of(bind: std::net::IpAddr, port: u16, names: Option<&[String]>) -> Self {
+        let address = |ip: std::net::IpAddr| match ip {
+            std::net::IpAddr::V4(v4) if v4.is_unspecified() => "127.0.0.1".to_owned(),
+            std::net::IpAddr::V6(v6) if v6.is_unspecified() => "[::1]".to_owned(),
+            std::net::IpAddr::V4(v4) => v4.to_string(),
+            std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+        };
+        let named = names.and_then(|names| {
+            if bind.is_loopback() {
+                names
+                    .iter()
+                    .find(|name| name.eq_ignore_ascii_case("localhost"))
+            } else {
+                names.first()
+            }
+        });
+        Self {
+            tls: names.is_some(),
+            host: named.cloned().unwrap_or_else(|| address(bind)),
+            port,
+        }
+    }
+}
+
+impl std::fmt::Display for Origin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let scheme = if self.tls { "https" } else { "http" };
+        write!(f, "{scheme}://{}:{}", self.host, self.port)
+    }
+}
+
+/// Writes the token, port and origin files (mode 0600) for clients that
+/// open the reader. A new daemon writes a new token, so pages from a
+/// previous run must authenticate again.
+pub fn write_access_files(dir: &Path, token: &str, origin: &Origin) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     write_private(&dir.join("token"), token)?;
-    write_private(&dir.join("port"), &port.to_string())
+    write_private(&dir.join("origin"), &origin.to_string())?;
+    write_private(&dir.join("port"), &origin.port.to_string())
 }
 
 fn write_private(path: &Path, text: &str) -> io::Result<()> {
-    polylogue_model::atomic_write::write_atomic(path, text.as_bytes(), None)
+    polylogue_sources::atomic_write::write_atomic(path, text.as_bytes(), None)
 }
 
 /// The running reader's authenticated entry point, as written by that
@@ -47,26 +93,36 @@ pub(crate) fn reader_url_in(dir: &Path) -> io::Result<String> {
         .trim()
         .parse::<u16>()
         .map_err(|_| io::Error::other("the reader port file is unreadable"))?;
+    let origin = fs::read_to_string(dir.join("origin"))?;
     let Some(me) = my_uid() else {
         return Err(io::Error::other("cannot read this uid"));
     };
-    match listener_owner(port) {
-        None => return Err(io::Error::other("no reader listens on the recorded port")),
-        Some(owner) if owner != me => {
-            return Err(io::Error::other(
-                "another user owns the reader listener on the recorded port",
-            ));
-        }
-        Some(_) => {}
+    let owners = listener_owners(port);
+    if owners.is_empty() {
+        return Err(io::Error::other("no reader listens on the recorded port"));
     }
-    Ok(format!("http://127.0.0.1:{port}/auth#{}", token.trim()))
+    if owners.iter().any(|owner| *owner != me) {
+        return Err(io::Error::other(
+            "another user owns a listener on the recorded port",
+        ));
+    }
+    Ok(format!("{}/auth#{}", origin.trim(), token.trim()))
 }
 
 /// Whether a `Host` header names this listener.
-pub fn host_allowed(host: Option<&str>, port: u16) -> bool {
+pub fn host_allowed(host: Option<&str>, listen: SocketAddr) -> bool {
     let Some(host) = host else {
         return false;
     };
+    let port = listen.port();
+    // Off loopback the listener answers whatever name reaches it; every
+    // route but sign-in and assets needs the token there, which a rebound
+    // page does not have.
+    if !listen.ip().is_loopback() {
+        return host
+            .rsplit_once(':')
+            .is_some_and(|(_, named)| named == port.to_string());
+    }
     [
         format!("127.0.0.1:{port}"),
         format!("localhost:{port}"),
@@ -74,6 +130,14 @@ pub fn host_allowed(host: Option<&str>, port: u16) -> bool {
     ]
     .iter()
     .any(|h| h.eq_ignore_ascii_case(host))
+}
+
+/// Whether an accepted connection is admitted. On a loopback bind only
+/// this user's own processes are (`owner` reads the peer socket's owner);
+/// off loopback every peer is, since a token is mandatory there and is
+/// asked for on every route but sign-in and assets.
+pub fn admits(bind: std::net::IpAddr, owner: impl FnOnce() -> Option<u32>, uid: u32) -> bool {
+    !bind.is_loopback() || owner() == Some(uid)
 }
 
 /// The cookie that carries the token for this archive. Cookies are not
@@ -106,12 +170,45 @@ pub fn same_secret(a: &str, b: &str) -> bool {
 /// local port can carry connections to other destinations owned by other
 /// users.
 pub fn socket_owner(peer: SocketAddr, server: SocketAddr) -> Option<u32> {
+    peer_socket(peer, server).map(|socket| socket.uid)
+}
+
+/// The process holding the peer's end of an accepted loopback connection:
+/// the one with a descriptor on the socket [`socket_owner`] finds. TCP has
+/// no peer credential, so the socket's inode is looked up in every
+/// process's descriptors; `None` when no process of this user holds it (it
+/// exited, or `/proc` hides it). A socket shared by several processes is
+/// held by the first found.
+pub fn peer_process(peer: SocketAddr, server: SocketAddr) -> Option<u32> {
+    let inode = peer_socket(peer, server)?.inode;
+    if inode == 0 {
+        return None;
+    }
+    let target = std::ffi::OsString::from(format!("socket:[{inode}]"));
+    fs::read_dir("/proc").ok()?.flatten().find_map(|entry| {
+        let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+        fs::read_dir(entry.path().join("fd"))
+            .ok()?
+            .flatten()
+            .any(|fd| fs::read_link(fd.path()).is_ok_and(|link| link.as_os_str() == target))
+            .then_some(pid)
+    })
+}
+
+/// The owner and inode of a `/proc/net/tcp{,6}` entry.
+struct PeerSocket {
+    uid: u32,
+    inode: u64,
+}
+
+/// The table entry of the peer's end of an accepted connection.
+fn peer_socket(peer: SocketAddr, server: SocketAddr) -> Option<PeerSocket> {
     let (file, local, remote) = match (peer, server) {
         (SocketAddr::V4(p), SocketAddr::V4(s)) => ("/proc/net/tcp", v4_hex(p), v4_hex(s)),
         (SocketAddr::V6(p), SocketAddr::V6(s)) => ("/proc/net/tcp6", v6_hex(p), v6_hex(s)),
         _ => return None,
     };
-    owner_in(&fs::read_to_string(file).ok()?, &local, &remote).or_else(|| {
+    socket_in(&fs::read_to_string(file).ok()?, &local, &remote).or_else(|| {
         // An IPv4 peer that connected from a dual-stack socket is listed as
         // v4-mapped v6.
         let (SocketAddr::V4(p), SocketAddr::V4(s)) = (peer, server) else {
@@ -120,7 +217,7 @@ pub fn socket_owner(peer: SocketAddr, server: SocketAddr) -> Option<u32> {
         let mapped = |a: std::net::SocketAddrV4| {
             std::net::SocketAddrV6::new(a.ip().to_ipv6_mapped(), a.port(), 0, 0)
         };
-        owner_in(
+        socket_in(
             &fs::read_to_string("/proc/net/tcp6").ok()?,
             &v6_hex(mapped(p)),
             &v6_hex(mapped(s)),
@@ -128,37 +225,44 @@ pub fn socket_owner(peer: SocketAddr, server: SocketAddr) -> Option<u32> {
     })
 }
 
-/// The uid owning the socket listening on 127.0.0.1:`port`, the address
-/// the reader binds and its URL names, so a client never sends the token to
-/// another user's listener or to one on another address.
-pub fn listener_owner(port: u16) -> Option<u32> {
-    let loopback = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port);
-    // A dual-stack socket bound to the v4 address is listed as v4-mapped v6.
-    let mapped = std::net::SocketAddrV6::new(loopback.ip().to_ipv6_mapped(), port, 0, 0);
-    [
-        ("/proc/net/tcp", v4_hex(loopback)),
-        ("/proc/net/tcp6", v6_hex(mapped)),
-    ]
-    .iter()
-    .find_map(|(file, local)| listener_in(&fs::read_to_string(file).ok()?, local))
+/// The uids owning the sockets listening on `port`, on any address. A
+/// client sends the token only when every one is its own, so it never
+/// reaches another user's listener on the recorded port, whichever address
+/// the origin's name resolves to.
+fn listener_owners(port: u16) -> Vec<u32> {
+    ["/proc/net/tcp", "/proc/net/tcp6"]
+        .iter()
+        .filter_map(|file| fs::read_to_string(file).ok())
+        .flat_map(|table| listeners_in(&table, port))
+        .collect()
 }
 
-/// The uid of the socket listening on `local` in a `/proc/net/tcp` table.
+/// The uids of the sockets listening on `port` in a `/proc/net/tcp` table.
 /// State `0A` is LISTEN.
-fn listener_in(table: &str, local: &str) -> Option<u32> {
-    table.lines().skip(1).find_map(|line| {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        (cols.get(1)? == &local && cols.get(3)? == &"0A").then(|| cols.get(7)?.parse().ok())?
-    })
+fn listeners_in(table: &str, port: u16) -> Vec<u32> {
+    let suffix = format!(":{port:04X}");
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            (cols.get(1)?.ends_with(&suffix) && cols.get(3)? == &"0A")
+                .then(|| cols.get(7)?.parse().ok())?
+        })
+        .collect()
 }
 
 /// The uid of the live socket with these local and remote addresses in a
 /// `/proc/net/tcp` table. State `06` is `TIME_WAIT`, which has no owner.
-fn owner_in(table: &str, local: &str, remote: &str) -> Option<u32> {
+fn socket_in(table: &str, local: &str, remote: &str) -> Option<PeerSocket> {
     table.lines().skip(1).find_map(|line| {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        (cols.get(1)? == &local && cols.get(2)? == &remote && cols.get(3)? != &"06")
-            .then(|| cols.get(7)?.parse().ok())?
+        (cols.get(1)? == &local && cols.get(2)? == &remote && cols.get(3)? != &"06").then(|| {
+            Some(PeerSocket {
+                uid: cols.get(7)?.parse().ok()?,
+                inode: cols.get(9)?.parse().ok()?,
+            })
+        })?
     })
 }
 

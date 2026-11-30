@@ -42,7 +42,7 @@ fn assert_deadline_refusal(answer: &command_surface::Answer<serde_json::Value>) 
 fn a_deadline_stops_a_read_on_the_socket() {
     let daemon = test_daemon::start("socket deadline stop");
     let answer = crate::client::call(
-        &daemon.daemon.archive.socket(),
+        &daemon.daemon.address().socket,
         &sql(
             "socket-deadline",
             command_surface::Deadline::Milliseconds(200),
@@ -57,7 +57,7 @@ fn a_deadline_stops_a_read_on_the_socket() {
 fn a_hang_up_stops_a_read_on_the_socket() {
     let daemon = test_daemon::start("socket hang-up stop");
     let mut socket =
-        std::os::unix::net::UnixStream::connect(daemon.daemon.archive.socket()).unwrap();
+        std::os::unix::net::UnixStream::connect(daemon.daemon.address().socket).unwrap();
     writeln!(
         socket,
         "{}",
@@ -66,17 +66,16 @@ fn a_hang_up_stops_a_read_on_the_socket() {
     .unwrap();
     daemon.wait_for_a_read();
     drop(socket);
-    let elapsed = daemon.assert_reads_released();
-    eprintln!("the socket hang-up released the reader in {elapsed:?}");
+    daemon.assert_reads_released();
 }
 
 /// The daemon's HTTP port for `daemon` and a raw GET on it.
 fn http_get(server: &crate::web::Server, path: &str) -> std::net::TcpStream {
-    let mut peer = std::net::TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    let mut peer = std::net::TcpStream::connect(("127.0.0.1", server.origin.port)).unwrap();
     write!(
         peer,
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
-        server.port, server.token
+        server.origin.port, server.token
     )
     .unwrap();
     peer
@@ -113,8 +112,7 @@ fn a_hang_up_stops_a_read_on_http() {
     let peer = http_get(&server, &sql_path("null"));
     daemon.wait_for_a_read();
     drop(peer);
-    let elapsed = daemon.assert_reads_released();
-    eprintln!("the HTTP hang-up released the reader in {elapsed:?}");
+    daemon.assert_reads_released();
     server.shutdown().unwrap();
 }
 
@@ -128,7 +126,7 @@ fn a_stream_cut_by_the_daemon_stopping_ends_with_shutting_down() {
         serde_json::json!({"selection":"session:claude-code:s1","steps":[{"verb":"read","follow":true}]}),
         "cut-by-stop".into(),
     );
-    let archive = daemon.daemon.archive.clone();
+    let archive = daemon.daemon.address();
     let (first, began) = std::sync::mpsc::channel();
     let reply = std::thread::spawn(move || {
         let mut first = Some(first);

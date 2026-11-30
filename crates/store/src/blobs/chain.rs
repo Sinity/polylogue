@@ -24,19 +24,17 @@ pub struct StoredChain {
     single: Option<BlobHash>,
 }
 
-/// Where chains' extents are stored: archive.db (`extent`, `blob`), or the
-/// same tables seen through an index connection's views (`source_`).
+/// Where chains' extents are stored: `inputs.db` (`inputs.extent`,
+/// `inputs.blob`).
 #[derive(Debug, Clone)]
 pub struct ChainSource {
     pub path: PathBuf,
-    pub table_prefix: &'static str,
 }
 
 impl ChainSource {
     pub fn of(archive: &crate::Archive) -> Self {
         Self {
-            path: archive.archive_db(),
-            table_prefix: "",
+            path: archive.paths.inputs_db(),
         }
     }
 }
@@ -44,15 +42,16 @@ impl ChainSource {
 impl StoredChain {
     /// The chain's first `length` bytes, read from `source` as it is now.
     pub fn load(source: &ChainSource, input: &str, chain: i64, length: u64) -> Result<Self> {
-        let conn =
-            crate::timing::time(crate::timing::Stage::BlobCatalog, || extents::open(source))?;
-        Self::load_on(&conn, source.table_prefix, source, input, chain, 0..length)
+        let conn = crate::timing::time(crate::timing::PassStage::BlobCatalog, || {
+            extents::open(source)
+        })?;
+        Self::load_on(&conn, source, input, chain, 0..length)
     }
 
     /// Checks the mapping on the caller's snapshot when it already has one.
+    /// `conn` has `inputs.db` attached as `inputs`.
     pub(crate) fn load_on(
         conn: &Connection,
-        prefix: &str,
         source: &ChainSource,
         input: &str,
         chain: i64,
@@ -62,8 +61,7 @@ impl StoredChain {
         if start > length || length > i64::MAX as u64 {
             return Err(StoreError::stored_data("invalid stored range"));
         }
-        let (extents, single) =
-            ExtentList::capture(conn, prefix, source, input, chain, start..length)?;
+        let (extents, single) = ExtentList::capture(conn, source, input, chain, start..length)?;
         Ok(Self {
             length,
             extents: Some(Arc::new(extents)),

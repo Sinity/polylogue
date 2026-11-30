@@ -7,6 +7,7 @@ parser_modules! {}
 use super::{Event, Json, Parse, Sink, lines};
 use crate::RecordOutcome;
 use crate::export::{ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats};
+use crate::row_dump::Line;
 use polylogue_model::JsonExt;
 use std::path::Path;
 
@@ -44,11 +45,18 @@ impl ExportParser for Verification {
         _: &mut dyn ExportState,
     ) -> Result<(), String> {
         let value: Json = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        let table = value.str("t").unwrap_or("export");
-        if table == "meta" && value["r"]["key"] == "schema_version" {
-            self.version = Some(value["r"]["value"].clone());
+        let line = Line::of(&value);
+        let (table, row) = match line {
+            Ok(Line::Row { table, row }) => (table, Some(row)),
+            Ok(Line::Gone { table }) => (table, None),
+            _ => (value.str("t").unwrap_or("export"), None),
+        };
+        if table == "meta"
+            && let Some(row) = row.filter(|row| row["key"] == "schema_version")
+        {
+            self.version = Some(row["value"].clone());
         }
-        let deletion = value.get("gone") == Some(&Json::Bool(true));
+        let deletion = matches!(line, Ok(Line::Gone { .. }));
         if deletion && table == "meta" {
             // Hermes schema 1 has only its schema-version meta row. A deleted
             // or opaque meta key cannot show the schema of later rows.
@@ -56,7 +64,7 @@ impl ExportParser for Verification {
         }
         let (kind, time) = if deletion {
             ("hermes_verification_row_deleted", None)
-        } else if value.get("schema").is_some_and(Json::is_object) {
+        } else if matches!(line, Ok(Line::Schema { .. })) {
             // This is metadata about how the rows were read, not a provider record.
             ("hermes_verification_export", None)
         } else if self.version.as_ref().and_then(Json::as_str) != Some("1") {
@@ -84,18 +92,17 @@ impl ExportParser for Verification {
                 }
             }
         };
-        if time.is_some() && !value.get("r").is_some_and(Json::is_object) {
+        if time.is_some() && row.is_none() {
             sink.records.record(
                 table,
                 &RecordOutcome::unreadable("verification row is not an object"),
             );
             return Ok(());
         }
-        let at = time
-            .and_then(|field| value["r"].get(field))
-            .and_then(crate::time::rfc3339);
+        let field_value = time.zip(row).and_then(|(field, row)| row.get(field));
+        let at = field_value.and_then(crate::time::rfc3339);
         if let Some(field) = time
-            && value["r"].get(field).is_some_and(|v| !v.is_null())
+            && field_value.is_some_and(|v| !v.is_null())
             && at.is_none()
         {
             sink.out.events.push({ let (at,time_accuracy)=crate::time::parts(None); Event {

@@ -284,7 +284,7 @@ fn saved_relation_errors_reach_the_query_error_path() {
     save(&mut w, "twice", "origin:codex");
     save(&mut w, "twice", "origin:claude-code");
     for (call, kind, message) in [
-        ("absent", "invalid_query", "no saved query"),
+        ("absent", "not_found", "no saved query"),
         ("pick", "invalid_query", "needs a value"),
         ("forward", "invalid_query", "needs a value"),
         (

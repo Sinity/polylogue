@@ -154,7 +154,7 @@ fn withdrawn_and_revised_tags_change_counts_without_derivation() {
         Reference, RevisionReference, Timestamp,
         annotation::{AnnotationKind, AnnotationLink, LinkRole},
     };
-    let mut conn = crate::archive::open_write(&f.archive.archive_db(), 64).unwrap();
+    let mut conn = crate::authored_records::test_db::writer(&f.archive.paths);
     let mut revision = crate::annotations::get(&conn, &note).unwrap().unwrap().fact;
     revision.id = "revision".into();
     revision.key = Some("new".into());

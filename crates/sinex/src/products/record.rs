@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 /// The parser reading and exact source chain that produced a fact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Reading {
+pub struct ParseSource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_length: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -27,7 +27,7 @@ pub struct Reading {
     pub failure: Option<polylogue_model::ChainFailure>,
 }
 
-impl Reading {
+impl ParseSource {
     pub fn from_step(
         input: &polylogue_store::InputKey,
         chain: i64,
@@ -79,14 +79,14 @@ pub struct Material {
     pub extents: Vec<Vec<u8>>,
 }
 
-/// One Polylogue record as a Sinex event: a parsed fact with the reading
+/// One Polylogue record as a Sinex event: a parsed fact with the parse
 /// that produced it, an input, a blob, or an authored record.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "product", rename_all = "snake_case")]
 pub enum Product {
     /// Reconstructible native eligibility, without a copied local model value.
     Interpreted {
-        reading: Reading,
+        parse: ParseSource,
         record: SourceRecord,
     },
 
@@ -96,11 +96,11 @@ pub enum Product {
     },
     Blob(Material),
     Session {
-        reading: Reading,
+        parse: ParseSource,
         facts: Session,
     },
     Message {
-        reading: Reading,
+        parse: ParseSource,
         facts: Box<MessageRow>,
         order: Option<u64>,
         projection: Option<polylogue_model::bundle::ShownBlocks>,
@@ -113,49 +113,46 @@ pub enum Product {
             Option<Vec<polylogue_model::attachment_binding::AttachmentBinding>>,
     },
     ToolCall {
-        reading: Reading,
+        parse: ParseSource,
         facts: Box<ToolCall>,
     },
     Document {
-        reading: Reading,
+        parse: ParseSource,
         facts: DocumentRow,
     },
     Fragment {
-        reading: Reading,
+        parse: ParseSource,
         facts: Box<polylogue_model::batch::FragmentRow>,
     },
     Event {
         id: String,
-        reading: Reading,
+        parse: ParseSource,
         facts: Event,
         imported: Option<polylogue_model::bundle::ImportedEventIdentity>,
     },
     Link {
-        reading: Reading,
+        parse: ParseSource,
         facts: Link,
     },
     PrefixCopy {
-        reading: Reading,
+        parse: ParseSource,
         facts: polylogue_model::PrefixCopy,
     },
     PrefixMember {
-        reading: Reading,
+        parse: ParseSource,
         facts: polylogue_model::PrefixMember,
     },
     Background {
-        reading: Reading,
+        parse: ParseSource,
         facts: BackgroundUpdate,
     },
     Repository {
-        reading: Reading,
+        parse: ParseSource,
         facts: RepoLookup,
     },
     ParseProgress {
-        reading: Reading,
+        parse: ParseSource,
         counts: RecordCounts,
-    },
-    AttachmentBinding {
-        record: Box<polylogue_store::assets::bindings::AttachmentBindingRecord>,
     },
     Query {
         object: Box<polylogue_model::query_objects::QueryObject>,
@@ -174,28 +171,27 @@ pub enum Product {
         fact: polylogue_model::annotation::AnnotationFact,
         import: Option<polylogue_model::authored::ImportAttribution>,
     },
-    Coverage(polylogue_model::capture::Coverage),
+    Coverage(polylogue_model::capture::FileWalk),
 }
 
 impl Product {
-    pub fn reading(&self) -> Option<&Reading> {
+    pub fn parse(&self) -> Option<&ParseSource> {
         match self {
-            Self::Interpreted { reading, .. }
-            | Self::Session { reading, .. }
-            | Self::Message { reading, .. }
-            | Self::ToolCall { reading, .. }
-            | Self::Document { reading, .. }
-            | Self::Fragment { reading, .. }
-            | Self::Event { reading, .. }
-            | Self::Link { reading, .. }
-            | Self::PrefixCopy { reading, .. }
-            | Self::PrefixMember { reading, .. }
-            | Self::Background { reading, .. }
-            | Self::Repository { reading, .. }
-            | Self::ParseProgress { reading, .. } => Some(reading),
+            Self::Interpreted { parse, .. }
+            | Self::Session { parse, .. }
+            | Self::Message { parse, .. }
+            | Self::ToolCall { parse, .. }
+            | Self::Document { parse, .. }
+            | Self::Fragment { parse, .. }
+            | Self::Event { parse, .. }
+            | Self::Link { parse, .. }
+            | Self::PrefixCopy { parse, .. }
+            | Self::PrefixMember { parse, .. }
+            | Self::Background { parse, .. }
+            | Self::Repository { parse, .. }
+            | Self::ParseProgress { parse, .. } => Some(parse),
             Self::Input { .. }
             | Self::Blob(_)
-            | Self::AttachmentBinding { .. }
             | Self::Query { .. }
             | Self::QueryRun { .. }
             | Self::QueryRunOutcome { .. }
@@ -208,7 +204,7 @@ impl Product {
 }
 
 /// An outgoing event with its record offset in a material and its parent
-/// readings.
+/// parses.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ProductWrite {
     pub product: Product,
@@ -240,7 +236,7 @@ impl SourceRecord {
         if let Product::Interpreted { record, .. } = product {
             return Ok(Some(record.clone()));
         }
-        let Some(reading) = product.reading() else {
+        let Some(parse) = product.parse() else {
             return Ok(None);
         };
         let (family, reference, range, session, blocks) = match product {
@@ -326,7 +322,7 @@ impl SourceRecord {
             ),
             Product::ParseProgress { .. } => (
                 "parse_progress",
-                format!("progress:{}:{}", reading.start, reading.parsed_upto),
+                format!("progress:{}:{}", parse.start, parse.parsed_upto),
                 None,
                 None,
                 &[][..],
@@ -337,14 +333,14 @@ impl SourceRecord {
         value
             .as_object_mut()
             .expect("tagged product object")
-            .remove("reading");
+            .remove("parse");
         let value_hash = BlobHash::of(&serde_json::to_vec(&value)?);
         let mut blobs = std::collections::BTreeSet::new();
         for block in blocks {
             let attachments = block.attachments();
             blobs.extend(attachments.iter().filter_map(|value| value.blob));
         }
-        let (start, end) = range.unwrap_or((reading.start, reading.parsed_upto));
+        let (start, end) = range.unwrap_or((parse.start, parse.parsed_upto));
         Ok(Some(Self {
             family: family.into(),
             reference,
@@ -377,10 +373,10 @@ pub fn parse(
         ));
     }
     step.validate_export()?;
-    let reading = Reading::from_step(input, chain, source_length, step);
+    let parse = ParseSource::from_step(input, chain, source_length, step);
     let mut products = Vec::new();
     products.extend(output.sessions.into_iter().map(|facts| Product::Session {
-        reading: reading.clone(),
+        parse: parse.clone(),
         facts,
     }));
     let mut message_order = output.message_order;
@@ -402,7 +398,7 @@ pub fn parse(
             } = value
             {
                 products.push(Product::ToolCall {
-                    reading: reading.clone(),
+                    parse: parse.clone(),
                     facts: Box::new(ToolCall {
                         session: row.message.session.clone(),
                         message: row.message.id.clone(),
@@ -432,7 +428,7 @@ pub fn parse(
             .into_iter()
             .enumerate()
             .map(|(index, facts)| Product::Message {
-                reading: reading.clone(),
+                parse: parse.clone(),
                 facts: Box::new(facts),
                 order: message_order.remove(&index),
                 projection: block_selections.remove(&index),
@@ -442,11 +438,11 @@ pub fn parse(
             }),
     );
     products.extend(output.documents.into_iter().map(|facts| Product::Document {
-        reading: reading.clone(),
+        parse: parse.clone(),
         facts,
     }));
     products.extend(output.fragments.into_iter().map(|facts| Product::Fragment {
-        reading: reading.clone(),
+        parse: parse.clone(),
         facts: Box::new(facts),
     }));
     let mut imported_events = output.imported_events;
@@ -457,13 +453,13 @@ pub fn parse(
             .enumerate()
             .map(|(index, facts)| Product::Event {
                 id: event_ids[index].clone(),
-                reading: reading.clone(),
+                parse: parse.clone(),
                 facts,
                 imported: imported_events.remove(&index),
             }),
     );
     products.extend(output.links.into_iter().map(|facts| Product::Link {
-        reading: reading.clone(),
+        parse: parse.clone(),
         facts,
     }));
     products.extend(
@@ -471,7 +467,7 @@ pub fn parse(
             .prefix_copies
             .into_iter()
             .map(|facts| Product::PrefixCopy {
-                reading: reading.clone(),
+                parse: parse.clone(),
                 facts,
             }),
     );
@@ -480,7 +476,7 @@ pub fn parse(
             .prefix_members
             .into_iter()
             .map(|facts| Product::PrefixMember {
-                reading: reading.clone(),
+                parse: parse.clone(),
                 facts,
             }),
     );
@@ -489,7 +485,7 @@ pub fn parse(
             .background
             .into_iter()
             .map(|facts| Product::Background {
-                reading: reading.clone(),
+                parse: parse.clone(),
                 facts,
             }),
     );
@@ -498,12 +494,12 @@ pub fn parse(
             .repo_lookups
             .into_iter()
             .map(|facts| Product::Repository {
-                reading: reading.clone(),
+                parse: parse.clone(),
                 facts,
             }),
     );
     products.push(Product::ParseProgress {
-        reading,
+        parse,
         counts: step.counts.clone(),
     });
     Ok(products)

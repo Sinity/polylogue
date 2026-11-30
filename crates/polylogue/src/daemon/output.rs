@@ -31,12 +31,12 @@ pub(crate) fn answer_frame(answer: &Answer<Value>) -> io::Result<Vec<u8>> {
 
 /// A reply kept in memory: the events' bytes and the final answer.
 #[derive(Default)]
-pub(crate) struct Collected {
+pub(crate) struct CollectedReply {
     pub(crate) events: Vec<u8>,
     pub(crate) answer: Option<Answer<Value>>,
 }
 
-impl Output for Collected {
+impl Output for CollectedReply {
     fn events(&mut self, frames: &[u8]) -> io::Result<()> {
         self.events.extend_from_slice(frames);
         Ok(())
@@ -177,11 +177,6 @@ impl<S: Sink> Spill<S> {
     pub(crate) fn finish(mut self) -> io::Result<S> {
         self.send_held(true)?;
         Ok(self.sink)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn sink(&mut self) -> &mut S {
-        &mut self.sink
     }
 }
 

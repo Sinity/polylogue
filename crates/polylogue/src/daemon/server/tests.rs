@@ -39,15 +39,10 @@ fn socket_shutdown_unblocks_idle_and_incomplete_clients() {
     config.home = dir.path().to_owned();
     config.tool_dirs.clear();
     config.workers = 1;
-    let runtime = crate::test_daemon::start_runtime(
-        &dir.path().join("archive"),
-        config,
-        service::ArchiveMode::Standalone,
-    )
-    .unwrap();
+    let runtime = crate::test_daemon::start_runtime(&dir.path().join("archive"), config).unwrap();
     let mut server = Server::start(Arc::clone(&runtime.daemon)).unwrap();
-    let _idle = UnixStream::connect(runtime.daemon.archive.socket()).unwrap();
-    let mut partial = UnixStream::connect(runtime.daemon.archive.socket()).unwrap();
+    let _idle = crate::socket::connect(&runtime.daemon.address().socket).unwrap();
+    let mut partial = crate::socket::connect(&runtime.daemon.address().socket).unwrap();
     partial.write_all(b"{\"op\":").unwrap();
     let (done, stopped) = std::sync::mpsc::sync_channel(1);
     let thread = std::thread::spawn(move || {
@@ -58,7 +53,7 @@ fn socket_shutdown_unblocks_idle_and_incomplete_clients() {
         .expect("socket readers did not stop")
         .unwrap();
     thread.join().unwrap();
-    assert!(!runtime.daemon.archive.socket().exists());
+    assert!(!runtime.daemon.address().socket.exists());
     drop(runtime);
 }
 
@@ -70,13 +65,13 @@ fn acknowledged_socket_write_survives_runtime_shutdown() {
     config.tool_dirs.clear();
     config.workers = 1;
     let root = dir.path().join("archive");
-    let mut runtime =
-        crate::test_daemon::start_runtime(&root, config, service::ArchiveMode::Standalone).unwrap();
+    let mut runtime = crate::test_daemon::start_runtime(&root, config).unwrap();
     let mut server = Server::start(Arc::clone(&runtime.daemon)).unwrap();
-    let mut stream = UnixStream::connect(runtime.daemon.archive.socket()).unwrap();
+    let mut stream = crate::socket::connect(&runtime.daemon.address().socket).unwrap();
     let request = command_surface::Request {
         operation: "set".into(),
-        arguments: serde_json::json!({"key":"browser.actions","value":"on"}),
+        // A setting any author may write; this caller is not the operator.
+        arguments: serde_json::json!({"key":"drive.client_id","value":"synthetic-client"}),
         request_id: "saved-socket-setting".into(),
         deadline: command_surface::Deadline::None,
         budget_tokens: Default::default(),
@@ -94,9 +89,11 @@ fn acknowledged_socket_write_survives_runtime_shutdown() {
         reads
             .reader()
             .unwrap()
-            .setting_value("browser.actions", "")
+            .setting_value("drive.client_id", "")
             .unwrap(),
-        Some(polylogue_model::settings::Value::Boolean(true))
+        Some(polylogue_model::settings::Value::Text(
+            "synthetic-client".into()
+        ))
     );
 }
 
@@ -108,13 +105,12 @@ fn dropping_a_stopped_socket_owner_does_not_remove_the_next_socket() {
     config.tool_dirs.clear();
     config.workers = 1;
     let root = dir.path().join("archive");
-    let first =
-        crate::test_daemon::start_runtime(&root, config, service::ArchiveMode::Standalone).unwrap();
+    let first = crate::test_daemon::start_runtime(&root, config).unwrap();
     let mut old = Server::start(Arc::clone(&first.daemon)).unwrap();
     old.shutdown().unwrap();
     let _server = Server::start(Arc::clone(&first.daemon)).unwrap();
     drop(old);
-    UnixStream::connect(first.daemon.archive.socket()).unwrap();
+    crate::socket::connect(&first.daemon.address().socket).unwrap();
 }
 
 #[test]
@@ -124,21 +120,17 @@ fn application_shutdown_joins_socket_clients_while_all_reader_slots_remain_held(
     config.home = dir.path().to_owned();
     config.tool_dirs.clear();
     config.workers = 1;
-    let mut runtime = crate::test_daemon::start_runtime(
-        &dir.path().join("archive"),
-        config,
-        service::ArchiveMode::Standalone,
-    )
-    .unwrap();
+    let mut runtime =
+        crate::test_daemon::start_runtime(&dir.path().join("archive"), config).unwrap();
     let daemon = Arc::clone(&runtime.daemon);
     let reader = daemon.reads.reader().unwrap();
     assert_eq!(reader.query("SELECT 42 AS n", &[]).unwrap()[0]["n"], 42);
     let mut server = Server::start(Arc::clone(&daemon)).unwrap();
-    let mut stream = UnixStream::connect(daemon.archive.socket()).unwrap();
+    let mut stream = crate::socket::connect(&daemon.address().socket).unwrap();
     writeln!(
         stream,
         "{}",
-        serde_json::to_string(&crate::protocol::wire::Outgoing {
+        serde_json::to_string(&crate::protocol::wire::OutgoingRequest {
             request: &crate::client::request("status", serde_json::json!({}), "status".into()),
             caller: Default::default(),
             parent_deadline_ms: None,
@@ -163,21 +155,16 @@ fn listener_stop_is_visible_before_clients_join() {
     config.home = dir.path().to_owned();
     config.tool_dirs.clear();
     config.workers = 1;
-    let runtime = crate::test_daemon::start_runtime(
-        &dir.path().join("archive"),
-        config,
-        service::ArchiveMode::Standalone,
-    )
-    .unwrap();
+    let runtime = crate::test_daemon::start_runtime(&dir.path().join("archive"), config).unwrap();
     let daemon = Arc::clone(&runtime.daemon);
     let reader = daemon.reads.reader().unwrap();
     assert_eq!(reader.query("SELECT 42 AS n", &[]).unwrap()[0]["n"], 42);
     let mut server = Server::start(Arc::clone(&daemon)).unwrap();
-    let mut stream = UnixStream::connect(daemon.archive.socket()).unwrap();
+    let mut stream = crate::socket::connect(&daemon.address().socket).unwrap();
     writeln!(
         stream,
         "{}",
-        serde_json::to_string(&crate::protocol::wire::Outgoing {
+        serde_json::to_string(&crate::protocol::wire::OutgoingRequest {
             request: &crate::client::request("status", serde_json::json!({}), "status".into()),
             caller: Default::default(),
             parent_deadline_ms: None,
@@ -207,14 +194,10 @@ fn shutdown_cancels_a_started_socket_read_before_joining_its_transport() {
     let mut config = crate::test_daemon::engine_config(dir.path().to_owned());
     config.tool_dirs.clear();
     config.workers = 1;
-    let mut runtime = crate::test_daemon::start_runtime(
-        &dir.path().join("archive"),
-        config,
-        service::ArchiveMode::Standalone,
-    )
-    .unwrap();
+    let mut runtime =
+        crate::test_daemon::start_runtime(&dir.path().join("archive"), config).unwrap();
     let mut server = Server::start(Arc::clone(&runtime.daemon)).unwrap();
-    let mut stream = UnixStream::connect(runtime.daemon.archive.socket()).unwrap();
+    let mut stream = crate::socket::connect(&runtime.daemon.address().socket).unwrap();
     let request = command_surface::Request {
         operation: "dev sql".into(),
         arguments: serde_json::json!({"statement":"WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2000000000) SELECT count(*) FROM n"}),
@@ -248,18 +231,16 @@ fn shutdown_cancels_a_started_socket_read_before_joining_its_transport() {
 
 #[test]
 fn shutdown_cancels_reads_without_revoking_a_handed_over_write() {
-    use polylogue_store::writer::DispatchPhase;
-    for phase in [DispatchPhase::BeforeParentCheck, DispatchPhase::Owned] {
+    use polylogue_store::writer::DispatchStage;
+    for phase in [DispatchStage::BeforeParentCheck, DispatchStage::Owned] {
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::test_daemon::engine_config(dir.path().to_owned());
         config.tool_dirs.clear();
         config.workers = 2;
         let root = dir.path().join("archive");
-        let mut runtime =
-            crate::test_daemon::start_runtime(&root, config, service::ArchiveMode::Standalone)
-                .unwrap();
+        let mut runtime = crate::test_daemon::start_runtime(&root, config).unwrap();
         let mut server = Server::start(Arc::clone(&runtime.daemon)).unwrap();
-        let mut reading = UnixStream::connect(runtime.daemon.archive.socket()).unwrap();
+        let mut connection = crate::socket::connect(&runtime.daemon.address().socket).unwrap();
         let request = command_surface::Request {
             operation: "dev sql".into(),
             arguments: serde_json::json!({"statement":"WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2000000000) SELECT count(*) FROM n"}),
@@ -270,23 +251,21 @@ fn shutdown_cancels_reads_without_revoking_a_handed_over_write() {
             fresh: false,
             format: Default::default(),
         };
-        writeln!(reading, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+        writeln!(connection, "{}", serde_json::to_string(&request).unwrap()).unwrap();
         eventually("the read took its reader", || {
             runtime.daemon.reads.checked_out() == 1
         });
         let pause = runtime
             .daemon
             .writes
-            .as_ref()
-            .unwrap()
             .pause_user_dispatch_for_test("handed-over-setting", phase);
-        let mut writing = UnixStream::connect(runtime.daemon.archive.socket()).unwrap();
+        let mut writing = crate::socket::connect(&runtime.daemon.address().socket).unwrap();
         writing
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let request = command_surface::Request {
             operation: "set".into(),
-            arguments: serde_json::json!({"key":"browser.actions","value":"on"}),
+            arguments: serde_json::json!({"key":"drive.client_id","value":"synthetic-client"}),
             request_id: "handed-over-setting".into(),
             deadline: command_surface::Deadline::None,
             budget_tokens: Default::default(),
@@ -294,7 +273,7 @@ fn shutdown_cancels_reads_without_revoking_a_handed_over_write() {
             fresh: false,
             format: Default::default(),
         };
-        let outgoing = crate::protocol::wire::Outgoing {
+        let outgoing = crate::protocol::wire::OutgoingRequest {
             request: &request,
             caller: Default::default(),
             parent_deadline_ms: Some(
@@ -304,10 +283,10 @@ fn shutdown_cancels_reads_without_revoking_a_handed_over_write() {
         writeln!(writing, "{}", serde_json::to_string(&outgoing).unwrap()).unwrap();
         pause.wait().unwrap();
         runtime.stop_accepting();
-        reading
+        connection
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let read = next_answer(&mut BufReader::new(reading));
+        let read = next_answer(&mut BufReader::new(connection));
         assert_eq!(
             read.failure().and_then(|failure| failure.code.as_deref()),
             Some("shutting_down"),
@@ -324,8 +303,10 @@ fn shutdown_cancels_reads_without_revoking_a_handed_over_write() {
         let pool = polylogue_store::ReadPool::open(&Archive::at(&root)).unwrap();
         let reader = pool.reader().unwrap();
         assert_eq!(
-            reader.setting_value("browser.actions", "").unwrap(),
-            Some(polylogue_model::settings::Value::Boolean(true))
+            reader.setting_value("drive.client_id", "").unwrap(),
+            Some(polylogue_model::settings::Value::Text(
+                "synthetic-client".into()
+            ))
         );
         assert!(
             reader
@@ -339,7 +320,7 @@ fn shutdown_cancels_reads_without_revoking_a_handed_over_write() {
 #[test]
 fn socket_honours_the_client_deadline_without_closing_the_connection() {
     let daemon = crate::test_daemon::start("socket deadline");
-    let mut stream = UnixStream::connect(daemon.daemon.archive.socket()).unwrap();
+    let mut stream = crate::socket::connect(&daemon.daemon.address().socket).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
@@ -379,7 +360,7 @@ fn socket_honours_the_client_deadline_without_closing_the_connection() {
 #[test]
 fn a_client_can_close_its_write_half_and_still_receive_the_answer() {
     let daemon = crate::test_daemon::start("socket half close");
-    let mut stream = UnixStream::connect(daemon.daemon.archive.socket()).unwrap();
+    let mut stream = crate::socket::connect(&daemon.daemon.address().socket).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -391,7 +372,7 @@ fn a_client_can_close_its_write_half_and_still_receive_the_answer() {
 #[test]
 fn a_request_line_that_is_not_utf8_is_refused_and_the_connection_continues() {
     let daemon = crate::test_daemon::start("socket invalid utf8");
-    let mut stream = UnixStream::connect(daemon.daemon.archive.socket()).unwrap();
+    let mut stream = crate::socket::connect(&daemon.daemon.address().socket).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -418,14 +399,9 @@ fn a_request_sent_during_the_stop_answers_shutting_down_before_the_socket_drains
     let mut config = crate::test_daemon::engine_config(dir.path().join("home"));
     config.tool_dirs.clear();
     config.workers = 1;
-    let runtime = crate::test_daemon::start_runtime(
-        &dir.path().join("archive"),
-        config,
-        service::ArchiveMode::Standalone,
-    )
-    .unwrap();
+    let runtime = crate::test_daemon::start_runtime(&dir.path().join("archive"), config).unwrap();
     let mut server = Server::start(Arc::clone(&runtime.daemon)).unwrap();
-    let mut stream = UnixStream::connect(runtime.daemon.archive.socket()).unwrap();
+    let mut stream = crate::socket::connect(&runtime.daemon.address().socket).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
@@ -488,14 +464,14 @@ fn a_daemon_run_until_idle_exits_with_its_summary_and_reads_sources_only_when_as
             .unwrap()
             .reader()
             .unwrap()
-            .query("SELECT count(*) AS n FROM a.input", &[])
+            .query("SELECT count(*) AS n FROM inputs.input", &[])
             .unwrap()[0]["n"]
             .as_i64()
             .unwrap()
     };
     let sourceless = serve(
         &startup,
-        Run {
+        DaemonRun {
             reads_sources: false,
             lifetime: polylogue_engine::Lifetime::UntilIdle,
         },
@@ -506,13 +482,13 @@ fn a_daemon_run_until_idle_exits_with_its_summary_and_reads_sources_only_when_as
     assert_eq!(sourceless.work.inputs_seen, 0);
     assert_eq!(inputs(), 0);
     assert!(
-        !root.join("daemon.sock").exists(),
+        !startup.config.paths.socket(&root).exists(),
         "the socket outlived the run"
     );
     // The archive lock was released: a second run opens the same archive.
     let read = serve(
         &startup,
-        Run {
+        DaemonRun {
             reads_sources: true,
             lifetime: polylogue_engine::Lifetime::UntilIdle,
         },
@@ -564,7 +540,7 @@ fn request_line_with(
 /// A client that asks for the whole session as a stream and then reads
 /// nothing; returns once the daemon has begun sending.
 fn stalled_stream(daemon: &Daemon) -> UnixStream {
-    let mut stream = UnixStream::connect(daemon.archive.socket()).unwrap();
+    let mut stream = crate::socket::connect(&daemon.address().socket).unwrap();
     stream
         .write_all(
             request_line(
@@ -635,16 +611,16 @@ fn stalled_client_releases_reader_and_wal_stops_growing() {
     });
     // A write lands in both write-ahead logs while the client still has not
     // read; no reader pins an older snapshot, so both truncate to nothing.
-    let mut writer = UnixStream::connect(d.archive.socket()).unwrap();
+    let mut writer = crate::socket::connect(&d.address().socket).unwrap();
     crate::test_answers::ok(answer_of(
         &mut writer,
         &request_line(
             "set",
-            serde_json::json!({"key": "browser.actions", "value": "on"}),
+            serde_json::json!({"key": "drive.client_id", "value": "synthetic-client"}),
             "write-during-stall",
         ),
     ));
-    for database in [d.archive.index_db(), d.archive.archive_db()] {
+    for database in [d.archive.paths.index_db(), d.archive.paths.authored_db()] {
         assert_eq!(truncate_wal(&database), (0, 0), "{}", database.display());
         assert_eq!(
             std::fs::metadata(database.with_extension("db-wal"))
@@ -666,7 +642,7 @@ fn sixteen_clients_with_one_stalled_stream() {
         let clients: Vec<_> = (0..15)
             .map(|n| {
                 scope.spawn(move || {
-                    let mut stream = UnixStream::connect(d.archive.socket()).unwrap();
+                    let mut stream = crate::socket::connect(&d.address().socket).unwrap();
                     answer_of(
                         &mut stream,
                         &request_line(
@@ -705,12 +681,12 @@ fn status_keeps_budget_during_import() {
             .collect::<String>(),
     )
     .unwrap();
-    let mut long_read = UnixStream::connect(d.archive.socket()).unwrap();
+    let mut long_read = crate::socket::connect(&d.address().socket).unwrap();
     long_read
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    let mut import = UnixStream::connect(d.archive.socket()).unwrap();
-    let mut status = UnixStream::connect(d.archive.socket()).unwrap();
+    let mut import = crate::socket::connect(&d.address().socket).unwrap();
+    let mut status = crate::socket::connect(&d.address().socket).unwrap();
 
     // Stop this request after it takes the other ordinary reader and the
     // only ordinary request place. Background readers also use the pool.
@@ -776,7 +752,7 @@ fn status_keeps_budget_during_import() {
 #[test]
 fn the_listener_answers_connections_and_stops_on_request() {
     let mut daemon = crate::test_daemon::start("accept connections");
-    let mut client = UnixStream::connect(daemon.daemon.archive.socket()).unwrap();
+    let mut client = crate::socket::connect(&daemon.daemon.address().socket).unwrap();
     for id in ["ping", "ping-again"] {
         assert_eq!(
             crate::test_answers::ok(answer_of(
@@ -789,7 +765,7 @@ fn the_listener_answers_connections_and_stops_on_request() {
     drop(client);
     daemon.stop_server().unwrap();
     assert_eq!(
-        std::fs::metadata(daemon.daemon.archive.socket())
+        std::fs::metadata(daemon.daemon.address().socket)
             .unwrap_err()
             .kind(),
         std::io::ErrorKind::NotFound
@@ -809,7 +785,7 @@ fn idle_listener_makes_no_wakeups() {
         started
             .send(current.file_name().unwrap().to_owned())
             .unwrap();
-        Accept { listener, stopped }.next().unwrap().map(|_| ())
+        AcceptLoop { listener, stopped }.next().unwrap().map(|_| ())
     });
     let syscall = std::path::Path::new("/proc/self/task")
         .join(thread_id.recv().unwrap())
@@ -857,7 +833,7 @@ fn follow_records(stream: UnixStream) -> impl Iterator<Item = serde_json::Value>
 fn a_follow_shows_what_a_session_appends_and_ends_with_its_marks() {
     let daemon = crate::test_daemon::start("followed session");
     let d = &daemon.daemon;
-    let mut stream = UnixStream::connect(d.archive.socket()).unwrap();
+    let mut stream = crate::socket::connect(&d.address().socket).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
@@ -901,9 +877,9 @@ fn a_follow_shows_what_a_session_appends_and_ends_with_its_marks() {
 fn a_follow_whose_client_hangs_up_ends_at_once_and_waits_without_a_reader() {
     let mut daemon = crate::test_daemon::start("follow hang-up");
     // Nothing commits while the follow waits: only its client can end it.
-    daemon.pause_signals();
+    daemon.pause_notices();
     let d = &daemon.daemon;
-    let mut stream = UnixStream::connect(d.archive.socket()).unwrap();
+    let mut stream = crate::socket::connect(&d.address().socket).unwrap();
     stream
         .write_all(
             request_line(

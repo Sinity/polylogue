@@ -8,12 +8,22 @@
 //!   block's body or data, an event's fields or data;
 //!   [`crate::content`] has the expressions);
 //! - `pl_content(group_body, start, length)`: the same piece as bytes;
-//! - `pl_fold(text)`: letters with a stroke folded, as the index does;
 //! - `pl_key(text)`: [`polylogue_model::text::key`], for case- and
 //!   accent-blind substring tests;
+//! - `pl_glob(text, pattern)`: the shared language's glob match;
 //! - `pl_random(text_key, decimal_seed)`: a seeded integer order value;
-//! - `pl_day(ms)`, `pl_week(ms)`, `pl_month(ms)`: the
-//!   logical date, ISO week or month label of an instant;
+//! - `pl_percentile(x, p)`, `pl_integer_percentile(x, p)`: nearest-rank
+//!   percentiles of the known values;
+//! - `pl_day(ms)`, `pl_week(ms)`, `pl_month(ms)`, `pl_weekday(ms)`,
+//!   `pl_month_day(ms)`, `pl_hour(ms)`, `pl_year(ms)`: calendar labels and
+//!   numbers of an instant on the logical day ([`register_calendar`]);
+//! - `pl_summary_current(name, version)`, `pl_is_prompt(role, kind)`,
+//!   `pl_source_alias(values, fallback)`: model rules over stored names;
+//! - `pl_reference(…)`, `pl_reference_message(reference)`,
+//!   `pl_reference_session(reference)`: references printed and read by the
+//!   one parser (`sql_functions/references.rs`);
+//! - `pl_renamed_message(id, from, to)`: a session-named message ID with its
+//!   session `from` replaced by `to` (the writer's rule), NULL for any other;
 //! - `pl_live(live_facts, grew_at, now, part)`: one part of a session's live
 //!   view at `now` ([`polylogue_model::live::view`]): `state`, `until`,
 //!   `since`, `waiting_on`, `stall`, `process_alive` or `rank`;
@@ -96,15 +106,12 @@ pub fn register(conn: &Connection) -> rusqlite::Result<()> {
             }
         })
     })?;
-    conn.create_scalar_function("pl_annotation_ref", 2, FLAGS, |ctx| {
-        let root: String = ctx.get(0)?;
-        let id: String = ctx.get(1)?;
-        Ok(
-            polylogue_model::Reference::Annotation(polylogue_model::RevisionReference::exact(
-                root, id,
-            ))
-            .to_string(),
-        )
+    references::register(conn)?;
+    conn.create_scalar_function("pl_renamed_message", 3, FLAGS, |ctx| {
+        let id: String = ctx.get(0)?;
+        let from: String = ctx.get(1)?;
+        let to: String = ctx.get(2)?;
+        Ok(crate::writer::identity::renamed(&id, &from, &to))
     })?;
     let versions = crate::summary::current_versions()
         .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
@@ -131,7 +138,7 @@ pub fn register(conn: &Connection) -> rusqlite::Result<()> {
         let Some(body) = ctx.get_raw(0).as_blob_or_null()? else {
             return Ok(None);
         };
-        crate::text_rows::slice(body, ctx.get(1)?, ctx.get(2)?)
+        crate::content::text(body, ctx.get(1)?, ctx.get(2)?)
             .map(Some)
             .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))
     })?;
@@ -142,11 +149,6 @@ pub fn register(conn: &Connection) -> rusqlite::Result<()> {
         crate::content::slice(body, ctx.get(1)?, ctx.get(2)?)
             .map(Some)
             .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))
-    })?;
-    conn.create_scalar_function("pl_fold", 1, FLAGS, |ctx| {
-        Ok(ctx
-            .get::<Option<String>>(0)?
-            .map(|t| polylogue_model::text::fold(&t)))
     })?;
     conn.create_scalar_function("pl_key", 1, FLAGS, |ctx| {
         Ok(ctx
@@ -309,67 +311,51 @@ pub(crate) fn register_calendar(
     conn: &Connection,
     context: &CalendarContext,
 ) -> rusqlite::Result<()> {
+    use crate::calendar::*;
     for (name, label) in [
         (
             "pl_day",
-            crate::calendar::day_label as fn(&DaySetting, i64) -> crate::Result<String>,
+            day_label as fn(&DaySetting, i64) -> crate::Result<String>,
         ),
-        ("pl_week", crate::calendar::week_label),
-        ("pl_month", crate::calendar::month_label),
-        ("pl_weekday", crate::calendar::weekday_label),
-        ("pl_month_day", crate::calendar::month_day_label),
+        ("pl_week", week_label),
+        ("pl_month", month_label),
+        ("pl_weekday", weekday_label),
+        ("pl_month_day", month_day_label),
     ] {
-        let context = context.clone();
-        conn.create_scalar_function(name, 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
-            let Some(ms) = ctx.get::<Option<i64>>(0)? else {
-                return Ok(None);
-            };
-            let day = context
-                .0
-                .lock()
-                .expect("calendar scope lock")
-                .last()
-                .cloned()
-                .ok_or_else(|| {
-                    rusqlite::Error::UserFunctionError(
-                        "calendar labels require an explicit operation clock".into(),
-                    )
-                })?;
-            label(&day, ms)
-                .map(Some)
-                .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))
-        })?;
+        register_calendar_value(conn, context, name, label)?;
     }
-    for (name, number) in [
-        (
-            "pl_hour",
-            crate::calendar::hour_number as fn(&DaySetting, i64) -> crate::Result<i64>,
-        ),
-        ("pl_year", crate::calendar::year_number),
-    ] {
-        let context = context.clone();
-        conn.create_scalar_function(name, 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
-            let Some(ms) = ctx.get::<Option<i64>>(0)? else {
-                return Ok(None);
-            };
-            let day = context
-                .0
-                .lock()
-                .expect("calendar scope lock")
-                .last()
-                .cloned()
-                .ok_or_else(|| {
-                    rusqlite::Error::UserFunctionError(
-                        "calendar values require an explicit operation clock".into(),
-                    )
-                })?;
-            number(&day, ms)
-                .map(Some)
-                .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))
-        })?;
-    }
+    register_calendar_value(conn, context, "pl_hour", hour_number)?;
+    register_calendar_value(conn, context, "pl_year", year_number)
+}
 
-    Ok(())
+/// One calendar function of an instant, read on the logical day of the
+/// operation's clock; NULL for an unknown instant.
+fn register_calendar_value<T: rusqlite::ToSql + 'static>(
+    conn: &Connection,
+    context: &CalendarContext,
+    name: &str,
+    value: fn(&DaySetting, i64) -> crate::Result<T>,
+) -> rusqlite::Result<()> {
+    let context = context.clone();
+    conn.create_scalar_function(name, 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+        let Some(ms) = ctx.get::<Option<i64>>(0)? else {
+            return Ok(None);
+        };
+        let day = context
+            .0
+            .lock()
+            .expect("calendar scope lock")
+            .last()
+            .cloned()
+            .ok_or_else(|| {
+                rusqlite::Error::UserFunctionError(
+                    "calendar functions require an explicit operation clock".into(),
+                )
+            })?;
+        value(&day, ms)
+            .map(Some)
+            .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))
+    })
 }
 
 #[cfg(test)]
@@ -377,4 +363,5 @@ mod tests;
 
 mod aggregates;
 mod extension_states;
+mod references;
 mod temporal;

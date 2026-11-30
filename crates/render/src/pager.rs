@@ -26,7 +26,7 @@ impl std::fmt::Display for PageError {
 }
 impl std::error::Error for PageError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Push {
+pub enum PagerPush {
     Accepted,
     Full,
 }
@@ -96,7 +96,7 @@ impl PageBuilder {
         selection: SelectionLocator,
         ordinal: u64,
         item: ReadItem,
-    ) -> Result<Push, PageError> {
+    ) -> Result<PagerPush, PageError> {
         if self.next.is_some() {
             return Err(PageError::AlreadyFull);
         }
@@ -108,7 +108,7 @@ impl PageBuilder {
                 return Err(PageError::InvalidPosition);
             }
             if ordinal < start.item {
-                return Ok(Push::Accepted);
+                return Ok(PagerPush::Accepted);
             }
             if ordinal > start.item {
                 return Err(PageError::InvalidPosition);
@@ -117,8 +117,7 @@ impl PageBuilder {
         } else {
             0
         };
-        let encoded = crate::encode::json_bytes(&item).map_err(serialization)?;
-        let item_hash = BlobHash::of(&encoded);
+        let (encoded, item_hash) = encode_item(&item)?;
         if self.start.is_some_and(|start| start.item_hash != item_hash) {
             return Err(PageError::ItemChanged);
         }
@@ -129,21 +128,14 @@ impl PageBuilder {
             item_hash,
         };
         let cost = item_cost(&item, &encoded);
-        if from == 0
-            && self.items.len() < self.budget.items.get()
-            && self.bytes + encoded.len() <= self.budget.bytes.get()
-            && self.tokens.saturating_add(cost) <= self.budget.tokens.get()
-        {
-            self.bytes += encoded.len();
-            self.tokens += cost;
-            self.boundaries.push(position);
-            self.items.push(item);
+        if from == 0 && self.fits_whole(&encoded, cost) {
+            self.accept(item, encoded.len(), cost, position);
             self.start = None;
-            return Ok(Push::Accepted);
+            return Ok(PagerPush::Accepted);
         }
         if !self.items.is_empty() {
             self.stop(position);
-            return Ok(Push::Full);
+            return Ok(PagerPush::Full);
         }
         let text = String::from_utf8(encoded).expect("JSON is UTF-8");
         let total = text.chars().count();
@@ -152,44 +144,30 @@ impl PageBuilder {
             return Err(PageError::InvalidPosition);
         }
         let boundaries = char_boundaries(&text);
-        let make = |until: usize| ReadItem {
-            source: self.framing.source(),
-            kind: ItemKind::Fragment {
-                text: text[boundaries[from]..boundaries[until]].into(),
-                position,
-                until: until as u64,
-                total: total as u64,
+        let (fragment, lo) = self.largest_fragment(
+            from + 1,
+            total,
+            &text[boundaries[from]..boundaries[from + 1]],
+            |until| ReadItem {
+                source: self.framing.source(),
+                kind: ItemKind::Fragment {
+                    text: text[boundaries[from]..boundaries[until]].into(),
+                    position,
+                    until: until as u64,
+                    total: total as u64,
+                },
             },
-        };
-        let minimum = payload_cost(&text[boundaries[from]..boundaries[from + 1]])?;
-        let token_limit = self.budget.tokens.get().max(minimum);
-        let fits = |candidate: &ReadItem| -> Result<bool, PageError> {
-            let bytes = crate::encode::json_bytes(candidate).map_err(serialization)?;
-            let ItemKind::Fragment { text, .. } = &candidate.kind else {
-                unreachable!("fragment candidate")
-            };
-            Ok(self.bytes + bytes.len() <= self.budget.bytes.get()
-                && payload_cost(text)? <= token_limit)
-        };
-        if !fits(&make(from + 1))? {
-            return Err(PageError::MetadataTooLarge);
-        }
-        let lo = largest_fitting(from + 1, total, |until| fits(&make(until)))?;
-        let fragment = make(lo);
-        let bytes = crate::encode::json_bytes(&fragment).map_err(serialization)?;
-        self.bytes += bytes.len();
-        self.tokens += item_cost(&fragment, &bytes);
-        self.boundaries.push(position);
-        self.items.push(fragment);
+        )?;
+        self.accept_fragment(fragment, position)?;
         self.start = None;
         if lo < total {
             self.stop(ItemPlace {
                 character: lo as u64,
                 ..position
             });
-            Ok(Push::Full)
+            Ok(PagerPush::Full)
         } else {
-            Ok(Push::Accepted)
+            Ok(PagerPush::Accepted)
         }
     }
     fn push_before(
@@ -197,7 +175,7 @@ impl PageBuilder {
         selection: SelectionLocator,
         ordinal: u64,
         item: ReadItem,
-    ) -> Result<Push, PageError> {
+    ) -> Result<PagerPush, PageError> {
         if self.previous_input.is_some_and(|last| {
             backward_order(selection, ordinal) >= backward_order(last.0, last.1)
         }) {
@@ -208,8 +186,7 @@ impl PageBuilder {
         }) {
             return Err(PageError::InvalidPosition);
         }
-        let encoded = crate::encode::json_bytes(&item).map_err(serialization)?;
-        let item_hash = BlobHash::of(&encoded);
+        let (encoded, item_hash) = encode_item(&item)?;
         if self
             .start
             .is_some_and(|page_start| page_start.item_hash != item_hash)
@@ -229,7 +206,7 @@ impl PageBuilder {
         self.start = None;
         self.previous_input = Some((selection, ordinal));
         if until == 0 {
-            return Ok(Push::Accepted);
+            return Ok(PagerPush::Accepted);
         }
         let position = ItemPlace {
             selection,
@@ -238,65 +215,93 @@ impl PageBuilder {
             item_hash,
         };
         let cost = item_cost(&item, &encoded);
-        if until == total
-            && self.items.len() < self.budget.items.get()
-            && self.bytes + encoded.len() <= self.budget.bytes.get()
-            && self.tokens.saturating_add(cost) <= self.budget.tokens.get()
-        {
-            self.bytes += encoded.len();
-            self.tokens += cost;
-            self.items.push(item);
-            self.boundaries.push(position);
-            return Ok(Push::Accepted);
+        if until == total && self.fits_whole(&encoded, cost) {
+            self.accept(item, encoded.len(), cost, position);
+            return Ok(PagerPush::Accepted);
         }
         if !self.items.is_empty() {
             self.stop(*self.first_position().expect("accepted item boundary"));
-            return Ok(Push::Full);
+            return Ok(PagerPush::Full);
         }
         let text = String::from_utf8(encoded).expect("JSON is UTF-8");
         let boundaries = char_boundaries(&text);
-        let make = |keep: usize| ReadItem {
-            source: self.framing.source(),
-            kind: ItemKind::Fragment {
-                text: text[boundaries[until - keep]..boundaries[until]].into(),
-                position: ItemPlace {
-                    character: (until - keep) as u64,
-                    ..position
+        let (fragment, lo) = self.largest_fragment(
+            1,
+            until,
+            &text[boundaries[until - 1]..boundaries[until]],
+            |keep| ReadItem {
+                source: self.framing.source(),
+                kind: ItemKind::Fragment {
+                    text: text[boundaries[until - keep]..boundaries[until]].into(),
+                    position: ItemPlace {
+                        character: (until - keep) as u64,
+                        ..position
+                    },
+                    until: until as u64,
+                    total: total as u64,
                 },
-                until: until as u64,
-                total: total as u64,
             },
+        )?;
+        let lower = ItemPlace {
+            character: (until - lo) as u64,
+            ..position
         };
-        let minimum = payload_cost(&text[boundaries[until - 1]..boundaries[until]])?;
-        let token_limit = self.budget.tokens.get().max(minimum);
-        let fits = |candidate: &ReadItem| -> Result<bool, PageError> {
-            let bytes = crate::encode::json_bytes(candidate).map_err(serialization)?;
+        self.accept_fragment(fragment, lower)?;
+        if lo < until {
+            self.stop(lower);
+            Ok(PagerPush::Full)
+        } else {
+            Ok(PagerPush::Accepted)
+        }
+    }
+    /// Whether a whole item of this encoding and token cost still fits.
+    fn fits_whole(&self, encoded: &[u8], cost: u64) -> bool {
+        self.items.len() < self.budget.items.get()
+            && self.bytes + encoded.len() <= self.budget.bytes.get()
+            && self.tokens.saturating_add(cost) <= self.budget.tokens.get()
+    }
+    fn accept(&mut self, item: ReadItem, bytes: usize, cost: u64, boundary: ItemPlace) {
+        self.bytes += bytes;
+        self.tokens += cost;
+        self.boundaries.push(boundary);
+        self.items.push(item);
+    }
+    fn accept_fragment(
+        &mut self,
+        fragment: ReadItem,
+        boundary: ItemPlace,
+    ) -> Result<(), PageError> {
+        let bytes = crate::encode::json_bytes(&fragment).map_err(serialization)?;
+        let cost = item_cost(&fragment, &bytes);
+        self.accept(fragment, bytes.len(), cost, boundary);
+        Ok(())
+    }
+    /// The largest fragment `make(size)`, `size` in `smallest..=largest`, that
+    /// fits the page's remaining bytes and tokens, with that size. The
+    /// smallest fragment's text (`minimum`) may always cost its tokens, so a
+    /// one-token budget still advances.
+    fn largest_fragment(
+        &self,
+        smallest: usize,
+        largest: usize,
+        minimum: &str,
+        make: impl Fn(usize) -> ReadItem,
+    ) -> Result<(ReadItem, usize), PageError> {
+        let token_limit = self.budget.tokens.get().max(payload_cost(minimum)?);
+        let fits = |size: usize| -> Result<bool, PageError> {
+            let candidate = make(size);
+            let bytes = crate::encode::json_bytes(&candidate).map_err(serialization)?;
             let ItemKind::Fragment { text, .. } = &candidate.kind else {
                 unreachable!("fragment candidate")
             };
             Ok(self.bytes + bytes.len() <= self.budget.bytes.get()
                 && payload_cost(text)? <= token_limit)
         };
-        if !fits(&make(1))? {
+        if !fits(smallest)? {
             return Err(PageError::MetadataTooLarge);
         }
-        let lo = largest_fitting(1, until, |keep| fits(&make(keep)))?;
-        let fragment = make(lo);
-        let bytes = crate::encode::json_bytes(&fragment).map_err(serialization)?;
-        self.bytes += bytes.len();
-        self.tokens += item_cost(&fragment, &bytes);
-        let lower = ItemPlace {
-            character: (until - lo) as u64,
-            ..position
-        };
-        self.items.push(fragment);
-        self.boundaries.push(lower);
-        if lo < until {
-            self.stop(lower);
-            Ok(Push::Full)
-        } else {
-            Ok(Push::Accepted)
-        }
+        let size = largest_fitting(smallest, largest, &fits)?;
+        Ok((make(size), size))
     }
     fn ordered_items(&self) -> Vec<ReadItem> {
         let mut items = self.items.clone();
@@ -422,34 +427,9 @@ impl PageBuilder {
     fn stop(&mut self, position: ItemPlace) {
         self.next = Some(position);
     }
+    /// Where the next page resumes, once the page is full.
     pub fn position(&self) -> Option<&ItemPlace> {
         self.next.as_ref()
-    }
-    /// Static footers must already have their encoded space reserved. Dynamic
-    /// product follow-ups use finish_with so any trim regenerates the cursor.
-    pub fn finish(self, mut footer: ReadFooter) -> Result<ReadDocument, PageError> {
-        if self.start.is_some() {
-            return Err(PageError::InvalidPosition);
-        }
-        footer.shown = self.items.len() as u64;
-        footer.estimator = Some(TOKEN_ESTIMATOR.into());
-        let mut items = self.items;
-        if self.before.is_some() {
-            items.reverse();
-        }
-        let document = ReadDocument {
-            header: self.header,
-            items,
-            footer,
-        };
-        if crate::encode::json_bytes(&document)
-            .map_err(serialization)?
-            .len()
-            > self.budget.bytes.get()
-        {
-            return Err(PageError::MetadataTooLarge);
-        }
-        Ok(document)
     }
 }
 /// Where an input of a backward page comes in its input order: rows count
@@ -472,6 +452,13 @@ fn item_cost(item: &ReadItem, encoded: &[u8]) -> u64 {
     } else {
         estimate_tokens(std::str::from_utf8(encoded).expect("JSON is UTF-8")) as u64
     }
+}
+
+/// An item's JSON encoding and the hash a position checks it against.
+fn encode_item(item: &ReadItem) -> Result<(Vec<u8>, BlobHash), PageError> {
+    let encoded = crate::encode::json_bytes(item).map_err(serialization)?;
+    let hash = BlobHash::of(&encoded);
+    Ok((encoded, hash))
 }
 
 /// The token estimate of a fragment's text as it is encoded in the page.

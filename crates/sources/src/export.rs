@@ -1,7 +1,7 @@
 //! Export records and conversation scan state, with a Serde reader that splits
 //! JSON arrays into records.
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 1;
 
 parser_modules! {
     mod objects;
@@ -111,10 +111,10 @@ pub struct ScanStats {
     pub peak_element_bytes: usize,
 }
 
-pub use keyed::scan_map;
-pub use nested::{scan_array_or_nested, scan_nested, scan_nested_unique};
+pub(crate) use keyed::scan_map;
+pub(crate) use nested::{scan_array_or_nested, scan_nested, scan_nested_unique};
 pub(crate) use objects::{FieldShape, scan_objects};
-pub use path::scan_path;
+pub(crate) use path::scan_path;
 pub use state::MemoryState;
 
 /// Calls `item` once per complete element. Only the current raw element is
@@ -166,7 +166,7 @@ pub(crate) fn peek_first_byte<R: std::io::BufRead + ?Sized>(
 
 /// Single-conversation exports use the same item pipeline as an export array.
 /// The array path buffers one conversation, and the object path is one conversation.
-pub fn scan_array_or_object(
+pub(crate) fn scan_array_or_object(
     reader: &mut dyn Input,
     mut item: impl FnMut(Range<u64>, &RawValue) -> Result<(), String>,
 ) -> Result<ScanStats, ScanError> {
@@ -333,7 +333,7 @@ impl<'de, F: FnMut(Range<u64>, &RawValue) -> Result<(), String>> DeserializeSeed
 
 /// Numeric export times sort in total-float order; unknowns follow
 /// known values. Formats with integer or compound keys supply their own bytes.
-pub fn number_order(value: Option<f64>) -> Vec<u8> {
+pub(crate) fn number_order(value: Option<f64>) -> Vec<u8> {
     let Some(value) = value else {
         return vec![1];
     };
@@ -428,7 +428,7 @@ pub trait ExportParser: Send {
         &mut self,
         _length: u64,
         _first: Option<&[u8]>,
-    ) -> Result<Option<crate::parse::Step>, String> {
+    ) -> Result<Option<crate::parse::ParseStep>, String> {
         Ok(None)
     }
     /// File order unless the format defines another ordering.
@@ -455,12 +455,8 @@ pub trait ExportParser: Send {
 /// stored separately so chronological records can interleave conversations.
 pub trait ExportState {
     /// Look up metadata accepted by the scan or remembered during reading.
-    fn metadata(&mut self, _key: &str) -> Result<Option<Vec<u8>>, String> {
-        Err("this export state cannot read metadata".into())
-    }
-    fn remember_metadata(&mut self, _key: &str, _data: &[u8]) -> Result<(), String> {
-        Err("this export state cannot keep metadata".into())
-    }
+    fn metadata(&mut self, key: &str) -> Result<Option<Vec<u8>>, String>;
+    fn remember_metadata(&mut self, key: &str, data: &[u8]) -> Result<(), String>;
     fn claim_native_id(
         &mut self,
         native: &str,
@@ -482,7 +478,7 @@ pub fn parse_item(
     bytes: &[u8],
     range: Range<u64>,
     first_sessions: &mut dyn ExportState,
-) -> Result<crate::parse::Step, String> {
+) -> Result<crate::parse::ParseStep, String> {
     let mut output = crate::parse::Output::default();
     let mut records = crate::Records::default();
     parser.item(
@@ -516,7 +512,7 @@ pub fn parse_item(
     for event in &mut output.events {
         event.range.get_or_insert((range.start, range.end));
     }
-    Ok(crate::parse::Step {
+    Ok(crate::parse::ParseStep {
         output,
         counts: records.finish().map_err(|e| e.to_string())?,
         start: range.start,
@@ -604,13 +600,13 @@ fn first_repeated_key(bytes: &[u8]) -> Option<String> {
 
 /// One export element the parser could not read: counted as unreadable,
 /// with no rows, over that element's byte range.
-pub fn unreadable_item(error: String, range: Range<u64>) -> crate::parse::Step {
+pub fn unreadable_item(error: String, range: Range<u64>) -> crate::parse::ParseStep {
     let mut records = crate::Records::default();
     records.record(
         "export item",
         &polylogue_model::RecordOutcome::unreadable(error),
     );
-    crate::parse::Step {
+    crate::parse::ParseStep {
         output: Default::default(),
         counts: records.finish().expect("unreadable item counted"),
         start: range.start,
@@ -621,13 +617,13 @@ pub fn unreadable_item(error: String, range: Range<u64>) -> crate::parse::Step {
 
 /// The whole export is refused as malformed JSON: counted as one unreadable
 /// record over `length` bytes, with no rows.
-pub fn refused(error: String, length: u64) -> crate::parse::Step {
+pub fn refused(error: String, length: u64) -> crate::parse::ParseStep {
     let mut records = crate::Records::default();
     records.record(
         "export",
         &polylogue_model::RecordOutcome::unreadable(format!("malformed JSON: {error}")),
     );
-    crate::parse::Step {
+    crate::parse::ParseStep {
         output: Default::default(),
         counts: records.finish().expect("refusal counted"),
         start: 0,

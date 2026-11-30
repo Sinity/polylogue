@@ -1,21 +1,21 @@
-//! Immutable questions and the bindings of their executions.
+//! Immutable queries and the bindings of their executions.
 
 use crate::bundle::{
-    TextCoverage, TextFragmentError, TextSourceVersion, TextSpanOrigin,
+    TextFragmentError, TextFragmentRange, TextSourceVersion, TextSpanOrigin,
     fragments::seek::SourceSpanSeek,
 };
-use crate::{ChangePosition, Timestamp, authorship::Authorship};
+use crate::{ReadPosition, Timestamp, authorship::Authorship};
 use query_language::{
     ast::Query,
     catalog::{OutputSchema, OutputSource},
     cursor::CursorContext,
-    identity::QuestionId,
+    identity::QueryId,
     time::ClockWire,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Semantic source declaration captured with a question.
+/// Semantic source declaration captured with a query.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SourceOutput {
@@ -35,39 +35,21 @@ impl SourceOutput {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QueryObject {
-    pub id: QuestionId,
+    pub id: QueryId,
     pub normal_form: serde_json::Value,
     pub parameters: BTreeMap<String, String>,
     pub query: Query,
     pub source_outputs: Vec<SourceOutput>,
     pub definitions: Vec<SavedQueryDefinition>,
-    pub dependencies: Vec<QuestionId>,
+    pub dependencies: Vec<QueryId>,
     pub edges: Vec<QueryEdge>,
-}
-
-impl QueryObject {
-    /// The kept results the object reads: those named by its own source
-    /// outputs and by each dependency definition's.
-    pub fn result_references(&self) -> impl Iterator<Item = &str> {
-        self.source_outputs
-            .iter()
-            .chain(
-                self.definitions
-                    .iter()
-                    .flat_map(|node| &node.source_outputs),
-            )
-            .filter_map(|output| match &output.source {
-                OutputSource::Result { reference, .. } => Some(reference.as_str()),
-                _ => None,
-            })
-    }
 }
 
 /// The complete semantic body of a dependency, addressed by its own hash.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SavedQueryDefinition {
-    pub query_id: QuestionId,
+    pub query_id: QueryId,
     pub normal_form: serde_json::Value,
     pub parameters: BTreeMap<String, String>,
     pub query: Query,
@@ -81,7 +63,7 @@ pub struct FrozenDefinition {
     pub name: String,
     pub root: String,
     pub revision: String,
-    pub query_id: QuestionId,
+    pub query_id: QueryId,
     pub ast: Query,
 }
 
@@ -115,7 +97,7 @@ pub struct QueryExecutionOptions {
 /// Rebinding uses these captured inputs, never current names or the wall clock.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ReplayBinding {
+pub struct RerunBinding {
     pub bound_ast: Query,
     pub source_outputs: Vec<SourceOutput>,
     pub definitions: Vec<FrozenDefinition>,
@@ -124,12 +106,12 @@ pub struct ReplayBinding {
     pub original_text: String,
 }
 
-impl PartialEq for ReplayBinding {
+impl PartialEq for RerunBinding {
     fn eq(&self, other: &Self) -> bool {
         self.bound_ast == other.bound_ast
             && self.source_outputs == other.source_outputs
             && self.definitions == other.definitions
-            && self.context.question == other.context.question
+            && self.context.query == other.context.query
             && self.context.clock == other.context.clock
             && self.context.resolved_times == other.context.resolved_times
             && self.context.random_seed == other.context.random_seed
@@ -144,7 +126,7 @@ impl PartialEq for ReplayBinding {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionBinding {
-    pub replay: ReplayBinding,
+    pub replay: RerunBinding,
     pub query_options: QueryExecutionOptions,
     pub presentation: ExecutionPresentation,
     /// Original trusted envelope without credentials; provenance grants no authority.
@@ -168,7 +150,7 @@ pub enum ExecutionPresentation {
     },
 }
 
-/// An exact object read has no semantic query or invented question identity.
+/// An exact object read has no semantic query or invented query identity.
 /// Serialized fields record inputs; only a current pinned Reader derives them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -239,8 +221,9 @@ impl ReadSpanBinding {
     }
 }
 
-/// Resolver-produced coordinates kept in acknowledged Run custody. Source
-/// identity is retained metadata, never a claim that all source text was read.
+/// Span coordinates the resolver produced, stored with the run that read
+/// them. The source identity is metadata, never a claim that all source
+/// text was read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NormalizedReadSpan {
@@ -263,8 +246,8 @@ impl NormalizedReadSpan {
         Ok(value)
     }
     /// Global UTF-8 bounds only. The unavailable remainder stays unknown.
-    pub fn coverage(&self) -> TextCoverage {
-        TextCoverage {
+    pub fn coverage(&self) -> TextFragmentRange {
+        TextFragmentRange {
             start: self.origin.start,
             end: self.origin.end,
             total_bytes: None,
@@ -327,9 +310,9 @@ run_outcomes! {
 #[serde(deny_unknown_fields)]
 pub struct QueryRun {
     pub id: crate::RunId,
-    pub query_id: Option<QuestionId>,
+    pub query_id: Option<QueryId>,
     pub at: Timestamp,
-    pub read_position: ChangePosition,
+    pub read_position: ReadPosition,
     pub machine: String,
     pub authorship: Authorship,
     pub binding: RunBinding,
@@ -465,18 +448,18 @@ fn metadata_hash(tag: &str, value: &impl Serialize) -> Result<crate::BlobHash, s
         .map_err(serde::ser::Error::custom)
 }
 
-/// Composition is recorded in semantic question coordinates, not mutable names.
+/// Composition is recorded in semantic query coordinates, not mutable names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "how", rename_all = "snake_case", deny_unknown_fields)]
 pub enum QueryEdge {
-    Saved { query: QuestionId },
+    Saved { query: QueryId },
     Result { result: String },
-    Combine { query: QuestionId },
-    In { query: QuestionId },
+    Combine { query: QueryId },
+    In { query: QueryId },
 }
 
 stored_names! {
-    /// How a question uses what an edge names: the `how` of a [`QueryEdge`].
+    /// How a query uses what an edge names: the `how` of a [`QueryEdge`].
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum QueryEdgeKind {
         Saved => "saved",

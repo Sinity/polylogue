@@ -1,7 +1,8 @@
 //! The AI Studio collector: reads the prompts AI Studio
 //! saves in the operator's Drive and writes them into the spool the
-//! `ai-studio` origin watches. It runs only with the archive's explicitly
-//! authorized `drive-token.json`, in Google's authorized-user format.
+//! `ai-studio` origin watches. It runs only with the explicitly authorized
+//! `drive/token.json` in Polylogue's state directory, in Google's
+//! authorized-user format.
 //!
 //! The first sync takes a start page token from Drive's changes feed and
 //! lists the prompts folder once; every later sync reads the changes since
@@ -22,14 +23,16 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// One credential location shared by authorization and collection.
-pub fn token_path(archive: &Path) -> PathBuf {
-    archive.join("drive-token.json")
+/// One credential location shared by authorization and collection, in
+/// Polylogue's state directory `state` (`$XDG_STATE_HOME/polylogue`), beside
+/// the Drive listing and spool.
+pub fn token_path(state: &Path) -> PathBuf {
+    state.join("drive").join("token.json")
 }
-/// No archive credential has been published. Present but unreadable or invalid
+/// No credential has been published. Present but unreadable or invalid
 /// credentials still reach the collector and report their actual error.
-pub fn needs_authorization(archive: &Path) -> bool {
-    std::fs::symlink_metadata(token_path(archive))
+pub fn needs_authorization(state: &Path) -> bool {
+    std::fs::symlink_metadata(token_path(state))
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 pub const SCOPE: &str = "https://www.googleapis.com/auth/drive.readonly";
@@ -420,7 +423,7 @@ impl Drive {
             )?;
             let revision = self.keep_revision(
                 id,
-                Some(Accepted {
+                Some(DriveRevision {
                     revision: next.id.clone(),
                     modified: Some(next.modified.clone()),
                 }),
@@ -496,49 +499,23 @@ impl Drive {
             Err(error) => return Err(error.into()),
         };
         let invalid = |error: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
-        match serde_json::from_slice::<RevisionState>(&bytes)
-            .map_err(|e| invalid(&e.to_string()))?
-        {
-            RevisionState::Accepted {
-                version: 1,
-                accepted,
-                modified,
-                change_token,
-                folder,
-            } => Ok(Cursor {
-                accepted,
-                modified,
-                change_token,
-                folder,
-            }),
-            RevisionState::Accepted { .. } => {
-                Err(invalid("unsupported Drive revision state version").into())
-            }
-            RevisionState::Downloaded(downloaded) => {
-                // The Python Polylogue cursor acknowledged downloads, not storage.
-                // Keep its last body before assigning the new meaning.
-                for (id, _) in downloaded {
-                    match std::fs::read(self.prompt_path(&id)?) {
-                        Ok(bytes) => {
-                            // Its cursor and body were separate writes, so their
-                            // revision pairing cannot be assumed after a crash.
-                            self.keep_revision(&id, None, &bytes)?;
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-                let cursor = Cursor::default();
-                self.save_state(&cursor)?;
-                Ok(cursor)
-            }
+        let state =
+            serde_json::from_slice::<RevisionState>(&bytes).map_err(|e| invalid(&e.to_string()))?;
+        if state.version != 1 {
+            return Err(invalid("unsupported Drive revision state version").into());
         }
+        Ok(Cursor {
+            accepted: state.accepted,
+            modified: state.modified,
+            change_token: state.change_token,
+            folder: state.folder,
+        })
     }
 
     fn keep_revision(
         &self,
         id: &str,
-        revision: Option<Accepted>,
+        revision: Option<DriveRevision>,
         bytes: &[u8],
     ) -> Result<PendingRevision, DriveError> {
         self.prompt_path(id)?;
@@ -546,7 +523,7 @@ impl Drive {
         std::fs::create_dir_all(&directory)?;
         std::fs::File::open(&self.spool)?.sync_all()?;
         let name = match &revision {
-            Some(Accepted {
+            Some(DriveRevision {
                 revision,
                 modified: Some(modified),
             }) => format!(
@@ -555,7 +532,7 @@ impl Drive {
                 polylogue_model::hex(revision.as_bytes()),
                 polylogue_model::hex(modified.as_bytes())
             ),
-            Some(Accepted {
+            Some(DriveRevision {
                 revision,
                 modified: None,
             }) => format!(
@@ -610,7 +587,7 @@ impl Drive {
                 let mut parts = stem.split('-');
                 let file = decode(parts.next()?)?;
                 let revision = match (parts.next(), parts.next()) {
-                    (Some(revision), modified) => Some(Accepted {
+                    (Some(revision), modified) => Some(DriveRevision {
                         revision: decode(revision)?,
                         modified: match modified {
                             Some(modified) => Some(decode(modified)?),
@@ -707,7 +684,7 @@ impl Drive {
     }
 
     fn save_state(&self, state: &Cursor) -> Result<(), DriveError> {
-        let bytes = serde_json::to_vec_pretty(&RevisionState::Accepted {
+        let bytes = serde_json::to_vec_pretty(&RevisionState {
             version: 1,
             accepted: state.accepted.clone(),
             modified: state.modified.clone(),
@@ -719,24 +696,21 @@ impl Drive {
     }
 }
 
+/// The collector's saved cursor (`.revisions.json`).
 #[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum RevisionState {
-    Accepted {
-        version: u32,
-        accepted: BTreeMap<String, String>,
-        /// The accepted revision's Drive `modifiedTime`, per prompt, when
-        /// known: it places the cursor once Drive prunes that revision.
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        modified: BTreeMap<String, String>,
-        /// The changes-feed page token the next sync reads from.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        change_token: Option<String>,
-        /// The prompts folder's Drive ID.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        folder: Option<String>,
-    },
-    Downloaded(BTreeMap<String, String>),
+struct RevisionState {
+    version: u32,
+    accepted: BTreeMap<String, String>,
+    /// The accepted revision's Drive `modifiedTime`, per prompt, when
+    /// known: it places the cursor once Drive prunes that revision.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    modified: BTreeMap<String, String>,
+    /// The changes-feed page token the next sync reads from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    change_token: Option<String>,
+    /// The prompts folder's Drive ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder: Option<String>,
 }
 
 /// The last revision the archive accepted for each prompt, and where the
@@ -754,7 +728,7 @@ impl Cursor {
         self.accepted.get(file).map(String::as_str)
     }
 
-    fn accept(&mut self, file: String, accepted: Accepted) {
+    fn accept(&mut self, file: String, accepted: DriveRevision) {
         match accepted.modified {
             Some(modified) => self.modified.insert(file.clone(), modified),
             None => self.modified.remove(&file),
@@ -788,14 +762,14 @@ impl Cursor {
 
 /// A Drive revision of one prompt and its `modifiedTime`, when known.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Accepted {
+struct DriveRevision {
     revision: String,
     modified: Option<String>,
 }
 
 struct PendingRevision {
     file: String,
-    revision: Option<Accepted>,
+    revision: Option<DriveRevision>,
     body: PathBuf,
 }
 
@@ -823,35 +797,34 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), DriveError> {
     if std::fs::read(path).is_ok_and(|old| old == bytes) {
         return Ok(());
     }
-    Ok(polylogue_model::atomic_write::write_atomic(
-        path, bytes, None,
-    )?)
+    Ok(crate::atomic_write::write_atomic(path, bytes, None)?)
 }
 
 /// The origin's collector: Google's Drive, the token the operator
-/// explicitly authorized in its archive, and the origin's spool.
+/// explicitly authorized, and the origin's spool.
 pub const COLLECTOR: crate::origin::Collector = crate::origin::Collector {
     background: false,
     advance: Some(|paths, accepted| {
-        if !token_path(paths.archive).is_file() {
+        let state = paths.state;
+        if !token_path(state).is_file() {
             return Ok(());
         }
         Drive {
             endpoints: Endpoints::default(),
-            token_path: token_path(paths.archive),
+            token_path: token_path(state),
             spool: paths.spool.to_path_buf(),
         }
         .advance(accepted)
         .map_err(|e| e.to_string())
     }),
-    setting: None,
     sync: |paths, _stop| {
-        if needs_authorization(paths.archive) {
+        let state = paths.state;
+        if needs_authorization(state) {
             return Vec::new();
         }
         Drive {
             endpoints: Endpoints::default(),
-            token_path: token_path(paths.archive),
+            token_path: token_path(state),
             spool: paths.spool.to_path_buf(),
         }
         .sync()

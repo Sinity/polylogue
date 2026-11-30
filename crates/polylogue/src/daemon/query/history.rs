@@ -1,11 +1,11 @@
 //! Archive identity and acknowledged completion for an executed query.
-use super::{Ask, Failure, Options, Program};
-use crate::daemon::{handler::Call, service};
+use super::{Failure, Options, Program, QueryRequest};
+use crate::daemon::handler::Call;
 use polylogue_model::{
-    ChangePosition, RunId,
+    ReadPosition, RunId,
     query_objects::{ExecutionBinding, ExecutionPresentation, QueryObject, QueryRun, RunBinding},
 };
-use polylogue_reading::execution::{self, Completed};
+use polylogue_reading::execution::{self, InvocationResult};
 use query_language::cursor::{AuthenticatedCursor, CursorContext};
 
 pub(in crate::daemon) struct RecordedQuery<'a> {
@@ -28,10 +28,10 @@ impl StartedQuery<'_> {
 
     pub(in crate::daemon) fn finish<T>(
         self,
-        result: Result<Completed<T>, Failure>,
-    ) -> Result<Completed<T>, Failure> {
+        result: Result<InvocationResult<T>, Failure>,
+    ) -> Result<InvocationResult<T>, Failure> {
         execution::finish(
-            service::writer(self.daemon)?,
+            &self.daemon.writes,
             &self.run,
             self.hash,
             || self.daemon.config.requests.now(),
@@ -44,12 +44,12 @@ impl StartedQuery<'_> {
 impl<'a> RecordedQuery<'a> {
     pub(super) fn new(
         call: &Call<'a>,
-        ask: &Ask<'_>,
+        ask: &QueryRequest<'_>,
         options: &Options,
         plan: &polylogue_query::plan::Plan,
         program: &Program,
         context: &CursorContext,
-        read_position: ChangePosition,
+        read_position: ReadPosition,
     ) -> Result<Self, Failure> {
         let query_options = polylogue_store::query::execute::options_snapshot(
             options,
@@ -81,10 +81,10 @@ impl<'a> RecordedQuery<'a> {
 
     pub(in crate::daemon) fn from_binding(
         call: &Call<'a>,
-        ask: &Ask<'_>,
+        ask: &QueryRequest<'_>,
         object: QueryObject,
         binding: ExecutionBinding,
-        read_position: ChangePosition,
+        read_position: ReadPosition,
     ) -> Self {
         let run = QueryRun {
             id: polylogue_reading::operation::new_run_id(),
@@ -111,7 +111,7 @@ impl<'a> RecordedQuery<'a> {
 
     pub(in crate::daemon) fn record<T>(
         self,
-        execute: impl FnOnce() -> Result<Completed<T>, Failure>,
+        execute: impl FnOnce() -> Result<InvocationResult<T>, Failure>,
     ) -> Result<T, Failure> {
         self.start()?
             .finish(execute())
@@ -119,7 +119,7 @@ impl<'a> RecordedQuery<'a> {
     }
 
     pub(super) fn start(self) -> Result<StartedQuery<'a>, Failure> {
-        let writer = service::writer(self.daemon)?;
+        let writer = &self.daemon.writes;
         let context = self.context;
         let hash = self.run.binding_hash().map_err(Failure::internal)?;
         context.check_parent_lifetime()?;
@@ -139,10 +139,10 @@ impl<'a> RecordedQuery<'a> {
 
 /// Resolve a sealed continuation against its original execution, before looking
 /// up any current saved name. The caller's current read authority remains checked.
-pub(super) fn replay(
+pub(super) fn rerun(
     reader: &polylogue_store::Reader<'_>,
     cursor: &AuthenticatedCursor,
-    ask: &Ask<'_>,
+    ask: &QueryRequest<'_>,
     current_options: &Options,
 ) -> Result<(polylogue_query::plan::Plan, Options, Option<u64>), Failure> {
     let id = cursor
@@ -157,13 +157,13 @@ pub(super) fn replay(
     let outcome = reader
         .query_run_outcome(&run.id)?
         .ok_or_else(|| Failure::stale_cursor("the original query run has no recorded outcome"))?;
-    let (plan, options) = replay_inputs(&run, ask, current_options)?;
+    let (plan, options) = rerun_inputs(&run, ask, current_options)?;
     Ok((plan, options, outcome.count))
 }
 
-pub(super) fn replay_inputs(
+pub(super) fn rerun_inputs(
     run: &QueryRun,
-    ask: &Ask<'_>,
+    ask: &QueryRequest<'_>,
     current_options: &Options,
 ) -> Result<(polylogue_query::plan::Plan, Options), Failure> {
     let binding = run
@@ -203,7 +203,7 @@ pub(super) fn replay_inputs(
         .provider_catalog
         .clone_from(&current_options.provider_catalog);
     Ok((
-        polylogue_query::plan::replay_binding(&binding.replay)?,
+        polylogue_query::plan::rerun_binding(&binding.replay)?,
         options,
     ))
 }

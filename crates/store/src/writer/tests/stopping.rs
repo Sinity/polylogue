@@ -1,7 +1,7 @@
 use super::*;
 
 /// A rebuild can spend minutes applying a single reading. Stopping may discard
-/// that uncommitted reading, while its source and previous reading stay usable.
+/// that uncommitted reading, while its source and previous parse stay usable.
 #[cfg(feature = "faults")]
 #[test]
 fn stopping_stored_byte_replay_rolls_back_the_index() {
@@ -72,7 +72,7 @@ fn stopping_stored_byte_replay_rolls_back_the_index() {
         };
         let sender = w.writer.sender();
         let stop = w.archive.stop().clone();
-        crate::fault::arm("write.replay_rows", "", crate::fault::Action::Hold, 0, 1);
+        crate::fault::arm("write.catch_up_rows", "", crate::fault::Action::Hold, 0, 1);
         let (done, finished) = sync_channel(1);
         let worker = std::thread::spawn(move || {
             let stopped = match mode {
@@ -80,7 +80,10 @@ fn stopping_stored_byte_replay_rolls_back_the_index() {
                     sender.send(b).unwrap();
                     {
                         let (reply, report) = sync_channel(1);
-                        sender.0.send(Msg::Flush(reply, None)).unwrap();
+                        sender
+                            .0
+                            .send(IndexWriterMessage::Flush(reply, None))
+                            .unwrap();
                         {
                             let report = report.recv().unwrap().unwrap();
                             report.batches == 0 && report.errors.is_empty()
@@ -94,10 +97,10 @@ fn stopping_stored_byte_replay_rolls_back_the_index() {
                     .all(|result| matches!(result, Err(StoreError::Stopped))),
                 _ => {
                     let mut b = b;
-                    let mut reading = Replacement::new().unwrap();
-                    reading.push(&mut b.parse[0]).unwrap();
+                    let mut replacement = Replacement::new().unwrap();
+                    replacement.push(&mut b.parse[0]).unwrap();
                     matches!(
-                        sender.replace_chain(b.input, 1, b.length, reading),
+                        sender.replace_chain(b.input, 1, b.length, replacement),
                         Err(StoreError::Stopped)
                     )
                 }
@@ -128,7 +131,7 @@ fn stopping_stored_byte_replay_rolls_back_the_index() {
                 r.conn()
                     .unwrap()
                     .query_row(
-                        "SELECT size FROM a.blob WHERE hash=?1",
+                        "SELECT length FROM inputs.blob WHERE hash=?1",
                         [blob.hash.0.as_slice()],
                         |row| row.get::<_, i64>(0),
                     )
@@ -145,12 +148,12 @@ fn stopping_stored_byte_replay_rolls_back_the_index() {
             ["committed body"]
         );
         assert_eq!(
-            r.query("SELECT used+skipped+unreadable AS records,parsed_to AS parsed_upto,CASE WHEN state='failed' AND failure_kind='refused' THEN 'refused' WHEN state='failed' THEN 'failed' WHEN waiting>0 THEN 'waiting' ELSE 'done' END AS status FROM parse_state", &[])
+            r.query("SELECT used+skipped+unreadable AS records,parsed_length AS parsed_upto,CASE WHEN state='failed' AND failure_kind='refused' THEN 'refused' WHEN state='failed' THEN 'failed' WHEN waiting>0 THEN 'waiting' ELSE 'done' END AS status FROM parse_state", &[])
                 .unwrap(),
             vec![serde_json::json!({"records":1,"parsed_upto":100,"status":"done"})]
         );
         assert_eq!(
-            r.query("SELECT length FROM a.revision", &[]).unwrap(),
+            r.query("SELECT length FROM inputs.revision", &[]).unwrap(),
             vec![serde_json::json!({"length":100})]
         );
         drop(r);
@@ -204,7 +207,7 @@ fn stopping_still_commits_an_explicit_parse_failure() {
     let reads = ReadPool::open(&w.archive.reopened()).unwrap();
     let r = reads.reader().unwrap();
     assert_eq!(
-        r.query("SELECT CASE WHEN state='failed' AND failure_kind='refused' THEN 'refused' WHEN state='failed' THEN 'failed' WHEN waiting>0 THEN 'waiting' ELSE 'done' END AS status,failure_detail AS reason,parsed_to AS parsed_upto FROM parse_state", &[])
+        r.query("SELECT CASE WHEN state='failed' AND failure_kind='refused' THEN 'refused' WHEN state='failed' THEN 'failed' WHEN waiting>0 THEN 'waiting' ELSE 'done' END AS status,failure_detail AS reason,parsed_length AS parsed_upto FROM parse_state", &[])
             .unwrap(),
         vec![
             serde_json::json!({"status":"refused","reason":"declared source is invalid","parsed_upto":0})
@@ -285,7 +288,7 @@ fn a_diagnosed_member_does_not_keep_other_replays_running_during_stop() {
                 .unwrap();
             Some(release)
         };
-        crate::fault::arm("write.replay_rows", "", crate::fault::Action::Hold, 0, 1);
+        crate::fault::arm("write.catch_up_rows", "", crate::fault::Action::Hold, 0, 1);
         let sender = w.writer.sender();
         let (done, finished) = sync_channel(1);
         let worker = std::thread::spawn(move || {
@@ -308,7 +311,10 @@ fn a_diagnosed_member_does_not_keep_other_replays_running_during_stop() {
                 sender.send(normal).unwrap();
                 sender.send(diagnosis).unwrap();
                 let (reply, report) = sync_channel(1);
-                sender.0.send(Msg::Flush(reply, None)).unwrap();
+                sender
+                    .0
+                    .send(IndexWriterMessage::Flush(reply, None))
+                    .unwrap();
                 gate.unwrap().send(()).unwrap();
                 report.recv().unwrap().unwrap().errors.is_empty()
             };
@@ -341,8 +347,8 @@ fn a_diagnosed_member_does_not_keep_other_replays_running_during_stop() {
                 .collect::<Vec<_>>(),
             ["before stop"]
         );
-        assert_eq!(r.query("SELECT CASE WHEN p.state='failed' AND p.failure_kind='refused' THEN 'refused' WHEN p.state='failed' THEN 'failed' WHEN p.waiting>0 THEN 'waiting' ELSE 'done' END AS status,p.failure_detail AS reason,p.parsed_to AS parsed_upto FROM parse_state p JOIN input_ref i ON i.pk=p.input_pk WHERE i.id='diagnosis'", &[]).unwrap(), vec![serde_json::json!({"status":"refused","reason":"diagnosis survives stop","parsed_upto":0})]);
-        assert_eq!(r.query("SELECT p.used+p.skipped+p.unreadable AS records,p.parsed_to AS parsed_upto,p.parser_version AS parse_version FROM parse_state p JOIN input_ref i ON i.pk=p.input_pk WHERE i.id='normal'", &[]).unwrap(), vec![serde_json::json!({"records":1,"parsed_upto":100,"parse_version":"synthetic=1"})]);
+        assert_eq!(r.query("SELECT CASE WHEN p.state='failed' AND p.failure_kind='refused' THEN 'refused' WHEN p.state='failed' THEN 'failed' WHEN p.waiting>0 THEN 'waiting' ELSE 'done' END AS status,p.failure_detail AS reason,p.parsed_length AS parsed_upto FROM parse_state p JOIN input_key i ON i.pk=p.input_pk WHERE i.id='diagnosis'", &[]).unwrap(), vec![serde_json::json!({"status":"refused","reason":"diagnosis survives stop","parsed_upto":0})]);
+        assert_eq!(r.query("SELECT p.used+p.skipped+p.unreadable AS records,p.parsed_length AS parsed_upto,p.parser_version AS parse_version FROM parse_state p JOIN input_key i ON i.pk=p.input_pk WHERE i.id='normal'", &[]).unwrap(), vec![serde_json::json!({"records":1,"parsed_upto":100,"parse_version":"synthetic=1"})]);
     }
 }
 

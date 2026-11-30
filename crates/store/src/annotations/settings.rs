@@ -7,8 +7,7 @@ use std::collections::BTreeSet;
 type Candidate = (Reference, AnnotationFact, settings::Value);
 
 fn roots(conn: &Connection, key: &str) -> Result<Vec<String>> {
-    let source = Source::reading(conn)?;
-    Ok(conn.prepare_cached(&source.sql("SELECT DISTINCT root FROM @source.annotation WHERE kind='setting' AND key=?1 ORDER BY root"))?
+    Ok(conn.prepare_cached("SELECT DISTINCT root FROM authored.annotation WHERE kind='setting' AND key=?1 ORDER BY root")?
         .query_map([key], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -49,9 +48,9 @@ fn candidates(
                     "a setting annotation has another value shape",
                 ));
             };
-            if value.fields.machine.as_deref() == target {
+            if value.machine.as_deref() == target {
                 matched = true;
-                candidates.push((reference.clone(), row.fact, value.fields.value));
+                candidates.push((reference.clone(), row.fact, value.value));
             }
         }
         if matched && heads.len() > 1 {
@@ -70,8 +69,7 @@ fn history_boundaries(
     until: Timestamp,
 ) -> Result<(BTreeSet<String>, BTreeSet<Timestamp>)> {
     let mut links = StoredLinks::as_of(conn, until)?;
-    let source = Source::reading(conn)?;
-    let mut statement = conn.prepare_cached(&source.sql("SELECT root,created_at FROM @source.annotation WHERE kind='setting' AND key=?1 ORDER BY root,id"))?;
+    let mut statement = conn.prepare_cached("SELECT root,created_at FROM authored.annotation WHERE kind='setting' AND key=?1 ORDER BY root,id")?;
     let mut rows = statement.query([key])?;
     let mut relevant = BTreeSet::new();
     while let Some(row) = rows.next()? {
@@ -117,7 +115,7 @@ fn history_boundaries(
 }
 
 impl crate::Reader<'_> {
-    pub fn setting_current(&self, key: &str, machine: &str) -> Result<settings::Current> {
+    pub fn setting_current(&self, key: &str, machine: &str) -> Result<settings::SettingValue> {
         let spec = settings::declaration(key).map_err(polylogue_model::Reason::from)?;
         let conn = self.conn()?;
         let target =
@@ -143,7 +141,7 @@ impl crate::Reader<'_> {
             if let Some((reference, fact, value)) = candidates.pop() {
                 (
                     Some(value),
-                    Some(settings::Authored {
+                    Some(settings::SettingAuthorship {
                         reference,
                         machine: fact.machine,
                         author: fact.author,
@@ -158,11 +156,10 @@ impl crate::Reader<'_> {
             (None, None)
         };
         self.check()?;
-        Ok(settings::Current {
+        Ok(settings::SettingValue {
             key: key.into(),
             kind: spec.kind,
             scope: spec.scope,
-            supplier: "polylogue".into(),
             default,
             value,
             authored,
@@ -177,10 +174,7 @@ impl crate::Reader<'_> {
             settings::target_machine(key, None, machine).map_err(polylogue_model::Reason::from)?;
         let current = self.setting_current(key, machine)?;
         let conn = self.conn()?;
-        let source = Source::reading(conn)?;
-        let ids = conn.prepare_cached(&source.sql(
-            "SELECT id FROM @source.annotation WHERE kind='setting' AND key=?1 ORDER BY created_at DESC,id DESC"
-        ))?.query_map([key], |row| row.get::<_, String>(0))?
+        let ids = conn.prepare_cached("SELECT id FROM authored.annotation WHERE kind='setting' AND key=?1 ORDER BY created_at DESC,id DESC")?.query_map([key], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut history = Vec::new();
         for id in ids {
@@ -197,7 +191,7 @@ impl crate::Reader<'_> {
             };
             // A record's machine says who wrote it; the value's machine is
             // the host the setting applies to, including remote writes.
-            if value.fields.machine != target {
+            if value.machine != target {
                 continue;
             }
             let revision = RevisionReference::exact(annotation.fact.root.clone(), id.clone());
@@ -205,16 +199,17 @@ impl crate::Reader<'_> {
                 crate::StoreError::stored_data("a setting revision has no current-revision state")
             })?;
             history.push(settings::HistoryEntry {
-                authored: settings::Authored {
+                authored: settings::SettingAuthorship {
                     reference: Reference::Annotation(revision),
                     machine: annotation.fact.machine,
                     author: annotation.fact.author,
                     via: annotation.fact.via,
                     at: annotation.fact.created_at,
                 },
-                value: value.fields.value,
-                current: state.current,
-                withdrawn: state.withdrawn,
+                value: value.value,
+                current: state.is_current(),
+                withdrawn: state.standing
+                    == crate::annotations::current_revisions::Standing::Withdrawn,
             });
         }
         self.check()?;

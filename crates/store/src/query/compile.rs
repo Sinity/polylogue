@@ -9,13 +9,35 @@ use crate::query::time::{self, Milliseconds, Time};
 use crate::query::units::{self, Index, Search, Via};
 use combine::join;
 use polylogue_query::QueryError;
-use polylogue_query::bound::Bound;
+use polylogue_query::bound::QueryBinding;
 pub use polylogue_query::search::SnippetTerms;
 use polylogue_query::selection::{FieldSelection, Order, Selection, contains_order};
 pub use polylogue_query::{
-    ColKind, Column, ColumnReference, Definition, Kept, Options, SavedQuery, Shape,
+    ColKind, Column, ColumnReference, Definition, Options, SavedQuery, SavedResultSource, Shape,
 };
 use serde::Serialize;
+
+/// Moves what one part of a query recorded beside its SQL into another,
+/// each item kept once: notes, parts that could not run, the ID checks and
+/// index-generation and annotation-history requirements verified before
+/// reading, and the definitions used. Compilers and programs hold these
+/// lists under the same names; resolved times and snippet terms are merged
+/// where a part's own rules say.
+macro_rules! merge_recorded {
+    ($into:expr, $from:expr) => {{
+        use $crate::query::compile::combine::join;
+        let (into, from) = (&mut $into, &mut $from);
+        join(&mut into.notes, &mut from.notes);
+        join(&mut into.incomplete, &mut from.incomplete);
+        join(&mut into.id_checks, &mut from.id_checks);
+        join(
+            &mut into.index_instance_changes,
+            &mut from.index_instance_changes,
+        );
+        join(&mut into.annotation_cutoffs, &mut from.annotation_cutoffs);
+        join(&mut into.definitions, &mut from.definitions);
+    }};
+}
 
 mod combine;
 mod conditions;
@@ -31,7 +53,7 @@ mod stages;
 mod statements;
 use conditions::unknown_field;
 use polylogue_query::filter::{bind_unit, value_text};
-use ranking::{Cx, Ranking, Reading};
+use ranking::{LoweringContext, Ranking, RowPurpose};
 pub use statements::{
     DerivedRows, KeyedRows, PageColumns, RecentSearch, ScopedSearch, Statements, TextSearch,
     page_of,
@@ -66,7 +88,7 @@ pub struct IdCheck {
 
 /// Rows attached to each result row (`with messages(id, role)[last:1]`).
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Attach {
+pub struct AttachedRowsPlan {
     pub name: String,
     /// The child rows of a page's parents, whose `_pk`s bind as one JSON
     /// array to the parameter after `params`: each row's parent key as
@@ -90,7 +112,7 @@ pub struct WhyClause {
 /// text the caller computes and supplies while the query runs
 /// (`pl_similarity`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Near {
+pub struct SemanticMatch {
     pub text: String,
     /// Every semantic selection also has a text relevance ranking.
     pub text_ranked: bool,
@@ -133,9 +155,9 @@ pub struct Program {
     pub snippet_terms: Vec<SnippetTerms>,
     pub id_checks: Vec<IdCheck>,
     /// Required change-feed generations, validated before any result stages.
-    pub change_generations: Vec<String>,
+    pub index_instance_changes: Vec<String>,
     pub annotation_cutoffs: Vec<i64>,
-    pub attach: Vec<Attach>,
+    pub attach: Vec<AttachedRowsPlan>,
     pub notes: Vec<String>,
     /// Parts that could not run; the outcome is then `incomplete`.
     pub incomplete: Vec<String>,
@@ -148,7 +170,7 @@ pub struct Program {
     pub why_defaults: Vec<WhyClause>,
     pub page_size: u64,
     /// `similar:`: the text to embed and rank by.
-    pub near: Option<Near>,
+    pub near: Option<SemanticMatch>,
     /// The answer rows have their own semantic similarities to count.
     pub counts_near: bool,
     /// Saved-query revisions and result-name IDs resolved for this execution.
@@ -206,6 +228,10 @@ pub struct OrderKey {
     /// The key's values are bytes, which a page carries as hexadecimal text.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub bytes: bool,
+    /// The key is never NULL, so a page after a row is a plain range on it
+    /// that an index seeks (a saved result's row ordinal).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub not_null: bool,
 }
 
 impl OrderKey {
@@ -263,6 +289,7 @@ fn hidden_order(order: &[String], prefix: &str) -> (Vec<String>, Vec<OrderKey>) 
                     descending,
                     partition,
                     bytes: expr.ends_with(".session_order"),
+                    not_null: false,
                 },
             )
         })
@@ -333,26 +360,28 @@ pub fn lower(plan: &polylogue_query::plan::Plan, opts: &Options) -> Result<Progr
 /// already bound it with `opts`.
 pub fn lower_bound(
     plan: &polylogue_query::plan::Plan,
-    bound: Option<&Bound>,
+    bound: Option<&QueryBinding>,
     opts: &Options,
 ) -> Result<Program, QueryError> {
     let mut captured = opts.clone();
     captured.saved = plan.bindings().saved.clone();
-    captured.kept = plan.bindings().kept.clone();
-    for (id, kept) in &mut captured.kept {
-        let current = opts.kept.get(id).ok_or_else(|| QueryError::Unavailable {
-            reason: format!("kept result {id:?} is absent from this read"),
-        })?;
-        current.validate_output_metadata()?;
+    captured.saved_results = plan.bindings().saved_results.clone();
+    for (id, saved_result) in &mut captured.saved_results {
+        let current = opts
+            .saved_results
+            .get(id)
+            .ok_or_else(|| QueryError::Unavailable {
+                reason: format!("saved result {id:?} is absent from this read"),
+            })?;
         if [ResultPart::Rows, ResultPart::Matches]
             .into_iter()
-            .any(|part| kept.output_schema(part) != current.output_schema(part))
+            .any(|part| saved_result.output_schema(part) != current.output_schema(part))
         {
             return Err(QueryError::Unavailable {
-                reason: format!("kept result {id:?} differs from its bound columns"),
+                reason: format!("saved result {id:?} differs from its bound columns"),
             });
         }
-        *kept = current.clone();
+        *saved_result = current.clone();
     }
     let opts = &captured;
     let owned;
@@ -364,7 +393,7 @@ pub fn lower_bound(
         }
     };
     let compiler = Compiler::new(plan.expanded_text(), opts);
-    let mut program = compiler.program(bound, Reading::answer())?;
+    let mut program = compiler.program(bound, RowPurpose::answer())?;
     let mut used: Vec<Definition> = plan
         .definitions()
         .iter()
@@ -375,7 +404,7 @@ pub fn lower_bound(
         .collect();
     used.extend(
         plan.bindings()
-            .kept_names
+            .saved_result_names
             .iter()
             .map(|(name, id)| Definition {
                 name: format!("result:{name}"),
@@ -383,6 +412,23 @@ pub fn lower_bound(
             }),
     );
     join(&mut program.definitions, &mut used);
+    // An attached list and a shown column share the output row's names
+    // (docs/query.md, attached rows). A field a condition only tests has a
+    // slot but is not shown, so it cannot clash with a list.
+    if let Some(attached) = program.attach.iter().find(|attached| {
+        program
+            .columns
+            .iter()
+            .any(|column| column.name == attached.name)
+    }) {
+        return Err(QueryError::Invalid {
+            message: format!(
+                "the column {:?} has the name of the attached {} list; name the column differently",
+                attached.name, attached.name
+            ),
+            position: 0,
+        });
+    }
     program.query = plan.text().to_owned();
     Ok(program)
 }
@@ -424,21 +470,21 @@ pub(crate) struct Compiler<'a> {
     incomplete: Vec<String>,
     snippet_terms: Vec<SnippetTerms>,
     id_checks: Vec<IdCheck>,
-    change_generations: Vec<String>,
+    index_instance_changes: Vec<String>,
     annotation_cutoffs: Vec<i64>,
     /// Fields shown beside each row because a condition or sort named them.
     shown: Vec<RowColumn>,
     aliases: usize,
     /// The `similar:` text a statement of this query scores against,
     /// which execution embeds before reading.
-    similar_text: Option<Near>,
+    similar_text: Option<SemanticMatch>,
     definitions: Vec<Definition>,
     /// Top-level `since:`/`until:` bounds on the sessions, for measures.
     session_window: (Option<i64>, Option<i64>),
     /// The programs of the `in (…)` queries this compiler lowered, by the
     /// bound query, so a query a filter and its `--why` clause share is
     /// lowered once.
-    lowered_queries: std::collections::HashMap<*const Bound, Program>,
+    lowered_queries: std::collections::HashMap<*const QueryBinding, Program>,
     /// The last relation slot or step number given out, shared by every
     /// compiler of one query, so no two slots or steps share a name.
     slots: std::rc::Rc<std::cell::Cell<usize>>,
@@ -456,7 +502,7 @@ impl<'a> Compiler<'a> {
             snippet_terms: vec![],
             resolved_times: Default::default(),
             id_checks: vec![],
-            change_generations: vec![],
+            index_instance_changes: vec![],
             annotation_cutoffs: vec![],
             shown: vec![],
             aliases: 0,
@@ -482,12 +528,7 @@ impl<'a> Compiler<'a> {
     /// Takes over what a compiler of one part of this query recorded:
     /// notes, checks, definitions and resolved times.
     fn absorb(&mut self, mut part: Compiler<'_>) {
-        join(&mut self.notes, &mut part.notes);
-        join(&mut self.incomplete, &mut part.incomplete);
-        join(&mut self.id_checks, &mut part.id_checks);
-        join(&mut self.change_generations, &mut part.change_generations);
-        join(&mut self.annotation_cutoffs, &mut part.annotation_cutoffs);
-        join(&mut self.definitions, &mut part.definitions);
+        merge_recorded!(*self, part);
         let mut resolved = self.resolved_times.borrow_mut();
         for time in part.resolved_times.into_inner() {
             if !resolved.contains(&time) {
@@ -520,18 +561,22 @@ impl<'a> Compiler<'a> {
         Aliases::suffixed(self.aliases)
     }
 
-    fn program(self, bound: &Bound, reading: Reading) -> Result<Program, QueryError> {
+    fn program(self, bound: &QueryBinding, purpose: RowPurpose) -> Result<Program, QueryError> {
         if matches!(bound.query.source, Source::Result { .. }) {
-            self.kept_program(bound)
+            self.saved_result_program(bound)
         } else {
-            self.program_with(bound, None, reading)
+            self.program_with(bound, None, purpose)
         }
     }
 
     /// The stages of `bound` over stored rows, its source ignored.
-    fn program_over(mut self, bound: &Bound, mut program: Program) -> Result<Program, QueryError> {
+    fn program_over(
+        mut self,
+        bound: &QueryBinding,
+        mut program: Program,
+    ) -> Result<Program, QueryError> {
         self.params = std::mem::take(&mut program.params);
-        let stages = polylogue_query::stages::stages(&bound.query.transforms, 0)?;
+        let stages = polylogue_query::transform_spans::stages(&bound.query.transforms, 0)?;
         self.finish_relations(bound, &stages, relations::Relation::new(program), None)
     }
 }
@@ -606,26 +651,6 @@ fn relation_sql(template: &str, a: &Aliases, n: &Aliases, target: Unit, cond: &s
         .replace("{previous}", &units::adjacent_call(a, true))
         .replace("{from}", &base_from(target, n))
         .replace("{cond}", cond)
-}
-
-fn parse_pr(v: &str) -> Option<(Option<String>, i64)> {
-    if let Ok(n) = v.parse::<i64>() {
-        return Some((None, n));
-    }
-    // https://github.com/owner/name/pull/42, with any path, query or fragment after the number
-    if let Some((_, rest)) = v.split_once("github.com/") {
-        let path = rest.split(['?', '#']).next().unwrap_or(rest);
-        let parts: Vec<&str> = path.split('/').collect();
-        if parts.len() >= 4 && parts[2] == "pull" {
-            return Some((
-                Some(format!("{}/{}", parts[0], parts[1])),
-                parts[3].parse().ok()?,
-            ));
-        }
-        return None;
-    }
-    let (repo, n) = v.rsplit_once('#')?;
-    Some((Some(repo.to_owned()), n.parse().ok()?))
 }
 
 #[cfg(test)]

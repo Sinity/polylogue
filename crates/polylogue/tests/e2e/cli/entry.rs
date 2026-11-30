@@ -67,6 +67,40 @@ fn an_empty_daemon_exits_successfully_after_its_idle_drain() {
     assert!(summary.work.errors.is_empty(), "{summary:?}");
 }
 
+/// Off loopback the daemon needs a token and a TLS pair; with the token
+/// alone, or half a pair, it refuses to start and names what is missing.
+#[test]
+fn an_off_loopback_daemon_without_a_tls_pair_refuses_to_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("token");
+    std::fs::write(&token, "synthetic-token\n").unwrap();
+    let run = |extra: &[&str]| {
+        // The sandbox names a loopback port in the environment, which
+        // overrides `--listen`.
+        let out = crate::command(dir.path())
+            .env("POLYLOGUE_LISTEN", "0.0.0.0:0")
+            .arg("--auth-token-file")
+            .arg(&token)
+            .args(extra)
+            .args(["daemon", "--until-idle", "--no-sources"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_ne!(out.status.code(), Some(0));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let stderr = run(&[]);
+    for named in ["auth_token_file", "tls_cert", "tls_key", "tailscale cert"] {
+        assert!(stderr.contains(named), "{named}: {stderr}");
+    }
+    let cert = dir.path().join("cert.pem").display().to_string();
+    let stderr = run(&["--tls-cert", &cert]);
+    assert!(
+        stderr.contains("tls_cert is set without tls_key"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn hook_with_unusable_configuration_exits_0_after_valued_globals() {
     let dir = tempfile::tempdir().unwrap();
@@ -81,4 +115,36 @@ fn hook_with_unusable_configuration_exits_0_after_valued_globals() {
     assert_eq!(out.status.code(), Some(0), "{stderr}");
     assert!(stderr.starts_with("polylogue hook: "), "{stderr}");
     assert!(stderr.contains("missing-token"), "{stderr}");
+}
+
+/// Help and the version are what a person runs when the configuration is
+/// broken: they answer with an unparsable file at the default location and
+/// at `--config`, with no archive and no daemon.
+#[test]
+fn help_and_version_answer_with_an_unreadable_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = crate::Fixture::new(
+        &dir.path().join("archive"),
+        &dir.path().join("home"),
+        &dir.path().join("config"),
+    );
+    let explicit = dir.path().join("deployment.toml");
+    for args in [&["--version"][..], &["--help"], &["help"]] {
+        let mut command = std::process::Command::new(crate::BIN);
+        fixture.environment(&mut command);
+        // The environment writes a valid default file; both are broken now.
+        std::fs::write(fixture.sandbox().deployment(), "invalid = [").unwrap();
+        std::fs::write(&explicit, "invalid = [").unwrap();
+        let out = command
+            .arg("--archive")
+            .arg(fixture.archive())
+            .arg("--config")
+            .arg(&explicit)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
+        assert!(!out.stdout.is_empty(), "{args:?}: {out:?}");
+    }
 }

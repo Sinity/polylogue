@@ -35,7 +35,7 @@ pub struct Page {
 pub enum Selection {
     Query(String),
     Ambiguous {
-        question: String,
+        selection: String,
         candidates: Vec<Candidate>,
     },
 }
@@ -79,7 +79,7 @@ pub trait Source: Send + Sync + 'static {
     fn preview(&self, request: PreviewRequest) -> impl Future<Output = Result<String>> + Send;
     fn act(&self, action: Action, references: &[String]) -> Result<()>;
     /// Replaces the terminal's row list, in displayed order, with its question.
-    fn shown(&self, question: &str, rows: &[Candidate]) -> Result<()>;
+    fn shown(&self, selection: &str, rows: &[Candidate]) -> Result<()>;
 }
 
 #[derive(Clone, Debug)]
@@ -231,11 +231,11 @@ fn footer(enter: &str) -> String {
 
 /// Dropping a request cancels its future and disconnects its reply. A later
 /// result therefore has no path back into the displayed selection.
-struct Work<T> {
+struct PickerWork<T> {
     task: tokio::task::JoinHandle<()>,
     reply: mpsc::Receiver<Result<T>>,
 }
-impl<T: Send + 'static> Work<T> {
+impl<T: Send + 'static> PickerWork<T> {
     fn start(
         runtime: &tokio::runtime::Runtime,
         work: impl Future<Output = Result<T>> + Send + 'static,
@@ -256,7 +256,7 @@ impl<T: Send + 'static> Work<T> {
         }
     }
 }
-impl<T> Drop for Work<T> {
+impl<T> Drop for PickerWork<T> {
     fn drop(&mut self) {
         self.task.abort();
     }
@@ -275,7 +275,7 @@ enum CurrentPage {
     /// The page was asked for and has not arrived. Replacing this value drops
     /// the request, and with it the highlight chosen for that request.
     Loading {
-        request: Work<Page>,
+        request: PickerWork<Page>,
         highlight: Highlight,
     },
     Loaded {
@@ -308,7 +308,7 @@ enum Overview {
     /// Replacing this value drops the request, so its reply is never drawn.
     Loading {
         row: (String, u16),
-        request: Work<String>,
+        request: PickerWork<String>,
     },
     /// The text is the overview, or why there is none.
     Arrived { row: (String, u16), text: String },
@@ -343,7 +343,7 @@ impl Overview {
 }
 
 struct State {
-    question: String,
+    selection: String,
     ambiguous: Option<Vec<Candidate>>,
     mode: Mode,
     fuzzy: String,
@@ -361,14 +361,14 @@ struct State {
 impl State {
     /// The picker opens on a loaded page, read at `cursor`.
     fn new(
-        question: String,
+        selection: String,
         ambiguous: Option<Vec<Candidate>>,
         cursor: Option<String>,
         page: Page,
     ) -> Self {
         Self {
-            query: question.clone(),
-            question,
+            query: selection.clone(),
+            selection,
             ambiguous,
             mode: Mode::Fuzzy,
             fuzzy: String::new(),
@@ -397,7 +397,7 @@ impl State {
     /// The selection text the current mode asks for.
     fn selection(&self) -> &str {
         match self.mode {
-            Mode::Fuzzy => &self.question,
+            Mode::Fuzzy => &self.selection,
             Mode::Query => &self.query,
         }
     }
@@ -430,17 +430,17 @@ impl State {
         &self,
         source: Arc<S>,
         runtime: &tokio::runtime::Runtime,
-    ) -> Work<Page> {
+    ) -> PickerWork<Page> {
         let request = self.request();
         if self.mode == Mode::Fuzzy
             && let Some(rows) = &self.ambiguous
         {
             let rows = rows.clone();
-            return Work::start(runtime, async move {
+            return PickerWork::start(runtime, async move {
                 fuzzy_page(rows, &request, CANDIDATE_PAGE)
             });
         }
-        Work::start(runtime, async move { source.page(request).await })
+        PickerWork::start(runtime, async move { source.page(request).await })
     }
 
     // The page's transitions: `load` from any state to loading, `settle` from
@@ -529,16 +529,16 @@ fn run<S: Source>(source: Arc<S>, options: Options, screen: &mut Screen) -> Resu
         .enable_all()
         .build()
         .map_err(Failure::io)?;
-    let (question, ambiguous) = match options.selection.clone() {
-        Selection::Query(question) => (question, None),
+    let (selection, ambiguous) = match options.selection.clone() {
+        Selection::Query(selection) => (selection, None),
         Selection::Ambiguous {
-            question,
+            selection,
             candidates,
-        } => (question, Some(candidates)),
+        } => (selection, Some(candidates)),
     };
     // No terminal mode is changed until the cardinality is known.
     let mut request = PageRequest {
-        selection: question.clone(),
+        selection: selection.clone(),
         cursor: None,
         fuzzy: Some(String::new()),
     };
@@ -584,7 +584,7 @@ fn run<S: Source>(source: Arc<S>, options: Options, screen: &mut Screen) -> Resu
         failure.error = failure.error.with_candidates(candidates);
         return Err(failure);
     }
-    let mut state = State::new(question, ambiguous, request.cursor, page);
+    let mut state = State::new(selection, ambiguous, request.cursor, page);
     screen.enter()?;
     let result = interact(source.clone(), &options, screen, &runtime, &mut state);
     let restored = screen.leave();
@@ -727,8 +727,8 @@ fn start_overview<S: Source>(
     source: Arc<S>,
     runtime: &tokio::runtime::Runtime,
     (reference, width): (String, u16),
-) -> Work<String> {
-    Work::start(runtime, async move {
+) -> PickerWork<String> {
+    PickerWork::start(runtime, async move {
         let request = PreviewRequest {
             reference,
             width,
@@ -816,7 +816,7 @@ fn draw(
             *top = *highlighted + 1 - row_lines;
         }
     }
-    let question = state.selection();
+    let selection = state.selection();
     let (shown, highlighted, top, count, message): (&[Candidate], _, _, _, &str) = match &state.page
     {
         CurrentPage::Loaded {
@@ -828,11 +828,11 @@ fn draw(
                 &page.rows[(*top).min(page.rows.len())..(*top + row_lines).min(page.rows.len())];
             // Only a loaded page replaces the terminal's row list.
             let remembered = (
-                question.to_owned(),
+                selection.to_owned(),
                 shown.iter().map(|row| row.reference.clone()).collect(),
             );
             if remembered != state.shown {
-                source.shown(question, shown)?;
+                source.shown(selection, shown)?;
                 state.shown = remembered;
             }
             let count = page
@@ -851,7 +851,7 @@ fn draw(
     };
     let mut lines = vec![format!(
         "{} › {} [{}] → {}",
-        screen::safe_line(&state.question),
+        screen::safe_line(&state.selection),
         screen::safe_line(state.text()),
         if state.mode == Mode::Fuzzy {
             "fuzzy"

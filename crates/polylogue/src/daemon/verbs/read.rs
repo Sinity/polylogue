@@ -2,18 +2,17 @@
 //! attachment's bytes. Its next pages are `rows` calls carrying the same
 //! step with the next cursor, so a reading continues in the grammar it
 //! started in.
-use super::{Given, RowRule, Selection, StepCall, StepDone, Verb};
+use super::{LineSubject, RowRule, Selection, StepDone, Verb};
 use crate::commands::ToolAccess;
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
 use crate::daemon::service::Daemon;
 use crate::protocol::line::{Rows, Step, StepAnswer};
 use crate::protocol::steps::ReadStep;
-use crate::unbuilt;
 use command_surface::{Answer, Deadline, RunnableRequest};
 use polylogue_model::read::{Format, HeaderKind, ReadBudget, ReadFooter, ReadPage, ReadyCall};
 use polylogue_model::{Reason, Reference};
-use polylogue_reading::{AttachmentPlace, Compile, Error, ReadRequest, ReadServices};
+use polylogue_reading::{AttachmentPlace, CompileInput, Error, ReadRequest, ReadServices};
 use polylogue_store::{Reader, WriterSender};
 use std::sync::Arc;
 
@@ -23,15 +22,11 @@ impl Verb for Read {
     const NAME: &'static str = "read";
     const ROWS: RowRule = RowRule::Any;
     const ACCESS: ToolAccess = ToolAccess::Read;
-    fn run(
-        step: ReadStep,
-        selection: &Selection,
-        call: &StepCall<'_>,
-    ) -> Result<StepDone, Failure> {
+    fn run(step: ReadStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         if step.follow {
             return Err(Reason::FollowStreams {}.into());
         }
-        if let Given::Reference(Reference::Attachment {
+        if let LineSubject::Reference(Reference::Attachment {
             message,
             block,
             attachment,
@@ -41,11 +36,11 @@ impl Verb for Read {
         }
         let displayed = step.displayed;
         let request = request(step, selection)?;
-        Ok(page(request, displayed, &call.call)?
+        Ok(page(request, displayed, call)?
             .map(|page| StepAnswer::Read(Box::new(page)))
             .into())
     }
-    fn would(step: &ReadStep, selection: &Selection, _: &StepCall<'_>) -> Result<String, Failure> {
+    fn would(step: &ReadStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
         check(step)?;
         Ok(format!(
             "would read {} in the {} view",
@@ -62,7 +57,7 @@ fn bytes(
     message: &polylogue_model::MessageId,
     block: u64,
     attachment: u64,
-    call: &StepCall<'_>,
+    call: &Call<'_>,
 ) -> Result<StepDone, Failure> {
     let ReadStep {
         format,
@@ -108,7 +103,7 @@ fn bytes(
             length,
             cursor,
         },
-        call.call.daemon,
+        call.daemon,
     )
     .map(|page| StepAnswer::Attachment(Box::new(page)))
     .into())
@@ -122,9 +117,9 @@ pub(crate) fn target(selection: &Selection) -> Result<String, Failure> {
     // The fixed empty population supplies membership; its question still
     // supplies the reading's unit and recorded query identity.
     if selection.resolved.as_ref().is_some_and(Vec::is_empty)
-        && let Some(question) = &selection.query
+        && let Some(query) = &selection.query
     {
-        return Ok(question.clone());
+        return Ok(query.clone());
     }
     selection
         .query_text()
@@ -153,7 +148,11 @@ fn check(step: &ReadStep) -> Result<Option<Format>, Failure> {
         .as_deref()
         .map(|name| {
             Format::parse(name).ok_or_else(|| match name {
-                "citation" => unbuilt::refusal("read", "--format citation").into(),
+                "citation" => crate::protocol::not_built(
+                    "read --format citation",
+                    "page-text.md#citation-lines",
+                )
+                .into(),
                 "bytes" => Failure::bad_value(
                     "--format bytes reads an attachment's bytes: select attachment:MESSAGE#N",
                 ),
@@ -208,11 +207,7 @@ pub(crate) fn page(
         channel => crate::operation::command_line(channel) && displayed,
     };
     let history = if request.cursor.is_none() && !polylogue_reading::is_object_read(&request) {
-        call.daemon
-            .writes
-            .as_ref()
-            .map(|writer| writer.archive().reserve_history())
-            .transpose()?
+        Some(call.daemon.writes.archive().reserve_history()?)
     } else {
         None
     };
@@ -231,15 +226,15 @@ pub(crate) fn page(
     let (page, marks) = polylogue_reading::page(&reader, services, &request, &context, history)
         .map_err(|error| failure(error, &request))?;
     if displayed {
-        crate::daemon::seen::record(call.daemon, call.invocation, marks);
+        record_seen(call.daemon, call.invocation, marks);
     }
-    let freshness = page.snapshot.freshness.clone();
+    let pending = page.snapshot.missing.clone();
     let missing = page.snapshot.incomplete.clone();
     let empty = page.document.footer.shown == 0
         && page.document.footer.coverage.is_empty()
         && matches!(&page.document.header.kind,
             HeaderKind::Record { record_type } if record_type == "query");
-    let mut answer = crate::protocol::read(page, &freshness);
+    let mut answer = crate::protocol::read(page, &pending);
     if !missing.is_empty() {
         answer.outcome = match answer.outcome {
             command_surface::Outcome::Ok(value) | command_surface::Outcome::Empty(value) => {
@@ -266,6 +261,32 @@ pub(crate) fn page(
     Ok(answer)
 }
 
+/// Records a displayed page's seen marks through the ordinary authored
+/// writer, without waiting for the commit.
+fn record_seen(
+    daemon: &Daemon,
+    invocation: &polylogue_reading::operation::Invocation,
+    marks: Vec<polylogue_model::user::SeenMark>,
+) {
+    use polylogue_store::writer::SubmitOutcome;
+    if marks.is_empty() {
+        return;
+    }
+    let writes = &daemon.writes;
+    let request = invocation.request(
+        polylogue_store::user_writes::new_request_id(),
+        polylogue_model::user::UserWrite::MarkSeen { marks },
+    );
+    match writes.archive().try_submit(request) {
+        // A dropped receiver leaves commit ownership with the writer, which records a failure.
+        Ok(SubmitOutcome::Committing(_)) => {}
+        Ok(SubmitOutcome::Full(_)) => {
+            polylogue_store::log!(warning, "seen marks: writer queue is full")
+        }
+        Err(error) => polylogue_store::log!(error, "seen marks: {error}"),
+    }
+}
+
 /// A read as a stream of events; `services` make its ready calls.
 pub(crate) fn stream(
     mut request: ReadRequest,
@@ -281,13 +302,16 @@ pub(crate) fn stream(
         .map_err(|error| failure(error, &request))?;
     let request = polylogue_reading::with_alternates(&reader, services, request.clone())
         .map_err(|error| failure(error, &request))?;
-    let freshness = services.freshness(&reader)?;
+    let missing = services.missing(&reader)?;
     let footer = polylogue_reading::stream(&reader, services, &request, context, output)
         .map_err(|error| failure(error, &request))?;
-    if footer.counts.is_empty() && footer.coverage.is_empty() && freshness.up_to_date() {
+    if footer.counts.is_empty()
+        && footer.coverage.is_empty()
+        && !polylogue_model::missing::degrades(&missing)
+    {
         Ok(Answer::empty(footer))
     } else {
-        Ok(crate::protocol::read(footer, &freshness))
+        Ok(crate::protocol::read(footer, &missing))
     }
 }
 
@@ -378,18 +402,18 @@ impl ReadServices for LineReads<'_> {
     fn requests(&self) -> &polylogue_model::user::RequestMetadata {
         ReadServices::requests(self.daemon)
     }
-    fn freshness(
+    fn missing(
         &self,
         reader: &Reader<'_>,
-    ) -> polylogue_store::Result<polylogue_model::freshness::ReadFreshness> {
-        ReadServices::freshness(self.daemon, reader)
+    ) -> polylogue_store::Result<Vec<polylogue_model::missing::Missing>> {
+        ReadServices::missing(self.daemon, reader)
     }
     fn compiled<T>(
         &self,
         reader: &Reader<'_>,
         operation: &Arc<polylogue_reading::operation::Context>,
         target: &str,
-        run: impl FnOnce(Compile<'_>) -> Result<T, Error>,
+        run: impl FnOnce(CompileInput<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         ReadServices::compiled(self.daemon, reader, operation, target, run)
     }

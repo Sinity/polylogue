@@ -15,7 +15,7 @@
 //! Hermes' snapshot has no shared ID for a plain text message. Only unique,
 //! identical message content in the same order pairs with the state database.
 
-use super::{Kind, Summary, Version, When};
+use super::{Kind, Summary, SummaryTrigger, Version};
 use crate::Result;
 use polylogue_model::Block;
 use rusqlite::{Connection, Transaction, params};
@@ -23,18 +23,17 @@ use std::collections::HashMap;
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "duplicates",
-    products: &[],
     version: Version::Rules(1),
     kind: Kind::Marks {
         compute: |conn, pk, out| {
             out.duplicates = compute(conn, pk)?;
             Ok(())
         },
-        when: When::WholeSession,
+        when: SummaryTrigger::WholeSession,
     },
 };
 
-/// The format of browser captures (`input_ref.format`).
+/// The format of browser captures (`input_key.origin`).
 const CAPTURE: &str = "browser-capture";
 const HERMES_SNAPSHOT: &str = "hermes-snapshot";
 const HERMES_DATABASE: &str = "hermes";
@@ -108,11 +107,13 @@ fn repeated(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, String>> 
     // session without a capture input costs one look at its few inputs.
     // CROSS JOIN keeps the session's inputs the outer loop; the planner
     // would otherwise scan every input of the format.
+    // The session's stated IDs include the copies shown as it, whose
+    // parses name the copy.
     let origin: Option<String> = conn
         .prepare_cached(
-            "SELECT (SELECT r.origin FROM session s CROSS JOIN session_parse p ON p.session_id=s.id
-                     CROSS JOIN input_ref r ON r.pk=p.input_pk
-                     WHERE s.pk=?1 AND r.origin IN (?2, ?3) LIMIT 1)",
+            "SELECT (SELECT r.origin FROM session_name x CROSS JOIN session_parse p ON p.session_id = x.stated_id
+                     CROSS JOIN input_key r ON r.pk = p.input_pk
+                     WHERE x.session_pk = ?1 AND r.origin IN (?2, ?3) LIMIT 1)",
         )?
         .query_row(params![session_pk, CAPTURE, HERMES_SNAPSHOT], |r| r.get(0))?;
     match origin.as_deref() {
@@ -120,24 +121,34 @@ fn repeated(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, String>> 
         Some(CAPTURE) => {}
         _ => return Ok(wanted),
     }
-    let mut statement = conn.prepare_cached(
-        "SELECT m.pk, m.id, m.role, count(*), sum(r.origin = ?2)
-         FROM message m JOIN message_parse s ON s.message_id = m.id
-         JOIN input_ref r ON r.pk = s.input_pk
-         WHERE m.session_pk = ?1
-         GROUP BY m.pk
-         ORDER BY m.session_order, m.id",
-    )?;
-    let rows = statement
-        .query_map(params![session_pk, CAPTURE], |r| {
-            <(i64, String, String, i64, i64)>::try_from(r)
-        })?
+    let messages = conn
+        .prepare_cached(
+            "SELECT pk, id, role FROM message WHERE session_pk = ?1 ORDER BY session_order, id",
+        )?
+        .query_map([session_pk], |r| <(i64, String, String)>::try_from(r))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    // A copy's content-named message keeps the copy's ID in its parses.
+    let mut ids = crate::writer::identity::Identities::new(conn);
+    let mut candidates = conn.prepare_cached(
+        "SELECT count(*), coalesce(sum(r.origin = ?2), 0)
+         FROM message_parse s JOIN input_key r ON r.pk = s.input_pk WHERE s.message_id = ?1",
+    )?;
     let mut captured = Vec::new();
     let mut exported = Vec::new();
     // A message both arrivals already share ends the turn it would extend.
     let mut open: [Option<usize>; 2] = [None, None];
-    for (pk, id, role, sources, from_capture) in rows {
+    for (pk, id, role) in messages {
+        let (mut sources, mut from_capture) = (0i64, 0i64);
+        for stated in ids.stated_messages(&id)? {
+            let (n, captures): (i64, i64) =
+                candidates.query_row(params![stated, CAPTURE], |r| <(i64, i64)>::try_from(r))?;
+            sources += n;
+            from_capture += captures;
+        }
+        // A message no parse states is not a turn of either arrival.
+        if sources == 0 {
+            continue;
+        }
         let arrival = match from_capture {
             0 => Arrival::Export,
             n if n == sources => Arrival::Capture,
@@ -186,7 +197,7 @@ struct TextMessage {
     pieces: Vec<(&'static str, i64)>,
 }
 
-struct Reading {
+struct DuplicateCandidate {
     pk: i64,
     id: String,
     text: Option<TextMessage>,
@@ -194,9 +205,9 @@ struct Reading {
 
 fn hermes(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, String>> {
     let database: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM session s CROSS JOIN session_parse p ON p.session_id = s.id
-                        CROSS JOIN input_ref r ON r.pk = p.input_pk
-                        WHERE s.pk = ?1 AND r.origin = ?2)",
+        "SELECT EXISTS (SELECT 1 FROM session_name x CROSS JOIN session_parse p ON p.session_id = x.stated_id
+                        CROSS JOIN input_key r ON r.pk = p.input_pk
+                        WHERE x.session_pk = ?1 AND r.origin = ?2)",
         params![session_pk, HERMES_DATABASE],
         |r| r.get(0),
     )?;
@@ -206,7 +217,7 @@ fn hermes(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, String>> {
     let mut statement = conn.prepare_cached(
         "SELECT m.pk,m.id,m.role,r.origin=?2,
                 CASE b.kind WHEN 'text' THEN 1 WHEN 'thinking' THEN 2 END,b.text_id
-         FROM message m CROSS JOIN input_ref r ON r.pk=m.input_pk
+         FROM message m CROSS JOIN input_key r ON r.pk=m.input_pk
          LEFT JOIN block b ON b.message_pk=m.pk
          WHERE m.session_pk=?1 AND r.origin IN (?2, ?3)
            AND (r.origin=?3 OR EXISTS (SELECT 1 FROM message_parse p
@@ -215,8 +226,8 @@ fn hermes(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, String>> {
          ORDER BY m.session_order,m.id,b.position",
     )?;
     let mut rows = statement.query(params![session_pk, HERMES_SNAPSHOT, HERMES_DATABASE])?;
-    let mut snapshot = Vec::<Reading>::new();
-    let mut database = Vec::<Reading>::new();
+    let mut snapshot = Vec::<DuplicateCandidate>::new();
+    let mut database = Vec::<DuplicateCandidate>::new();
     while let Some(row) = rows.next()? {
         let pk = row.get(0)?;
         let messages = if row.get::<_, bool>(3)? {
@@ -225,7 +236,7 @@ fn hermes(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, String>> {
             &mut database
         };
         if messages.last().is_none_or(|message| message.pk != pk) {
-            messages.push(Reading {
+            messages.push(DuplicateCandidate {
                 pk,
                 id: row.get(1)?,
                 text: Some(TextMessage {
@@ -254,13 +265,16 @@ fn hermes(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, String>> {
         .collect())
 }
 
-fn hermes_pairs(snapshot: &[Reading], database: &[Reading]) -> Vec<(usize, usize)> {
-    fn once(readings: &[Reading]) -> HashMap<&TextMessage, Option<usize>> {
+fn hermes_pairs(
+    snapshot: &[DuplicateCandidate],
+    database: &[DuplicateCandidate],
+) -> Vec<(usize, usize)> {
+    fn once(candidates: &[DuplicateCandidate]) -> HashMap<&TextMessage, Option<usize>> {
         let mut seen = HashMap::new();
-        for (index, text) in readings
+        for (index, text) in candidates
             .iter()
             .enumerate()
-            .filter_map(|(index, reading)| Some((index, reading.text.as_ref()?)))
+            .filter_map(|(index, candidate)| Some((index, candidate.text.as_ref()?)))
         {
             seen.entry(text)
                 .and_modify(|i| *i = None)

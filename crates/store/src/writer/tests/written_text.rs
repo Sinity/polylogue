@@ -111,27 +111,12 @@ fn written_tool_text_searches_output_and_snippets_and_retracts_without_losing_in
                 .unwrap()[0]["n"],
                 0
             );
-            let options = crate::query::Options {
-                clock: query_language::time::Clock::new(
-                    "2026-11-01T00:00:00Z".parse().unwrap(),
-                    query_language::time::DaySetting::new(
-                        jiff::tz::TimeZone::UTC,
-                        jiff::civil::time(0, 0, 0, 0),
-                    )
-                    .unwrap(),
-                ),
-                origins: vec!["claude-code".into()],
-                page_size: None,
-                random_seed: None,
-                embeddings: false,
-                self_session: None,
-                here: None,
-                seen_marks_of: None,
-                saved: Default::default(),
-                kept: Default::default(),
-                fields: vec![],
-                provider_catalog: None,
-            };
+            let options = crate::fixture::options::query_options(
+                "2026-11-01T00:00:00Z",
+                "UTC",
+                0,
+                &["claude-code"],
+            );
             for unit in ["sessions", "messages", "tool_calls"] {
                 let program =
                     crate::query::compile(&format!("{unit} where output:needle"), &options)
@@ -147,7 +132,7 @@ fn written_tool_text_searches_output_and_snippets_and_retracts_without_losing_in
             assert_eq!(decoded, call(Some("written needle Łódź")));
             let original = message(Some("written needle Łódź"));
             let version = original.content_hash().unwrap();
-            let (kept, block_selection) = crate::writer::readings::read_version(
+            let (kept, block_selection) = crate::writer::parses::read_version(
                 r.conn().unwrap(),
                 &[original.id.to_string()],
                 &version.0,
@@ -166,7 +151,7 @@ fn written_tool_text_searches_output_and_snippets_and_retracts_without_losing_in
                         index: crate::search::SnippetIndex::Output,
                         terms: &terms,
                     }],
-                    &[crate::search::Within::Message(
+                    &[crate::search::HitScope::Message(
                         block[0]["message_pk"].as_i64().unwrap(),
                     )],
                 )

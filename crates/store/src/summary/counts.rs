@@ -7,7 +7,7 @@
 //! arriving late changes the count without the earlier rows being read
 //! again.
 use super::Output;
-use super::fold::{Context, Flow, Fold, SessionRow};
+use super::ordered::{Context, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
 use crate::session_sql::{counts_as_action, own_messages};
 use rusqlite::{Connection, params};
@@ -41,12 +41,17 @@ pub(crate) struct State {
     script: bool,
 }
 
-impl Fold for Counts {
+impl OrderedSummary for Counts {
     type State = State;
     const NAME: &'static str = "counts";
-    const VERSION: i64 = 2;
+    const VERSION: i64 = 1;
 
-    fn step(state: &mut State, row: &SessionRow, _: &Context<'_>, _: &mut Output) -> Result<Flow> {
+    fn step(
+        state: &mut State,
+        row: &SessionRow,
+        _: &Context<'_>,
+        _: &mut Output,
+    ) -> Result<ResumeCheck> {
         match row {
             SessionRow::Event(e) => {
                 state.value.compactions += i64::from(e.kind == "compaction");
@@ -79,7 +84,7 @@ impl Fold for Counts {
                 }
             }
         }
-        Ok(Flow::Continue)
+        Ok(ResumeCheck::Continue)
     }
 
     fn end(state: &State, _: &Context<'_>, out: &mut Output) -> Result<()> {
@@ -100,7 +105,7 @@ impl Fold for Counts {
 }
 
 /// The counts computed from all the session's rows in SQL: what a read of a
-/// session whose summaries are due shows.
+/// session whose summaries are pending shows.
 pub(crate) fn compute(conn: &Connection, pk: i64) -> Result<Value> {
     let own = own_messages("m", Some("=?1"));
     let aggregates = crate::session_sql::MESSAGE_COUNTS

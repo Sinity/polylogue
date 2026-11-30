@@ -73,27 +73,10 @@ fn row_continuation_resumes_at_its_start_key() {
 }
 
 fn options() -> Options {
-    let clock = query_language::time::Clock::new(
-        "2026-10-29T12:00:00Z".parse().unwrap(),
-        query_language::time::DaySetting::new(
-            jiff::tz::TimeZone::get("Etc/UTC").unwrap(),
-            jiff::civil::Time::midnight(),
-        )
-        .unwrap(),
-    );
     Options {
-        clock,
-        origins: vec!["test".into()],
         page_size: Some(1),
         random_seed: Some(7),
-        embeddings: false,
-        self_session: None,
-        here: None,
-        seen_marks_of: None,
-        saved: Default::default(),
-        fields: vec![],
-        kept: Default::default(),
-        provider_catalog: None,
+        ..crate::fixture::options::query_options("2026-10-29T12:00:00Z", "Etc/UTC", 0, &["test"])
     }
 }
 

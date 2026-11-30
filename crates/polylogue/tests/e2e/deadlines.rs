@@ -12,7 +12,14 @@ fn answer(
     let directory = tempfile::tempdir().unwrap();
     let archive = directory.path().join("polylogue");
     std::fs::create_dir(&archive).unwrap();
-    let listener = UnixListener::bind(archive.join("daemon.sock")).unwrap();
+    let fixture = crate::Fixture::new(
+        &archive,
+        &directory.path().join("home"),
+        &directory.path().join("config"),
+    );
+    let socket = fixture.socket();
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     let peer = std::thread::spawn(move || {
         let until = Instant::now() + Duration::from_secs(5);
@@ -54,16 +61,12 @@ fn answer(
         std::thread::sleep(delay);
         stream.write_all(&framed(response.as_ref())).unwrap();
     });
-    let output = crate::Fixture::new(
-        &archive,
-        &directory.path().join("home"),
-        &directory.path().join("config"),
-    )
-    .command()
-    .env("XDG_DATA_HOME", directory.path())
-    .args(args)
-    .output()
-    .unwrap();
+    let output = fixture
+        .command()
+        .env("XDG_DATA_HOME", directory.path())
+        .args(args)
+        .output()
+        .unwrap();
     peer.join().unwrap();
     output
 }
@@ -123,7 +126,7 @@ fn a_read_timeout_does_not_turn_a_write_reply_into_a_failure() {
         serde_json::from_value(value).unwrap();
     let write_result = answer.value().expect("owned write reply");
     assert_eq!(write_result.id, "synthetic-write");
-    assert!(!write_result.repeat && !write_result.pending);
+    assert!(!write_result.repeat);
 }
 
 /// A finished synthetic read stream and the document it delivers.
@@ -161,15 +164,14 @@ fn read_stream() -> (Vec<u8>, polylogue_model::read::ReadDocument) {
             query: format!("query:{}", "a".repeat(64)),
             query_text: "sessions".into(),
             ran_at: polylogue_model::Timestamp::from_unix_ms(1).unwrap(),
-            read_position: polylogue_model::ChangePosition {
+            read_position: polylogue_model::ReadPosition {
                 index_instance: "synthetic".into(),
                 index: 1,
-                archive: 1,
+                inputs: 1,
+                authored: 1,
+                queries: 1,
             },
-            freshness: polylogue_model::freshness::ReadFreshness {
-                local: polylogue_model::freshness::ReadCompleteness::empty(),
-                sinex: polylogue_model::freshness::IndexFreshness::Standalone,
-            },
+            missing: Vec::new(),
             enabled_alternates: vec![],
             author: polylogue_model::Author::Operator,
             notes: vec![],

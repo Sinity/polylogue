@@ -9,6 +9,11 @@ parser_modules! {}
 
 use crate::document::after_byte_order_mark;
 
+/// The parser state of a line parser that carries nothing from one record to
+/// the next.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct NoState {}
+
 /// One line record: its bytes without the line ending, and where they
 /// start in the input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,7 +28,11 @@ pub struct Record<'a> {
 /// so a trailing line without its newline is a record too. A byte order mark
 /// at the start of the input is not part of the first record; its offset
 /// still counts the mark.
-pub fn lines<'a>(bytes: &'a [u8], input_offset: u64, finished: bool) -> (Vec<Record<'a>>, usize) {
+pub(crate) fn lines<'a>(
+    bytes: &'a [u8],
+    input_offset: u64,
+    finished: bool,
+) -> (Vec<Record<'a>>, usize) {
     let mut records = Vec::new();
     let mut push = |line_start: usize, mut line: &'a [u8]| {
         let mut offset = input_offset + line_start as u64;

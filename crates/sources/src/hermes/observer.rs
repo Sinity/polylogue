@@ -36,7 +36,8 @@ struct Atof;
 static FIELDS: Fields = Fields::new(
     "atof",
     &[
-        ("atof_version", Rule::Read(T::Number)),
+        // Written as a string ("0.1"); only that version is read.
+        ("atof_version", Rule::Read(T::String)),
         ("kind", Rule::Read(T::String)),
         ("uuid", Rule::Read(T::String)),
         ("parent_uuid", Rule::Read(T::String)),

@@ -2,9 +2,9 @@
 //! key or a selected row's order values, never by a row number, and it binds
 //! the rewrite version of every session the reading composes. An append to a
 //! session never stales a cursor; a rewrite of anything already indexed does.
-use crate::{BlobHash, MessageId, SessionId, hex};
+use crate::{BlobHash, MessageId, SessionId, hex, unhex};
 use query_language::cursor::OrderPosition;
-pub use query_language::identity::QuestionId;
+pub use query_language::identity::QueryId;
 use serde::{Deserialize, Serialize};
 
 /// One place in a session's transcript lines: a message header (no block), one of
@@ -294,7 +294,8 @@ pub struct SelectionLocator {
 pub struct ItemPlace {
     pub selection: SelectionLocator,
     pub item: u64,
-    /// Unicode scalar position in the complete C1-safe encoded ReadItem JSON.
+    /// Unicode scalar position: in the item's text when a session page cut a
+    /// text item, otherwise in the complete C1-safe encoded ReadItem JSON.
     pub character: u64,
     /// Digest of that complete encoded item, including its original Source.
     pub item_hash: BlobHash,
@@ -304,7 +305,7 @@ pub struct ItemPlace {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReadFraming {
-    Query { query_id: QuestionId },
+    Query { query_id: QueryId },
     Object { run: crate::RunId },
 }
 impl ReadFraming {
@@ -343,7 +344,7 @@ pub struct CursorSeal {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Sealed<C> {
+struct SealedCursorBody<C> {
     index_instance: String,
     cursor: C,
 }
@@ -353,7 +354,7 @@ impl CursorSeal {
     /// its keyed digest. `domain` names the kind of cursor, so a cursor of
     /// one kind never opens as another.
     pub fn seal(&self, domain: &[u8], cursor: &impl Serialize) -> String {
-        let payload = serde_json::to_vec(&Sealed {
+        let payload = serde_json::to_vec(&SealedCursorBody {
             index_instance: self.index_instance.clone(),
             cursor,
         })
@@ -376,15 +377,16 @@ impl CursorSeal {
         let payload = unhex(payload).ok_or(CursorError::Invalid)?;
         let mac = blake3::Hash::from_hex(mac).map_err(|_| CursorError::Invalid)?;
         if self.digest(domain, &payload) != mac {
-            let index_instance = serde_json::from_slice::<Sealed<serde::de::IgnoredAny>>(&payload)
-                .map(|sealed| sealed.index_instance);
+            let index_instance =
+                serde_json::from_slice::<SealedCursorBody<serde::de::IgnoredAny>>(&payload)
+                    .map(|sealed| sealed.index_instance);
             return Err(match index_instance {
                 Ok(index_instance) if index_instance != self.index_instance => CursorError::Stale,
                 _ => CursorError::Invalid,
             });
         }
-        let sealed =
-            serde_json::from_slice::<Sealed<C>>(&payload).map_err(|_| CursorError::Invalid)?;
+        let sealed = serde_json::from_slice::<SealedCursorBody<C>>(&payload)
+            .map_err(|_| CursorError::Invalid)?;
         // The key can outlive an index instance; the index instance it names decides.
         if sealed.index_instance != self.index_instance {
             return Err(CursorError::Stale);
@@ -442,25 +444,6 @@ const OPTIONS_DOMAIN: &str = "read-options-2:";
 pub fn options_digest(parts: &impl Serialize) -> String {
     let bytes = serde_json::to_vec(parts).expect("reading options always encode");
     format!("{OPTIONS_DOMAIN}{}", blake3::hash(&bytes).to_hex())
-}
-
-fn unhex(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
-        return None;
-    }
-    text.as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|[high, low]| Some((digit(*high)? << 4) | digit(*low)?))
-        .collect()
-}
-fn digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

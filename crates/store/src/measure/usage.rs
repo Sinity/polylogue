@@ -1,9 +1,9 @@
 //! Usage and API-equivalent cost over a selection's own model responses,
-//! plus recorded usage readings and per-session totals at the own and
+//! plus recorded usage parses and per-session totals at the own and
 //! with-parents grains.
 use super::{Selection, hidden_sessions};
 use crate::ConnExt as _;
-use crate::encoding::Columns;
+use crate::row::Columns;
 use crate::{Reader, Result};
 use polylogue_model::money::Amount;
 use serde::Serialize;
@@ -188,7 +188,9 @@ fn row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Row> {
     })
 }
 
-pub(super) fn report(reader: &Reader<'_>, selection: &Selection) -> Result<UsageMeasure> {
+/// Tokens by kind and cost over the selection, at the own grain: each model
+/// response once, however many sessions show it.
+pub fn usage(reader: &Reader<'_>, selection: &Selection) -> Result<UsageMeasure> {
     let (cond, params) = selection.condition();
     let conn = reader.conn()?;
     let mut total = conn.query_row(
@@ -275,7 +277,7 @@ pub struct Totals {
     /// Response total, unknown when source items lack response boundaries.
     pub messages: Option<u64>,
     pub known_response_messages: u64,
-    /// None with parents: readings not tied to a response cannot be
+    /// None with parents: parses not tied to a response cannot be
     /// assigned to inherited response history.
     pub recorded_usage: Option<RecordedUsage>,
     pub tokens: TokensByKind,
@@ -283,7 +285,7 @@ pub struct Totals {
 }
 
 /// Usage of each session in the selection (by session key), at both grains.
-pub(super) fn per_session(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<SessionUsage>> {
+pub fn sessions(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<SessionUsage>> {
     let (cond, params) = selection.condition();
     let conn = reader.conn()?;
     let mut stmt = conn.prepare(&format!(
@@ -350,8 +352,8 @@ fn totals(reader: &Reader<'_>, cond: &str) -> Result<Totals> {
     })
 }
 
-/// Independent readings have their own denominator. Known sums cover only
-/// validated fresh measured reports; unconfirmed readings remain in Events.
+/// Independent parses have their own denominator. Known sums cover only
+/// validated fresh measured reports; unconfirmed parses remain in Events.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct RecordedUsage {
     pub observations: u64,

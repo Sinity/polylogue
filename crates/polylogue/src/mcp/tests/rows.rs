@@ -281,7 +281,8 @@ fn import_provider_is_act_access() {
 #[test]
 fn mcp_and_cli_print_the_same_step_text() {
     use crate::protocol::line::{StepAnswer, StepOutcome, StepReport, StepsAnswer};
-    use polylogue_model::user::{AssertQueryOutcome, KeptPart, SaveReport, SavedPart};
+    use polylogue_model::saved_queries::SavedResultSummary;
+    use polylogue_model::user::{AssertQueryOutcome, SaveReport, SavedPart};
     let at = polylogue_model::Timestamp::from_unix_ms(1_767_225_600_000).unwrap();
     let done = |verb: &str, reply: StepAnswer| StepReport {
         verb: verb.into(),
@@ -321,14 +322,13 @@ fn mcp_and_cli_print_the_same_step_text() {
                         revision: 1,
                         new_revision: true,
                     }),
-                    saved_rows: KeptPart {
+                    saved_rows: SavedResultSummary {
                         result: "result:kept-1".into(),
                         rows: 3,
                         at,
                     },
                     watch: None,
                     repeat: false,
-                    pending: false,
                 }),
             ),
             done(
@@ -336,7 +336,6 @@ fn mcp_and_cli_print_the_same_step_text() {
                 StepAnswer::WroteEach(AssertQueryOutcome {
                     id: Some("tag-request".into()),
                     repeat: false,
-                    pending: false,
                     targets: 2,
                     written: 2,
                     already: vec![],
@@ -348,7 +347,7 @@ fn mcp_and_cli_print_the_same_step_text() {
         "harness command:    cd /home/op/project && codex resume step-text\n\
          with context:       polylogue session:codex:step-text brief\n\
          \nsaved   query:open-work (revision 1): runs again each time you use it\n\
-         kept    result:kept-1 (3 rows, {at}), now result:open-work\n\
+         rows    result:kept-1 (3 rows, {at}), now result:open-work\n\
          \ntagged 2 rows\n"
     );
     assert_eq!(line_text(&line).unwrap(), expected);

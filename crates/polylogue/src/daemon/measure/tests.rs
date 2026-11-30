@@ -41,7 +41,6 @@ fn measures_on_a_fresh_reader_see_current_tags_without_a_preceding_query() {
         (None, None),
         1_700_000_100_000,
         &day,
-        None,
     )
     .unwrap();
     assert_eq!(usage["known_response_messages"], 2);
@@ -56,7 +55,6 @@ fn measures_on_a_fresh_reader_see_current_tags_without_a_preceding_query() {
         (None, None),
         1_700_000_100_000,
         &day,
-        None,
     )
     .unwrap();
     assert_eq!(quota["now"], 1_700_000_100_000_i64);

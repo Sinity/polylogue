@@ -86,11 +86,11 @@ The last paragraph has no slot comment: someone just wrote it, and check-in make
 
 - **Header.** YAML front matter with `page` (the name; changing it renames the page), `title`, `template` (honoured only when creating), `about`, `layout`, `brief`, `scope`, `params` and `tags`; `base` is written by Polylogue and names the page root, its revision and the position the file was read at. A file without `base` creates a page, named by `page`, else by the file name; naming a page that exists is refused with its `edit` line. Unknown keys are refused, listing the known ones. The title lives in the header, so the body's top-level sections are `##`; a `#` line is refused with that reason.
 - **Slot comments.** An HTML comment on its own line directly before an element: `<!-- slot ID [rN] [WORD]… -->`. Check-in reads the slot ID (a short prefix unique within the page), the base revision `rN`, `fixed` or `current`, and `N parts` (the element count of a note with several elements); every other word (kind, author, `proposed`, `also on …`) is written for the reader and ignored. Comments are invisible in rendered Markdown.
-- **Text.** A paragraph, list, quotation, table or fenced block is one element, and one element is one slot unless its slot comment says `N parts`. A paragraph may open with the markup prefix `::kind(args): ` for kinds other than `note`; the arguments are the markup's (`reverse_if=`, `replies_to=`, `evidence=` …, [markup.md](markup.md)).
+- **Text.** A paragraph, list, quotation, table or fenced block is one element, and one element is one slot unless its slot comment says `N parts`. A paragraph may open with the markup prefix `::kind(args): ` for kinds other than `note`; the arguments are the markup's (`reverse_if=`, `replies_to=`, `evidence=` …, [annotations.md](annotations.md#markup)).
 - **Links, citations, embeds and inclusions** are the Markdown forms of [page-text.md](page-text.md#the-four-relations). A slot's footnote definitions follow its element, before the next slot comment; labels are unique within the file and numbered page-wide.
 - **Excerpt.** A quotation whose last line is a source line, `— LABEL <REF> [b3:HASH]`. The label and hash are written by Polylogue and ignored on check-in.
 - **Embed or inclusion.** A paragraph holding only `![caption](REF "form")`.
-- **Query.** A fenced block whose info string is `query [FORM] [kept result:ID]`; its content is the question.
+- **Query.** A fenced block whose info string is `query [FORM] [saved result:ID]`; its content is the question.
 - **Generated regions.** `<!-- generated: … -->` … `<!-- /generated -->` after an embed, query or section inclusion: rows, cards and included sections, written for reading and never checked in.
 - **Conflicts.** [Conflicts](#conflicts) have their own region form.
 
@@ -112,7 +112,7 @@ The last paragraph has no slot comment: someone just wrote it, and check-in make
 | a footnote's quote edited, or a footnote giving a container and a quote | resolved by quote within that container |
 | a footnote reference removed from text | committed; the reply lists `slot 7q2m: removed citation [^1] (codex:01a20000-0005)`, and the paragraph's grounding is computed again |
 | an embed's form changed | a slot revision |
-| a query's text changed; `kept result:ID` removed; `kept` added | a new question; back to live; a new kept result now |
+| a query's text changed; `saved result:ID` removed; `kept` added | a new question; back to live; a new saved result now |
 | a value's alt text | ignored: it is the rendered value |
 | a generated region edited | ignored; the reply says so and names where to edit (the source page) |
 | a conflict region left with one text | one revision revising both heads |

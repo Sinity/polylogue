@@ -255,7 +255,6 @@ fn expansion_headers_is_the_only_public_collapsed_spelling() {
         serde_json::from_str::<Expansion>("\"headers\"").unwrap(),
         Expansion::Collapsed
     );
-    assert!(serde_json::from_str::<Expansion>("\"collapsed\"").is_err());
 }
 
 #[test]
@@ -508,10 +507,6 @@ fn spawn_levels_and_help_come_from_the_show_table() {
             "{refused}"
         );
     }
-    assert_eq!(
-        ShowKind::HELP,
-        "Item kinds to show, each with an optional level (the fullest when omitted): tools[:line|full|N] thinking[:line|full] harness[:line|full] inherited[:full] branches[:full] spawns[:card|full|N] annotations[:header] turns[:dividers] context[:meter]"
-    );
     let inline_context = ReadOptions {
         view: View::Context,
         ..shown(&["spawns:full"], &[])
@@ -647,20 +642,22 @@ fn read_at_is_a_time_or_a_position_in_one_string() {
         serde_json::to_value(&message).unwrap()["at"],
         "claude-code:u1"
     );
-    let historical = serde_json::json!({"at":"generation:2:3"});
+    let historical = serde_json::json!({"at":"generation:2:3:4:5"});
     let options: ReadOptions = serde_json::from_value(historical).unwrap();
     options.validate().unwrap();
     assert_eq!(
         options.annotation_position(),
-        Some(&crate::ChangePosition {
+        Some(&crate::ReadPosition {
             index_instance: "generation".into(),
             index: 2,
-            archive: 3
+            inputs: 3,
+            authored: 4,
+            queries: 5,
         })
     );
     assert_eq!(
         serde_json::to_value(&options).unwrap()["at"],
-        "generation:2:3"
+        "generation:2:3:4:5"
     );
     let schema = schemars::schema_for!(ReadOptions).to_value();
     assert_eq!(

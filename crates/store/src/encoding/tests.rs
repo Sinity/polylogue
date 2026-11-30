@@ -123,7 +123,8 @@ fn block_rows_separate_text_and_data_and_restore_the_complete_value() {
         let block: Block = serde_json::from_value(value).unwrap();
         let text = block_text(&block).map(str::to_owned);
         let data = block_data(&block).cloned();
-        let mut restored = unpack_block(&pack_block(&block).unwrap()).unwrap();
+        let packed = pack_bytes(&block_bytes(&block).unwrap()).unwrap();
+        let mut restored = unpack_block(&packed).unwrap();
         assert!(block_data(&restored).is_none());
         if let Some(text) = text {
             assert!(block_text(&restored).is_none());
@@ -318,7 +319,7 @@ fn boundary_suppliedness_and_unassociated_usage_survive_row_codecs() {
         let row = RowPacker::new().unwrap().pack_json(&message).unwrap();
         assert_eq!(unpack_json::<Message>(&row).unwrap(), message);
     }
-    let reading = polylogue_model::UsageReport {
+    let report = polylogue_model::UsageReport {
         report_id: "synthetic-reading".into(),
         usage: polylogue_model::Usage {
             input: Some(0),
@@ -341,7 +342,7 @@ fn boundary_suppliedness_and_unassociated_usage_survive_row_codecs() {
         at: None,
         after: None,
         range: Some((1, 2)),
-        data: serde_json::to_value(&reading).unwrap(),
+        data: serde_json::to_value(&report).unwrap(),
     };
     let mut packer = crate::content::Packer::default();
     let mut stated = event.clone();
@@ -351,14 +352,13 @@ fn boundary_suppliedness_and_unassociated_usage_survive_row_codecs() {
     let (fields, data) = piece.split_at(prepared.fields_length as usize);
     assert_eq!(
         read_json::<polylogue_model::UsageReport>(data).unwrap(),
-        reading
+        report
     );
     let mut fields: Event = read_json(fields).unwrap();
     fields.data = event.data.clone();
     assert_eq!(fields, event);
 }
 
-mod columns;
 mod dictionary;
 
 proptest::proptest! {
@@ -370,7 +370,7 @@ proptest::proptest! {
         b in (proptest::option::of(proptest::num::i64::ANY), "[a-c]{0,3}", proptest::num::i64::ANY, -2i64..3),
     ) {
         let bytes = |(time, input, seq, position): &(Option<i64>, String, i64, i64)| {
-            session_order(*time, input, *seq, *position)
+            message_order_key(*time, input, *seq, *position)
         };
         let digest = |input: &str| blake3::hash(input.as_bytes()).as_bytes()[..16].to_vec();
         let fields = |(time, input, seq, position): &(Option<i64>, String, i64, i64)| {
@@ -386,4 +386,48 @@ fn text_hash_is_blake3_of_the_composed_form() {
     let composed = *blake3::hash("caf\u{e9}".as_bytes()).as_bytes();
     assert_eq!(normalized_text_hash("caf\u{e9}"), composed);
     assert_eq!(normalized_text_hash("cafe\u{301}"), composed);
+}
+
+/// Two copies of one hook invocation, saved with slightly different bytes,
+/// are one event: they share its session and `event_id`. Another
+/// invocation, or the same ID in another session, is another event.
+#[test]
+fn hook_event_copies_with_differing_bytes_share_one_identity() {
+    let event = |session: &str, data: serde_json::Value| Event {
+        at_quality: polylogue_model::TimeQuality::Intrinsic,
+        at_precision: Some(polylogue_model::Precision::Instant),
+        at_until: None,
+        session: Some(polylogue_model::SessionId::parse(session).unwrap()),
+        kind: "hook_stop".into(),
+        at: polylogue_model::Timestamp::from_unix_ms(1_000),
+        after: None,
+        range: Some((0, 10)),
+        data,
+    };
+    let id = |e: &Event| event_content_id(e).unwrap();
+    let first = event("claude-code:s", json!({"event_id": "e1", "cwd": "/w"}));
+    let resaved = event(
+        "claude-code:s",
+        json!({"event_id": "e1", "cwd": "/w", "recorder": "later"}),
+    );
+    assert_eq!(id(&first), id(&resaved));
+    assert_ne!(
+        id(&first),
+        id(&event(
+            "claude-code:s",
+            json!({"event_id": "e2", "cwd": "/w"})
+        ))
+    );
+    assert_ne!(
+        id(&first),
+        id(&event(
+            "claude-code:other",
+            json!({"event_id": "e1", "cwd": "/w"})
+        ))
+    );
+    // Without an event ID the content names the event.
+    assert_ne!(
+        id(&event("claude-code:s", json!({"cwd": "/w"}))),
+        id(&event("claude-code:s", json!({"cwd": "/x"})))
+    );
 }

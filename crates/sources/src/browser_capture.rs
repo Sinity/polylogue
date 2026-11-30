@@ -15,11 +15,10 @@
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 1;
 
 parser_modules! {
     mod files;
-    mod grok;
 }
 
 use crate::document::first_byte;
@@ -168,7 +167,7 @@ static OTHER_BLOCK_FIELDS: Fields = Fields::new(
 
 /// The origin a capture's `session.provider` names: the provider's export
 /// origin, so a capture and an export of one conversation unite.
-pub fn origin_of(provider: &str) -> &str {
+pub(crate) fn origin_of(provider: &str) -> &str {
     crate::origin::by_extension_name(provider).map_or(provider, |o| o.name)
 }
 
@@ -208,7 +207,7 @@ impl NativeShape {
 
 /// The session mode of a provider's temporary chat, which the provider does
 /// not keep: the capture may be its only copy.
-pub const TEMPORARY_MODE: &str = "temporary";
+pub(crate) const TEMPORARY_MODE: &str = "temporary";
 
 impl DocumentParser for Capture {
     fn document(&self, bytes: &[u8], out: &mut Output, records: &mut Records) {
@@ -282,6 +281,7 @@ impl DocumentParser for Capture {
         }
         let first_message = sink.out.messages.len();
         let first_session = sink.out.sessions.len();
+        let mut elsewhere = false;
         match (native, raw) {
             (Some(NativeShape::CodexCloud), Some(raw)) => {
                 let result = serde_json::to_vec(raw)
@@ -306,14 +306,21 @@ impl DocumentParser for Capture {
                 crate::claude_ai::conversation(raw, &mut sink);
             }
             (Some(NativeShape::Grok), Some(raw)) => {
-                grok::conversation(
+                crate::grok::capture(
                     raw,
                     capture.get("session").unwrap_or(&Json::Null),
                     &mut sink,
                 );
             }
             _ => match capture.get("session").filter(|s| s.is_object()) {
-                Some(session) => turns(origin, session, &mut sink),
+                Some(session) => match page_elsewhere(&capture, origin, session) {
+                    Some(reason) => {
+                        elsewhere = true;
+                        sink.records
+                            .record("session", &RecordOutcome::skipped(reason));
+                    }
+                    None => turns(origin, session, &mut sink),
+                },
                 None => sink.records.record(
                     "session",
                     &RecordOutcome::unreadable("neither provider JSON nor turns"),
@@ -328,13 +335,13 @@ impl DocumentParser for Capture {
         if capture
             .pointer("/session/session_kind")
             .and_then(Json::as_str)
-            == Some("temporary")
+            == Some(TEMPORARY_MODE)
         {
             for row in &mut sink.out.sessions[first_session..] {
                 row.mode = Some(TEMPORARY_MODE.to_owned());
             }
         }
-        if let Some(session) = session {
+        if let Some(session) = session.filter(|_| !elsewhere) {
             let provenance = capture.get("provenance").cloned().unwrap_or(Json::Null);
             sink.out.events.push({ let (at,time_accuracy)=crate::time::parts(provenance.get("captured_at").and_then(time_of).map(crate::time::SourceTime::captured)); Event {
                 session: Some(session),
@@ -355,6 +362,31 @@ impl DocumentParser for Capture {
         }
         attach_files(&capture, origin, first_message, &mut sink);
     }
+}
+
+/// Why a capture's normalized turns are not this conversation's: its page
+/// (`provenance.source_url`) is not the conversation page the origin declares
+/// for its `provider_session_id`, as when an older extension labelled an
+/// ordinary social page as a provider chat. `None` when the page is the
+/// conversation's own, or the capture names no page.
+fn page_elsewhere(capture: &Json, origin: &str, session: &Json) -> Option<String> {
+    let url = capture
+        .pointer("/provenance/source_url")
+        .and_then(Json::as_str)
+        .filter(|url| !url.trim().is_empty())?;
+    let expected = session
+        .str("provider_session_id")
+        .filter(|id| !id.is_empty())
+        .and_then(|id| session_id(origin, id));
+    if expected.is_some() && crate::origin::conversation_session(url) == expected {
+        return None;
+    }
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let segment = path.split(['/', '?', '#']).next().unwrap_or("");
+    Some(format!(
+        "the captured page {host}/{segment} is not this conversation's page"
+    ))
 }
 
 /// The extension's normalized turns, for a provider page that exposed no

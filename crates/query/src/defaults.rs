@@ -46,6 +46,7 @@ impl DefaultId {
                 "root",
                 "depth",
                 "connected",
+                "family",
                 "link",
                 "id",
             ],
@@ -223,7 +224,7 @@ fn named_fields(top: &[&Condition], unit: Unit) -> HashSet<String> {
 /// unit it lifts only the session's visibility default; the unit's own
 /// row defaults (duplicate copies, the active path) still apply, the
 /// same as reading `X | unit`.
-pub fn names_a_session(c: &Condition, unit: Unit, origins: &[String]) -> bool {
+fn names_a_session(c: &Condition, unit: Unit, origins: &[String]) -> bool {
     if unit == Unit::Sessions {
         return false;
     }

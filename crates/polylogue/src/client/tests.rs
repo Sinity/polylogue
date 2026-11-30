@@ -10,7 +10,7 @@ impl Read for Trickle<'_> {
         Ok(count)
     }
 }
-impl Receive for Trickle<'_> {
+impl DeadlineRead for Trickle<'_> {
     fn wait_until(&mut self, _: Option<Instant>) -> io::Result<()> {
         Ok(())
     }
@@ -99,9 +99,11 @@ fn a_caller_that_stops_at_an_event_reads_no_further() {
 #[test]
 fn an_async_caller_that_cancels_hangs_up_its_connection() {
     let dir = tempfile::tempdir().unwrap();
-    let archive = Archive::at(dir.path());
-    std::fs::create_dir_all(archive.socket().parent().unwrap()).unwrap();
-    let listener = std::os::unix::net::UnixListener::bind(archive.socket()).unwrap();
+    let address = Address {
+        archive: Archive::at(dir.path()),
+        socket: dir.path().join("daemon.sock"),
+    };
+    let listener = crate::socket::bind(&address.socket).unwrap();
     // A daemon that takes the request and never answers; its read ends when
     // the caller hangs up.
     let daemon = std::thread::spawn(move || {
@@ -117,7 +119,7 @@ fn an_async_caller_that_cancels_hangs_up_its_connection() {
         .unwrap();
     let answer = runtime
         .block_on(async {
-            let target = Target::Archive(archive);
+            let target = Target::Daemon(address);
             let call = call_as_bounded(&target, &request, &cancelled, this_process(), None);
             let cancel = async {
                 tokio::time::sleep(Duration::from_millis(50)).await;

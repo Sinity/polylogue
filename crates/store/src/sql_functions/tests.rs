@@ -120,16 +120,13 @@ fn functions_read_compressed_text_and_percentiles() {
     let conn = Connection::open_in_memory().unwrap();
     register(&conn).unwrap();
     let packed = zstd::bulk::compress("Łódź café".as_bytes(), 3).unwrap();
-    let (text, key, folded): (String, String, String) = conn
-        .query_row(
-            "SELECT pl_text(?1), pl_key(pl_text(?1)), pl_fold('Łódź')",
-            [&packed],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
+    let (text, key): (String, String) = conn
+        .query_row("SELECT pl_text(?1), pl_key(pl_text(?1))", [&packed], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .unwrap();
     assert_eq!(text, "Łódź café");
     assert_eq!(key, "lodz cafe");
-    assert_eq!(folded, "Lódź");
     let (p90, p50, empty): (f64, f64, Option<f64>) = conn
         .query_row(
             "SELECT (SELECT pl_percentile(column1, 90) FROM (VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9),(10),(NULL))),
@@ -145,6 +142,8 @@ fn functions_read_compressed_text_and_percentiles() {
 mod calendar;
 
 mod numeric;
+
+mod references;
 
 #[test]
 fn glob_patterns_keep_case_unicode_and_sql_pattern_characters_literal() {

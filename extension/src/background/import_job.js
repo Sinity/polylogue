@@ -138,6 +138,9 @@ export class ImportJob {
           && page.info.conversations.some((c) => c.updated_at && Date.parse(c.updated_at) < since);
         if (page.info.done || (passedSince && !page.info.next_partition)) {
           position = page.info.next;
+          // The job is finished only once the files its captures named are
+          // downloaded and stored, or have failed with their reason.
+          await this.capturer.downloads();
           await report("finished");
           return;
         }

@@ -23,10 +23,10 @@ impl ProvisionalQueries {
         self.objects.entry(object.id.to_string()).or_insert(object);
         Ok(())
     }
-    /// The one prepared question whose id starts with `prefix`; two are
-    /// ambiguous, as they are among stored questions.
-    fn by_prefix(&self, prefix: &str) -> Result<Option<QuestionId>, QueryError> {
-        let matching: Vec<QuestionId> = self
+    /// The one prepared query whose id starts with `prefix`; two are
+    /// ambiguous, as they are among stored queries.
+    fn by_prefix(&self, prefix: &str) -> Result<Option<QueryId>, QueryError> {
+        let matching: Vec<QueryId> = self
             .objects
             .values()
             .filter(|object| object.id.to_string().starts_with(prefix))
@@ -44,7 +44,7 @@ impl ProvisionalQueries {
     /// The prepared body held by this preflight; reading it persists nothing.
     pub(crate) fn object(
         &self,
-        id: QuestionId,
+        id: QueryId,
     ) -> Option<&polylogue_model::query_objects::QueryObject> {
         self.objects.get(&id.to_string())
     }
@@ -63,7 +63,6 @@ pub(crate) fn prepare_query_plan_on(
     authored: &Connection,
     text: &str,
     supplied: &Bindings,
-    self_session: Option<&str>,
     provisional: Option<&ProvisionalQueries>,
 ) -> Result<Plan, SelectionError> {
     if original.is_autocommit() || authored.is_autocommit() {
@@ -73,44 +72,37 @@ pub(crate) fn prepare_query_plan_on(
         .into());
     }
     if let Ok(Reference::Run(id)) = Reference::parse(text) {
-        let source = crate::source::Source::reading(original)?;
-        let run = crate::query_objects::lookup_run(original, source, &id)?.ok_or_else(|| {
+        let run = crate::query_objects::lookup_run(original, &id)?.ok_or_else(|| {
             SelectionError::invalid(
                 polylogue_model::Code::NotFound,
                 format!("no saved run {id}"),
             )
         })?;
-        let question = run.query_id.ok_or_else(|| {
+        let query_id = run.query_id.ok_or_else(|| {
             SelectionError::invalid(
                 polylogue_model::Code::BadRequest,
-                "this run read an object and has no query question to run again",
+                "this run read an object and has no query to run again",
             )
         })?;
-        let object =
-            crate::query_objects::query_object_on(original, source, &question.to_string())?
-                .or_else(|| provisional.and_then(|prepared| prepared.object(question).cloned()))
-                .ok_or_else(|| QueryError::Unavailable {
-                    reason: format!("run:{id} question query:{question} is unavailable"),
-                })?;
-        // Only the immutable question is reused. Lowering resolves time, here
+        let object = crate::query_objects::query_object_on(original, &query_id.to_string())?
+            .or_else(|| provisional.and_then(|prepared| prepared.object(query_id).cloned()))
+            .ok_or_else(|| QueryError::Unavailable {
+                reason: format!("run:{id}: query:{query_id} is unavailable"),
+            })?;
+        // Only the immutable query is reused. Lowering resolves time, here
         // and private reading marks with this invocation's execution options.
-        return Ok(polylogue_query::plan::replay(
-            &object,
-            polylogue_query::plan::catalog_fingerprint(),
-        )?);
+        return Ok(polylogue_query::plan::rerun(&object)?);
     }
     let bindings = named_definitions(original, authored, text, &supplied.origins, provisional)?;
-    Ok(polylogue_query::plan::prepare(
-        text,
-        &bindings,
-        |condition| resolve_reference(condition, self_session),
-    )?)
+    // `self` stays in the query: the compiler binds it to the calling
+    // session of each execution, so a saved query follows whoever runs it.
+    Ok(polylogue_query::plan::prepare(text, &bindings, |_| Ok(()))?)
 }
 
 /// The ids written as `result:<id>` in `text`, read from its characters:
 /// quoted as the formatter writes them (with `\"`, `\\`, `\n`, `\r` and `\t`
 /// escapes), or bare.
-fn spelled_kept_results(text: &str) -> Vec<String> {
+fn spelled_saved_results(text: &str) -> Vec<String> {
     text.match_indices("result:")
         .filter_map(|(at, prefix)| {
             let rest = &text[at + prefix.len()..];
@@ -149,9 +141,9 @@ fn unquote(text: &str) -> Option<String> {
 }
 
 /// The definitions a query names, and only those: its saved names with
-/// their saved dependencies, the saved questions it names by hash or by
-/// prefix, and the kept results it or those definitions read. Other saved
-/// queries and kept bodies are never read, so an unrelated query costs the
+/// their saved dependencies, the saved queries it names by hash or by
+/// prefix, and the saved results it or those definitions read. Other saved
+/// queries and saved bodies are never read, so an unrelated query costs the
 /// same however many of them are stored.
 pub(crate) fn named_definitions(
     original: &Connection,
@@ -165,16 +157,16 @@ pub(crate) fn named_definitions(
         ..Default::default()
     };
     // Names are read from the syntax before any definition is loaded. Some
-    // syntax (a join's `match.` fields) is checked against a kept result's
-    // columns, so text that does not parse alone is read again with the kept
+    // syntax (a join's `match.` fields) is checked against a saved result's
+    // columns, so text that does not parse alone is read again with the saved
     // results it spells out. Text that still does not parse names nothing
     // more; preparing it reports why.
     let parsed = match polylogue_query::parse::with_catalog(text, &bindings.catalog()) {
         Ok(parsed) => parsed,
         Err(_) => {
-            (bindings.kept, bindings.kept_names) = named_kept_bindings(
+            (bindings.saved_results, bindings.saved_result_names) = named_saved_result_bindings(
                 authored,
-                spelled_kept_results(text).iter().map(String::as_str),
+                spelled_saved_results(text).iter().map(String::as_str),
             )?;
             match polylogue_query::parse::with_catalog(text, &bindings.catalog()) {
                 Ok(parsed) => parsed,
@@ -220,7 +212,7 @@ pub(crate) fn named_definitions(
         }
     }
     // `query:<prefix>`: a unique prefix of 8 or more hex characters names the
-    // saved question it starts. Saved names are never all hex, so a prefix
+    // saved query it starts. Saved names are never all hex, so a prefix
     // cannot shadow one.
     for name in &names {
         let prefix = (8..64).contains(&name.len())
@@ -230,12 +222,7 @@ pub(crate) fn named_definitions(
         if !prefix || bindings.saved.contains_key(name) {
             continue;
         }
-        let stored = crate::query_objects::query_object_on(
-            original,
-            crate::source::Source::reading(original)?,
-            name,
-        )?
-        .map(|found| found.id);
+        let stored = crate::query_objects::query_object_on(original, name)?.map(|found| found.id);
         let found = match stored {
             Some(found) => Some(found),
             None => match provisional {
@@ -256,7 +243,7 @@ pub(crate) fn named_definitions(
         saved_nodes.insert(name.clone(), definition);
         keep_missing(&mut bindings.saved, saved_nodes);
     }
-    for id in polylogue_query::plan::referenced_question_ids(&parsed) {
+    for id in polylogue_query::plan::referenced_query_ids(&parsed) {
         if bindings.saved.contains_key(&id.to_string()) {
             continue;
         }
@@ -268,20 +255,23 @@ pub(crate) fn named_definitions(
             })?;
         keep_missing(&mut bindings.saved, saved_nodes);
     }
-    let mut kept: BTreeSet<String> = polylogue_query::plan::referenced_kept_results(&parsed)
-        .into_iter()
-        .collect();
+    let mut saved_results: BTreeSet<String> =
+        polylogue_query::plan::referenced_saved_results(&parsed)
+            .into_iter()
+            .collect();
     for definition in bindings.saved.values().flatten() {
         if let SavedQueryBody::Available { syntax, .. } = &definition.body {
             match polylogue_query::parse::with_catalog(syntax, &bindings.catalog()) {
-                Ok(saved) => kept.extend(polylogue_query::plan::referenced_kept_results(&saved)),
-                // Text whose syntax needs a kept result's columns names them.
-                Err(_) => kept.extend(spelled_kept_results(syntax)),
+                Ok(saved) => {
+                    saved_results.extend(polylogue_query::plan::referenced_saved_results(&saved))
+                }
+                // Text whose syntax needs a saved result's columns names them.
+                Err(_) => saved_results.extend(spelled_saved_results(syntax)),
             }
         }
     }
-    (bindings.kept, bindings.kept_names) =
-        named_kept_bindings(authored, kept.iter().map(String::as_str))?;
+    (bindings.saved_results, bindings.saved_result_names) =
+        named_saved_result_bindings(authored, saved_results.iter().map(String::as_str))?;
     Ok(bindings)
 }
 
@@ -295,25 +285,24 @@ fn keep_missing(
     }
 }
 
-fn named_kept_bindings<'a>(
+fn named_saved_result_bindings<'a>(
     conn: &Connection,
     ids: impl IntoIterator<Item = &'a str>,
 ) -> crate::Result<(
-    BTreeMap<String, polylogue_query::Kept>,
+    BTreeMap<String, polylogue_query::SavedResultSource>,
     BTreeMap<String, String>,
 )> {
     use rusqlite::OptionalExtension;
     let ids = ids.into_iter().collect::<BTreeSet<_>>();
-    let source = crate::source::Source::reading(conn)?;
-    let mut kept = kept_results_named(conn, source, ids.iter().copied())?;
+    let mut saved_results = saved_results_named(conn, ids.iter().copied())?;
     let mut names = BTreeMap::new();
-    let mut lookup = conn.prepare_cached(&source.sql(
-        "SELECT id FROM @source.saved_rows WHERE name=?1 ORDER BY ran_at DESC,id DESC LIMIT 1",
-    ))?;
+    let mut lookup = conn.prepare_cached(
+        "SELECT id FROM authored.saved_result WHERE name=?1 ORDER BY ran_at DESC,id DESC LIMIT 1",
+    )?;
     for name in ids {
         // Client request IDs are opaque. An exact existing ID always remains
         // addressable, even when it could also be a saved name.
-        if kept.contains_key(name) {
+        if saved_results.contains_key(name) {
             continue;
         }
         let id = lookup
@@ -321,22 +310,21 @@ fn named_kept_bindings<'a>(
             .optional()?
             .ok_or_else(|| StoreError::Selection {
                 code: polylogue_model::Code::NotFound,
-                message: format!("no kept result named {name}"),
+                message: format!("no saved result named {name}"),
             })?;
         names.insert(name.to_owned(), id);
     }
-    kept.extend(kept_results_named(
+    saved_results.extend(saved_results_named(
         conn,
-        source,
         names.values().map(String::as_str),
     )?);
     for (name, id) in &names {
-        let value = kept
+        let value = saved_results
             .get(id)
             .ok_or_else(|| StoreError::NotFound(format!("result:{id}")))?;
-        kept.insert(name.clone(), value.clone());
+        saved_results.insert(name.clone(), value.clone());
     }
-    Ok((kept, names))
+    Ok((saved_results, names))
 }
 
 fn saved_queries_from(
@@ -348,13 +336,13 @@ fn saved_queries_from(
     let mut saved = BTreeMap::<String, Vec<SavedQuery>>::new();
     for (name, definitions) in definitions {
         for definition in definitions {
-            let hash = QuestionId(definition.value.hash.0);
+            let hash = QueryId(definition.value.hash.0);
             let denominator = definition
                 .value
                 .denominator
                 .as_deref()
                 .map(|reference| {
-                    polylogue_query::plan::question_id_from_reference(reference)
+                    polylogue_query::plan::query_id_from_reference(reference)
                         .map_err(SelectionError::from)
                 })
                 .transpose()?;
@@ -415,50 +403,15 @@ fn stored_bindings(
     original: &Connection,
     authored: &Connection,
     provisional: Option<&ProvisionalQueries>,
-    hash: QuestionId,
+    hash: QueryId,
 ) -> Result<Option<BTreeMap<String, Vec<SavedQuery>>>, SelectionError> {
-    let object = crate::query_objects::query_object_on(
-        original,
-        crate::source::Source::reading(original)?,
-        &hash.to_string(),
-    )?
-    .or_else(|| provisional.and_then(|prepared| prepared.object(hash).cloned()));
+    let object = crate::query_objects::query_object_on(original, &hash.to_string())?
+        .or_else(|| provisional.and_then(|prepared| prepared.object(hash).cloned()));
     let Some(object) = object else {
         return Ok(None);
     };
-    crate::query_objects::validate_result_bindings(
-        authored,
-        crate::source::Source::reading(authored)?,
-        &object,
-    )?;
+    crate::query_objects::validate_result_bindings(authored, &object)?;
     Ok(Some(polylogue_query::plan::saved_query_bindings(&object)?))
-}
-
-pub(super) fn resolve_reference(
-    condition: &mut ConditionKind,
-    self_session: Option<&str>,
-) -> Result<(), QueryError> {
-    // `latest` depends on the query's other conditions, so the
-    // compiler resolves it inside the query.
-    let is_self = match condition {
-        ConditionKind::Reference { reference } => reference == "self",
-        ConditionKind::Text {
-            text,
-            mode: TextMode::Word,
-        } => text == "self",
-        _ => false,
-    };
-    if is_self {
-        let id = self_session
-            .map(str::to_owned)
-            .ok_or_else(|| QueryError::NotFound {
-                message: "`self` names the calling session, and this caller is not one".into(),
-            })?;
-        *condition = ConditionKind::Reference {
-            reference: format!("session:{id}"),
-        };
-    }
-    Ok(())
 }
 
 #[cfg(test)]

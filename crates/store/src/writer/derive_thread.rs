@@ -10,29 +10,32 @@
 use super::*;
 use std::sync::mpsc::{Sender, channel};
 
+/// The summary thread's name.
+pub(super) const THREAD: &str = "polylogue-derive";
+
 /// Who waits for a derive pass.
-pub(super) enum Waiting {
-    /// [`WriterSender::derive`]: the pairs derived.
+pub(super) enum DeriveWaiter {
+    /// [`WriterSender::derive`]: the sessions summarized.
     Derive(SyncSender<Result<u64>>),
     /// A flush that also derives: its report, sent once the pass is done.
     Flush(SyncSender<Result<WriteReport>>, Box<WriteReport>),
     /// A background pass, requested without waiting for its derived values.
     Nobody,
     /// One session a reader waits for.
-    Session(crate::summary::ask::Asked),
+    Session(crate::summary::ask::SummaryRequest),
 }
 
 /// The derive thread's handle. Dropping it stops the thread: a computation
 /// in progress is interrupted.
 pub(super) struct DeriveThread {
-    requests: Option<Sender<Waiting>>,
+    requests: Option<Sender<DeriveWaiter>>,
     /// A child of the archive's stop request, also cancelled when the writer ends.
     stopping: crate::cancellation::Cancellation,
     interrupt: Arc<Mutex<Option<rusqlite::InterruptHandle>>>,
     handle: Option<JoinHandle<()>>,
     /// Where readers of this archive ask for sessions, and this thread's
     /// registration there.
-    asking: (Arc<crate::summary::ask::Asking>, u64),
+    asking: (Arc<crate::summary::ask::SummaryWorkerHandle>, u64),
 }
 
 impl DeriveThread {
@@ -42,15 +45,15 @@ impl DeriveThread {
         stopping: crate::cancellation::Cancellation,
         cache_mib: i64,
     ) -> Result<Self> {
-        let (requests, rx) = channel::<Waiting>();
+        let (requests, rx) = channel::<DeriveWaiter>();
         let asking = Arc::clone(&queue.location.summaries);
         let asked = Mutex::new(requests.clone());
-        let registration = asking.serve(move |question| {
+        let registration = asking.serve(move |request| {
             if let Ok(asked) = asked.lock()
-                && let Err(refused) = asked.send(Waiting::Session(question))
-                && let Waiting::Session(question) = refused.0
+                && let Err(refused) = asked.send(DeriveWaiter::Session(request))
+                && let DeriveWaiter::Session(request) = refused.0
             {
-                question.answer(Ok(false));
+                request.answer(Ok(false));
             }
         });
         let interrupt = Arc::new(Mutex::new(None));
@@ -61,9 +64,9 @@ impl DeriveThread {
             stopping: stopping.clone(),
             interrupt: Arc::clone(&interrupt),
             conn: None,
-            unreported: Unreported::default(),
+            unreported: BackgroundFailures::default(),
         };
-        let handle = polylogue_model::spawn_named("polylogue-derive", move || thread.run(&rx))?;
+        let handle = polylogue_model::spawn_named(THREAD, move || thread.run(&rx))?;
         Ok(Self {
             requests: Some(requests),
             stopping,
@@ -75,24 +78,24 @@ impl DeriveThread {
 
     /// Queues a pass; `waiting` is answered when it is done. The writer
     /// has marked what moved and committed everything the pass must see.
-    pub(super) fn request(&self, waiting: Waiting) {
+    pub(super) fn request(&self, waiting: DeriveWaiter) {
         let refused = match &self.requests {
             Some(requests) => requests.send(waiting).err().map(|e| e.0),
             None => Some(waiting),
         };
         match refused {
-            Some(Waiting::Derive(reply)) => {
+            Some(DeriveWaiter::Derive(reply)) => {
                 let _ = reply.send(Err(StoreError::WriterGone));
             }
-            Some(Waiting::Flush(reply, mut report)) => {
+            Some(DeriveWaiter::Flush(reply, mut report)) => {
                 report.errors.push(polylogue_model::Failure::new(
                     "derive",
                     &StoreError::WriterGone,
                 ));
                 let _ = reply.send(Ok(*report));
             }
-            Some(Waiting::Session(question)) => question.answer(Err(StoreError::WriterGone)),
-            Some(Waiting::Nobody) | None => {}
+            Some(DeriveWaiter::Session(request)) => request.answer(Err(StoreError::WriterGone)),
+            Some(DeriveWaiter::Nobody) | None => {}
         }
     }
 
@@ -124,21 +127,21 @@ struct Worker {
     queue: WriterQueue,
     stopping: crate::cancellation::Cancellation,
     interrupt: Arc<Mutex<Option<rusqlite::InterruptHandle>>>,
-    /// The connection and the generation its calculations belong to.
-    conn: Option<(Connection, String)>,
+    /// The read connection the calculations read on.
+    conn: Option<Connection>,
     /// Failures of passes nobody waited for, reported with the next flush.
-    unreported: Unreported,
+    unreported: BackgroundFailures,
 }
 
 /// Failures of background passes, kept as the latest message and a count so
 /// a failure that repeats for the life of the process does not grow memory.
 #[derive(Default)]
-pub(super) struct Unreported {
+pub(super) struct BackgroundFailures {
     latest: Option<polylogue_model::Failure>,
     count: u64,
 }
 
-impl Unreported {
+impl BackgroundFailures {
     pub(super) fn push(&mut self, error: polylogue_model::Failure) {
         self.latest = Some(error);
         self.count += 1;
@@ -157,14 +160,26 @@ impl Unreported {
 }
 
 impl Worker {
-    fn run(mut self, requests: &Receiver<Waiting>) {
+    fn run(mut self, requests: &Receiver<DeriveWaiter>) {
         let _worker = crate::timing::worker();
         let mut queued = Vec::new();
+        // Sessions left waiting for a chain still being parsed: a pass
+        // nobody asked for runs once they have waited long enough.
+        let mut waiting_left = false;
         loop {
             if queued.is_empty() {
-                match requests.recv() {
+                let next = if waiting_left {
+                    match requests.recv_timeout(crate::summary::SETTLE_AFTER) {
+                        Ok(first) => Ok(first),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(DeriveWaiter::Nobody),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
+                    }
+                } else {
+                    requests.recv().map_err(|_| ())
+                };
+                match next {
                     Ok(first) => queued.push(first),
-                    Err(_) => break,
+                    Err(()) => break,
                 }
             }
             queued.extend(requests.try_iter());
@@ -172,12 +187,12 @@ impl Worker {
             // answered by one pass, which starts after all of them were made.
             let (asked, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut queued)
                 .into_iter()
-                .partition(|w| matches!(w, Waiting::Session(_)));
+                .partition(|w| matches!(w, DeriveWaiter::Session(_)));
             self.answer(
                 asked
                     .into_iter()
                     .filter_map(|w| match w {
-                        Waiting::Session(question) => Some(question),
+                        DeriveWaiter::Session(request) => Some(request),
                         _ => None,
                     })
                     .collect(),
@@ -192,17 +207,28 @@ impl Worker {
                 let mut asked = Vec::new();
                 for w in requests.try_iter() {
                     match w {
-                        Waiting::Session(question) => asked.push(question),
+                        DeriveWaiter::Session(request) => asked.push(request),
                         other => later.borrow_mut().push(other),
                     }
                 }
                 asked
             };
-            let result = crate::timing::time(crate::timing::Stage::Derive, || self.pass(&asked));
+            // A caller that waits takes every due session; a pass after a
+            // commit leaves those whose chain is still being parsed.
+            let every = waiting
+                .iter()
+                .any(|w| matches!(w, DeriveWaiter::Derive(_) | DeriveWaiter::Flush(..)));
+            let result = crate::timing::time(crate::timing::PassStage::Derive, || {
+                self.pass(&asked, every)
+            });
+            waiting_left = self
+                .conn
+                .as_ref()
+                .is_some_and(|conn| crate::summary::any_waiting(conn).unwrap_or(false));
             queued.extend(later.into_inner());
             for waiting in waiting {
                 match waiting {
-                    Waiting::Derive(reply) => {
+                    DeriveWaiter::Derive(reply) => {
                         let _ = reply.send(match &result {
                             Ok(n) => Ok(*n),
                             Err(StoreError::WriterGone) => Err(StoreError::WriterGone),
@@ -211,7 +237,7 @@ impl Worker {
                             ))),
                         });
                     }
-                    Waiting::Flush(reply, mut report) => {
+                    DeriveWaiter::Flush(reply, mut report) => {
                         self.unreported.drain_into(&mut report.errors);
                         if let Err(e) = &result {
                             report
@@ -220,46 +246,34 @@ impl Worker {
                         }
                         let _ = reply.send(Ok(*report));
                     }
-                    Waiting::Nobody => {
+                    DeriveWaiter::Nobody => {
                         if let Err(e) = &result {
                             self.unreported
                                 .push(polylogue_model::Failure::new("derive", e));
                         }
                     }
-                    Waiting::Session(_) => unreachable!("answered before the pass"),
+                    DeriveWaiter::Session(_) => unreachable!("answered before the pass"),
                 }
             }
         }
     }
 
-    /// Computes the sessions readers wait for. While no index this build
-    /// reads is installed none is computed: there is nothing to read.
-    fn answer(&mut self, asked: Vec<crate::summary::ask::Asked>) {
+    /// Computes the sessions readers wait for.
+    fn answer(&mut self, asked: Vec<crate::summary::ask::SummaryRequest>) {
         if asked.is_empty() {
-            return;
-        }
-        if !self
-            .queue
-            .location
-            .index_files()
-            .is_ok_and(|files| files.serves())
-        {
-            for question in asked {
-                question.answer(Ok(false));
-            }
             return;
         }
         let pass = match self.open().and_then(|_| crate::summary::Pass::builtin()) {
             Ok(pass) => pass,
             Err(e) => {
                 let failure = polylogue_model::Failure::new("derive", &e);
-                for question in asked {
-                    question.answer(Err(StoreError::Failed(failure.clone())));
+                for request in asked {
+                    request.answer(Err(StoreError::Failed(failure.clone())));
                 }
                 return;
             }
         };
-        let (conn, generation) = self.conn.as_ref().expect("opened above");
+        let conn = self.conn.as_ref().expect("opened above");
         let queue = &self.queue;
         let stopping = &self.stopping;
         let result = pass.answer(
@@ -269,8 +283,8 @@ impl Worker {
                 queue
                     .archive
                     .dispatch()
-                    .reach(REQUESTED_SUMMARY_COMPUTED, DispatchPhase::Owned)?;
-                queue.ask(|reply| Msg::DeriveWrite(generation.clone(), Box::new(write), reply))
+                    .reach(REQUESTED_SUMMARY_COMPUTED, DispatchStage::Owned)?;
+                queue.ask(|reply| IndexWriterMessage::DeriveWrite(Box::new(write), reply))
             },
             &|| stopping.is_cancelled(),
             asked,
@@ -282,30 +296,25 @@ impl Worker {
     }
 
     fn open(&mut self) -> Result<()> {
-        if self
-            .conn
-            .as_ref()
-            .is_none_or(|(_, generation)| !self.queue.published.is_generation(generation))
-        {
-            self.conn.take();
-            let conn = self.queue.location.open_index_connection(
-                &self.index_db,
-                crate::archive::index_build::Reads::Serving,
-            )?;
-            let generation = index_generation(&conn)?;
+        if self.conn.is_none() {
+            let conn = self.queue.location.open_index_connection(&self.index_db)?;
             conn.pragma_update(None, "cache_size", -(self.cache_mib * 1024))?;
             let stopping = self.stopping.clone();
             conn.progress_handler(10_000, Some(move || stopping.is_cancelled()))?;
             *self.interrupt.lock().map_err(|_| StoreError::WriterGone)? =
                 Some(conn.get_interrupt_handle());
-            self.conn = Some((conn, generation));
+            self.conn = Some(conn);
         }
         Ok(())
     }
 
-    fn pass(&mut self, asked: &dyn Fn() -> Vec<crate::summary::ask::Asked>) -> Result<u64> {
+    fn pass(
+        &mut self,
+        asked: &dyn Fn() -> Vec<crate::summary::ask::SummaryRequest>,
+        every: bool,
+    ) -> Result<u64> {
         self.open()?;
-        let (conn, generation) = self.conn.as_ref().expect("opened above");
+        let conn = self.conn.as_ref().expect("opened above");
         let pass = crate::summary::Pass::builtin()?;
         let queue = &self.queue;
         let stopping = &self.stopping;
@@ -316,11 +325,12 @@ impl Worker {
                 queue
                     .archive
                     .dispatch()
-                    .reach(DERIVE_COMPUTED, DispatchPhase::Owned)?;
-                queue.ask(|reply| Msg::DeriveWrite(generation.clone(), Box::new(write), reply))
+                    .reach(DERIVE_COMPUTED, DispatchStage::Owned)?;
+                queue.ask(|reply| IndexWriterMessage::DeriveWrite(Box::new(write), reply))
             },
             &|| stopping.is_cancelled(),
             asked,
+            every,
         );
         match result {
             Err(StoreError::Sqlite(error))
@@ -351,18 +361,18 @@ impl WriterSender {
     pub fn pause_derive_for_test(&self) -> DispatchPause {
         self.0
             .archive
-            .pause_user_dispatch_for_test(DERIVE_COMPUTED, DispatchPhase::Owned)
+            .pause_user_dispatch_for_test(DERIVE_COMPUTED, DispatchStage::Owned)
     }
 
     /// Holds the wave computed for a summary request before it is applied.
     pub fn pause_requested_summary_for_test(&self) -> DispatchPause {
         self.0
             .archive
-            .pause_user_dispatch_for_test(REQUESTED_SUMMARY_COMPUTED, DispatchPhase::Owned)
+            .pause_user_dispatch_for_test(REQUESTED_SUMMARY_COMPUTED, DispatchStage::Owned)
     }
 
     /// Holds the archive writer at `phase` of the user write `id`.
-    pub fn pause_user_dispatch_for_test(&self, id: &str, phase: DispatchPhase) -> DispatchPause {
+    pub fn pause_user_dispatch_for_test(&self, id: &str, phase: DispatchStage) -> DispatchPause {
         self.0.archive.pause_user_dispatch_for_test(id, phase)
     }
 }

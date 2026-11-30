@@ -1,7 +1,7 @@
 //! The parents home, read after the real engine has stored its files.
 use polylogue_model::{SessionId, SessionKind, WrittenBy};
 use polylogue_store::query::{Options, compile};
-use polylogue_testkit::{Morrow, Set};
+use polylogue_testkit::{Morrow, MorrowSet};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
@@ -96,7 +96,7 @@ fn parents_set_lineage_matches_morrow_facts() {
             2,
         ),
     ];
-    let w = Morrow::build(Set::Parents);
+    let w = Morrow::build(MorrowSet::Parents);
     let pool = w.reads();
     let reader = pool.reader().unwrap();
     let options = Options {
@@ -126,7 +126,7 @@ fn parents_set_lineage_matches_morrow_facts() {
         ]
         .map(str::to_owned)
         .to_vec(),
-        kept: Default::default(),
+        saved_results: Default::default(),
         provider_catalog: None,
     };
     let program = compile("sessions where physical:true | sort by id", &options).unwrap();

@@ -1,5 +1,6 @@
 use super::*;
 use polylogue_model::user::{UserRequest, UserWrite};
+use polylogue_store::query::{ColKind, execute::shape_value};
 use polylogue_testkit::{ClaudeHome, claude_user, delete_index};
 
 #[test]
@@ -23,7 +24,7 @@ fn a_rebuilt_index_refuses_old_change_cursors_before_query_composition() {
     engine
         .writer()
         .archive()
-        .user(polylogue_store::writer::UserSubmission {
+        .user(polylogue_store::writer::CheckedRequest {
             request: UserRequest {
                 authorship: polylogue_model::authorship::Authorship {
                     author: polylogue_model::Author::Operator,
@@ -147,8 +148,8 @@ fn fresh_change_cursors_keep_two_counters_and_include_late_notes() {
             > initial["read_position"]["index"].as_i64().unwrap()
     );
     assert!(
-        changes["read_position"]["archive"].as_i64().unwrap()
-            > initial["read_position"]["archive"].as_i64().unwrap()
+        changes["read_position"]["authored"].as_i64().unwrap()
+            > initial["read_position"]["authored"].as_i64().unwrap()
     );
     let rows = changes["rows"].as_array().unwrap();
     let mut changed: Vec<(&str, &str)> = rows
@@ -216,7 +217,7 @@ fn save_refuses_a_stale_change_cursor_without_keeping_a_result() {
     let daemon = crate::test_daemon::start("synthetic source");
     let result = crate::test_daemon::Call::new(
         "rows",
-        serde_json::json!({"selection":"feed where after:obsolete:0:0 | limit 1", "steps":[{"verb":"save"}]}),
+        serde_json::json!({"selection":"feed where after:obsolete:0:0:0:0 | limit 1", "steps":[{"verb":"save"}]}),
     )
     .id("stale-keep")
     .answer(&daemon.daemon);
@@ -228,7 +229,7 @@ fn save_refuses_a_stale_change_cursor_without_keeping_a_result() {
         pool.reader()
             .unwrap()
             .query(
-                "SELECT count(*) AS n FROM a.saved_rows WHERE id='stale-keep-1'",
+                "SELECT count(*) AS n FROM authored.saved_result WHERE id='stale-keep-1'",
                 &[]
             )
             .unwrap()[0]["n"],

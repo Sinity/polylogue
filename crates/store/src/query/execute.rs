@@ -2,7 +2,7 @@
 use super::compile::{PageColumns, page_of};
 use super::{ColKind, Program};
 use crate::ResultExt as _;
-use crate::search::{SearchDriver, SnippetIndex, SnippetQuery, Within};
+use crate::search::{HitScope, SearchDriver, SnippetIndex, SnippetQuery};
 use crate::selection::{sql_value, values};
 use crate::{Reader, SqlValue, selection::SelectionError};
 use serde_json::Value;
@@ -15,7 +15,7 @@ pub struct QueryPage {
 /// Exact counts are reused only within the read position that produced them.
 #[derive(Default)]
 pub(crate) struct CountCache {
-    position: Option<polylogue_model::ChangePosition>,
+    position: Option<polylogue_model::ReadPosition>,
     entries: std::collections::VecDeque<(blake3::Hash, (u64, u64))>,
 }
 
@@ -27,7 +27,7 @@ pub enum QueryPopulation {
 }
 
 impl Program {
-    /// Resolve semantic ranking once, with the same notes for listings and readings.
+    /// Resolve semantic ranking once, with the same notes for listings and parses.
     pub fn ranking(
         &mut self,
         reader: &Reader<'_>,
@@ -157,18 +157,18 @@ impl Reader<'_> {
             Ok(QueryPage { rows, more })
         })
     }
-    /// Reuse the exact count only for the same bound question and read position.
+    /// Reuse the exact count only for the same bound query and read position.
     /// Called after all page presentation, under the request's original bound.
     pub fn query_count(&self, program: &Program) -> Result<Option<(u64, u64)>, SelectionError> {
         let count = || self.count_at_position(program);
-        let result = match self.read_limit() {
+        let result = match self.limit() {
             Some(limit) => limit.scope(count),
             None => count(),
         };
         match result {
             Err(SelectionError::Store(crate::StoreError::ReadDeadlineExceeded)) => {
                 self.scope_token().check()?;
-                if let Some(limit) = self.read_limit() {
+                if let Some(limit) = self.limit() {
                     limit.cancellation.check()?;
                 }
                 Ok(None)
@@ -182,7 +182,7 @@ impl Reader<'_> {
     }
 
     fn count_at_position(&self, program: &Program) -> Result<(u64, u64), SelectionError> {
-        let position = self.change_position()?;
+        let position = self.read_position()?;
         let sql = program.statements.count(program.counts_near);
         let key = blake3::hash(
             &serde_json::to_vec(&(
@@ -612,14 +612,14 @@ impl Reader<'_> {
             .ok_or_else(|| {
                 SelectionError::invalid(
                     polylogue_model::Code::BadRequest,
-                    "reference has no identity in the kept unit",
+                    "reference has no identity in the saved result's unit",
                 )
             })?;
             let rows = self.query(&format!("SELECT pk AS _pk FROM ({sql})"), &params)?;
             let [key] = rows.as_slice() else {
                 return Err(SelectionError::invalid(
                     polylogue_model::Code::Conflict,
-                    "a kept reference no longer names one row",
+                    "a saved result's reference no longer names one row",
                 ));
             };
             keys.push(key.clone());
@@ -704,9 +704,9 @@ pub fn snippets(
     if queries.is_empty() {
         return Ok(());
     }
-    let scope: fn(i64) -> Within = match program.unit {
-        polylogue_query::ast::Unit::Sessions => Within::Session,
-        polylogue_query::ast::Unit::Messages => Within::Message,
+    let scope: fn(i64) -> HitScope = match program.unit {
+        polylogue_query::ast::Unit::Sessions => HitScope::Session,
+        polylogue_query::ast::Unit::Messages => HitScope::Message,
         _ => return Ok(()),
     };
     let reuse = match &program.statements {
@@ -762,7 +762,11 @@ pub fn attach(
     if program.attach.is_empty() {
         return Ok(());
     }
-    let parents: Vec<i64> = rows.iter().filter_map(|row| row["_pk"].as_i64()).collect();
+    // A join can repeat a parent row; its children are read once and each
+    // repeated row carries the same list.
+    let mut parents: Vec<i64> = rows.iter().filter_map(|row| row["_pk"].as_i64()).collect();
+    parents.sort_unstable();
+    parents.dedup();
     reader.with_clock(&program.clock, || {
         for a in &program.attach {
             let mut children: std::collections::HashMap<i64, Vec<Value>> =
@@ -790,7 +794,7 @@ pub fn attach(
                 let Some(pk) = row["_pk"].as_i64() else {
                     continue;
                 };
-                row[a.name.as_str()] = Value::Array(children.remove(&pk).unwrap_or_default());
+                row[a.name.as_str()] = Value::Array(children.get(&pk).cloned().unwrap_or_default());
             }
         }
         Ok(())
@@ -820,7 +824,7 @@ pub fn present(program: &Program, row: &mut Value) -> Result<(), SelectionError>
     Ok(())
 }
 
-/// Times leave as RFC 3339 in `zone` (the question's logical-day zone), with
+/// Times leave as RFC 3339 in `zone` (the query's logical-day zone), with
 /// its offset, so a person reads local clock times and a program still gets an
 /// exact instant. A zero offset is written `Z`.
 pub fn shape_value(
@@ -996,7 +1000,7 @@ pub fn options_snapshot(
     })
 }
 
-/// Lowering takes saved definitions and kept schemas from the validated saved
+/// Lowering takes saved definitions and saved result schemas from the validated saved
 /// Plan. It never needs current names, completion values or command vocabulary.
 pub fn options_from_snapshot(
     options: &polylogue_model::query_objects::QueryExecutionOptions,
@@ -1015,7 +1019,7 @@ pub fn options_from_snapshot(
         self_session: options.self_session.as_ref().map(ToString::to_string),
         saved: Default::default(),
         fields: options.fields.clone(),
-        kept: Default::default(),
+        saved_results: Default::default(),
         provider_catalog: None,
     }
 }

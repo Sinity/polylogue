@@ -20,7 +20,7 @@ fn reported_duration_and_result_time_keep_meaning() {
     let fields = vec!["reported_duration".to_owned(), "result_at".to_owned()];
     let answer = run(
         &pool.reader().unwrap(),
-        Ask {
+        QueryRequest {
             text: "tool_calls where reported_duration >= 1s",
             cursor: None,
             page_size: Some(10),

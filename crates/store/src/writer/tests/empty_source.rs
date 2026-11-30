@@ -17,10 +17,16 @@ fn empty_source_keeps_its_blob_and_committed_revision() {
     let hash = prepared.hash();
     let stored = w.writer.store_bytes(prepared, bytes_only).unwrap();
     assert_eq!(stored.length, 0);
-    let archive = Connection::open(w.archive.archive_db()).unwrap();
+    let archive = Connection::open_in_memory().unwrap();
+    crate::source::attach(
+        &archive,
+        &w.archive.paths,
+        &[crate::source::ArchiveSchema::Inputs],
+    )
+    .unwrap();
     assert_eq!(
         archive
-            .query_row("SELECT count(*) FROM extent", [], |row| row
+            .query_row("SELECT count(*) FROM inputs.extent", [], |row| row
                 .get::<_, i64>(0))
             .unwrap(),
         0
@@ -28,17 +34,17 @@ fn empty_source_keeps_its_blob_and_committed_revision() {
     assert_eq!(
         archive
             .query_row(
-                "SELECT count(*) FROM revision WHERE input='empty-source' AND length=0",
+                "SELECT count(*) FROM inputs.revision WHERE input='empty-source' AND length=0",
                 [],
                 |row| row.get::<_, i64>(0)
             )
             .unwrap(),
         1
     );
-    assert_eq!(archive.query_row("SELECT count(*) FROM observation WHERE input='empty-source' AND class='first' AND length=0", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(archive.query_row("SELECT count(*) FROM inputs.observation WHERE input='empty-source' AND kind='first' AND length=0", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
     let descriptor: Vec<u8> = archive
         .query_row(
-            "SELECT storage FROM blob WHERE hash=?1 AND size=0",
+            "SELECT location FROM inputs.blob WHERE hash=?1 AND length=0",
             [&hash.0[..]],
             |row| row.get(0),
         )
@@ -48,7 +54,7 @@ fn empty_source_keeps_its_blob_and_committed_revision() {
     assert!(extent.len > 0);
     let committed: i64 = archive
         .query_row(
-            "SELECT committed_end FROM segment WHERE name=?1",
+            "SELECT committed_length FROM inputs.segment_file WHERE name=?1",
             [&extent.segment],
             |row| row.get(0),
         )
@@ -59,10 +65,10 @@ fn empty_source_keeps_its_blob_and_committed_revision() {
         b""
     );
     let source_commit =
-        crate::source::Source::reading_commit(&archive, "empty-source", stored.chain, 0).unwrap();
+        crate::source::parse_commit(&archive, "empty-source", stored.chain, 0).unwrap();
     let committed: i64 = archive
         .query_row(
-            "SELECT commit_seq FROM revision WHERE input='empty-source'",
+            "SELECT commit_number FROM inputs.revision WHERE input='empty-source'",
             [],
             |row| row.get(0),
         )

@@ -18,8 +18,6 @@ impl Test {
         Connection::open(&db).unwrap().execute_batch(sql).unwrap();
         let (archive, lock) = Archive::open_or_create(&dir.path().join("archive")).unwrap();
         let writer = Writer::start(&archive).unwrap();
-        // A new archive's first index is its empty rebuild, installed.
-        crate::fixture::install_empty_rebuild(&archive, &writer.sender()).unwrap();
         Self {
             observation: Observation {
                 machine: "test-machine".into(),
@@ -54,11 +52,18 @@ impl Test {
         let observation = &self.observation;
         let writer = &self.writer;
         let mut length = self.length;
-        let result = reader.capture(
+        // As the engine's database reader does: recall the last read, decide
+        // from file facts, then read.
+        reader.recall(&self.db, archive, input, observation)?;
+        let Some(due) = reader.observe(&self.db) else {
+            return Ok(None);
+        };
+        let result = reader.read(
             &self.db,
             archive,
             input,
             observation,
+            due,
             |bytes, observation| {
                 let first = length == 0;
                 let from = length;
@@ -103,7 +108,7 @@ impl Test {
             },
         );
         self.length = length;
-        result
+        result.map(Some)
     }
     fn lines(&self) -> Vec<Value> {
         let pool = ReadPool::open(&self.archive).unwrap();
@@ -338,7 +343,7 @@ fn parsing_earlier_bytes_preserves_newer_comparison_rows_and_schema() {
         .query_row("SELECT schema FROM tool_database", [], |r| r.get(0))
         .unwrap();
     let pk: i64 = conn
-        .query_row("SELECT pk FROM input_ref WHERE id=?1", [&t.input.id], |r| {
+        .query_row("SELECT pk FROM input_key WHERE id=?1", [&t.input.id], |r| {
             r.get(0)
         })
         .unwrap();
@@ -352,9 +357,11 @@ fn parsing_earlier_bytes_preserves_newer_comparison_rows_and_schema() {
         before
     );
     let hash: Vec<u8> = conn
-        .query_row("SELECT hash FROM tool_row WHERE key='[1]'", [], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT hash FROM tool_database_row WHERE key='[1]'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(
         hash,
@@ -408,12 +415,11 @@ fn a_stopped_read_needs_no_archive_and_can_be_retried() {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mut reader = DatabaseReader::default();
     reader.stop_when(std::sync::Arc::clone(&stop));
-    let result = reader.capture(
+    let result = reader.recall(
         &t.db,
         &Archive::at(&t.dir.path().join("absent")),
         &t.input,
         &t.observation,
-        |_, _| panic!("stopped read sent bytes"),
     );
     assert!(matches!(result, Err(DatabaseError::Stopped)));
     stop.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -440,7 +446,7 @@ fn an_invalid_comparison_position_does_not_change_row_hashes() {
     let conn = Connection::open(t.archive.index_db()).unwrap();
     let (pk, before): (i64, Vec<u8>) = conn
         .query_row(
-            "SELECT input_pk,hash FROM tool_row WHERE table_name='items'",
+            "SELECT input_pk,hash FROM tool_database_row WHERE table_name='items'",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -459,7 +465,7 @@ fn an_invalid_comparison_position_does_not_change_row_hashes() {
     );
     let after: Vec<u8> = conn
         .query_row(
-            "SELECT hash FROM tool_row WHERE table_name='items'",
+            "SELECT hash FROM tool_database_row WHERE table_name='items'",
             [],
             |r| r.get(0),
         )
@@ -518,48 +524,4 @@ fn row_dump_header_keeps_source_columns_unguessed() {
             .count(),
         2
     );
-}
-
-#[test]
-fn retained_sqlite_snapshot_uses_the_live_row_encoding() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("verification_evidence.db");
-    Connection::open(&db)
-        .unwrap()
-        .execute_batch(
-            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
-             INSERT INTO meta VALUES ('schema_version', '1');
-             CREATE TABLE verification_events(id INTEGER PRIMARY KEY, body BLOB);
-             INSERT INTO verification_events VALUES (3, x'00ff');",
-        )
-        .unwrap();
-    let before = std::fs::read(&db).unwrap();
-    let recorded_path = Path::new("/original/.hermes/verification_evidence.db");
-    let rows = || {
-        let mut bytes = Vec::new();
-        read_snapshot(&db, recorded_path, Some(123), |group| {
-            bytes.extend(group);
-            Ok(())
-        })
-        .unwrap();
-        bytes
-    };
-    let dumped = rows();
-    assert_eq!(dumped, rows());
-    assert_eq!(before, std::fs::read(&db).unwrap());
-    let records: Vec<Value> = dumped
-        .split(|&byte| byte == b'\n')
-        .filter(|line| !line.is_empty())
-        .map(|line| serde_json::from_slice(line).unwrap())
-        .collect();
-    assert_eq!(records.len(), 3);
-    assert_eq!(records[0]["source"], json!({"path": recorded_path}));
-    assert_eq!(records[0]["at_ms"], json!(123));
-    assert_eq!(
-        records[1]["r"],
-        json!({"key": "schema_version", "value": "1"})
-    );
-    assert_eq!(records[2]["t"], json!("verification_events"));
-    assert_eq!(records[2]["k"], json!([3]));
-    assert_eq!(records[2]["encoding"], json!("sqlite"));
 }

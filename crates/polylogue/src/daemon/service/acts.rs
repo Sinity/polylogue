@@ -8,17 +8,18 @@
 //! [`polylogue_model::live::channel::channel`] chooses; a new session
 //! starts on the protocol [`polylogue_model::live::channel::host_protocol`]
 //! names.
-use super::{Daemon, Failure, authored_preparation, error, writer};
+use super::{Daemon, Failure, authored_preparation, error};
 use crate::commands::ToolAccess;
 use crate::daemon::handler::{Call, Operation, Policy};
 use crate::hosting::SendFailure;
 use crate::live_acts::{ResumeRun, probe};
 use crate::protocol::acts::{
-    ActOutcome, Answered, Claim, Claimed, ClaimedDelivery, Continued, Decided, Delivered,
-    Interrupted, NotSentReason, Permission, Sent, Start, StartReply, Started,
+    ActOutcome, AnswerReply, Claim, ClaimedDeliveries, ClaimedDelivery, ContinueReply,
+    DeliveredSession, InterruptReply, NotSentReason, Permission, PermissionDecision, SendReply,
+    Start, StartReply, StartedSession,
 };
 use command_surface::{Answer, TextStyle};
-use polylogue_model::live::channel::{Act, Channel, channel};
+use polylogue_model::live::channel::{Channel, SessionAct, channel};
 use polylogue_model::user::{Delivery, UserOutcome, UserWrite};
 use polylogue_model::{DeliveryEvent, DeliveryOutcome, DeliverySender, Reason, SessionId};
 use polylogue_reading::operation::Invocation;
@@ -33,13 +34,13 @@ pub(crate) mod web_chat;
 pub(crate) struct MailClaim;
 impl Operation for MailClaim {
     type Arguments = Claim;
-    type Reply = Claimed;
+    type Reply = ClaimedDeliveries;
     const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::cli::print::claimed;
     fn policy(_: &Claim, _: polylogue_model::authorship::Channel) -> Result<Policy, Failure> {
         Ok(Policy::write(ToolAccess::Write))
     }
-    fn run(arguments: Claim, call: &Call<'_>) -> Result<Answer<Claimed>, Failure> {
-        claim(call.daemon, &arguments.session)
+    fn run(arguments: Claim, call: &Call<'_>) -> Result<Answer<ClaimedDeliveries>, Failure> {
+        claim(call.daemon, call.invocation, &arguments.session)
     }
 }
 
@@ -48,13 +49,13 @@ impl Operation for MailClaim {
 pub(crate) struct StandingPermission;
 impl Operation for StandingPermission {
     type Arguments = Permission;
-    type Reply = Decided;
+    type Reply = PermissionDecision;
     const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::cli::print::decided;
     fn policy(_: &Permission, _: polylogue_model::authorship::Channel) -> Result<Policy, Failure> {
         Ok(Policy::write(ToolAccess::Write))
     }
-    fn run(a: Permission, call: &Call<'_>) -> Result<Answer<Decided>, Failure> {
-        permission(call.daemon, &a.session, &a.tool, &a.input)
+    fn run(a: Permission, call: &Call<'_>) -> Result<Answer<PermissionDecision>, Failure> {
+        permission(call.daemon, call.invocation, &a.session, &a.tool, &a.input)
     }
 }
 
@@ -75,15 +76,21 @@ impl Operation for StartSession {
         {
             return Ok(web_chat::start(call, provider, a)?.map(StartReply::WebChat));
         }
-        let unbuilt = [
-            (a.submit, "--submit in a harness session"),
-            (a.model.is_some(), "--model in a harness session"),
-            (a.effort.is_some(), "--effort in a harness session"),
-            (a.project.is_some(), "--project in a harness session"),
-            (!a.attach.is_empty(), "--attach in a harness session"),
+        // These options reach web chats; for a harness session they are
+        // designed and not built.
+        let web_chat_only = [
+            (a.submit, "--submit"),
+            (a.model.is_some(), "--model"),
+            (a.effort.is_some(), "--effort"),
+            (a.project.is_some(), "--project"),
+            (!a.attach.is_empty(), "--attach"),
         ];
-        if let Some((_, use_)) = unbuilt.into_iter().find(|(used, _)| *used) {
-            return Err(crate::unbuilt::refusal("start", use_).into());
+        if let Some((_, option)) = web_chat_only.into_iter().find(|(used, _)| *used) {
+            return Err(crate::protocol::not_built(
+                &format!("start {option} in a harness session"),
+                "session-control.md#start",
+            )
+            .into());
         }
         if a.harness.is_none() && a.role.is_none() {
             return Err(Reason::StartNeedsHarnessOrRole {}.into());
@@ -113,12 +120,12 @@ pub(super) fn author(
     request_id: String,
     write: UserWrite,
 ) -> Result<UserOutcome, Failure> {
-    let writes = writer(d)?;
+    let writes = &d.writes;
     invocation.check_parent_lifetime()?;
     let request = invocation.request(request_id, write);
     if matches!(
         &request.write,
-        UserWrite::Deliver(_) | UserWrite::DeliveredAdvice(_) | UserWrite::DeliveryEvent { .. }
+        UserWrite::Deliver(_) | UserWrite::Delivered(_) | UserWrite::DeliveryEvent { .. }
     ) {
         Ok(writes
             .archive()
@@ -130,7 +137,7 @@ pub(super) fn author(
     } else {
         Ok(writes
             .archive()
-            .user(polylogue_store::writer::UserSubmission {
+            .user(polylogue_store::writer::CheckedRequest {
                 request,
                 scope: None,
                 preparation: Some(authored_preparation()),
@@ -147,7 +154,7 @@ fn outcome_event(
     detail: String,
 ) -> Result<(), Failure> {
     let request = outcome_request(invocation, delivery, outcome, detail);
-    let written = writer(d)?.archive().accept_delivery(request)?;
+    let written = d.writes.archive().accept_delivery(request)?;
     d.acts.watch_delivery(delivery, written);
     Ok(())
 }
@@ -166,6 +173,32 @@ fn outcome_request(
             detail: Some(detail),
         },
     )
+}
+
+/// Records deliveries handed to a session's hook (a mailbox claim, a
+/// standing answer) as `unknown` until the hook's receipt, and waits for
+/// the commit before the hook gets the text: a claim kept only in memory
+/// would be handed out again after a restart, and an unconfirmed hand-over
+/// is never repeated. Callers hold the claim lock.
+fn record_claims(d: &Daemon, invocation: &Invocation, ids: &[String]) -> Result<(), Failure> {
+    let archive = d.writes.archive();
+    let written = ids
+        .iter()
+        .map(|id| {
+            archive.accept_delivery(outcome_request(
+                invocation,
+                id,
+                DeliveryOutcome::Unknown,
+                "claimed by the session's hook; its receipt has not arrived".into(),
+            ))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for committed in written {
+        committed
+            .recv()
+            .map_err(|_| polylogue_store::StoreError::WriterGone)??;
+    }
+    Ok(())
 }
 
 /// Who an address names when it is sent.
@@ -210,14 +243,23 @@ pub(crate) fn role(d: &Daemon, invocation: &Invocation, name: &str) -> Result<Ro
     Ok(Role {
         name: name.to_owned(),
         annotation: annotation.fact.id.clone(),
-        instructions: role.fields.instructions.clone(),
-        harness: role.fields.harness.as_str().to_owned(),
+        instructions: role.instructions.clone(),
+        harness: role.harness.as_str().to_owned(),
     })
 }
 
 /// The reference every session a role starts records.
 fn role_reference(name: &str) -> String {
     format!("role:{name}")
+}
+
+/// `annotation:<root>` for an annotation family.
+fn annotation_reference(root: &str) -> String {
+    polylogue_model::Reference::Annotation(polylogue_model::RevisionReference {
+        root: root.into(),
+        revision: None,
+    })
+    .to_string()
 }
 
 /// The newest running instance of a role: the newest session Polylogue
@@ -338,7 +380,7 @@ fn protocol_send(
     session: &SessionId,
     delivery: &str,
     pack: &str,
-) -> Result<Delivered, Failure> {
+) -> Result<DeliveredSession, Failure> {
     let (outcome, reason, note, event) = match d.acts.host_send(session, pack, Some(delivery)) {
         Ok(true) => (
             ActOutcome::Delivered,
@@ -369,17 +411,20 @@ fn protocol_send(
             ActOutcome::Unknown,
             None,
             Some(format!("submission could not be confirmed: {message}")),
-            None,
+            Some((
+                DeliveryOutcome::Unknown,
+                format!("submission could not be confirmed: {message}"),
+            )),
         ),
     };
     if let Some((outcome, detail)) = event {
-        writer(d)?
+        d.writes
             .archive()
             .accept_delivery(outcome_request(invocation, delivery, outcome, detail))?
             .recv()
             .map_err(|_| polylogue_store::StoreError::WriterGone)??;
     }
-    Ok(Delivered {
+    Ok(DeliveredSession {
         session: session.clone(),
         delivery: Some(delivery.to_owned()),
         channel: Some(Channel::Protocol),
@@ -408,7 +453,7 @@ fn recover_host_submission(
     session: &SessionId,
     delivery: &str,
 ) -> Result<(), Failure> {
-    let archive = writer(d)?.archive();
+    let archive = d.writes.archive();
     let Some(receipt) = archive.committed_for(delivery)? else {
         return Ok(());
     };
@@ -418,7 +463,14 @@ fn recover_host_submission(
     if prepared.sender == DeliverySender::Act
         && prepared.event == DeliveryEvent::Message
         && prepared.recipient_id.as_deref() == Some(session.to_string().as_str())
-        && archive.delivery_events(delivery)?.is_empty()
+        // The relay's record is the acknowledgement an unconfirmed
+        // submission lacked.
+        && matches!(
+            polylogue_model::delivery::state(
+                archive.delivery_events(delivery)?.iter().map(|event| event.outcome)
+            ),
+            None | Some(DeliveryOutcome::Unknown)
+        )
     {
         author(
             d,
@@ -440,8 +492,8 @@ fn previous_send(
     d: &Daemon,
     delivery: &str,
     session: &SessionId,
-) -> Result<Option<Delivered>, Failure> {
-    let writer = writer(d)?;
+) -> Result<Option<DeliveredSession>, Failure> {
+    let writer = &d.writes;
     let Some(request) = writer.archive().committed_for(delivery)? else {
         return Ok(None);
     };
@@ -455,28 +507,34 @@ fn previous_send(
     }
     let channel = (prepared.sender == DeliverySender::Act).then_some(Channel::Protocol);
     let queued = channel.is_some() && d.acts.host_queued(session, delivery);
-    let event = writer
-        .archive()
-        .delivery_events(delivery)?
-        .into_iter()
-        .next_back();
-    let (outcome, reason, note) = match event.map(|event| (event.outcome, event.detail)) {
-        Some((DeliveryOutcome::Delivered | DeliveryOutcome::Failed | DeliveryOutcome::Used, _)) => {
+    let events = writer.archive().delivery_events(delivery)?;
+    let state = polylogue_model::delivery::state(events.iter().map(|event| event.outcome));
+    let detail = state.and_then(|state| {
+        events
+            .iter()
+            .rev()
+            .find(|event| event.outcome == state)
+            .and_then(|event| event.detail.clone())
+    });
+    let (outcome, reason, note) = match state {
+        Some(DeliveryOutcome::Delivered | DeliveryOutcome::Failed) => {
             (ActOutcome::Delivered, None, None)
         }
-        Some((DeliveryOutcome::NotSent, detail)) => (ActOutcome::NotSent, None, detail),
-        None if queued => (
+        Some(DeliveryOutcome::NotSent) => (ActOutcome::NotSent, None, detail),
+        Some(DeliveryOutcome::Unknown) => (ActOutcome::Unknown, None, detail),
+        // `state` never answers `used`: no event decided it.
+        None | Some(DeliveryOutcome::Used) if queued => (
             ActOutcome::Prepared,
             None,
             Some("waits for the running prompt; recorded when it is sent".into()),
         ),
-        None => (
+        None | Some(DeliveryOutcome::Used) => (
             ActOutcome::Unknown,
             None,
             Some("the previous submission has no confirmed outcome".into()),
         ),
     };
-    Ok(Some(Delivered {
+    Ok(Some(DeliveredSession {
         session: session.clone(),
         delivery: Some(delivery.into()),
         channel,
@@ -501,13 +559,10 @@ fn record_sent(d: &Daemon, delivery: &str, sent: Result<(), SendFailure>) {
         Err(SendFailure::NotSent(reason)) => {
             (DeliveryOutcome::NotSent, format!("failed({reason})"))
         }
-        Err(SendFailure::Unknown(reason)) => {
-            polylogue_store::log!(
-                warning,
-                "submission of delivery {delivery} could not be confirmed: {reason}"
-            );
-            return;
-        }
+        Err(SendFailure::Unknown(reason)) => (
+            DeliveryOutcome::Unknown,
+            format!("submission could not be confirmed: {reason}"),
+        ),
     };
     if let Err(error) = outcome_event(d, &invocation, delivery, what, detail) {
         d.acts.delivery_write_failed(delivery, &error.message);
@@ -523,13 +578,17 @@ fn message_text(
     text: &str,
     about: Option<&str>,
 ) -> String {
-    let mut pack =
-        format!("Message from {author} (delivery:{delivery}, annotation:{message}):\n{text}\n");
+    let family = annotation_reference(message);
+    let first = polylogue_model::Reference::Annotation(polylogue_model::RevisionReference::exact(
+        message.into(),
+        message.into(),
+    ));
+    let mut pack = format!("Message from {author} (delivery:{delivery}, {family}):\n{text}\n");
     if let Some(about) = about {
         pack.push_str(&format!("About: {about}\n"));
     }
     pack.push_str(&format!(
-        "Answer with Polylogue's MCP `rows` operation (tool `polylogue_write`): `selection` and `replies_to` both name `annotation:{message}@{message}`; use a `note` step with `as: finding` and your answer as `text`. Reach the sender with a `send` step (tool `polylogue_act`)."
+        "Answer with Polylogue's MCP `rows` operation (tool `polylogue_write`): `selection` and `replies_to` both name `{first}`; use a `note` step with `as: finding` and your answer as `text`. Reach the sender with a `send` step (tool `polylogue_act`)."
     ));
     pack
 }
@@ -543,7 +602,7 @@ pub(crate) fn send(
     text: &str,
     live: bool,
     about: Option<String>,
-) -> Result<Answer<Sent>, Failure> {
+) -> Result<Answer<SendReply>, Failure> {
     if text.trim().is_empty() {
         return Err(Reason::MessageNeedsText {}.into());
     }
@@ -601,7 +660,7 @@ pub(crate) fn send(
         let (view_state, facts, cwd) = match session_state(d, session, now)? {
             Some(state) => state,
             None => {
-                sent.push(Delivered {
+                sent.push(DeliveredSession {
                     session: session.clone(),
                     delivery: None,
                     channel: None,
@@ -614,7 +673,7 @@ pub(crate) fn send(
             }
         };
         let chosen = channel(
-            Act::Send { live },
+            SessionAct::Send { live },
             view_state,
             &probe(&d.acts, session, &facts),
         );
@@ -641,9 +700,9 @@ pub(crate) fn send(
                 event: DeliveryEvent::Message,
                 cwd,
                 text: pack.clone(),
-                refs: vec![format!("annotation:{}", message.id)],
+                refs: vec![annotation_reference(&message.id)],
                 left_out: Vec::new(),
-                prepared_position: None,
+                read_position: None,
             }),
         )?;
         if prepared.repeat {
@@ -652,7 +711,7 @@ pub(crate) fn send(
             sent.push(previous);
             continue;
         }
-        let row = |channel, outcome, note: Option<&str>| Delivered {
+        let row = |channel, outcome, note: Option<&str>| DeliveredSession {
             session: session.clone(),
             delivery: Some(delivery.clone()),
             channel,
@@ -726,7 +785,7 @@ pub(crate) fn send(
                     DeliveryOutcome::NotSent,
                     reason.to_string(),
                 )?;
-                Delivered {
+                DeliveredSession {
                     reason: Some(reason),
                     ..row(Some(Channel::Resume), ActOutcome::NotSent, None)
                 }
@@ -740,7 +799,7 @@ pub(crate) fn send(
                     DeliveryOutcome::NotSent,
                     refusal.reason.to_owned(),
                 )?;
-                Delivered {
+                DeliveredSession {
                     reason: Some(if live && !view_state.running() {
                         NotSentReason::SessionNotLive { state: view_state }
                     } else {
@@ -754,7 +813,7 @@ pub(crate) fn send(
         };
         sent.push(row);
     }
-    Ok(Answer::ok(Sent {
+    Ok(Answer::ok(SendReply {
         message: Some(message.id),
         deliveries: sent,
         undo: "none: a sent message cannot be taken back".into(),
@@ -763,11 +822,16 @@ pub(crate) fn send(
 
 /// A hook's mailbox claim: every message and notice pending for the session,
 /// oldest first, each handed out once. Claims run one at a time, so
-/// concurrent hooks of one session never take the same delivery. The hook
-/// records each `delivered` once it has written it to the harness; a claim
-/// whose hook never confirms stays without an outcome and is not handed
-/// out again.
-fn claim(d: &Daemon, session: &SessionId) -> Result<Answer<Claimed>, Failure> {
+/// concurrent hooks of one session never take the same delivery, and each
+/// claim is committed as `unknown` before the hook gets the text, so a
+/// restarted daemon neither hands it out again nor marks it `not_sent`.
+/// The hook records `delivered` once it has written it to the harness; a
+/// claim whose receipt never comes stays `unknown`.
+fn claim(
+    d: &Daemon,
+    invocation: &Invocation,
+    session: &SessionId,
+) -> Result<Answer<ClaimedDeliveries>, Failure> {
     let _claims = d.acts.claim_lock();
     // The flag is lowered before the pending list is read: a delivery handed
     // to the hook after that read raises it again, whereas lowering after
@@ -786,13 +850,23 @@ fn claim(d: &Daemon, session: &SessionId) -> Result<Answer<Claimed>, Failure> {
             return Err(failure);
         }
     };
-    let deliveries = d
-        .acts
-        .take(pending)
+    let taken = d.acts.take(pending);
+    let ids: Vec<String> = taken.iter().map(|(id, _)| id.clone()).collect();
+    if let Err(failure) = record_claims(d, invocation, &ids) {
+        // Nothing reaches the hook; the claims go back for the next one.
+        for id in &ids {
+            d.acts.release(id);
+        }
+        crate::mailbox::raise(d.acts.mail(), session).map_err(Failure::io)?;
+        d.acts
+            .mailbox_failed(&format!("record the claim for {session}"), &failure.message);
+        return Err(failure);
+    }
+    let deliveries = taken
         .into_iter()
         .map(|(id, text)| ClaimedDelivery { id, text })
         .collect();
-    Ok(Answer::ok(Claimed { deliveries }))
+    Ok(Answer::ok(ClaimedDeliveries { deliveries }))
 }
 
 /// Messages and notices still pending for sessions that stopped running
@@ -922,6 +996,17 @@ fn request_reference(session: &SessionId, at: i64) -> String {
     format!("request:{session}#{at}")
 }
 
+/// Whether `author` may allow another session's request: allowing spends
+/// the operator's trust in the asking session, so it is his, or that of the
+/// author who started the hosted session here (`starter`); an unknown
+/// author is no one's match. A denial is anyone's.
+fn may_allow(author: &polylogue_model::Author, starter: Option<&polylogue_model::Author>) -> bool {
+    use polylogue_model::Author;
+    *author == Author::Operator
+        || (!matches!(author, Author::Unattributed | Author::Agent(None))
+            && starter == Some(author))
+}
+
 /// An answer to a session's pending permission request, or, with
 /// `standing`, to the same tool and input whenever it asks next.
 #[allow(clippy::too_many_arguments)]
@@ -933,7 +1018,7 @@ pub(crate) fn answer(
     approve: bool,
     text: Option<String>,
     standing: bool,
-) -> Result<Answer<Answered>, Failure> {
+) -> Result<Answer<AnswerReply>, Failure> {
     let now = now(d);
     let Some((state, facts, cwd)) = session_state(d, session, now)? else {
         return Ok(error(
@@ -941,7 +1026,7 @@ pub(crate) fn answer(
             format!("no session {session}"),
         ));
     };
-    let chosen = match channel(Act::Answer, state, &probe(&d.acts, session, &facts)) {
+    let chosen = match channel(SessionAct::Answer, state, &probe(&d.acts, session, &facts)) {
         Ok(chosen) => chosen,
         Err(refusal) => {
             return Ok(error(
@@ -977,6 +1062,14 @@ pub(crate) fn answer(
             pending.input,
         )
     };
+    let starter = (chosen == Channel::Protocol)
+        .then(|| d.acts.host_starter(session))
+        .flatten();
+    if approve && !may_allow(&invocation.authorship.author, starter.as_ref()) {
+        return Err(Failure::refusal(Reason::AllowNeedsOperator {
+            session: session.to_string(),
+        }));
+    }
     if !standing && chosen == Channel::Hook {
         return Ok(error(
             polylogue_model::Code::Refused,
@@ -986,10 +1079,14 @@ pub(crate) fn answer(
     }
     let _claims = d.acts.claim_lock();
     let reader = d.reads.reader()?;
+    // An answer known not to have been sent lets the next one through; a
+    // delivered or unresolved one counts.
     let earlier = reader
         .deliveries_to(&session.to_string())?
         .into_iter()
-        .filter(|row| row.event == DeliveryEvent::Control)
+        .filter(|row| {
+            row.event == DeliveryEvent::Control && row.outcome() != Some(DeliveryOutcome::NotSent)
+        })
         .filter_map(|row| reader.delivery(&row.id).ok().flatten())
         .find(|(_, body)| {
             serde_json::from_str::<Value>(body)
@@ -1017,7 +1114,7 @@ pub(crate) fn answer(
             text: body.to_string(),
             refs: vec![reference.clone()],
             left_out: Vec::new(),
-            prepared_position: None,
+            read_position: None,
         }),
     )?;
     if let Some((first, _)) = earlier {
@@ -1066,7 +1163,7 @@ pub(crate) fn answer(
                 ),
             };
             outcome_event(d, invocation, request_id, what, detail)?;
-            Ok(Answer::ok(Answered {
+            Ok(Answer::ok(AnswerReply {
                 delivery: request_id.to_owned(),
                 request: reference,
                 channel: Channel::Protocol,
@@ -1076,7 +1173,7 @@ pub(crate) fn answer(
                 undo: "none: an answer cannot be taken back".into(),
             }))
         }
-        _ => Ok(Answer::ok(Answered {
+        _ => Ok(Answer::ok(AnswerReply {
             delivery: request_id.to_owned(),
             request: reference,
             channel: Channel::Hook,
@@ -1092,12 +1189,13 @@ pub(crate) fn answer(
 /// for the same tool and input. The hook records delivery after writing it.
 fn permission(
     d: &Daemon,
+    invocation: &Invocation,
     session: &SessionId,
     tool: &str,
     input: &Value,
-) -> Result<Answer<Decided>, Failure> {
+) -> Result<Answer<PermissionDecision>, Failure> {
     let none = || {
-        Answer::ok(Decided {
+        Answer::ok(PermissionDecision {
             decision: None,
             text: None,
             delivery: None,
@@ -1122,15 +1220,19 @@ fn permission(
     let Some((row, body)) = standing else {
         return Ok(none());
     };
-    // Concurrent permission hooks: only the first applies it.
-    let taken = {
+    // Concurrent permission hooks: only the first applies it, and its claim
+    // is committed before the hook writes the decision.
+    {
         let _claims = d.acts.claim_lock();
-        d.acts.take(vec![(row.id.clone(), ())])
-    };
-    if taken.is_empty() {
-        return Ok(none());
+        if d.acts.take(vec![(row.id.clone(), ())]).is_empty() {
+            return Ok(none());
+        }
+        if let Err(failure) = record_claims(d, invocation, std::slice::from_ref(&row.id)) {
+            d.acts.release(&row.id);
+            return Err(failure);
+        }
     }
-    Ok(Answer::ok(Decided {
+    Ok(Answer::ok(PermissionDecision {
         decision: body["decision"].as_str().map(str::to_owned),
         text: body["text"].as_str().map(str::to_owned),
         delivery: Some(row.id),
@@ -1144,7 +1246,7 @@ pub(crate) fn interrupt(
     invocation: &Invocation,
     request_id: &str,
     session: &SessionId,
-) -> Result<Answer<Interrupted>, Failure> {
+) -> Result<Answer<InterruptReply>, Failure> {
     let now = now(d);
     let Some(state) = d.reads.reader()?.live_state(&session.to_string(), now)? else {
         return Ok(error(
@@ -1165,11 +1267,11 @@ pub(crate) fn interrupt(
             text: json!({"interrupt": true}).to_string(),
             refs: Vec::new(),
             left_out: Vec::new(),
-            prepared_position: None,
+            read_position: None,
         }),
     )?;
     let (what, detail, answer) = match channel(
-        Act::Interrupt,
+        SessionAct::Interrupt,
         state.view.state,
         &probe(&d.acts, session, &state.facts),
     ) {
@@ -1177,7 +1279,7 @@ pub(crate) fn interrupt(
             Ok(()) => (
                 DeliveryOutcome::Delivered,
                 "interrupted over the hosted connection".to_owned(),
-                Answer::ok(Interrupted {
+                Answer::ok(InterruptReply {
                     session: session.clone(),
                     delivery: request_id.to_owned(),
                     channel: Channel::Protocol,
@@ -1404,7 +1506,7 @@ fn start_session(
             &new.cwd.to_string_lossy(),
             &first,
         )
-        .and_then(|hosted| d.acts.host_codex(hosted)),
+        .and_then(|hosted| d.acts.host_codex(hosted, &invocation.authorship.author)),
         _ => crate::hosting::HostedStdio::start(
             new.harness,
             protocol,
@@ -1412,10 +1514,11 @@ fn start_session(
             new.cwd,
             &d.acts.spool,
             &first,
+            &invocation.authorship.author,
         )
         .map(|(hosted, session)| {
             d.acts
-                .hold(&session, crate::live_acts::Hosted::Stdio(hosted));
+                .hold(&session, crate::live_acts::HostedSession::Stdio(hosted));
             session
         }),
     }
@@ -1433,7 +1536,7 @@ fn start_session(
             text: first,
             refs: new.refs,
             left_out: Vec::new(),
-            prepared_position: None,
+            read_position: None,
         }),
     )?;
     outcome_event(
@@ -1470,7 +1573,7 @@ fn start(
     role_name: Option<&str>,
     cwd: &std::path::Path,
     text: &str,
-) -> Result<Answer<Started>, Failure> {
+) -> Result<Answer<StartedSession>, Failure> {
     let role = role_name
         .map(|name| role(d, invocation, name))
         .transpose()?;
@@ -1492,7 +1595,7 @@ fn start(
             role_text(role, text),
             vec![
                 role_reference(&role.name),
-                format!("annotation:{}", role.annotation),
+                annotation_reference(&role.annotation),
             ],
         ),
         None => (text.to_owned(), Vec::new()),
@@ -1511,7 +1614,7 @@ fn start(
         Ok(session) => session,
         Err(refused) => return Ok(refused.answer()),
     };
-    Ok(Answer::ok(Started {
+    Ok(Answer::ok(StartedSession {
         session,
         delivery: request_id.to_owned(),
         channel: Channel::Protocol,
@@ -1548,7 +1651,7 @@ fn message_new_instance(
     role: &Role,
     text: &str,
     about: Option<&str>,
-) -> Result<Answer<Sent>, Failure> {
+) -> Result<Answer<SendReply>, Failure> {
     let Some(cwd) = role_cwd(d, &role.name)? else {
         return Ok(error(
             polylogue_model::Code::Refused,
@@ -1570,16 +1673,16 @@ fn message_new_instance(
             text: role_text(role, &pack),
             refs: vec![
                 role_reference(&role.name),
-                format!("annotation:{}", role.annotation),
+                annotation_reference(&role.annotation),
             ],
         },
     )? {
         Ok(session) => session,
         Err(refused) => return Ok(refused.answer()),
     };
-    Ok(Answer::ok(Sent {
+    Ok(Answer::ok(SendReply {
         message: None,
-        deliveries: vec![Delivered {
+        deliveries: vec![DeliveredSession {
             session,
             delivery: Some(request_id.to_owned()),
             channel: Some(Channel::Protocol),
@@ -1656,7 +1759,7 @@ pub(crate) fn briefing(
         },
         &d.scope,
         &[],
-        &crate::brief::Ask::Session {
+        &crate::brief::BriefRequest::Session {
             session: c.source.clone(),
             for_session: None,
         },
@@ -1690,7 +1793,7 @@ pub(crate) fn resume_in(
     d: &Daemon,
     invocation: &Invocation,
     c: &Continuation<'_>,
-) -> Result<Answer<Continued>, Failure> {
+) -> Result<Answer<ContinueReply>, Failure> {
     let briefing = briefing(d, invocation, c)?;
     let Some(cwd) = briefing.cwd else {
         return Ok(error(
@@ -1701,7 +1804,7 @@ pub(crate) fn resume_in(
             ),
         ));
     };
-    let previous = writer(d)?.archive().committed_for(c.request_id)?;
+    let previous = d.writes.archive().committed_for(c.request_id)?;
     let session = if let Some(previous) = previous {
         let request = previous.request;
         let UserWrite::Deliver(first_turn) = request.write else {
@@ -1749,7 +1852,7 @@ pub(crate) fn resume_in(
     } else {
         None
     };
-    Ok(Answer::ok(Continued {
+    Ok(Answer::ok(ContinueReply {
         session,
         delivery: c.request_id.to_owned(),
         channel: Channel::Protocol,

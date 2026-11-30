@@ -3,19 +3,21 @@
 
 #[macro_use]
 mod stored_names;
+#[macro_use]
+mod time;
 pub use stored_names::StoredName;
 
 mod helpers;
-pub use helpers::{JsonExt, LockExt, hex, spawn_named, unpoisoned};
+pub use helpers::{JsonExt, LockExt, hex, spawn_named, unhex, unpoisoned};
 pub mod cause;
 pub use cause::{
-    Cause, Caused, ChainFailure, ChainFailureKind, Failure, Panicked, caught, install_panic_hook,
+    CaughtPanic, Cause, ChainFailure, ChainFailureKind, Failure, HasCause, caught,
+    install_panic_hook,
 };
 pub mod failure;
 pub use failure::{Code, Names, Reason};
 
 pub mod annotation;
-pub mod atomic_write;
 pub mod attachment_binding;
 pub mod authored;
 pub mod authorship;
@@ -25,21 +27,20 @@ pub mod bundle;
 pub mod capture;
 pub mod capture_log;
 pub mod chain;
-mod change_position;
 pub mod clock;
-pub mod freshness;
+pub mod missing;
+mod read_position;
 pub use clock::WallClock;
 pub mod command;
 pub mod context;
-mod delivery;
+pub mod delivery;
 mod document;
 mod event;
 mod id;
 pub mod injection;
-pub mod kept;
 pub mod live;
 pub mod markdown;
-pub mod sinex_event;
+pub mod saved_result;
 pub use injection::{HookContextEmission, ParsedHookField};
 mod message;
 pub mod money;
@@ -51,15 +52,14 @@ pub mod saved_queries;
 pub use reference::{
     Reference, ReferenceError, RevisionReference, SINEX_LOCAL_KINDS, SpanBounds, SpanError,
     SpanUnit, TEXT_BODY_SEPARATOR, TextBodyError, TextBodyOffsets, TextSpanPiece,
-    annotation_revisions, span_bodies, text_body,
+    annotation_revisions, message_reference, span_bodies, text_body,
 };
 pub mod read;
 mod route;
-pub use route::{Completion, FieldGroup, Route};
+pub use route::{FieldGroup, FinishState, Route};
 mod alternate;
 mod session;
 pub mod settings;
-mod time;
 mod usage;
 pub mod user;
 pub use alternate::{
@@ -75,7 +75,6 @@ pub use block::{
     Attachment, AttachmentDirection, AttachmentFailure, Block, BlockKind, CallOutcome, ErrorReason,
     ToolAction, ToolOutcome, UnknownReason,
 };
-pub use change_position::ChangePosition;
 pub use delivery::{DELIVERY_STATES, DeliveryEvent, DeliveryOutcome, DeliverySender};
 pub use document::{Document, DocumentAuthorship, DocumentPurpose};
 pub use event::{
@@ -83,6 +82,7 @@ pub use event::{
     MicrocompactionBoundary, PrefixCopy, PrefixMember, PrefixSource, ReferenceReason,
 };
 pub use id::{BlobHash, DocumentId, IdError, MessageId, NativeId, Origin, RunId, SessionId};
+pub use read_position::ReadPosition;
 pub mod reports;
 pub use authorship::Author;
 pub use message::{
@@ -97,7 +97,7 @@ pub use time::{
 };
 pub mod text;
 pub use price::{Catalog, LongContext, Multiplier, Price, Rate};
-pub use quota::{FIVE_HOUR_MINUTES, QuotaLimit, QuotaReading, QuotaWindow, WEEK_MINUTES};
+pub use quota::{FIVE_HOUR_MINUTES, QuotaLimit, QuotaSample, QuotaWindow, WEEK_MINUTES};
 pub use usage::Usage;
 
 /// Opaque JSON kept exactly as the source wrote it. Numbers are lossless
@@ -122,4 +122,4 @@ string_schema!(
     Origin, SessionId, MessageId, DocumentId, BlobHash, RunId, Reference, Author
 );
 
-pub mod signal;
+pub mod notice;

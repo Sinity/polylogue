@@ -1,11 +1,12 @@
 use super::*;
+use crate::fixture::writer::WriterArchive;
 
 #[test]
 fn logical_members_use_known_roots_before_and_after_lineage_derivation() {
-    use crate::fixture::{Fixture, SessionFacts};
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    for name in [
+    use crate::fixture::writer::{WriterArchive, prose, sid};
+    use polylogue_model::LinkKind;
+    let mut w = WriterArchive::new();
+    let names = [
         "root",
         "continued",
         "spawned",
@@ -17,41 +18,42 @@ fn logical_members_use_known_roots_before_and_after_lineage_derivation() {
         "missing",
         "cycle-a",
         "cycle-b",
-    ] {
-        fixture
-            .session(SessionFacts {
-                id: &format!("claude-code:{name}"),
-                kind: "main",
-                ..Default::default()
-            })
-            .unwrap();
+    ];
+    for (n, name) in names.iter().enumerate() {
+        w.write(name, prose(name, 0, 1_000 + n as i64, "a synthetic prompt"));
     }
     for (parent, child, kind) in [
-        ("root", "continued", "continuation"),
-        ("continued", "spawned", "spawn"),
-        ("spawned", "forked", "fork"),
-        ("forked", "resumed", "resume"),
-        ("root", "reference", "reference"),
-        ("root", "conflict", "continuation"),
-        ("other", "conflict", "fork"),
-        ("absent", "missing", "continuation"),
-        ("cycle-a", "cycle-b", "continuation"),
-        ("cycle-b", "cycle-a", "continuation"),
+        ("root", "continued", LinkKind::Continuation),
+        ("continued", "spawned", LinkKind::Spawn),
+        ("spawned", "forked", LinkKind::Fork),
+        ("forked", "resumed", LinkKind::Resume),
+        ("root", "reference", LinkKind::Reference),
+        ("root", "conflict", LinkKind::Continuation),
+        ("other", "conflict", LinkKind::Fork),
+        ("absent", "missing", LinkKind::Continuation),
+        ("cycle-a", "cycle-b", LinkKind::Continuation),
+        ("cycle-b", "cycle-a", LinkKind::Continuation),
     ] {
-        fixture
-            .link(
-                &format!("claude-code:{parent}"),
-                &format!("claude-code:{child}"),
-                kind,
-                None,
-            )
-            .unwrap();
+        w.links.push(polylogue_model::Link {
+            kind,
+            copies_prefix: false,
+            reason: (kind == LinkKind::Reference)
+                .then_some(polylogue_model::ReferenceReason::Briefing),
+            parent: sid(parent),
+            child: sid(child),
+            branch_point: None,
+            call_id: None,
+            evidence: "recorded source relation".into(),
+        });
     }
+    // The links arrive with a later step of one input, before the lineage
+    // they make is derived.
+    w.write_underived("root", prose("root", 1, 2_000, "a second synthetic prompt"));
     for derived in [false, true] {
         if derived {
-            fixture.derive().unwrap();
+            w.writer.derive().unwrap();
         }
-        let pool = fixture.reads().unwrap();
+        let pool = crate::ReadPool::open(&w.archive).unwrap();
         let reader = pool.reader().unwrap();
         let members = |names: &[&str]| {
             reader
@@ -99,7 +101,7 @@ fn texts(archive: &Archive, hashes: &[&[u8]]) {
     let index =
         crate::archive::open_write(&archive.index_db(), crate::archive::cache::SETUP).unwrap();
     for hash in hashes {
-        crate::text_rows::insert_alone(&index, None, hash, hash, "\0", 0);
+        crate::text_rows::tests::insert_alone(&index, None, hash, hash, "\0", 0);
     }
 }
 
@@ -206,7 +208,7 @@ fn readers_share_one_budget_with_their_single_optional_vector_connection() {
     let readers: Vec<_> = (0..3).map(|_| pool.reader().unwrap()).collect();
     let mut total = 0;
     for reader in &readers {
-        for schema in ["main", "a"] {
+        for schema in ["main", "inputs", "authored", "queries"] {
             let row = reader
                 .query(&format!("PRAGMA {schema}.cache_size"), &[])
                 .unwrap();
@@ -215,11 +217,11 @@ fn readers_share_one_budget_with_their_single_optional_vector_connection() {
         let vectors = reader.vectors().unwrap();
         let cache: i64 = vectors
             .conn
-            .pragma_query_value(None, "cache_size", |r| r.get(0))
+            .pragma_query_value(Some("vectors"), "cache_size", |r| r.get(0))
             .unwrap();
         let mmap: i64 = vectors
             .conn
-            .pragma_query_value(None, "mmap_size", |r| r.get(0))
+            .pragma_query_value(Some("vectors"), "mmap_size", |r| r.get(0))
             .unwrap();
         assert!(cache < 0);
         assert_eq!(mmap, 0);
@@ -227,8 +229,12 @@ fn readers_share_one_budget_with_their_single_optional_vector_connection() {
         assert!(reader.vectors().is_err());
         assert!(reader.vectors_writer().is_err());
     }
+    // Each reader slot holds six equal shares: the index, the three
+    // attached archive files, the full-text files together, and vectors.
+    // All but the full-text share are counted here.
+    let share = budget / (3 * 6 * 1024) * 1024;
     assert!(total <= budget);
-    assert!(budget - total < 3 * 3 * 1024);
+    assert_eq!(total, 3 * 5 * share);
 }
 
 #[test]
@@ -242,13 +248,14 @@ fn vector_write_upgrade_keeps_its_cache_and_its_read_results() {
     let mut vectors = reader.vectors_writer().unwrap();
     let cache: i64 = vectors
         .conn
-        .pragma_query_value(None, "cache_size", |r| r.get(0))
+        .pragma_query_value(Some("vectors"), "cache_size", |r| r.get(0))
         .unwrap();
     let mmap: i64 = vectors
         .conn
-        .pragma_query_value(None, "mmap_size", |r| r.get(0))
+        .pragma_query_value(Some("vectors"), "mmap_size", |r| r.get(0))
         .unwrap();
-    assert_eq!(cache, -1024);
+    // One reader slot of 3 MiB in six shares.
+    assert_eq!(cache, -512);
     assert_eq!(mmap, 0);
     vectors
         .put(
@@ -273,12 +280,12 @@ fn the_smallest_vector_writer_budget_gives_the_writer_one_cache_share() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _lock) = Archive::open_or_create(&dir.path().join("a")).unwrap();
     texts(&archive, &[&[1; 32], &[2; 32]]);
-    let pool = crate::ReadPool::with_budget(&archive, 1, 3 * 1024).unwrap();
+    let pool = crate::ReadPool::with_budget(&archive, 1, 6 * 1024).unwrap();
     let reader = pool.reader().unwrap();
     let mut vectors = reader.vectors_writer().unwrap();
     let main: i64 = vectors
         .conn
-        .pragma_query_value(None, "cache_size", |r| r.get(0))
+        .pragma_query_value(Some("vectors"), "cache_size", |r| r.get(0))
         .unwrap();
     assert_eq!(main, -1);
     vectors
@@ -506,8 +513,8 @@ fn put_refuses_different_vector() {
         values,
     };
     let stored = || -> Vec<(Vec<u8>, Vec<u8>)> {
-        let conn = rusqlite::Connection::open(archive.embeddings_db()).unwrap();
-        conn.prepare("SELECT text_hash, vector FROM embedded ORDER BY text_hash")
+        let conn = rusqlite::Connection::open(archive.paths.vectors_db()).unwrap();
+        conn.prepare("SELECT text_hash, vector FROM vector ORDER BY text_hash")
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap()
@@ -547,45 +554,59 @@ fn put_refuses_different_vector() {
 /// Options for compiling a ranked query over a fixture archive.
 fn ranked_options() -> crate::query::Options {
     crate::query::Options {
-        clock: query_language::time::Clock::new(
-            "2026-10-29T12:00:00Z".parse().unwrap(),
-            query_language::time::DaySetting::new(
-                jiff::tz::TimeZone::get("Europe/Warsaw").unwrap(),
-                jiff::civil::time(4, 0, 0, 0),
-            )
-            .unwrap(),
-        ),
-        origins: vec!["test".into()],
-        page_size: None,
         random_seed: Some(7),
         embeddings: true,
-        self_session: None,
-        here: None,
-        seen_marks_of: None,
-        saved: Default::default(),
-        fields: vec![],
-        kept: Default::default(),
-        provider_catalog: None,
+        ..crate::fixture::options::query_options(
+            "2026-10-29T12:00:00Z",
+            "Europe/Warsaw",
+            4,
+            &["claude-code"],
+        )
     }
+}
+
+/// Writes `sessions` sessions `many-<n>` through the real writer, a minute
+/// apart, each in `/home/op/work/d<n % 97>/w<n % 13>` with three messages:
+/// a model message, a prompt, and a model answer whose one text is
+/// "Answer <n>: the synthetic work is finished.".
+fn many_sessions(sessions: usize) -> WriterArchive {
+    use crate::fixture::writer::{message, sid};
+    use polylogue_model::{Block, Role, Session, SessionKind};
+    let last = 1_800_000_000_000_i64;
+    let mut w = WriterArchive::new();
+    w.write_many(
+        (0..sessions)
+            .map(|n| {
+                let native = format!("many-{n}");
+                let mut session = Session::new(sid(&native), SessionKind::Main);
+                session.cwd = vec![format!("/home/op/work/d{}/w{}", n % 97, n % 13)];
+                let started = last - 60_000 * (sessions - 1 - n) as i64 - 30_000;
+                let messages = (0..3)
+                    .map(|m| {
+                        let model = m != 1;
+                        let blocks = if m == 2 {
+                            vec![Block::Text {
+                                text: format!("Answer {n}: the synthetic work is finished."),
+                            }]
+                        } else {
+                            Vec::new()
+                        };
+                        let role = if model { Role::Assistant } else { Role::User };
+                        message(&m.to_string(), &native, role, started + m, blocks)
+                    })
+                    .collect();
+                (session, messages)
+            })
+            .collect(),
+    );
+    w
 }
 
 /// An archive of `sessions` sessions whose answers each have one text,
 /// every text with a vector from `vector(session number)`.
-fn ranked_archive(
-    sessions: usize,
-    vector: impl Fn(usize) -> Vec<f32>,
-) -> (tempfile::TempDir, crate::fixture::Fixture) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = crate::fixture::Fixture::new(dir.path()).unwrap();
-    f.many_sessions(crate::fixture::ManySessions {
-        prefix: "/home/op/work",
-        sessions,
-        messages: 3,
-        answered: sessions,
-        last: 1_800_000_000_000,
-    })
-    .unwrap();
-    let pool = f.reads().unwrap();
+fn ranked_archive(sessions: usize, vector: impl Fn(usize) -> Vec<f32>) -> WriterArchive {
+    let f = many_sessions(sessions);
+    let pool = crate::ReadPool::open(&f.archive).unwrap();
     let reader = pool.reader().unwrap();
     let texts = reader
         .query(
@@ -623,16 +644,12 @@ fn ranked_archive(
         .unwrap();
     drop(reader);
     drop(pool);
-    (dir, f)
+    f
 }
 
 /// The message IDs `text` answers in order, ranked by `similarity`.
-fn ranked_ids(
-    f: &crate::fixture::Fixture,
-    text: &str,
-    similarity: &Arc<Similarity>,
-) -> Vec<String> {
-    let pool = f.reads().unwrap();
+fn ranked_ids(f: &WriterArchive, text: &str, similarity: &Arc<Similarity>) -> Vec<String> {
+    let pool = crate::ReadPool::open(&f.archive).unwrap();
     let reader = pool.reader().unwrap();
     let program = crate::query::compile(text, &ranked_options()).unwrap();
     assert!(program.near.is_some(), "{text}");
@@ -647,8 +664,8 @@ fn ranked_ids(
     ids
 }
 
-fn loaded_similarity(f: &crate::fixture::Fixture, query: &[f32]) -> Arc<Similarity> {
-    let pool = f.reads().unwrap();
+fn loaded_similarity(f: &WriterArchive, query: &[f32]) -> Arc<Similarity> {
+    let pool = crate::ReadPool::open(&f.archive).unwrap();
     let reader = pool.reader().unwrap();
     let loaded = Arc::new(
         reader
@@ -669,21 +686,21 @@ fn similar_scores_only_the_selected_rows_vectors() {
         "messages where session.cwd:/home/op/work/d3/w3 similar:\"finished work\"",
     ] {
         for sessions in [100, 1_200] {
-            let (_dir, f) = ranked_archive(sessions, |_| unit(&[1.0, 1.0]));
+            let f = ranked_archive(sessions, |_| unit(&[1.0, 1.0]));
             let similarity = loaded_similarity(&f, &unit(&[1.0, 0.0]));
             let ids = ranked_ids(&f, text, &similarity);
             // Rows without a vector follow the ranked ones, so a messages
             // answer lists all of session 3's messages, its vectored one first.
             if text.starts_with("sessions") {
-                assert_eq!(ids, ["test:many-3"], "{text}");
+                assert_eq!(ids, ["claude-code:many-3"], "{text}");
             } else {
                 assert_eq!(
                     ids.first().map(String::as_str),
-                    Some("test:many-3-2"),
+                    Some("claude-code:many-3-2"),
                     "{text}"
                 );
                 assert!(
-                    ids.iter().all(|id| id.starts_with("test:many-3-")),
+                    ids.iter().all(|id| id.starts_with("claude-code:many-3-")),
                     "{ids:?}"
                 );
             }
@@ -702,13 +719,13 @@ fn the_f32_rescore_orders_what_int8_misorders() {
     // (each scaled by its larger value) both take 40 steps of their scale,
     // and 0.298's scale is the larger: int8 ranks it first.
     let along = |x: f32| vec![x, (1.0 - x * x).sqrt()];
-    let (_dir, f) = ranked_archive(12, |n| match n {
+    let f = ranked_archive(12, |n| match n {
         4 => along(0.298),
         7 => along(0.303),
         _ => vec![0.0, 1.0],
     });
     let int8 = loaded_similarity(&f, &[1.0, 0.0]);
-    let pool = f.reads().unwrap();
+    let pool = crate::ReadPool::open(&f.archive).unwrap();
     let reader = pool.reader().unwrap();
     let hash_of = |native: &str| -> Vec<u8> {
         let hex = reader
@@ -732,7 +749,11 @@ fn the_f32_rescore_orders_what_int8_misorders() {
     drop(pool);
     let similarity = loaded_similarity(&f, &[1.0, 0.0]);
     let ids = ranked_ids(&f, "messages where similar:\"near\"", &similarity);
-    assert_eq!(ids[..2], ["test:many-7-2", "test:many-4-2"], "{ids:?}");
+    assert_eq!(
+        ids[..2],
+        ["claude-code:many-7-2", "claude-code:many-4-2"],
+        "{ids:?}"
+    );
 }
 
 #[test]
@@ -777,18 +798,8 @@ mod restore;
 #[test]
 fn request_text_lookup_ignores_unrelated_texts() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = crate::fixture::Fixture::new(dir.path()).unwrap();
-    fixture
-        .many_sessions(crate::fixture::ManySessions {
-            prefix: "/home/op/work",
-            sessions: 256,
-            messages: 3,
-            answered: 256,
-            last: 1_800_000_000_000,
-        })
-        .unwrap();
-    let pool = fixture.reads().unwrap();
+    let fixture = many_sessions(256);
+    let pool = crate::ReadPool::open(&fixture.archive).unwrap();
     let reader = pool.reader().unwrap();
     let all = reader.prose_texts(0, 4096, None).unwrap();
     assert_eq!(all.len(), 256);
@@ -868,8 +879,8 @@ fn a_stored_vector_of_another_length_is_named_by_its_values() {
     vectors
         .conn
         .execute(
-            "INSERT INTO embedded(text_hash, model, chunk, dims, vector, embedded_at)
-             VALUES (x'02', ?1, 0, 3, zeroblob(12), 0)",
+            "INSERT INTO vectors.vector(text_hash, embedding_key, chunk, chunk_chars, dims, vector, embedded_at)
+             VALUES (x'02', ?1, 0, 6000, 3, zeroblob(12), 0)",
             [key],
         )
         .unwrap();
@@ -986,4 +997,47 @@ fn status_counts_refused_texts_under_a_key_with_no_vectors() {
             },
         ]
     );
+}
+
+/// The writer raises a key's revision once per row it inserts, changes or
+/// refuses, and leaves other keys alone; nothing else keeps the revision.
+#[test]
+fn the_writer_raises_a_key_revision_once_per_changed_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _lock) = Archive::open_or_create(&dir.path().join("archive")).unwrap();
+    let clock = polylogue_model::WallClock::fixed(jiff::Timestamp::UNIX_EPOCH);
+    let key = "local/test/2/document/unit";
+    let other = "local/other/2/document/unit";
+    let mut v = Vectors::writer(&archive, 1024).unwrap();
+    assert_eq!(v.revision(key).unwrap(), 0);
+    let vector = |text: u8| Vector {
+        text_hash: vec![text],
+        chunk: 0,
+        values: unit(&[1.0, 0.0]),
+    };
+    v.put(key, &[vector(1), vector(2)], &clock).unwrap();
+    assert_eq!(v.revision(key).unwrap(), 2);
+    // The same vectors again change no row.
+    v.put(key, &[vector(1), vector(2)], &clock).unwrap();
+    assert_eq!(v.revision(key).unwrap(), 2);
+    v.fail(key, &[3], "too long", &clock).unwrap();
+    assert_eq!(v.revision(key).unwrap(), 3);
+    // A newer purchase at a stored address replaces it in place: one row.
+    let bytes: Vec<u8> = unit(&[0.0, 1.0])
+        .iter()
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+    let restored = v
+        .restore(&[StoredVector {
+            text_hash: vec![1],
+            model: key.into(),
+            chunk: 0,
+            dims: 2,
+            vector: bytes,
+            embedded_at: 10,
+        }])
+        .unwrap();
+    assert_eq!(restored, [VectorRestoreOutcome::Stored]);
+    assert_eq!(v.revision(key).unwrap(), 4);
+    assert_eq!(v.revision(other).unwrap(), 0);
 }

@@ -3,7 +3,7 @@ use crate::Error;
 use polylogue_model::{
     SessionId,
     bundle::*,
-    read::{LayoutFacts, ReadRecordKind, ReadRecordLocator, ReadTarget},
+    read::{BranchState, LayoutFacts, ReadRecordKind, ReadRecordLocator, ReadTarget},
 };
 use polylogue_store::{Reader, read::limit::ReadLimit};
 use std::ops::ControlFlow;
@@ -156,7 +156,7 @@ pub(super) fn message(
         .message_with_block_selection(id)
         .map_err(Error::from)?
         .ok_or_else(|| Error::not_found(format!("no message {id}")))?;
-    let reference = format!("message:{id}");
+    let reference = polylogue_model::message_reference(&id.to_string());
     let commit = required_commit(reader.message_commit(id).map_err(Error::from)?, &reference)?;
     let order = reader
         .message_order(id)
@@ -306,12 +306,23 @@ fn session(
                      blocks: block_selection,
                      committed: commit,
                      ordinal: order,
+                     on_active_path,
                  }| {
                     ReadLimit::set_stage("read records: messages");
-                    let reference = format!("message:{}", message.id);
+                    let reference = polylogue_model::message_reference(&message.id.to_string());
                     let next = required_commit(commit, &reference).and_then(|commit| {
+                        // The view filter hides an abandoned branch unless
+                        // `--show branches`, as a session reading does.
                         let facts = LayoutFacts {
                             inherited: message.session != *id,
+                            branch: match on_active_path {
+                                Some(true) => BranchState::Active,
+                                Some(false) => BranchState::Abandoned {
+                                    n: None,
+                                    total: None,
+                                },
+                                None => BranchState::Unknown { versions: None },
+                            },
                             ..Default::default()
                         };
                         let current = locator(Message, ordinal);
@@ -430,7 +441,6 @@ pub(super) fn message_record(
     commit: u64,
     order: u64,
 ) -> Result<Record, Error> {
-    use polylogue_model::attachment_binding::AttachmentNamespace;
     let mut injections = reader
         .injection_evidence(&message.id, block_selection.source_version)
         .map_err(Error::from)?;
@@ -440,51 +450,15 @@ pub(super) fn message_record(
             .binary_search(&facts.block)
             .is_ok()
     });
-    let kept = reader
-        .stated_attachment_bindings(&message.id, block_selection.source_version)
-        .map_err(Error::from)?;
-    let mut bindings = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for record in kept {
-        let mut binding = record.claim().clone();
-        if block_selection
-            .block_ordinals
-            .binary_search(&binding.block)
-            .is_err()
-        {
-            continue;
-        }
-        let context = record.context();
-        // The claim and the earlier exports the source supplied stay as
-        // declared; `exported_from` names the context of this export.
-        binding.exported_from = AttachmentNamespace {
-            input: context.input.clone(),
-            chain: context.chain,
-            import_id: context.import_id.clone(),
-        };
-        binding
-            .validate()
-            .map_err(|e| Error::from(polylogue_store::StoreError::stored_data(e.to_string())))?;
-        if seen.insert(binding.clone()) {
-            bindings.push(binding);
-        }
-    }
-    let covered: std::collections::HashSet<_> = bindings
-        .iter()
-        .map(|binding| (binding.block, binding.attachment))
-        .collect();
-    let uncovered: Vec<_> = polylogue_model::attachment_binding::attachment_slots(
+    let slots = polylogue_model::attachment_binding::attachment_slots(
         &message.blocks,
         &block_selection.block_ordinals,
-    )
-    .into_iter()
-    .filter(|slot| !covered.contains(&(slot.block, slot.attachment)))
-    .collect();
-    for binding in reader.current_attachment_bindings(
-        &message.id,
-        block_selection.source_version,
-        &uncovered,
-    )? {
+    );
+    let mut bindings = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for binding in
+        reader.current_attachment_bindings(&message.id, block_selection.source_version, &slots)?
+    {
         binding
             .validate()
             .map_err(|e| Error::from(polylogue_store::StoreError::stored_data(e.to_string())))?;
@@ -493,7 +467,7 @@ pub(super) fn message_record(
         }
     }
     Ok(Record::Message(Box::new(MessageRecord {
-        reference: format!("message:{}", message.id),
+        reference: polylogue_model::message_reference(&message.id.to_string()),
         commit,
         order,
         source_version: block_selection.source_version,

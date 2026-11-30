@@ -16,7 +16,7 @@ fn call(id: &str, arguments: Value) -> crate::test_daemon::Call {
         })
 }
 fn steps(answer: command_surface::Answer<Value>) -> StepsAnswer {
-    let value = crate::test_answers::ok(answer);
+    let value = crate::test_answers::line(answer);
     let LineAnswer::Steps(steps) = serde_json::from_value(value).unwrap() else {
         panic!("expected steps")
     };
@@ -133,7 +133,7 @@ fn withdraw_saved_query_by_name_pins_the_family_and_undo_restores_its_watch() {
     else {
         panic!("expected withdrawal")
     };
-    assert!(!outcome.repeat && !outcome.pending);
+    assert!(!outcome.repeat);
     assert_eq!(undo.len(), 1);
     let original = request(&d, "withdraw-focus-1");
     let root = Reference::Annotation(RevisionReference {

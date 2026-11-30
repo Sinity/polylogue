@@ -18,16 +18,16 @@ macro_rules! record {
 #[serde(untagged)]
 pub enum ClaimValue {
     Text(String),
-    Detail(Structured<Claim>),
+    Detail(Claim),
 }
 impl ClaimValue {
     fn content(&self) -> (&str, Option<&Check>, &[CheckOutcome]) {
         match self {
             Self::Text(text) => (text, None, &[]),
             Self::Detail(value) => (
-                &value.fields.text,
-                value.fields.check.as_ref(),
-                value.fields.outcomes.as_deref().unwrap_or(&[]),
+                &value.text,
+                value.check.as_ref(),
+                value.outcomes.as_deref().unwrap_or(&[]),
             ),
         }
     }
@@ -39,116 +39,6 @@ impl PartialEq for ClaimValue {
 }
 
 record!(Setting {machine:Option<String>,value:crate::settings::Value});
-/// Historical fields are a declaration carried beside the stored value.
-/// They never take part in its schema checks or its equality.
-#[derive(Debug, Clone)]
-pub struct Structured<T> {
-    pub fields: T,
-    pub predecessor: Option<Json>,
-}
-impl<T> Structured<T> {
-    pub fn plain(fields: T) -> Self {
-        Self {
-            fields,
-            predecessor: None,
-        }
-    }
-}
-impl<T: PartialEq> PartialEq for Structured<T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.fields == other.fields
-    }
-}
-impl<T: Eq> Eq for Structured<T> {}
-impl<T: Serialize> Serialize for Structured<T> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut value = serde_json::to_value(&self.fields).map_err(serde::ser::Error::custom)?;
-        let object = value.as_object_mut().ok_or_else(|| {
-            serde::ser::Error::custom("structured annotation fields must be an object")
-        })?;
-        if let Some(predecessor) = &self.predecessor {
-            object.insert("predecessor".into(), predecessor.clone());
-        }
-        value.serialize(serializer)
-    }
-}
-impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Structured<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut value = Json::deserialize(deserializer)?;
-        let object = value
-            .as_object_mut()
-            .ok_or_else(|| serde::de::Error::custom("expected structured annotation fields"))?;
-        let predecessor = object.remove("predecessor");
-        let fields = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-        Ok(Self {
-            fields,
-            predecessor,
-        })
-    }
-}
-impl<T: schemars::JsonSchema> schemars::JsonSchema for Structured<T> {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        format!("Structured_{}", T::schema_name()).into()
-    }
-    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        let mut schema = T::json_schema(generator);
-        if let Some(object) = schema.as_object_mut() {
-            let properties = object
-                .entry("properties")
-                .or_insert_with(|| serde_json::json!({}));
-            if let Some(properties) = properties.as_object_mut() {
-                properties.insert("predecessor".into(), Json::Bool(true));
-            }
-        }
-        schema
-    }
-}
-record!(WithPrevious {
-    text: String,
-    predecessor: Json
-});
-record!(OptionalWithPrevious {text:Option<String>,predecessor:Json});
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(untagged)]
-pub enum TextValue {
-    Plain(String),
-    WithPrevious(WithPrevious),
-}
-impl TextValue {
-    pub fn text(&self) -> &str {
-        match self {
-            Self::Plain(text) => text,
-            Self::WithPrevious(value) => &value.text,
-        }
-    }
-}
-impl PartialEq for TextValue {
-    fn eq(&self, other: &Self) -> bool {
-        self.text() == other.text()
-    }
-}
-impl Eq for TextValue {}
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(untagged)]
-pub enum OptionalTextValue {
-    Plain(Option<String>),
-    WithPrevious(OptionalWithPrevious),
-}
-impl OptionalTextValue {
-    pub fn text(&self) -> Option<&str> {
-        match self {
-            Self::Plain(text) => text.as_deref(),
-            Self::WithPrevious(value) => value.text.as_deref(),
-        }
-    }
-}
-impl PartialEq for OptionalTextValue {
-    fn eq(&self, other: &Self) -> bool {
-        self.text() == other.text()
-    }
-}
-impl Eq for OptionalTextValue {}
-
 pub fn text(value: &Json) -> Option<&str> {
     value.as_str().or_else(|| value.str("text"))
 }
@@ -180,7 +70,7 @@ record!(Judgment {reason:Option<String>,blind:Option<Blind>});
 record!(Comparison {verdict:Verdict,rubric:Option<Reference>});
 record!(Rubric {instructions:String,unit_query:String,fields:Vec<Field>,abstain:bool,confidence:bool,rationale:Option<bool>});
 record!(Field {name:String,value_type:FieldType,enum_values:Option<Vec<Json>>,minimum:Option<serde_json::Number>,maximum:Option<serde_json::Number>,required:Option<bool>,description:Option<String>});
-record!(Pass {rubric:Option<Reference>,population:Option<Reference>,counts:BTreeMap<String,u64>});
+record!(RubricRun {rubric:Option<Reference>,population:Option<Reference>,counts:BTreeMap<String,u64>});
 record!(Condition {
     name: String,
     check: Check
@@ -233,31 +123,6 @@ crate::stored_names! {
         Abandoned => "abandoned",
     }
 }
-
-record!(OutcomeWithPrevious {
-    text: Outcome,
-    predecessor: Json
-});
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(untagged)]
-pub enum OutcomeValue {
-    Plain(Outcome),
-    WithPrevious(OutcomeWithPrevious),
-}
-impl OutcomeValue {
-    pub fn outcome(&self) -> Outcome {
-        match self {
-            Self::Plain(value) => *value,
-            Self::WithPrevious(value) => value.text,
-        }
-    }
-}
-impl PartialEq for OutcomeValue {
-    fn eq(&self, other: &Self) -> bool {
-        self.outcome() == other.outcome()
-    }
-}
-impl Eq for OutcomeValue {}
 
 /// A probability preserves its original JSON number rather than rounding at
 /// the zero/one boundary. Huge exponents are compared without allocating their
@@ -521,29 +386,29 @@ record!(Assignment {units:Reference,arms:Vec<String>,method:String,assignment:BT
 #[serde(untagged)]
 pub enum DecisionValue {
     Text(String),
-    Detail(Structured<Decision>),
-    Assignment(Structured<Assignment>),
+    Detail(Decision),
+    Assignment(Assignment),
 }
 
 impl PartialEq for DecisionValue {
     fn eq(&self, other: &Self) -> bool {
-        let content = |value: &Structured<Decision>| {
-            value.fields.alternatives.as_ref().is_none_or(Vec::is_empty)
-                && value.fields.constraints.as_ref().is_none_or(Vec::is_empty)
-                && value.fields.reverse_if.is_none()
+        let content = |value: &Decision| {
+            value.alternatives.as_ref().is_none_or(Vec::is_empty)
+                && value.constraints.as_ref().is_none_or(Vec::is_empty)
+                && value.reverse_if.is_none()
         };
         match (self, other) {
             (Self::Text(a), Self::Text(b)) => a == b,
             (Self::Text(text), Self::Detail(value)) | (Self::Detail(value), Self::Text(text)) => {
-                *text == value.fields.text && content(value)
+                *text == value.text && content(value)
             }
             (Self::Detail(a), Self::Detail(b)) => {
-                a.fields.text == b.fields.text
-                    && a.fields.alternatives.as_deref().unwrap_or(&[])
-                        == b.fields.alternatives.as_deref().unwrap_or(&[])
-                    && a.fields.constraints.as_deref().unwrap_or(&[])
-                        == b.fields.constraints.as_deref().unwrap_or(&[])
-                    && a.fields.reverse_if == b.fields.reverse_if
+                a.text == b.text
+                    && a.alternatives.as_deref().unwrap_or(&[])
+                        == b.alternatives.as_deref().unwrap_or(&[])
+                    && a.constraints.as_deref().unwrap_or(&[])
+                        == b.constraints.as_deref().unwrap_or(&[])
+                    && a.reverse_if == b.reverse_if
             }
             (Self::Assignment(a), Self::Assignment(b)) => a == b,
             _ => false,
@@ -556,27 +421,27 @@ impl PartialEq for DecisionValue {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Absent,
-    Text(TextValue),
-    Tag(Box<Structured<Tag>>),
+    Text(String),
+    Tag(Box<Tag>),
     Outcome(Outcome),
     Claim(Box<ClaimValue>),
     Decision(Box<DecisionValue>),
-    Forecast(Box<Structured<Forecast>>),
-    Judgment(Box<Structured<Judgment>>),
-    Comparison(Box<Structured<Comparison>>),
-    Rubric(Box<Structured<Rubric>>),
-    Pass(Box<Structured<Pass>>),
+    Forecast(Box<Forecast>),
+    Judgment(Box<Judgment>),
+    Comparison(Box<Comparison>),
+    Rubric(Box<Rubric>),
+    RubricRun(Box<RubricRun>),
     /// The field type is supplied by the linked rubric revision.
-    RubricValue(Box<Structured<RubricValue>>),
-    Method(Box<Structured<Method>>),
-    SavedQuery(Box<Structured<SavedQuery>>),
-    Signal(Box<Structured<shared_signals::Rule>>),
-    Page(Box<Structured<Page>>),
-    Slot(Box<Structured<Slot>>),
-    Role(Box<Structured<Role>>),
-    Message(Box<Structured<SentMessage>>),
-    Setting(Box<Structured<Setting>>),
-    Seen(Box<Structured<Seen>>),
+    RubricValue(Box<RubricValue>),
+    Method(Box<Method>),
+    SavedQuery(Box<SavedQuery>),
+    Signal(Box<shared_signals::Rule>),
+    Page(Box<Page>),
+    Slot(Box<Slot>),
+    Role(Box<Role>),
+    Message(Box<SentMessage>),
+    Setting(Box<Setting>),
+    Seen(Box<Seen>),
 }
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("invalid/{kind}: {message}")]
@@ -603,43 +468,30 @@ pub fn decode(
         Ok(match kind.spec().value {
             ValueShape::Text => Value::Text(parse(required()?)?),
             ValueShape::OptionalText => {
-                let value: OptionalTextValue = match value {
-                    None => OptionalTextValue::Plain(None),
+                let text: Option<String> = match value {
+                    None => None,
                     Some(value) => parse(value)?,
                 };
-                match value {
-                    OptionalTextValue::Plain(None) => Value::Absent,
-                    OptionalTextValue::Plain(Some(text)) => Value::Text(TextValue::Plain(text)),
-                    OptionalTextValue::WithPrevious(value) => match value.text {
-                        Some(text) => Value::Text(TextValue::WithPrevious(WithPrevious {
-                            text,
-                            predecessor: value.predecessor,
-                        })),
-                        None => Value::Absent,
-                    },
-                }
+                text.map_or(Value::Absent, Value::Text)
             }
             ValueShape::Tag => Value::Tag(Box::new(match value {
-                None | Some(Json::Null) => Structured::plain(Tag {
+                None | Some(Json::Null) => Tag {
                     value: None,
                     confidence: None,
-                }),
+                },
                 Some(value) => parse(value)?,
             })),
-            ValueShape::Outcome => {
-                let value: OutcomeValue = parse(required()?)?;
-                Value::Outcome(value.outcome())
-            }
+            ValueShape::Outcome => Value::Outcome(parse(required()?)?),
             ValueShape::Claim | ValueShape::Finding | ValueShape::Question => {
                 let claim: ClaimValue = parse(required()?)?;
                 if let ClaimValue::Detail(detail) = &claim {
-                    if let Some(check) = &detail.fields.check {
+                    if let Some(check) = &detail.check {
                         if !matches!(kind.spec().value, ValueShape::Claim | ValueShape::Finding) {
                             return Err("only claim and finding carry a check".into());
                         }
                         check.validate()?;
                     }
-                    if detail.fields.outcomes.is_some()
+                    if detail.outcomes.is_some()
                         && !matches!(kind.spec().value, ValueShape::Claim | ValueShape::Question)
                     {
                         return Err("only claim and question carry outcomes".into());
@@ -650,9 +502,9 @@ pub fn decode(
             ValueShape::Decision => {
                 let decision: DecisionValue = parse(required()?)?;
                 if let DecisionValue::Assignment(value) = &decision {
-                    let assignment = &value.fields;
+                    let assignment = &value;
                     if !matches!(assignment.units, Reference::Result { row: None, .. }) {
-                        return Err("assignment units must name a kept result".into());
+                        return Err("assignment units must name a saved result".into());
                     }
                     let arms: BTreeSet<_> = assignment.arms.iter().map(String::as_str).collect();
                     if arms.len() < 2
@@ -687,27 +539,27 @@ pub fn decode(
                     return Err("judgment key must be accepted, rejected or deferred".into());
                 }
                 let judgment = match value {
-                    None | Some(Json::Null) => Structured::plain(Judgment {
+                    None | Some(Json::Null) => Judgment {
                         reason: None,
                         blind: None,
-                    }),
-                    Some(Json::String(reason)) => Structured::plain(Judgment {
+                    },
+                    Some(Json::String(reason)) => Judgment {
                         reason: Some(reason.clone()),
                         blind: None,
-                    }),
+                    },
                     Some(value) => parse(value)?,
                 };
                 Value::Judgment(Box::new(judgment))
             }
             ValueShape::Comparison => {
-                let comparison: Structured<Comparison> = parse(required()?)?;
-                if let Verdict::Ranking(ranking) = &comparison.fields.verdict {
+                let comparison: Comparison = parse(required()?)?;
+                if let Verdict::Ranking(ranking) = &comparison.verdict {
                     let distinct: BTreeSet<_> = ranking.iter().collect();
                     if ranking.len() < 2 || distinct.len() != ranking.len() {
                         return Err("ranking needs at least two distinct references".into());
                     }
                 }
-                if comparison.fields.rubric.as_ref().is_some_and(|reference| {
+                if comparison.rubric.as_ref().is_some_and(|reference| {
                     !matches!(
                         reference,
                         Reference::Annotation(crate::RevisionReference {
@@ -721,13 +573,13 @@ pub fn decode(
                 Value::Comparison(Box::new(comparison))
             }
             ValueShape::Rubric => {
-                let rubric: Structured<Rubric> = parse(required()?)?;
-                rubric.fields.validate()?;
+                let rubric: Rubric = parse(required()?)?;
+                rubric.validate()?;
                 Value::Rubric(Box::new(rubric))
             }
-            ValueShape::Pass => {
-                let pass: Structured<Pass> = parse(required()?)?;
-                if pass.fields.rubric.as_ref().is_some_and(|reference| {
+            ValueShape::RubricRun => {
+                let rubric_run: RubricRun = parse(required()?)?;
+                if rubric_run.rubric.as_ref().is_some_and(|reference| {
                     !matches!(
                         reference,
                         Reference::Annotation(crate::RevisionReference {
@@ -736,20 +588,22 @@ pub fn decode(
                         })
                     )
                 }) {
-                    return Err("pass rubric must name an exact annotation revision".into());
+                    return Err(
+                        "a rubric run's rubric must name an exact annotation revision".into(),
+                    );
                 }
-                if pass.fields.population.as_ref().is_some_and(|reference| {
+                if rubric_run.population.as_ref().is_some_and(|reference| {
                     !matches!(reference, Reference::Result { row: None, .. })
                 }) {
-                    return Err("pass population must name a kept result".into());
+                    return Err("a rubric run's population must name a saved result".into());
                 }
-                Value::Pass(Box::new(pass))
+                Value::RubricRun(Box::new(rubric_run))
             }
             ValueShape::RubricValue => Value::RubricValue(Box::new(parse(required()?)?)),
             ValueShape::Method => {
-                let method: Structured<Method> = parse(required()?)?;
+                let method: Method = parse(required()?)?;
                 let mut names = BTreeSet::new();
-                for condition in &method.fields.conditions {
+                for condition in &method.conditions {
                     if condition.name.is_empty() || !names.insert(&condition.name) {
                         return Err("method conditions need distinct nonempty names".into());
                     }
@@ -758,11 +612,11 @@ pub fn decode(
                 Value::Method(Box::new(method))
             }
             ValueShape::SavedQuery => {
-                let saved: Structured<SavedQuery> = parse(required()?)?;
-                if saved.fields.denominator.as_ref().is_some_and(|reference| {
+                let saved: SavedQuery = parse(required()?)?;
+                if saved.denominator.as_ref().is_some_and(|reference| {
                     Reference::parse(reference)
                         .ok()
-                        .and_then(|reference| reference.question_id())
+                        .and_then(|reference| reference.query_id())
                         .is_none()
                 }) {
                     return Err("saved denominator must be an exact query:<hash> reference".into());
@@ -770,8 +624,8 @@ pub fn decode(
                 Value::SavedQuery(Box::new(saved))
             }
             ValueShape::Signal => {
-                let rule: Structured<shared_signals::Rule> = parse(required()?)?;
-                if Some(rule.fields.name.as_str()) != key {
+                let rule: shared_signals::Rule = parse(required()?)?;
+                if Some(rule.name.as_str()) != key {
                     return Err("signal name must match its annotation key".into());
                 }
                 Value::Signal(Box::new(rule))
@@ -781,7 +635,7 @@ pub fn decode(
             ValueShape::Member => match value {
                 None | Some(Json::Null) => Value::Absent,
                 Some(value) => {
-                    let _: Structured<Member> = parse(value)?;
+                    let _: Member = parse(value)?;
                     Value::Absent
                 }
             },
@@ -789,11 +643,11 @@ pub fn decode(
             ValueShape::Message => Value::Message(Box::new(parse(required()?)?)),
             ValueShape::Setting => Value::Setting(Box::new(parse(required()?)?)),
             ValueShape::Seen => {
-                let seen: Structured<Seen> = parse(required()?)?;
-                crate::ChangePosition::parse(&seen.fields.position.at).ok_or_else(|| {
-                    "seen position needs INDEX_INSTANCE:INDEX:ARCHIVE".to_string()
+                let seen: Seen = parse(required()?)?;
+                crate::ReadPosition::parse(&seen.position.at).ok_or_else(|| {
+                    "seen position needs INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES".to_string()
                 })?;
-                if let Some(item) = &seen.fields.position.item {
+                if let Some(item) = &seen.position.item {
                     Reference::parse(item).map_err(|error| error.to_string())?;
                 }
                 let target =
@@ -828,23 +682,4 @@ impl Check {
             _ => Err("check expectation must be rows, no_rows, count OP N or agg OP N".into()),
         }
     }
-}
-
-/// Writes use the live value form. Only the Python Polylogue import adds
-/// `predecessor` metadata; replay of stored records uses decode unchanged.
-pub fn decode_live(
-    kind: super::AnnotationKind,
-    key: Option<&str>,
-    value: Option<&Json>,
-) -> Result<Value, ShapeError> {
-    if value
-        .and_then(Json::as_object)
-        .is_some_and(|value| value.contains_key("predecessor"))
-    {
-        return Err(ShapeError {
-            kind: kind.as_str().into(),
-            message: "predecessor metadata belongs to the Python Polylogue import".into(),
-        });
-    }
-    decode(kind, key, value)
 }

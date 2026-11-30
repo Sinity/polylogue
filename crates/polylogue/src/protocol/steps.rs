@@ -4,8 +4,8 @@
 //! its help; the schema key `argument_form = "positional"` marks the one
 //! word a verb takes after its name. The first sentence of a step type's
 //! doc comment is the verb's line in the MCP tool descriptions. An option
-//! that is designed and not built has no field here; it is on the list in
-//! `crate::unbuilt`.
+//! that is designed and not built has no field here, so every surface
+//! refuses it as an unknown option.
 use crate::brief::StartSource;
 use command_surface::JsonSchema;
 use polylogue_model::read::{ReadBudget, ReadDelivery, ReadOptions};
@@ -89,7 +89,7 @@ pub struct NoteStep {
     /// The text: Markdown with references, or `-` for standard input
     #[schemars(extend("argument_form" = "positional"))]
     pub text: String,
-    /// The kind of note (default `note`): decision, finding, title, outcome, translation:LANG, page, heading, …
+    /// The kind of note (default `note`): decision, finding, title, outcome, page, …
     #[serde(rename = "as", default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     /// The key of a kind keyed by name
@@ -162,7 +162,7 @@ pub struct WithdrawStep {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct JudgeStep {
-    /// accept, reject or defer; on several rows the preferred row, an order (`B>A>C`), tie, incomparable, abstain or insufficient-evidence
+    /// accept or reject
     #[schemars(extend("argument_form" = "positional"))]
     pub verdict: String,
     /// Why
@@ -174,7 +174,7 @@ pub struct JudgeStep {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SaveStep {
-    /// The saved query's name, or page:NAME to place the rows on a page
+    /// The saved query's name
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("argument_form" = "positional"))]
     pub name: Option<String>,

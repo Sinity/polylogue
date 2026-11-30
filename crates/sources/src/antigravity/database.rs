@@ -3,11 +3,11 @@
 use crate::document::session_id;
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
-use crate::lines::Record;
+use crate::lines::{NoState, Record};
 use crate::parse::{Output, Parse, Parser};
+use crate::row_dump::{GONE_SKIPPED, Line};
 use crate::{RecordOutcome, Records};
 use polylogue_model::{Event, Json, JsonExt, Link, LinkKind, Session, SessionKind, TitleSource};
-use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const VERSION: u32 = 1;
@@ -35,8 +35,6 @@ pub fn open(path: &Path) -> Option<Parse> {
 }
 
 struct Summaries;
-#[derive(Clone, Default, Serialize, Deserialize)]
-struct NoState;
 
 static FIELDS: Fields = Fields::new(
     "summary",
@@ -80,19 +78,11 @@ impl Parser for Summaries {
         out: &mut Output,
         records: &mut Records,
     ) -> RecordOutcome {
-        if value.get("schema").is_some() {
-            return RecordOutcome::Used;
-        }
-        let Some(table) = value.str("t") else {
-            return RecordOutcome::unreadable("row dump without a table");
-        };
-        if value.get("gone").is_some() {
-            return RecordOutcome::skipped(
-                "row removed in the source; its captured history remains",
-            );
-        }
-        let Some(row) = value.get("r").filter(|row| row.is_object()) else {
-            return RecordOutcome::unreadable("row dump without row values");
+        let (table, row) = match Line::read(value, records) {
+            Err(outcome) => return outcome,
+            Ok(Line::Schema { .. }) => return RecordOutcome::Used,
+            Ok(Line::Gone { .. }) => return RecordOutcome::skipped(GONE_SKIPPED),
+            Ok(Line::Row { table, row }) => (table, row),
         };
         if table != "conversation_summaries" {
             records.unknown_table(table, table, row);
@@ -162,7 +152,6 @@ impl Parser for Summaries {
         });
         RecordOutcome::Used
     }
-    fn flush(&self, _: &mut NoState, _: &mut Output) {}
 }
 
 #[cfg(test)]

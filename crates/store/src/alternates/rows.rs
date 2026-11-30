@@ -1,9 +1,9 @@
 use super::*;
 
-const COLUMNS: &str = "id,root,base,source,source_hash,kind,from_lang,to_lang,author,via,method,machine,created_at,commit_seq";
+const COLUMNS: &str = "id,root,base,source,source_hash,kind,from_lang,to_lang,author,via,method,machine,created_at,commit_number";
 
 fn alternate(row: &rusqlite::Row<'_>) -> Result<Alternate> {
-    use crate::encoding::Columns;
+    use crate::row::Columns;
     Ok(Alternate {
         id: row.get(0)?,
         root: row.get(1)?,
@@ -17,16 +17,20 @@ fn alternate(row: &rusqlite::Row<'_>) -> Result<Alternate> {
         via: row.get(9)?,
         method: row.get(10)?,
         machine: row.get(11)?,
-        created_at: Timestamp::parse_rfc3339(&row.get::<_, String>(12)?)
-            .ok_or_else(|| StoreError::stored(12, "alternate time is not an RFC 3339 time"))?,
-        commit_seq: row.get(13)?,
+        created_at: Timestamp::from_unix_ms(row.get(12)?)
+            .ok_or_else(|| StoreError::stored(12, "alternate time is out of range"))?,
+        commit_number: row.get(13)?,
     })
 }
+/// A time as the alternate table stores it, in whole milliseconds.
+pub(super) fn millis(at: Timestamp) -> Result<Timestamp> {
+    Timestamp::from_unix_ms(at.unix_ms())
+        .ok_or_else(|| StoreError::internal("alternate time is out of range"))
+}
 pub(crate) fn get(conn: &Connection, id: &str) -> Result<Option<Alternate>> {
-    let source = Source::reading(conn)?;
-    let mut statement = conn.prepare(&source.sql(&format!(
-        "SELECT {COLUMNS} FROM @source.alternate WHERE id=?1"
-    )))?;
+    let mut statement = conn.prepare(&format!(
+        "SELECT {COLUMNS} FROM authored.alternate WHERE id=?1"
+    ))?;
     let mut rows = statement.query([id])?;
     rows.next()?.map(alternate).transpose()
 }
@@ -36,10 +40,9 @@ pub(super) fn visit(
     value: Option<i64>,
     mut f: impl FnMut(Alternate) -> Result<()>,
 ) -> Result<()> {
-    let source = Source::reading(conn)?;
-    let mut statement = conn.prepare(&source.sql(&format!(
-        "SELECT {COLUMNS} FROM @source.alternate {filter} ORDER BY id"
-    )))?;
+    let mut statement = conn.prepare(&format!(
+        "SELECT {COLUMNS} FROM authored.alternate {filter} ORDER BY id"
+    ))?;
     let mut rows = if let Some(value) = value {
         statement.query([value])?
     } else {
@@ -51,7 +54,7 @@ pub(super) fn visit(
     Ok(())
 }
 fn part(row: &rusqlite::Row<'_>) -> Result<AlternatePart> {
-    use crate::encoding::Columns;
+    use crate::row::Columns;
     Ok(AlternatePart {
         alternate: row.get(0)?,
         n: row.get(1)?,
@@ -76,8 +79,7 @@ pub(crate) fn parts_while(
     id: &str,
     mut visit: impl FnMut(AlternatePart) -> Result<bool>,
 ) -> Result<()> {
-    let source = Source::reading(conn)?;
-    let mut statement=conn.prepare_cached(&source.sql("SELECT alternate,position,source,source_hash,relation,body FROM @source.alternate_part WHERE alternate=?1 ORDER BY position"))?;
+    let mut statement=conn.prepare_cached("SELECT alternate,position,source,source_hash,relation,body FROM authored.alternate_part WHERE alternate=?1 ORDER BY position")?;
     let mut rows = statement.query([id])?;
     while let Some(row) = rows.next()? {
         if !visit(part(row)?)? {
@@ -88,8 +90,7 @@ pub(crate) fn parts_while(
 }
 
 pub(super) fn get_part(conn: &Connection, id: &str, n: u64) -> Result<Option<AlternatePart>> {
-    let source = Source::reading(conn)?;
-    let mut statement=conn.prepare_cached(&source.sql("SELECT alternate,position,source,source_hash,relation,body FROM @source.alternate_part WHERE alternate=?1 AND position=?2"))?;
+    let mut statement=conn.prepare_cached("SELECT alternate,position,source,source_hash,relation,body FROM authored.alternate_part WHERE alternate=?1 AND position=?2")?;
     let mut rows = statement.query(params![
         id,
         crate::to_i64(n, "alternate part number is out of range")?
@@ -100,7 +101,9 @@ pub(super) fn get_part(conn: &Connection, id: &str, n: u64) -> Result<Option<Alt
 pub(super) fn insert(conn: &Connection, v: &Alternate, counter: i64) -> Result<()> {
     if let Some(existing) = get(conn, &v.id)? {
         let mut expected = v.clone();
-        expected.commit_seq = existing.commit_seq;
+        expected.commit_number = existing.commit_number;
+        // The time is stored in Unix milliseconds.
+        expected.created_at = millis(v.created_at)?;
         return if existing == expected {
             Ok(())
         } else {
@@ -109,8 +112,7 @@ pub(super) fn insert(conn: &Connection, v: &Alternate, counter: i64) -> Result<(
             )))
         };
     }
-    let source = Source::of(conn)?;
-    conn.execute(&source.sql("INSERT INTO @source.alternate(id,root,base,source,source_hash,kind,from_lang,to_lang,author,via,method,machine,created_at,commit_seq) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)"),params![v.id,v.root,v.base,v.source,&v.source_hash.0[..],v.kind.as_str(),v.from_lang,v.to_lang,v.author.to_string(),v.via,v.method,v.machine,v.created_at.to_string(),counter])?;
+    conn.execute("INSERT INTO authored.alternate(id,root,base,source,source_hash,kind,from_lang,to_lang,author,via,method,machine,created_at,commit_number) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",params![v.id,v.root,v.base,v.source,&v.source_hash.0[..],v.kind.as_str(),v.from_lang,v.to_lang,v.author.to_string(),v.via,v.method,v.machine,v.created_at.unix_ms(),counter])?;
     Ok(())
 }
 pub(super) fn insert_part(conn: &Connection, p: &AlternatePart) -> Result<()> {
@@ -124,7 +126,6 @@ pub(super) fn insert_part(conn: &Connection, p: &AlternatePart) -> Result<()> {
             )))
         };
     }
-    let source = Source::of(conn)?;
-    conn.execute(&source.sql("INSERT INTO @source.alternate_part(alternate,position,source,source_hash,relation,body) VALUES(?1,?2,?3,?4,?5,?6)"),params![p.alternate,crate::to_i64(p.n, "alternate part number is out of range")?,p.of,&p.of_hash.0[..],p.relation.as_str(),crate::encoding::pack_text(&p.body)?])?;
+    conn.execute("INSERT INTO authored.alternate_part(alternate,position,source,source_hash,relation,body) VALUES(?1,?2,?3,?4,?5,?6)",params![p.alternate,crate::to_i64(p.n, "alternate part number is out of range")?,p.of,&p.of_hash.0[..],p.relation.as_str(),crate::encoding::pack_text(&p.body)?])?;
     Ok(())
 }

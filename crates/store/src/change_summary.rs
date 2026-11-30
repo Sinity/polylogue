@@ -1,7 +1,7 @@
 //! What one index transaction changed in the rows sessions show. The code
 //! that writes a message, event or link row records it here before it
 //! changes the row. When the transaction ends, each session it touched is
-//! marked due for its summaries from the earliest row key its changes
+//! marked pending for its summaries from the earliest row key its changes
 //! reached ([`ChangeSummary::mark_due`]). A summary lives for one
 //! transaction and is never stored; nothing here is a value of a session.
 use crate::summary::Key;
@@ -11,11 +11,15 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) struct ChangeSummary {
-    changed: RefCell<Changed>,
+    changed: RefCell<ChangedMessages>,
+    /// The activity time of the newest chain the transaction parsed
+    /// (`catch_up_order.observed_at`): the sessions it marks are summarized
+    /// in that order.
+    observed_at: std::cell::Cell<Option<i64>>,
 }
 
 /// A message as it was before the transaction changed it.
-struct Before {
+struct MessageBefore {
     session: i64,
     parent: Option<String>,
     key: Key,
@@ -44,19 +48,19 @@ fn event_position(conn: &Connection, pk: i64) -> Result<Option<EventPosition>> {
 }
 
 #[derive(Default)]
-struct Changed {
-    /// Messages whose row, blocks, place, readings or visibility changed,
+struct ChangedMessages {
+    /// Messages whose row, blocks, place, parses or visibility changed,
     /// with the session, parent and place each had before the change (none
     /// for a new one).
-    messages: BTreeMap<i64, Option<Before>>,
+    messages: BTreeMap<i64, Option<MessageBefore>>,
     /// Events whose row changed, with the session and row key each had
     /// before.
     events: BTreeMap<i64, Option<EventPosition>>,
-    /// Sessions whose rows or readings the transaction touched.
+    /// Sessions whose rows or parses the transaction touched.
     sessions: BTreeSet<i64>,
     /// Sessions whose links as a child changed, by session ID.
     link_children: BTreeMap<String, String>,
-    /// Sessions due from their first row: a change the writer does not
+    /// Sessions pending from their first row: a change the writer does not
     /// describe row by row.
     whole: BTreeSet<i64>,
     linked_sessions_changed: bool,
@@ -67,11 +71,12 @@ impl ChangeSummary {
     pub(crate) fn start(_conn: &Connection) -> Result<Self> {
         Ok(Self {
             changed: RefCell::default(),
+            observed_at: std::cell::Cell::new(None),
         })
     }
 
     /// Records a message before its row changes or is inserted, or one the
-    /// transaction composed without changing its row: its readings may have
+    /// transaction composed without changing its row: its parses may have
     /// changed, which its session's summaries read.
     pub(crate) fn message(&self, conn: &Connection, pk: i64) -> Result<()> {
         if self.changed.borrow().messages.contains_key(&pk) {
@@ -83,7 +88,7 @@ impl ChangeSummary {
                  FROM message WHERE pk = ?1",
             )?
             .query_row([pk], |row| {
-                Ok(Before {
+                Ok(MessageBefore {
                     session: row.get(0)?,
                     parent: row.get(1)?,
                     key: Key::message(&row.get::<_, Vec<u8>>(2)?, &row.get::<_, String>(3)?),
@@ -95,6 +100,14 @@ impl ChangeSummary {
         }
         self.changed.borrow_mut().messages.insert(pk, before);
         Ok(())
+    }
+
+    /// Records the activity time of a chain the transaction parsed.
+    pub(crate) fn observed(&self, at: Option<i64>) {
+        if let Some(at) = at {
+            self.observed_at
+                .set(Some(self.observed_at.get().map_or(at, |held| held.max(at))));
+        }
     }
 
     /// Records a message new in this transaction.
@@ -167,7 +180,7 @@ impl ChangeSummary {
         self.changed.borrow_mut().whole.insert(pk);
     }
 
-    /// Records that the transaction touched a session's rows or readings.
+    /// Records that the transaction touched a session's rows or parses.
     pub(crate) fn session(&self, pk: i64) {
         self.changed.borrow_mut().sessions.insert(pk);
     }
@@ -210,12 +223,12 @@ impl ChangeSummary {
 
     /// Ends the transaction's part in the sessions' summaries: each session
     /// it touched takes `counter` as the change of its own rows and is
-    /// marked due from the earliest row key its changes reached, before or
-    /// after them. A session composed whole is due from the start. A reply
+    /// marked pending from the earliest row key its changes reached, before or
+    /// after them. A session composed whole is pending from the start. A reply
     /// that arrives, goes or moves can change whether its parent is a
     /// branch point, so the parent's key is reached too when the parent
     /// has more than one reply or the reply existed before.
-    pub(crate) fn mark_due(&self, conn: &Connection, counter: i64) -> Result<()> {
+    pub(crate) fn mark_pending(&self, conn: &Connection, counter: i64) -> Result<()> {
         let changed = self.changed.borrow();
         if changed.linked_sessions_changed {
             crate::meta_set(
@@ -301,7 +314,8 @@ impl ChangeSummary {
         }
         let mut exists =
             conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM session WHERE pk = ?1)")?;
-        let mut stamp = conn.prepare_cached("UPDATE session SET changed = ?2 WHERE pk = ?1")?;
+        let mut stamp =
+            conn.prepare_cached("UPDATE session SET commit_number = ?2 WHERE pk = ?1")?;
         for (session, from) in reach {
             if !exists.query_row([session], |row| row.get::<_, bool>(0))? {
                 continue;
@@ -312,7 +326,7 @@ impl ChangeSummary {
             if !from.is_start() && (duplicates || active_path) {
                 crate::summary::invalidate_marks(conn, session, duplicates, active_path)?;
             }
-            crate::summary::mark(conn, session, &from)?;
+            crate::summary::mark(conn, session, &from, self.observed_at.get())?;
         }
         Ok(())
     }

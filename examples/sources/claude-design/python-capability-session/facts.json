@@ -13,5 +13,14 @@
         }
       ]
     }
-  ]
+  ],
+  "counts": {
+    "records": 2,
+    "used": {
+      "chat": 1,
+      "user": 1
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

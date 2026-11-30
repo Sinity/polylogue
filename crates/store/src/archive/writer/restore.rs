@@ -50,7 +50,7 @@ fn stored_annotation(conn: &Connection, fact: &AnnotationFact) -> Result<bool> {
     Ok(true)
 }
 
-impl Inner {
+impl WriterThread {
     pub(super) fn restore_request(
         &mut self,
         prepared: PreparedRequest,
@@ -64,9 +64,9 @@ impl Inner {
             });
         }
         let tx = self.begin()?;
-        let counter = bump_counter(&tx)?;
+        let counter = self.bump(&tx)?;
         let outcome = crate::authored_records::restore(&tx, &prepared, counter)?;
-        let position = self.commit(tx, counter, crate::completion::Committed::AUTHORED)?;
+        let position = self.commit(tx, counter, crate::completion::CommittedParts::AUTHORED)?;
         Ok(Committed { position, outcome })
     }
 
@@ -79,7 +79,6 @@ impl Inner {
         let mut outcome = UserOutcome {
             id: fact.id.clone(),
             repeat: false,
-            pending: false,
         };
         outcome.repeat = stored_annotation(&self.conn, &fact)?;
         if outcome.repeat
@@ -96,14 +95,14 @@ impl Inner {
             });
         }
         let tx = self.begin()?;
-        let counter = bump_counter(&tx)?;
+        let counter = self.bump(&tx)?;
         if !outcome.repeat {
             crate::annotations::apply(&tx, std::slice::from_ref(&fact), counter)?;
         }
         if let Some(import) = &import {
             crate::annotations::imports::record(&tx, &fact.id, import, counter)?;
         }
-        let position = self.commit(tx, counter, crate::completion::Committed::AUTHORED)?;
+        let position = self.commit(tx, counter, crate::completion::CommittedParts::AUTHORED)?;
         Ok(Committed { position, outcome })
     }
 }

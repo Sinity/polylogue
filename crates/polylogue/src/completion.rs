@@ -36,8 +36,8 @@ struct SavedName {
 }
 
 /// The grammar's candidates at `position` with the archive's values: field
-/// values with their counts, sessions, saved query names and kept results,
-/// and the fields of the saved queries and kept results the query reads.
+/// values with their counts, sessions, saved query names and saved results,
+/// and the fields of the saved queries and saved results the query reads.
 pub(crate) fn complete(
     reader: &Reader<'_>,
     text: &str,
@@ -61,7 +61,7 @@ pub(crate) fn complete(
                     saved(reader, &origins, name)?.and_then(|saved| saved.relation_scope)
                 }
                 OutputSource::Result { reference, part } => {
-                    kept_schema(reader, &origins, reference, *part)?
+                    saved_result_schema(reader, &origins, reference, *part)?
                 }
             };
             if let Some(schema) = schema {
@@ -94,10 +94,10 @@ pub(crate) fn complete(
                 .collect()
         } else if bare_field == "result" {
             reader
-                .completion_kept(&value.prefix)?
+                .completion_saved_results(&value.prefix)?
                 .into_iter()
                 .map(|item| {
-                    descriptions.insert(item.id.clone(), kept_help(&item));
+                    descriptions.insert(item.id.clone(), saved_result_help(&item));
                     values::ValueCount {
                         value: item.id,
                         count: 1,
@@ -203,9 +203,13 @@ pub(crate) fn complete(
                 });
             }
         }
-        for kept in reader.completion_kept(prefix)? {
+        for saved_result in reader.completion_saved_results(prefix)? {
             let source = query_language::ast::Source::Result {
-                reference: format!("result:{}", kept.id),
+                reference: polylogue_model::Reference::Result {
+                    id: saved_result.id.clone(),
+                    row: None,
+                }
+                .to_string(),
                 part: ResultPart::Rows,
                 condition: None,
                 output: query_language::ast::SourceColumns::Unknown,
@@ -215,7 +219,7 @@ pub(crate) fn complete(
                     value,
                     replace: reference.replace,
                     kind: CompletionKind::Value,
-                    help: kept.name.unwrap_or(kept.id),
+                    help: saved_result.name.unwrap_or(saved_result.id),
                 });
             }
         }
@@ -316,8 +320,8 @@ fn saved_names(reader: &Reader<'_>, origins: &[String], prefix: &str) -> Result<
     Ok(described)
 }
 
-/// The fields of a kept result's rows or match rows, read by ID or name.
-fn kept_schema(
+/// The fields of a saved result's rows or match rows, read by ID or name.
+fn saved_result_schema(
     reader: &Reader<'_>,
     origins: &[String],
     reference: &str,
@@ -328,22 +332,26 @@ fn kept_schema(
     } else {
         format!("result:{reference}")
     };
-    // A kept result's columns are read the same way a query that reads
+    // A saved result's columns are read the same way a query that reads
     // it binds them; an unavailable or invalid body names no fields.
     let Ok(bindings) = reader.selection_definitions(&reference, origins) else {
         return Ok(None);
     };
     let key = reference.strip_prefix("result:").unwrap_or(&reference);
-    let id = bindings.kept_names.get(key).map_or(key, String::as_str);
+    let id = bindings
+        .saved_result_names
+        .get(key)
+        .map_or(key, String::as_str);
     Ok(bindings
-        .kept
+        .saved_results
         .get(id)
-        .filter(|kept| kept.validate_output_metadata().is_ok())
-        .filter(|kept| matches!(part, ResultPart::Rows) || !kept.match_columns.is_empty())
-        .map(|kept| kept.output_schema(part)))
+        .filter(|saved_result| {
+            matches!(part, ResultPart::Rows) || !saved_result.match_columns.is_empty()
+        })
+        .map(|saved_result| saved_result.output_schema(part)))
 }
 
-fn kept_help(item: &values::KeptName) -> String {
+fn saved_result_help(item: &values::SavedResultName) -> String {
     format!(
         "{} · {} · {} rows",
         item.name.as_deref().unwrap_or(&item.id),
@@ -390,7 +398,7 @@ pub(crate) fn settings(
     key: Option<&str>,
     prefix: &str,
     authored_keys: &[String],
-    current: impl Fn(&str) -> Option<polylogue_model::settings::Current>,
+    current: impl Fn(&str) -> Option<polylogue_model::settings::SettingValue>,
 ) -> Vec<Completion> {
     let replace = query_language::ast::Span {
         start: 0,
@@ -409,10 +417,7 @@ pub(crate) fn settings(
                 .filter(|spec| !spec.key.ends_with('*'))
                 .map(|spec| spec.key.to_string())
                 .chain(authored_keys.iter().cloned())
-                .filter(|key| {
-                    key.starts_with(prefix)
-                        && polylogue_model::settings::historical_hint(key).is_none()
-                })
+                .filter(|key| key.starts_with(prefix))
                 .collect();
             keys.sort();
             keys.dedup();
@@ -429,8 +434,6 @@ pub(crate) fn settings(
                                     .collect::<Vec<_>>()
                                     .join(", ")
                             )
-                        } else if current.supplier == "sinex" {
-                            "current: owned by Sinex".into()
                         } else {
                             let value = current
                                 .value
@@ -449,12 +452,6 @@ pub(crate) fn settings(
                 return vec![];
             };
             let current = current(key);
-            if current
-                .as_ref()
-                .is_some_and(|current| current.supplier == "sinex")
-            {
-                return vec![];
-            }
             let mut choices: Vec<String> = declaration
                 .choices()
                 .iter()

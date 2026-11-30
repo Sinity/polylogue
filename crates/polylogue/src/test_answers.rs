@@ -50,6 +50,20 @@ pub(crate) fn degraded<T: Debug>(answer: Answer<T>) -> (T, Vec<String>) {
     }
 }
 
+/// A line's value, its steps' reports: every step completed (`ok`), or one
+/// failed and ended the line (`error` with the reports, `ErrorAfter`).
+#[track_caller]
+pub(crate) fn line<T: Debug>(answer: Answer<T>) -> T {
+    match answer {
+        command_surface::Answer {
+            outcome:
+                command_surface::Outcome::Ok(value) | command_surface::Outcome::ErrorAfter { value, .. },
+            ..
+        } => value,
+        other => panic!("expected a line's reports, got {other:?}"),
+    }
+}
+
 /// A single successful step through the declared line operation.
 #[track_caller]
 pub(crate) fn step(answer: Answer<serde_json::Value>) -> crate::protocol::line::StepAnswer {

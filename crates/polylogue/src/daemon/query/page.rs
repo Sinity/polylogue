@@ -1,10 +1,10 @@
-//! The shared authenticated continuation binds one question to its read context.
+//! The shared authenticated continuation binds one query to its read context.
 use super::{Failure, Options, Program};
-use polylogue_model::ChangePosition;
+use polylogue_model::ReadPosition;
 use query_language::cursor::{
     Continuation, CursorContext, CursorSeal, OrderPosition, SealedCursor,
 };
-use query_language::identity::QuestionId;
+use query_language::identity::QueryId;
 use query_language::{Error, ErrorKind};
 use serde::Serialize;
 use serde_json::Value;
@@ -12,8 +12,64 @@ use std::collections::BTreeMap;
 
 const COMPILER_VERSION: &str = "shared-query-v5";
 
-fn stale(message: &str) -> Failure {
-    Failure::stale_cursor(format!("{message}; run the query again without its cursor"))
+/// The versions of what a query reads besides its text and definitions:
+/// the operation's settings, the query catalog and the ranking provider.
+pub(super) fn operation_versions(
+    context: &polylogue_reading::operation::Context,
+    ranking_identity: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut versions = context.cursor_versions();
+    versions.insert(
+        "catalog".into(),
+        polylogue_query::plan::catalog_fingerprint().to_owned(),
+    );
+    if let Some(identity) = ranking_identity {
+        versions.insert(
+            "ranking_identity".into(),
+            blake3::hash(identity.as_bytes()).to_hex().to_string(),
+        );
+    }
+    versions
+}
+
+/// A continuation or waiting listing goes on only under the operation
+/// versions it began with.
+pub(super) fn same_operation(
+    previous: &BTreeMap<String, String>,
+    current: &BTreeMap<String, String>,
+) -> Result<(), Failure> {
+    for key in ["operation_context", "catalog", "ranking_identity"] {
+        if previous.get(key) != current.get(key) {
+            return Err(Failure::stale_cursor(
+                "the settings or data used by this query changed",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Seals whether a semantic ranking was available for a listing's first
+/// page. A continuation goes on only in the same state: rows scored after a
+/// degraded page could otherwise move before its cursor and never be shown.
+pub(super) fn ranking_state(
+    context: &mut CursorContext,
+    ranks: bool,
+    ranked: bool,
+) -> Result<(), Failure> {
+    if !ranks {
+        return Ok(());
+    }
+    let now = if ranked { "ranked" } else { "unranked" };
+    match context.versions.get("ranking_state") {
+        Some(sealed) if sealed != now => Err(Failure::stale_cursor(
+            "the semantic ranking became available or unavailable since the first page",
+        )),
+        Some(_) => Ok(()),
+        None => {
+            context.versions.insert("ranking_state".into(), now.into());
+            Ok(())
+        }
+    }
 }
 
 fn invalid(message: &str) -> Failure {
@@ -23,7 +79,7 @@ fn invalid(message: &str) -> Failure {
 /// The read positions a cursor records: the index instance, the index file and
 /// the counters the read saw.
 pub(crate) fn read_positions(
-    position: &ChangePosition,
+    position: &ReadPosition,
     index_file: (u64, u64),
 ) -> BTreeMap<String, String> {
     BTreeMap::from([
@@ -33,7 +89,9 @@ pub(crate) fn read_positions(
             format!("{}:{}", index_file.0, index_file.1),
         ),
         ("index".into(), position.index.to_string()),
-        ("archive".into(), position.archive.to_string()),
+        ("inputs".into(), position.inputs.to_string()),
+        ("authored".into(), position.authored.to_string()),
+        ("queries".into(), position.queries.to_string()),
     ])
 }
 
@@ -41,7 +99,7 @@ pub(crate) fn read_positions(
 /// ones: same index instance and index file, counters not ahead.
 pub(crate) fn read_positions_unchanged<C>(
     context: &CursorContext<C>,
-    position: &ChangePosition,
+    position: &ReadPosition,
     index_file: (u64, u64),
 ) -> bool {
     let at_most = |key: &str, bound: i64| {
@@ -55,26 +113,23 @@ pub(crate) fn read_positions_unchanged<C>(
         && context.read_positions.get("index_file")
             == Some(&format!("{}:{}", index_file.0, index_file.1))
         && at_most("index", position.index)
-        && at_most("archive", position.archive)
+        && at_most("inputs", position.inputs)
+        && at_most("authored", position.authored)
+        && at_most("queries", position.queries)
 }
 
 /// The caller supplies the secret from its current reader; it never enters a
-/// request, answer, public Debug value, question identity or execution log.
+/// request, answer, public Debug value, query identity or execution log.
 pub(super) struct Paging<'a> {
     pub seal: &'a CursorSeal,
     pub context: CursorContext,
 }
 
-#[cfg(test)]
-pub(super) fn identity(text: &str, options: &Options) -> Result<QuestionId, Failure> {
-    Ok(polylogue_query::compile(text, options)?.question_id())
-}
-
 pub(super) fn open(
     text: &str,
     seal: &CursorSeal,
-    question: QuestionId,
-    position: &ChangePosition,
+    query_id: QueryId,
+    position: &ReadPosition,
     index_file: (u64, u64),
     options: &Options,
 ) -> Result<Continuation, Failure> {
@@ -82,14 +137,14 @@ pub(super) fn open(
         seal,
         &position.index_instance,
         &SealedCursor::from_wire(text),
-        question,
+        query_id,
         |name| {
             if name == options.clock.day.zone_name() {
                 Ok(options.clock.day.zone().clone())
             } else {
                 Err(Error::new(
                     ErrorKind::StaleCursor,
-                    "the configured query zone changed; run the query again without its cursor",
+                    "the configured query zone changed",
                     0,
                 ))
             }
@@ -135,8 +190,8 @@ fn definitions(program: &Program) -> Result<String, Failure> {
 }
 
 pub(super) fn context(
-    question: QuestionId,
-    position: &ChangePosition,
+    query_id: QueryId,
+    position: &ReadPosition,
     index_file: (u64, u64),
     options: &Options,
     program: &Program,
@@ -155,7 +210,7 @@ pub(super) fn context(
         );
     }
     let mut context = CursorContext {
-        question,
+        query: query_id,
         clock: options.clock.clone(),
         resolved_times: program.resolved_times.clone(),
         random_seed: seed,
@@ -182,7 +237,9 @@ pub(super) fn check(
     if cursor.context.versions.get("compiler").map(String::as_str) != Some(COMPILER_VERSION)
         || cursor.context.versions.get("definitions") != Some(&definitions(program)?)
     {
-        return Err(stale("the query compiler or saved definitions changed"));
+        return Err(Failure::stale_cursor(
+            "the query compiler or saved definitions changed",
+        ));
     }
     polylogue_store::query::continuation::check_resolved_times(
         &cursor.context,

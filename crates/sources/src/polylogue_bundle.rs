@@ -1,12 +1,12 @@
 //! Current bundle records, framed one record at a time.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 1;
 
 parser_modules! {}
 pub const ORIGIN: &str = "polylogue-bundle";
 use crate::RecordOutcome;
 use crate::document::Sink;
 use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};
-use crate::parse::{Parse, Step};
+use crate::parse::{Parse, ParseStep};
 use polylogue_model::bundle::{Manifest, Record};
 use std::ops::Range;
 use std::path::Path;
@@ -132,7 +132,7 @@ impl ExportParser for Bundle {
             item.push(range, order, None, raw)
         })
     }
-    fn begin(&mut self, _: u64, _: Option<&[u8]>) -> Result<Option<Step>, String> {
+    fn begin(&mut self, _: u64, _: Option<&[u8]>) -> Result<Option<ParseStep>, String> {
         Ok(None)
     }
     fn item(

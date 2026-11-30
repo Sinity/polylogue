@@ -97,114 +97,9 @@ impl UnitSpec {
         self.relations.iter().find(|r| r.prefix == prefix)
     }
 }
-/// A unit the design declares whose rows have no producer yet. The catalog
-/// accepts it with its designed fields, so a query over it answers
-/// `not_built` instead of "not a unit" or an empty result.
-pub struct DesignedUnit {
-    pub name: &'static str,
-    pub columns: &'static [ColumnSpec],
-}
-impl DesignedUnit {
-    pub fn named(name: &str) -> Option<&'static DesignedUnit> {
-        let name = name.strip_prefix("pl.").unwrap_or(name);
-        DESIGNED_UNITS
-            .iter()
-            .find(|unit| unit.name.eq_ignore_ascii_case(name))
-    }
-}
 const fn column(name: &'static str, kind: ColKind) -> ColumnSpec {
     ColumnSpec { name, kind }
 }
-pub static DESIGNED_UNITS: &[DesignedUnit] = &[
-    DesignedUnit {
-        name: "pastes",
-        columns: &[
-            column("hash", Text),
-            column("source", Text),
-            column("state", Text),
-            column("message", Text),
-            column("session", Text),
-        ],
-    },
-    DesignedUnit {
-        name: "pages",
-        columns: &[
-            column("name", Text),
-            column("title", Text),
-            column("layout", Text),
-            column("template", Text),
-            column("about", Text),
-            column("scope", Text),
-            column("brief", Text),
-            column("shows", Text),
-            column("slots", Number),
-            column("sessions", Number),
-            column("open_items", Number),
-            column("last_change", Time),
-            column("linked_from", Number),
-            column("citations", Number),
-            column("changed_sources", Number),
-            column("uncited", Number),
-            column("proposals", Number),
-        ],
-    },
-    DesignedUnit {
-        name: "slots",
-        columns: &[
-            column("page", Text),
-            column("parent", Text),
-            column("pos", Number),
-            column("mode", Text),
-            column("form", Text),
-            column("shows", Text),
-            column("shows_kind", Text),
-            column("heading", Text),
-            column("is_query", Bool),
-            column("query", Text),
-            column("target_state", Text),
-            column("grounding", Text),
-        ],
-    },
-    DesignedUnit {
-        name: "prices",
-        columns: &[
-            column("name", Text),
-            column("effective", Time),
-            column("input", Number),
-            column("cached_input", Number),
-            column("cache_write", Number),
-            column("cache_write_1h", Number),
-            column("output", Number),
-            column("source", Text),
-        ],
-    },
-    DesignedUnit {
-        name: "commits",
-        columns: &[
-            column("commit", Text),
-            column("repo", Text),
-            column("session", Text),
-            column("kind", Text),
-            column("url", Text),
-        ],
-    },
-    DesignedUnit {
-        name: "attachments",
-        columns: &[
-            column("message", Text),
-            column("block", Text),
-            column("position", Number),
-            column("supplied_by", Text),
-            column("name", Text),
-            column("media_type", Text),
-            column("size", Number),
-            column("availability", Text),
-            column("blob", Text),
-            column("source_ref", Text),
-            column("session", Text),
-        ],
-    },
-];
 pub fn spec(unit: Unit) -> &'static UnitSpec {
     UNITS
         .iter()
@@ -219,38 +114,14 @@ pub static UNITS: &[UnitSpec] = &[
         identity: &["id"],
         main_time: Some("last_active"),
         columns: &[
-            ColumnSpec {
-                name: "id",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "origin",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "kind",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "title",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "started",
-                kind: Time,
-            },
-            ColumnSpec {
-                name: "last_active",
-                kind: Time,
-            },
-            ColumnSpec {
-                name: "cwd",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "repo",
-                kind: Text,
-            },
+            column("id", Text),
+            column("origin", Text),
+            column("kind", Text),
+            column("title", Text),
+            column("started", Time),
+            column("last_active", Time),
+            column("cwd", Text),
+            column("repo", Text),
         ],
         words: Words::Index {
             plain: true,
@@ -265,30 +136,12 @@ pub static UNITS: &[UnitSpec] = &[
         identity: &["id"],
         main_time: Some("source_time"),
         columns: &[
-            ColumnSpec {
-                name: "id",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "origin",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "purpose",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "title",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "source_time",
-                kind: Time,
-            },
-            ColumnSpec {
-                name: "authorship",
-                kind: Text,
-            },
+            column("id", Text),
+            column("origin", Text),
+            column("purpose", Text),
+            column("title", Text),
+            column("source_time", Time),
+            column("authorship", Text),
         ],
         words: Words::Index {
             plain: true,
@@ -303,30 +156,12 @@ pub static UNITS: &[UnitSpec] = &[
         identity: &["id"],
         main_time: Some("at"),
         columns: &[
-            ColumnSpec {
-                name: "id",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "session",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "role",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "written_by",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "at",
-                kind: Time,
-            },
-            ColumnSpec {
-                name: "model",
-                kind: Text,
-            },
+            column("id", Text),
+            column("session", Text),
+            column("role", Text),
+            column("written_by", Text),
+            column("at", Time),
+            column("model", Text),
         ],
         words: Words::Index {
             plain: true,
@@ -344,26 +179,11 @@ pub static UNITS: &[UnitSpec] = &[
         identity: &["message", "idx"],
         main_time: Some("at"),
         columns: &[
-            ColumnSpec {
-                name: "session",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "message",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "kind",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "idx",
-                kind: Number,
-            },
-            ColumnSpec {
-                name: "at",
-                kind: Time,
-            },
+            column("session", Text),
+            column("message", Text),
+            column("kind", Text),
+            column("idx", Number),
+            column("at", Time),
         ],
         words: Words::Index {
             plain: true,
@@ -391,42 +211,15 @@ pub static UNITS: &[UnitSpec] = &[
         identity: &["message", "idx"],
         main_time: Some("at"),
         columns: &[
-            ColumnSpec {
-                name: "session",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "message",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "tool",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "action",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "command",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "path",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "outcome",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "exit_code",
-                kind: Number,
-            },
-            ColumnSpec {
-                name: "at",
-                kind: Time,
-            },
+            column("session", Text),
+            column("message", Text),
+            column("tool", Text),
+            column("action", Text),
+            column("command", Text),
+            column("path", Text),
+            column("outcome", Text),
+            column("exit_code", Number),
+            column("at", Time),
         ],
         words: Words::Index {
             plain: false,
@@ -462,34 +255,13 @@ pub static UNITS: &[UnitSpec] = &[
         identity: &["session", "path"],
         main_time: Some("first_at"),
         columns: &[
-            ColumnSpec {
-                name: "session",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "path",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "reads",
-                kind: Number,
-            },
-            ColumnSpec {
-                name: "writes",
-                kind: Number,
-            },
-            ColumnSpec {
-                name: "edits",
-                kind: Number,
-            },
-            ColumnSpec {
-                name: "first_at",
-                kind: Time,
-            },
-            ColumnSpec {
-                name: "last_at",
-                kind: Time,
-            },
+            column("session", Text),
+            column("path", Text),
+            column("reads", Number),
+            column("writes", Number),
+            column("edits", Number),
+            column("first_at", Time),
+            column("last_at", Time),
         ],
         words: Words::None,
         relations: &[Relation {
@@ -504,34 +276,13 @@ pub static UNITS: &[UnitSpec] = &[
         identity: &["id"],
         main_time: Some("at"),
         columns: &[
-            ColumnSpec {
-                name: "id",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "session",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "input",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "source",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "kind",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "at",
-                kind: Time,
-            },
-            ColumnSpec {
-                name: "data",
-                kind: ColKind::Json,
-            },
+            column("id", Text),
+            column("session", Text),
+            column("input", Text),
+            column("source", Text),
+            column("kind", Text),
+            column("at", Time),
+            column("data", Json),
         ],
         words: Words::None,
         relations: &[Relation {
@@ -546,42 +297,15 @@ pub static UNITS: &[UnitSpec] = &[
         identity: &["id", "root"],
         main_time: Some("created_at"),
         columns: &[
-            ColumnSpec {
-                name: "reference",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "id",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "kind",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "key",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "value",
-                kind: Json,
-            },
-            ColumnSpec {
-                name: "author",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "created_at",
-                kind: Time,
-            },
-            ColumnSpec {
-                name: "root",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "about",
-                kind: Text,
-            },
+            column("id", Text),
+            column("reference", Text),
+            column("kind", Text),
+            column("key", Text),
+            column("value", Json),
+            column("author", Text),
+            column("created_at", Time),
+            column("root", Text),
+            column("about", Text),
         ],
         words: Words::Substring,
         relations: &[],
@@ -593,30 +317,13 @@ pub static UNITS: &[UnitSpec] = &[
         identity: &["parent", "child", "kind", "reason"],
         main_time: None,
         columns: &[
-            ColumnSpec {
-                name: "parent",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "child",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "kind",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "reason",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "evidence",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "pending",
-                kind: Bool,
-            },
+            column("parent", Text),
+            column("child", Text),
+            column("kind", Text),
+            column("reason", Text),
+            column("copies_prefix", Bool),
+            column("evidence", Text),
+            column("pending", Bool),
         ],
         words: Words::None,
         relations: &[
@@ -637,82 +344,25 @@ pub static UNITS: &[UnitSpec] = &[
         identity: &["id"],
         main_time: Some("start"),
         columns: &[
-            ColumnSpec {
-                name: "id",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "session",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "start",
-                kind: Time,
-            },
-            ColumnSpec {
-                name: "end",
-                kind: Time,
-            },
-            ColumnSpec {
-                name: "burst",
-                kind: Number,
-            },
-            ColumnSpec {
-                name: "prompts",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "slash_command",
-                kind: Bool,
-            },
-            ColumnSpec {
-                name: "answer",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "attempts",
-                kind: Number,
-            },
-            ColumnSpec {
-                name: "path",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "latency",
-                kind: Duration,
-            },
-            ColumnSpec {
-                name: "tool_calls",
-                kind: Number,
-            },
-            ColumnSpec {
-                name: "errors",
-                kind: Number,
-            },
-            ColumnSpec {
-                name: "input_tokens",
-                kind: Number,
-            },
-            ColumnSpec {
-                name: "output_tokens",
-                kind: Number,
-            },
-            ColumnSpec {
-                name: "cost",
-                kind: Money,
-            },
-            ColumnSpec {
-                name: "cost_complete",
-                kind: Bool,
-            },
-            ColumnSpec {
-                name: "unpriced_responses",
-                kind: Number,
-            },
-            ColumnSpec {
-                name: "abandoned",
-                kind: Bool,
-            },
+            column("id", Text),
+            column("session", Text),
+            column("start", Time),
+            column("end", Time),
+            column("burst", Number),
+            column("prompts", Text),
+            column("slash_command", Bool),
+            column("answer", Text),
+            column("attempts", Number),
+            column("path", Text),
+            column("latency", Duration),
+            column("tool_calls", Number),
+            column("errors", Number),
+            column("input_tokens", Number),
+            column("output_tokens", Number),
+            column("cost", Money),
+            column("cost_complete", Bool),
+            column("unpriced_responses", Number),
+            column("abandoned", Bool),
         ],
         words: Words::None,
         relations: &[Relation {
@@ -727,30 +377,12 @@ pub static UNITS: &[UnitSpec] = &[
         identity: &["id"],
         main_time: Some("at"),
         columns: &[
-            ColumnSpec {
-                name: "id",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "recipient",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "event",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "outcome",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "at",
-                kind: Time,
-            },
-            ColumnSpec {
-                name: "bytes",
-                kind: Number,
-            },
+            column("id", Text),
+            column("recipient", Text),
+            column("event", Text),
+            column("outcome", Text),
+            column("at", Time),
+            column("bytes", Number),
         ],
         words: Words::None,
         relations: &[
@@ -771,34 +403,13 @@ pub static UNITS: &[UnitSpec] = &[
         identity: &["session", "aspect", "start"],
         main_time: Some("start"),
         columns: &[
-            ColumnSpec {
-                name: "session",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "aspect",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "value",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "start",
-                kind: Time,
-            },
-            ColumnSpec {
-                name: "end",
-                kind: Time,
-            },
-            ColumnSpec {
-                name: "duration_ms",
-                kind: Number,
-            },
-            ColumnSpec {
-                name: "closed_by",
-                kind: Text,
-            },
+            column("session", Text),
+            column("aspect", Text),
+            column("value", Text),
+            column("start", Time),
+            column("end", Time),
+            column("duration_ms", Number),
+            column("closed_by", Text),
         ],
         words: Words::None,
         relations: &[Relation {
@@ -813,54 +424,18 @@ pub static UNITS: &[UnitSpec] = &[
         identity: &["session", "boot_id", "pid", "start"],
         main_time: Some("started_at"),
         columns: &[
-            ColumnSpec {
-                name: "session",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "boot_id",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "pid",
-                kind: Number,
-            },
-            ColumnSpec {
-                name: "start",
-                kind: Number,
-            },
-            ColumnSpec {
-                name: "parent_pid",
-                kind: Number,
-            },
-            ColumnSpec {
-                name: "comm",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "argv",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "cwd",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "started_at",
-                kind: Time,
-            },
-            ColumnSpec {
-                name: "ended_at",
-                kind: Time,
-            },
-            ColumnSpec {
-                name: "role",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "tool_call",
-                kind: Text,
-            },
+            column("session", Text),
+            column("boot_id", Text),
+            column("pid", Number),
+            column("start", Number),
+            column("parent_pid", Number),
+            column("comm", Text),
+            column("argv", Text),
+            column("cwd", Text),
+            column("started_at", Time),
+            column("ended_at", Time),
+            column("role", Text),
+            column("tool_call", Text),
         ],
         words: Words::None,
         relations: &[Relation {
@@ -875,26 +450,11 @@ pub static UNITS: &[UnitSpec] = &[
         identity: &["kind", "ref"],
         main_time: None,
         columns: &[
-            ColumnSpec {
-                name: "kind",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "ref",
-                kind: Text,
-            },
-            ColumnSpec {
-                name: "seq",
-                kind: Number,
-            },
-            ColumnSpec {
-                name: "live_changed",
-                kind: Number,
-            },
-            ColumnSpec {
-                name: "annotation_kind",
-                kind: Text,
-            },
+            column("kind", Text),
+            column("ref", Text),
+            column("seq", Number),
+            column("live_changed", Number),
+            column("annotation_kind", Text),
         ],
         words: Words::None,
         relations: &[],
@@ -933,7 +493,7 @@ pub static UNITS: &[UnitSpec] = &[
             column("revision", Text),
             column("text", Text),
             column("saved_at", Time),
-            column("kept", Text),
+            column("saved_result", Text),
             column("watched", Bool),
         ],
         words: Words::Substring,
@@ -944,12 +504,13 @@ pub static UNITS: &[UnitSpec] = &[
         name: "runs",
         in_session: false,
         identity: &["id"],
-        main_time: Some("at"),
+        main_time: Some("started_at"),
         columns: &[
             column("id", Text),
             column("query", Text),
-            column("at", Time),
-            column("read_at", Text),
+            column("started_at", Time),
+            column("finished_at", Time),
+            column("read_position", Text),
             column("author", Text),
             column("via", Text),
             column("count", Number),

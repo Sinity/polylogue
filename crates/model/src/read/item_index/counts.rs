@@ -230,8 +230,9 @@ pub fn entry_classes(entries: &[IndexEntry]) -> Vec<EntryClass> {
 }
 
 impl ShowProfile {
-    /// Whether this reading shows entries of `class`: the rule
-    /// [`super::visible_entries`] applies, decided from the class alone.
+    /// Whether this reading shows entries of `class`, decided from the class
+    /// alone: a header counts only when the view shows headers alone or one
+    /// of its message's block kinds is shown.
     pub fn shows(&self, class: EntryClass) -> bool {
         if self.cost(&class.sample(class.kind())).is_none() {
             return false;

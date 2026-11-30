@@ -6,10 +6,12 @@ use super::{
     Failure, advisory_silence, context, delivery_event, error, ok, query_targets_in,
     repeated_request, status, store_error, write, write_from_read,
 };
-use crate::brief::Ask;
+use crate::brief::BriefRequest;
 use crate::cli::print;
 use crate::commands::ToolAccess;
-use crate::daemon::handler::{Bound, Call, Lane, Late, Operation, Policy};
+use crate::daemon::handler::{
+    Call, ConnectionClass, DeadlineAnswer, Operation, Policy, ReadTimeLimit,
+};
 use crate::protocol;
 use command_surface::{Answer, JsonSchema, TextStyle};
 use polylogue_model::authorship::Channel;
@@ -57,25 +59,25 @@ impl Operation for ImportStatus {
 
     fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
         use polylogue_model::chain::{ChainFacts, ChainStatus, status};
-        use polylogue_store::ReadingContract;
+        use polylogue_store::ParserContract;
 
         if arguments.inputs.is_empty() {
             return Err(Failure::bad_request("name at least one imported input"));
         }
         let reader = call.reader()?;
-        let position = reader.change_position()?;
+        let position = reader.read_position()?;
         let input_names = arguments
             .inputs
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
-        let summaries_due = reader.import_inputs_with_pending_summaries(&input_names)?;
-        let contracts = polylogue_engine::reading_contracts();
+        let summaries_pending = reader.import_inputs_with_pending_summaries(&input_names)?;
+        let contracts = polylogue_engine::parser_contracts();
         let mut inputs = Vec::with_capacity(input_names.len());
         for (input, name) in arguments.inputs.into_iter().zip(input_names) {
             let stored = if let Some((origin, chain)) = reader.imported_input(&name)? {
                 let parser_version = contracts.iter().find_map(|contract| match contract {
-                    ReadingContract::Expected {
+                    ParserContract::Expected {
                         origin: expected,
                         version,
                     } if origin == *expected => Some(version.clone()),
@@ -101,7 +103,7 @@ impl Operation for ImportStatus {
                     checkpoint_version: chain.state.version().map(str::to_owned),
                     readable: state == ChainStatus::Done
                         && counts.unreadable == 0
-                        && !summaries_due.contains(&name),
+                        && !summaries_pending.contains(&name),
                     state: state.name(),
                     records,
                 })
@@ -116,13 +118,13 @@ impl Operation for ImportStatus {
 
 /// Completions at a UTF-8 byte offset in the full query text, with the
 /// archive's values; or a setting's keys or values.
-pub(crate) struct Complete;
-impl Operation for Complete {
+pub(crate) struct CompleteOperation;
+impl Operation for CompleteOperation {
     type Arguments = protocol::complete::Arguments;
     type Reply = protocol::complete::Answer;
     fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(Policy {
-            lane: Lane::Interactive,
+            lane: ConnectionClass::Interactive,
             ..Policy::READ
         })
     }
@@ -184,6 +186,14 @@ impl Operation for Status {
         if arguments.manifest.is_some() && !arguments.verify {
             return Err(Failure::bad_request("--manifest requires --verify"));
         }
+        if arguments.index && !arguments.verify {
+            return Err(Failure::bad_request("--index requires --verify"));
+        }
+        if arguments.index && arguments.manifest.is_some() {
+            return Err(Failure::bad_request(
+                "--manifest lists stored revisions and cannot be combined with --index",
+            ));
+        }
         if arguments.line && status_is_deep(arguments) {
             return Err(Failure::bad_request(
                 "--line cannot be combined with --verify or --vectors",
@@ -214,20 +224,20 @@ impl Operation for Status {
         }
         Ok(if status_is_deep(arguments) {
             Policy {
-                bound: Bound::CallerOnly,
-                lane: Lane::Background,
+                bound: ReadTimeLimit::CallerOnly,
+                lane: ConnectionClass::Background,
                 ..Policy::READ
             }
         } else if arguments.wait.is_some() {
             Policy {
-                bound: Bound::CallerOnly,
+                bound: ReadTimeLimit::CallerOnly,
                 pin_scope: false,
-                lane: Lane::Interactive,
+                lane: ConnectionClass::Interactive,
                 ..Policy::READ
             }
         } else {
             Policy {
-                lane: Lane::Interactive,
+                lane: ConnectionClass::Interactive,
                 ..Policy::READ
             }
         })
@@ -251,7 +261,7 @@ impl Operation for Status {
                         .map_err(|error| error.to_string())
                 })
         });
-        let mut status = match &arguments.wait {
+        let status = match &arguments.wait {
             Some(wait) => {
                 let wait = super::line::listing_wait(wait, call.caller.channel())?;
                 status::wait(call, wait, arguments.after_changes, || {
@@ -265,24 +275,15 @@ impl Operation for Status {
             }
             None => status::answer(call.daemon, vectors, arguments.log, arguments.details),
         };
-        if arguments.verify
-            && status
-                .value()
-                .is_some_and(|status| status.store.is_none() && status.index_build.is_some())
-        {
-            status
-                .envelope
-                .notes
-                .push("archive verification awaits a readable index".into());
-            return Ok(status);
-        }
         if !arguments.verify || status.value().is_none() {
             return Ok(status);
         }
-        Ok(status::with_verification(
-            status,
-            super::super::verify::run(call.daemon, manifest.as_deref()),
-        ))
+        let checked = if arguments.index {
+            super::super::verify::run_index(call.daemon)
+        } else {
+            super::super::verify::run(call.daemon, manifest.as_deref())
+        };
+        Ok(status::with_verification(status, checked))
     }
 }
 
@@ -297,69 +298,27 @@ impl Operation for Help {
             ..Policy::READ
         })
     }
-    const PRINT: fn(&Value, TextStyle) -> String = |value, style| {
-        value.get("manual").and_then(Value::as_str).map_or_else(
-            || print::json(value, style),
-            polylogue_render::terminal::escape,
-        )
-    };
+    const PRINT: fn(&Value, TextStyle) -> String = crate::explain::print;
     fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Value>, Failure> {
-        if arguments.all {
-            return Ok(ok(serde_json::json!({"manual": crate::manual::text()})));
-        }
-        let topic = arguments.topic.as_deref().unwrap_or("");
-        let subject = match topic {
-            "units" | "fields" | "transforms" | "capabilities" => topic,
-            "query" => "syntax",
-            "unbuilt" => return Ok(ok(serde_json::json!({"manual": crate::unbuilt::text()}))),
-            "views" | "kinds" | "keys" | "saved" => {
-                return Err(crate::unbuilt::refusal("help", topic).into());
-            }
-            _ => {
-                let steps = crate::daemon::verbs::declarations();
-                if let Some(verb) = steps.verbs().iter().find(|verb| verb.verb() == topic) {
-                    return Ok(ok(serde_json::json!({
-                        "verb": topic,
-                        "signature": verb.signature(),
-                        "arguments": verb.arguments(),
-                        "fields": verb.input_schema()["properties"],
-                    })));
-                }
-                if let Some(line) = crate::explain::removed_word(topic) {
-                    return Ok(ok(serde_json::json!({ "manual": line })));
-                }
-                if crate::commands::is_cli_command(topic) {
-                    return Err(crate::unbuilt::refusal("help", "COMMAND").into());
-                }
-                return Err(Failure::bad_value(format!(
-                    "help {topic}: no such topic, verb or command; topics: query, units, fields, transforms, capabilities, unbuilt"
-                )));
-            }
-        };
-        crate::explain::answer(
-            subject,
-            arguments.unit.as_deref(),
-            arguments.page_size,
-            call.cursor,
-        )
-        .map(ok)
+        let arguments = serde_json::to_value(arguments).map_err(Failure::internal)?;
+        crate::explain::help(&arguments, call.cursor).map(ok)
     }
 }
 
 /// Observes stored wire structure at idle priority.
 pub(crate) struct SchemaInfer;
 impl Operation for SchemaInfer {
-    type Arguments = protocol::schema::Infer;
+    type Arguments = protocol::schema::InferArguments;
     type Reply = super::super::schema::Inference;
     fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(Policy {
-            bound: Bound::CallerOnly,
-            lane: Lane::Background,
+            bound: ReadTimeLimit::CallerOnly,
+            lane: ConnectionClass::Background,
             ..Policy::READ
         })
     }
     fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
-        let protocol::schema::Infer {
+        let protocol::schema::InferArguments {
             origin,
             all,
             input,
@@ -381,7 +340,7 @@ impl Operation for SchemaInfer {
         };
         Ok(super::super::schema::infer(
             call.daemon,
-            super::super::schema::Infer {
+            super::super::schema::InferArguments {
                 origin,
                 inputs: input.into_iter().collect(),
                 revision,
@@ -395,7 +354,7 @@ impl Operation for SchemaInfer {
 /// Stored wire fields no parser reads.
 pub(crate) struct SchemaUnread;
 impl Operation for SchemaUnread {
-    type Arguments = protocol::schema::Unread;
+    type Arguments = protocol::schema::UnreadArguments;
     type Reply = polylogue_store::wire_shapes::Report;
     fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(Policy::READ)
@@ -426,7 +385,7 @@ impl Operation for Import {
             Policy::write(ToolAccess::Act)
         } else {
             Policy {
-                lane: Lane::Background,
+                lane: ConnectionClass::Background,
                 ..Policy::write(ToolAccess::Write)
             }
         })
@@ -481,11 +440,8 @@ fn import_files(
     if let Some(origin) = &arguments.origin
         && origin != "python-vectors"
     {
-        use polylogue_sources::origin::{ORIGINS, Support};
-        let importable = ORIGINS.iter().filter(|spec| {
-            spec.support == Support::Parsed
-                || (spec.support == Support::NoParser && !spec.capture.is_row_dump())
-        });
+        use polylogue_sources::origin::ORIGINS;
+        let importable = ORIGINS.iter().filter(|spec| spec.importable());
         if !importable.clone().any(|spec| spec.name == origin.as_str()) {
             let known = importable
                 .map(|spec| spec.name)
@@ -537,7 +493,7 @@ fn import_files(
             polylogue_engine::EngineError::Stopped,
         ))) => store_error(&polylogue_store::StoreError::Stopped),
         Ok(Err(polylogue_engine::ImportFailure::Import(error))) => {
-            use polylogue_model::{Caused, Code};
+            use polylogue_model::{Code, HasCause};
             let code = match &error {
                 polylogue_engine::EngineError::Io(io)
                     if io.kind() == std::io::ErrorKind::NotFound =>
@@ -591,23 +547,10 @@ pub(crate) fn save_selection(
         Ok(None) => {}
     }
     let context = call.context()?;
-    let kept = super::super::query::with_ranking(
-        &reader,
-        &d.warm,
-        &d.config,
-        |embeddings, ranking_identity, near| {
-            let ask = super::super::query::Ask {
-                text: &save.query,
-                cursor: None,
-                page_size: None,
-                why: false,
-                session: None,
-                context,
-                embeddings,
-                ranking_identity,
-                near: Some(near),
-                fields: &[],
-            };
+    let kept =
+        super::super::query::with_ranking(&reader, &d.warm, &d.config, |ranking_identity, near| {
+            let ask = super::super::query::QueryRequest::new(&save.query, context)
+                .ranked(ranking_identity, near);
             super::super::query::save_selected(
                 &reader,
                 ask,
@@ -617,8 +560,7 @@ pub(crate) fn save_selection(
                     .ok_or_else(|| Failure::internal("Save ran without its accepted selection"))?,
                 selection.resolved.as_deref(),
             )
-        },
-    );
+        });
     let mut kept = kept?;
     if let Some(run) = selection
         .retained
@@ -672,9 +614,6 @@ impl Operation for Setting {
                     "a value requires a setting key",
                 ));
             };
-            if let Some(hint) = polylogue_model::settings::historical_hint(&key) {
-                return Ok(error(polylogue_model::Code::BadValue, hint));
-            }
             call.reader()?;
             return Ok(write(
                 call.daemon,
@@ -699,14 +638,7 @@ impl Operation for Setting {
                 return Ok(error(polylogue_model::Code::BadValue, e));
             }
             return Ok(match reader.setting_details(&key, selected) {
-                Ok(current) => {
-                    let mut answer =
-                        Answer::ok(protocol::setting::Answer::Current(Box::new(current)));
-                    if let Some(hint) = polylogue_model::settings::historical_hint(&key) {
-                        answer.envelope.notes.push(hint.into());
-                    }
-                    answer
-                }
+                Ok(current) => Answer::ok(protocol::setting::Answer::Current(Box::new(current))),
                 Err(e) => store_error(&e),
             });
         }
@@ -767,26 +699,18 @@ impl Operation for Embed {
     }
 }
 
-/// Prepared context reads under a deadline; for a caller with a sender
-/// (MCP, a hook) it then records a delivery, so it changes the archive.
-fn context_policy(channel: Channel) -> Policy {
-    if crate::operation::sender(channel).is_some() {
-        Policy {
-            access: ToolAccess::Read,
-            bound: Bound::UntilHandOver,
-            ..Policy::write(ToolAccess::Read)
-        }
-    } else {
-        Policy::READ
-    }
+/// Prepared context only reads: a hook's brief becomes a delivery with the
+/// hook's receipt ([`DeliveryEvent`]).
+fn context_policy(_: Channel) -> Policy {
+    Policy::READ
 }
 
-/// The context rows: a request with a sender is recorded as a delivery.
+/// The context rows; a hook's answer carries the delivery it becomes.
 pub(crate) fn prepare_context(
     call: &Call<'_>,
-    ask: Ask,
+    ask: BriefRequest,
 ) -> Result<Answer<crate::brief::BriefReply>, Failure> {
-    let advisory = matches!(ask, Ask::Advisory { .. });
+    let advisory = matches!(ask, BriefRequest::Advisory { .. });
     match call.reader() {
         Ok(reader) => drop(reader),
         Err(failure) if failure.code() == "shutting_down" || !advisory => {
@@ -799,7 +723,7 @@ pub(crate) fn prepare_context(
         call.daemon,
         call.request_id.into(),
         &ask,
-        call.sender(),
+        call.invocation.authorship.via == Channel::Hook,
         call.budget,
         &context_handle,
     ))
@@ -827,7 +751,7 @@ impl Operation for Advisory {
     const PRINT: fn(&Self::Reply, TextStyle) -> String = print::brief;
     fn policy(_: &Self::Arguments, channel: Channel) -> Result<Policy, Failure> {
         Ok(Policy {
-            late: Late::AnswerEmpty,
+            late: DeadlineAnswer::AnswerEmpty,
             ..context_policy(channel)
         })
     }
@@ -835,7 +759,7 @@ impl Operation for Advisory {
         let cwd = call.directory(arguments.cwd.as_deref())?;
         prepare_context(
             call,
-            Ask::Advisory {
+            BriefRequest::Advisory {
                 prompt: arguments.prompt,
                 cwd,
                 session: arguments.session,
@@ -851,6 +775,10 @@ pub(crate) struct DeliveryEventArguments {
     pub delivery: String,
     pub outcome: polylogue_model::DeliveryOutcome,
     pub detail: Option<String>,
+    /// The record of context prepared for the hook, handed back once the
+    /// hook has written it: the delivery is recorded only then
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<polylogue_model::user::Delivery>,
 }
 
 /// What happened to a delivery after it was handed out; queued at once.
@@ -866,11 +794,10 @@ impl Operation for DeliveryEvent {
             call.daemon,
             call.invocation,
             call.request_id.into(),
-            UserWrite::DeliveryEvent {
-                delivery: arguments.delivery,
-                outcome: arguments.outcome,
-                detail: arguments.detail,
-            },
+            arguments.delivery,
+            arguments.outcome,
+            arguments.detail,
+            arguments.record,
         ))
     }
 }
@@ -882,7 +809,7 @@ impl Operation for SelectionNote {
     type Reply = polylogue_model::user::UserOutcome;
     fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(Policy {
-            bound: Bound::UntilHandOver,
+            bound: ReadTimeLimit::Whole,
             ..Policy::write(ToolAccess::Write)
         })
     }
@@ -931,6 +858,177 @@ impl Operation for SelectionNote {
             intended,
             selected_scope,
         ))
+    }
+}
+
+/// The table groups `dev recompute` refills: those with a recompute step
+/// (layout/GROUPS.md). `base` and `parse` are refilled by starting the index
+/// empty and by `dev reparse`.
+const RECOMPUTED: &[&str] = &["session", "summary", "live", "capture_facts", "search"];
+
+/// `dev recompute GROUP`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecomputeArguments {
+    /// The table group: session, summary, live, capture_facts or search
+    #[schemars(extend("argument_form" = "positional"))]
+    pub group: String,
+}
+
+/// `dev reparse ORIGIN`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReparseArguments {
+    /// The origin whose stored inputs are parsed again
+    #[schemars(extend("argument_form" = "positional"))]
+    pub origin: String,
+}
+
+/// How work asked for again ended: its stage, what it did and how long it took.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub(crate) struct AgainReply {
+    pub stage: String,
+    /// `finished`, or `stopped` when the daemon stopped or the deadline came.
+    pub outcome: String,
+    /// Steps of the recompute's rows, or chains parsed again.
+    pub done: u64,
+    pub seconds: f64,
+}
+
+/// Runs `work` as the stage `name` (shown by `status`, recorded when it
+/// ends) and answers how it ended.
+fn again_stage(
+    name: String,
+    reason: &str,
+    work: impl FnOnce(&polylogue_store::activity::StageHandle) -> Result<u64, Failure>,
+) -> Result<Answer<AgainReply>, Failure> {
+    let started = std::time::Instant::now();
+    let stage = polylogue_store::activity::StageHandle::start(name.clone());
+    stage.reason(reason);
+    let result = work(&stage);
+    stage.finish();
+    let seconds = started.elapsed().as_secs_f64();
+    let (outcome, done) = match result {
+        Ok(done) => ("finished", done),
+        Err(failure)
+            if matches!(
+                failure.code(),
+                "shutting_down" | "deadline_exceeded" | "cancelled"
+            ) =>
+        {
+            ("stopped", 0)
+        }
+        Err(failure) => return Err(failure),
+    };
+    Ok(Answer::ok(AgainReply {
+        stage: name,
+        outcome: outcome.into(),
+        done,
+        seconds,
+    }))
+}
+
+/// A table group recomputed now, as when its rule moves.
+pub(crate) struct Recompute;
+impl Operation for Recompute {
+    type Arguments = RecomputeArguments;
+    type Reply = AgainReply;
+    fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
+        Ok(Policy {
+            bound: ReadTimeLimit::CallerOnly,
+            lane: ConnectionClass::Background,
+            ..Policy::write(ToolAccess::Write)
+        })
+    }
+    fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<AgainReply>, Failure> {
+        const STEP_ROWS: usize = 2_000;
+        let group = arguments.group;
+        if !RECOMPUTED.contains(&group.as_str()) {
+            return Err(Failure::refusal(polylogue_model::Reason::UnknownChoice {
+                field: "GROUP".into(),
+                value: group,
+                known: RECOMPUTED.iter().copied().collect(),
+            }));
+        }
+        let writes = &call.daemon.writes;
+        writes.again(polylogue_store::writer::Again::Group(group.clone()))?;
+        again_stage(
+            format!("recomputing the {group} tables"),
+            "requested by `dev recompute`",
+            |stage| {
+                // The loop may take steps of the same queue; the group is done
+                // when the queue moves past it or empties.
+                let (mut seen, mut done) = (false, 0);
+                loop {
+                    super::accepting(call.daemon)?;
+                    call.limit.check()?;
+                    match writes.recompute_step(STEP_ROWS)? {
+                        Some(step) if step.group == group => {
+                            seen = true;
+                            done = step.done;
+                            stage.set_done(done);
+                        }
+                        Some(_) if !seen => {}
+                        _ => return Ok(done),
+                    }
+                }
+            },
+        )
+    }
+}
+
+/// Every stored input of an origin parsed again, newest first.
+pub(crate) struct Reparse;
+impl Operation for Reparse {
+    type Arguments = ReparseArguments;
+    type Reply = AgainReply;
+    fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
+        Ok(Policy {
+            bound: ReadTimeLimit::CallerOnly,
+            lane: ConnectionClass::Background,
+            ..Policy::write(ToolAccess::Write)
+        })
+    }
+    fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<AgainReply>, Failure> {
+        use polylogue_sources::origin::{ORIGINS, Support};
+        use polylogue_store::writer::Again;
+        let origin = arguments.origin;
+        let parsed = || {
+            ORIGINS
+                .iter()
+                .filter(|spec| spec.support == Support::Parsed)
+        };
+        if !parsed().any(|spec| spec.name == origin) {
+            return Err(Failure::refusal(polylogue_model::Reason::UnknownChoice {
+                field: "ORIGIN".into(),
+                value: origin,
+                known: parsed().map(|spec| spec.name).collect(),
+            }));
+        }
+        let d = call.daemon;
+        // Subscribed before the chains go pending, so no commit is missed.
+        let commits = super::wait::Commits::every(d);
+        let total = d.writes.again(Again::Origin(origin.clone()))?;
+        if let Ok(loop_tx) = d.loop_tx.lock() {
+            // The loop's catch-up sweep parses the pending chains.
+            let _ = loop_tx.send(polylogue_engine::LoopMsg::Sweep);
+        }
+        again_stage(
+            format!("parsing {origin} again"),
+            "requested by `dev reparse`",
+            |stage| {
+                stage.total(total);
+                loop {
+                    commits.check(d)?;
+                    let waiting = d.writes.again(Again::OriginWaiting(origin.clone()))?;
+                    stage.set_done(total - waiting.min(total));
+                    if waiting == 0 {
+                        return Ok(total);
+                    }
+                    commits.next(None, "reparse wait");
+                }
+            },
+        )
     }
 }
 

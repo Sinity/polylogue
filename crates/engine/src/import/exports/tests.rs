@@ -4,6 +4,37 @@ use polylogue_testkit::ClaudeHome;
 use serde_json::json;
 use std::fs;
 
+impl Engine {
+    /// Stores an export's new bytes and delivers its items on this thread,
+    /// as an export task does on a worker.
+    pub(crate) fn execute_export(
+        &mut self,
+        plan: &mut Plan,
+        parser: &mut dyn ExportParser,
+        pass: &mut Pass,
+    ) -> Result<(), EngineError> {
+        if matches!(plan.source, pool::Bytes::File) {
+            self.store_plan(plan, pass)?;
+        }
+        let read = deliver_export(
+            plan,
+            parser,
+            &self.archive,
+            &self.blobs,
+            &self.writer.sender(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )?;
+        pass.bytes_read += read.bytes_read;
+        if read.complete {
+            plan.parse_pos = plan.size;
+        } else {
+            plan.failed = true;
+            plan.failure_recorded = true;
+        }
+        Ok(())
+    }
+}
+
 fn conversation(id: &str, time: u64, messages: &[(&str, &str)]) -> serde_json::Value {
     let mapping: serde_json::Map<String,serde_json::Value> = messages.iter().enumerate().map(|(i,(id,text))| {
         (id.to_string(),json!({"id":id,"parent":if i==0 {None}else{Some(messages[i-1].0)},"children":[],
@@ -56,7 +87,7 @@ fn array_order_and_parent_sessions_survive_rebuild() {
         let sources = r
             .query(
                 "SELECT s.id AS session, m.source_start, m.source_start + m.source_length AS source_end \
-                 FROM message_parse m JOIN session_stated x ON x.stated_id=m.session_id JOIN session s ON s.pk=x.session_pk",
+                 FROM message_parse m JOIN session_name x ON x.stated_id=m.session_id JOIN session s ON s.pk=x.session_pk",
                 &[],
             )
             .unwrap();
@@ -71,7 +102,7 @@ fn array_order_and_parent_sessions_survive_rebuild() {
                 row["session"].as_str().unwrap()
             );
         }
-        assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.extent"), 1);
+        assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.extent"), 1);
         assert_eq!(
             w.count("SELECT SUM(used+skipped+unreadable) AS n FROM parse_state"),
             7
@@ -146,7 +177,7 @@ fn claude_array_keeps_message_order_separate_from_one_conversation_span() {
         let r = reads.reader().unwrap();
         let locations = r
             .query(
-                "SELECT m.source_start,m.source_end,s.position AS source_order FROM message m JOIN message_parse s ON s.message_id=m.id AND s.input_pk=m.input_pk AND s.chain=m.source_chain ORDER BY s.position",
+                "SELECT m.source_start,m.source_start+m.source_length AS source_end,s.position AS source_order FROM message m JOIN message_parse s ON s.message_id=m.id AND s.input_pk=m.input_pk AND s.chain=m.source_chain ORDER BY s.position",
                 &[],
             )
             .unwrap();
@@ -197,7 +228,7 @@ fn stopped_array_delivery_replays_stored_bytes_when_the_parser_version_changes()
         let report = e.import(std::slice::from_ref(&path)).unwrap();
         assert!(report.refused.is_empty(), "{report:?}");
         assert_eq!(report.pass.errors.len(), 1, "{report:?}");
-        assert_eq!(w.count("SELECT parsed_to AS n FROM parse_state"), 0);
+        assert_eq!(w.count("SELECT parsed_length AS n FROM parse_state"), 0);
         assert_eq!(w.count("SELECT COUNT(*) AS n FROM message"), 1);
         assert_eq!(
             w.count("SELECT SUM(used+skipped+unreadable) AS n FROM parse_state"),
@@ -214,7 +245,7 @@ fn stopped_array_delivery_replays_stored_bytes_when_the_parser_version_changes()
         2
     );
     assert!(texts(&w, "chatgpt:new").is_empty());
-    polylogue_store::fixture::older_reading(&e.archive, "chatgpt").unwrap();
+    polylogue_store::fixture::older_parse(&e.archive, "chatgpt").unwrap();
     let retry = e.run_pass().unwrap();
     assert!(retry.errors.is_empty(), "{:?}", retry.errors);
     assert_eq!(retry.bytes_stored, 0, "{retry:?}");
@@ -224,7 +255,7 @@ fn stopped_array_delivery_replays_stored_bytes_when_the_parser_version_changes()
         w.count("SELECT SUM(used+skipped+unreadable) AS n FROM parse_state"),
         4
     );
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.extent"), 1);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.extent"), 1);
 }
 
 #[test]
@@ -259,7 +290,7 @@ fn array_delivery_waits_for_the_previous_batchs_commit() {
         scope.spawn(move || {
             let (mut e, _lock) = engine(w, 1);
             let captured =
-                Captured::stream(&e.archive, &mut fs::File::open(&path).unwrap()).unwrap();
+                StagedImport::stream(&e.archive, &mut fs::File::open(&path).unwrap()).unwrap();
             let origin = polylogue_sources::origin::by_name("chatgpt").unwrap();
             let mut report = ImportReport::default();
             let mut plan = e
@@ -371,7 +402,7 @@ fn pending_live_input_commits_before_bulk_array_delivery() {
         (&path, "chatgpt", Priority::Bulk),
         (&live_path, "claude-code", Priority::Live),
     ] {
-        let captured = Captured::stream(&e.archive, fs::File::open(path).unwrap()).unwrap();
+        let captured = StagedImport::stream(&e.archive, fs::File::open(path).unwrap()).unwrap();
         let mut plan = e
             .import_plan(
                 path,
@@ -390,12 +421,12 @@ fn pending_live_input_commits_before_bulk_array_delivery() {
     db.execute_batch(
         "CREATE TABLE delivery_order(seq INTEGER PRIMARY KEY,id TEXT);
         CREATE TRIGGER record_delivery AFTER INSERT ON parse_state BEGIN
-          INSERT INTO delivery_order(id) SELECT id FROM input_ref WHERE pk=NEW.input_pk;
+          INSERT INTO delivery_order(id) SELECT id FROM input_key WHERE pk=NEW.input_pk;
         END;",
     )
     .unwrap();
     let mut pass = Pass::default();
-    e.execute(plans, &mut pass).unwrap();
+    e.execute_plans(plans, &mut pass).unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let rows = e
         .reads
@@ -448,7 +479,8 @@ fn a_live_append_during_bulk_array_processing_is_served_by_the_next_pass() {
         scope.spawn(move || {
             let (mut e, _lock) = engine(w, 8);
             e.run_pass().unwrap();
-            let captured = Captured::stream(&e.archive, fs::File::open(&bulk).unwrap()).unwrap();
+            let captured =
+                StagedImport::stream(&e.archive, fs::File::open(&bulk).unwrap()).unwrap();
             let origin = polylogue_sources::origin::by_name("chatgpt").unwrap();
             let mut plan = e
                 .import_plan(&bulk, origin, captured, None, &mut ImportReport::default())

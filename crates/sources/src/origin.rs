@@ -1,6 +1,7 @@
 //! The origin table: one declaration per origin, naming where its files
 //! live, how a file is recognized and which parser reads it.
 
+use crate::locations::{SideFile, SideKind};
 use crate::parse::Parse;
 use polylogue_model::{QuotaLimit, Route};
 use std::path::{Path, PathBuf};
@@ -95,7 +96,7 @@ pub const TOOL_DATABASE: &str = "tool-database";
 pub struct Import {
     /// A file on its own, or a member of a package that is no provider's
     /// export.
-    pub alone: Alone,
+    pub alone: StandaloneRule,
     /// The provider export this origin's files arrive in, and which of its
     /// members are this origin's.
     pub member: Option<Member>,
@@ -105,7 +106,7 @@ pub struct Import {
 }
 
 /// How a file on its own is recognized as an origin's.
-pub enum Alone {
+pub enum StandaloneRule {
     /// Never on its own.
     No,
     /// Wherever it lies, by the origin's `recognize`: a declared structure,
@@ -114,6 +115,12 @@ pub enum Alone {
     /// When its path keeps one of the origin's locations and `recognize`
     /// accepts it: a tool's file outside the tool's root.
     Layout,
+    /// As `Layout`, and also wherever it lies when its file name is one the
+    /// provider names by the ID its first record states and that record
+    /// states one ([`OriginSpec::states_its_id`]): a copied folder of a
+    /// tool's files under any name. Import only; named among the structures
+    /// a refusal lists as tried.
+    LayoutOrRecordedId(&'static str),
     /// Only with `--origin NAME`: the shape has no reliable structure.
     Named,
 }
@@ -207,15 +214,15 @@ impl Package {
 
     /// What becomes of a member of this package that no origin's member
     /// rule takes.
-    pub fn others(self, path: &str) -> Others {
+    pub fn others(self, path: &str) -> UnclaimedMemberRule {
         match self {
-            Package::ChatGpt | Package::ClaudeAi => Others::Kept,
+            Package::ChatGpt | Package::ClaudeAi => UnclaimedMemberRule::Kept,
             // Other Takeout products are refused members.
             Package::Takeout if TAKEOUT_KEPT.iter().any(|product| path.contains(product)) => {
-                Others::Kept
+                UnclaimedMemberRule::Kept
             }
-            Package::Takeout => Others::Refused,
-            Package::AiderPair => Others::Alone,
+            Package::Takeout => UnclaimedMemberRule::Refused,
+            Package::AiderPair => UnclaimedMemberRule::Alone,
         }
     }
 }
@@ -236,7 +243,7 @@ pub(crate) fn conversations_name(name: &str) -> bool {
 
 /// What becomes of a package member no origin's member rule takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Others {
+pub enum UnclaimedMemberRule {
     /// Stored as a member of the export, with no parser.
     Kept,
     /// Refused: counted and not stored.
@@ -252,14 +259,14 @@ fn always(_: &Path) -> bool {
 impl Import {
     /// A file import never takes on its own; no export holds it.
     pub const NOT_IMPORTED: Import = Import {
-        alone: Alone::No,
+        alone: StandaloneRule::No,
         member: None,
         holds_package: always,
     };
 
     /// A tool's file, recognized outside its root by its layout.
     pub const LAYOUT: Import = Import {
-        alone: Alone::Layout,
+        alone: StandaloneRule::Layout,
         member: None,
         holds_package: always,
     };
@@ -287,6 +294,56 @@ impl Root {
         env: Some("XDG_STATE_HOME"),
         default: ".local/state",
     };
+}
+
+/// A root a tool lets its own configuration file move: the tool reads
+/// `key` from `file` (under the root `file_root`) first, then the root's
+/// variable, and otherwise uses the root `otherwise`. Polylogue resolves it
+/// the same way, once, where it reads the environment.
+#[derive(Debug, Clone, Copy)]
+pub struct RootSetting {
+    pub root: Root,
+    pub file_root: Root,
+    pub file: &'static str,
+    pub key: &'static str,
+    pub otherwise: Root,
+}
+
+/// Every root a tool's configuration can move.
+pub static ROOT_SETTINGS: &[RootSetting] = &[crate::codex::database::SQLITE_HOME];
+
+/// Where `root` lies, given the absolute directories the root variables
+/// name (`dirs`, by variable) and `home`.
+pub fn root_dir(
+    root: Root,
+    home: &Path,
+    dirs: &std::collections::BTreeMap<String, PathBuf>,
+) -> PathBuf {
+    match root.env.and_then(|variable| dirs.get(variable)) {
+        Some(dir) => dir.clone(),
+        None => home.join(root.default),
+    }
+}
+
+impl RootSetting {
+    /// The directory this root lies in. `configured` reads the setting from
+    /// the tool's configuration file at the path it is given; a relative
+    /// value is relative to that file's directory.
+    pub fn resolve(
+        &self,
+        home: &Path,
+        dirs: &std::collections::BTreeMap<String, PathBuf>,
+        configured: impl FnOnce(&Path, &str) -> Option<String>,
+    ) -> PathBuf {
+        let directory = root_dir(self.file_root, home, dirs);
+        if let Some(value) = configured(&directory.join(self.file), self.key) {
+            return directory.join(value);
+        }
+        match self.root.env.and_then(|variable| dirs.get(variable)) {
+            Some(dir) => dir.clone(),
+            None => root_dir(self.otherwise, home, dirs),
+        }
+    }
 }
 
 /// Polylogue's own directory under [`Root::STATE`]. Every spool origin's
@@ -349,7 +406,8 @@ pub struct ParserModule {
     pub version: u32,
 }
 
-/// Harness prefixes in the declarations affect message rows.
+/// Every origin's parse version includes it: raise it when a change to these
+/// declarations changes the rows parsers write.
 pub const VERSION: u32 = 1;
 
 parser_modules! {}
@@ -401,7 +459,7 @@ pub struct OriginSpec {
     pub name: &'static str,
     pub support: Support,
     pub arrival: Arrival,
-    /// Which route its readings of a conversation are, for the route
+    /// Which route its parses of a conversation are, for the route
     /// precedence that composes a message seen through several routes
     /// (docs/sessions.md).
     pub route: Route,
@@ -429,7 +487,7 @@ pub struct OriginSpec {
     pub bare_uuid_ids: bool,
     /// When the tool runs under a subscription quota: the limits it always
     /// has, whether or not a response reported them (others come with the
-    /// readings its parser stores).
+    /// parses its parser stores).
     pub quota: Option<&'static [QuotaLimit]>,
     /// The web chat whose conversation pages hold this origin's sessions.
     pub web: Option<WebChat>,
@@ -445,12 +503,16 @@ pub struct OriginSpec {
     /// The origin whose parser reads this origin's files once decoded, when
     /// they are its files compressed (a `.zst` Codex rollout).
     pub compressed_form_of: Option<&'static str>,
+    /// What this origin's files are when they are side files (stored, not
+    /// read as sessions), from the path they were found at.
+    pub side_file: Option<SideFileOf>,
 }
+
+/// The side file at a path, or `None` when the file there is not one.
+pub type SideFileOf = fn(&Path) -> Option<crate::locations::SideFile>;
 
 /// Fetches an origin's files into its spool before the loop reads it.
 pub struct Collector {
-    /// None runs every pass; Some runs only when this setting is `on`.
-    pub setting: Option<&'static str>,
     /// Run outside the loop thread when requests can wait on another process.
     pub background: bool,
     /// Advances past inputs the archive has accepted before fetching more.
@@ -471,7 +533,8 @@ pub type AdvanceCollector = fn(&CollectorPaths<'_>, &CollectorAcceptance<'_>) ->
 /// Configured directories a collector reads from and writes to.
 pub struct CollectorPaths<'a> {
     pub home: &'a Path,
-    pub archive: &'a Path,
+    /// Polylogue's state directory (`$XDG_STATE_HOME/polylogue`).
+    pub state: &'a Path,
     pub spool: &'a Path,
 }
 
@@ -543,6 +606,45 @@ impl OriginSpec {
             .join(",")
     }
 
+    /// Whether `polylogue import` can store this origin's files: it has a
+    /// parser, or it keeps plain bytes until it has one. Row dumps are made
+    /// from a live database, never imported.
+    pub fn importable(&self) -> bool {
+        self.support == Support::Parsed
+            || (self.support == Support::NoParser && !self.capture.is_row_dump())
+    }
+
+    /// Whether this origin claims a file found at one of its locations: a
+    /// row dump, or a file its provider names by the ID it records, by the
+    /// location alone (capture names or refuses it); any other file when
+    /// `recognize` accepts its first bytes. An error when they cannot be
+    /// read. Discovery and capture both decide with it.
+    pub fn claims(&self, path: &Path) -> std::io::Result<bool> {
+        if self.is_row_dump(path)
+            || matches!(self.input_identity, InputIdentity::ProviderId(id) if (id.named)(path))
+        {
+            return Ok(true);
+        }
+        let head = crate::document::read_head(&mut std::fs::File::open(path)?)?;
+        Ok((self.recognize)(path, &crate::document::Head::new(&head)))
+    }
+
+    /// Whether the file at `path` is one this origin's provider names by
+    /// the ID its first record states, and that record states one. A file
+    /// name alone never decides it.
+    pub fn states_its_id(
+        &self,
+        path: &Path,
+        reader: &mut dyn std::io::BufRead,
+    ) -> std::io::Result<bool> {
+        match self.input_identity {
+            InputIdentity::ProviderId(id) if (id.named)(path) => {
+                Ok(matches!((id.read)(reader)?, RecordedId::Named(_)))
+            }
+            _ => Ok(false),
+        }
+    }
+
     pub fn is_row_dump(&self, path: &Path) -> bool {
         match self.capture {
             Capture::RowDump { is_input } => is_input(path),
@@ -580,124 +682,126 @@ fn recognizes_nothing(_: &Path, _: &crate::document::Head<'_>) -> bool {
     false
 }
 
+/// For an origin whose locations alone decide which files are its own.
+fn recognizes_all(_: &Path, _: &crate::document::Head<'_>) -> bool {
+    true
+}
+
 fn opens_nothing(_: &Path) -> Option<Parse> {
     None
 }
 
-const CLAUDE_CODE: OriginSpec = OriginSpec {
-    import: Import::LAYOUT,
-    compressed_form_of: None,
-    local_references: None,
-    name: crate::claude_code::ORIGIN,
-    modules: modules!(crate::claude_code, crate::inline_bytes),
+/// The fields most live origins share; each declaration names what differs.
+const LIVE: OriginSpec = OriginSpec {
+    modules: &[],
+    name: "",
     support: Support::Parsed,
     arrival: Arrival::Live,
     route: Route::Live,
     input_identity: InputIdentity::Location,
+    root: Root::HOME,
+    locations: &[],
+    capture: Capture::Bytes,
+    recognize: recognizes_nothing,
+    open: opens_nothing,
+    resume: None,
+    bare_uuid_ids: false,
+    quota: None,
+    web: None,
+    assets: None,
+    collector: None,
+    import: Import::LAYOUT,
+    local_references: None,
+    compressed_form_of: None,
+    side_file: None,
+};
+
+/// The fields most imported origins share: an export the operator brings
+/// in, named by its bytes.
+const IMPORTED: OriginSpec = OriginSpec {
+    arrival: Arrival::Import,
+    route: Route::Export,
+    input_identity: InputIdentity::Content,
+    import: Import::NOT_IMPORTED,
+    ..LIVE
+};
+
+const CLAUDE_CODE: OriginSpec = OriginSpec {
+    name: crate::claude_code::ORIGIN,
+    modules: modules!(crate::claude_code, crate::inline_bytes),
     root: crate::claude_code::ROOT,
     locations: crate::claude_code::LOCATIONS,
-    capture: Capture::Bytes,
     recognize: crate::claude_code::recognize,
     open: crate::claude_code::open,
     resume: Some(crate::claude_code::resume),
     bare_uuid_ids: true,
     quota: Some(crate::claude_code::QUOTA_LIMITS),
-    web: None,
-    assets: None,
-    collector: None,
+    ..LIVE
 };
 
 pub static ORIGINS: &[OriginSpec] = &[
     CLAUDE_CODE,
     OriginSpec {
-        import: Import::LAYOUT,
-        compressed_form_of: None,
-        local_references: None,
         name: "claude-code-side",
         modules: modules!(
             crate::claude_code,
             crate::claude_code::side,
             crate::inline_bytes
         ),
-        support: Support::Parsed,
-        arrival: Arrival::Live,
-        route: Route::Live,
-        input_identity: InputIdentity::Location,
-        root: crate::claude_code::side::SIDE_ROOT,
+        root: crate::claude_code::ROOT,
         locations: crate::claude_code::side::SIDE_LOCATIONS,
-        capture: Capture::Bytes,
         recognize: crate::claude_code::side::recognize_side,
         open: crate::claude_code::side::open_side,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        side_file: Some(crate::locations::claude_code_side_file),
+        ..LIVE
     },
     OriginSpec {
-        import: Import::LAYOUT,
-        compressed_form_of: None,
-        local_references: None,
         name: "claude-code-history",
         modules: modules!(
             crate::claude_code,
             crate::claude_code::side,
             crate::inline_bytes
         ),
-        support: Support::Parsed,
-        arrival: Arrival::Live,
-        route: Route::Live,
-        input_identity: InputIdentity::Location,
         root: crate::claude_code::ROOT,
         locations: crate::claude_code::side::HISTORY_LOCATIONS,
-        capture: Capture::Bytes,
         recognize: crate::claude_code::side::recognize_history,
         open: crate::claude_code::side::open_history,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        side_file: Some(|_| {
+            Some(SideFile::unlinked(
+                crate::claude_code::ORIGIN,
+                SideKind::PromptHistory,
+            ))
+        }),
+        ..LIVE
     },
     OriginSpec {
-        import: Import::LAYOUT,
-        compressed_form_of: None,
+        import: Import {
+            alone: StandaloneRule::LayoutOrRecordedId("Codex rollout"),
+            member: None,
+            holds_package: always,
+        },
         local_references: Some(crate::codex::LOCAL_REFERENCES),
         name: "codex",
-        modules: modules!(crate::codex, crate::inline_bytes),
-        support: Support::Parsed,
-        arrival: Arrival::Live,
-        route: Route::Live,
+        modules: modules!(crate::codex, crate::hook_spool, crate::inline_bytes),
         input_identity: InputIdentity::ProviderId(crate::codex::ROLLOUT_ID),
         root: crate::codex::ROOT,
         locations: crate::codex::LOCATIONS,
-        capture: Capture::Bytes,
         recognize: crate::codex::recognize,
         open: crate::codex::open,
         resume: Some(crate::codex::resume),
         bare_uuid_ids: true,
         quota: Some(&[]),
-        web: None,
-        assets: None,
-        collector: None,
+        ..LIVE
     },
     OriginSpec {
-        import: Import::LAYOUT,
-        compressed_form_of: None,
-        local_references: None,
         name: "codex-database",
         modules: modules!(
             crate::codex,
             crate::codex::database,
+            crate::hook_spool,
             crate::row_dump,
             crate::inline_bytes
         ),
-        support: Support::Parsed,
-        arrival: Arrival::Live,
-        route: Route::Live,
-        input_identity: InputIdentity::Location,
         root: crate::codex::database::ROOT,
         locations: crate::codex::database::LOCATIONS,
         capture: Capture::RowDump {
@@ -705,117 +809,56 @@ pub static ORIGINS: &[OriginSpec] = &[
         },
         recognize: crate::codex::database::recognize,
         open: crate::codex::database::open,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        ..LIVE
     },
     OriginSpec {
-        import: Import::LAYOUT,
-        compressed_form_of: None,
-        local_references: None,
         name: "gemini-cli",
         modules: modules!(crate::gemini_cli),
-        support: Support::Parsed,
-        arrival: Arrival::Live,
-        route: Route::Live,
-        input_identity: InputIdentity::Location,
-        root: Root::HOME,
         locations: crate::gemini_cli::LOCATIONS,
-        capture: Capture::Bytes,
         recognize: crate::gemini_cli::recognize,
         open: crate::gemini_cli::open,
         resume: Some(crate::gemini_cli::resume),
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        ..LIVE
     },
     OriginSpec {
-        import: Import::LAYOUT,
-        compressed_form_of: None,
-        local_references: None,
         name: "antigravity",
         modules: modules!(crate::antigravity, crate::antigravity::cli),
-        support: Support::Parsed,
-        arrival: Arrival::Live,
-        route: Route::Live,
-        input_identity: InputIdentity::Location,
-        root: Root::HOME,
         locations: crate::antigravity::LOCATIONS,
-        capture: Capture::Bytes,
         recognize: crate::antigravity::recognize,
         open: crate::antigravity::open,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        ..LIVE
     },
     OriginSpec {
-        import: Import::LAYOUT,
-        compressed_form_of: None,
-        local_references: None,
         name: "antigravity-database",
-        modules: modules!(crate::antigravity::database),
-        support: Support::Parsed,
-        arrival: Arrival::Live,
-        route: Route::Live,
-        input_identity: InputIdentity::Location,
-        root: Root::HOME,
+        modules: modules!(crate::antigravity::database, crate::row_dump),
         locations: crate::antigravity::database::LOCATIONS,
         capture: Capture::RowDump {
             is_input: crate::antigravity::database::is_row_dump,
         },
         recognize: crate::antigravity::database::recognize,
         open: crate::antigravity::database::open,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        ..LIVE
     },
     OriginSpec {
-        import: Import::LAYOUT,
-        compressed_form_of: None,
-        local_references: None,
         name: "antigravity-exports",
         modules: modules!(crate::antigravity, crate::antigravity::cli),
-        support: Support::Parsed,
         arrival: Arrival::Spool,
         route: Route::Capture,
-        input_identity: InputIdentity::Location,
         root: Root::STATE,
         locations: &["polylogue/antigravity/*.json"],
-        capture: Capture::Bytes,
         recognize: crate::antigravity::recognize,
         open: crate::antigravity::open,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
         collector: Some(crate::antigravity::server::COLLECTOR),
+        ..LIVE
     },
     OriginSpec {
         import: Import {
-            alone: Alone::Structure("Hermes session files"),
+            alone: StandaloneRule::Structure("Hermes session files"),
             member: None,
             holds_package: always,
         },
-        compressed_form_of: None,
-        local_references: None,
         name: "hermes",
-        modules: modules!(crate::hermes),
-        support: Support::Parsed,
-        arrival: Arrival::Live,
-        route: Route::Live,
-        input_identity: InputIdentity::Location,
+        modules: modules!(crate::hermes, crate::row_dump),
         root: crate::locations::HERMES_ROOT,
         locations: crate::hermes::LOCATIONS,
         capture: Capture::RowDump {
@@ -823,105 +866,50 @@ pub static ORIGINS: &[OriginSpec] = &[
         },
         recognize: crate::hermes::recognize,
         open: crate::hermes::open,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        ..LIVE
     },
     OriginSpec {
         import: Import::NOT_IMPORTED,
-        compressed_form_of: None,
-        local_references: None,
         name: crate::hermes::snapshot::ORIGIN,
-        modules: modules!(crate::hermes::snapshot, crate::hermes),
-        support: Support::Parsed,
-        arrival: Arrival::Live,
+        modules: modules!(crate::hermes::snapshot, crate::hermes, crate::row_dump),
         route: Route::Capture,
-        input_identity: InputIdentity::Location,
         root: crate::locations::HERMES_ROOT,
         locations: crate::hermes::snapshot::LOCATIONS,
-        capture: Capture::Bytes,
         recognize: crate::hermes::snapshot::recognize,
         open: crate::hermes::snapshot::open,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        ..LIVE
     },
     OriginSpec {
-        import: Import::LAYOUT,
-        compressed_form_of: None,
-        local_references: None,
         name: "grok-cli",
         modules: modules!(crate::grok_cli),
-        support: Support::Parsed,
-        arrival: Arrival::Live,
-        route: Route::Live,
-        input_identity: InputIdentity::Location,
-        root: Root::HOME,
         locations: crate::grok_cli::LOCATIONS,
-        capture: Capture::Bytes,
         recognize: crate::grok_cli::recognize,
         open: crate::grok_cli::open,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        ..LIVE
     },
     OriginSpec {
-        import: Import::LAYOUT,
-        compressed_form_of: None,
-        local_references: None,
         name: "polylogue-repo-lookup",
         modules: modules!(crate::repo_lookup),
-        support: Support::Parsed,
         arrival: Arrival::Spool,
         route: Route::Recorded,
-        input_identity: InputIdentity::Location,
         root: Root::STATE,
         locations: crate::repo_lookup::LOCATIONS,
-        capture: Capture::Bytes,
         recognize: crate::repo_lookup::recognize,
         open: crate::repo_lookup::open,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        ..LIVE
     },
     OriginSpec {
-        import: Import::LAYOUT,
-        compressed_form_of: None,
-        local_references: None,
         name: crate::hook_spool::ORIGIN,
         modules: modules!(crate::hook_spool),
-        support: Support::Parsed,
         arrival: Arrival::Spool,
         route: Route::Recorded,
-        input_identity: InputIdentity::Location,
         root: Root::STATE,
         locations: crate::hook_spool::LOCATIONS,
-        capture: Capture::Bytes,
         recognize: crate::hook_spool::recognize,
         open: crate::hook_spool::open,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        ..LIVE
     },
     OriginSpec {
-        import: Import::LAYOUT,
-        compressed_form_of: None,
-        local_references: None,
         name: crate::browser_capture::ORIGIN,
         modules: modules!(
             crate::browser_capture,
@@ -931,287 +919,130 @@ pub static ORIGINS: &[OriginSpec] = &[
             crate::grok,
             crate::inline_bytes
         ),
-        support: Support::Parsed,
         arrival: Arrival::Spool,
         route: Route::Capture,
-        input_identity: InputIdentity::Location,
         root: Root::STATE,
         locations: crate::browser_capture::LOCATIONS,
-        capture: Capture::Bytes,
         recognize: crate::browser_capture::recognize,
         open: crate::browser_capture::open,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        ..LIVE
     },
     OriginSpec {
-        import: Import::LAYOUT,
-        compressed_form_of: None,
-        local_references: None,
         name: "pi",
-        modules: &[],
         support: Support::NoParser,
-        arrival: Arrival::Live,
-        route: Route::Live,
-        input_identity: InputIdentity::Location,
         root: Root {
             env: None,
             default: ".pi/agent",
         },
         locations: &["sessions/**/*.jsonl"],
-        capture: Capture::Bytes,
-        recognize: |_, _| true,
-        open: opens_nothing,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        recognize: recognizes_all,
+        ..LIVE
     },
     OriginSpec {
-        import: Import::LAYOUT,
-        compressed_form_of: None,
-        local_references: None,
         name: "llm",
-        modules: &[],
         support: Support::NoParser,
-        arrival: Arrival::Live,
-        route: Route::Live,
-        input_identity: InputIdentity::Location,
         root: Root {
             env: None,
             default: ".config/io.datasette.llm",
         },
         locations: &["logs.db"],
         capture: Capture::RowDump { is_input: |_| true },
-        recognize: |_, _| true,
-        open: opens_nothing,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        recognize: recognizes_all,
+        ..LIVE
     },
     OriginSpec {
         import: Import::NOT_IMPORTED,
-        compressed_form_of: None,
-        local_references: None,
         name: TOOL_CONTEXT,
-        modules: &[],
         support: Support::NoParser,
-        arrival: Arrival::Live,
-        route: Route::Live,
-        input_identity: InputIdentity::Location,
-        root: Root::HOME,
-        locations: &[],
-        capture: Capture::Bytes,
-        recognize: |_, _| true,
-        open: opens_nothing,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        recognize: recognizes_all,
+        side_file: Some(crate::locations::tool_side_file),
+        ..LIVE
     },
     OriginSpec {
         import: Import::NOT_IMPORTED,
-        compressed_form_of: None,
-        local_references: None,
         name: TOOL_DATABASE,
-        modules: &[],
         support: Support::NoParser,
-        arrival: Arrival::Live,
-        route: Route::Live,
-        input_identity: InputIdentity::Location,
-        root: Root::HOME,
-        locations: &[],
         capture: Capture::RowDump { is_input: |_| true },
-        recognize: |_, _| true,
-        open: opens_nothing,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        recognize: recognizes_all,
+        side_file: Some(crate::locations::tool_side_file),
+        ..LIVE
     },
     OriginSpec {
         import: Import::NOT_IMPORTED,
-        compressed_form_of: None,
-        local_references: None,
         name: "codex-local-file",
-        modules: &[],
         support: Support::Kept,
-        arrival: Arrival::Live,
-        route: Route::Live,
-        input_identity: InputIdentity::Location,
-        root: Root::HOME,
-        locations: &[],
-        capture: Capture::Bytes,
-        recognize: |_, _| true,
-        open: opens_nothing,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        recognize: recognizes_all,
+        side_file: Some(|_| Some(SideFile::unlinked("codex", SideKind::LocalFile))),
+        ..LIVE
     },
     OriginSpec {
         import: Import::NOT_IMPORTED,
         compressed_form_of: Some("codex"),
-        local_references: None,
         name: "codex-compressed",
-        modules: &[],
         support: Support::Kept,
-        arrival: Arrival::Live,
-        route: Route::Live,
         input_identity: InputIdentity::ProviderId(crate::codex::ROLLOUT_ID),
-        root: Root::HOME,
-        locations: &[],
-        capture: Capture::Bytes,
-        recognize: |_, _| true,
-        open: opens_nothing,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        recognize: recognizes_all,
+        side_file: Some(crate::locations::tool_side_file),
+        ..LIVE
     },
     OriginSpec {
         import: Import {
-            alone: Alone::Structure("Codex Cloud tasks"),
+            alone: StandaloneRule::Structure("Codex Cloud tasks"),
             member: Some(Member {
                 package: Package::ChatGpt,
                 is: |_, name, _| name == crate::codex_cloud::EXPORT,
             }),
             holds_package: always,
         },
-        compressed_form_of: None,
-        local_references: None,
         name: crate::codex_cloud::ORIGIN,
         modules: modules!(crate::codex_cloud),
-        support: Support::Parsed,
-        arrival: Arrival::Import,
-        route: Route::Export,
-        input_identity: InputIdentity::Content,
-        root: Root::HOME,
-        locations: &[],
-        capture: Capture::Bytes,
         recognize: crate::codex_cloud::recognize,
         open: crate::codex_cloud::open,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        ..IMPORTED
     },
     OriginSpec {
         import: Import {
-            alone: Alone::No,
+            alone: StandaloneRule::No,
             member: Some(Member {
                 package: Package::AiderPair,
                 is: |_, name, _| name == crate::aider::HISTORY || name == crate::aider::COMPANION,
             }),
             holds_package: always,
         },
-        compressed_form_of: None,
-        local_references: None,
         name: "aider",
         modules: modules!(crate::aider),
-        support: Support::Parsed,
-        arrival: Arrival::Import,
-        route: Route::Export,
-        input_identity: InputIdentity::Content,
-        root: Root::HOME,
-        locations: &[],
-        capture: Capture::Bytes,
         recognize: crate::aider::recognize,
         open: crate::aider::open,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        ..IMPORTED
     },
     OriginSpec {
-        import: Import::NOT_IMPORTED,
-        compressed_form_of: None,
-        local_references: None,
         name: "export-file",
-        modules: &[],
         support: Support::Kept,
-        arrival: Arrival::Import,
         route: Route::Copy,
-        input_identity: InputIdentity::Content,
-        root: Root::HOME,
-        locations: &[],
-        capture: Capture::Bytes,
-        recognize: recognizes_nothing,
-        open: opens_nothing,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        side_file: Some(|_| Some(SideFile::unlinked("export-file", SideKind::ExportAsset))),
+        ..IMPORTED
     },
     OriginSpec {
-        import: Import::NOT_IMPORTED,
-        compressed_form_of: None,
-        local_references: None,
         name: crate::polylogue_bundle::ORIGIN,
         modules: modules!(crate::polylogue_bundle; polylogue_model::bundle),
-        support: Support::Parsed,
-        arrival: Arrival::Import,
         route: Route::Copy,
-        input_identity: InputIdentity::Content,
-        root: Root::HOME,
-        locations: &[],
-        capture: Capture::Bytes,
         recognize: crate::polylogue_bundle::recognize,
         open: crate::polylogue_bundle::open,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        ..IMPORTED
     },
     OriginSpec {
         import: Import {
-            alone: Alone::Structure("ChatGPT conversation"),
+            alone: StandaloneRule::Structure("ChatGPT conversation"),
             member: Some(Member {
                 package: Package::ChatGpt,
                 is: |_, name, _| conversations_name(name),
             }),
             holds_package: always,
         },
-        compressed_form_of: None,
-        local_references: None,
         name: "chatgpt",
         modules: modules!(crate::chatgpt),
-        support: Support::Parsed,
-        arrival: Arrival::Import,
-        route: Route::Export,
-        input_identity: InputIdentity::Content,
-        root: Root::HOME,
-        locations: &[],
-        capture: Capture::Bytes,
         recognize: crate::chatgpt::recognize,
         open: crate::chatgpt::open,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
         web: Some(WebChat {
             extension_names: &["chatgpt"],
             hosts: &["chatgpt.com", "chat.openai.com"],
@@ -1225,11 +1056,11 @@ pub static ORIGINS: &[OriginSpec] = &[
             import_job: true,
         }),
         assets: Some(crate::chatgpt::assets::RULES),
-        collector: None,
+        ..IMPORTED
     },
     OriginSpec {
         import: Import {
-            alone: Alone::Structure("claude.ai conversation"),
+            alone: StandaloneRule::Structure("claude.ai conversation"),
             member: Some(Member {
                 package: Package::ClaudeAi,
                 is: |path, name, _| {
@@ -1241,22 +1072,10 @@ pub static ORIGINS: &[OriginSpec] = &[
             }),
             holds_package: |path| !crate::claude_ai::project_path(path),
         },
-        compressed_form_of: None,
-        local_references: None,
         name: "claude-ai",
         modules: modules!(crate::claude_ai, crate::inline_bytes),
-        support: Support::Parsed,
-        arrival: Arrival::Import,
-        route: Route::Export,
-        input_identity: InputIdentity::Content,
-        root: Root::HOME,
-        locations: &[],
-        capture: Capture::Bytes,
         recognize: crate::claude_ai::recognize,
         open: crate::claude_ai::open,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
         web: Some(WebChat {
             extension_names: &["claude-ai", "claude"],
             hosts: &["claude.ai"],
@@ -1266,63 +1085,40 @@ pub static ORIGINS: &[OriginSpec] = &[
             actions: false,
             import_job: true,
         }),
-        assets: None,
-        collector: None,
+        ..IMPORTED
     },
     OriginSpec {
         import: Import {
-            alone: Alone::Structure("Claude Design chat"),
+            alone: StandaloneRule::Structure("Claude Design chat"),
             member: Some(Member {
                 package: Package::ClaudeAi,
                 is: |path, _, alone| alone && path.contains("/design_chats/"),
             }),
             holds_package: always,
         },
-        compressed_form_of: None,
-        local_references: None,
         name: "claude-design",
         modules: modules!(crate::claude_ai, crate::inline_bytes),
-        support: Support::Parsed,
-        arrival: Arrival::Import,
-        route: Route::Export,
-        input_identity: InputIdentity::Content,
-        root: Root::HOME,
-        locations: &[],
-        capture: Capture::Bytes,
         recognize: crate::claude_ai::recognize_design,
         open: crate::claude_ai::open_design,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        ..IMPORTED
     },
     OriginSpec {
         import: Import {
-            alone: Alone::Structure("AI Studio prompt"),
+            alone: StandaloneRule::Structure("AI Studio prompt"),
             member: Some(Member {
                 package: Package::Takeout,
                 is: |path, _, alone| alone && path.contains("Drive/Google AI Studio/"),
             }),
             holds_package: always,
         },
-        compressed_form_of: None,
-        local_references: None,
         name: crate::ai_studio::ORIGIN,
         modules: modules!(crate::ai_studio, crate::inline_bytes),
-        support: Support::Parsed,
         arrival: Arrival::Spool,
         route: Route::Capture,
-        input_identity: InputIdentity::Location,
         root: Root::STATE,
         locations: crate::ai_studio::LOCATIONS,
-        capture: Capture::Bytes,
         recognize: crate::ai_studio::recognize,
         open: crate::ai_studio::open,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
         web: Some(WebChat {
             extension_names: &[],
             hosts: &["aistudio.google.com"],
@@ -1335,12 +1131,12 @@ pub static ORIGINS: &[OriginSpec] = &[
             actions: false,
             import_job: false,
         }),
-        assets: None,
         collector: Some(crate::ai_studio::drive::COLLECTOR),
+        ..LIVE
     },
     OriginSpec {
         import: Import {
-            alone: Alone::No,
+            alone: StandaloneRule::No,
             member: Some(Member {
                 package: Package::Takeout,
                 is: |path, name, _| {
@@ -1349,22 +1145,10 @@ pub static ORIGINS: &[OriginSpec] = &[
             }),
             holds_package: always,
         },
-        compressed_form_of: None,
-        local_references: None,
         name: crate::gemini_app::ORIGIN,
         modules: modules!(crate::gemini_app),
-        support: Support::Parsed,
-        arrival: Arrival::Import,
-        route: Route::Export,
-        input_identity: InputIdentity::Content,
-        root: Root::HOME,
-        locations: &[],
-        capture: Capture::Bytes,
         recognize: crate::gemini_app::recognize,
         open: crate::gemini_app::open,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
         web: Some(WebChat {
             extension_names: &["gemini"],
             hosts: &["gemini.google.com"],
@@ -1377,31 +1161,18 @@ pub static ORIGINS: &[OriginSpec] = &[
             actions: false,
             import_job: false,
         }),
-        assets: None,
-        collector: None,
+        ..IMPORTED
     },
     OriginSpec {
         import: Import {
-            alone: Alone::Structure("Grok account export"),
+            alone: StandaloneRule::Structure("Grok account export"),
             member: None,
             holds_package: always,
         },
-        compressed_form_of: None,
-        local_references: None,
         name: "grok",
         modules: modules!(crate::grok),
-        support: Support::Parsed,
-        arrival: Arrival::Import,
-        route: Route::Export,
-        input_identity: InputIdentity::Content,
-        root: Root::HOME,
-        locations: &[],
-        capture: Capture::Bytes,
         recognize: crate::grok::recognize,
         open: crate::grok::open,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
         web: Some(WebChat {
             extension_names: &["grok"],
             hosts: &["grok.com"],
@@ -1411,88 +1182,45 @@ pub static ORIGINS: &[OriginSpec] = &[
             actions: false,
             import_job: true,
         }),
-        assets: None,
-        collector: None,
+        ..IMPORTED
     },
     OriginSpec {
         import: Import {
-            alone: Alone::Structure("OpenTelemetry GenAI"),
+            alone: StandaloneRule::Structure("OpenTelemetry GenAI"),
             member: None,
             holds_package: always,
         },
-        compressed_form_of: None,
-        local_references: None,
         name: crate::otel_genai::ORIGIN,
         modules: modules!(crate::otel_genai),
-        support: Support::Parsed,
-        arrival: Arrival::Import,
-        route: Route::Export,
-        input_identity: InputIdentity::Content,
-        root: Root::HOME,
-        locations: &[],
-        capture: Capture::Bytes,
         recognize: crate::otel_genai::recognize,
         open: crate::otel_genai::open,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        ..IMPORTED
     },
     OriginSpec {
         import: Import {
-            alone: Alone::Structure("OpenRouter room"),
+            alone: StandaloneRule::Structure("OpenRouter room"),
             member: None,
             holds_package: always,
         },
-        compressed_form_of: None,
-        local_references: None,
         name: crate::openrouter::ORIGIN,
         modules: modules!(crate::openrouter),
-        support: Support::Parsed,
-        arrival: Arrival::Import,
-        route: Route::Export,
-        input_identity: InputIdentity::Content,
-        root: Root::HOME,
-        locations: &[],
-        capture: Capture::Bytes,
         recognize: crate::openrouter::recognize,
         open: crate::openrouter::open,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        ..IMPORTED
     },
     // Last of the imports: its shapes are the most generic, so a specific
     // origin that recognizes the same file is tried first.
     OriginSpec {
         import: Import {
-            alone: Alone::Named,
+            alone: StandaloneRule::Named,
             member: None,
             holds_package: always,
         },
-        compressed_form_of: None,
-        local_references: None,
         name: crate::openai_chat::ORIGIN,
         modules: modules!(crate::openai_chat),
-        support: Support::Parsed,
-        arrival: Arrival::Import,
-        route: Route::Export,
-        input_identity: InputIdentity::Content,
-        root: Root::HOME,
-        locations: &[],
-        capture: Capture::Bytes,
         recognize: crate::openai_chat::recognize,
         open: crate::openai_chat::open,
-        resume: None,
-        bare_uuid_ids: false,
-        quota: None,
-        web: None,
-        assets: None,
-        collector: None,
+        ..IMPORTED
     },
 ];
 
@@ -1561,13 +1289,41 @@ pub fn extension_providers_module() -> String {
 /// The session a provider conversation URL names, whether or not the
 /// archive holds it.
 pub fn conversation_session(url: &str) -> Option<polylogue_model::SessionId> {
-    let parsed = conversation_catalog().read_url(url.trim()).ok()?;
+    let parsed = conversation_catalog()
+        .read_url(&plain_host_url(url.trim())?)
+        .ok()?;
     let references::Target::Object(object) = parsed.target() else {
         return None;
     };
     (object.product() == references::Product::Polylogue && object.kind() == "session")
         .then(|| polylogue_model::SessionId::parse(object.id()).ok())
         .flatten()
+}
+
+/// `url` with its host in lower case, when its authority is a bare host
+/// name: no user information before the host (`https://u@chatgpt.com/…`
+/// shows one host and may go to another), no port, no trailing dot, and no
+/// percent-encoded or backslash path separator. A link that is not plainly
+/// a page of the declared host names no conversation.
+fn plain_host_url(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let path = tail.split(['?', '#']).next().unwrap_or("");
+    let lowered = path.to_ascii_lowercase();
+    if authority.is_empty()
+        || authority.contains(['@', ':', '\\'])
+        || authority.ends_with('.')
+        || path.contains('\\')
+        || lowered.contains("%2f")
+        || lowered.contains("%5c")
+    {
+        return None;
+    }
+    Some(format!(
+        "{scheme}://{}{tail}",
+        authority.to_ascii_lowercase()
+    ))
 }
 
 /// Conversation URL declarations shared by query and read preparation.
@@ -1579,15 +1335,17 @@ pub fn conversation_catalog() -> std::sync::Arc<references::Catalog> {
         let mut patterns = Vec::new();
         for origin in ORIGINS {
             let Some(web) = &origin.web else { continue };
-            let mut paths = vec![format!("/{}/{{id}}", web.path)];
-            paths.extend(
-                web.prefixes
-                    .iter()
-                    .map(|prefix| format!("/{}/{{account}}/{}/{{id}}", prefix.path, web.path)),
-            );
+            // Each path, and whether its account segment is digits only.
+            let mut paths = vec![(format!("/{}/{{id}}", web.path), false)];
+            paths.extend(web.prefixes.iter().map(|prefix| {
+                (
+                    format!("/{}/{{account}}/{}/{{id}}", prefix.path, web.path),
+                    prefix.numeric,
+                )
+            }));
             for host in web.hosts {
                 for host in [host.to_string(), format!("www.{host}")] {
-                    for path in &paths {
+                    for (path, numeric) in &paths {
                         for path in [path.to_string(), format!("{path}/")] {
                             patterns.push(
                                 UrlPattern::new(
@@ -1597,6 +1355,13 @@ pub fn conversation_catalog() -> std::sync::Arc<references::Catalog> {
                                     &format!("session:{}:{{id}}", origin.name),
                                 )
                                 .and_then(|pattern| pattern.with_literal_capture("id"))
+                                .and_then(|pattern| {
+                                    if *numeric {
+                                        pattern.with_numeric_capture("account")
+                                    } else {
+                                        Ok(pattern)
+                                    }
+                                })
                                 .expect("origin conversation URL declarations are valid"),
                             );
                         }

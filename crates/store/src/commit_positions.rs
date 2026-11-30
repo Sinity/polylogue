@@ -16,7 +16,7 @@ row! {
     statements {
         const OF_DOCUMENT = "SELECT i.id AS input, ds.chain, ds.source_start + ds.source_length AS source_end FROM document d
             JOIN document_parse ds ON ds.document_id=d.id AND ds.input_pk=d.input_pk AND ds.chain=d.source_chain
-            JOIN input_ref i ON i.pk=ds.input_pk WHERE d.id=?1";
+            JOIN input_key i ON i.pk=ds.input_pk WHERE d.id=?1";
     }
 }
 
@@ -49,10 +49,10 @@ impl Reader<'_> {
 
     /// Greatest commit position among the stored session facts.
     pub fn session_commit(&self, id: &SessionId) -> Result<Option<u64>> {
-        self.greatest_commit("SELECT r.committed FROM session s JOIN session_stated x ON x.session_pk=s.pk JOIN session_parse r ON r.session_id=x.stated_id WHERE s.id=?1 UNION ALL SELECT committed FROM shared_prefix WHERE child_id=?1", [id.to_string()])
+        self.greatest_commit("SELECT r.commit_number FROM session s JOIN session_name x ON x.session_pk=s.pk JOIN session_parse r ON r.session_id=x.stated_id WHERE s.id=?1 UNION ALL SELECT commit_number FROM shared_prefix WHERE child_id=?1", [id.to_string()])
     }
 
-    /// Commit position of the selected document reading, independent of cache changes.
+    /// Commit position of the selected document parse, independent of cache changes.
     pub fn document_commit(&self, id: &DocumentId) -> Result<Option<u64>> {
         let Some(source) = self
             .conn()?
@@ -60,15 +60,20 @@ impl Reader<'_> {
         else {
             return Ok(None);
         };
-        // A document reading has a byte range: its commit is the archive's.
-        self.source_commit(&source.input, source.chain, Some(source.source_end))
+        // A document parse has a byte range: its commit is the archive's.
+        crate::source::committed_through(
+            self.conn()?,
+            &source.input,
+            source.chain,
+            source.source_end,
+        )
     }
 
     /// Greatest commit position among the stored link facts.
     pub fn link_commit(&self, link: &Link) -> Result<Option<u64>> {
         let kind = link.kind.as_str();
         let reason = link.reason.map(|reason| reason.as_str());
-        self.greatest_commit("SELECT s.committed FROM link_parse s WHERE s.parent_id=?1 AND s.child_id=?2 AND s.kind=?3 AND s.reason IS ?4 UNION ALL SELECT committed FROM shared_prefix WHERE parent_id=?1 AND child_id=?2", params![link.parent.to_string(),link.child.to_string(),kind,reason])
+        self.greatest_commit("SELECT s.commit_number FROM link_parse s WHERE s.parent_id=?1 AND s.child_id=?2 AND s.kind=?3 AND s.reason IS ?4 UNION ALL SELECT commit_number FROM shared_prefix WHERE parent_id=?1 AND child_id=?2", params![link.parent.to_string(),link.child.to_string(),kind,reason])
     }
 }
 

@@ -120,7 +120,7 @@ fn an_old_title_checkpoint_is_recomputed_without_a_new_message() {
     w.write("a", prose("a", 2, 2_000, "A later prompt"));
     let conn =
         crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
-    // A version-seven fold could forget the untitled prompt at a checkpoint.
+    // A checkpoint from an older title rule that lost the untitled prompt.
     conn.execute_batch(
         "UPDATE summary_resume SET state=CAST(json_set(CAST(state AS TEXT),'$.title',NULL) AS BLOB);
          UPDATE summary_state SET version='7' WHERE name='title';
@@ -130,8 +130,10 @@ fn an_old_title_checkpoint_is_recomputed_without_a_new_message() {
     .unwrap();
     drop(conn);
 
+    // The summary worker recomputes the moved title at start; `derive`
+    // waits for it.
     w.restart();
-    assert_eq!(w.writer.derive().unwrap(), 1);
+    w.writer.derive().unwrap();
     assert_eq!(
         one(&w, "SELECT prompt_title FROM session"),
         json!({"prompt_title": null})
@@ -160,12 +162,12 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
         .execute_batch(
             "UPDATE summary_resume SET state=CAST(json_set(CAST(state AS TEXT),'$.title',NULL) AS BLOB);
              UPDATE summary_state SET version='7' WHERE name='title';
-             UPDATE summary_state SET version='1' WHERE name='transcript_lines';
-             UPDATE meta SET value=json_set(value,'$.title','7','$.transcript_lines','1')
+             UPDATE summary_state SET version='0' WHERE name='transcript_lines';
+             UPDATE meta SET value=json_set(value,'$.title','7','$.transcript_lines','0')
                  WHERE key='summary_versions';
              UPDATE session SET prompt_title='Old title';
              UPDATE transcript_line SET source_key=X'00' WHERE source_key IS NOT NULL;
-             INSERT INTO summary_due (session_pk, from_order)
+             INSERT INTO summary_pending (session_pk, from_order)
                  SELECT pk, X'' FROM session WHERE id='claude-code:a';",
         )
         .unwrap();
@@ -173,7 +175,7 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
     drop(index);
     assert_eq!(
         w.rows(
-            "SELECT s.id, hex(d.from_order) AS mark FROM summary_due d
+            "SELECT s.id, hex(d.from_order) AS mark FROM summary_pending d
                 JOIN session s ON s.pk=d.session_pk ORDER BY s.id"
         ),
         vec![
@@ -188,7 +190,7 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
     index
         .authorizer(Some(|context: AuthContext<'_>| match context.action {
             AuthAction::Read {
-                table_name: "session" | "summary_due",
+                table_name: "session" | "summary_pending",
                 ..
             } => Authorization::Deny,
             _ => Authorization::Allow,
@@ -197,13 +199,13 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
     super::mark_moved_versions(&mut index).unwrap();
     drop(index);
     w.restart();
-    assert_eq!(w.writer.derive().unwrap(), 2);
+    w.writer.derive().unwrap();
     assert_eq!((w.rows(titles), w.rows(lines)), expected);
     assert_eq!(w.writer.derive().unwrap(), 0);
 
     let versions = super::current_versions().unwrap();
     let prefix = format!(
-        "summaries: rule changes (title 7 -> {}, transcript_lines 1 -> {}) made 2 sessions due (1 newly queued) in ",
+        "summaries: rule changes (title 7 -> {}, transcript_lines 0 -> {}) made 2 sessions pending (1 newly queued) in ",
         versions["title"], versions["transcript_lines"],
     );
     let records = crate::log::recent(crate::log::KEPT);
@@ -341,33 +343,6 @@ fn session_read_preserves_every_recorded_fact() {
     );
 }
 
-#[test]
-fn stored_products_declare_validity_and_tests() {
-    use polylogue_model::derived::Validity;
-    let products = super::products();
-    assert_eq!(
-        products.iter().map(|p| p.catalog).collect::<Vec<_>>(),
-        ["K6", "K23", "K15", "K16"]
-    );
-    for p in products {
-        assert!(!p.reads.is_empty());
-        assert!(!p.unknown.is_empty());
-        match p.validity {
-            Validity::Exact => assert!(!p.tests.is_empty()),
-            Validity::Parameterized => {
-                assert!(!p.tests.is_empty());
-                assert!(!p.parameters.is_empty());
-                assert!(!p.figures.is_empty());
-            }
-            Validity::Extracted | Validity::Judged => assert!(!p.figures.is_empty()),
-        }
-    }
-    assert_eq!(
-        polylogue_model::derived::markdown(&polylogue_model::derived::all()),
-        include_str!("../../../../docs/derived.md")
-    );
-}
-
 /// A subagent forked with its parent's context: its first user message is
 /// the harness's fork instructions, and its metadata names the task.
 fn forked_subagent(w: &mut WriterArchive, description: Option<&str>) {
@@ -484,14 +459,14 @@ fn summary_steps(sessions: i64) -> usize {
     index
         .execute(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
-             INSERT INTO session(id, origin, native_id, kind, changed)
+             INSERT INTO session(id, origin, native_id, kind, commit_number)
              SELECT 'test:s' || i, 'test', 's' || i, 'main', 1 FROM n",
             [sessions],
         )
         .unwrap();
     crate::summary::mark_every_session(&index).unwrap();
     super::run(&mut index).unwrap();
-    crate::summary::mark(&index, 1, &super::Key::start()).unwrap();
+    crate::summary::mark(&index, 1, &super::Key::start(), None).unwrap();
     // Statements the first pass cached are prepared again after a schema
     // change, a number of times that depends on that pass's history; the
     // measured pass starts with none cached.
@@ -584,7 +559,7 @@ fn steps_to_summarize_from_start(w: &WriterArchive, name: &str) -> usize {
     index
         .execute("DELETE FROM summary_state WHERE session_pk = ?1", [pk])
         .unwrap();
-    crate::summary::mark(&index, pk, &super::Key::start()).unwrap();
+    crate::summary::mark(&index, pk, &super::Key::start(), None).unwrap();
     let steps = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&steps);
     index
@@ -614,7 +589,7 @@ fn summarizing_a_session_costs_the_same_however_many_calls_other_sessions_hold()
     target.extend(bash("target", 1, 1_010, "cargo build", false, "error"));
     target.extend(bash("target", 2, 1_020, "cargo build", true, "ok"));
     w.write("target", target);
-    let reads = crate::ReadPool::serving(&w.archive, 1, 8 << 20).unwrap();
+    let reads = crate::ReadPool::with_budget(&w.archive, 1, 8 << 20).unwrap();
     assert_eq!(
         reads
             .reader()
@@ -672,8 +647,8 @@ fn noop_derive_leaves_session_changed() {
     w.write("a", prose("a", 1, 1_000, "a first prompt"));
     let state = |w: &WriterArchive| {
         (
-            w.rows("SELECT id, changed FROM session ORDER BY id"),
-            w.rows("SELECT value FROM meta WHERE key = 'write_counter'"),
+            w.rows("SELECT id, commit_number FROM session ORDER BY id"),
+            w.rows("SELECT value FROM meta WHERE key = 'commit_number'"),
         )
     };
     let before = state(&w);
@@ -681,18 +656,22 @@ fn noop_derive_leaves_session_changed() {
     assert_eq!(state(&w), before);
     // A derive that has work moves no session's `changed` either: the later
     // session keeps the counter of the write that stored its rows.
+    let pause = w.writer.sender().pause_derive_for_test();
     w.write_underived("b", prose("b", 1, 2_000, "another prompt"));
+    pause.wait().unwrap();
     let stored_at: i64 = state(&w).1[0]["value"].as_str().unwrap().parse().unwrap();
-    let stored = w.rows("SELECT changed FROM session WHERE id = 'claude-code:b'")[0]["changed"]
-        .as_i64()
-        .unwrap();
+    let stored =
+        w.rows("SELECT commit_number FROM session WHERE id = 'claude-code:b'")[0]["commit_number"]
+            .as_i64()
+            .unwrap();
     assert!(stored <= stored_at);
-    assert!(w.writer.derive().unwrap() > 0);
+    pause.release();
+    w.writer.derive().unwrap();
     let (sessions, counter) = state(&w);
     let counter: i64 = counter[0]["value"].as_str().unwrap().parse().unwrap();
     assert!(counter > stored_at, "the derive wrote after the rows");
     assert_eq!(sessions[0], before.0[0]);
-    assert_eq!(sessions[1]["changed"].as_i64().unwrap(), stored);
+    assert_eq!(sessions[1]["commit_number"].as_i64().unwrap(), stored);
 }
 
 #[test]
@@ -718,19 +697,19 @@ fn user_write_served_between_derive_commits() {
     let mut w = w;
     w.write_output("input-many", "claude-code", "/p/many", output, sessions);
     // The first derive installs the built index; then, as after their rows
-    // changed, every session is due again.
+    // changed, every session is pending again.
     w.writer.derive().unwrap();
     let index = rusqlite::Connection::open(w.archive.index_db()).unwrap();
     index
         .execute(
-            "INSERT INTO summary_due(session_pk, from_order) SELECT pk, X'' FROM session WHERE true
+            "INSERT INTO summary_pending(session_pk, from_order) SELECT pk, X'' FROM session WHERE true
              ON CONFLICT(session_pk) DO UPDATE SET from_order = X''",
             [],
         )
         .unwrap();
-    let due = || -> i64 {
+    let pending = || -> i64 {
         index
-            .query_row("SELECT count(*) FROM summary_due", [], |r| r.get(0))
+            .query_row("SELECT count(*) FROM summary_pending", [], |r| r.get(0))
             .unwrap()
     };
     let sender = w.writer.sender();
@@ -744,18 +723,18 @@ fn user_write_served_between_derive_commits() {
     .unwrap();
     let pause = sender.pause_user_dispatch_for_test(
         &object.id.to_string(),
-        crate::writer::DispatchPhase::BeforeParentCheck,
+        crate::writer::DispatchStage::BeforeParentCheck,
     );
     std::thread::scope(|scope| {
         let deriving = scope.spawn(|| sender.derive().unwrap());
         // The user write is queued once the derive has committed its first
         // transaction.
-        while due() == i64::try_from(sessions).unwrap() {
+        while pending() == i64::try_from(sessions).unwrap() {
             std::thread::yield_now();
         }
         let writing = scope.spawn(|| sender.archive().query_object(object.clone(), None).unwrap());
         pause.wait().unwrap();
-        let remaining = due();
+        let remaining = pending();
         assert!(
             remaining > 0 && remaining < i64::try_from(sessions).unwrap(),
             "{remaining}"
@@ -764,7 +743,7 @@ fn user_write_served_between_derive_commits() {
         writing.join().unwrap();
         assert!(deriving.join().unwrap() > 0);
     });
-    assert_eq!(due(), 0);
+    assert_eq!(pending(), 0);
 }
 
 #[test]
@@ -780,10 +759,10 @@ fn a_changed_lookup_derives_only_the_repository_of_sessions_under_it() {
         s.offer_cwd(cwd);
         w.write_session(s, prose(name, 1, 1_000, "hi"));
     }
-    let state = |w: &WriterArchive| w.rows("SELECT id, repo, changed FROM session ORDER BY id");
+    let state =
+        |w: &WriterArchive| w.rows("SELECT id, repo, commit_number FROM session ORDER BY id");
     let before = state(&w);
-    // A lookup collector's record, written on an input of its own, with
-    // the derive step left to run separately so its work can be counted.
+    // A lookup collector's record, written on an input of its own.
     let mut lookup = crate::fixture::writer::step(
         "input-lookups",
         "repo-lookup",
@@ -812,12 +791,12 @@ fn a_changed_lookup_derives_only_the_repository_of_sessions_under_it() {
     w.writer.send(lookup).unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
     // Two sessions lie under the lookup; each runs the repository alone.
-    assert_eq!(w.writer.derive().unwrap(), 2);
+    w.writer.derive().unwrap();
     let after = state(&w);
     let repo = "https://example.com/x";
     for (before, after) in before.iter().zip(&after) {
         let under = ["claude-code:a", "claude-code:b"].contains(&after["id"].as_str().unwrap());
-        assert_eq!(after["changed"], before["changed"], "{after}");
+        assert_eq!(after["commit_number"], before["commit_number"], "{after}");
         assert_eq!(
             after["repo"],
             if under { json!(repo) } else { Json::Null },
@@ -836,14 +815,13 @@ fn within_a_minute<T>(done: &std::sync::mpsc::Receiver<T>, what: &str) -> T {
 #[test]
 fn a_held_derivation_does_not_hold_parse_commits() {
     let mut w = WriterArchive::new();
-    w.write_underived("a", prose("a", 1, 1_000, "the first session"));
     let sender = w.writer.sender();
     // The derive thread stops after computing its first wave, as a slow
-    // derivation would, before the writer is sent anything.
+    // derivation would, before the writer is sent anything. The summary
+    // worker runs after each commit, so it is held before the first one.
     let pause = sender.pause_derive_for_test();
-    // The pass's first derive installs the index built so far; this test
-    // reads it once the pass is held.
-    let installed = w.archive.root.join("index.db");
+    w.write_underived("a", prose("a", 1, 1_000, "the first session"));
+    let installed = w.archive.index_db();
     let index = || rusqlite::Connection::open(&installed).unwrap();
     let title = |id: &str| -> Option<String> {
         index()
@@ -886,31 +864,29 @@ fn a_held_derivation_does_not_hold_parse_commits() {
         // Nothing of the held pass is stored yet.
         assert_eq!(title("a"), None);
         pause.release();
-        assert!(deriving.join().unwrap() > 0);
+        deriving.join().unwrap();
     });
+    // The held pass and the passes after it summarize every session.
+    w.writer.derive().unwrap();
     assert_eq!(title("a").as_deref(), Some("the first session"));
-    // The sessions written during the pass are derived by the next one.
-    assert_eq!(title("b0"), None);
-    assert!(w.writer.derive().unwrap() > 0);
     assert_eq!(title("b0").as_deref(), Some("parsed meanwhile"));
 }
 
 #[test]
 fn a_value_computed_from_rows_that_changed_is_not_stored() {
     let mut w = WriterArchive::new();
-    w.write_underived("a", prose("a", 1, 1_000, "the first prompt"));
     let sender = w.writer.sender();
+    // Held before the first commit: the summary worker runs after each one.
     let pause = sender.pause_derive_for_test();
-    // The pass's first derive installs the index built so far; this test
-    // reads it once the pass has run.
-    let installed = w.archive.root.join("index.db");
+    w.write_underived("a", prose("a", 1, 1_000, "the first prompt"));
+    let installed = w.archive.index_db();
     let state = || -> (Option<i64>, i64, i64, i64) {
         rusqlite::Connection::open(&installed)
             .unwrap()
             .query_row(
-                "SELECT (SELECT sp.last_at FROM session_span sp WHERE sp.session_pk = s.pk),
+                "SELECT (SELECT sp.last_at FROM session_timing sp WHERE sp.session_pk = s.pk),
                         s.message_count,
-                        (SELECT count(*) FROM summary_due d WHERE d.session_pk = s.pk),
+                        (SELECT count(*) FROM summary_pending d WHERE d.session_pk = s.pk),
                         (SELECT count(*) FROM summary_state d WHERE d.session_pk = s.pk)
                  FROM session s WHERE s.id = 'claude-code:a'",
                 [],
@@ -930,22 +906,29 @@ fn a_value_computed_from_rows_that_changed_is_not_stored() {
             written.send(()).unwrap();
         });
         within_a_minute(&done, "the append");
+        // The next pass, which the append asked for, is held too, so what
+        // the first one stored can be read before anything else runs.
+        let next = sender.pause_derive_for_test();
         pause.release();
-        assert_eq!(deriving.join().unwrap(), 0);
+        next.wait().unwrap();
+        // Nothing the first pass computed was stored, and the session is
+        // still pending.
+        assert_eq!(state(), (None, 0, 1, 0));
+        next.release();
+        deriving.join().unwrap();
     });
-    // Nothing the pass computed was stored, and the session is still due.
-    assert_eq!(state(), (None, 0, 1, 0));
-    assert!(w.writer.derive().unwrap() > 0);
+    w.writer.derive().unwrap();
     assert_eq!(state(), (Some(3_000), 2, 0, super::ALL.len() as i64));
 }
 
 #[test]
 fn a_stop_reaches_the_derive_worker_before_writer_teardown() {
     let mut w = WriterArchive::new();
-    w.write_underived("a", prose("a", 1, 1_000, "the first session"));
     let sender = w.writer.sender();
     let stop = w.archive.stop().clone();
+    // Held before the first commit: the summary worker runs after each one.
     let pause = sender.pause_derive_for_test();
+    w.write_underived("a", prose("a", 1, 1_000, "the first session"));
     std::thread::scope(|scope| {
         let deriving = scope.spawn(|| sender.derive());
         pause.wait().unwrap();
@@ -956,24 +939,25 @@ fn a_stop_reaches_the_derive_worker_before_writer_teardown() {
             Err(crate::StoreError::WriterGone)
         ));
     });
-    // The pass remains due instead of being reported fully derived. Its
+    // The pass remains pending instead of being reported fully derived. Its
     // already committed waves are valid and the next writer finishes it.
     let index = rusqlite::Connection::open(w.archive.index_db()).unwrap();
     assert_eq!(
         index
-            .query_row("SELECT count(*) FROM summary_due", [], |r| r
+            .query_row("SELECT count(*) FROM summary_pending", [], |r| r
                 .get::<_, i64>(0))
             .unwrap(),
         1
     );
     drop(index);
     drop(w.writer);
+    // The next writer's summary worker finishes it at start.
     let writer = crate::writer::Writer::start(&w.archive.reopened()).unwrap();
-    assert!(writer.derive().unwrap() > 0);
+    writer.derive().unwrap();
     let index = rusqlite::Connection::open(w.archive.index_db()).unwrap();
     assert_eq!(
         index
-            .query_row("SELECT count(*) FROM summary_due", [], |r| r
+            .query_row("SELECT count(*) FROM summary_pending", [], |r| r
                 .get::<_, i64>(0))
             .unwrap(),
         0
@@ -995,18 +979,22 @@ fn appending_one_message_to_a_long_session_reads_the_appended_row() {
         messages.extend(prose("s", n, 1_000 + i64::from(n) * 20, "a question"));
     }
     w.write("s", messages);
+    // The summary worker computes the append and is held before applying
+    // it, so the session stays pending from the appended row.
+    let pause = w.writer.sender().pause_derive_for_test();
     w.write_underived("s", prose("s", 10_000, 500_000, "one more question"));
+    pause.wait().unwrap();
     let index = crate::archive::open_read(&w.archive.index_db()).unwrap();
     crate::sql_functions::register(&index).unwrap();
     let (pk, from): (i64, Vec<u8>) = index
         .query_row(
-            "SELECT s.pk, d.from_order FROM session s JOIN summary_due d ON d.session_pk = s.pk
+            "SELECT s.pk, d.from_order FROM session s JOIN summary_pending d ON d.session_pk = s.pk
              WHERE s.id = 'claude-code:s'",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    let run = super::fold::Run { conn: &index };
+    let run = super::ordered::OrderedSummaryDriver { conn: &index };
     let appended = run.session(pk, &super::Key(from.clone())).unwrap();
     assert_eq!(appended.read, 1);
     let whole = run.session(pk, &super::Key::start()).unwrap();
@@ -1041,12 +1029,15 @@ fn a_transcript_read_after_a_commit_shows_the_new_lines() {
         .item_index(&sid("s"))
         .unwrap()
         .unwrap();
+    // Written as part of a chain still being parsed, so the summary worker,
+    // which runs after every commit, leaves it to the read.
+    w.mid_parse = true;
     w.write_underived("s", prose("s", 1, 2_000, "a later question"));
-    let due: i64 = rusqlite::Connection::open(w.archive.index_db())
+    let pending: i64 = rusqlite::Connection::open(w.archive.index_db())
         .unwrap()
-        .query_row("SELECT count(*) FROM summary_due", [], |r| r.get(0))
+        .query_row("SELECT count(*) FROM summary_pending", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(due, 1);
+    assert_eq!(pending, 1);
     let reader = pool.reader().unwrap();
     let after = reader.item_index(&sid("s")).unwrap().unwrap();
     assert_eq!(after.entries.len(), before.entries.len() * 2);
@@ -1127,7 +1118,7 @@ fn a_run_from_the_first_row_keeps_states_flat_in_the_rows() {
             |r| r.get(0),
         )
         .unwrap();
-    let run = super::fold::Run { conn: &index }
+    let run = super::ordered::OrderedSummaryDriver { conn: &index }
         .session(pk, &super::Key::start())
         .unwrap();
     assert!(run.read >= 2_000, "{}", run.read);
@@ -1136,4 +1127,75 @@ fn a_run_from_the_first_row_keeps_states_flat_in_the_rows() {
     // Counters gain digits; nothing is held per row or per commit.
     assert!(late <= early + 64, "a state of {early} bytes became {late}");
     assert_eq!(run.output.links.unwrap().commits().len(), 100);
+}
+
+/// A long session keeps few saved fold states, and no large end state: a
+/// state can grow with the session (here the time of 2,800 distinct
+/// programs), so states are kept at every 512th row only near the end and
+/// at doubling distances before it, and an end state over 64 KB is left for
+/// the next run to recompute from the last kept one.
+#[test]
+fn a_long_session_keeps_few_fold_states_and_no_large_end_state() {
+    let mut w = WriterArchive::new();
+    let mut messages = Vec::new();
+    for n in 0..2_800u32 {
+        messages.extend(bash(
+            "long",
+            n,
+            1_000 + i64::from(n) * 20,
+            &format!("tool{n} run"),
+            true,
+            "1",
+        ));
+    }
+    w.write("long", messages);
+    let states: Vec<(u64, u64)> = w
+        .rows("SELECT rows, length(state) AS bytes FROM summary_resume ORDER BY rows")
+        .iter()
+        .map(|row| {
+            (
+                row["rows"].as_u64().unwrap(),
+                row["bytes"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    let rows = 5_600;
+    let every = super::ordered::EVERY;
+    // The end state is larger than the limit and was not kept.
+    let largest = states.iter().map(|&(_, bytes)| bytes).max().unwrap();
+    assert!(
+        largest > 64 << 10,
+        "the fixture's states are large: {largest}"
+    );
+    let last = states.last().unwrap().0;
+    assert!(last < rows && last.is_multiple_of(every), "{states:?}");
+    // Every 512th state within the last 4,096 rows, powers of two before.
+    for &(kept, _) in &states {
+        assert_eq!(kept % every, 0, "{states:?}");
+        let multiple = kept / every;
+        assert!(
+            kept + 4_096 >= last || multiple.is_power_of_two(),
+            "{states:?}"
+        );
+    }
+    assert!(states.len() <= 12, "{states:?}");
+}
+
+/// A fold resumes from the session's saved state: ten messages appended to
+/// a session of 20,000 rows read those ten rows, counted by the writer's
+/// record, whatever the session's length.
+#[test]
+fn appending_ten_messages_to_a_session_of_20000_rows_folds_ten_rows() {
+    let mut w = WriterArchive::new();
+    let messages = (0..20_000u32)
+        .flat_map(|n| prose("s", n, 1_000 + i64::from(n) * 20, "a question"))
+        .collect();
+    w.write("s", messages);
+    let before = crate::writer::record();
+    let more = (20_000..20_010u32)
+        .flat_map(|n| prose("s", n, 1_000 + i64::from(n) * 20, "one more question"))
+        .collect();
+    w.write("s", more);
+    let after = crate::writer::record();
+    assert_eq!(after.fold_rows - before.fold_rows, 10);
 }

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 1;
 
 parser_modules! {}
 pub const LOCATION: &str =
@@ -96,12 +96,12 @@ struct Transcript {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct State {
-    last: Option<Last>,
+    last: Option<LastMessage>,
     pending: VecDeque<String>,
     assigned: BTreeMap<u64, Assignment>,
 }
 #[derive(Clone, Serialize, Deserialize)]
-struct Last {
+struct LastMessage {
     index: u64,
     id: MessageId,
     parent: Option<MessageId>,
@@ -270,7 +270,7 @@ impl Parser for Transcript {
             }
         };
         if state.last.as_ref().is_none_or(|last| last.index < index) {
-            state.last = Some(Last {
+            state.last = Some(LastMessage {
                 index,
                 id: id.clone(),
                 parent: parent.clone(),
@@ -304,7 +304,6 @@ impl Parser for Transcript {
         });
         RecordOutcome::Used
     }
-    fn flush(&self, _: &mut State, _: &mut Output) {}
 }
 
 fn action(tool: &str) -> ToolAction {

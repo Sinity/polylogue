@@ -14,13 +14,13 @@ pub mod parse;
 pub mod plan;
 pub mod search;
 pub mod selection;
-pub mod stages;
 pub mod time;
+pub mod transform_spans;
 pub mod units;
 
 pub use compile::{
-    Bindings, ColKind, Column, ColumnReference, Definition, Kept, Options, SavedQuery,
-    SavedQueryBody, Shape, compile,
+    Bindings, ColKind, Column, ColumnReference, Definition, Options, SavedQuery, SavedQueryBody,
+    SavedResultSource, Shape, compile,
 };
 pub use parse::parse;
 pub use time::Clock;
@@ -34,16 +34,6 @@ pub enum QueryError {
     Language {
         error: Box<query_language::Error>,
         diagnostic: String,
-    },
-    /// With a caret under the position and, when a simple repair parses,
-    /// a corrected query.
-    #[error("{message} at position {position}\n  {line}\n  {caret}")]
-    Syntax {
-        message: String,
-        position: usize,
-        line: String,
-        caret: String,
-        suggestion: Option<String>,
     },
     #[error("unknown field {field:?} at position {position}{}", hint(.similar))]
     UnknownField {
@@ -63,15 +53,12 @@ pub enum QueryError {
         position: usize,
         message: String,
     },
-    /// The first word is a command, or a near miss of a unit or command.
-    #[error("{message}")]
-    NotAQuery {
-        word: String,
-        message: String,
-        suggestion: Option<String>,
-    },
     #[error("{message}")]
     Invalid { message: String, position: usize },
+    /// A stored execution was bound to declarations that have since changed
+    /// meaning; the query must be run again.
+    #[error("{reason}")]
+    StaleCursor { reason: String },
     /// Valid, but the part it needs is not built yet.
     #[error("{what} is not built yet")]
     NotBuilt { what: String },
@@ -128,19 +115,6 @@ impl QueryError {
                 value,
                 message: within(at, &message),
                 position,
-            },
-            Self::Syntax {
-                message,
-                position: at,
-                line,
-                caret,
-                ..
-            } => Self::Syntax {
-                message: within(at, &message),
-                position,
-                line,
-                caret,
-                suggestion: None,
             },
             // A saved body names only fields the catalog had when it was
             // saved; the caller's position is the one to show.
@@ -200,28 +174,15 @@ impl QueryError {
         }
     }
 
-    pub fn syntax(text: &str, at: usize, message: String, suggestion: Option<String>) -> Self {
-        let at = at.min(text.len());
-        let line = text.to_owned();
-        let caret = format!("{}^", " ".repeat(text[..at].chars().count()));
-        QueryError::Syntax {
-            message,
-            position: at,
-            line,
-            caret,
-            suggestion,
-        }
-    }
-
     /// The stable machine name of the error, as surfaces report it.
     pub fn kind(&self) -> polylogue_model::Code {
         use polylogue_model::Code;
         match self {
             QueryError::Language { error, .. } => error.kind.into(),
-            QueryError::Syntax { .. } | QueryError::Invalid { .. } => Code::InvalidQuery,
+            QueryError::Invalid { .. } => Code::InvalidQuery,
+            QueryError::StaleCursor { .. } => Code::StaleCursor,
             QueryError::UnknownField { .. } => Code::UnknownField,
             QueryError::BadValue { .. } => Code::BadValue,
-            QueryError::NotAQuery { .. } => Code::NotAQuery,
             QueryError::NotBuilt { .. } => Code::NotBuilt,
             QueryError::Unavailable { .. } => Code::NotYetAvailable,
             QueryError::NotFound { .. } => Code::NotFound,
@@ -247,9 +208,7 @@ impl QueryError {
     pub fn suggestion(&self) -> Option<&str> {
         match self {
             QueryError::Language { error, .. } => error.suggestion.as_deref(),
-            QueryError::Syntax { suggestion, .. }
-            | QueryError::UnknownField { suggestion, .. }
-            | QueryError::NotAQuery { suggestion, .. } => suggestion.as_deref(),
+            QueryError::UnknownField { suggestion, .. } => suggestion.as_deref(),
             _ => None,
         }
     }

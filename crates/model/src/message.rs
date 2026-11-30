@@ -198,7 +198,7 @@ pub struct Production {
     /// The subscription's quota state the tool reported with this
     /// response: which windows, how used, when they reset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quota: Option<crate::QuotaReading>,
+    pub quota: Option<crate::QuotaSample>,
 }
 
 impl Production {
@@ -288,33 +288,14 @@ impl Message {
             .map_err(serde::ser::Error::custom)
     }
 
-    pub fn time_accuracy(&self) -> crate::TimeAccuracy {
-        crate::TimeAccuracy {
-            quality: self.at_quality,
-            precision: self.at_precision,
-            until: self.at_until,
-        }
-    }
-
-    pub fn set_time(
-        &mut self,
-        at: Option<Timestamp>,
-        accuracy: crate::TimeAccuracy,
-    ) -> Result<(), crate::TimeAccuracyError> {
-        accuracy.validate(at)?;
-        self.at = at;
-        self.at_quality = accuracy.quality;
-        self.at_precision = accuracy.precision;
-        self.at_until = accuracy.until;
-        Ok(())
-    }
-
     /// Text and thinking text of the message, blocks joined by blank lines.
     pub fn text(&self) -> String {
         let parts: Vec<&str> = self.blocks.iter().filter_map(|b| b.text()).collect();
         parts.join("\n\n")
     }
 }
+
+source_time!(Message, at, at_quality, at_precision, at_until);
 
 /// A user message written by neither the harness nor another model.
 pub fn is_prompt(role: Role, kind: Option<PromptKind>) -> bool {

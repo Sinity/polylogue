@@ -9,7 +9,7 @@
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 1;
 
 parser_modules! {
     mod spans;
@@ -19,7 +19,8 @@ parser_modules! {
 use crate::document::first_byte;
 use crate::document::{Sink, first_key, message_id, session_id};
 use crate::export::{ExportParser, ExportState};
-use crate::parse::{MessageRow, Parse, Step};
+use crate::fields::{ExpectedType as T, Fields, Rule};
+use crate::parse::{MessageRow, Parse, ParseStep};
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
     Block, Event, Json, Message, PromptKind, Role, Session, SessionKind, ToolAction, ToolOutcome,
@@ -52,41 +53,20 @@ pub fn open(_path: &Path) -> Option<Parse> {
 }
 
 #[derive(Default)]
-pub struct OtelGenAi {
+pub(crate) struct OtelGenAi {
     refused_lines: u64,
 }
 
-static SPAN_FIELDS: crate::fields::Fields = crate::fields::Fields::new(
+static SPAN_FIELDS: Fields = Fields::new(
     "span",
     &[
-        (
-            "",
-            crate::fields::Rule::Kept("complete span event as written"),
-        ),
-        (
-            "traceId",
-            crate::fields::Rule::Read(crate::fields::ExpectedType::String),
-        ),
-        (
-            "spanId",
-            crate::fields::Rule::Read(crate::fields::ExpectedType::String),
-        ),
-        (
-            "parentSpanId",
-            crate::fields::Rule::Read(crate::fields::ExpectedType::String),
-        ),
-        (
-            "startTimeUnixNano",
-            crate::fields::Rule::Read(crate::fields::ExpectedType::StringOrNumber),
-        ),
-        (
-            "endTimeUnixNano",
-            crate::fields::Rule::Read(crate::fields::ExpectedType::StringOrNumber),
-        ),
-        (
-            "status.code",
-            crate::fields::Rule::Read(crate::fields::ExpectedType::StringOrNumber),
-        ),
+        ("", Rule::Kept("complete span event as written")),
+        ("traceId", Rule::Read(T::String)),
+        ("spanId", Rule::Read(T::String)),
+        ("parentSpanId", Rule::Read(T::String)),
+        ("startTimeUnixNano", Rule::Read(T::StringOrNumber)),
+        ("endTimeUnixNano", Rule::Read(T::StringOrNumber)),
+        ("status.code", Rule::Read(T::StringOrNumber)),
     ],
 );
 
@@ -157,7 +137,7 @@ impl ExportParser for OtelGenAi {
         self.refused_lines = refused;
         Ok(stats)
     }
-    fn begin(&mut self, length: u64, _: Option<&[u8]>) -> Result<Option<Step>, String> {
+    fn begin(&mut self, length: u64, _: Option<&[u8]>) -> Result<Option<ParseStep>, String> {
         if self.refused_lines == 0 {
             return Ok(None);
         }
@@ -165,7 +145,7 @@ impl ExportParser for OtelGenAi {
         for _ in 0..self.refused_lines {
             records.record("line", &RecordOutcome::unreadable("malformed JSON line"));
         }
-        Ok(Some(Step {
+        Ok(Some(ParseStep {
             output: Default::default(),
             counts: records.finish().map_err(|e| e.to_string())?,
             start: 0,
@@ -289,16 +269,25 @@ fn any_value(v: &Json) -> Json {
 }
 
 /// A messages attribute: a JSON string (the conventions' recommended
-/// form) or an already structured array.
-fn messages_attr(span: &Span, key: &str) -> Vec<Json> {
+/// form) or an already structured array. `None` when the attribute is
+/// present but holds no array of messages.
+fn messages_attr(span: &Span, key: &str) -> Option<Vec<Json>> {
     match span.attrs.get(key) {
+        None | Some(Json::Null) => Some(Vec::new()),
         Some(Json::String(s)) => serde_json::from_str::<Json>(s)
             .ok()
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default(),
-        Some(Json::Array(items)) => items.clone(),
-        _ => Vec::new(),
+            .and_then(|v| v.as_array().cloned()),
+        Some(Json::Array(items)) => Some(items.clone()),
+        Some(_) => None,
     }
+}
+
+/// An event beside the span's own that says what of it could not be read.
+fn span_diagnostic(span: &Span<'_>, sid: &polylogue_model::SessionId, data: Json) -> Event {
+    let mut event = span_event(span, sid);
+    event.kind = "otel_span_diagnostic".into();
+    event.data = data;
+    event
 }
 
 fn model_span(
@@ -307,8 +296,21 @@ fn model_span(
     first_sessions: &mut dyn ExportState,
     sink: &mut Sink<'_>,
 ) -> Result<(), String> {
-    let inputs = messages_attr(span, "gen_ai.input.messages");
-    let outputs = messages_attr(span, "gen_ai.output.messages");
+    let mut messages = |key: &str| {
+        messages_attr(span, key).unwrap_or_else(|| {
+            sink.out.events.push(span_diagnostic(
+                span,
+                sid,
+                serde_json::json!({
+                    "attribute": key,
+                    "reason": "not a JSON array of messages; no messages were read from it",
+                }),
+            ));
+            Vec::new()
+        })
+    };
+    let inputs = messages("gen_ai.input.messages");
+    let outputs = messages("gen_ai.output.messages");
     let model = span
         .attrs
         .get("gen_ai.response.model")
@@ -317,12 +319,14 @@ fn model_span(
         .map(str::to_owned);
     let tokens = |k: &str| span.attrs.get(k).and_then(Json::as_u64);
     let cached = tokens("gen_ai.usage.cache_read.input_tokens");
-    let usage = Usage {
+    // The call's usage goes on the first output message this span stores,
+    // even when outputs before it were empty or stored by another span.
+    let mut usage = Some(Usage {
         input: tokens("gen_ai.usage.input_tokens").and_then(|i| i.checked_sub(cached.unwrap_or(0))),
         cached_input: cached,
         output: tokens("gen_ai.usage.output_tokens"),
         ..Usage::default()
-    };
+    });
     let n = inputs.len();
     // Number equal messages in the supplied history so copies keep their
     // IDs. Outputs belong to this call even when the span did not include
@@ -335,7 +339,20 @@ fn model_span(
             Some("user") => Role::User,
             Some("system") => Role::System,
             Some("tool") => Role::User,
-            _ => Role::Assistant,
+            Some("assistant") => Role::Assistant,
+            _ => {
+                sink.out.events.push(span_diagnostic(
+                    span,
+                    sid,
+                    serde_json::json!({
+                        "attribute": if is_output { "gen_ai.output.messages" } else { "gen_ai.input.messages" },
+                        "position": if is_output { place - n } else { place },
+                        "role": m.get("role"),
+                        "reason": "message without a recognized role; authorship was not assigned",
+                    }),
+                ));
+                continue;
+            }
         };
         let blocks = parts(m);
         if blocks.is_empty() {
@@ -345,7 +362,8 @@ fn model_span(
         let (id, id_kind) = match m.str("id").filter(|s| !s.is_empty()) {
             Some(native) => (message_id(ORIGIN, native), polylogue_model::IdKind::Native),
             None => {
-                let Some(name) = crate::content_ids::content_name(sid, role, &blocks) else {
+                let Some(name) = crate::content_ids::unnumbered_message_id(sid, role, &blocks)
+                else {
                     continue;
                 };
                 let occurrence = occurrences.entry(name.clone()).or_default();
@@ -398,8 +416,8 @@ fn model_span(
                     PromptKind::Prose
                 }),
                 blocks,
-                usage: if is_output && place == n {
-                    usage.clone()
+                usage: if is_output {
+                    usage.take().unwrap_or_default()
                 } else {
                     Usage::default()
                 },

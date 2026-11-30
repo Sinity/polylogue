@@ -125,7 +125,7 @@ fn stored_ai_studio_chunks_survive_source_deletion_and_index_rebuild() {
     fs::write(&path, &bytes).unwrap();
     {
         let (mut e, _lock) = engine(&w, 8);
-        let captured = Captured::stream(&e.archive, fs::File::open(&path).unwrap()).unwrap();
+        let captured = StagedImport::stream(&e.archive, fs::File::open(&path).unwrap()).unwrap();
         let origin = polylogue_sources::origin::by_name("ai-studio").unwrap();
         // Stop once the import is stored. The first parse must use stored bytes.
         e.import_plan(&path, origin, captured, None, &mut ImportReport::default())
@@ -173,7 +173,7 @@ fn stored_ai_studio_chunks_survive_source_deletion_and_index_rebuild() {
             w.count("SELECT SUM(used+skipped+unreadable) AS n FROM parse_state"),
             4
         );
-        assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.extent"), 1);
+        assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.extent"), 1);
         let source_rows = r
             .query(
                 "SELECT source_start,source_start+source_length AS source_end FROM message_parse WHERE source_start>0 \
@@ -244,8 +244,8 @@ fn watched_ai_studio_prompt_revisions_are_stored_before_chunk_parsing() {
             .unwrap();
         assert_eq!(settings[0].range, Some((0, bytes.len() as u64)));
     }
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.revision"), 2);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.extent"), 2);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.revision"), 2);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.extent"), 2);
     assert_eq!(e.run_pass().unwrap().bytes_read, 0);
     drop(e);
     drop(_lock);
@@ -273,7 +273,15 @@ fn an_appended_ai_studio_suffix_reuses_the_stored_prefix_without_duplicate_bytes
         Some(FileFacts::of(&fs::metadata(&path).unwrap()))
     );
     assert_eq!(e.inputs[&path].chain, Some(old_chain));
-    assert_eq!(e.inputs[&path].parsed_upto, 0);
+    assert_eq!(
+        e.reads
+            .reader()
+            .unwrap()
+            .chain_state(&input, old_chain)
+            .unwrap()
+            .parsed_to(),
+        0
+    );
     use std::io::Write;
     fs::OpenOptions::new()
         .append(true)
@@ -290,7 +298,7 @@ fn an_appended_ai_studio_suffix_reuses_the_stored_prefix_without_duplicate_bytes
     assert_eq!(kept(&e, &input, chain, length), full);
     assert_eq!(texts(&w, "ai-studio:incomplete"), ["now complete"]);
     assert_eq!(
-        w.count("SELECT SUM(length) AS n FROM a.extent"),
+        w.count("SELECT SUM(length) AS n FROM inputs.extent"),
         full.len() as i64
     );
     assert_eq!(
@@ -352,10 +360,10 @@ fn checked_export_append_stores_only_the_delta() {
     assert_eq!(kept(&e, &input, chain, length), full);
     assert_eq!(texts(&w, "ai-studio:append-check"), [text]);
     assert_eq!(
-        w.count("SELECT sum(length) AS n FROM a.extent"),
+        w.count("SELECT sum(length) AS n FROM inputs.extent"),
         full.len() as i64
     );
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.extent"), 2);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.extent"), 2);
 }
 
 #[test]
@@ -403,7 +411,7 @@ fn early_rewrite_with_an_unchanged_tail_keeps_both_export_chains() {
         [format!("new {}", "x".repeat(8192))]
     );
     assert_eq!(
-        w.count("SELECT sum(length) AS n FROM a.extent"),
+        w.count("SELECT sum(length) AS n FROM inputs.extent"),
         (incomplete.len() + current.len()) as i64
     );
 }
@@ -455,7 +463,7 @@ fn missing_stored_export_prefix_captures_a_full_rewrite() {
         .unwrap();
     assert_eq!(texts(&w, "ai-studio:missing"), ["complete"]);
     assert_eq!(
-        w.count("SELECT sum(length) AS n FROM a.extent"),
+        w.count("SELECT sum(length) AS n FROM inputs.extent"),
         (incomplete.len() + full.len()) as i64
     );
 }
@@ -560,7 +568,7 @@ fn drive_and_takeout_copy_give_one_session() {
             assert_eq!(
                 w.count("SELECT COUNT(DISTINCT input_pk) AS n FROM message_parse"),
                 2,
-                "both copies are readings of the one session"
+                "both copies are parses of the one session"
             );
             // The copy's settings are the session's settings, read twice.
             assert_eq!(
@@ -571,7 +579,7 @@ fn drive_and_takeout_copy_give_one_session() {
             assert_eq!(
                 w.count(
                     "SELECT COUNT(DISTINCT s.input_pk) AS n FROM event_parse s
-                     JOIN session_stated x ON x.stated_id=s.session_id JOIN session xs ON xs.pk=x.session_pk
+                     JOIN session_name x ON x.stated_id=s.session_id JOIN session xs ON xs.pk=x.session_pk
                      WHERE s.kind='run_settings' AND xs.id='ai-studio:drive-id'"
                 ),
                 2,
@@ -594,14 +602,14 @@ fn ai_studio_rows(w: &ClaudeHome) -> serde_json::Value {
         "sessions": rows("SELECT id FROM session WHERE origin='ai-studio' ORDER BY id"),
         "messages": rows(
             "SELECT s.id AS session, m.id AS message,
-                    (SELECT COUNT(*) FROM assembled_message_parse v WHERE v.message_pk=m.pk) AS readings
+                    (SELECT COUNT(*) FROM composed_message_parse v WHERE v.message_pk=m.pk) AS parses
              FROM message m JOIN session s ON s.pk=m.session_pk ORDER BY s.id, m.id"
         ),
         "events": rows(
             "SELECT s.id AS session, e.kind, e.id,
-                    (SELECT COUNT(*) FROM event_parse x JOIN session_stated st ON st.stated_id=x.session_id
+                    (SELECT COUNT(*) FROM event_parse x JOIN session_name st ON st.stated_id=x.session_id
                      WHERE st.session_pk=e.session_pk AND x.kind=e.kind AND x.hash=(SELECT y.hash FROM event_parse y
-                     WHERE y.event_id=e.id AND y.input_pk=e.input_pk AND y.chain=e.source_chain)) AS readings
+                     WHERE y.event_id=e.id AND y.input_pk=e.input_pk AND y.chain=e.source_chain)) AS parses
              FROM event e JOIN session s ON s.pk=e.session_pk ORDER BY s.id, e.kind, e.id"
         ),
         "calls": rows(

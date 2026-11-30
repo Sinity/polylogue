@@ -3,9 +3,20 @@
 use crate::*;
 use polylogue_model::Json;
 use polylogue_sources::origin::LocalReferences;
-use polylogue_store::index::rebuild::LocalFileScan;
 use std::io::{BufRead, Seek, Write};
 use std::os::unix::fs::OpenOptionsExt;
+
+/// What a scan of a transcript's local references recorded: nothing, or
+/// the manifest stored under `hash`, with whether some paths were not
+/// collected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalFileScan {
+    Empty,
+    Manifest {
+        hash: polylogue_model::BlobHash,
+        retry: bool,
+    },
+}
 
 /// Whether a record refers to a local file by a relative path.
 fn has_relative_reference(references: LocalReferences, value: &Json) -> bool {
@@ -65,7 +76,6 @@ impl Engine {
         &mut self,
         plan: &crate::plan::Plan,
         pass: &mut Pass,
-        saved: Option<LocalFileScan>,
     ) -> Result<Option<LocalFileScan>, EngineError> {
         // A loop without sources reads no file outside the archive, a
         // referenced image included.
@@ -78,35 +88,12 @@ impl Engine {
         let Change::Reparse { chain } = plan.change else {
             return Ok(None);
         };
-        if let Some(saved) = saved {
-            match saved {
-                LocalFileScan::Empty => return Ok(Some(saved)),
-                LocalFileScan::Manifest { hash, retry } => {
-                    let id = hash.to_string();
-                    let progress = self.reads.reader()?.latest_chain(&id)?;
-                    if let Some(progress) = progress {
-                        if retry {
-                            let chain = self.reads.reader()?.stored_chain(
-                                &id,
-                                progress.chain,
-                                progress.stored,
-                            )?;
-                            let input =
-                                std::io::BufReader::new(chain.reader(Arc::clone(&self.blobs)));
-                            self.retry_local_files(input, &plan.input.id, pass)?;
-                        }
-                        return Ok(Some(saved));
-                    }
-                    // A restored archive may end before the observation manifest.
-                }
-            }
-        }
         let stored = self
             .reads
             .reader()
             .and_then(|reader| reader.stored_chain(&plan.input.id, chain, plan.size))?;
-        // Only the records this reading parses are looked at: an append's
-        // records, or every record when the reading starts again.
+        // Only the records this parse parses are looked at: an append's
+        // records, or every record when the parse starts again.
         let start = plan.parse_pos.min(plan.size);
         let blobs = Arc::clone(&self.blobs);
         let mut before = || directory_before(references, &stored, &blobs, start);
@@ -214,46 +201,6 @@ impl Engine {
         }
     }
 
-    /// Collected bytes already belong to the archive. Retry paths whose bytes
-    /// were missing without opening the original transcript or collected files.
-    fn retry_local_files(
-        &mut self,
-        input: impl BufRead,
-        transcript: &str,
-        pass: &mut Pass,
-    ) -> Result<(), EngineError> {
-        let mut updates = tempfile::tempfile_in(self.archive.staging_dir())?;
-        let mut changed = false;
-        let mut retry = false;
-        for line in input.lines() {
-            let line = line?;
-            let mut record: Json = serde_json::from_str(&line).map_err(std::io::Error::from)?;
-            if matches!(record["status"].as_str(), Some("missing" | "unreadable")) {
-                let path = record["path"]
-                    .as_str()
-                    .ok_or_else(|| {
-                        EngineError::internal(
-                            "local reference manifest is missing its recorded path",
-                        )
-                    })?
-                    .to_owned();
-                let old = record.clone();
-                if let Some(object) = record.as_object_mut() {
-                    object.remove("reason");
-                }
-                self.observe_local_file(Path::new(&path), &mut record, pass);
-                changed |= record != old;
-                retry |= record["status"] != "collected";
-            }
-            serde_json::to_writer(&mut updates, &record).map_err(std::io::Error::from)?;
-            updates.write_all(b"\n")?;
-        }
-        if changed {
-            self.store_reference_manifest(updates, transcript, retry)?;
-        }
-        Ok(())
-    }
-
     fn store_reference_manifest(
         &mut self,
         mut manifest: std::fs::File,
@@ -314,7 +261,7 @@ impl Engine {
         let context = self.source_read_context(
             path,
             origin.name,
-            polylogue_store::capture_read::ReadRoute::NativeCapture,
+            polylogue_store::source_read::ReadRoute::NativeCapture,
         );
         // A FIFO can block during open, before metadata can reject it. Check
         // the opened descriptor so replacing the path cannot bypass the check.
@@ -352,7 +299,7 @@ impl Engine {
         let exists = self.reads.reader()?.latest_chain(&id)?.is_some();
         let observation = self.observation(path, Some(facts));
         let source_read = context.finish(
-            polylogue_store::capture_read::RawRange {
+            polylogue_store::source_read::RawRange {
                 start: 0,
                 end: prepared.len(),
             },

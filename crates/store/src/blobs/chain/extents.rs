@@ -1,6 +1,6 @@
 use super::*;
 use crate::read::limit::ReadLimit;
-use crate::row::{Rows as _, Statement, row};
+use crate::row::{Rows as _, row};
 use polylogue_model::LockExt;
 use rusqlite::{OpenFlags, params};
 use std::ops::ControlFlow;
@@ -39,36 +39,6 @@ pub(super) struct Extent {
     pub storage: hashed_blobs::Extent,
 }
 
-macro_rules! select_extents {
-    (at $prefix:literal) => {
-        select_extents!(
-            $prefix,
-            "e.offset<=?3 ORDER BY e.offset DESC LIMIT 1",
-            "b.storage"
-        )
-    };
-    (range $prefix:literal) => {
-        select_extents!(
-            $prefix,
-            "e.offset<?3 AND e.offset+e.length>?4 ORDER BY e.offset",
-            "NULL AS storage"
-        )
-    };
-    ($prefix:literal, $condition:literal, $storage:literal) => {
-        concat!(
-            "SELECT e.offset,e.length,e.blob,e.blob_offset,b.size,",
-            $storage,
-            " FROM ",
-            $prefix,
-            "extent e JOIN ",
-            $prefix,
-            "blob b ON b.hash=e.blob
-             WHERE e.input=?1 AND e.chain=?2 AND ",
-            $condition,
-        )
-    };
-}
-
 row! {
     struct ExtentRow {
         offset: u64,
@@ -79,15 +49,21 @@ row! {
         storage: Option<Vec<u8>>,
     }
     statements {
-        const AT = select_extents!(at "");
-        const SOURCE_AT = select_extents!(at "source_");
-        const RANGE = select_extents!(range "");
-        const SOURCE_RANGE = select_extents!(range "source_");
+        const AT = "SELECT e.chain_offset AS offset,e.length,e.blob,e.blob_offset,b.length AS size,
+                b.location AS storage
+            FROM inputs.extent e JOIN inputs.blob b ON b.hash=e.blob
+            WHERE e.input=?1 AND e.chain=?2 AND e.chain_offset<=?3
+            ORDER BY e.chain_offset DESC LIMIT 1";
+        const RANGE = "SELECT e.chain_offset AS offset,e.length,e.blob,e.blob_offset,b.length AS size,
+                NULL AS storage
+            FROM inputs.extent e JOIN inputs.blob b ON b.hash=e.blob
+            WHERE e.input=?1 AND e.chain=?2 AND e.chain_offset<?3 AND e.chain_offset+e.length>?4
+            ORDER BY e.chain_offset";
     }
 }
 
 /// What one pass over the extents covering a range found.
-struct Checked {
+struct ExtentCheck {
     rows: blake3::Hash,
     single: Option<BlobHash>,
 }
@@ -103,15 +79,14 @@ impl ExtentList {
     /// nor its snapshot.
     pub fn capture(
         conn: &Connection,
-        prefix: &str,
         source: &ChainSource,
         input: &str,
         chain: i64,
         range: Range<u64>,
     ) -> Result<(Self, Option<BlobHash>)> {
-        let _timing = crate::timing::start_stage(crate::timing::Stage::BlobCatalog);
+        let _timing = crate::timing::start_stage(crate::timing::PassStage::BlobCatalog);
         let Range { start, end: length } = range;
-        let checked = check(conn, prefix, input, chain, start, length)?;
+        let checked = check(conn, input, chain, start, length)?;
         Ok((
             Self {
                 conn: Mutex::new(None),
@@ -142,7 +117,7 @@ impl ExtentList {
 
     /// The extent holding byte `at`.
     pub fn select(&self, at: u64) -> Result<Extent> {
-        let _timing = crate::timing::start_stage(crate::timing::Stage::BlobCatalog);
+        let _timing = crate::timing::start_stage(crate::timing::PassStage::BlobCatalog);
         let mut conn = self
             .conn
             .lock()
@@ -151,18 +126,8 @@ impl ExtentList {
             *conn = Some(self.reopen()?);
         }
         let conn = conn.as_ref().expect("opened above");
-        let table_prefix = self.source.table_prefix;
-        let prefixed;
-        let statement = match table_prefix {
-            "" => &ExtentRow::AT,
-            "source_" => &ExtentRow::SOURCE_AT,
-            prefix => {
-                prefixed = Statement::built(format!(select_extents!(at "{0}"), prefix));
-                &prefixed
-            }
-        };
         let row = conn
-            .maybe(statement, params![self.input, self.chain, at as i64])?
+            .maybe(&ExtentRow::AT, params![self.input, self.chain, at as i64])?
             .ok_or_else(|| crate::StoreError::stored_data("stored extent missing"))?;
         let extent = Extent {
             offset: row.offset,
@@ -189,14 +154,7 @@ impl ExtentList {
     fn reopen(&self) -> Result<Connection> {
         let conn = open(&self.source)?;
         conn.execute_batch("BEGIN")?;
-        let checked = check(
-            &conn,
-            self.source.table_prefix,
-            &self.input,
-            self.chain,
-            self.start,
-            self.length,
-        )?;
+        let checked = check(&conn, &self.input, self.chain, self.start, self.length)?;
         if checked.rows != self.loaded {
             return Err(crate::StoreError::internal(
                 "stored extents changed since the chain was loaded",
@@ -206,16 +164,22 @@ impl ExtentList {
     }
 }
 
-/// A read-only handle on the extents' database, under the reading request's
-/// limit when there is one.
+/// A read-only handle with `inputs.db` attached as `inputs`, under the
+/// reading request's limit when there is one.
 pub(super) fn open(source: &ChainSource) -> Result<Connection> {
     let conn = Connection::open_with_flags(
-        &source.path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ":memory:",
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    conn.execute(
+        "ATTACH DATABASE ?1 AS inputs",
+        [format!("file:{}?mode=ro", source.path.display())],
     )?;
     conn.busy_timeout(std::time::Duration::from_secs(30))?;
     conn.execute_batch(&format!(
-        "PRAGMA cache_size=-{CHAIN_CACHE_KIB}; PRAGMA mmap_size=0"
+        "PRAGMA inputs.cache_size=-{CHAIN_CACHE_KIB}; PRAGMA mmap_size=0"
     ))?;
     ReadLimit::observe_current(&conn)?;
     Ok(conn)
@@ -224,21 +188,12 @@ pub(super) fn open(source: &ChainSource) -> Result<Connection> {
 /// Checks the extents covering `start..length` and hashes their rows.
 fn check(
     conn: &Connection,
-    table_prefix: &str,
     input: &str,
     chain: i64,
     start: u64,
     length: u64,
-) -> Result<Checked> {
-    let prefixed;
-    let statement = match table_prefix {
-        "" => &ExtentRow::RANGE,
-        "source_" => &ExtentRow::SOURCE_RANGE,
-        prefix => {
-            prefixed = Statement::built(format!(select_extents!(range "{0}"), prefix));
-            &prefixed
-        }
-    };
+) -> Result<ExtentCheck> {
+    let statement = &ExtentRow::RANGE;
     let mut digest = blake3::Hasher::new();
     let mut single = None;
     let mut count = 0u64;
@@ -275,7 +230,7 @@ fn check(
             Ok(ControlFlow::Continue(()))
         },
     )?;
-    Ok(Checked {
+    Ok(ExtentCheck {
         rows: digest.finalize(),
         single,
     })

@@ -1,80 +1,45 @@
 use super::*;
 
-/// While an index is built and none can be read, status answers from the
-/// build: its header and steps, no archive figures, and no error fields
-/// holding the build's words (docs/operations.md#status).
-#[test]
-fn a_build_that_serves_no_index_is_what_status_answers_from() {
-    use crate::protocol::status::AnswersFrom;
-    let daemon = crate::test_daemon::start("synthetic source");
-    let header = polylogue_store::archive::index_build::IndexBuild {
-        reason: polylogue_store::index::file::RebuildReason::NoIndex,
-        chains: 3,
-        chains_read: 1,
-        bytes: 900,
-        bytes_read: 100,
-    };
-    let steps: polylogue_store::archive::build_progress::BuildProgress =
-        serde_json::from_value(serde_json::json!({"to_come": ["installing"]})).unwrap();
-    for vectors in [None, Some(Err(header.to_string()))] {
-        let requested = vectors.is_some();
-        let answer = unread(
-            &daemon.daemon,
-            AnswersFrom::Build,
-            Some((header.clone(), steps.clone())),
+/// The reply without a snapshot, as `answer` composes it while none is read.
+fn unread(
+    d: &Daemon,
+    figures_from: crate::protocol::status::FiguresFrom,
+    vectors: Option<Result<polylogue_store::vectors::VectorStatus, String>>,
+    whole_log: bool,
+    details: bool,
+    changes: u64,
+) -> command_surface::Answer<crate::protocol::status::Answer> {
+    compose(
+        d,
+        figures_from,
+        None,
+        StatusParts {
             vectors,
-            false,
-            false,
-            0,
-        );
-        assert_eq!(answer.exit_code(), 5);
-        let command_surface::Outcome::Degraded { value, missing } = &answer.outcome else {
-            panic!("{answer:?}");
-        };
-        assert_eq!(missing, &["the index is being built"]);
-        assert_eq!(value.answers_from, AnswersFrom::Build);
-        assert_eq!(
-            (&value.index_build, &value.build_progress),
-            (&Some(header.clone()), &Some(steps.clone()))
-        );
-        assert_eq!(
-            (
-                value.store.is_none(),
-                value.totals_error.as_deref(),
-                value.notices.is_none(),
-                value.running.is_none(),
-                value.quota.is_empty(),
-            ),
-            (true, None, true, true, true)
-        );
-        assert!(value.vectors.is_none() && value.verification.is_none());
-        assert_eq!(
-            value.vectors_error,
-            requested.then(|| header.to_string()),
-            "a refused vector read names the build"
-        );
-    }
+            whole_log,
+            details,
+            changes,
+        },
+    )
 }
 
 /// Before a snapshot is read, status says since when: the daemon's start,
 /// or a built index's install; once read, it answers from the snapshot with
-/// the time it was read. Whether the scope index is loaded is `warm`'s
+/// the time it was read. Whether the map of sessions by directory is loaded is `cache`'s
 /// (docs/operations.md#status).
 #[test]
 fn status_says_what_it_answers_from() {
-    use crate::protocol::status::{AnswersFrom, NotReadSince};
+    use crate::protocol::status::{FiguresFrom, NotReadSince};
     let daemon = crate::test_daemon::start("synthetic source");
     let d = &daemon.daemon;
     assert!(matches!(
         StatusSnapshot::default().latest(),
-        Latest::NotRead(NotReadSince::Start)
+        LatestSnapshot::NotRead(NotReadSince::Start)
     ));
     let started = unread(
         d,
-        AnswersFrom::NotReadYet {
+        FiguresFrom::NotReadYet {
             since: NotReadSince::Start,
         },
-        None,
         None,
         false,
         false,
@@ -101,8 +66,8 @@ fn status_says_what_it_answers_from() {
         panic!("{installed:?}");
     };
     assert_eq!(
-        value.answers_from,
-        AnswersFrom::NotReadYet {
+        value.figures_from,
+        FiguresFrom::NotReadYet {
             since: NotReadSince::Install
         }
     );
@@ -110,14 +75,14 @@ fn status_says_what_it_answers_from() {
         missing,
         &["figures not read yet since the new index was installed"]
     );
-    assert!(value.warm.scope_index_loaded);
+    assert!(value.cache.sessions_by_directory_loaded);
 
     let before = polylogue_model::Timestamp::from(d.clock.now());
     d.status_snapshot.refresh(d, &d.reads.reader().unwrap(), 0);
     let read = answer(d, None, false, false);
     let value = read.value().unwrap();
-    let AnswersFrom::Snapshot { read_at } = value.answers_from else {
-        panic!("{:?}", value.answers_from);
+    let FiguresFrom::Snapshot { read_at } = value.figures_from else {
+        panic!("{:?}", value.figures_from);
     };
     assert!(read_at >= before, "{read_at:?} {before:?}");
     assert_eq!(value.store.as_ref().map(|store| store.messages), Some(1));
@@ -140,6 +105,10 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
     use serde_json::json;
 
     let daemon = crate::test_daemon::start("synthetic source");
+    // The summary worker commits on its own after the pass. A commit after
+    // the waits below start would refresh the snapshot and answer the deep
+    // wait before the index changes, so it is settled first.
+    daemon.wait_for(|status| status["store"]["summaries_pending"] == 0);
     let d = &daemon.daemon;
     let mut old = Snapshot::read(d, &d.reads.reader().unwrap(), 0);
     old.store.as_mut().unwrap().messages = 42;
@@ -161,32 +130,32 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
         status_is_waiting(&plain);
         status_is_waiting(&deep);
 
-        d.archive.advance_generation_for_test().unwrap();
+        d.archive.advance_index_instance_for_test().unwrap();
         assert!(matches!(
             old.scope.check(),
             Err(polylogue_store::StoreError::ScopeChanged)
         ));
         // The previous snapshot can still be in memory when the index changes.
-        *d.status_snapshot.latest.locked() = Latest::Read(old);
+        *d.status_snapshot.latest.locked() = LatestSnapshot::Read(old);
         d.status.changed();
 
         let reply = Call::new("status", json!({})).answer(d);
         let (value, _) = crate::test_answers::degraded(reply);
         assert_eq!(
-            value["answers_from"],
+            value["figures_from"],
             json!({"kind":"not_read_yet", "since":"install"})
         );
         assert!(value["store"].is_null(), "{value}");
         assert_eq!(value["caught_up"], false);
 
         let reader = d.reads.reader().unwrap();
-        let commits = d.writes.as_ref().unwrap().commits_made();
+        let commits = d.writes.commits_made();
         d.status_snapshot.refresh(d, &reader, commits);
         let (value, vector_reply) = (
             crate::test_answers::ok(waiting.join().unwrap()),
             reading_vectors.join().unwrap(),
         );
-        assert_eq!(value["answers_from"]["kind"], "snapshot");
+        assert_eq!(value["figures_from"]["kind"], "snapshot");
         assert_eq!(value["store"]["messages"], 1, "{value}");
         assert_eq!(value["caught_up"], true);
         assert_eq!(
@@ -280,8 +249,14 @@ fn status_carries_the_recent_log_and_log_returns_every_kept_record() {
             .unwrap()
             .recent_log
     };
+    // By default the warnings and errors only; progress lines are stages.
     let recent = status(serde_json::json!({}));
-    assert_eq!(recent.len(), crate::protocol::status::RECENT_LOG);
+    assert!(
+        recent
+            .iter()
+            .all(|record| record.priority != polylogue_store::log::Priority::Info),
+        "{recent:?}"
+    );
     let last = recent.last().unwrap();
     assert_eq!(
         (last.priority, last.text.as_str()),
@@ -290,6 +265,8 @@ fn status_carries_the_recent_log_and_log_returns_every_kept_record() {
             "synthetic degraded reading"
         )
     );
+    let detailed = status(serde_json::json!({"details": true}));
+    assert_eq!(detailed.len(), crate::protocol::status::RECENT_LOG);
     let whole = status(serde_json::json!({"log": true}));
     assert!(whole.len() > crate::protocol::status::RECENT_LOG);
     let progress: Vec<&str> = whole
@@ -344,7 +321,7 @@ fn status_answers_within_its_default_deadline_while_a_pass_ingests_a_large_corpu
         std::fs::write(project.join(format!("{session}.jsonl")), text).unwrap();
     }
     let total = 1 + (SESSIONS * TURNS * 2) as u64;
-    let socket = daemon.daemon.archive.socket();
+    let socket = daemon.daemon.address().socket;
     let status = || {
         let request = crate::client::request(
             "status",
@@ -390,7 +367,7 @@ fn status_answers_within_its_default_deadline_while_a_pass_ingests_a_large_corpu
                     let reader = d
                         .reads
                         .checkout(
-                            polylogue_store::Lane::Interactive,
+                            polylogue_store::ConnectionClass::Interactive,
                             &polylogue_store::read::limit::ReadLimit::without_deadline(
                                 Default::default(),
                             ),
@@ -447,7 +424,7 @@ fn status_answers_while_every_reader_is_held() {
                     polylogue_store::read::limit::ReadLimit::without_deadline(Default::default());
                 let _reader = daemon
                     .reads
-                    .checkout(polylogue_store::Lane::Interactive, &limit)
+                    .checkout(polylogue_store::ConnectionClass::Interactive, &limit)
                     .unwrap();
                 taken.send(()).unwrap();
                 let _ = released.recv();
@@ -464,7 +441,7 @@ fn status_answers_while_every_reader_is_held() {
         serde_json::json!({}),
         polylogue_store::user_writes::new_request_id(),
     );
-    let answer = crate::client::call(&daemon.daemon.archive.socket(), &request).unwrap();
+    let answer = crate::client::call(&daemon.daemon.address().socket, &request).unwrap();
     drop(releases);
     let status = answer
         .value()
@@ -552,7 +529,7 @@ fn lasting_worker_failure_is_a_status_problem() {
         let thread = std::thread::Builder::new()
             .name("status failure test".into())
             .spawn(move || {
-                polylogue_store::follow::follow(
+                polylogue_store::activity::follow::follow(
                     "status failure test",
                     Some(&subscription),
                     &stopped,
@@ -580,10 +557,9 @@ fn lasting_worker_failure_is_a_status_problem() {
             answer(&daemon.daemon, None, false, false),
             unread(
                 &daemon.daemon,
-                crate::protocol::status::AnswersFrom::NotReadYet {
+                crate::protocol::status::FiguresFrom::NotReadYet {
                     since: crate::protocol::status::NotReadSince::Start,
                 },
-                None,
                 None,
                 false,
                 false,
@@ -615,26 +591,28 @@ fn lasting_worker_failure_is_a_status_problem() {
 
 #[test]
 fn status_summarizes_twenty_roots_and_details_are_explicit() {
-    use polylogue_model::capture::{Accessibility, Classification, Coverage, Entry, RootCoverage};
-    let morrow = polylogue_testkit::Morrow::build(polylogue_testkit::Set::Main);
+    use polylogue_model::capture::{
+        Accessibility, Classification, FileWalk, PatternFileCount, RootFileCounts,
+    };
+    let morrow = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
     let mut store = morrow
         .reads()
         .reader()
         .unwrap()
-        .status(&polylogue_engine::reading_contracts())
+        .status(&polylogue_engine::parser_contracts())
         .unwrap();
     store.unused = vec![("synthetic:field".into(), 2)];
     store.unused_fields = 1;
-    store.capture_coverage = vec![Coverage {
+    store.file_walks = vec![FileWalk {
         version: 1,
         machine: "synthetic-host".into(),
         observed_at: polylogue_model::Timestamp::from_unix_ms(1_700_000_000_000).unwrap(),
         roots: (0..20)
-            .map(|n| RootCoverage {
+            .map(|n| RootFileCounts {
                 path_bytes: format!("/home/op/root-{n}").into_bytes(),
                 status: Accessibility::Accessible,
                 entries: (0..100)
-                    .map(|p| Entry {
+                    .map(|p| PatternFileCount {
                         class: Classification::Collected,
                         pattern: format!("pattern-{p}/**"),
                         reason: None,
@@ -651,7 +629,7 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
     let d = &daemon.daemon;
     let mut snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), 0);
     snapshot.store = Ok(store);
-    *d.status_snapshot.latest.locked() = Latest::Read(std::sync::Arc::new(snapshot));
+    *d.status_snapshot.latest.locked() = LatestSnapshot::Read(std::sync::Arc::new(snapshot));
     d.status.update(|status| {
         status.last_pass.archive_write = polylogue_store::ArchiveWriteWork {
             blobs_prepared: 1,
@@ -666,10 +644,23 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
         crate::test_daemon::Call::new("status", serde_json::json!({"details":details})).answer(d)
     };
     let mcp = crate::mcp::tests::call(&d.archive, "status", serde_json::Map::new()).unwrap();
+    // On failure, the size of each part says what to shorten.
+    let parts = || -> String {
+        let value: serde_json::Value = serde_json::from_str(&mcp).unwrap_or_default();
+        let mut sizes: Vec<(usize, String)> = value
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(key, part)| (part.to_string().len(), key.clone()))
+            .collect();
+        sizes.sort_unstable_by(|a, b| b.cmp(a));
+        format!("{sizes:?}")
+    };
     assert!(
         mcp.chars().count() < 8000,
-        "{} MCP text characters",
-        mcp.chars().count()
+        "{} MCP text characters: {}",
+        mcp.chars().count(),
+        parts()
     );
     let default = request(false);
     let text = serde_json::to_string(&default).unwrap();
@@ -681,11 +672,11 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
     let value = default.value().unwrap();
     assert!(value["last_pass"].get("archive_write").is_none());
     assert_eq!(
-        value["store"]["capture_coverage"][0]["roots"][19]["path"],
+        value["store"]["file_walks"][0]["roots"][19]["path"],
         "/home/op/root-19"
     );
     assert_eq!(
-        value["store"]["capture_coverage"][0]["roots"][0]["collected"],
+        value["store"]["file_walks"][0]["roots"][0]["collected"],
         100
     );
     let details = request(true);
@@ -695,7 +686,7 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
         512
     );
     assert_eq!(
-        value["store"]["capture_coverage"][0]["roots"][19]["entries"][99]["pattern"],
+        value["store"]["file_walks"][0]["roots"][19]["entries"][99]["pattern"],
         "pattern-99/**"
     );
     assert_eq!(
@@ -710,14 +701,14 @@ fn status_names_update_errors_and_failed_snapshot_parts() {
     let d = &daemon.daemon;
     let mut snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), 0);
     snapshot.notices = Err("synthetic notices read failed".into());
-    snapshot.store.as_mut().unwrap().capture_coverage =
+    snapshot.store.as_mut().unwrap().file_walks =
         [d.config.identity.machine.clone(), "other-machine".into()]
             .into_iter()
-            .map(|machine| polylogue_model::capture::Coverage {
+            .map(|machine| polylogue_model::capture::FileWalk {
                 version: 1,
                 machine,
                 observed_at: polylogue_model::Timestamp::from(d.clock.now()),
-                roots: vec![polylogue_model::capture::RootCoverage {
+                roots: vec![polylogue_model::capture::RootFileCounts {
                     path_bytes: b"/home/op/root".to_vec(),
                     status: polylogue_model::capture::Accessibility::Unavailable,
                     entries: Vec::new(),
@@ -725,7 +716,7 @@ fn status_names_update_errors_and_failed_snapshot_parts() {
                 }],
             })
             .collect();
-    *d.status_snapshot.latest.locked() = Latest::Read(std::sync::Arc::new(snapshot));
+    *d.status_snapshot.latest.locked() = LatestSnapshot::Read(std::sync::Arc::new(snapshot));
     d.status.update(|s| {
         s.last_pass.errors = vec![polylogue_model::Failure::stated(
             "source root /home/op/root",
@@ -746,7 +737,7 @@ fn status_names_update_errors_and_failed_snapshot_parts() {
             "notices: synthetic notices read failed"
         ]
     );
-    let roots = value.store.unwrap().capture_coverage;
+    let roots = value.store.unwrap().file_walks;
     assert_eq!(
         roots[0].roots[0].error.as_deref(),
         Some("source root /home/op/root: permission denied")
@@ -789,9 +780,7 @@ fn status_keeps_a_root_error_until_a_scan_finds_the_root_readable() {
             "{words}"
         );
         let value = result.value().unwrap();
-        let roots = value["store"]["capture_coverage"][0]["roots"]
-            .as_array()
-            .unwrap();
+        let roots = value["store"]["file_walks"][0]["roots"].as_array().unwrap();
         let observed = roots
             .iter()
             .find(|item| item["path"].as_str() == root.to_str())

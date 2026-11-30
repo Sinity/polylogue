@@ -1,12 +1,12 @@
 # Polylogue
 
-Polylogue is a local archive and workbench for AI work. It captures every
+Polylogue is a local archive and web UI for AI work. It captures every
 session you have with AI tools (Claude Code, Codex, Gemini CLI and other coding
 agents through their own files and hooks; ChatGPT, claude.ai, AI Studio and
 other web chats through their exports and a browser extension), keeps the
 original bytes, parses them into one model of sessions and their lineage, and
 lets you and your agents search, read, measure and annotate that history from
-the command line, over MCP or in a web workbench. Agents are first-class users:
+the command line, over MCP or in a web web UI. Agents are first-class users:
 they get the same powers as you, and every session can start with a brief
 drawn from the archive.
 
@@ -49,7 +49,7 @@ claude.ai data export) are brought in with `polylogue import`.
 ## A tour on the Morrow archive
 
 Morrow is a synthetic week of work on a fictional Rust library, in Claude Code,
-Codex, ChatGPT and claude.ai, shipped with Polylogue for examples and tests
+Codex, ChatGPT and claude.ai, built-in with Polylogue for examples and tests
 ([`examples/morrow/`](examples/morrow/)). `demo` builds a separate archive
 from it in a new directory and prints a ten-step walkthrough of it
 (also written to `transcript.md` there):

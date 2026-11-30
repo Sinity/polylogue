@@ -1,0 +1,786 @@
+//! The shipped `polylogue` binary driven as a black box: the daemon runs in
+//! a transient systemd unit under the run's memory limit and CPU set, so
+//! the unit's own accounting gives its CPU time, block I/O and peak memory;
+//! status, queries and imports go through its command line.
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+/// The longest Unix socket path the kernel takes, with its terminator.
+const SOCKET_PATH_MAX: usize = 107;
+
+/// The environment every process of a run gets: a cleared environment
+/// whose home is the run's copy of the sample, with the XDG data and state
+/// directories at their defaults inside that home (tools keep sessions
+/// there), and configuration, cache, runtime and temporary directories
+/// under the run.
+pub fn environment(run: &Path, home: &Path) -> Result<Vec<(String, OsString)>, String> {
+    let root = run.join("env");
+    let sandbox = polylogue_testkit::Sandbox::with_home(&root, home, &root.join("config"))
+        .map_err(|e| format!("{}: {e}", root.display()))?;
+    sandbox
+        .create_directories()
+        .map_err(|e| format!("{}: {e}", root.display()))?;
+    let mut environment: Vec<(String, OsString)> = sandbox
+        .environment()
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect();
+    for (name, value) in [
+        ("XDG_DATA_HOME", home.join(".local/share")),
+        ("XDG_STATE_HOME", home.join(".local/state")),
+    ] {
+        environment.retain(|(existing, _)| existing != name);
+        environment.push((name.to_owned(), value.into_os_string()));
+    }
+    // Stage and worker times printed at exit, copied into the results.
+    environment.push(("POLYLOGUE_TIMING_WORKERS".into(), "1".into()));
+    Ok(environment)
+}
+
+/// Refuses an archive whose socket path the kernel would not take.
+pub fn check_socket_path(archive: &Path) -> Result<(), String> {
+    let socket = archive.join("daemon.sock");
+    let length = socket.as_os_str().len();
+    if length > SOCKET_PATH_MAX {
+        return Err(format!(
+            "the daemon's socket {} would be {length} bytes, over the {SOCKET_PATH_MAX} a Unix socket takes; use a shorter --out",
+            socket.display()
+        ));
+    }
+    Ok(())
+}
+
+/// One command-line request's exit status, JSON answer and duration.
+#[derive(Debug, Clone)]
+pub struct Reply {
+    pub code: Option<i32>,
+    pub value: Option<Value>,
+    pub seconds: f64,
+    /// The end of what the command wrote to standard error.
+    pub error: String,
+}
+
+impl Reply {
+    /// Answered, possibly degraded (exit 5) or empty (exit 1).
+    pub fn answered(&self) -> bool {
+        matches!(self.code, Some(0 | 1 | 5)) && self.value.is_some()
+    }
+}
+
+/// The command line of one archive, in the run's environment.
+#[derive(Debug, Clone)]
+pub struct Client {
+    pub binary: PathBuf,
+    pub archive: PathBuf,
+    pub environment: Vec<(String, OsString)>,
+}
+
+impl Client {
+    pub fn command(&self) -> Command {
+        let mut command = Command::new(&self.binary);
+        command
+            .env_clear()
+            .envs(self.environment.iter().map(|(k, v)| (k, v)))
+            .arg("--archive")
+            .arg(&self.archive)
+            .stdin(Stdio::null());
+        command
+    }
+
+    pub fn request<S: AsRef<OsStr>>(&self, args: &[S]) -> Reply {
+        let started = Instant::now();
+        let output = self.command().args(args).arg("--json").output();
+        let seconds = started.elapsed().as_secs_f64();
+        match output {
+            Ok(output) => {
+                let error = String::from_utf8_lossy(&output.stderr);
+                let tail = error.char_indices().rev().nth(1999).map_or(0, |(i, _)| i);
+                Reply {
+                    code: output.status.code(),
+                    value: serde_json::from_slice(&output.stdout).ok(),
+                    seconds,
+                    error: error[tail..].trim().to_owned(),
+                }
+            }
+            Err(e) => Reply {
+                code: None,
+                value: None,
+                seconds,
+                error: e.to_string(),
+            },
+        }
+    }
+
+    /// The daemon's detailed status, when it answers.
+    pub fn status(&self) -> Option<Value> {
+        let reply = self.request(&["status", "--details", "--deadline", "2000"]);
+        if !matches!(reply.code, Some(0 | 5)) {
+            return None;
+        }
+        reply.value.and_then(|v| v.get("value").cloned())
+    }
+
+    /// Session counts per origin, from one grouped count query.
+    pub fn sessions_by_origin(&self) -> Option<BTreeMap<String, u64>> {
+        let reply = self.request(&["sessions | group by origin | count", "--deadline", "2000"]);
+        if !reply.answered() {
+            return None;
+        }
+        counts_by_origin(reply.value.as_ref()?)
+    }
+
+    /// The `last_active` of an origin's most recently active session.
+    pub fn newest_session(&self, origin: &str) -> Option<String> {
+        let query = format!("sessions where origin:{origin} | sort by last_active desc");
+        let reply = self.request(&[query.as_str(), "--page-size", "1", "--deadline", "2000"]);
+        if !reply.answered() {
+            return None;
+        }
+        rows(reply.value.as_ref()?)?
+            .first()?
+            .get("last_active")?
+            .as_str()
+            .map(str::to_owned)
+    }
+}
+
+/// The rows of a listing reply.
+pub fn rows(reply: &Value) -> Option<&Vec<Value>> {
+    reply["value"]["reply"]["rows"].as_array()
+}
+
+/// `origin -> count` from a `group by origin | count` reply. A row names
+/// its origin in `origin` and its count in `count`, or failing that in its
+/// only numeric field.
+pub fn counts_by_origin(reply: &Value) -> Option<BTreeMap<String, u64>> {
+    let mut counts = BTreeMap::new();
+    for row in rows(reply)? {
+        let row = row.as_object()?;
+        let origin = row.get("origin")?.as_str()?.to_owned();
+        let count = row
+            .get("count")
+            .and_then(Value::as_u64)
+            .or_else(|| row.values().find_map(Value::as_u64))?;
+        counts.insert(origin, count);
+    }
+    Some(counts)
+}
+
+/// The run's limits, passed to systemd as `MemoryMax` (with no swap) and
+/// `AllowedCPUs`.
+#[derive(Debug, Clone, Default)]
+pub struct Limits {
+    pub memory_max: Option<String>,
+    pub cpus: Option<String>,
+    pub priority: Priority,
+}
+
+/// The priority the measured daemon runs at. A benchmark raises it for the
+/// run only, so the measurement is not starved by the low priority its job
+/// (and the standing daemon) keeps.
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+pub struct Priority {
+    /// The unit's `IOWeight` (1-10000; systemd's default is 100).
+    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=10_000))]
+    pub io_weight: u32,
+    /// The unit's I/O scheduling class.
+    #[arg(long, value_enum, default_value = "best-effort")]
+    pub io_class: IoClass,
+    /// The level within the class, 0 (highest) to 7.
+    #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(0..=7))]
+    pub io_level: u8,
+    /// The unit's `CPUWeight` (1-10000; systemd's default is 100).
+    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=10_000))]
+    pub cpu_weight: u32,
+    /// The daemon's niceness.
+    #[arg(long, default_value_t = 0, allow_negative_numbers = true, value_parser = clap::value_parser!(i8).range(-20..=19))]
+    pub nice: i8,
+}
+
+impl Default for Priority {
+    fn default() -> Self {
+        Priority {
+            io_weight: 100,
+            io_class: IoClass::BestEffort,
+            io_level: 4,
+            cpu_weight: 100,
+            nice: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum IoClass {
+    Realtime,
+    BestEffort,
+    Idle,
+}
+
+impl Priority {
+    /// The systemd properties that set it.
+    fn class(&self) -> &'static str {
+        match self.io_class {
+            IoClass::Realtime => "realtime",
+            IoClass::BestEffort => "best-effort",
+            IoClass::Idle => "idle",
+        }
+    }
+
+    pub fn properties(&self) -> Vec<String> {
+        let class = self.class();
+        vec![
+            format!("IOWeight={}", self.io_weight),
+            format!("IOSchedulingClass={class}"),
+            format!("IOSchedulingPriority={}", self.io_level),
+            format!("CPUWeight={}", self.cpu_weight),
+            format!("Nice={}", self.nice),
+        ]
+    }
+
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({
+            "io_weight": self.io_weight, "io_class": self.class(),
+            "io_level": self.io_level, "cpu_weight": self.cpu_weight, "nice": self.nice,
+        })
+    }
+}
+
+/// What a unit's accounting says its processes cost so far.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Accounting {
+    pub cpu_seconds: Option<f64>,
+    pub memory_peak: Option<u64>,
+    pub read_bytes: Option<u64>,
+    pub written_bytes: Option<u64>,
+}
+
+impl Accounting {
+    /// Several units' accounting as one: costs add, peaks take the largest.
+    pub fn add(self, other: Accounting) -> Accounting {
+        let sum = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(a), Some(b)) => Some(a + b),
+            (a, b) => a.or(b),
+        };
+        Accounting {
+            cpu_seconds: match (self.cpu_seconds, other.cpu_seconds) {
+                (Some(a), Some(b)) => Some(a + b),
+                (a, b) => a.or(b),
+            },
+            memory_peak: self.memory_peak.max(other.memory_peak),
+            read_bytes: sum(self.read_bytes, other.read_bytes),
+            written_bytes: sum(self.written_bytes, other.written_bytes),
+        }
+    }
+
+    /// What was spent between `earlier` and this reading of one unit.
+    pub fn since(self, earlier: Accounting) -> Accounting {
+        let less = |a: Option<u64>, b: Option<u64>| Some(a?.saturating_sub(b.unwrap_or(0)));
+        Accounting {
+            cpu_seconds: self
+                .cpu_seconds
+                .map(|a| a - earlier.cpu_seconds.unwrap_or(0.0)),
+            memory_peak: self.memory_peak,
+            read_bytes: less(self.read_bytes, earlier.read_bytes),
+            written_bytes: less(self.written_bytes, earlier.written_bytes),
+        }
+    }
+}
+
+fn systemctl(args: &[&str]) -> Result<String, String> {
+    let out = Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .output()
+        .map_err(|e| format!("systemctl: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    } else {
+        Err(format!(
+            "systemctl --user {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+/// `Key=Value` lines as a map.
+pub fn properties(text: &str) -> BTreeMap<String, String> {
+    text.lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
+}
+
+/// A systemd number, or `None` for `[not set]` and the all-ones "unknown".
+fn unit_number(text: &str) -> Option<u64> {
+    text.parse().ok().filter(|n| *n != u64::MAX)
+}
+
+/// The slice of the unit this process runs in, so a measured unit started
+/// from a job is accounted with the job and ends with it. Its priority comes
+/// from [`Priority`], not from the job.
+fn enclosing() -> Vec<String> {
+    let Ok(unit) = systemctl(&["whoami"]) else {
+        return Vec::new();
+    };
+    let Ok(shown) = systemctl(&["show", &unit, "-p", "Slice"]) else {
+        return Vec::new();
+    };
+    let shown = properties(&shown);
+    let Some(slice) = shown.get("Slice").filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    vec![format!("Slice={slice}"), format!("BindsTo={unit}")]
+}
+
+/// A transient service running one daemon. It stays loaded after its main
+/// process exits, so its accounting can still be read; [`Unit::stop`]
+/// unloads it.
+pub struct Unit {
+    name: String,
+    stopped: bool,
+}
+
+impl Unit {
+    /// Starts `program` (a wrapper such as `perf stat -- ` followed by the
+    /// binary and its arguments) with exactly `environment`, its output
+    /// appended to `log`.
+    pub fn start(
+        name: &str,
+        program: &[OsString],
+        environment: &[(String, OsString)],
+        limits: &Limits,
+        log: &Path,
+        directory: &Path,
+    ) -> Result<Unit, String> {
+        systemctl(&["show-environment"])
+            .map_err(|e| format!("a benchmark daemon runs in a systemd user unit: {e}"))?;
+        let mut command = Command::new("systemd-run");
+        command
+            .args(["--user", "--quiet", "--service-type=exec"])
+            .arg(format!("--unit={name}"))
+            .arg("--working-directory")
+            .arg(directory)
+            .args(["-p", "RemainAfterExit=yes"])
+            .args(["-p", "MemoryAccounting=yes"])
+            .args(["-p", "CPUAccounting=yes"])
+            .args(["-p", "IOAccounting=yes"])
+            .args(["-p", "KillMode=control-group"])
+            .arg("-p")
+            .arg(format!("StandardOutput=append:{}", log.display()))
+            .arg("-p")
+            .arg(format!("StandardError=append:{}", log.display()));
+        if let Some(max) = &limits.memory_max {
+            command
+                .arg("-p")
+                .arg(format!("MemoryMax={max}"))
+                .args(["-p", "MemorySwapMax=0"]);
+        }
+        if let Some(cpus) = &limits.cpus {
+            command.arg("-p").arg(format!("AllowedCPUs={cpus}"));
+        }
+        for property in enclosing().into_iter().chain(limits.priority.properties()) {
+            command.arg("-p").arg(property);
+        }
+        for (key, value) in environment {
+            let value = value
+                .to_str()
+                .ok_or_else(|| format!("{key} is not UTF-8, which systemd requires"))?;
+            command.arg(format!("--setenv={key}={value}"));
+        }
+        command.arg("--").args(program);
+        let out = command.output().map_err(|e| format!("systemd-run: {e}"))?;
+        if !out.status.success() {
+            let _ = systemctl(&["reset-failed", name]);
+            return Err(format!(
+                "systemd-run could not start {name}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(Unit {
+            name: name.to_owned(),
+            stopped: false,
+        })
+    }
+
+    /// The unit's own pressure stall totals so far (its cgroup's
+    /// `cpu.pressure`, `io.pressure` and `memory.pressure`).
+    pub fn pressure(&self) -> Option<Pressure> {
+        let group = systemctl(&["show", &self.name, "-p", "ControlGroup", "--value"]).ok()?;
+        (!group.is_empty()).then(|| {
+            Pressure::read(&Path::new("/sys/fs/cgroup").join(group.trim_start_matches('/')))
+        })
+    }
+
+    fn show(&self) -> BTreeMap<String, String> {
+        systemctl(&[
+            "show",
+            &self.name,
+            "-p",
+            "SubState,MainPID,MemoryPeak,CPUUsageNSec,IOReadBytes,IOWriteBytes",
+        ])
+        .map(|text| properties(&text))
+        .unwrap_or_default()
+    }
+
+    pub fn accounting(&self) -> Accounting {
+        let shown = self.show();
+        let number = |key: &str| shown.get(key).and_then(|v| unit_number(v));
+        Accounting {
+            cpu_seconds: number("CPUUsageNSec").map(|ns| ns as f64 / 1e9),
+            memory_peak: number("MemoryPeak"),
+            read_bytes: number("IOReadBytes"),
+            written_bytes: number("IOWriteBytes"),
+        }
+    }
+
+    /// Whether the unit's main process still runs.
+    pub fn running(&self) -> bool {
+        self.show().get("SubState").is_some_and(|s| s == "running")
+    }
+
+    /// Sends `signal` (`SIGKILL`, `SIGTERM`) to every process of the unit.
+    pub fn kill(&self, signal: &str) {
+        let _ = systemctl(&["kill", &format!("--signal={signal}"), &self.name]);
+    }
+
+    /// Waits until the main process has exited, up to `limit`.
+    pub fn wait_exited(&self, limit: Duration) -> bool {
+        let started = Instant::now();
+        while started.elapsed() < limit {
+            if !self.running() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+
+    /// Asks the daemon (`pid`, from its status) to stop as a service
+    /// manager would, waits up to `limit`, kills what remains, and returns
+    /// the unit's final accounting.
+    pub fn finish(mut self, pid: Option<u32>, limit: Duration) -> Accounting {
+        match pid {
+            // SAFETY: kill sends a signal; the PID is the daemon's own,
+            // which the unit still holds.
+            Some(pid) => unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            },
+            None => self.kill("SIGTERM"),
+        }
+        if !self.wait_exited(limit) {
+            self.kill("SIGKILL");
+            self.wait_exited(Duration::from_secs(30));
+        }
+        // A wrapper such as `perf stat` writes its counts after its child
+        // exits; the main process has exited by now.
+        let accounting = self.accounting();
+        self.unload();
+        accounting
+    }
+
+    fn unload(&mut self) {
+        if !self.stopped {
+            let _ = systemctl(&["stop", &self.name]);
+            let _ = systemctl(&["reset-failed", &self.name]);
+            self.stopped = true;
+        }
+    }
+}
+
+impl Drop for Unit {
+    fn drop(&mut self) {
+        if !self.stopped {
+            self.kill("SIGKILL");
+            self.unload();
+        }
+    }
+}
+
+/// Pressure stall totals in microseconds: the time some task (or every
+/// task, for `full`) waited for the CPU, I/O or memory.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Pressure {
+    pub cpu_some: u64,
+    pub io_some: u64,
+    pub io_full: u64,
+    pub memory_some: u64,
+    pub memory_full: u64,
+}
+
+/// The `total=` of a pressure file's `some` and `full` lines.
+pub fn pressure_totals(text: &str) -> (u64, u64) {
+    let total = |kind: &str| {
+        text.lines()
+            .find(|line| line.starts_with(kind))
+            .and_then(|line| {
+                line.split_whitespace()
+                    .find_map(|f| f.strip_prefix("total="))
+            })
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    };
+    (total("some"), total("full"))
+}
+
+impl Pressure {
+    /// Totals from the pressure files in `dir` (`/proc/pressure` for the
+    /// host, a cgroup directory for a unit).
+    pub fn read(dir: &Path) -> Pressure {
+        let file =
+            |name: &str| pressure_totals(&fs::read_to_string(dir.join(name)).unwrap_or_default());
+        let (cpu_some, _) = file(if dir.ends_with("pressure") {
+            "cpu"
+        } else {
+            "cpu.pressure"
+        });
+        let (io_some, io_full) = file(if dir.ends_with("pressure") {
+            "io"
+        } else {
+            "io.pressure"
+        });
+        let (memory_some, memory_full) = file(if dir.ends_with("pressure") {
+            "memory"
+        } else {
+            "memory.pressure"
+        });
+        Pressure {
+            cpu_some,
+            io_some,
+            io_full,
+            memory_some,
+            memory_full,
+        }
+    }
+
+    pub fn host() -> Pressure {
+        Pressure::read(Path::new("/proc/pressure"))
+    }
+
+    pub fn add(self, other: Pressure) -> Pressure {
+        Pressure {
+            cpu_some: self.cpu_some + other.cpu_some,
+            io_some: self.io_some + other.io_some,
+            io_full: self.io_full + other.io_full,
+            memory_some: self.memory_some + other.memory_some,
+            memory_full: self.memory_full + other.memory_full,
+        }
+    }
+
+    /// Each stall as a share of `seconds` of wall time, from `earlier`.
+    pub fn shares(self, earlier: Pressure, seconds: f64) -> Value {
+        let share = |now: u64, then: u64| now.saturating_sub(then) as f64 / 1e6 / seconds.max(1e-9);
+        serde_json::json!({
+            "cpu_some": share(self.cpu_some, earlier.cpu_some),
+            "io_some": share(self.io_some, earlier.io_some),
+            "io_full": share(self.io_full, earlier.io_full),
+            "memory_some": share(self.memory_some, earlier.memory_some),
+            "memory_full": share(self.memory_full, earlier.memory_full),
+        })
+    }
+}
+
+/// The host's busy CPU time and whole-disk bytes so far, for what ran
+/// beside a measured daemon: the host's totals less the unit's own.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Host {
+    pub busy_seconds: f64,
+    pub disk_read: u64,
+    pub disk_written: u64,
+}
+
+/// Busy CPU seconds from `/proc/stat`'s first line (all but idle and
+/// iowait), at 100 ticks a second.
+pub fn busy_seconds(stat: &str) -> f64 {
+    let ticks: Vec<f64> = stat
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    let total: f64 = ticks.iter().take(8).sum();
+    let idle = ticks.get(3).copied().unwrap_or(0.0) + ticks.get(4).copied().unwrap_or(0.0);
+    (total - idle) / 100.0
+}
+
+/// Bytes read and written on whole disks (`nvme0n1`, `sda`, not their
+/// partitions) from `/proc/diskstats`.
+pub fn disk_bytes(diskstats: &str) -> (u64, u64) {
+    let whole = |name: &str| {
+        (name.starts_with("nvme") && !name.contains('p'))
+            || (name.starts_with("sd") && name.len() == 3)
+    };
+    diskstats
+        .lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            (f.len() > 9 && whole(f[2])).then(|| {
+                let sectors = |i: usize| f[i].parse::<u64>().unwrap_or(0) * 512;
+                (sectors(5), sectors(9))
+            })
+        })
+        .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+}
+
+impl Host {
+    pub fn now() -> Host {
+        let (disk_read, disk_written) =
+            disk_bytes(&fs::read_to_string("/proc/diskstats").unwrap_or_default());
+        Host {
+            busy_seconds: busy_seconds(&fs::read_to_string("/proc/stat").unwrap_or_default()),
+            disk_read,
+            disk_written,
+        }
+    }
+
+    /// What everything but the unit used between `earlier` and now, per
+    /// second of the run: CPU cores, disk MB/s read and written.
+    pub fn others(self, earlier: Host, unit: Accounting, seconds: f64) -> Value {
+        let seconds = seconds.max(1e-9);
+        let less = |a: u64, b: u64, own: Option<u64>| {
+            a.saturating_sub(b).saturating_sub(own.unwrap_or(0)) as f64
+        };
+        serde_json::json!({
+            "cpu_cores": ((self.busy_seconds - earlier.busy_seconds) - unit.cpu_seconds.unwrap_or(0.0)).max(0.0) / seconds,
+            "disk_read_mb_per_s": less(self.disk_read, earlier.disk_read, unit.read_bytes) / 1e6 / seconds,
+            "disk_written_mb_per_s": less(self.disk_written, earlier.disk_written, unit.written_bytes) / 1e6 / seconds,
+        })
+    }
+}
+
+/// The rule that makes a run's times count: over the run, everything but
+/// the measured unit used less than half a core and moved less than
+/// 10 MB/s on the disks. A run outside it keeps its work figures; its times
+/// are not compared.
+pub const QUIET_CPU_CORES: f64 = 0.5;
+pub const QUIET_DISK_MB_PER_S: f64 = 10.0;
+
+pub fn quiet(others: &Value) -> bool {
+    let number = |key: &str| others[key].as_f64().unwrap_or(f64::INFINITY);
+    number("cpu_cores") < QUIET_CPU_CORES
+        && number("disk_read_mb_per_s") + number("disk_written_mb_per_s") < QUIET_DISK_MB_PER_S
+}
+
+/// The program prefix a daemon runs under: nothing, `perf stat` for its
+/// instruction count, or a profiler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wrapper {
+    Plain,
+    CountInstructions,
+    Samply,
+    PerfRecord,
+}
+
+impl Wrapper {
+    /// `perf stat` when perf is installed, else nothing.
+    pub fn default_for_measuring() -> Wrapper {
+        if super::which("perf").is_some() {
+            Wrapper::CountInstructions
+        } else {
+            Wrapper::Plain
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Wrapper::Plain => "none",
+            Wrapper::CountInstructions => "perf-stat",
+            Wrapper::Samply => "samply",
+            Wrapper::PerfRecord => "perf-record",
+        }
+    }
+
+    /// The prefix for the `segment`th daemon of a run in `dir`.
+    pub fn prefix(&self, dir: &Path, segment: usize) -> Vec<OsString> {
+        let file = |name: &str| dir.join(format!("{name}-{segment}")).into_os_string();
+        let words = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+        match self {
+            Wrapper::Plain => Vec::new(),
+            Wrapper::CountInstructions => {
+                let mut prefix = words(&["perf", "stat", "-x", ",", "-e", "instructions:u", "-o"]);
+                prefix.push(file("perf-stat.csv"));
+                prefix.push("--".into());
+                prefix
+            }
+            Wrapper::Samply => {
+                let mut prefix = words(&["samply", "record", "--save-only", "-o"]);
+                prefix.push(file("profile.json.gz"));
+                prefix.push("--".into());
+                prefix
+            }
+            Wrapper::PerfRecord => {
+                let mut prefix =
+                    // User-space cycles, which `perf_event_paranoid` 2 allows
+                    // for one's own processes (samply needs 1 or lower).
+                    words(&["perf", "record", "-e", "cycles:u", "-F", "999", "--call-graph", "fp", "-o"]);
+                prefix.push(file("perf.data"));
+                prefix.push("--".into());
+                prefix
+            }
+        }
+    }
+
+    /// The instructions every `perf stat` file of the run counted.
+    pub fn instructions(&self, dir: &Path, segments: usize) -> Option<f64> {
+        if *self != Wrapper::CountInstructions {
+            return None;
+        }
+        (0..segments)
+            .map(|segment| {
+                fs::read_to_string(dir.join(format!("perf-stat.csv-{segment}")))
+                    .ok()
+                    .and_then(|text| perf_instructions(&text))
+            })
+            .sum()
+    }
+}
+
+/// The instruction count in `perf stat -x ,` output.
+pub fn perf_instructions(text: &str) -> Option<f64> {
+    // A hybrid CPU reports one line per core type (`cpu_core/instructions/u`,
+    // `cpu_atom/instructions/u`); the count is their sum.
+    let counts: Vec<f64> = text
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split(',').collect();
+            (fields.len() > 2 && fields[2].contains("instructions"))
+                .then(|| fields[0].trim().parse().ok())
+                .flatten()
+        })
+        .collect();
+    (!counts.is_empty()).then(|| counts.iter().sum())
+}
+
+/// The daemon's opening steps and their seconds, from its log lines
+/// `opening: STEP took N s`.
+pub fn opening_stages(log: &str) -> Vec<(String, f64)> {
+    log.lines()
+        .filter_map(|line| {
+            let rest = line.split_once("opening: ")?.1;
+            let (step, took) = rest.rsplit_once(" took ")?;
+            Some((step.to_owned(), took.strip_suffix(" s")?.parse().ok()?))
+        })
+        .collect()
+}
+
+/// The size of a file's contents so far, for reading only what a daemon
+/// writes after a point.
+pub fn log_length(log: &Path) -> u64 {
+    fs::metadata(log).map(|m| m.len()).unwrap_or(0)
+}
+
+/// The text a log gained after byte `from`.
+pub fn log_after(log: &Path, from: u64) -> String {
+    let bytes = fs::read(log).unwrap_or_default();
+    String::from_utf8_lossy(bytes.get(from as usize..).unwrap_or_default()).into_owned()
+}

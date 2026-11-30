@@ -11,7 +11,7 @@ fn command(daemon: &crate::test_daemon::TestDaemon, query: &str, yes: bool) -> A
         Value::Object(arguments),
         uuid::Uuid::now_v7().to_string(),
     );
-    crate::client::call_ready(&daemon.daemon.archive, &request)
+    crate::client::call_ready(&daemon.daemon.address(), &request)
         .unwrap()
         .map(|value| serde_json::from_value(value).unwrap())
 }
@@ -72,8 +72,9 @@ fn embed_mixed_queries_keep_each_winning_rows_scope_and_kept_results_stay_exact(
         }),
         uuid::Uuid::now_v7().to_string(),
     );
-    let saved =
-        crate::test_answers::ok(crate::client::call_ready(&daemon.daemon.archive, &saved).unwrap());
+    let saved = crate::test_answers::ok(
+        crate::client::call_ready(&daemon.daemon.address(), &saved).unwrap(),
+    );
     let crate::protocol::line::LineAnswer::Steps(mut reports) =
         serde_json::from_value(saved).unwrap()
     else {

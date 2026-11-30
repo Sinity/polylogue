@@ -2,10 +2,13 @@
 // before it is sent and removed once the host has synced it to disk, so a
 // capture survives a stopped service worker, a browser restart and an
 // extension update. Browser-local pacing and fingerprints hold no captures;
-// Polylogue keeps the archive and job history.
+// Polylogue keeps the archive and job history. A capture the host refuses
+// for good moves to the refused list with its bytes and the refusal, so it
+// holds back no later capture and the operator can still export it.
 
 const DATABASE = "polylogue";
 const STORE = "outbox";
+const REFUSED = "refused";
 
 function done(request) {
   return new Promise((resolve, reject) => {
@@ -22,19 +25,24 @@ export class Outbox {
 
   database() {
     if (!this.opening) {
-      const request = this.indexedDB.open(DATABASE, 1);
-      request.onupgradeneeded = () => request.result.createObjectStore(STORE, { keyPath: "key", autoIncrement: true });
+      const request = this.indexedDB.open(DATABASE, 2);
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        for (const name of [STORE, REFUSED]) {
+          if (!db.objectStoreNames.contains(name)) db.createObjectStore(name, { keyPath: "key", autoIncrement: true });
+        }
+      };
       this.opening = done(request);
       this.opening.catch(() => { this.opening = null; });
     }
     return this.opening;
   }
 
-  /** Runs `work` on the store in one transaction and waits for it to commit. */
-  async run(mode, work) {
+  /** Runs `work` on the stores in one transaction and waits for it to commit. */
+  async run(mode, work, names = [STORE]) {
     const db = await this.database();
-    const tx = db.transaction(STORE, mode);
-    work(tx.objectStore(STORE));
+    const tx = db.transaction(names, mode);
+    work(...names.map((name) => tx.objectStore(name)));
     await new Promise((resolve, reject) => {
       tx.oncomplete = resolve;
       tx.onerror = () => reject(tx.error);
@@ -48,7 +56,7 @@ export class Outbox {
     if (!current()) return null;
     let key;
     await this.run("readwrite", (store) => {
-      const request = store.add({ provider, conversation, bytes, added_at: new Date().toISOString(), attempts: 0, last_error: null });
+      const request = store.add({ provider, conversation, bytes });
       request.onsuccess = () => { key = request.result; };
     });
     return key;
@@ -77,14 +85,36 @@ export class Outbox {
     await this.run("readwrite", (store) => store.delete(key));
   }
 
-  async failed(key, error) {
-    await this.run("readwrite", (store) => {
+  /** Moves the waiting capture `key` to the refused list with `error`. */
+  async refuse(key, error) {
+    await this.run("readwrite", (store, refused) => {
       const request = store.get(key);
       request.onsuccess = () => {
-        if (request.result) {
-          store.put({ ...request.result, attempts: request.result.attempts + 1, last_error: String(error) });
-        }
+        if (!request.result) return;
+        const { key: _, ...row } = request.result;
+        refused.add({ ...row, error: String(error), refused_at: new Date().toISOString() });
+        store.delete(key);
       };
-    });
+    }, [STORE, REFUSED]);
+  }
+
+  /** The refused captures, oldest first, without their bytes. */
+  async refused() {
+    let rows = [];
+    await this.run("readonly", (refused) => {
+      const request = refused.getAll();
+      request.onsuccess = () => { rows = request.result; };
+    }, [REFUSED]);
+    return rows.map(({ bytes: _, ...row }) => row);
+  }
+
+  /** One refused capture's JSON text, for export; null when it is gone. */
+  async refusedText(key) {
+    let row = null;
+    await this.run("readonly", (refused) => {
+      const request = refused.get(key);
+      request.onsuccess = () => { row = request.result || null; };
+    }, [REFUSED]);
+    return row && new TextDecoder().decode(row.bytes);
   }
 }

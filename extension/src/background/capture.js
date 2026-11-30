@@ -18,6 +18,11 @@ const KIND = "browser_llm_session";
 // Bytes per base64 part: a multiple of 3, so the parts join into one
 // valid base64 text.
 const BASE64_PART_BYTES = 3 * 256 * 1024;
+// The host's refusals of a capture's own content: sending it again cannot
+// succeed. Other failures (a missing host, a full disk) are retried.
+const REFUSED_FOR_GOOD = new Set([
+  "capture_not_json", "capture_names_no_conversation", "capture_has_no_conversation", "native_message_invalid",
+]);
 
 export class CaptureError extends Error {
   constructor(code, { status = null, retryAfter = null } = {}) {
@@ -414,7 +419,12 @@ export class Capturer {
       try {
         await this.host.storeCapture(waiting.body);
       } catch (error) {
-        await this.outbox.failed(waiting.key, error.code || error.message);
+        // A capture the host can never store moves aside; the rest go on.
+        if (REFUSED_FOR_GOOD.has(error.reason?.name)) {
+          await this.outbox.refuse(waiting.key, `${error.reason.name}: ${error.message}`);
+          this.log(`A ${waiting.provider} capture was refused and set aside: ${error.message}`);
+          continue;
+        }
         this.log(`Could not store a ${waiting.provider} capture: ${error.message}`);
         return false;
       }

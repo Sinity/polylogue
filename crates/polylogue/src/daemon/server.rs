@@ -122,7 +122,7 @@ fn write_answer(
 }
 
 /// What every connection of one server shares.
-struct Shared {
+struct ServerShared {
     daemon: Arc<Daemon>,
     hangups: super::hangup::Watcher,
     clients: Clients,
@@ -137,12 +137,9 @@ struct Clients {
     panicked: std::sync::atomic::AtomicBool,
 }
 
-/// How long complete requests may still answer at shutdown before their
-/// connections are hung up.
-const DRAIN_RESPONSES: Duration = Duration::from_millis(4_500);
-/// The whole socket drain, within the daemon's 5 s stop
-/// (docs/operations.md).
-const DRAIN_BUDGET: Duration = Duration::from_secs(5);
+/// The part of the stop's deadline kept, after complete requests stop being
+/// let answer, for hung-up connections to close.
+const HANG_UP_MARGIN: Duration = Duration::from_millis(500);
 
 impl Clients {
     /// Stops new input, lets complete requests answer for `responses`, then
@@ -198,15 +195,9 @@ pub(crate) fn peer(
         .as_raw_pid()
         .unsigned_abs();
     let root = PathBuf::from(format!("/proc/{pid}"));
-    let mut details = command_surface::gather_peer(pid)?;
+    let mut details = process_evidence(pid)?;
     let environment = std::fs::read(root.join("environ"))?;
-    let variable = |name: &str| {
-        environment.split(|byte| *byte == 0).find_map(|entry| {
-            let value = entry.strip_prefix(name.as_bytes())?.strip_prefix(b"=")?;
-            Some(std::ffi::OsString::from_vec(value.to_vec()))
-        })
-    };
-    crate::hook::hermes_session(&mut details, variable);
+    let variable = |name: &str| environment_variable(&environment, name);
     let mut arguments = std::fs::read(root.join("cmdline"))?;
     // Each argument ends with a NUL.
     if arguments.last() == Some(&0) {
@@ -226,6 +217,27 @@ pub(crate) fn peer(
     Ok((details, via, cwd))
 }
 
+/// What the process `pid` shows of its caller identity: its harness
+/// variables and harness ancestors, terminal and unit, and a Hermes session.
+/// The Unix socket's peer and an HTTP request's peer process are read alike.
+pub(crate) fn process_evidence(pid: u32) -> std::io::Result<command_surface::CallerEvidence> {
+    let mut details = command_surface::gather_peer(pid)?;
+    let environment = std::fs::read(format!("/proc/{pid}/environ"))?;
+    crate::hook::hermes_session(&mut details, |name| {
+        environment_variable(&environment, name)
+    });
+    Ok(details)
+}
+
+/// One variable of a process environment as `/proc/PID/environ` holds it.
+fn environment_variable(environment: &[u8], name: &str) -> Option<std::ffi::OsString> {
+    use std::os::unix::ffi::OsStringExt as _;
+    environment.split(|byte| *byte == 0).find_map(|entry| {
+        let value = entry.strip_prefix(name.as_bytes())?.strip_prefix(b"=")?;
+        Some(std::ffi::OsString::from_vec(value.to_vec()))
+    })
+}
+
 /// The shell may spell its working directory through a symlink. Use that
 /// spelling only when it names the directory observed by the kernel.
 fn verified_directory(physical: PathBuf, logical: Option<PathBuf>) -> PathBuf {
@@ -235,13 +247,6 @@ fn verified_directory(physical: PathBuf, logical: Option<PathBuf>) -> PathBuf {
                 && (*path == physical || path.canonicalize().is_ok_and(|p| p == physical))
         })
         .unwrap_or(physical)
-}
-
-/// The socket peer's working directory, against which relative paths in its
-/// requests resolve.
-fn working_directory(stream: &UnixStream) -> std::io::Result<PathBuf> {
-    let credentials = rustix::net::sockopt::socket_peercred(stream)?;
-    std::fs::read_link(format!("/proc/{}/cwd", credentials.pid.as_raw_pid()))
 }
 
 /// How a peer process reached the daemon, from its command line as the
@@ -260,7 +265,7 @@ fn via_of_command_line(arguments: &[std::ffi::OsString]) -> command_surface::Via
     }
 }
 
-fn serve_client(stream: UnixStream, shared: &Shared) {
+fn serve_client(stream: UnixStream, shared: &ServerShared) {
     let d = &shared.daemon;
     let Ok(read_half) = stream.try_clone() else {
         return;
@@ -315,23 +320,31 @@ fn serve_client(stream: UnixStream, shared: &Shared) {
             }
             continue;
         }
-        let crate::protocol::wire::Incoming {
+        let crate::protocol::wire::IncomingRequest {
             request,
             caller,
             parent_deadline_ms,
         } = incoming;
-        let (evidence, via, cwd) = peer(&out, &caller).unwrap_or_else(|_| {
-            (
-                Default::default(),
-                command_surface::Via::Cli,
-                working_directory(&out).ok(),
-            )
-        });
+        // Authorship comes from the inspected peer (docs/authorship.md): a
+        // peer that cannot be inspected (it has exited, or /proc hides it)
+        // is refused, never taken for the operator's command line.
+        let (evidence, via, cwd) = match peer(&out, &caller) {
+            Ok(peer) => peer,
+            Err(error) => {
+                let answer = super::Failure::refused(format!(
+                    "the calling process could not be inspected ({error}), so its request cannot be attributed"
+                ))
+                .answer();
+                if !write_answer(&mut out, &answer) {
+                    return;
+                }
+                continue;
+            }
+        };
         let mut caller = Caller::from_peer(&d.callers, &evidence, via, cancellation.child());
         caller.cwd = cwd;
-        caller.outer_deadline = parent_deadline_ms.and_then(|deadline| {
-            Instant::now().checked_add(super::execution::remaining(Some(deadline)))
-        });
+        caller.outer_deadline = parent_deadline_ms
+            .and_then(|deadline| Instant::now().checked_add(super::execution::remaining(deadline)));
         let mut reply = Reply::new(&mut out, d.archive.staging_dir());
         super::handler::answer(d, &request, &caller, &mut reply);
         if !reply.sent {
@@ -360,66 +373,70 @@ fn raise_open_file_limit() {
 /// How `polylogue daemon` runs: whether its loop reads capture sources,
 /// and whether it stops once its loop is idle.
 #[derive(Debug, Clone, Copy)]
-pub struct Run {
+pub struct DaemonRun {
     pub reads_sources: bool,
     pub lifetime: polylogue_engine::Lifetime,
 }
 
-/// Serves the archive until a signal or, for a run until idle, until the
-/// loop has no work; then returns what the loop did in a run until idle.
-/// Each transport is dropped before the application workers and archive lock.
 /// Why `serve` failed: before the daemon served its socket, or while it ran.
 #[derive(Debug)]
-pub enum Failed {
+pub enum ServeFailure {
     Start(std::io::Error),
     Run(std::io::Error),
 }
-impl Failed {
+impl ServeFailure {
     pub fn error(&self) -> &std::io::Error {
         match self {
             Self::Start(error) | Self::Run(error) => error,
         }
     }
 }
-impl std::fmt::Display for Failed {
+impl std::fmt::Display for ServeFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.error().fmt(f)
     }
 }
 
+/// Serves the archive until a signal or, for a run until idle, until the
+/// loop has no work; then returns what the loop did in a run until idle.
+/// Each transport is dropped before the application workers and archive lock.
 pub fn serve(
     startup: &crate::config::Startup,
-    run: Run,
-) -> Result<Option<polylogue_engine::RunSummary>, Failed> {
+    run: DaemonRun,
+) -> Result<Option<polylogue_engine::RunSummary>, ServeFailure> {
+    // A `sinex.toml` that cannot be read or asks for primary mode refuses
+    // the start before anything opens the archive.
+    if let Some(refused) = &startup.mode_refusal {
+        return Err(ServeFailure::Start(std::io::Error::other(refused.clone())));
+    }
     raise_open_file_limit();
     let supervisor =
-        super::lifecycle::Supervisor::start(&startup.lifecycle).map_err(Failed::Start)?;
+        super::lifecycle::Supervisor::start(&startup.lifecycle).map_err(ServeFailure::Start)?;
     let root = &startup.config.archive;
     let mut engine = startup.engine.clone();
     engine.reads_sources = run.reads_sources;
     let runtime = service::start(
         Arc::clone(&startup.config),
         engine,
-        startup.mode.clone(),
         run.lifetime,
         supervisor.progress(),
     )
-    .map_err(Failed::Start)?;
+    .map_err(ServeFailure::Start)?;
     let idle = runtime.idle();
     let mut steps = supervisor
         .progress()
-        .steps(super::lifecycle::Phase::Opening);
+        .steps(super::lifecycle::LifecycleStage::Opening);
     steps.next("binding the socket");
-    let server = Server::start(Arc::clone(&runtime.daemon)).map_err(Failed::Start)?;
+    let server = Server::start(Arc::clone(&runtime.daemon)).map_err(ServeFailure::Start)?;
+    let socket = runtime.daemon.address().socket;
     if let Some(path) = &startup.client.mcp_socket {
-        crate::socket::publish_mcp_link(path, &runtime.daemon.archive.socket())
-            .map_err(Failed::Start)?;
+        crate::socket::publish_mcp_link(path, &socket).map_err(ServeFailure::Start)?;
     }
     polylogue_store::log!(
         info,
         "serving {} on {}{}",
         root.display(),
-        runtime.daemon.archive.socket().display(),
+        socket.display(),
         if run.reads_sources {
             ""
         } else {
@@ -429,7 +446,7 @@ pub fn serve(
     steps.next("starting the web reader");
     let web = match crate::web::start(Arc::clone(&runtime.daemon)) {
         Ok(web) => {
-            polylogue_store::log!(info, "web reader on http://127.0.0.1:{}/", web.port);
+            polylogue_store::log!(info, "web reader on {}/", web.origin);
             Some(web)
         }
         Err(error) => {
@@ -438,7 +455,9 @@ pub fn serve(
         }
     };
     steps.finish();
-    supervisor.run(runtime, server, web).map_err(Failed::Run)?;
+    supervisor
+        .run(runtime, server, web)
+        .map_err(ServeFailure::Run)?;
     let summary = idle.borrow().clone();
     Ok(summary)
 }
@@ -453,10 +472,17 @@ pub struct Server {
 
 impl Server {
     pub fn start(daemon: Arc<Daemon>) -> std::io::Result<Self> {
-        let listener = bind(&daemon)?;
+        // The socket is in the archive's runtime directory. A socket file
+        // nobody answers on is left from a stopped daemon; the archive lock
+        // `daemon` holds proves no other daemon owns this archive.
+        let socket = daemon.address().socket;
+        if let Some(directory) = socket.parent() {
+            crate::config::create_private_dir(directory)?;
+        }
+        let listener = crate::socket::bind(&socket)?;
         let (stop, stopped) = UnixStream::pair()?;
         let (stopped_sender, listener_stopped) = tokio::sync::oneshot::channel();
-        let shared = Arc::new(Shared {
+        let shared = Arc::new(ServerShared {
             daemon: Arc::clone(&daemon),
             hangups: super::hangup::Watcher::start()?,
             clients: Clients::default(),
@@ -464,10 +490,10 @@ impl Server {
         let mut server = Self {
             stop: Some(stop),
             thread: None,
-            socket: Some(daemon.archive.socket()),
+            socket: Some(socket),
             listener_stopped: Some(listener_stopped),
         };
-        let accept = Accept { listener, stopped };
+        let accept = AcceptLoop { listener, stopped };
         server.thread = Some(polylogue_model::spawn_named(
             "polylogue-socket",
             move || listen(accept, shared, stopped_sender),
@@ -520,20 +546,13 @@ impl Drop for Server {
     }
 }
 
-/// Binds the archive's socket. A socket file nobody answers on is left
-/// from a stopped daemon; the archive lock held by `daemon` proves no
-/// other daemon owns this archive.
-pub fn bind(daemon: &Daemon) -> std::io::Result<UnixListener> {
-    crate::socket::bind(&daemon.archive.socket())
-}
-
 /// The listener and the stop signal the accept thread blocks on.
-struct Accept {
+struct AcceptLoop {
     listener: UnixListener,
     stopped: UnixStream,
 }
 
-impl Accept {
+impl AcceptLoop {
     /// Blocks until a connection arrives or the stop signal is written;
     /// `None` on stop.
     fn next(&self) -> std::io::Result<Option<UnixStream>> {
@@ -565,8 +584,8 @@ impl Accept {
 }
 
 fn listen(
-    accept: Accept,
-    shared: Arc<Shared>,
+    accept: AcceptLoop,
+    shared: Arc<ServerShared>,
     stopped_sender: tokio::sync::oneshot::Sender<()>,
 ) -> std::io::Result<()> {
     let mut failure = accept.listener.set_nonblocking(true).err();
@@ -586,7 +605,17 @@ fn listen(
     drop(accept);
     let _ = stopped_sender.send(());
     let clients = &shared.clients;
-    let left = clients.drain(DRAIN_RESPONSES, DRAIN_BUDGET);
+    // The drain ends by the stop's one deadline, which the wait for running
+    // requests shares (docs/operations.md); a listener stopped without the
+    // daemon stopping gets the same length from now.
+    let budget = shared
+        .daemon
+        .requests
+        .stop_deadline()
+        .map_or(super::service::STOP_WAIT, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+    let left = clients.drain(budget.saturating_sub(HANG_UP_MARGIN), budget);
     if left > 0 {
         polylogue_store::log!(
             warning,
@@ -601,15 +630,15 @@ fn listen(
 
 /// Serves one connection on a thread of its own; the thread removes the
 /// connection from the open set when it ends, however it ends.
-fn start_client(shared: &Arc<Shared>, stream: UnixStream) -> std::io::Result<()> {
+fn start_client(shared: &Arc<ServerShared>, stream: UnixStream) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     let id = shared
         .clients
         .next
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     shared.clients.open.locked().push((id, stream.try_clone()?));
-    struct Close<'a>(&'a Clients, u64);
-    impl Drop for Close<'_> {
+    struct ClientRemover<'a>(&'a Clients, u64);
+    impl Drop for ClientRemover<'_> {
         fn drop(&mut self) {
             if std::thread::panicking() {
                 self.0
@@ -622,7 +651,7 @@ fn start_client(shared: &Arc<Shared>, stream: UnixStream) -> std::io::Result<()>
     }
     let worker = Arc::clone(shared);
     let started = polylogue_model::spawn_named("polylogue-client", move || {
-        let _close = Close(&worker.clients, id);
+        let _close = ClientRemover(&worker.clients, id);
         serve_client(stream, &worker);
     });
     if let Err(error) = started {

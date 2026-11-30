@@ -55,7 +55,7 @@ pub enum ValueShape {
     Judgment,
     Comparison,
     Rubric,
-    Pass,
+    RubricRun,
     RubricValue,
     Method,
     SavedQuery,
@@ -121,12 +121,12 @@ annotation_kinds! {
     Judgment => ("judgment",Judgment,JUDGMENT,ExactAnnotation,Required),
     Comparison => ("comparison",Comparison,MANY,Several,Required),
     Rubric => ("rubric",Rubric,ONE_PER_NAME,None,Required),
-    Pass => ("pass",Pass,MANY,None,None),
+    RubricRun => ("rubric_run",RubricRun,MANY,None,None),
     RubricValue => ("rubric_value",RubricValue,RUBRIC_VALUE,One,Required),
     Memory => ("memory",Text,MEMORY,None,Required),
     Method => ("method",Method,ONE_PER_NAME,None,Required),
     SavedQuery => ("saved_query",SavedQuery,ONE_PER_NAME,None,Required),
-    Signal => ("signal",Signal,ONE_PER_NAME,None,Required),
+    Signal => ("notice_rule",Signal,ONE_PER_NAME,None,Required),
     Page => ("page",Page,ONE_PER_NAME,None,Required),
     Slot => ("slot",Slot,MANY,OptionalOne,None),
     Member => ("member",Member,MANY,Session,Required),
@@ -279,7 +279,7 @@ impl Quote {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(transform=values::schema::stored)]
+#[schemars(transform=values::schema::constrain)]
 pub struct AnnotationFact {
     pub id: String,
     pub root: String,
@@ -394,12 +394,11 @@ impl AnnotationFact {
         if let values::Value::Setting(setting) = &value {
             let key = self.key.as_deref().expect("setting key checked by policy");
             setting
-                .fields
                 .value
                 .validate_for(key, crate::settings::SettingMode::Standalone)?;
             // A stored host target is already resolved; the writing
             // machine never stands in for it.
-            crate::settings::target_machine(key, setting.fields.machine.as_deref(), "")?;
+            crate::settings::target_machine(key, setting.machine.as_deref(), "")?;
         }
         Ok(value)
     }
@@ -423,18 +422,18 @@ fn statement_text(kind: AnnotationKind, value: Option<&Json>) -> Option<&str> {
     }
 }
 
-/// A stored annotation with this archive's write counter, which is never part
+/// A stored annotation with this archive's commit number, which is never part
 /// of the fact's identity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Annotation {
     pub fact: AnnotationFact,
-    pub commit_seq: u64,
+    pub commit_number: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(transform=values::schema::live)]
+#[schemars(transform=values::schema::constrain)]
 pub struct NewAnnotation {
     pub kind: AnnotationKind,
     pub key: Option<String>,

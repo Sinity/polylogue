@@ -13,5 +13,14 @@
         }
       ]
     }
-  ]
+  ],
+  "counts": {
+    "records": 2,
+    "used": {
+      "room": 1,
+      "user": 1
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

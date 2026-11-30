@@ -1,12 +1,12 @@
 use super::*;
-use crate::parse::{Parse, Step};
+use crate::parse::{Parse, ParseStep};
 use polylogue_model::{Block, Message, Role, Session};
 use proptest::prelude::*;
 use std::path::{Path, PathBuf};
 
 /// Settles a run of steps over one chain in order, as the engine does.
-pub(crate) fn settled(steps: &[Step]) -> Vec<Step> {
-    let mut names = Formed::new(NoEarlierRows);
+pub(crate) fn settled(steps: &[ParseStep]) -> Vec<ParseStep> {
+    let mut names = ChainNames::new(NoEarlierRows);
     steps
         .iter()
         .cloned()
@@ -25,7 +25,7 @@ pub(crate) fn settled(steps: &[Step]) -> Vec<Step> {
 /// as values: a row at an offset replaces the one there before, session
 /// facts merge in order, links and copies are a set.
 #[derive(Debug, PartialEq)]
-struct Reading {
+struct Parsed {
     messages: BTreeMap<(u64, String), Json>,
     events: BTreeMap<(u64, u64, String), Json>,
     aliases: BTreeMap<String, Json>,
@@ -35,9 +35,9 @@ struct Reading {
     background: Vec<Json>,
 }
 
-fn reading(steps: &[Step]) -> Reading {
+fn parsed(steps: &[ParseStep]) -> Parsed {
     let mut sessions: BTreeMap<String, Session> = BTreeMap::new();
-    let mut reading = Reading {
+    let mut parsed = Parsed {
         messages: BTreeMap::new(),
         events: BTreeMap::new(),
         aliases: BTreeMap::new(),
@@ -51,23 +51,23 @@ fn reading(steps: &[Step]) -> Reading {
         // A message sent again at its offset, longer, replaces the earlier
         // row: keyed by its start, not its ID.
         for row in &out.messages {
-            reading
+            parsed
                 .messages
                 .retain(|(offset, _), _| *offset != row.offset);
-            reading.messages.insert(
+            parsed.messages.insert(
                 (row.offset, row.message.id.to_string()),
                 serde_json::to_value(row).unwrap(),
             );
         }
         for event in &out.events {
             let (start, end) = event.range.unwrap_or_default();
-            reading.events.insert(
+            parsed.events.insert(
                 (start, end, event.kind.clone()),
                 serde_json::to_value(event).unwrap(),
             );
         }
         for alias in &out.aliases {
-            reading.aliases.insert(
+            parsed.aliases.insert(
                 alias.name.to_string(),
                 serde_json::to_value(&alias.target).unwrap(),
             );
@@ -81,27 +81,27 @@ fn reading(steps: &[Step]) -> Reading {
             }
         }
         for link in &out.links {
-            reading.links.insert(serde_json::to_string(link).unwrap());
+            parsed.links.insert(serde_json::to_string(link).unwrap());
         }
         for copy in &out.prefix_copies {
-            reading.copies.insert(serde_json::to_string(copy).unwrap());
+            parsed.copies.insert(serde_json::to_string(copy).unwrap());
         }
         for update in &out.background {
-            reading
+            parsed
                 .background
                 .push(serde_json::to_value(update).unwrap());
         }
     }
-    reading.sessions = sessions
+    parsed.sessions = sessions
         .into_iter()
         .map(|(id, s)| (id, serde_json::to_value(s).unwrap()))
         .collect();
-    reading
+    parsed
 }
 
 /// Parses `bytes` in steps ending at `cuts`, carrying the parser state as
 /// JSON between them, as appends to a growing file are parsed.
-fn parse_in_steps(parser: &Parse, bytes: &[u8], cuts: &[usize]) -> Vec<Step> {
+fn parse_in_steps(parser: &Parse, bytes: &[u8], cuts: &[usize]) -> Vec<ParseStep> {
     let mut steps = Vec::new();
     let mut state: Option<Json> = None;
     let mut done = 0usize;
@@ -173,16 +173,16 @@ proptest! {
     ) {
         for (origin, path, bytes) in line_goldens() {
             let parser = open(&origin, &path);
-            let whole = reading(&settled(&parse_in_steps(&parser, &bytes, &[])));
+            let whole = parsed(&settled(&parse_in_steps(&parser, &bytes, &[])));
             let mut cuts: Vec<usize> =
                 cuts.iter().map(|f| (f * bytes.len() as f64) as usize).collect();
             cuts.sort_unstable();
-            let divided = reading(&settled(&parse_in_steps(&parser, &bytes, &cuts)));
+            let divided = parsed(&settled(&parse_in_steps(&parser, &bytes, &cuts)));
             prop_assert_eq!(&divided, &whole, "{} {} cut at {:?}", origin, path.display(), cuts);
         }
     }
 
-    /// docs/archive.md, Readings: what a parser makes of a record depends
+    /// docs/archive.md, Parses: what a parser makes of a record depends
     /// only on the bytes up to the end of that record.
     #[test]
     fn a_prefix_reading_is_the_rows_of_the_whole_reading_that_end_within_it(
@@ -193,7 +193,7 @@ proptest! {
             let (whole, _) = parser.step(None, &bytes, 0).unwrap();
             let cut = (cut * bytes.len() as f64) as usize;
             let (prefix, _) = parser.step(None, &bytes[..cut], 0).unwrap();
-            let within = |step: &Step| ranged_rows(step, prefix.consumed);
+            let within = |step: &ParseStep| ranged_rows(step, prefix.consumed);
             prop_assert_eq!(
                 within(&prefix),
                 within(&whole),
@@ -239,19 +239,19 @@ fn repeated_content_keeps_its_occurrence_at_each_line_boundary() {
             .collect::<Vec<_>>();
         assert_eq!(occurrences, expected_occurrences, "{origin}");
 
-        let whole = reading(&steps);
+        let whole = parsed(&steps);
         let ends: Vec<usize> = (1..bytes.len())
             .filter(|&i| bytes[i - 1] == b'\n')
             .collect();
         for cuts in ends.iter().map(|&end| vec![end]).chain([ends.clone()]) {
-            let divided = reading(&settled(&parse_in_steps(&parser, bytes, &cuts)));
+            let divided = parsed(&settled(&parse_in_steps(&parser, bytes, &cuts)));
             assert_eq!(divided, whole, "{origin} cut at {cuts:?}");
         }
     }
 }
 
 /// The rows a step holds that end within `end`, as values.
-fn ranged_rows(step: &Step, end: u64) -> Vec<Json> {
+fn ranged_rows(step: &ParseStep, end: u64) -> Vec<Json> {
     let out = &step.output;
     let mut rows = Vec::new();
     rows.extend(
@@ -352,8 +352,8 @@ fn content_row(text: &str, position: u64) -> MessageRow {
     }
 }
 
-fn step_of(rows: Vec<MessageRow>) -> Step {
-    Step {
+fn step_of(rows: Vec<MessageRow>) -> ParseStep {
+    ParseStep {
         output: Output {
             messages: rows,
             ..Output::default()
@@ -365,7 +365,7 @@ fn step_of(rows: Vec<MessageRow>) -> Step {
     }
 }
 
-fn ids(steps: &[Step]) -> Vec<String> {
+fn ids(steps: &[ParseStep]) -> Vec<String> {
     settled(steps)
         .iter()
         .flat_map(|step| &step.output.messages)
@@ -373,7 +373,7 @@ fn ids(steps: &[Step]) -> Vec<String> {
         .collect()
 }
 
-/// docs/archive.md, Readings: equal messages are numbered in order across
+/// docs/archive.md, Parses: equal messages are numbered in order across
 /// the chain, however its records divide into steps, and removing an
 /// earlier copy gives the later one the lower number (`A X A` → `X A`).
 #[test]
@@ -419,9 +419,9 @@ fn claude_sidechains_keep_their_sessions_when_parsed_in_pieces() {
         "claude-code",
         Path::new(".claude/projects/p/two-sidechains.jsonl"),
     );
-    let whole = reading(&settled(&parse_in_steps(&parser, bytes, &[])));
+    let whole = parsed(&settled(&parse_in_steps(&parser, bytes, &[])));
     for cut in 0..=bytes.len() {
-        let divided = reading(&settled(&parse_in_steps(&parser, bytes, &[cut])));
+        let divided = parsed(&settled(&parse_in_steps(&parser, bytes, &[cut])));
         assert_eq!(divided, whole, "cut at {cut}");
     }
 }

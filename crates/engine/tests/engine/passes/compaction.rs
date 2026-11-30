@@ -1,6 +1,6 @@
 //! Kept context a harness records crosses parsing, writing and the stored transcript lines.
 use super::*;
-use polylogue_model::read::{EntryKind, Part, Place, context_at};
+use polylogue_model::read::{CompositionPart, CompositionPlace, EntryKind, context_at};
 
 fn matched(home: &ClaudeHome, text: &str) -> u64 {
     let options = polylogue_store::query::Options {
@@ -21,7 +21,7 @@ fn matched(home: &ClaudeHome, text: &str) -> u64 {
         seen_marks_of: None,
         saved: Default::default(),
         fields: vec!["id".into()],
-        kept: Default::default(),
+        saved_results: Default::default(),
         provider_catalog: None,
     };
     let program =
@@ -64,7 +64,7 @@ fn compaction_kept_ids_and_ranges_reach_context() {
         let session = SessionId::parse("claude-code:s").unwrap();
         let index = reader.item_index(&session).unwrap().unwrap();
         let entries = index.entries;
-        let parts = [Part {
+        let parts = [CompositionPart {
             session,
             start: 0,
             end: entries.len(),
@@ -74,13 +74,13 @@ fn compaction_kept_ids_and_ranges_reach_context() {
         let context = context_at(
             &parts,
             |_| &entries,
-            Place {
+            CompositionPlace {
                 part: 0,
                 entry: entries.len() - 1,
             },
         );
         assert!(context.complete, "{context:?}");
-        let headers = |places: &[Place]| {
+        let headers = |places: &[CompositionPlace]| {
             places
                 .iter()
                 .filter_map(|p| {

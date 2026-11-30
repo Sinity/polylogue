@@ -7,7 +7,7 @@ mod diff;
 mod observe;
 pub use diff::{Change, ChangeKind, Diff, Sample, TableChange, compare, validate};
 
-pub const RULE_VERSION: u32 = 2;
+pub const RULE_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]

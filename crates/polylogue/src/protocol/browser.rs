@@ -128,12 +128,11 @@ pub struct ChatCurrent {
     pub action: Option<Box<ActionSummary>>,
 }
 
-/// The current state, or a saved write result.
+/// The current state.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ChatAnswer {
     Current(ChatCurrent),
-    Outcome(polylogue_model::user::UserOutcome),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -146,7 +145,6 @@ pub struct ImportJobCurrent {
 #[serde(untagged)]
 pub enum ImportJobAnswer {
     Current(ImportJobCurrent),
-    Outcome(polylogue_model::user::UserOutcome),
 }
 
 /// `chat attachment`: an attached file's bytes.

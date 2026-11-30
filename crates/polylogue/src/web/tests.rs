@@ -254,7 +254,7 @@ fn rt() -> tokio::runtime::Runtime {
 }
 
 #[test]
-fn clean_http_stop_removes_its_token_and_port() {
+fn clean_http_stop_removes_its_access_files() {
     let daemon = test_daemon::start("Web shutdown");
     let directory = daemon
         .daemon
@@ -263,7 +263,7 @@ fn clean_http_stop_removes_its_token_and_port() {
         .runtime_dir(&daemon.daemon.archive.root);
     let runtime = directory.parent().unwrap();
     let mut server = start_on(Arc::clone(&daemon.daemon), 0).unwrap();
-    for name in ["token", "port"] {
+    for name in ["token", "port", "origin"] {
         assert_eq!(
             std::fs::symlink_metadata(directory.join(name))
                 .map(|metadata| metadata.is_file())
@@ -274,7 +274,7 @@ fn clean_http_stop_removes_its_token_and_port() {
     }
     server.shutdown().unwrap();
     assert!(runtime.is_dir());
-    for name in ["token", "port"] {
+    for name in ["token", "port", "origin"] {
         assert_eq!(
             std::fs::symlink_metadata(directory.join(name))
                 .map(|metadata| metadata.is_file())
@@ -301,7 +301,12 @@ fn access_rules() {
         assert_eq!(s, StatusCode::SEE_OTHER);
         assert_eq!(h[header::LOCATION], "/auth");
         let req = get("/api/v1/status").body(Body::empty()).unwrap();
-        assert_eq!(send(&r, req).await.0, StatusCode::UNAUTHORIZED);
+        let (s, h, body) = send(&r, req).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        // The API's refusal is the shared JSON error envelope with its code.
+        assert_eq!(h[header::CONTENT_TYPE], "application/json");
+        let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(answer["error"], "refused", "{body}");
         let req = get("/api/v1/status")
             .header(header::AUTHORIZATION, "Bearer nope")
             .body(Body::empty())
@@ -416,22 +421,23 @@ fn pages_and_api_never_carry_the_archive_path() {
 fn the_session_page_escapes_archive_text_and_matches_the_socket() {
     let mut r = reader();
     // Signal commits advance the archive independently of this read comparison.
-    r.w.pause_signals();
+    r.w.pause_notices();
     let wait_for_runs = |expected| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            let completed =
-                r.w.daemon
-                    .reads
-                    .reader()
-                    .unwrap()
-                    .query(
-                        "SELECT count(*) AS n FROM source_query_run WHERE completion IS NOT NULL",
-                        &[],
-                    )
-                    .unwrap()[0]["n"]
-                    .as_u64()
-                    .unwrap();
+            let completed = r
+                .w
+                .daemon
+                .reads
+                .reader()
+                .unwrap()
+                .query(
+                    "SELECT count(*) AS n FROM queries.query_run WHERE outcome_record IS NOT NULL",
+                    &[],
+                )
+                .unwrap()[0]["n"]
+                .as_u64()
+                .unwrap();
             if completed == expected {
                 break;
             }
@@ -460,7 +466,7 @@ fn the_session_page_escapes_archive_text_and_matches_the_socket() {
                 .reads
                 .reader()
                 .unwrap()
-                .change_position()
+                .read_position()
                 .unwrap()
         };
         let api = read_page(&r, "session:claude-code:s1", &[]).await;
@@ -471,7 +477,7 @@ fn the_session_page_escapes_archive_text_and_matches_the_socket() {
                 .reads
                 .reader()
                 .unwrap()
-                .change_position()
+                .read_position()
                 .unwrap()
         };
         let socket = crate::test_answers::read(crate::test_daemon::Call::new("rows",
@@ -515,7 +521,9 @@ fn search_renders_the_cli_answer_with_session_links() {
             html_elements(&page, "<mark>", "</mark>"),
             ["<mark>parser</mark>"]
         );
-        assert_copy_command(&page, "polylogue parser");
+        // The search page asks for match reasons, and the command repeats
+        // its request.
+        assert_copy_command(&page, "polylogue --why -- parser");
         // A query error shows its message with the failure status.
         let req = authed(get("/search?q=repo%3A%28"))
             .body(Body::empty())
@@ -594,32 +602,6 @@ fn web_start_needs_the_origin_and_token() {
             StatusCode::FORBIDDEN
         );
     });
-}
-
-#[test]
-fn an_unavailable_browser_permission_is_not_reported_as_disabled() {
-    let r = reader();
-    let archive = rusqlite::Connection::open(r.w.daemon.archive.archive_db()).unwrap();
-    archive
-        .execute_batch("ALTER TABLE annotation RENAME TO unavailable_annotation")
-        .unwrap();
-    let body = serde_json::json!({
-        "in": "chatgpt",
-        "text": "Neutral synthetic draft",
-        "model": "X",
-    });
-    let response = rt().block_on(async { send(&r, web_start(&body)).await });
-    archive
-        .execute_batch("ALTER TABLE unavailable_annotation RENAME TO annotation")
-        .unwrap();
-    assert_eq!(
-        response.0,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "{}",
-        response.2
-    );
-    let body: serde_json::Value = serde_json::from_str(&response.2).unwrap();
-    assert_eq!(body["error"], "store");
 }
 
 #[test]
@@ -732,8 +714,8 @@ fn owned_http_shutdown_closes_partial_peers_and_releases_daemon() {
     let daemon = test_daemon::start("HTTP lifecycle fixture");
     let weak = Arc::downgrade(&daemon.daemon);
     let mut server = start_on(Arc::clone(&daemon.daemon), 0).unwrap();
-    let _idle = std::net::TcpStream::connect(("127.0.0.1", server.port)).unwrap();
-    let mut partial = std::net::TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    let _idle = std::net::TcpStream::connect(("127.0.0.1", server.origin.port)).unwrap();
+    let mut partial = std::net::TcpStream::connect(("127.0.0.1", server.origin.port)).unwrap();
     partial
         .write_all(b"GET /api/v1/status HTTP/1.1\r\n")
         .unwrap();
@@ -758,21 +740,17 @@ fn application_shutdown_joins_http_handlers_while_all_reader_slots_remain_held()
     config.home = dir.path().to_owned();
     config.tool_dirs.clear();
     config.workers = 1;
-    let mut runtime = crate::test_daemon::start_runtime(
-        &dir.path().join("archive"),
-        config,
-        crate::daemon::service::ArchiveMode::Standalone,
-    )
-    .unwrap();
+    let mut runtime =
+        crate::test_daemon::start_runtime(&dir.path().join("archive"), config).unwrap();
     let daemon = Arc::clone(&runtime.daemon);
     let reader = daemon.reads.reader().unwrap();
     assert_eq!(reader.query("SELECT 42 AS n", &[]).unwrap()[0]["n"], 42);
     let mut server = start_on(Arc::clone(&daemon), 0).unwrap();
-    let mut peer = std::net::TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    let mut peer = std::net::TcpStream::connect(("127.0.0.1", server.origin.port)).unwrap();
     write!(
         peer,
         "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n\r\n",
-        server.port, server.token
+        server.origin.port, server.token
     )
     .unwrap();
     runtime.stop_accepting();
@@ -792,16 +770,12 @@ fn shutdown_cancels_a_started_http_read_before_joining_its_transport() {
     let mut config = crate::test_daemon::engine_config(dir.path().to_owned());
     config.tool_dirs.clear();
     config.workers = 1;
-    let mut runtime = crate::test_daemon::start_runtime(
-        &dir.path().join("archive"),
-        config,
-        crate::daemon::service::ArchiveMode::Standalone,
-    )
-    .unwrap();
+    let mut runtime =
+        crate::test_daemon::start_runtime(&dir.path().join("archive"), config).unwrap();
     let mut server = start_on(Arc::clone(&runtime.daemon), 0).unwrap();
-    let mut peer = std::net::TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    let mut peer = std::net::TcpStream::connect(("127.0.0.1", server.origin.port)).unwrap();
     let sql = "WITH%20RECURSIVE%20n(x)%20AS%20(SELECT%201%20UNION%20ALL%20SELECT%20x%2B1%20FROM%20n%20WHERE%20x%3C2000000000)%20SELECT%20count(*)%20FROM%20n";
-    write!(peer, "GET /api/v1/dev/sql?statement={sql} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n\r\n", server.port, server.token).unwrap();
+    write!(peer, "GET /api/v1/dev/sql?statement={sql} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n\r\n", server.origin.port, server.token).unwrap();
     let started = std::time::Instant::now();
     while runtime.daemon.reads.checked_out() == 0 {
         assert!(
@@ -897,7 +871,7 @@ fn day_page_equals_month_day_query() {
             );
             assert!(
                 html.contains(&polylogue_render::html::escape(&format!(
-                    "polylogue {}",
+                    "polylogue -- {}",
                     polylogue_render::shell_quote(query)
                 ))),
                 "{html}"
@@ -946,7 +920,7 @@ fn cost_uses_public_accounting_and_session_scope() {
             assert_copy_command(
                 &html,
                 &format!(
-                    "polylogue {}",
+                    "polylogue -- {}",
                     polylogue_render::shell_quote(&format!("{scope} | measure usage"))
                 ),
             );
@@ -958,7 +932,7 @@ fn cost_uses_public_accounting_and_session_scope() {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{html}");
         // Accounting is checked against the exact scoped cost report above;
-        // the typed reading declares lineage rather than a retired cost panel.
+        // the typed reading declares the session's lineage.
         use polylogue_model::read::{Card, ItemKind, ValueState};
         let items = read_items(&r, "session:claude-code:s1", &[("show", "inherited")]).await;
         assert!(items.iter().any(|item| matches!(&item.kind,
@@ -1055,8 +1029,8 @@ fn cost_is_served_through_the_owned_loopback_http_listener() {
     use std::io::{Read, Write};
     let r = reader();
     let mut server = start_on(Arc::clone(&r.web.daemon), 0).unwrap();
-    let mut peer = std::net::TcpStream::connect(("127.0.0.1", server.port)).unwrap();
-    write!(peer, "GET /cost?q=id%3Aclaude-code%3As1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n", server.port, server.token).unwrap();
+    let mut peer = std::net::TcpStream::connect(("127.0.0.1", server.origin.port)).unwrap();
+    write!(peer, "GET /cost?q=id%3Aclaude-code%3As1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n", server.origin.port, server.token).unwrap();
     let mut response = String::new();
     peer.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
@@ -1162,9 +1136,11 @@ mod attachments;
 
 mod pages;
 
+mod authorship;
 mod notes;
 mod search_api;
 mod stops;
+mod tls;
 
 fn read_url(target: &str, extra: &[(&str, &str)]) -> String {
     let encode = polylogue_render::html::encode_path_segment;
@@ -1264,6 +1240,27 @@ async fn read_items(
                     assert!(!values.contains(&item), "duplicate reconstructed item");
                     values.push(item);
                 }
+            } else if let ItemKind::TextPiece {
+                text,
+                position,
+                until,
+                total,
+            } = &item.kind
+            {
+                // A text cut at a page bound: the item is its source with
+                // the joined text.
+                let key = (position.selection, position.item, position.item_hash);
+                let (joined, characters) = partial.entry(key).or_default();
+                assert_eq!(position.character, *characters, "text piece gap");
+                joined.push_str(text);
+                *characters = *until;
+                if until == total {
+                    let (joined, _) = partial.remove(&key).unwrap();
+                    values.push(ReadItem {
+                        source: item.source.clone(),
+                        kind: ItemKind::Text { text: joined },
+                    });
+                }
             } else {
                 assert!(!values.contains(item), "duplicate item");
                 values.push(item.clone());
@@ -1290,106 +1287,6 @@ async fn read_items(
     }
     assert!(partial.is_empty(), "delivery ended within an encoded item");
     values
-}
-
-#[test]
-fn setting_http_keeps_typed_write_repeat_and_current_results() {
-    let reader = reader();
-    rt().block_on(async {
-        let invoke = || {
-            authed(own_origin(post("/api/v1/set")))
-                .body(Body::from(setting_request("http-setting-write-result")))
-                .unwrap()
-        };
-        let (status, _, first) = send(&reader, invoke()).await;
-        assert_eq!(status, StatusCode::OK, "{first}");
-        let crate::protocol::setting::Answer::Outcome(first) =
-            serde_json::from_str(&first).unwrap()
-        else {
-            panic!("write must return a write result")
-        };
-        assert!(!first.pending);
-        let (status, _, repeat) = send(&reader, invoke()).await;
-        assert_eq!(status, StatusCode::OK, "{repeat}");
-        let crate::protocol::setting::Answer::Outcome(repeat) =
-            serde_json::from_str(&repeat).unwrap()
-        else {
-            panic!("repeat must return a write result")
-        };
-        assert_eq!(repeat.id, first.id);
-        assert!(repeat.repeat);
-        assert!(!repeat.pending);
-        let request = command_surface::Request {
-            operation: "set".into(),
-            arguments: serde_json::json!({"key":"reading.alternates"}),
-            request_id: "http-setting-current".into(),
-            deadline: command_surface::Deadline::None,
-            budget_tokens: Default::default(),
-            cursor: None,
-            fresh: false,
-            format: Default::default(),
-        };
-        let call = authed(own_origin(post("/api/v1/set")))
-            .body(Body::from(serde_json::to_vec(&request).unwrap()))
-            .unwrap();
-        let (status, _, shown) = send(&reader, call).await;
-        assert_eq!(status, StatusCode::OK, "{shown}");
-        let crate::protocol::setting::Answer::Current(current) =
-            serde_json::from_str(&shown).unwrap()
-        else {
-            panic!("read must return a current setting")
-        };
-        assert_eq!(current.current.key, "reading.alternates");
-        assert!(current.allowed_values.is_empty());
-        assert_eq!(current.history.len(), 1);
-        assert_eq!(
-            current.history[0].value,
-            polylogue_model::settings::Value::Alternates(vec![])
-        );
-        assert_eq!(
-            current.current.authored.as_ref().unwrap().reference,
-            current.history[0].authored.reference
-        );
-    });
-}
-
-#[test]
-fn status_vector_details_use_the_http_route_but_verification_is_cli_only() {
-    let r = reader();
-    rt().block_on(async {
-        for (path, expected) in [
-            ("/api/v1/status?vectors=true", StatusCode::OK),
-            ("/api/v1/status?verify=true", StatusCode::BAD_REQUEST),
-        ] {
-            // Inspect the normal HTTP wire response, before application_body
-            // unwraps successful values for other domain tests.
-            let response = router(Arc::clone(&r.web))
-                .oneshot(authed(get(path)).body(Body::empty()).unwrap())
-                .await
-                .unwrap();
-            assert_eq!(response.status(), expected);
-            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-            // Socket and CLI consumers decode the wire envelope as JSON, then
-            // the domain payload. Directly buffering flattened f64 fields in
-            // Serde's tagged enum conflicts with arbitrary-precision numbers.
-            let answer: command_surface::Answer<serde_json::Value> =
-                serde_json::from_slice(&bytes).unwrap();
-            if expected == StatusCode::OK {
-                let value = answer.value().unwrap();
-                assert!(value["last_pass"]["seconds"].is_number(), "{value}");
-                let status: crate::protocol::status::Answer =
-                    serde_json::from_value(value.clone()).unwrap();
-                assert_eq!(
-                    status.vectors,
-                    Some(polylogue_store::vectors::VectorStatus::default())
-                );
-            } else {
-                let error = answer.failure().expect("HTTP refuses archive verification");
-                assert_eq!(error.kind, command_surface::FailureKind::BadRequest);
-                assert!(error.message.contains("command line"), "{error:?}");
-            }
-        }
-    });
 }
 
 mod failure_pages;
@@ -1428,7 +1325,7 @@ fn reader_address_operation_requires_a_running_web_listener() {
     assert_eq!(
         answer["value"],
         serde_json::json!({
-            "url": format!("http://127.0.0.1:{}/auth#{}", server.port, token)
+            "url": format!("http://127.0.0.1:{}/auth#{}", server.origin.port, token)
         })
     );
     server.shutdown().unwrap();

@@ -1,6 +1,6 @@
-//! Saved queries (`query:NAME`) and kept results (`result:<id>`): a
+//! Saved queries (`query:NAME`) and saved results (`result:<id>`): a
 //! saved query where a condition stands is the relation binding bound it
-//! to, and a kept result reads back the rows it stored.
+//! to, and a saved result reads back the rows it stored.
 
 use super::*;
 
@@ -12,7 +12,7 @@ impl Compiler<'_> {
         &mut self,
         relation: &polylogue_query::filter::SavedRelation,
         scope: &RowContext,
-        cx: Cx<'_>,
+        cx: LoweringContext<'_>,
     ) -> Result<String, QueryError> {
         let selection = &relation.selection;
         let defaults = selection.defaults.get(cx.measured);
@@ -36,11 +36,14 @@ impl Compiler<'_> {
     }
 }
 
-/// A query whose source is a kept result (`result:<id>`, `.rows` or
+/// A query whose source is a saved result (`result:<id>`, `.rows` or
 /// `.matches`): its stored values, read as they were kept, never re-run.
 /// Only stages may follow.
 impl Compiler<'_> {
-    pub(super) fn kept_program(mut self, bound: &Bound) -> Result<Program, QueryError> {
+    pub(super) fn saved_result_program(
+        mut self,
+        bound: &QueryBinding,
+    ) -> Result<Program, QueryError> {
         let query = &bound.query;
         let Source::Result {
             reference,
@@ -50,27 +53,30 @@ impl Compiler<'_> {
         } = &query.source
         else {
             return Err(QueryError::Invalid {
-                message: "a kept source is required".into(),
+                message: "a saved result source is required".into(),
                 position: 0,
             });
         };
         if condition.is_some() || !query.attach.is_empty() {
             return Err(QueryError::Invalid {
-                message: "A kept result takes transforms, not conditions or attached rows".into(),
+                message: "A saved result takes transforms, not conditions or attached rows".into(),
                 position: 0,
             });
         }
         let id = reference.strip_prefix("result:").unwrap_or(reference);
         let opts = self.opts;
-        let kept = opts.kept.get(id).ok_or_else(|| QueryError::Unavailable {
-            reason: format!("kept result {id:?} is unavailable"),
-        })?;
+        let saved_result = opts
+            .saved_results
+            .get(id)
+            .ok_or_else(|| QueryError::Unavailable {
+                reason: format!("saved result {id:?} is unavailable"),
+            })?;
         let matched = *part == ResultPart::Matches;
         let part = if matched { "matches" } else { "rows" };
         let columns = if matched {
-            &kept.match_columns
+            &saved_result.match_columns
         } else {
-            &kept.columns
+            &saved_result.columns
         };
         if matched && columns.is_empty() {
             return Err(QueryError::Invalid {
@@ -78,19 +84,22 @@ impl Compiler<'_> {
                 position: 0,
             });
         }
-        let unit = Unit::from_name(&kept.unit).ok_or_else(|| QueryError::Unavailable {
-            reason: format!("kept result {id:?} has unknown unit {:?}", kept.unit),
+        let unit = Unit::from_name(&saved_result.unit).ok_or_else(|| QueryError::Unavailable {
+            reason: format!(
+                "saved result {id:?} has unknown unit {:?}",
+                saved_result.unit
+            ),
         })?;
         let named_unit = Some(unit);
         let shape = if matched {
             Shape::Matches
         } else {
-            kept.shape.unwrap_or(Shape::Rows)
+            saved_result.shape.unwrap_or(Shape::Rows)
         };
         let id_param = self.text_param(id);
         let mut select = vec![
-            "j.key AS _pk".into(),
-            format!("json_array({id_param}, '{part}') AS _kept_source"),
+            "j.ordinal AS _pk".into(),
+            format!("json_array({id_param}, '{part}') AS _saved_source"),
         ];
         let mut slots = std::collections::BTreeMap::new();
         let mut time_text_columns = std::collections::BTreeSet::new();
@@ -100,12 +109,12 @@ impl Compiler<'_> {
                 serde_json::to_string(&column.name).expect("column name is JSON text")
             ));
             let value = if matches!(column.kind, ColKind::Ids | ColKind::Json) {
-                format!("j.value -> {path}")
+                format!("j.values_json -> {path}")
             } else if column.kind == ColKind::Money {
-                // Kept as exact dollars; read back as nano-USD from its text.
-                format!("pl_kept_money(j.value -> {path})")
+                // SavedResultSource as exact dollars; read back as nano-USD from its text.
+                format!("pl_saved_money(j.values_json -> {path})")
             } else {
-                format!("json_extract(j.value, {path})")
+                format!("json_extract(j.values_json, {path})")
             };
             let slot = format!("_kept_value{index}");
             select.push(format!("{value} AS {}", column_sql(&slot)));
@@ -115,13 +124,15 @@ impl Compiler<'_> {
             }
         }
         let native_unit =
-            named_unit.filter(|_| !matched && kept.row_identity && shape == Shape::Rows);
+            named_unit.filter(|_| !matched && saved_result.row_identity && shape == Shape::Rows);
         let row_kind = if let Some(unit) = native_unit {
             let mut identity = vec![];
             let count = units::spec(unit).identity.len();
             for index in 0..count {
                 let slot = format!("_kept_identity{index}");
-                select.push(format!("pl_kept_identity(k.rows_json -> ('$.identities[' || j.key || ']'), {index}, {count}) AS {slot}"));
+                select.push(format!(
+                    "pl_saved_identity(j.identity_json, {index}, {count}) AS {slot}"
+                ));
                 identity.push(slot);
             }
             RowKind::UnitRows {
@@ -130,7 +141,7 @@ impl Compiler<'_> {
             }
         } else {
             RowKind::Distinct {
-                columns: vec!["_kept_source".into(), "_pk".into()],
+                columns: vec!["_saved_source".into(), "_pk".into()],
             }
         };
         let program = Program {
@@ -140,7 +151,7 @@ impl Compiler<'_> {
             shape,
             statements: Statements::Derived(DerivedRows {
                 rows: format!(
-                    "SELECT {} FROM source_saved_rows k, json_each(k.rows_json, '$.{part}') j WHERE k.id={id_param} ORDER BY j.key",
+                    "SELECT {} FROM authored.saved_result_row j WHERE j.result={id_param} AND j.part='{part}' ORDER BY j.ordinal",
                     select.join(", ")
                 ),
                 count: None,
@@ -155,7 +166,7 @@ impl Compiler<'_> {
             ranked: false,
             snippet_terms: vec![],
             id_checks: vec![],
-            change_generations: vec![],
+            index_instance_changes: vec![],
             annotation_cutoffs: vec![],
             attach: vec![],
             notes: vec![],
@@ -163,7 +174,7 @@ impl Compiler<'_> {
             why: vec![],
             why_defaults: vec![],
             why_of: format!(
-                "SELECT count(*) FROM source_saved_rows k, json_each(k.rows_json, '$.{part}') j WHERE k.id={id_param}"
+                "SELECT count(*) FROM authored.saved_result_row j WHERE j.result={id_param} AND j.part='{part}'"
             ),
             page_size: opts.page_size.unwrap_or(default_page_size(unit, shape)),
             near: None,
@@ -172,7 +183,10 @@ impl Compiler<'_> {
             clock: opts.clock.clone(),
             resolved_times: vec![],
             measure: None,
-            order: vec![OrderKey::ascending("_pk")],
+            order: vec![OrderKey {
+                not_null: true,
+                ..OrderKey::ascending("_pk")
+            }],
         };
         self.program_over(bound, program)
     }

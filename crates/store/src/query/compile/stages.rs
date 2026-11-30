@@ -245,7 +245,7 @@ impl<'a> Compiler<'a> {
                     kind
                 };
                 (
-                    value(format!("pl_covered({expr}, {end})"), result_kind),
+                    value(format!("pl_union_length({expr}, {end})"), result_kind),
                     result_kind,
                 )
             }
@@ -274,10 +274,10 @@ impl<'a> Compiler<'a> {
     /// statement with their own parameters.
     pub(super) fn attach(
         &mut self,
-        child: &polylogue_query::selection::Attached,
+        child: &polylogue_query::selection::AttachClause,
         parent: &RowContext,
         measured: bool,
-    ) -> Result<Attach, QueryError> {
+    ) -> Result<AttachedRowsPlan, QueryError> {
         let mut compiler = self.nested(self.text);
         compiler.aliases = self.aliases;
         let attach = compiler.attached(child, parent, measured);
@@ -288,10 +288,10 @@ impl<'a> Compiler<'a> {
 
     fn attached(
         &mut self,
-        child: &polylogue_query::selection::Attached,
+        child: &polylogue_query::selection::AttachClause,
         parent: &RowContext,
         measured: bool,
-    ) -> Result<Attach, QueryError> {
+    ) -> Result<AttachedRowsPlan, QueryError> {
         let span = child.span;
         let child = child.rows.as_ref().map_err(Clone::clone)?;
         let unit = child.unit;
@@ -299,7 +299,7 @@ impl<'a> Compiler<'a> {
         let defaults = child.defaults.get(measured);
         let mut w = self.defaults(&sc, defaults);
         for filter in &child.filters {
-            w.push(self.lower(filter, &sc, Cx::plain(measured))?);
+            w.push(self.lower(filter, &sc, LoweringContext::plain(measured))?);
         }
         let mut select = vec![];
         let mut columns = vec![];
@@ -381,7 +381,7 @@ impl<'a> Compiler<'a> {
             base_from(unit, &sc.a),
             and_all(&w),
         );
-        Ok(Attach {
+        Ok(AttachedRowsPlan {
             name: unit.name().to_owned(),
             sql,
             params: std::mem::take(&mut self.params),

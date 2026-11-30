@@ -12,7 +12,7 @@ use std::sync::LazyLock;
 // Fast row-body compression; the format remains readable across compression levels.
 const LEVEL: i32 = 1;
 
-// Fixed for one index generation. Archive rows use pack_bytes
+// Fixed for one index instance. Archive rows use pack_bytes
 // below; only RowPacker may introduce dictionary frames.
 const ROW_DICTIONARY: &[u8] = include_bytes!("encoding/rows.dict");
 static ROW_ENCODER: LazyLock<zstd::dict::EncoderDictionary<'static>> =
@@ -154,127 +154,6 @@ impl TimeColumns {
     }
 }
 
-/// A stored value the model cannot read back.
-#[derive(Debug, thiserror::Error)]
-enum Unreadable {
-    #[error("unknown stored name {0:?}")]
-    Name(String),
-    #[error("stored identity {0:?} does not parse: {1}")]
-    Identity(String, String),
-    #[error("a stored hash has {0} bytes, not 32")]
-    Hash(usize),
-    #[error("stored time {0} ms is out of range")]
-    Time(i64),
-}
-
-fn unreadable(column: usize, kind: rusqlite::types::Type, error: Unreadable) -> rusqlite::Error {
-    rusqlite::Error::FromSqlConversionFailure(column, kind, Box::new(error))
-}
-
-/// An identity the archive stores as its text form: an ID or an author.
-pub(crate) trait StoredId: Sized {
-    fn parse_stored(text: &str) -> std::result::Result<Self, String>;
-}
-
-macro_rules! stored_id {
-    ($($ty:ty),+) => {$(
-        impl StoredId for $ty {
-            fn parse_stored(text: &str) -> std::result::Result<Self, String> {
-                <$ty>::parse(text).map_err(|error| error.to_string())
-            }
-        }
-    )+};
-}
-
-stored_id!(
-    polylogue_model::SessionId,
-    MessageId,
-    DocumentId,
-    polylogue_model::RunId,
-    polylogue_model::Author
-);
-
-/// Typed decoding of index columns. A stored value the model cannot read back
-/// is a column error naming the column, never a default, a skipped row or a
-/// silently missing value. Unsigned counts need none of this: rusqlite's
-/// `fallible_uint` refuses a negative stored count and an unsigned value above
-/// `i64::MAX` on write.
-pub(crate) trait Columns {
-    fn name<T: polylogue_model::StoredName>(&self, column: usize) -> rusqlite::Result<T>;
-    fn optional_name<T: polylogue_model::StoredName>(
-        &self,
-        column: usize,
-    ) -> rusqlite::Result<Option<T>>;
-    fn id<T: StoredId>(&self, column: usize) -> rusqlite::Result<T>;
-    fn optional_id<T: StoredId>(&self, column: usize) -> rusqlite::Result<Option<T>>;
-    fn hash(&self, column: usize) -> rusqlite::Result<[u8; 32]>;
-    fn time_ms(&self, column: usize) -> rusqlite::Result<Timestamp>;
-    fn optional_time_ms(&self, column: usize) -> rusqlite::Result<Option<Timestamp>>;
-}
-
-pub(crate) fn decode_name<T: polylogue_model::StoredName>(
-    column: usize,
-    name: String,
-) -> rusqlite::Result<T> {
-    T::from_name(&name)
-        .ok_or_else(|| unreadable(column, rusqlite::types::Type::Text, Unreadable::Name(name)))
-}
-
-pub(crate) fn decode_id<T: StoredId>(column: usize, text: String) -> rusqlite::Result<T> {
-    T::parse_stored(&text).map_err(|error| {
-        unreadable(
-            column,
-            rusqlite::types::Type::Text,
-            Unreadable::Identity(text, error),
-        )
-    })
-}
-
-pub(crate) fn decode_hash(column: usize, bytes: Vec<u8>) -> rusqlite::Result<[u8; 32]> {
-    let len = bytes.len();
-    bytes
-        .try_into()
-        .map_err(|_| unreadable(column, rusqlite::types::Type::Blob, Unreadable::Hash(len)))
-}
-
-pub(crate) fn decode_time(column: usize, ms: i64) -> rusqlite::Result<Timestamp> {
-    Timestamp::from_unix_ms(ms)
-        .ok_or_else(|| unreadable(column, rusqlite::types::Type::Integer, Unreadable::Time(ms)))
-}
-
-impl Columns for rusqlite::Row<'_> {
-    fn name<T: polylogue_model::StoredName>(&self, column: usize) -> rusqlite::Result<T> {
-        decode_name(column, self.get(column)?)
-    }
-    fn optional_name<T: polylogue_model::StoredName>(
-        &self,
-        column: usize,
-    ) -> rusqlite::Result<Option<T>> {
-        self.get::<_, Option<String>>(column)?
-            .map(|name| decode_name(column, name))
-            .transpose()
-    }
-    fn id<T: StoredId>(&self, column: usize) -> rusqlite::Result<T> {
-        decode_id(column, self.get(column)?)
-    }
-    fn optional_id<T: StoredId>(&self, column: usize) -> rusqlite::Result<Option<T>> {
-        self.get::<_, Option<String>>(column)?
-            .map(|text| decode_id(column, text))
-            .transpose()
-    }
-    fn hash(&self, column: usize) -> rusqlite::Result<[u8; 32]> {
-        decode_hash(column, self.get(column)?)
-    }
-    fn time_ms(&self, column: usize) -> rusqlite::Result<Timestamp> {
-        decode_time(column, self.get(column)?)
-    }
-    fn optional_time_ms(&self, column: usize) -> rusqlite::Result<Option<Timestamp>> {
-        self.get::<_, Option<i64>>(column)?
-            .map(|ms| decode_time(column, ms))
-            .transpose()
-    }
-}
-
 pub(crate) fn read_time(
     row: &rusqlite::Row<'_>,
     column: usize,
@@ -302,7 +181,7 @@ pub(crate) struct PreparedMessage {
     pub(crate) hash: [u8; 32],
     /// Each block's text hash, for a block that keeps its text in `text`.
     pub(crate) texts: Vec<Option<[u8; 32]>>,
-    pub(crate) content: crate::content::Placed,
+    pub(crate) content: crate::content::PieceLocation,
 }
 
 impl PreparedMessage {
@@ -448,10 +327,10 @@ pub(crate) fn read_message_content(
 pub(crate) struct PreparedEvent {
     /// The ID a session's event is named by when its source gives none.
     pub(crate) content_id: String,
-    /// The hash of its data, by which composition chooses between readings.
+    /// The hash of its data, by which composition chooses between parses.
     pub(crate) hash: [u8; 32],
     /// Its fields then its data.
-    pub(crate) content: crate::content::Placed,
+    pub(crate) content: crate::content::PieceLocation,
     pub(crate) fields_length: u64,
 }
 
@@ -497,7 +376,7 @@ pub(crate) fn event_fields(event: &mut Event) -> Result<Vec<u8>> {
     Ok(fields?)
 }
 
-/// The hash a value is chosen by between readings: of its canonical JSON.
+/// The hash a value is chosen by between parses: of its canonical JSON.
 pub(crate) fn value_hash(value: &impl serde::Serialize) -> Result<[u8; 32]> {
     let canonical = canonical_json::canonical_json(value).map_err(identity_encoding)?;
     Ok(*blake3::hash(&canonical).as_bytes())
@@ -658,12 +537,6 @@ impl RowPacker {
     }
 }
 
-/// One-shot block encoding for compatibility checks.
-#[cfg(test)]
-pub(crate) fn pack_block(block: &Block) -> Result<Vec<u8>> {
-    Ok(pack_bytes(&block_bytes(block)?)?)
-}
-
 fn block_bytes(block: &Block) -> Result<Vec<u8>> {
     let body = match block {
         Block::Text { .. } => Block::Text {
@@ -723,7 +596,7 @@ pub(crate) fn event_content_id(e: &Event) -> Result<String> {
 
 fn event_bytes(e: &Event) -> Result<(String, Vec<u8>)> {
     let data = serde_json::to_vec(&e.data)?;
-    if let Some(id) = reading_id(e) {
+    if let Some(id) = parse_row_id(e).or_else(|| hook_event_id(e)) {
         return Ok((id, data));
     }
     let mut h = blake3::Hasher::new();
@@ -751,15 +624,40 @@ fn event_bytes(e: &Event) -> Result<(String, Vec<u8>)> {
 
 /// A usage or quota reading names its own identity, which every copy of
 /// it shares: it is stored once per origin under that identity.
-fn reading_id(e: &Event) -> Option<String> {
+fn parse_row_id(e: &Event) -> Option<String> {
     use polylogue_model::reports::{QUOTA_REPORT, USAGE_REPORT};
     if e.kind != USAGE_REPORT && e.kind != QUOTA_REPORT {
         return None;
     }
-    let reading = e.data.get("report_id")?.as_str()?;
+    let report = e.data.get("report_id")?.as_str()?;
     let origin = e.session.as_ref()?.origin();
     let mut h = blake3::Hasher::new_derive_key("polylogue reading v1");
-    for part in [e.kind.as_str(), origin.as_str(), reading] {
+    for part in [e.kind.as_str(), origin.as_str(), report] {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    Some(h.finalize().to_hex().to_string())
+}
+
+/// A hook event that carries its own `event_id` is named by its session and
+/// that ID, so copies of one hook invocation whose bytes differ (saved by two
+/// spools, or re-serialized) are one event. Only the hook reader's routed
+/// kinds carry one.
+fn hook_event_id(e: &Event) -> Option<String> {
+    if !["hook_", "process_", "registry_", "git_"]
+        .iter()
+        .any(|prefix| e.kind.starts_with(prefix))
+    {
+        return None;
+    }
+    let event = e
+        .data
+        .get("event_id")?
+        .as_str()
+        .filter(|id| !id.is_empty())?;
+    let session = e.session.as_ref()?.to_string();
+    let mut h = blake3::Hasher::new_derive_key("polylogue hook event v1");
+    for part in [session.as_str(), event] {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part.as_bytes());
     }
@@ -825,7 +723,7 @@ pub(crate) fn restore_text(block: &mut Block, text: String) {
 /// then the sequence and the record position. Each number is eight
 /// big-endian bytes of its value with the sign bit flipped. Every order has
 /// the same length, so a key may follow it directly.
-pub(crate) fn session_order(
+pub(crate) fn message_order_key(
     order_time: Option<i64>,
     input: &str,
     seq: i64,
@@ -852,7 +750,7 @@ pub(crate) const ORDER_LENGTH: usize = 1 + 8 + 16 + 8 + 8;
 #[cfg(test)]
 mod tests;
 
-/// A message reading's block layout: the original block count and the
+/// A message parse's block layout: the original block count and the
 /// ordinals of the blocks it holds.
 pub(crate) fn message_layout(block_selection: &ShownBlocks) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&(
@@ -869,7 +767,7 @@ pub(crate) fn message_block_selection(
     blocks: usize,
 ) -> Result<ShownBlocks> {
     let source_version = polylogue_model::BlobHash(hash.try_into().map_err(|_| {
-        crate::StoreError::Invalid("a message source version is not a BLAKE3 hash".into())
+        crate::StoreError::stored_data("a message source version is not a BLAKE3 hash")
     })?);
     let (block_count, block_ordinals) = match layout {
         Some(layout) => read_json::<(u64, Vec<u64>)>(layout)?,

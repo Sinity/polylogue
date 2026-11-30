@@ -1,13 +1,14 @@
-//! `embeddings.db`: purchased vectors keyed by embedding key and NFC text
-//! hash, never destroyed by a reindex.
+//! `archive/vectors.db`, attached as `vectors`: purchased vectors keyed by
+//! embedding key and NFC text hash, never destroyed by a reindex.
 //! The texts come from `index.db`'s `text` table; a vector outlives every
-//! index generation because the hash, not the row, names its text.
+//! index instance because the hash, not the row, names its text.
 //!
 //! Search holds every vector of one key in memory as int8 copies
-//! ([`Loaded`]) and scores only the texts a query selects, each by its best
+//! ([`LoadedVectors`]) and scores only the texts a query selects, each by its best
 //! chunk's dot product with a unit query vector, then re-scores the best
 //! [`RESCORED`] of them from their stored f32 values ([`Similarity`]). The
-//! daemon keeps loaded vectors by model revision read from the same SQLite
+//! daemon keeps loaded vectors by key revision (`key_revision`, raised by
+//! this writer in each transaction that changes a key's rows) read from the same SQLite
 //! snapshot as their rows, and brings them to a newer revision by reading
 //! only appended rows when the revision shows an append-only change
 //! ([`Vectors::append`]), and reloading the snapshot after a replacement,
@@ -18,7 +19,7 @@
 //! with model calls off.
 
 use crate::ConnExt as _;
-use crate::archive::{Archive, open_read, open_write};
+use crate::archive::Archive;
 use crate::read::Reader;
 use crate::row::{Rows as _, Statement, TextKey, row};
 use crate::{Result, StoreError};
@@ -31,12 +32,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Commits that stored vectors in this process. Only the daemon
-/// writes `embeddings.db` (its embedding build), so a copy
+/// writes `vectors.db` (its embedding build), so a copy
 /// loaded at the same count holds what the file holds.
 static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Characters per chunk: a text longer than this is embedded in chunks of
-/// this many characters of its NFC form, and its best chunk ranks it.
+/// this many characters of its NFC form, and its best chunk ranks it. Every
+/// vector row records it (`vector.chunk_chars`), so a later change leaves
+/// earlier chunks meaning what they meant. A restored vector was cut at it
+/// too: the predecessor's vectors are of texts no longer than one chunk.
 pub const CHUNK_CHARS: usize = 6000;
 
 /// A vector bought for another store, as it was stored there.
@@ -53,7 +57,7 @@ pub struct StoredVector {
 
 /// What became of one vector given to [`Vectors::restore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Restored {
+pub enum VectorRestoreOutcome {
     /// Its row was written.
     Stored,
     /// No write is needed: the same values are present, or the address
@@ -106,10 +110,10 @@ row! {
         vector: Vec<u8>,
     }
     statements {
-        const QUERY = "SELECT vector FROM query_vector
-             WHERE substr(key, 1, length(?1)) = ?1 AND text_hash = ?2
-             ORDER BY key LIMIT 1";
-        const AT_ADDRESS = "SELECT vector FROM embedded WHERE text_hash = ?1 AND model = ?2 AND chunk = ?3";
+        const QUERY = "SELECT vector FROM vectors.query_vector
+             WHERE substr(embedding_key, 1, length(?1)) = ?1 AND text_hash = ?2
+             ORDER BY embedding_key LIMIT 1";
+        const AT_ADDRESS = "SELECT vector FROM vectors.vector WHERE text_hash = ?1 AND embedding_key = ?2 AND chunk = ?3 AND chunk_chars = ?4";
     }
 }
 
@@ -119,7 +123,7 @@ row! {
         vector: Vec<u8>,
     }
     statements {
-        const OF_TEXTS = "SELECT text_hash, vector FROM embedded WHERE model = ?1 AND text_hash IN (?2)";
+        const OF_TEXTS = "SELECT text_hash, vector FROM vectors.vector WHERE embedding_key = ?1 AND text_hash IN (?2)";
     }
 }
 
@@ -129,7 +133,7 @@ row! {
         chunk: u32,
     }
     statements {
-        const OF_TEXTS = "SELECT text_hash,chunk FROM embedded WHERE model=?1 AND text_hash IN (?2)";
+        const OF_TEXTS = "SELECT text_hash,chunk FROM vectors.vector WHERE embedding_key=?1 AND chunk_chars=?2 AND text_hash IN (?3)";
     }
 }
 
@@ -138,7 +142,7 @@ row! {
         text_hash: Vec<u8>,
     }
     statements {
-        const OF_MODEL = "SELECT text_hash FROM embed_failure WHERE model=?1";
+        const OF_MODEL = "SELECT text_hash FROM vectors.vector_failure WHERE embedding_key=?1";
     }
 }
 
@@ -150,7 +154,7 @@ row! {
         embedded_at: i64,
     }
     statements {
-        const AT_ADDRESS = "SELECT id,dims,vector,embedded_at FROM embedded WHERE text_hash = ?1 AND model = ?2 AND chunk = ?3";
+        const AT_ADDRESS = "SELECT id,dims,vector,embedded_at FROM vectors.vector WHERE text_hash = ?1 AND embedding_key = ?2 AND chunk = ?3 AND chunk_chars = ?4";
     }
 }
 
@@ -162,13 +166,13 @@ row! {
         vector: Vec<u8>,
     }
     statements {
-        const AFTER_ID = "SELECT id, text_hash, dims, vector FROM embedded WHERE model = ?1 AND id > ?2 ORDER BY id";
+        const AFTER_ID = "SELECT id, text_hash, dims, vector FROM vectors.vector WHERE embedding_key = ?1 AND id > ?2 ORDER BY id";
     }
 }
 
 row! {
     struct ModelCounts {
-        model: String,
+        embedding_key: String,
         dims: Option<i64>,
         texts: i64,
         vectors: i64,
@@ -176,16 +180,17 @@ row! {
     }
     statements {
         const ALL = "WITH stored AS (
-                 SELECT model, max(dims) AS dims, count(DISTINCT text_hash) AS texts,
+                 SELECT embedding_key, max(dims) AS dims, count(DISTINCT text_hash) AS texts,
                         count(*) AS vectors
-                 FROM embedded GROUP BY model),
-               refused AS (SELECT model, count(*) AS failures FROM embed_failure GROUP BY model)
-             SELECT key.model, stored.dims, coalesce(stored.texts, 0) AS texts,
+                 FROM vectors.vector GROUP BY embedding_key),
+               refused AS (SELECT embedding_key, count(*) AS failures
+                 FROM vectors.vector_failure GROUP BY embedding_key)
+             SELECT key.embedding_key, stored.dims, coalesce(stored.texts, 0) AS texts,
                     coalesce(stored.vectors, 0) AS vectors, coalesce(refused.failures, 0) AS failures
-             FROM (SELECT model FROM stored UNION SELECT model FROM refused) key
-             LEFT JOIN stored ON stored.model = key.model
-             LEFT JOIN refused ON refused.model = key.model
-             ORDER BY key.model";
+             FROM (SELECT embedding_key FROM stored UNION SELECT embedding_key FROM refused) key
+             LEFT JOIN stored ON stored.embedding_key = key.embedding_key
+             LEFT JOIN refused ON refused.embedding_key = key.embedding_key
+             ORDER BY key.embedding_key";
     }
 }
 
@@ -230,7 +235,7 @@ impl ProseRow {
             .body
             .as_deref()
             .ok_or_else(|| StoreError::stored(2, "a text row has no group"))?;
-        crate::text_rows::slice(body, self.start, self.length).map_err(|error| match error {
+        crate::content::text(body, self.start, self.length).map_err(|error| match error {
             StoreError::StoredValue { reason, .. } => StoreError::stored(2, reason),
             other => other,
         })
@@ -267,21 +272,33 @@ impl Vectors {
         writable: bool,
         limit: Option<&crate::read::limit::ReadLimit>,
     ) -> Result<Self> {
-        let conn = if writable {
-            let conn = open_write(&archive.embeddings_db(), crate::archive::cache::SETUP)?;
+        // Main is `:memory:` and the file is attached as `vectors`, as on
+        // every connection that names an archive table.
+        let conn = Connection::open_with_flags(
+            ":memory:",
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        let paths = &archive.paths;
+        if writable {
+            crate::activity::trace_statements(&conn, crate::activity::Connection::Writer);
             // Vectors are paid for; each committed batch must survive a power
-            // loss, not only a process crash. One sync per batch costs little
-            // next to the provider call that produced it.
-            conn.pragma_update(None, "synchronous", "full")?;
-            conn
+            // loss, not only a process crash (the attach syncs every commit).
+            // One sync per batch costs little next to the provider call that
+            // produced it.
+            crate::source::attach_writable(&conn, paths, crate::source::ArchiveSchema::Vectors)?;
         } else {
-            open_read(&archive.embeddings_db())?
-        };
-        if !writable && let Some(limit) = limit {
-            limit.install(&conn)?;
+            crate::activity::trace_statements(&conn, crate::activity::Connection::Reader);
+            crate::source::attach(&conn, paths, &[crate::source::ArchiveSchema::Vectors])?;
+            if let Some(limit) = limit {
+                limit.install(&conn)?;
+            }
         }
-        conn.pragma_update(None, "cache_size", -cache_kib)?;
-        conn.pragma_update(None, "mmap_size", 0)?;
+        conn.pragma_update(Some("vectors"), "cache_size", -cache_kib)?;
+        conn.pragma_update(Some("vectors"), "mmap_size", 0)?;
         if !writable {
             conn.execute_batch("BEGIN")?;
         }
@@ -326,8 +343,8 @@ impl Vectors {
             rusqlite::TransactionBehavior::Immediate,
         )?;
         tx.execute(
-            "INSERT INTO query_vector(key, text_hash, vector, embedded_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(key, text_hash) DO NOTHING",
+            "INSERT INTO vectors.query_vector(embedding_key, text_hash, vector, embedded_at)
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT(embedding_key, text_hash) DO NOTHING",
             params![key, query_text_hash(text), bytes, clock.now_ms()],
         )?;
         tx.commit()?;
@@ -410,10 +427,13 @@ impl Vectors {
             return Ok(missing);
         }
         let placeholders = (0..texts.len())
-            .map(|index| format!("?{}", index + 2))
+            .map(|index| format!("?{}", index + 3))
             .collect::<Vec<_>>()
             .join(",");
-        let mut arguments = vec![rusqlite::types::Value::Text(key.into())];
+        let mut arguments = vec![
+            rusqlite::types::Value::Text(key.into()),
+            rusqlite::types::Value::Integer(CHUNK_CHARS as i64),
+        ];
         arguments.extend(
             texts
                 .iter()
@@ -421,7 +441,7 @@ impl Vectors {
         );
         let select = TextChunk::OF_TEXTS;
         let statement = Statement::<TextChunk>::built(select.sql().replacen(
-            "IN (?2)",
+            "IN (?3)",
             &format!("IN ({placeholders})"),
             1,
         ));
@@ -460,17 +480,19 @@ impl Vectors {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut stored = false;
+        let mut stored = 0;
         {
             let mut insert = tx.prepare_cached(
-                "INSERT INTO embedded(text_hash, model, chunk, dims, vector, embedded_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO vectors.vector(text_hash, embedding_key, chunk, chunk_chars, dims, vector, embedded_at)
+                 VALUES (?1, ?2, ?3, ?7, ?4, ?5, ?6)",
             )?;
             let now = clock.now_ms();
             for v in vectors {
                 let bytes: Vec<u8> = v.values.iter().flat_map(|f| f.to_le_bytes()).collect();
-                let known =
-                    tx.maybe(&VectorBytes::AT_ADDRESS, params![v.text_hash, key, v.chunk])?;
+                let known = tx.maybe(
+                    &VectorBytes::AT_ADDRESS,
+                    params![v.text_hash, key, v.chunk, CHUNK_CHARS as i64],
+                )?;
                 match known {
                     Some(known) if known.vector == bytes => {}
                     Some(_) => {
@@ -486,15 +508,17 @@ impl Vectors {
                             v.chunk,
                             v.values.len() as i64,
                             bytes,
-                            now
+                            now,
+                            CHUNK_CHARS as i64
                         ])?;
-                        stored = true;
+                        stored += 1;
                     }
                 }
             }
         }
+        raise_revision(&tx, key, stored)?;
         tx.commit()?;
-        if stored {
+        if stored > 0 {
             wrote();
         }
         Ok(())
@@ -507,24 +531,25 @@ impl Vectors {
     /// place. Conflicting dimensions are refused; equal-time conflicting
     /// values cannot be ordered and are also refused.
     /// Original source stores keep the earlier paid values.
-    pub fn restore(&mut self, vectors: &[StoredVector]) -> Result<Vec<Restored>> {
+    pub fn restore(&mut self, vectors: &[StoredVector]) -> Result<Vec<VectorRestoreOutcome>> {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut out = Vec::with_capacity(vectors.len());
-        let mut stored = false;
+        // Rows written under each key, for its revision.
+        let mut changed: HashMap<&str, i64> = HashMap::new();
         {
             let mut insert = tx.prepare_cached(
-                "INSERT INTO embedded(text_hash, model, chunk, dims, vector, embedded_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO vectors.vector(text_hash, embedding_key, chunk, chunk_chars, dims, vector, embedded_at)
+                 VALUES (?1, ?2, ?3, ?7, ?4, ?5, ?6)",
             )?;
-            let mut update =
-                tx.prepare_cached("UPDATE embedded SET vector=?2,embedded_at=?3 WHERE id=?1")?;
+            let mut update = tx
+                .prepare_cached("UPDATE vectors.vector SET vector=?2,embedded_at=?3 WHERE id=?1")?;
             for v in vectors {
                 if v.dims.checked_mul(4).filter(|_| v.dims > 0)
                     != i64::try_from(v.vector.len()).ok()
                 {
-                    out.push(Restored::Refused(format!(
+                    out.push(VectorRestoreOutcome::Refused(format!(
                         "it holds {} bytes, not {} four-byte values",
                         v.vector.len(),
                         v.dims
@@ -533,24 +558,24 @@ impl Vectors {
                 }
                 let known = tx.maybe(
                     &PurchasedVector::AT_ADDRESS,
-                    params![v.text_hash, v.model, v.chunk],
+                    params![v.text_hash, v.model, v.chunk, CHUNK_CHARS as i64],
                 )?;
                 out.push(match known {
-                    Some(row) if row.dims != v.dims => Restored::Refused(
+                    Some(row) if row.dims != v.dims => VectorRestoreOutcome::Refused(
                         "this address has another vector dimension under the same embedding key".into(),
                     ),
-                    Some(row) if row.embedded_at > v.embedded_at => Restored::Present,
+                    Some(row) if row.embedded_at > v.embedded_at => VectorRestoreOutcome::Present,
                     Some(row) if row.embedded_at == v.embedded_at => {
                         if row.vector == v.vector {
-                            Restored::Present
+                            VectorRestoreOutcome::Present
                         } else {
-                            Restored::Refused("this address holds different vector values with the same purchase time".into())
+                            VectorRestoreOutcome::Refused("this address holds different vector values with the same purchase time".into())
                         }
                     }
                     Some(row) => {
                         update.execute(params![row.id,v.vector,v.embedded_at])?;
-                        stored = true;
-                        Restored::Stored
+                        *changed.entry(v.model.as_str()).or_default() += 1;
+                        VectorRestoreOutcome::Stored
                     },
                     None => {
                         insert.execute(params![
@@ -559,16 +584,20 @@ impl Vectors {
                             v.chunk,
                             v.dims,
                             v.vector,
-                            v.embedded_at
+                            v.embedded_at,
+                            CHUNK_CHARS as i64
                         ])?;
-                        stored = true;
-                        Restored::Stored
+                        *changed.entry(v.model.as_str()).or_default() += 1;
+                        VectorRestoreOutcome::Stored
                     }
                 });
             }
         }
+        for (key, rows) in &changed {
+            raise_revision(&tx, key, *rows)?;
+        }
         tx.commit()?;
-        if stored {
+        if !changed.is_empty() {
             wrote();
         }
         Ok(out)
@@ -582,26 +611,18 @@ impl Vectors {
         error: &str,
         clock: &polylogue_model::WallClock,
     ) -> Result<()> {
-        self.record_failure(key, text_hash, error, clock)
-    }
-
-    fn record_failure(
-        &self,
-        key: &str,
-        text_hash: &[u8],
-        error: &str,
-        clock: &polylogue_model::WallClock,
-    ) -> Result<()> {
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,
         )?;
         tx.execute(
-            "INSERT INTO embed_failure(text_hash, model, error, failed_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(text_hash, model) DO UPDATE SET error = excluded.error,
+            "INSERT INTO vectors.vector_failure(text_hash, embedding_key, error, failed_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(text_hash, embedding_key) DO UPDATE SET error = excluded.error,
                  failed_at = excluded.failed_at",
             params![text_hash, key, error, clock.now_ms()],
         )?;
+        raise_revision(&tx, key, 1)?;
         tx.commit()?;
         Ok(())
     }
@@ -611,17 +632,17 @@ impl Vectors {
     pub fn key_with_prefix(&self, prefix: &str) -> Result<Option<String>> {
         let _read = self.read_transaction()?;
         self.conn.scalar_optional(
-            "SELECT model FROM embedded WHERE substr(model, 1, length(?1)) = ?1 LIMIT 1",
+            "SELECT embedding_key FROM vectors.vector WHERE substr(embedding_key, 1, length(?1)) = ?1 LIMIT 1",
             [prefix],
         )
     }
 
-    /// Revision of a model in this handle's SQLite read snapshot.
+    /// Revision of an embedding key in this handle's SQLite read snapshot.
     pub fn revision(&self, key: &str) -> Result<i64> {
         Ok(self
             .conn
             .scalar_optional(
-                "SELECT revision FROM embedding_revision WHERE model = ?1",
+                "SELECT revision FROM vectors.key_revision WHERE embedding_key = ?1",
                 [key],
             )?
             .unwrap_or(0))
@@ -631,33 +652,33 @@ impl Vectors {
     /// one signed byte scaled by its vector's largest value: a quarter of
     /// the size, and similarities within about 1% of the stored ones,
     /// which keeps their order for ranking.
-    pub fn load(&self, key: &str) -> Result<Loaded> {
-        self.append(&Loaded::empty(key))
+    pub fn load(&self, key: &str) -> Result<LoadedVectors> {
+        self.append(&LoadedVectors::empty(key))
     }
 
-    /// Refreshes `base` from this handle's snapshot. Row-level revision
-    /// triggers increment once per changed row. When the revision moved by
+    /// Refreshes `base` from this handle's snapshot. The writer raises a
+    /// key's revision once per row it changes ([`raise_revision`]). When the revision moved by
     /// exactly the number of appended rows, sharing the earlier runs is
     /// valid. Any other change, including replacement or paid-time update,
     /// reloads the snapshot instead of keeping stale values below `through`.
-    pub fn append(&self, base: &Loaded) -> Result<Loaded> {
+    pub fn append(&self, base: &LoadedVectors) -> Result<LoadedVectors> {
         let _read = self.read_transaction()?;
         let revision = self.revision(&base.key)?;
         let loaded = self.read_after(base, revision)?;
         if base.through > 0
             && revision.checked_sub(base.revision) != i64::try_from(loaded.rows_read).ok()
         {
-            let mut full = self.read_after(&Loaded::empty(&base.key), revision)?;
+            let mut full = self.read_after(&LoadedVectors::empty(&base.key), revision)?;
             full.rows_read += loaded.rows_read;
             return Ok(full);
         }
         Ok(loaded)
     }
 
-    fn read_after(&self, base: &Loaded, revision: i64) -> Result<Loaded> {
+    fn read_after(&self, base: &LoadedVectors, revision: i64) -> Result<LoadedVectors> {
         let key = base.key.as_str();
         crate::fault::check("vectors.read", key)?;
-        let mut loaded = Loaded {
+        let mut loaded = LoadedVectors {
             key: key.to_owned(),
             revision,
             dims: base.dims,
@@ -665,7 +686,7 @@ impl Vectors {
             rows_read: 0,
             runs: base.runs.clone(),
         };
-        let mut run = Run::default();
+        let mut run = VectorRun::default();
         let _ = self
             .conn
             .each(&ModelVector::AFTER_ID, params![key, base.through], |row| {
@@ -719,7 +740,7 @@ impl Vectors {
             .all(&ModelCounts::ALL, [])?
             .into_iter()
             .map(|row| KeyStatus {
-                key: row.model,
+                key: row.embedding_key,
                 dims: row.dims.map(|dims| dims as u32),
                 texts: row.texts as u64,
                 vectors: row.vectors as u64,
@@ -838,6 +859,22 @@ fn floats(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+/// Raises `key`'s revision by `changed`, the `vector` and `vector_failure`
+/// rows of the key this transaction inserted, changed or deleted, in the
+/// same transaction. A loaded copy compares the revision with the rows it
+/// read after its last id ([`Vectors::append`]), so every changed row counts.
+fn raise_revision(tx: &Connection, key: &str, changed: i64) -> Result<()> {
+    if changed == 0 {
+        return Ok(());
+    }
+    tx.prepare_cached(
+        "INSERT INTO vectors.key_revision(embedding_key, revision) VALUES (?1, ?2)
+         ON CONFLICT(embedding_key) DO UPDATE SET revision = revision + excluded.revision",
+    )?
+    .execute(params![key, changed])?;
+    Ok(())
+}
+
 /// A query text's key in `query_vector`: the BLAKE3 hash of its NFC bytes.
 fn query_text_hash(text: &str) -> Vec<u8> {
     blake3::hash(text.as_bytes()).as_bytes().to_vec()
@@ -848,7 +885,7 @@ fn query_text_hash(text: &str) -> Vec<u8> {
 /// are no more than twice its size, so the set stays a few runs and each
 /// vector is copied a logarithmic number of times over the set's life.
 #[derive(Clone)]
-pub struct Loaded {
+pub struct LoadedVectors {
     pub key: String,
     /// Model revision in the embeddings snapshot that supplied these rows.
     pub revision: i64,
@@ -857,12 +894,12 @@ pub struct Loaded {
     through: i64,
     /// Rows the load or extension that made this set read from the store.
     pub rows_read: usize,
-    runs: Vec<Arc<Run>>,
+    runs: Vec<Arc<VectorRun>>,
 }
 
 /// Consecutive stored vectors with their texts.
 #[derive(Default)]
-struct Run {
+struct VectorRun {
     /// Text hash to text number in this run, and back.
     texts: HashMap<Box<[u8]>, u32>,
     hashes: Vec<Box<[u8]>>,
@@ -876,7 +913,7 @@ struct Run {
     by_text: Vec<u32>,
 }
 
-impl Run {
+impl VectorRun {
     /// Groups the vectors by text, for scoring one text at a time.
     fn indexed(mut self) -> Self {
         let mut starts = vec![0u32; self.hashes.len() + 1];
@@ -914,8 +951,8 @@ impl Run {
     }
 
     /// `self` followed by `later`.
-    fn joined(&self, later: &Run) -> Run {
-        let mut out = Run {
+    fn joined(&self, later: &VectorRun) -> VectorRun {
+        let mut out = VectorRun {
             texts: self.texts.clone(),
             hashes: self.hashes.clone(),
             text: self.text.clone(),
@@ -938,7 +975,7 @@ impl Run {
     }
 }
 
-impl Loaded {
+impl LoadedVectors {
     fn empty(key: &str) -> Self {
         Self {
             key: key.to_owned(),
@@ -950,7 +987,7 @@ impl Loaded {
         }
     }
 
-    fn push(&mut self, run: Run) {
+    fn push(&mut self, run: VectorRun) {
         let mut run = Arc::new(run.indexed());
         while let Some(last) = self.runs.last()
             && last.text.len() <= run.text.len() * 2
@@ -1019,7 +1056,7 @@ pub const RESCORED: usize = 200;
 /// then re-scores the best [`RESCORED`] of them from their stored f32
 /// vectors, which fixes the order where quantization tied or misordered.
 pub struct Similarity {
-    loaded: Arc<Loaded>,
+    loaded: Arc<LoadedVectors>,
     query: Vec<f32>,
     /// Each text asked for and its best chunk's score; `None`: no vector.
     scores: Mutex<HashMap<Box<[u8]>, Option<f32>>>,
@@ -1046,7 +1083,7 @@ impl Similarity {
     /// vector could not be had keeps every row, unranked.
     pub fn unknown() -> Self {
         Self {
-            loaded: Arc::new(Loaded::empty("")),
+            loaded: Arc::new(LoadedVectors::empty("")),
             query: Vec::new(),
             scores: Mutex::default(),
             vectors_scored: AtomicUsize::new(0),

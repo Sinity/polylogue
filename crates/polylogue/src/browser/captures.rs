@@ -70,6 +70,16 @@ pub(super) fn append(path: &Path, bytes: &[u8]) -> io::Result<bool> {
                 )
             })?;
         if end > length {
+            // A frame whose digest matches the bytes after it is complete and
+            // acknowledged, with a damaged length: it is never truncated.
+            let mut rest = Vec::new();
+            file.read_to_end(&mut rest)?;
+            if blake3::hash(&rest).to_hex().as_str() == header.digest {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "a capture frame's length disagrees with its digest".to_string(),
+                ));
+            }
             complete_tail(&mut file, position, &[&encoded, bytes])?;
             return synced(&file, dir);
         }
@@ -93,8 +103,11 @@ pub(super) fn append(path: &Path, bytes: &[u8]) -> io::Result<bool> {
     synced(&file, dir)
 }
 
-/// A tail can contain only common framing, so equality of all existing bytes
-/// is the only check available. Compare before writing and append only a suffix.
+/// Writes `parts` as the frame that starts at `start`, where the file ends
+/// in an incomplete frame. An incomplete frame was never acknowledged, so
+/// the extension still holds its capture: when the tail is a prefix of the
+/// submitted frame only the rest is appended, and otherwise the tail is
+/// truncated before the frame is written whole.
 fn complete_tail(file: &mut File, start: u64, parts: &[&[u8]]) -> io::Result<()> {
     let length = file.metadata()?.len().checked_sub(start).ok_or_else(|| {
         io::Error::new(
@@ -103,27 +116,30 @@ fn complete_tail(file: &mut File, start: u64, parts: &[&[u8]]) -> io::Result<()>
         )
     })?;
     let expected: usize = parts.iter().map(|part| part.len()).sum();
-    if length > expected as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "existing tail exceeds submitted frame".to_string(),
-        ));
-    }
-    file.seek(SeekFrom::Start(start))?;
-    let mut remaining = length as usize;
-    let mut buffer = [0; 8192];
-    for part in parts {
-        let take = remaining.min(part.len());
-        for chunk in part[..take].chunks(buffer.len()) {
-            file.read_exact(&mut buffer[..chunk.len()])?;
-            if &buffer[..chunk.len()] != chunk {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "existing tail differs from submitted frame".to_string(),
-                ));
+    let mut prefix = length <= expected as u64;
+    if prefix {
+        file.seek(SeekFrom::Start(start))?;
+        let mut remaining = length as usize;
+        let mut buffer = [0; 8192];
+        'parts: for part in parts {
+            let take = remaining.min(part.len());
+            for chunk in part[..take].chunks(buffer.len()) {
+                file.read_exact(&mut buffer[..chunk.len()])?;
+                if &buffer[..chunk.len()] != chunk {
+                    prefix = false;
+                    break 'parts;
+                }
             }
+            remaining -= take;
         }
-        remaining -= take;
+    }
+    if !prefix {
+        file.set_len(start)?;
+        file.seek(SeekFrom::Start(start))?;
+        for part in parts {
+            file.write_all(part)?;
+        }
+        return Ok(());
     }
     file.seek(SeekFrom::End(0))?;
     let mut skip = length as usize;

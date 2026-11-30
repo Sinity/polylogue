@@ -8,8 +8,8 @@ use polylogue_model::{
 use rusqlite::params;
 
 row! {
-    /// An injection field a reading of a message version declared, on the
-    /// block at `source_block_position`, and that reading's layout.
+    /// An injection field a parse of a message version declared, on the
+    /// block at `source_block_position`, and that parse's layout.
     struct DeclaredField {
         source_block_position: String,
         field: Json<StatedHookField>,
@@ -17,7 +17,7 @@ row! {
     }
     statements {
         const OF_VERSION = "SELECT DISTINCT f.source_block_position, f.field, r.layout FROM message_parse r
-            JOIN message_injection_field f ON f.input_pk=r.input_pk AND f.chain=r.chain AND f.message_id=r.message_id
+            JOIN message_hook_field f ON f.input_pk=r.input_pk AND f.chain=r.chain AND f.message_id=r.message_id
             WHERE r.message_id=?1 AND r.hash=?2 ORDER BY length(f.source_block_position), f.source_block_position, f.field";
     }
 }

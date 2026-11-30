@@ -62,13 +62,13 @@ impl JsonExt for serde_json::Value {
 
 /// Lowercase hexadecimal without a separator.
 pub fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut text = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        text.push(DIGITS[usize::from(byte >> 4)] as char);
-        text.push(DIGITS[usize::from(byte & 15)] as char);
-    }
-    text
+    ::hex::encode(bytes)
+}
+
+/// The bytes of hexadecimal text, either case; `None` for an odd length or
+/// a character that is not a hex digit.
+pub fn unhex(text: &str) -> Option<Vec<u8>> {
+    ::hex::decode(text).ok()
 }
 
 /// Start a thread whose name appears in panics, debuggers and `top -H`.

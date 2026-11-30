@@ -37,27 +37,8 @@ fn restore(archive: &TestArchive, fact: AnnotationFact) {
 }
 
 fn selected(reader: &crate::Reader<'_>, text: &str) -> Vec<String> {
-    let options = polylogue_query::Options {
-        clock: query_language::time::Clock::new(
-            "2026-10-29T12:00:00Z".parse().unwrap(),
-            query_language::time::DaySetting::new(
-                jiff::tz::TimeZone::get("UTC").unwrap(),
-                jiff::civil::time(4, 0, 0, 0),
-            )
-            .unwrap(),
-        ),
-        origins: vec!["codex".into()],
-        page_size: None,
-        random_seed: None,
-        embeddings: false,
-        self_session: None,
-        here: None,
-        seen_marks_of: None,
-        saved: Default::default(),
-        fields: vec![],
-        kept: Default::default(),
-        provider_catalog: None,
-    };
+    let options =
+        crate::fixture::options::query_options("2026-10-29T12:00:00Z", "UTC", 4, &["codex"]);
     let selection = reader.prepare_selection(text, &options).unwrap();
     let program = selection.program();
     let mut ids: Vec<_> = reader

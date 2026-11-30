@@ -9,8 +9,8 @@ fn claude_code_harness() -> crate::hook::Harness {
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Empty {}
-#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct NoArguments {}
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Daemon {
     /// Stop once the loop has no work, printing what it did
@@ -29,6 +29,28 @@ pub struct SchemaDiff {
     /// Later schema JSON file
     #[schemars(extend("argument_form" = "positional"))]
     pub after: String,
+}
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Discover {
+    /// The directory to walk as if it were the home directory
+    #[schemars(extend("argument_form" = "positional"))]
+    pub root: String,
+}
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Census {
+    /// Directories to walk as if each were the home directory
+    #[serde(default)]
+    #[schemars(extend("argument_form" = "words"))]
+    pub roots: Vec<std::path::PathBuf>,
+    /// Files or folders read as `polylogue import` reads them
+    #[serde(default)]
+    pub import: Vec<std::path::PathBuf>,
+    /// Files or folders read as one origin, `ORIGIN=PATH`, as `polylogue
+    /// import --origin ORIGIN PATH` reads them
+    #[serde(default)]
+    pub import_as: Vec<String>,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

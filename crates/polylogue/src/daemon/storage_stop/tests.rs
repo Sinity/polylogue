@@ -56,14 +56,14 @@ fn an_unreadable_marker_refuses_to_start() {
 }
 
 /// The writer's failed sync reaches the daemon as a worker failure, which
-/// stops it; the failure names the register's log.
+/// stops it; the failure names the archive's log.
 #[test]
 fn a_failed_register_sync_stops_the_daemon_and_names_the_log() {
     use polylogue_model::user::UserWrite;
     let daemon = crate::test_daemon::start("synthetic");
     let mut events = daemon.worker_events();
     polylogue_store::fault::arm(
-        "write.register_sync",
+        "write.archive_sync",
         "",
         polylogue_store::fault::Action::Fail,
         0,
@@ -84,7 +84,7 @@ fn a_failed_register_sync_stops_the_daemon_and_names_the_log() {
             links: vec![],
         }],
     };
-    let writes = daemon.daemon.writes.as_ref().unwrap();
+    let writes = &daemon.daemon.writes;
     // The write commits, its sync fails, and the writer stops before answering.
     let answer = writes
         .archive()
@@ -107,6 +107,9 @@ fn a_failed_register_sync_stops_the_daemon_and_names_the_log() {
         });
     assert_eq!(stopped, "the register failed a disk sync");
     let failure = polylogue_store::storage_failure::recorded().unwrap();
-    assert!(failure.path.ends_with("archive.db-wal"), "{failure}");
+    assert!(
+        failure.path.ends_with("archive/authored.db-wal"),
+        "{failure}"
+    );
     polylogue_store::fault::clear();
 }

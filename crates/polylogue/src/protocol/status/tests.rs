@@ -9,7 +9,7 @@ fn held_signal_observations_preserve_reasons_without_inventing_available_rules()
     );
     let observed =
         json!({"held":[{"reason":"the operation clock is unavailable","detail":failure}]});
-    let typed: Signals = serde_json::from_value(observed.clone()).unwrap();
+    let typed: NoticeRules = serde_json::from_value(observed.clone()).unwrap();
     let roundtrip = serde_json::to_value(typed).unwrap();
     assert_eq!(roundtrip, observed);
     assert_eq!(
@@ -20,17 +20,17 @@ fn held_signal_observations_preserve_reasons_without_inventing_available_rules()
 
 #[test]
 fn signal_summaries_keep_held_rule_identity() {
-    let observed = serde_json::to_value(Signals::Observed {
+    let observed = serde_json::to_value(NoticeRules::Observed {
         rules: vec![],
         unusable: vec![],
-        held: vec![HeldSignal {
+        held: vec![HeldNotice {
             id: Some("rule-one".into()),
             reason: "the index is catching up".into(),
             detail: None,
         }],
     })
     .unwrap();
-    let typed: Signals = serde_json::from_value(observed.clone()).unwrap();
+    let typed: NoticeRules = serde_json::from_value(observed.clone()).unwrap();
     assert_eq!(serde_json::to_value(typed).unwrap(), observed);
 }
 
@@ -51,7 +51,7 @@ fn the_status_line_counts_running_and_the_longest_wait() {
         cwd: None,
     };
     let now = 10 * 60_000;
-    let running = Running::Measured {
+    let running = RunningSessions::Measured {
         waiting: 2,
         sessions: vec![
             session("codex:a", LiveState::Waiting, 3 * 60_000),
@@ -60,12 +60,12 @@ fn the_status_line_counts_running_and_the_longest_wait() {
         ],
     };
     assert_eq!(running.line(now), "3 running · 2 waiting 7m");
-    let quiet = Running::Measured {
+    let quiet = RunningSessions::Measured {
         waiting: 0,
         sessions: vec![session("codex:c", LiveState::Idle, 0)],
     };
     assert_eq!(quiet.line(now), "1 running");
-    let none = Running::Measured {
+    let none = RunningSessions::Measured {
         waiting: 0,
         sessions: vec![],
     };

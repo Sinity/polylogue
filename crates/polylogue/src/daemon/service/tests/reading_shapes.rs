@@ -455,7 +455,7 @@ fn spawns_read_inline_at_their_call_to_the_asked_depth() {
         },
     );
     let one_texts = texts(&one);
-    let question = one_texts
+    let prompt = one_texts
         .iter()
         .position(|text| text == "root question")
         .expect("the root's question");
@@ -463,7 +463,7 @@ fn spawns_read_inline_at_their_call_to_the_asked_depth() {
         .iter()
         .position(|text| text == "do the subtask")
         .expect("the spawned session inline");
-    assert!(question < subtask, "{one_texts:?}");
+    assert!(prompt < subtask, "{one_texts:?}");
     assert!(!one_texts.iter().any(|text| text == "the nested subtask"));
     let card_at = one
         .document
@@ -706,7 +706,7 @@ fn the_context_meter_estimates_from_stored_sums_what_context_at_computes() {
     let reader = d.daemon.reads.reader().unwrap();
     let session = polylogue_model::SessionId::parse("claude-code:meter").unwrap();
     let index = reader.item_index(&session).unwrap().unwrap();
-    let parts = [polylogue_model::read::Part {
+    let parts = [polylogue_model::read::CompositionPart {
         session,
         start: 0,
         end: index.entries.len(),
@@ -733,7 +733,7 @@ fn the_context_meter_estimates_from_stored_sums_what_context_at_computes() {
         let members = polylogue_model::read::context_at(
             &parts,
             |_| &index.entries,
-            polylogue_model::read::Place { part: 0, entry: at },
+            polylogue_model::read::CompositionPlace { part: 0, entry: at },
         )
         .members;
         let expected: u64 = members
@@ -756,7 +756,7 @@ fn the_context_meter_estimates_from_stored_sums_what_context_at_computes() {
 fn selected_message_context_keeps_its_prefix_and_existing_parent_branch_cut() {
     let d = test_daemon::start("placeholder");
     family(&d);
-    let position = d.daemon.reads.reader().unwrap().change_position().unwrap();
+    let position = d.daemon.reads.reader().unwrap().read_position().unwrap();
     let options = ReadOptions {
         view: View::Context,
         at: Some(polylogue_model::read::ReadAt::try_from(position.to_string()).unwrap()),

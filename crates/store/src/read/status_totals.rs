@@ -1,9 +1,8 @@
 //! Message and tool-call totals follow the same session change feed as the
-//! scope index. Hidden notes are read separately from the pinned snapshot.
+//! map of sessions by directory. Hidden notes are read separately from the pinned snapshot.
 
-use super::{Reader, scope::ReadScopeToken};
+use super::Reader;
 use crate::{Result, StoreError};
-use polylogue_model::{ChangePosition, LockExt as _};
 use rusqlite::Connection;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
@@ -11,19 +10,15 @@ use std::sync::LazyLock;
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Counts(u64, u64, u64);
 
+/// Every session's totals at the index commit number `index`.
 pub(super) struct CachedTotals {
-    scope: ReadScopeToken,
-    position: ChangePosition,
+    index: i64,
     rows: HashMap<String, Counts>,
     all: Counts,
     roots: BTreeSet<String>,
 }
 
 impl CachedTotals {
-    fn same_index(&self, scope: &ReadScopeToken, position: &ChangePosition) -> bool {
-        self.scope.same(scope) && self.position.index_instance == position.index_instance
-    }
-
     fn replace(&mut self, id: String, new: Counts, running_root: bool) {
         if running_root {
             self.roots.insert(id.clone());
@@ -51,15 +46,14 @@ fn recount(conn: &Connection) -> Result<Counts> {
 impl Reader<'_> {
     /// Open roots at the exact snapshot whose totals the status read warmed.
     pub(crate) fn status_roots(&self) -> Result<Option<Vec<String>>> {
-        let position = self.change_position()?;
-        let scope = self.scope_token();
-        let held = self.pool.activity_counts.locked();
-        Ok(held
-            .as_ref()
-            .filter(|held| {
-                held.same_index(&scope, &position) && held.position.index == position.index
-            })
-            .map(|held| held.roots.iter().cloned().collect()))
+        let position = self.read_position()?;
+        Ok(self
+            .pool
+            .activity_counts
+            .with(&self.scope_token(), &position.index_instance, |held| {
+                held.filter(|held| held.index == position.index)
+                    .map(|held| held.roots.iter().cloned().collect())
+            }))
     }
 
     pub(super) fn visible_activity_counts(&self) -> Result<(u64, u64, u64)> {
@@ -90,36 +84,26 @@ impl Reader<'_> {
     }
 
     fn activity_counts(&self, conn: &Connection) -> Result<Counts> {
-        if self.pool.reads_build() {
-            return recount(conn);
-        }
-        let position = self.change_position()?;
+        let position = self.read_position()?;
         let scope = self.scope_token();
         let cache = &self.pool.activity_counts;
-        let after = {
-            let held = cache.locked();
-            match held
-                .as_ref()
-                .filter(|held| held.same_index(&scope, &position))
-            {
-                Some(held) if held.position.index == position.index => return Ok(held.all),
-                Some(counts) if counts.position.index > position.index => {
-                    drop(held);
-                    return recount(conn);
-                }
-                Some(held) => Some(held.position.index),
-                None => None,
-            }
+        let after = match cache.with(&scope, &position.index_instance, |held| {
+            held.map(|held| (held.index, held.all))
+        }) {
+            Some((index, all)) if index == position.index => return Ok(all),
+            Some((index, _)) if index > position.index => return recount(conn),
+            Some((index, _)) => Some(index),
+            None => None,
         };
         let mut statement;
         let mut rows = if let Some(after) = after {
             static DELTA: LazyLock<String> = LazyLock::new(|| {
                 format!(
                 "WITH changed(id) AS (
-                  SELECT id FROM main.session INDEXED BY session_changed WHERE changed > ?1
-                  UNION ALL SELECT id FROM main.session INDEXED BY session_summary_changed WHERE summary_changed > ?1
-                  UNION ALL SELECT id FROM main.session INDEXED BY session_live_changed WHERE live_changed > ?1
-                  UNION ALL SELECT session_id FROM main.removed_session INDEXED BY removed_session_changed WHERE changed > ?1
+                  SELECT id FROM main.session INDEXED BY session_commit_number WHERE commit_number > ?1
+                  UNION ALL SELECT id FROM main.session INDEXED BY session_summary_commit_number WHERE summary_commit_number > ?1
+                  UNION ALL SELECT id FROM main.session INDEXED BY session_live_commit_number WHERE live_commit_number > ?1
+                  UNION ALL SELECT session_id FROM main.removed_session INDEXED BY removed_session_commit_number WHERE commit_number > ?1
                 ) SELECT c.id,coalesce(s.message_count,0),coalesce(s.tool_call_count,0),coalesce(s.has_transcript,0),{}
                   FROM (SELECT DISTINCT id FROM changed) c LEFT JOIN main.session s ON s.id=c.id", crate::session_sql::live_root("s"),
             )
@@ -147,8 +131,7 @@ impl Reader<'_> {
         self.check()?;
         if after.is_none() {
             let mut candidate = CachedTotals {
-                scope: scope.clone(),
-                position: position.clone(),
+                index: position.index,
                 rows: HashMap::with_capacity(updates.len()),
                 all: Counts::default(),
                 roots: BTreeSet::new(),
@@ -156,122 +139,155 @@ impl Reader<'_> {
             for (id, counts, root) in updates {
                 candidate.replace(id, counts, root);
             }
-            let mut held = cache.locked();
             self.check()?;
-            if !held.as_ref().is_some_and(|held| {
-                held.same_index(&scope, &position) && held.position.index >= position.index
-            }) {
-                let all = candidate.all;
-                *held = Some(candidate);
-                return Ok(all);
+            let all = candidate.all;
+            let index = position.index;
+            cache.store(scope, position.index_instance, candidate, |held| {
+                held.index >= index
+            });
+            return Ok(all);
+        }
+        let advanced = cache.with(&scope, &position.index_instance, |held| {
+            let current = held?;
+            if current.index == position.index {
+                return Some(Ok(current.all));
             }
-            return Ok(candidate.all);
+            if Some(current.index) != after {
+                // A concurrent reader advanced the cache. Its totals may name
+                // different rows than this pinned reader.
+                return None;
+            }
+            if let Err(error) = self.check() {
+                return Some(Err(error));
+            }
+            for (id, counts, root) in updates {
+                current.replace(id, counts, root);
+            }
+            current.index = position.index;
+            Some(Ok(current.all))
+        });
+        match advanced {
+            Some(counts) => counts,
+            None => recount(conn),
         }
-        let mut held = cache.locked();
-        let Some(current) = held
-            .as_mut()
-            .filter(|held| held.same_index(&scope, &position))
-        else {
-            drop(held);
-            return recount(conn);
-        };
-        if current.position.index == position.index {
-            return Ok(current.all);
-        }
-        if Some(current.position.index) != after {
-            // A concurrent reader advanced the cache. Its totals may name
-            // different rows than this pinned reader.
-            drop(held);
-            return recount(conn);
-        }
-        self.check()?;
-        for (id, counts, root) in updates {
-            current.replace(id, counts, root);
-        }
-        current.position = position;
-        Ok(current.all)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::fixture::writer::{WriterArchive, bash, prose, sid};
-    use polylogue_model::{IdKind, MessageRow, Output, Session, SessionKind};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+mod tests;
 
-    fn exercise(sessions: u32) -> usize {
-        let mut archive = WriterArchive::new();
-        let now = 24 * 60 * 60_000;
-        let mut output = Output::default();
-        for n in 0..sessions {
-            let id = format!("status-{n}");
-            output
-                .sessions
-                .push(Session::new(sid(&id), SessionKind::Main));
-            let message = prose(&id, 0, 1000, "stored prompt").pop().unwrap();
-            output.messages.push(MessageRow {
-                response: None,
-                page_text: false,
-                id_kind: IdKind::Native,
-                offset: u64::from(n),
-                end: u64::from(n) + 1,
-                message,
-            });
-        }
-        archive.write_output(
-            "status-input",
-            "claude-code",
-            "/p/status",
-            output,
-            u64::from(sessions),
-        );
-        archive.writer.derive().unwrap();
-        let pool = crate::ReadPool::open(&archive.archive).unwrap();
-        let old = pool.reader().unwrap();
-        let cold = old.running_candidates(now).unwrap().at(now);
-        assert_eq!(
-            old.visible_activity_counts().unwrap(),
-            (sessions.into(), 0, sessions.into())
-        );
-        assert_eq!(old.running_candidates(now).unwrap().at(now), cold);
+/// Side files of one origin and kind, and how many of them are linked to
+/// the session their path names (index table `side_file`).
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+pub struct SideFiles {
+    pub origin: String,
+    /// A plain word for what they are: `tool outputs`, `file history`.
+    pub kind: String,
+    pub count: u64,
+    /// Of `count`, those linked to a session.
+    pub in_sessions: u64,
+}
 
-        // Use a new input for this session, as a separately observed `.jsonl` would.
-        archive.write("status-0", bash("status-0", 1, now, "true", true, ""));
-        let new = pool.reader().unwrap();
-        let conn = new.conn().unwrap();
-        let ticks = Arc::new(AtomicUsize::new(0));
-        let observed = Arc::clone(&ticks);
-        conn.progress_handler(
-            1,
-            Some(move || {
-                observed.fetch_add(1, Ordering::Relaxed);
-                false
-            }),
-        )
-        .unwrap();
-        let totals = new.visible_activity_counts().unwrap();
-        let running = new.running_candidates(now).unwrap().at(now);
-        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
-        let all = recount(conn).unwrap();
-        assert_eq!(totals, (all.0, all.1, all.2));
-        assert_eq!(totals, (u64::from(sessions) + 2, 1, sessions.into()));
-        assert_eq!(running.len(), 1);
-        assert_eq!(
-            old.visible_activity_counts().unwrap(),
-            (sessions.into(), 0, sessions.into())
-        );
-        ticks.load(Ordering::Relaxed)
+/// One origin's sessions and its newest activity, for status.
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+pub struct OriginSessions {
+    pub origin: String,
+    pub sessions: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_active: Option<polylogue_model::Timestamp>,
+}
+
+impl Reader<'_> {
+    /// Side files by origin and kind, with the count linked to sessions.
+    pub fn side_files(&self) -> Result<Vec<SideFiles>> {
+        let conn = self.conn()?;
+        let mut statement = conn.prepare_cached(
+            "SELECT origin, kind, count(*), count(session_id) FROM main.side_file
+             GROUP BY origin, kind ORDER BY origin, count(*) DESC, kind",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(SideFiles {
+                origin: row.get(0)?,
+                kind: row.get(1)?,
+                count: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+                in_sessions: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    #[test]
-    fn hot_status_totals_and_recent_activity_follow_changed_sessions() {
-        let small = exercise(12);
-        let large = exercise(1_200);
-        assert!(
-            large <= small + 100,
-            "SQLite steps: small {small}, large {large}"
-        );
+    /// The side files linked to one session, by kind and count; what a
+    /// session's read lists beside its transcript.
+    pub fn session_side_files(&self, session_id: &str) -> Result<Vec<(String, u64)>> {
+        let conn = self.conn()?;
+        let mut statement = conn.prepare_cached(
+            "SELECT kind, count(*) FROM main.side_file WHERE session_id = ?1
+             GROUP BY kind ORDER BY count(*) DESC, kind",
+        )?;
+        let rows = statement.query_map([session_id], |row| {
+            Ok((
+                row.get(0)?,
+                u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Each origin's sessions with a transcript and its newest activity.
+    pub fn origin_sessions(&self) -> Result<Vec<OriginSessions>> {
+        let conn = self.conn()?;
+        let mut statement = conn.prepare_cached(
+            "SELECT origin, count(*), max(last_active_at) FROM main.session
+             WHERE has_transcript <> 0 GROUP BY origin ORDER BY origin",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(OriginSessions {
+                origin: row.get(0)?,
+                sessions: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                newest_active: row
+                    .get::<_, Option<i64>>(2)?
+                    .and_then(polylogue_model::Timestamp::from_unix_ms),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The last 20 finished runs of each stage, newest first, for estimates.
+    pub fn stage_runs(&self) -> Result<Vec<crate::activity::StageRun>> {
+        let conn = self.conn()?;
+        let mut statement = conn.prepare_cached(
+            "SELECT name, unit, done, seconds, ended_at FROM (
+                 SELECT *, row_number() OVER (PARTITION BY name ORDER BY ended_at DESC) AS n
+                 FROM main.stage_run)
+             WHERE n <= 20 ORDER BY name, ended_at DESC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+        let mut runs = Vec::new();
+        for row in rows {
+            let (name, unit, done, seconds, ended_at) = row?;
+            let unit = crate::activity::Unit::from_name(&unit).ok_or_else(|| {
+                StoreError::stored_data(format!("stage_run holds an unknown unit {unit:?}"))
+            })?;
+            runs.push(crate::activity::StageRun {
+                name,
+                unit,
+                done: u64::try_from(done).unwrap_or(0),
+                seconds,
+                ended_at,
+            });
+        }
+        Ok(runs)
     }
 }

@@ -32,15 +32,11 @@ stored_names! {
         NotBuilt => "not_built",
         NotYetAvailable => "not_yet_available",
         IndexBuilding => "index_building",
-        PrimaryContextMissing => "primary_context_missing",
-        PrimaryContextPending => "primary_context_pending",
-        PrimaryContextStale => "primary_context_stale",
         Refused => "refused",
         OperatorRequired => "operator_required",
         EmbeddingsOff => "embeddings_off",
         Confirm => "confirm",
         Rejected => "rejected",
-        PrimaryContextRefused => "primary_context_refused",
         NotFound => "not_found",
         UnknownChatAction => "unknown_chat_action",
         UnknownChatActionAttachment => "unknown_chat_action_attachment",
@@ -77,9 +73,6 @@ stored_names! {
         Internal => "internal",
         Import => "import",
         Embed => "embed",
-        SinexUnavailable => "sinex_unavailable",
-        PrimaryContextUnavailable => "primary_context_unavailable",
-        PrimaryContextInvalid => "primary_context_invalid",
     }
 }
 impl From<query_language::ErrorKind> for Code {
@@ -264,7 +257,7 @@ reasons! {
         "`{text}` is not a time: {problem}";
     HistoricalContextTakesNoAround "historical_context_takes_no_around" => BadRequest {}
         "historical context does not accept around; select its context message";
-    PositionFromAnotherGeneration "position_from_another_generation" => BadRequest {}
+    PositionFromAnotherIndexInstance "position_from_another_index_instance" => BadRequest {}
         "read --at position belongs to another index generation";
     PositionAhead "position_ahead" => BadRequest {}
         "read --at position is ahead of this reader";
@@ -301,8 +294,8 @@ reasons! {
         "a figure needs a saved query name";
     WatchDuration "watch_duration" => BadValue { text: String }
         "a watch needs a duration such as 20m, not `{text}`";
-    KeptRowsMissing "kept_rows_missing" => BadRequest {}
-        "a kept result needs its rows";
+    SavedRowsMissing "saved_rows_missing" => BadRequest {}
+        "a saved result needs its rows";
     BadSavedName "bad_saved_name" => BadValue { name: String }
         "`{name}` is not a saved query name";
     /// A reference that names an annotation family where one exact
@@ -312,6 +305,18 @@ reasons! {
     /// A reference to a record of another kind than the operation takes.
     WrongKind "wrong_kind" => BadRequest { reference: String, expected: String }
         "{reference} is not a {expected}";
+    /// An `answer allow` by an author who is neither the operator nor the one
+    /// who started that hosted session here.
+    AllowNeedsOperator "allow_needs_operator" => OperatorRequired { session: String }
+        "only the operator, or the author who started {session} here, allows its requests; anyone may deny one; the operator runs `polylogue {session} answer allow`";
+    /// A paid embedding run asked for by another author than the operator.
+    /// Its preview is attached as the reason's `preview` field.
+    PaidEmbeddingNeedsOperator "paid_embedding_needs_operator" => OperatorRequired { provider: String }
+        "only the operator runs a paid embedding with {provider}; this is its preview; the operator runs `polylogue embed --yes` from a terminal";
+    /// A setting only the operator writes, revises or withdraws, asked for by
+    /// another author.
+    OperatorOnlySetting "operator_required" => OperatorRequired { key: String, reason: String }
+        "only the operator changes {key}: {reason}; the operator runs `polylogue set {key} VALUE` from a terminal";
     /// An annotation's value that does not have its kind's shape.
     BadAnnotationValue "bad_value" => BadValue { kind: String, problem: String }
         "the {kind} value is malformed: {problem}";
@@ -324,12 +329,12 @@ reasons! {
     /// value, an abstention, a confidence or a rationale.
     NotAllowedByRubric "not_allowed_by_rubric" => BadRequest { key: String, part: String }
         "the rubric does not allow {part} for `{key}`";
-    PassNotByAuthor "pass_not_by_author" => BadRequest {}
-        "a rubric value's origin must be a pass opened by its author";
-    PassForAnotherRubric "pass_for_another_rubric" => BadRequest {}
-        "the rubric value's pass names another rubric";
-    PassRequired "pass_required" => BadRequest {}
-        "a rubric value needs an exact pass origin";
+    RubricRunNotByAuthor "rubric_run_not_by_author" => BadRequest {}
+        "a rubric value's origin must be a rubric run opened by its author";
+    RubricRunForAnotherRubric "rubric_run_for_another_rubric" => BadRequest {}
+        "the rubric value's rubric run names another rubric";
+    RubricRunRequired "rubric_run_required" => BadRequest {}
+        "a rubric value needs an exact rubric run origin";
     BasesSpanFamilies "bases_span_families" => BadRequest {}
         "one revision must name bases of one annotation family, or of families holding one slot";
     /// A revision that would take a uniqueness slot other records hold.
@@ -392,6 +397,9 @@ reasons! {
         "archive {archive} is {recorded}, but configuration requests {requested}; select its recorded mode or another archive";
     ArchiveModeMissing "archive_mode_missing" => Refused { archive: String }
         "archive {archive} has no recorded mode; fix its configuration before creating it";
+    /// Stored bytes whose record (`archive/inputs.db`) is missing.
+    ArchiveRecordMissing "archive_record_missing" => Refused { archive: String }
+        "archive {archive} has segments but no inputs.db; put archive/ back from the backup it was taken with";
     /// A storage mode this version of Polylogue does not build.
     ModeNotBuilt "mode_not_built" => NotBuilt { mode: String }
         "{mode} mode is not built in this version of Polylogue";
@@ -399,18 +407,18 @@ reasons! {
         "a query hash takes 8 to 64 hexadecimal characters, not `{prefix}`";
     SeenMarkNeedsItem "seen_mark_needs_item" => BadRequest {}
         "a seen mark on a session names a message or block";
-    SeenFromAnotherGeneration "seen_from_another_generation" => Conflict {}
+    SeenFromAnotherIndexInstance "seen_from_another_index_instance" => Conflict {}
         "the seen mark belongs to another index generation; read the session again";
-    BadCoverage "bad_coverage" => BadRequest { problem: String }
+    BadFileWalk "bad_file_walk" => BadRequest { problem: String }
         "the capture coverage is refused: {problem}";
     /// A context budget too small for a required part of the brief.
     BudgetTooSmall "budget_too_small" => BadRequest { part: String }
         "the context budget cannot fit {part}; increase budget_tokens";
     WithdrawalCycle "withdrawal_cycle" => BadRequest { revision: String }
         "withdrawals of {revision} form a cycle";
-    /// A kept result whose stored body does not have the kept shape.
-    BadKeptResult "bad_kept_result" => BadRequest { id: String, field: String, problem: String }
-        "kept result `{id}` field {field}: {problem}";
+    /// A saved result whose stored body does not have the kept shape.
+    BadSavedResult "bad_saved_result" => BadRequest { id: String, field: String, problem: String }
+        "saved result `{id}` field {field}: {problem}";
     /// The daemon did not answer a request a surface forwarded to it.
     DaemonDidNotAnswer "daemon_did_not_answer" => DaemonRequired {}
         "the Polylogue daemon did not answer; it is stopped or busy";

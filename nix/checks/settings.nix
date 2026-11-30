@@ -18,13 +18,15 @@ let
       http = {
         listen = "127.0.0.1:7788";
         auth_token_file = "/run/credentials/http";
+        tls_cert = "/run/credentials/http-cert.pem";
+        tls_key = "/run/credentials/http-key.pem";
       };
       day = {
         zone = "Europe/Warsaw";
         start = "03:00:00";
       };
     };
-    signals = {
+    notices = {
       notifications = {
         away_command = {
           program = "/bin/notify";
@@ -58,7 +60,7 @@ assert lib.assertMsg (
       archive = "/srv/minimal";
       http = { };
     };
-    signals = {
+    notices = {
       notifications = { };
       value_targets = { };
       action_commands = { };
@@ -74,7 +76,7 @@ assert lib.assertMsg (refused {
 }) "Authored settings must not become deployment options.";
 assert lib.assertMsg (refused {
   path = "/archive";
-  signals.notifications.deadline_ms = 0;
+  notices.notifications.deadline_ms = 0;
 }) "Notification deadlines must be positive.";
 assert lib.assertMsg (refused {
   path = "/archive";
@@ -95,7 +97,7 @@ assert lib.assertMsg (
       http = { };
       day.zone = "Europe/Warsaw";
     };
-    signals = {
+    notices = {
       notifications = { };
       value_targets = { };
       action_commands = { };

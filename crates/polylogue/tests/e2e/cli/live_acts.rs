@@ -20,11 +20,12 @@ fn fixture(root: &Path, harness: &str, script: &str) -> (crate::Fixture, super::
         std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
-    let env = crate::Fixture::new(&root.join("archive"), &home, &root.join("config"));
-    let runtime = root.join("runtime").join("r".repeat(108));
-    std::fs::create_dir_all(&runtime).unwrap();
+    // A runtime directory too long for a socket address, shared by the
+    // daemon and its clients.
+    let env = crate::Fixture::new(&root.join("archive"), &home, &root.join("config"))
+        .with_runtime(root.join("runtime").join("r".repeat(108)));
     let mut command = env.command();
-    command.env("PATH", path).env("XDG_RUNTIME_DIR", runtime);
+    command.env("PATH", path);
     let daemon = start_daemon_with(&env, command);
     wait_status(&env, |status| status["store"]["messages"] == 1);
     (env, daemon)
@@ -181,10 +182,8 @@ done
     );
     assert_eq!(started.status.code(), Some(0), "{started:?}");
     assert_eq!(json(&started)["session"], "gemini-cli:morrow");
-    let answer = cli(
-        &env,
-        &["--json", "session:gemini-cli:morrow", "answer", "allow"],
-    );
+    // Allowing is the operator's (or the starter's, here a script).
+    let answer = env.operator_output(&["--json", "session:gemini-cli:morrow", "answer", "allow"]);
     assert_eq!(answer.status.code(), Some(0), "{answer:?}");
     let value = json(&answer);
     let row = &step(&value)[0];
@@ -308,10 +307,8 @@ done
         step(&json(&out))["reached"][0]["deliveries"][0].clone()
     };
     let release_prompt = || {
-        let result = cli(
-            &env,
-            &["--json", "session:gemini-cli:morrow", "answer", "allow"],
-        );
+        let result =
+            env.operator_output(&["--json", "session:gemini-cli:morrow", "answer", "allow"]);
         assert_eq!(result.status.code(), Some(0), "{result:?}");
     };
     let log = root.path().join("prompts.jsonl");
@@ -344,7 +341,8 @@ done
     release_prompt();
     // The relay can receive the queued prompt, but the daemon cannot commit
     // its outcome while this connection holds the archive's write lock.
-    let mut archive = rusqlite::Connection::open(env.archive().join("archive.db")).unwrap();
+    let mut archive =
+        rusqlite::Connection::open(env.archive().join("archive/authored.db")).unwrap();
     let locked = archive
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
@@ -359,12 +357,7 @@ done
     }
     drop(daemon);
     drop(locked);
-    let mut command = env.command();
-    command.env(
-        "XDG_RUNTIME_DIR",
-        root.path().join("runtime").join("r".repeat(108)),
-    );
-    let _daemon = start_daemon_with(&env, command);
+    let _daemon = start_daemon_with(&env, env.command());
     let replay = sent("lost", 5);
     assert_eq!(replay["outcome"], "unknown");
     assert_eq!(replay["delivery"], lost["delivery"]);
@@ -406,4 +399,125 @@ done
         ],
     );
     assert_eq!(stopped.status.code(), Some(0), "{stopped:?}");
+}
+
+/// A message claimed by a session's hook survives the daemon being killed
+/// between the claim (the hand-over) and the hook's receipt: the restarted
+/// daemon neither offers it again nor marks it `not_sent`, its outcome
+/// stays `unknown`, and the late receipt resolves it.
+#[test]
+fn a_claimed_message_stays_unknown_and_unoffered_after_a_kill_before_its_receipt() {
+    use rustix::process::{Pid, Signal, kill_process};
+    use std::io::Write as _;
+    let root = tempfile::tempdir().unwrap();
+    let (env, mut daemon) = fixture(root.path(), "claude", "#!/bin/sh\nexit 99\n");
+    // A session-start hook event makes s1 a running session with a hook.
+    let mut hook = env.command();
+    hook.args([
+        "internal",
+        "hook",
+        "SessionStart",
+        "--harness",
+        "claude-code",
+    ])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+    let mut child = hook.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            json!({"session_id": "s1", "cwd": root.path(), "hook_event_name": "SessionStart", "source": "startup"})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let started = child.wait_with_output().unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    wait_status(&env, |status| {
+        let running = status["running"]["sessions"]
+            .as_array()
+            .is_some_and(|sessions| {
+                sessions
+                    .iter()
+                    .any(|session| session["session"] == "claude-code:s1")
+            });
+        assert!(
+            running || std::time::Instant::now() < until,
+            "s1 never ran after its hook: {started:?}; status: {status}"
+        );
+        running
+    });
+    let sent = cli(
+        &env,
+        &[
+            "--json",
+            "session:claude-code:s1",
+            "send",
+            "pick up the release notes",
+        ],
+    );
+    assert_eq!(sent.status.code(), Some(0), "{sent:?}");
+    let row = step(&json(&sent))["reached"][0]["deliveries"][0].clone();
+    assert_eq!(row["channel"], "hook", "{row}");
+    assert_eq!(row["outcome"], "prepared", "{row}");
+    let delivery = row["delivery"].as_str().unwrap().to_owned();
+    let claim = || {
+        let out = cli(
+            &env,
+            &[
+                "--json",
+                "internal",
+                "mail-claim",
+                "--session",
+                "claude-code:s1",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        json(&out)["deliveries"].clone()
+    };
+    let outcome = || {
+        let out = cli(
+            &env,
+            &[
+                "--json",
+                &format!("deliveries where id:{delivery}"),
+                "--fields",
+                "id,outcome",
+            ],
+        );
+        query_rows(&out)["rows"].clone()
+    };
+    // The hook takes the message: from here it may reach the model.
+    let claimed = claim();
+    assert_eq!(claimed[0]["id"], delivery.as_str(), "{claimed}");
+    assert_eq!(outcome(), json!([{"id": delivery, "outcome": "unknown"}]));
+
+    let pid = Pid::from_raw(daemon.0.id().try_into().unwrap()).unwrap();
+    kill_process(pid, Signal::KILL).unwrap();
+    daemon.0.wait().unwrap();
+    let _daemon = start_daemon_with(&env, env.command());
+
+    assert_eq!(claim(), json!([]), "a claim is never handed out twice");
+    assert_eq!(outcome(), json!([{"id": delivery, "outcome": "unknown"}]));
+    let receipt = cli(
+        &env,
+        &[
+            "--json",
+            "internal",
+            "delivery-event",
+            "--delivery",
+            &delivery,
+            "--outcome",
+            "delivered",
+        ],
+    );
+    assert_eq!(receipt.status.code(), Some(0), "{receipt:?}");
+    wait_status(&env, |status| {
+        status["pending_writes"]["delivery_outcomes"] == 0
+    });
+    assert_eq!(outcome(), json!([{"id": delivery, "outcome": "delivered"}]));
 }

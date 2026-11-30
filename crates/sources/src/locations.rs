@@ -1,15 +1,21 @@
 //! The files tools write beside their transcripts, and files that are account
 //! state or program data. Paths are relative to the tool's own home.
 use crate::Root;
+use polylogue_model::SessionId;
+use std::path::{Component, Path};
 
 pub struct Tool {
     pub name: &'static str,
     pub root: Root,
-    pub locations: &'static [&'static str],
+    pub locations: &'static [Location],
     pub ignored: &'static [(&'static str, &'static str)],
     /// A directory of the home whose subdirectories are each a full home of
     /// the tool (Hermes profiles).
     pub profiles: Option<&'static str>,
+    /// Other directories the tool's own configuration can put some of its
+    /// files in (Codex's SQLite home), walked with the same ignored list
+    /// so the tool's files there are classified as they are in its home.
+    pub other_roots: &'static [Root],
     /// Whether a git working tree inside the home is the user's own project
     /// rather than the tool's data.
     pub user_projects: bool,
@@ -17,6 +23,294 @@ pub struct Tool {
     pub parsed_by: Option<&'static str>,
     /// The origin of the tool's compressed (`.zst`) files.
     pub compressed: Option<&'static str>,
+}
+
+polylogue_model::stored_names! {
+    /// What a side file is: a file a tool keeps beside its sessions that is
+    /// stored but not read as a session. Stored in the index's `side_file`
+    /// table and shown by `status`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub enum SideKind {
+        /// A tool output too long for the transcript.
+        ToolOutput => "tool output",
+        /// A file's content before an edit, or a checkpoint of the tree.
+        FileHistory => "file history",
+        TodoList => "todo list",
+        /// One task of a task list.
+        Task => "task",
+        Plan => "plan",
+        /// What the tool remembers across sessions.
+        Memory => "memory",
+        /// A subagent's or session's description beside its transcript.
+        AgentMetadata => "agent metadata",
+        /// A background or scheduled job's state.
+        BackgroundJob => "background job",
+        /// A workflow run's snapshot.
+        Workflow => "workflow",
+        WorkflowScript => "workflow script",
+        /// The tool's own list of a project's sessions.
+        SessionIndex => "session index",
+        /// A run on another machine and how it was started.
+        RemoteRun => "remote run",
+        Paste => "paste",
+        Team => "team",
+        UsageData => "usage data",
+        HistorySummary => "history summary",
+        /// The shell environment a session's commands ran in.
+        ShellSnapshot => "shell snapshot",
+        /// Which process runs which session now.
+        LiveState => "live session state",
+        DebugLog => "debug log",
+        McpLog => "MCP server log",
+        /// The prompts typed, across sessions.
+        PromptHistory => "prompt history",
+        /// A session file of a layout no reader reads.
+        SessionFile => "session file",
+        /// A rollout compressed by the tool.
+        CompressedRollout => "compressed rollout",
+        Attachment => "attachment",
+        Suggestion => "suggestion",
+        /// A file the agent wrote for its conversation (task lists, plans,
+        /// walkthroughs).
+        AgentArtifact => "agent artifact",
+        Annotation => "annotation",
+        Knowledge => "knowledge",
+        Settings => "settings",
+        /// The tool's own state between runs.
+        ToolState => "tool state",
+        Database => "database",
+        /// A request the tool sent to a model, written out whole.
+        RequestDump => "request dump",
+        Trace => "trace",
+        /// Standing instructions the tool reads at every start.
+        Instructions => "instructions",
+        /// A local file a session's records refer to, captured beside them.
+        LocalFile => "attached local file",
+        /// An image, audio file or page an export carries beside its
+        /// conversations.
+        ExportAsset => "export attachment",
+    }
+}
+
+/// A side file's kind and the session its path names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SideFile {
+    /// The tool whose file it is (`claude-code`), or the origin when the
+    /// file is no one tool's (`export-file`).
+    pub tool: &'static str,
+    pub kind: SideKind,
+    pub session: Option<SessionId>,
+}
+
+impl SideFile {
+    pub const fn unlinked(tool: &'static str, kind: SideKind) -> Self {
+        Self {
+            tool,
+            kind,
+            session: None,
+        }
+    }
+}
+
+/// A place a tool keeps files, relative to its home, and what they are.
+#[derive(Debug, Clone, Copy)]
+pub struct Location {
+    /// A glob of path components: `*` within one, `**` for any number.
+    pub pattern: &'static str,
+    pub kind: SideKind,
+    /// The origin whose session the files belong to and the component of
+    /// the path that names it, when the path names one.
+    pub session: Option<(&'static str, SessionIn)>,
+}
+
+/// Which component of a path relative to the tool's home names a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionIn {
+    /// The directory at this position (counted from 0).
+    Directory(usize),
+    /// The file name up to its first `.`, when the file is at this position.
+    FileStem(usize),
+}
+
+const fn at(pattern: &'static str, kind: SideKind) -> Location {
+    Location {
+        pattern,
+        kind,
+        session: None,
+    }
+}
+
+impl Location {
+    const fn session_directory(self, origin: &'static str, position: usize) -> Self {
+        Self {
+            session: Some((origin, SessionIn::Directory(position))),
+            ..self
+        }
+    }
+
+    const fn session_file(self, origin: &'static str, position: usize) -> Self {
+        Self {
+            session: Some((origin, SessionIn::FileStem(position))),
+            ..self
+        }
+    }
+
+    /// The session `relative` (a path under the home, as components) names.
+    fn session_of(&self, relative: &[&str]) -> Option<SessionId> {
+        let (origin, at) = self.session?;
+        let native = match at {
+            SessionIn::Directory(n) if n + 1 < relative.len() => relative[n],
+            SessionIn::FileStem(n) if n + 1 == relative.len() => {
+                relative[n].split('.').next().unwrap_or_default()
+            }
+            _ => return None,
+        };
+        crate::document::session_id(origin, native)
+    }
+}
+
+/// The side file an input of `origin` at `path` is, from the origin's
+/// declaration; `None` when the origin's files are not side files or the
+/// path is no place the origin declares.
+pub fn side_file(origin: &str, path: &str) -> Option<SideFile> {
+    (crate::origin::by_name(origin)?.side_file?)(Path::new(path))
+}
+
+/// The pattern a file no location or ignored entry names is counted under,
+/// from its path relative to the walked root: its top directory and its
+/// extension (`plugins/**/*.js`, `*.txt`, `cache/**/*`), so a changed
+/// location or file name shows as its own row. A top directory with a digit
+/// in its name (a date, an ID) is `*`, which keeps the rows few.
+pub fn unrecognized_pattern(relative: &Path) -> String {
+    let names: Vec<_> = relative
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(name.to_string_lossy()),
+            _ => None,
+        })
+        .collect();
+    let file = match names.last().and_then(|name| {
+        name.rsplit_once('.')
+            .map(|(stem, ext)| (stem.is_empty(), ext.to_owned()))
+    }) {
+        Some((false, extension)) => format!("*.{extension}"),
+        _ => "*".to_owned(),
+    };
+    match names.as_slice() {
+        [] | [_] => file,
+        [top, ..] if top.chars().any(|c| c.is_ascii_digit()) => format!("*/**/{file}"),
+        [top, ..] => format!("{top}/**/{file}"),
+    }
+}
+
+/// A file found at one of [`TOOLS`]' locations, from its full path. The
+/// home is where the path's start ends in the tool's default home (or one
+/// of its profiles); a home moved by its variable is found as the start
+/// that leaves the longest path matching a location.
+pub fn tool_side_file(path: &Path) -> Option<SideFile> {
+    let names: Vec<&str> = path
+        .components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect();
+    let mut best: Option<((bool, isize), &Tool, &Location, usize)> = None;
+    for tool in TOOLS {
+        for start in 0..names.len() {
+            let relative = &names[start..];
+            let Some(location) = tool
+                .locations
+                .iter()
+                .find(|location| matches(relative, location.pattern))
+            else {
+                continue;
+            };
+            // A deeper home is the more specific one; without a home, the
+            // longest relative path.
+            let rank = if tool.is_home(&names[..start]) {
+                (false, -(start as isize))
+            } else {
+                (true, start as isize)
+            };
+            if best.as_ref().is_none_or(|(known, ..)| rank < *known) {
+                best = Some((rank, tool, location, start));
+            }
+        }
+    }
+    let (_, tool, location, start) = best?;
+    Some(SideFile {
+        tool: tool.name,
+        kind: location.kind,
+        session: location.session_of(&names[start..]),
+    })
+}
+
+/// A file of the `claude-code-side` origin, its kind and session named by
+/// the reader's own rule for where it lies ([`crate::claude_code::side`]).
+pub fn claude_code_side_file(path: &Path) -> Option<SideFile> {
+    use crate::claude_code::side::SideFileKind;
+    let (kind, session) = match SideFileKind::from_path(path)? {
+        SideFileKind::Todos { session, .. } => (SideKind::TodoList, Some(session)),
+        SideFileKind::Task { session } => (SideKind::Task, Some(session)),
+        SideFileKind::Meta { session, .. } => (SideKind::AgentMetadata, session),
+        SideFileKind::JobState | SideFileKind::JobTimeline => (SideKind::BackgroundJob, None),
+        SideFileKind::FileSnapshot { session, .. } => (SideKind::FileHistory, Some(session)),
+        SideFileKind::ToolResult { session, .. } => (SideKind::ToolOutput, Some(session)),
+        SideFileKind::Plan => (SideKind::Plan, None),
+        SideFileKind::Memory => (SideKind::Memory, None),
+    };
+    Some(SideFile {
+        tool: crate::claude_code::ORIGIN,
+        kind,
+        session: session
+            .and_then(|native| crate::document::session_id(crate::claude_code::ORIGIN, &native)),
+    })
+}
+
+impl Tool {
+    /// Whether `start` ends in the tool's default home or one of its
+    /// profiles.
+    fn is_home(&self, start: &[&str]) -> bool {
+        let home: Vec<&str> = self.root.default.split('/').collect();
+        start.ends_with(&home)
+            || self.profiles.is_some_and(|profiles| {
+                start.len() >= home.len() + 2
+                    && start[start.len() - 2] == profiles
+                    && start[..start.len() - 2].ends_with(&home)
+            })
+    }
+}
+
+/// Whether the components `names` match `pattern` whole.
+fn matches(names: &[&str], pattern: &str) -> bool {
+    fn components(names: &[&str], segs: &[&str]) -> bool {
+        match segs.split_first() {
+            None => names.is_empty(),
+            Some((&"**", rest)) => (0..=names.len()).any(|n| components(&names[n..], rest)),
+            Some((seg, rest)) => names
+                .split_first()
+                .is_some_and(|(name, tail)| wildcard(seg, name) && components(tail, rest)),
+        }
+    }
+    let segs: Vec<&str> = pattern.split('/').filter(|seg| !seg.is_empty()).collect();
+    components(names, &segs)
+}
+
+/// Whether `name` matches `pattern`, where `*` stands for any run of
+/// characters.
+fn wildcard(pattern: &str, name: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == name,
+        Some((head, tail)) => {
+            let Some(rest) = name.strip_prefix(head) else {
+                return false;
+            };
+            (0..=rest.len())
+                .filter(|&cut| rest.is_char_boundary(cut))
+                .any(|cut| wildcard(tail, &rest[cut..]))
+        }
+    }
 }
 
 pub const HERMES_ROOT: Root = Root {
@@ -43,32 +337,38 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "claude-code",
         profiles: None,
+        other_roots: &[],
         user_projects: true,
         parsed_by: None,
         compressed: None,
         root: crate::claude_code::ROOT,
         locations: &[
-            "*.meta.json",
-            "tool-results/**",
-            "memory/**",
-            "todos/**",
-            "tasks/**",
-            "plans/**",
-            "file-history/**",
-            "jobs/**",
-            "projects/*/*/workflows/*.json",
-            "workflows/scripts/*.js",
-            "projects/*/sessions-index.json",
-            "projects/*/bridge-pointer.json",
-            "projects/*/*/remote-agents/*.meta.json",
-            "paste-cache/*.txt",
-            "teams/*.json",
-            "usage-data/**",
-            "history-summaries/*.md",
-            "shell-snapshots/*.sh",
-            "sessions/*.json",
-            "debug/**",
-            "mcp-logs/**",
+            at("*.meta.json", SideKind::AgentMetadata),
+            at("tool-results/**", SideKind::ToolOutput),
+            at("memory/**", SideKind::Memory),
+            at("todos/**", SideKind::TodoList),
+            at("tasks/**", SideKind::Task).session_directory("claude-code", 1),
+            at("plans/**", SideKind::Plan),
+            at("file-history/**", SideKind::FileHistory).session_directory("claude-code", 1),
+            at("jobs/**", SideKind::BackgroundJob),
+            at("projects/*/*/workflows/*.json", SideKind::Workflow)
+                .session_directory("claude-code", 2),
+            at("workflows/scripts/*.js", SideKind::WorkflowScript),
+            at("projects/*/sessions-index.json", SideKind::SessionIndex),
+            at("projects/*/bridge-pointer.json", SideKind::RemoteRun),
+            at(
+                "projects/*/*/remote-agents/*.meta.json",
+                SideKind::RemoteRun,
+            )
+            .session_directory("claude-code", 2),
+            at("paste-cache/*.txt", SideKind::Paste),
+            at("teams/*.json", SideKind::Team),
+            at("usage-data/**", SideKind::UsageData),
+            at("history-summaries/*.md", SideKind::HistorySummary),
+            at("shell-snapshots/*.sh", SideKind::ShellSnapshot),
+            at("sessions/*.json", SideKind::LiveState),
+            at("debug/**", SideKind::DebugLog).session_file("claude-code", 1),
+            at("mcp-logs/**", SideKind::McpLog),
         ],
         ignored: &[
             ("**/*-wal", "database sidecar"),
@@ -94,17 +394,21 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "codex",
         profiles: None,
+        other_roots: &[crate::codex::database::ROOT],
         user_projects: false,
         parsed_by: None,
         compressed: Some("codex-compressed"),
         root: crate::codex::ROOT,
         locations: &[
-            "sessions/**/rollout-*.jsonl.zst",
-            "archived_sessions/**",
-            "memories/**/*.md",
-            "attachments/**",
-            "shell_snapshots/**",
-            "ambient-suggestions/**",
+            at(
+                "sessions/**/rollout-*.jsonl.zst",
+                SideKind::CompressedRollout,
+            ),
+            at("archived_sessions/**", SideKind::SessionFile),
+            at("memories/**/*.md", SideKind::Memory),
+            at("attachments/**", SideKind::Attachment),
+            at("shell_snapshots/**", SideKind::ShellSnapshot),
+            at("ambient-suggestions/**", SideKind::Suggestion),
         ],
         ignored: &[
             ("**/*-wal", "database sidecar"),
@@ -112,6 +416,7 @@ pub static TOOLS: &[Tool] = &[
             ("**/*-journal", "database sidecar"),
             ("auth.json", "secret or account state"),
             ("logs_*.sqlite*", "diagnostic log"),
+            ("log/**", "diagnostic log"),
             ("thread_history_*.sqlite*", "derived copy of rollouts"),
             ("sqlite/codex-dev.db*", "developer database"),
             ("worktrees/**", "program files"),
@@ -135,6 +440,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "gemini-cli",
         profiles: None,
+        other_roots: &[],
         user_projects: false,
         parsed_by: None,
         compressed: None,
@@ -143,16 +449,16 @@ pub static TOOLS: &[Tool] = &[
             default: ".gemini",
         },
         locations: &[
-            "tmp/*/chats/session-*.json",
-            "tmp/*/chats/session-*.jsonl",
-            "tmp/*/chats/*/*.json",
-            "tmp/*/tool-outputs/session-*/*",
-            "tmp/*/logs.json",
-            "history/**",
-            "history/*/.git/refs/**",
-            "history/*/.git/objects/**",
-            "history/*/.git/HEAD",
-            "history/*/.git/packed-refs",
+            at("tmp/*/chats/session-*.json", SideKind::SessionFile),
+            at("tmp/*/chats/session-*.jsonl", SideKind::SessionFile),
+            at("tmp/*/chats/*/*.json", SideKind::SessionFile),
+            at("tmp/*/tool-outputs/session-*/*", SideKind::ToolOutput),
+            at("tmp/*/logs.json", SideKind::PromptHistory),
+            at("history/**", SideKind::FileHistory),
+            at("history/*/.git/refs/**", SideKind::FileHistory),
+            at("history/*/.git/objects/**", SideKind::FileHistory),
+            at("history/*/.git/HEAD", SideKind::FileHistory),
+            at("history/*/.git/packed-refs", SideKind::FileHistory),
         ],
         ignored: &[
             ("**/*-wal", "database sidecar"),
@@ -168,6 +474,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "antigravity",
         profiles: None,
+        other_roots: &[],
         user_projects: false,
         parsed_by: None,
         compressed: None,
@@ -176,19 +483,20 @@ pub static TOOLS: &[Tool] = &[
             default: ".gemini/antigravity",
         },
         locations: &[
-            "conversations/*.pb",
-            "brain/**",
-            "annotations/*.pbtxt",
-            "implicit/**",
-            "code_tracker/**",
-            "knowledge/**",
-            "user_settings.pb",
+            at("conversations/*.pb", SideKind::SessionFile),
+            at("brain/**", SideKind::AgentArtifact).session_directory("antigravity", 1),
+            at("annotations/*.pbtxt", SideKind::Annotation),
+            at("implicit/**", SideKind::Memory),
+            at("code_tracker/**", SideKind::FileHistory),
+            at("knowledge/**", SideKind::Knowledge),
+            at("user_settings.pb", SideKind::Settings),
         ],
         ignored: ANTIGRAVITY_IGNORED,
     },
     Tool {
         name: "antigravity-cli",
         profiles: None,
+        other_roots: &[],
         user_projects: false,
         parsed_by: None,
         compressed: None,
@@ -197,40 +505,45 @@ pub static TOOLS: &[Tool] = &[
             default: ".gemini/antigravity-cli",
         },
         locations: &[
-            "conversations/*.db",
-            "history.jsonl",
-            "brain/**",
-            "brain/*/.system_generated/logs/*.jsonl",
-            "annotations/**",
-            "implicit/**",
-            "knowledge/**",
-            "jetski_state.pbtxt",
+            at("conversations/*.db", SideKind::SessionFile),
+            at("history.jsonl", SideKind::PromptHistory),
+            at(
+                "brain/*/.system_generated/logs/*.jsonl",
+                SideKind::SessionFile,
+            )
+            .session_directory("antigravity", 1),
+            at("brain/**", SideKind::AgentArtifact).session_directory("antigravity", 1),
+            at("annotations/**", SideKind::Annotation),
+            at("implicit/**", SideKind::Memory),
+            at("knowledge/**", SideKind::Knowledge),
+            at("jetski_state.pbtxt", SideKind::ToolState),
         ],
         ignored: ANTIGRAVITY_IGNORED,
     },
     Tool {
         name: "hermes",
         profiles: Some("profiles"),
+        other_roots: &[],
         user_projects: false,
         parsed_by: None,
         compressed: None,
         root: HERMES_ROOT,
         locations: &[
-            "state.db",
-            "verification_evidence.db",
-            "sessions/session_*.json",
-            "sessions/saved/*.json",
-            "sessions/request_dump_*.json",
-            "observability/nemo-relay/atif/*.json",
-            "observability/nemo-relay/atof/*.jsonl",
-            "observability/nemo-relay/usage.json",
-            "pastes/**",
-            ".hermes_history",
-            "memories/**",
-            "checkpoints/**",
-            "cron/**",
-            "SOUL.md",
-            "config.yaml",
+            at("state.db", SideKind::Database),
+            at("verification_evidence.db", SideKind::Database),
+            at("sessions/session_*.json", SideKind::SessionFile),
+            at("sessions/saved/*.json", SideKind::SessionFile),
+            at("sessions/request_dump_*.json", SideKind::RequestDump),
+            at("observability/nemo-relay/atif/*.json", SideKind::Trace),
+            at("observability/nemo-relay/atof/*.jsonl", SideKind::Trace),
+            at("observability/nemo-relay/usage.json", SideKind::UsageData),
+            at("pastes/**", SideKind::Paste),
+            at(".hermes_history", SideKind::PromptHistory),
+            at("memories/**", SideKind::Memory),
+            at("checkpoints/**", SideKind::FileHistory),
+            at("cron/**", SideKind::BackgroundJob),
+            at("SOUL.md", SideKind::Instructions),
+            at("config.yaml", SideKind::Settings),
         ],
         ignored: &[
             ("**/*-wal", "database sidecar"),
@@ -250,6 +563,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "grok-cli",
         profiles: None,
+        other_roots: &[],
         user_projects: false,
         parsed_by: None,
         compressed: None,
@@ -258,11 +572,11 @@ pub static TOOLS: &[Tool] = &[
             default: ".grok",
         },
         locations: &[
-            "sessions/*/*/**",
-            "sessions/*/prompt_history.jsonl",
-            "memory-v2/**",
-            "memtrace/**",
-            "worktrees.db",
+            at("sessions/*/prompt_history.jsonl", SideKind::PromptHistory),
+            at("sessions/*/*/**", SideKind::SessionFile).session_directory("grok-cli", 2),
+            at("memory-v2/**", SideKind::Memory),
+            at("memtrace/**", SideKind::Memory),
+            at("worktrees.db", SideKind::Database),
         ],
         ignored: &[
             ("**/*-wal", "database sidecar"),
@@ -276,22 +590,12 @@ pub static TOOLS: &[Tool] = &[
             ("*.lock", "tool lock"),
         ],
     },
-    Tool {
-        name: "pi",
-        profiles: None,
-        user_projects: false,
-        parsed_by: None,
-        compressed: None,
-        root: Root {
-            env: None,
-            default: ".pi/agent",
-        },
-        locations: &["sessions/**/*.jsonl"],
-        ignored: &[],
-    },
+    // `logs.db` itself is the `llm` origin's location; this entry holds the
+    // home's ignored list.
     Tool {
         name: "llm",
         profiles: None,
+        other_roots: &[],
         user_projects: false,
         parsed_by: None,
         compressed: None,
@@ -299,12 +603,13 @@ pub static TOOLS: &[Tool] = &[
             env: None,
             default: ".config/io.datasette.llm",
         },
-        locations: &["logs.db"],
+        locations: &[],
         ignored: &[("logs.db-*", "database sidecar")],
     },
     Tool {
         name: "antigravity-state",
         profiles: None,
+        other_roots: &[],
         user_projects: false,
         parsed_by: None,
         compressed: None,
@@ -313,9 +618,12 @@ pub static TOOLS: &[Tool] = &[
             default: ".config/Antigravity/User",
         },
         locations: &[
-            "globalStorage/state.vscdb",
-            "workspaceStorage/*/state.vscdb",
+            at("globalStorage/state.vscdb", SideKind::ToolState),
+            at("workspaceStorage/*/state.vscdb", SideKind::ToolState),
         ],
         ignored: &[],
     },
 ];
+
+#[cfg(test)]
+mod tests;

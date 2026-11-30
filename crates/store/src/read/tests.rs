@@ -3,8 +3,7 @@ use crate::fixture::Fixture;
 
 #[test]
 fn closed_pools_refuse_new_readers_and_let_started_reads_finish() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     reader.status(&[]).unwrap();
@@ -28,8 +27,7 @@ fn wait_for_waiters(pool: &ReadPool, count: usize) {
 
 #[test]
 fn concurrent_readers_wait_at_the_cap_and_reuse_released_connections() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = ReadPool::with_budget(&fixture.archive, 2, 8 << 20).unwrap();
     let (started, received) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
@@ -64,8 +62,7 @@ fn concurrent_readers_wait_at_the_cap_and_reuse_released_connections() {
 
 #[test]
 fn close_wakes_all_full_pool_waiters_without_cancelling_a_started_read() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = ReadPool::with_budget(&fixture.archive, 1, 8 << 20).unwrap();
     let reader = pool.reader().unwrap();
     reader.status(&[]).unwrap();
@@ -89,8 +86,7 @@ fn close_wakes_all_full_pool_waiters_without_cancelling_a_started_read() {
 
 #[test]
 fn nested_readers_are_allowed_but_self_exhaustion_refuses() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = ReadPool::with_budget(&fixture.archive, 2, 8 << 20).unwrap();
     let first = pool.reader().unwrap();
     let second = pool.reader().unwrap();
@@ -105,7 +101,7 @@ fn nested_readers_are_allowed_but_self_exhaustion_refuses() {
 #[test]
 fn open_and_begin_failures_release_the_slot_for_waiters() {
     let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     for begin_failure in [false, true] {
         let pool = ReadPool::with_budget(&fixture.archive, 1, 8 << 20).unwrap();
         std::thread::scope(|scope| {
@@ -114,7 +110,7 @@ fn open_and_begin_failures_release_the_slot_for_waiters() {
             let pool = &pool;
             let dir = &dir;
             let attempt = scope.spawn(move || {
-                let result = pool.acquire_with(Lane::Ordinary, None, |path| {
+                let result = pool.acquire_with(ConnectionClass::Ordinary, None, |path| {
                     opening.send(()).unwrap();
                     released.recv().unwrap();
                     if begin_failure {
@@ -143,8 +139,7 @@ fn open_and_begin_failures_release_the_slot_for_waiters() {
 
 #[test]
 fn close_while_connecting_refuses_the_pending_reader_and_releases_its_slot() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = ReadPool::with_budget(&fixture.archive, 1, 8 << 20).unwrap();
     std::thread::scope(|scope| {
         let (opening, opened) = std::sync::mpsc::channel();
@@ -152,7 +147,7 @@ fn close_while_connecting_refuses_the_pending_reader_and_releases_its_slot() {
         let pool = &pool;
         let attempt = scope.spawn(move || {
             assert!(matches!(
-                pool.acquire_with(Lane::Ordinary, None, |path| {
+                pool.acquire_with(ConnectionClass::Ordinary, None, |path| {
                     opening.send(()).unwrap();
                     released.recv().unwrap();
                     pool.connect(path)
@@ -173,8 +168,7 @@ fn close_while_connecting_refuses_the_pending_reader_and_releases_its_slot() {
 
 #[test]
 fn failed_transaction_completion_discards_the_connection_and_releases_its_slot() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = ReadPool::with_budget(&fixture.archive, 1, 8 << 20).unwrap();
     let reader = pool.reader().unwrap();
     reader.conn().unwrap().execute_batch("ROLLBACK").unwrap();
@@ -185,20 +179,19 @@ fn failed_transaction_completion_discards_the_connection_and_releases_its_slot()
 
 #[test]
 fn main_and_attached_cache_targets_leave_room_for_the_optional_vectors_share() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = ReadPool::with_budget(&fixture.archive, 3, (8 << 20) + 123).unwrap();
     let readers: Vec<_> = (0..3).map(|_| pool.reader().unwrap()).collect();
     let mut total = 0;
     for reader in &readers {
-        for schema in ["main", "a"] {
+        for schema in ["main", "inputs", "authored", "queries"] {
             let cache: i64 = reader
                 .conn()
                 .unwrap()
                 .pragma_query_value(Some(schema), "cache_size", |r| r.get(0))
                 .unwrap();
-            // (8 MiB + 123) / (3 readers * 3 databases * 1 KiB) = 910 KiB.
-            assert_eq!(cache, -910);
+            // (8 MiB + 123) / (3 readers * 6 cache shares * 1 KiB) = 455 KiB.
+            assert_eq!(cache, -455);
             total += (-cache) as u64 * 1024;
             let mmap: i64 = reader
                 .conn()
@@ -208,9 +201,11 @@ fn main_and_attached_cache_targets_leave_room_for_the_optional_vectors_share() {
             assert_eq!(mmap, 0);
         }
     }
-    assert_eq!(total, 6 * 910 * 1024);
+    // Four of each slot's six shares are these files; the full-text files
+    // and the vectors take the other two.
+    assert_eq!(total, 3 * 4 * 455 * 1024);
     assert!(ReadPool::with_budget(&fixture.archive, 0, 8 << 20).is_err());
-    assert!(ReadPool::with_budget(&fixture.archive, 3, 3 * 3 * 1024 - 1).is_err());
+    assert!(ReadPool::with_budget(&fixture.archive, 3, 3 * 6 * 1024 - 1).is_err());
 }
 
 #[test]
@@ -233,44 +228,17 @@ fn nested_readers_keep_distinct_consistent_reads_when_connections_are_reused() {
 
 #[test]
 fn status_counts_rows_and_sums_the_session_count_summaries() {
-    use crate::fixture::{MessageFacts, SessionFacts};
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(&dir.path().join("archive")).unwrap();
-    for (name, messages) in [("one", 3), ("two", 2)] {
-        let id = format!("claude-code:{name}");
-        let pk = f
-            .session(SessionFacts {
-                id: &id,
-                kind: "main",
-                ..Default::default()
-            })
-            .unwrap();
-        for i in 0..messages {
-            f.message(
-                pk,
-                MessageFacts {
-                    id: &format!("claude-code:{name}-{i}"),
-                    role: "user",
-                    written_by: "human",
-                    text: Some("text"),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        }
-    }
-    // What the counts summary writes for each session.
-    let summarize = |f: &Fixture| {
-        rusqlite::Connection::open(f.archive.index_db())
-            .unwrap()
-            .execute_batch(
-                "UPDATE session SET message_count=(SELECT count(*) FROM message m WHERE m.session_pk=session.pk)",
-            )
-            .unwrap();
+    use crate::fixture::writer::{WriterArchive, prose};
+    let mut w = WriterArchive::new();
+    let texts = |session: &str, n: u32| -> Vec<_> {
+        (0..n)
+            .flat_map(|i| prose(session, i, 1_000 + i64::from(i), "text"))
+            .collect()
     };
-    summarize(&f);
-    let counted = |f: &Fixture| {
-        let pool = f.reads().unwrap();
+    w.write("one", texts("one", 3));
+    w.write("two", texts("two", 2));
+    let counted = |w: &WriterArchive| {
+        let pool = w.reads().unwrap();
         let reader = pool.reader().unwrap();
         let status = reader.status(&[]).unwrap();
         let rows = |table: &str| -> u64 {
@@ -283,22 +251,20 @@ fn status_counts_rows_and_sums_the_session_count_summaries() {
         assert_eq!(status.sessions, rows("session"));
         assert_eq!(status.documents, rows("document"));
         assert_eq!(status.tool_calls, rows("tool_call"));
-        assert_eq!(status.inputs, rows("a.input"));
-        assert_eq!(status.revisions, rows("a.revision"));
+        assert_eq!(status.inputs, rows("inputs.input"));
+        assert_eq!(status.revisions, rows("inputs.revision"));
         (status.sessions, status.messages, rows("message"))
     };
-    assert_eq!(counted(&f), (2, 5, 5));
-    let index = rusqlite::Connection::open(f.archive.index_db()).unwrap();
-    index
-        .execute_batch(
-            "DELETE FROM block WHERE message_pk IN
-                 (SELECT pk FROM message WHERE id = 'claude-code:one-0');
-             DELETE FROM message WHERE id = 'claude-code:one-0';",
-        )
-        .unwrap();
-    assert_eq!(counted(&f), (2, 5, 4), "messages follow the summaries");
-    summarize(&f);
-    assert_eq!(counted(&f), (2, 4, 4));
+    assert_eq!(counted(&w), (2, 5, 5));
+    // A message appended to `one`, read while the summary worker is held:
+    // the row is stored, the session's count not yet.
+    let pause = w.writer.sender().pause_derive_for_test();
+    w.write_underived("one", prose("one", 3, 2_000, "text"));
+    pause.wait().unwrap();
+    assert_eq!(counted(&w), (2, 5, 6), "messages follow the summaries");
+    pause.release();
+    w.writer.derive().unwrap();
+    assert_eq!(counted(&w), (2, 6, 6));
 }
 
 mod selection;
@@ -318,8 +284,7 @@ mod observations;
 /// already holds one may take another.
 #[test]
 fn lanes_decide_the_reserved_connection_and_one_background_holder() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let pool = ReadPool::with_budget(&fixture.archive, 2, 8 << 20).unwrap();
     let unbounded = &limit::ReadLimit::without_deadline(Default::default());
     let pool = &pool;
@@ -330,20 +295,26 @@ fn lanes_decide_the_reserved_connection_and_one_background_holder() {
         let (held, taken) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
         let holder = scope.spawn(move || {
-            let first = pool.checkout(Lane::Ordinary, unbounded).unwrap();
-            let second = pool.checkout(Lane::Ordinary, unbounded).unwrap();
+            let first = pool.checkout(ConnectionClass::Ordinary, unbounded).unwrap();
+            let second = pool.checkout(ConnectionClass::Ordinary, unbounded).unwrap();
             held.send(()).unwrap();
             released.recv().unwrap();
             drop((first, second));
         });
         taken.recv().unwrap();
         let ordinary = scope
-            .spawn(|| pool.checkout(Lane::Ordinary, &expired()).map(drop))
+            .spawn(|| {
+                pool.checkout(ConnectionClass::Ordinary, &expired())
+                    .map(drop)
+            })
             .join()
             .unwrap();
         assert!(matches!(ordinary, Err(StoreError::ReadDeadlineExceeded)));
         let interactive = scope
-            .spawn(|| pool.checkout(Lane::Interactive, &expired()).map(drop))
+            .spawn(|| {
+                pool.checkout(ConnectionClass::Interactive, &expired())
+                    .map(drop)
+            })
             .join()
             .unwrap();
         assert!(interactive.is_ok(), "{interactive:?}");
@@ -354,29 +325,38 @@ fn lanes_decide_the_reserved_connection_and_one_background_holder() {
         let (held, taken) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
         let holder = scope.spawn(move || {
-            let first = pool.checkout(Lane::Background, unbounded).unwrap();
+            let first = pool
+                .checkout(ConnectionClass::Background, unbounded)
+                .unwrap();
             // The holder's own second background reader is not refused.
-            let second = pool.checkout(Lane::Background, unbounded).unwrap();
+            let second = pool
+                .checkout(ConnectionClass::Background, unbounded)
+                .unwrap();
             held.send(()).unwrap();
             released.recv().unwrap();
             drop((first, second));
         });
         taken.recv().unwrap();
         let other = scope
-            .spawn(|| pool.checkout(Lane::Background, &expired()).map(drop))
+            .spawn(|| {
+                pool.checkout(ConnectionClass::Background, &expired())
+                    .map(drop)
+            })
             .join()
             .unwrap();
         assert!(matches!(other, Err(StoreError::ReadDeadlineExceeded)));
         release.send(()).unwrap();
         holder.join().unwrap();
-        assert!(pool.checkout(Lane::Background, &expired()).is_ok());
+        assert!(
+            pool.checkout(ConnectionClass::Background, &expired())
+                .is_ok()
+        );
     });
 }
 
 #[test]
 fn status_counts_pending_search_text_up_to_a_bound() {
-    let dir = tempfile::tempdir().unwrap();
-    let f = Fixture::new(&dir.path().join("archive")).unwrap();
+    let f = crate::fixture::writer::WriterArchive::new();
     let conn = rusqlite::Connection::open(f.archive.index_db()).unwrap();
     conn.execute_batch(
         "PRAGMA foreign_keys=OFF;

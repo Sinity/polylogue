@@ -13,7 +13,7 @@ pub struct InputKey {
     pub id: String,
     /// The origin that parses it (`claude-code`).
     pub format: String,
-    /// Which route its readings are: the route precedence composes a
+    /// Which route its parses are: the route precedence composes a
     /// message seen through several routes from them.
     pub route: polylogue_model::Route,
 }
@@ -30,7 +30,7 @@ pub struct Observation {
     pub seen_at_ms: i64,
     /// Membership established by this explicit import, independent of byte deduplication.
     pub import: Option<ImportMember>,
-    /// Membership in the original container bytes, independent of imports.
+    /// The container the member was read from, independent of imports.
     pub container: Option<InContainer>,
     /// A tool database's write-ahead log as the read that made this
     /// observation found it; `facts` are the database file's.
@@ -67,14 +67,42 @@ impl ImportMember {
     }
 }
 
-#[derive(
-    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-)]
+/// The container an imported member was read from. The container's bytes
+/// are not stored: this records it (`inputs.container`) and the member's
+/// place in it (`inputs.container_member`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InContainer {
-    pub input: String,
-    pub member_index: u64,
+    /// BLAKE3 of the container file's bytes.
+    pub container: polylogue_model::BlobHash,
+    /// zip | tar | tgz | tar.zst | zstd
+    pub format: String,
+    pub container_length: u64,
+    pub member_count: u64,
+    /// The member's place in the container's own order.
+    pub position: u64,
+    /// file | container
     pub kind: String,
     pub path_bytes: Vec<u8>,
+    /// The member's length as packed in the container.
+    pub stored_length: Option<u64>,
+    /// The container's own checksum for the member, as `crc32:<hex>`.
+    pub checksum: Option<String>,
+    /// The member's time as the container states it, Unix ms.
+    pub modified_at: Option<i64>,
+    /// Where the container itself sits when it is a member of another.
+    pub within: Option<Box<InContainer>>,
+    /// The container's directory entries, carried by one of its members.
+    pub directories: Vec<ContainerDirectory>,
+}
+
+/// A directory entry of a container: recorded in `inputs.container_member`
+/// with no input, so the container's listing is whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerDirectory {
+    pub position: u64,
+    pub path_bytes: Vec<u8>,
+    /// Unix ms, as the container states it.
+    pub modified_at: Option<i64>,
 }
 
 /// One parse step's rows and where they sit in the input's chain.
@@ -109,7 +137,7 @@ pub struct ParsePart {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<polylogue_model::ChainFailure>,
     /// Packed message, text and event rows produced together on the parse pool.
-    /// Default leaves the complete parsed values available for writer fallback.
+    /// Empty until [`Self::prepare`] runs; the writer refuses a step without them.
     #[serde(skip)]
     pub(crate) prepared: PreparedRows,
     pub(crate) comparison: Option<crate::tool_databases::RowComparison>,
@@ -205,7 +233,7 @@ pub struct Batch {
     pub release: InFlight,
     /// The receiver's record of the capture read that produced the body; not
     /// parsed payload data.
-    pub capture_read: Option<crate::capture_read::CaptureRead>,
+    pub capture_read: Option<crate::source_read::SourceRead>,
 }
 
 /// A callback that runs once, when the value holding it is dropped. The

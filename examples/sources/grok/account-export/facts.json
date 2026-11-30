@@ -21,5 +21,15 @@
         }
       ]
     }
-  ]
+  ],
+  "counts": {
+    "records": 4,
+    "used": {
+      "conversation": 1,
+      "export": 1,
+      "response": 2
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

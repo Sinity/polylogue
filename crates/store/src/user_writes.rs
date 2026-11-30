@@ -11,7 +11,7 @@
 
 mod save;
 use crate::{Result, StoreError};
-use rusqlite::{Transaction, params};
+use rusqlite::params;
 
 use polylogue_model::user::{UserOutcome, UserRequest, UserWrite};
 
@@ -139,40 +139,6 @@ pub fn new_request_id() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
-/// Applies one request in `tx`, which the writer commits. `seq` is the
-/// archive's write counter for this transaction.
-#[cfg(test)]
-pub(crate) fn apply(tx: &Transaction<'_>, r: &UserRequest, seq: i64) -> Result<UserOutcome> {
-    apply_resolving(tx, tx, r, seq, Preparation::plain(None)).map(|receipt| receipt.outcome)
-}
-
-pub(crate) fn apply_resolving(
-    tx: &Transaction<'_>,
-    original: &rusqlite::Connection,
-    r: &UserRequest,
-    seq: i64,
-    preparation: Preparation<'_>,
-) -> Result<WriteResult> {
-    let source = crate::source::Source::of(tx)?;
-    apply_using(
-        tx,
-        original,
-        r,
-        seq,
-        &|attachment| {
-            Ok(tx
-                .prepare_cached(
-                    &source.sql("SELECT 1 FROM @source.blob WHERE hash=?1 AND size=?2"),
-                )?
-                .exists(params![
-                    &attachment.blob.0[..],
-                    crate::to_i64(attachment.size, "attachment size is out of range")?
-                ])?)
-        },
-        preparation,
-    )
-}
-
 /// These deliveries already carry their complete body. They need no authored
 /// snapshot, target selection or post-write readback to fix their effect.
 pub(crate) fn prepare_delivery(
@@ -182,14 +148,14 @@ pub(crate) fn prepare_delivery(
         AuthoredEffect, DeliveryChange, DeliveryEvent, DeliveryRecord, PreparedRequest,
     };
     let delivery = match &r.write {
-        UserWrite::Deliver(delivery) | UserWrite::DeliveredAdvice(delivery) => delivery,
+        UserWrite::Deliver(delivery) | UserWrite::Delivered(delivery) => delivery,
         _ => return None,
     };
     // Delivery rows and their receipts store Unix milliseconds;
     // the original request keeps its full timestamp and retry identity.
     let at = polylogue_model::Timestamp::from_unix_ms(r.at.unix_ms())
         .expect("a stored millisecond timestamp remains representable");
-    let events = if matches!(r.write, UserWrite::DeliveredAdvice(_)) {
+    let events = if matches!(r.write, UserWrite::Delivered(_)) {
         vec![DeliveryEvent {
             request: r.id.clone(),
             outcome: polylogue_model::DeliveryOutcome::Delivered,
@@ -202,7 +168,6 @@ pub(crate) fn prepare_delivery(
     Some(PreparedRequest {
         request: r.clone(),
         outcome: UserOutcome {
-            pending: false,
             id: r.id.clone(),
             repeat: false,
         },
@@ -222,15 +187,17 @@ pub(crate) fn prepare_delivery(
     })
 }
 
-pub(crate) fn apply_using(
-    tx: &Transaction<'_>,
+/// Applies one request in `tx`, which the writer commits. `seq` is the
+/// authored.db commit number of this transaction; `original` is the
+/// preparation connection (the index with inputs.db, authored.db and
+/// queries.db attached read-only) the request's references resolve against.
+pub(crate) fn apply_resolving(
+    tx: &rusqlite::Connection,
     original: &rusqlite::Connection,
     r: &UserRequest,
     seq: i64,
-    available: &dyn Fn(&polylogue_model::user::ChatAttachment) -> Result<bool>,
     preparation: Preparation<'_>,
 ) -> Result<WriteResult> {
-    let source = crate::source::Source::of(tx)?;
     if let Some(known) = crate::authored_records::known_request(tx, r)? {
         let mut outcome = known.outcome.clone();
         outcome.repeat = true;
@@ -248,7 +215,6 @@ pub(crate) fn apply_using(
                 outcome: UserOutcome {
                     id: r.id.clone(),
                     repeat: true,
-                    pending: false,
                 },
                 save: None,
                 written: Vec::new(),
@@ -271,10 +237,8 @@ pub(crate) fn apply_using(
     }
     let hash = crate::authored_records::request_hash(r)?;
     tx.execute(
-        &source.sql(
-            "INSERT INTO @source.client_request(id, content_hash, created_at, request, commit_seq)
+        "INSERT INTO authored.request(id, content_hash, created_at, request, commit_number)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        ),
         params![
             r.id,
             &hash[..],
@@ -347,13 +311,11 @@ pub(crate) fn apply_using(
             Ok(UserOutcome {
                 id: r.id.clone(),
                 repeat: false,
-                pending: false,
             })
         }
         UserWrite::ResolveLine { .. } => Ok(UserOutcome {
             id: r.id.clone(),
             repeat: false,
-            pending: false,
         }),
         UserWrite::Assert { annotations } => {
             crate::annotations::write_preparing(tx, annotations, context, &mut resolve_saved)
@@ -400,7 +362,6 @@ pub(crate) fn apply_using(
                 Ok(UserOutcome {
                     id: r.id.clone(),
                     repeat: false,
-                    pending: false,
                 })
             } else {
                 crate::annotations::write_preparing(tx, &statements, context, &mut resolve_saved)
@@ -431,9 +392,9 @@ pub(crate) fn apply_using(
             };
             crate::annotations::write_preparing(tx, &[statement], context, &mut resolve_saved)
         }
-        UserWrite::SignalCommit(commit) => crate::signals::write(tx, r, commit, seq),
+        UserWrite::NoticeCommit(commit) => crate::notices::write(tx, r, commit, seq),
         UserWrite::Alternate { alternate } => crate::alternates::write(tx, r, alternate, seq),
-        UserWrite::Deliver(_) | UserWrite::DeliveredAdvice(_) => {
+        UserWrite::Deliver(_) | UserWrite::Delivered(_) => {
             unreachable!("literal deliveries are applied before resolving other writes")
         }
         UserWrite::DeliveryEvent {
@@ -442,32 +403,35 @@ pub(crate) fn apply_using(
             detail,
         } => {
             let known: bool = tx
-                .prepare_cached(&source.sql("SELECT 1 FROM @source.delivery WHERE id = ?1"))?
+                .prepare_cached("SELECT 1 FROM authored.delivery WHERE id = ?1")?
                 .exists([delivery])?;
             if !known {
                 return Err(StoreError::NotFound(format!("delivery {delivery}")));
             }
-            tx.execute(
-                &source.sql("INSERT OR IGNORE INTO @source.delivery_event(delivery, outcome, at, detail, request, commit_seq)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)"),
-                params![delivery, outcome.as_str(), at, detail, r.id, seq],
+            crate::authored_records::insert_delivery_event(
+                tx,
+                delivery,
+                &polylogue_model::authored::DeliveryEvent {
+                    request: r.id.clone(),
+                    outcome: *outcome,
+                    at: r.at,
+                    detail: detail.clone(),
+                },
+                seq,
             )?;
             Ok(UserOutcome {
-                pending: false,
                 id: delivery.clone(),
                 repeat: false,
             })
         }
         UserWrite::ChatEnqueue(new) => {
-            let id = crate::chat_actions::enqueue(tx, new, at, seq, &r.id, available)?;
+            let id = crate::chat_actions::enqueue(tx, original, new, at, seq, &r.id)?;
             Ok(UserOutcome {
-                pending: false,
                 repeat: id != new.id,
                 id,
             })
         }
         UserWrite::ChatClaim { by } => Ok(UserOutcome {
-            pending: false,
             id: crate::chat_actions::claim(tx, by, at, seq, &r.id)?,
             repeat: false,
         }),
@@ -494,7 +458,6 @@ pub(crate) fn apply_using(
                 },
             )?;
             Ok(UserOutcome {
-                pending: false,
                 id: action.clone(),
                 repeat: false,
             })
@@ -507,7 +470,6 @@ pub(crate) fn apply_using(
         } => {
             crate::chat_actions::decide(tx, action, *approve, by, detail.as_deref(), seq, r)?;
             Ok(UserOutcome {
-                pending: false,
                 id: action.clone(),
                 repeat: false,
             })
@@ -515,20 +477,17 @@ pub(crate) fn apply_using(
         UserWrite::ImportJobStart(new) => {
             let id = crate::import_jobs::start(tx, new, at, seq, &r.id)?;
             Ok(UserOutcome {
-                pending: false,
                 repeat: id != new.id,
                 id,
             })
         }
         UserWrite::ImportJobClaim { by } => Ok(UserOutcome {
-            pending: false,
             id: crate::import_jobs::claim(tx, by, at, seq, &r.id)?,
             repeat: false,
         }),
         UserWrite::ImportJobReport { job, by, report } => {
             crate::import_jobs::report(tx, job, by, report, at, seq, &r.id)?;
             Ok(UserOutcome {
-                pending: false,
                 id: job.clone(),
                 repeat: false,
             })
@@ -536,7 +495,6 @@ pub(crate) fn apply_using(
         UserWrite::ImportJobCancel { job } => {
             crate::import_jobs::cancel(tx, job, at, seq, &r.id)?;
             Ok(UserOutcome {
-                pending: false,
                 id: job.clone(),
                 repeat: false,
             })
@@ -579,8 +537,7 @@ pub(crate) fn apply_using(
     });
     let accepted = accepted.as_ref().unwrap_or(r);
     tx.execute(
-        &source
-            .sql("UPDATE @source.client_request SET outcome=?2,effect=?3,request=?4 WHERE id=?1"),
+        "UPDATE authored.request SET outcome=?2,effect=?3,request=?4 WHERE id=?1",
         params![
             r.id,
             crate::authored_records::pack(&outcome)?,
@@ -601,4 +558,4 @@ pub(crate) fn apply_using(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

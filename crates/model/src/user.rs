@@ -44,7 +44,7 @@ pub struct LineSelection {
     pub matches: Option<serde_json::Value>,
 }
 
-/// One Save step's accepted rows and optional named question and watch.
+/// One Save step's accepted rows and optional named query and watch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Save {
@@ -62,10 +62,9 @@ pub struct Save {
 pub struct SaveReport {
     pub request: String,
     pub saved: Option<SavedPart>,
-    pub saved_rows: KeptPart,
+    pub saved_rows: crate::saved_queries::SavedResultSummary,
     pub watch: Option<WatchPart>,
     pub repeat: bool,
-    pub pending: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -75,13 +74,6 @@ pub struct SavedPart {
     pub name: String,
     pub revision: u32,
     pub new_revision: bool,
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct KeptPart {
-    pub result: String,
-    pub rows: u64,
-    pub at: Timestamp,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -104,7 +96,7 @@ pub struct SaveWatch {
 pub struct SeenMark {
     pub target: String,
     pub item: Option<String>,
-    pub at: crate::ChangePosition,
+    pub at: crate::ReadPosition,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -123,7 +115,7 @@ pub enum UserWrite {
         retained: Option<Box<LineSelection>>,
     },
     /// A trusted daemon checkpoint with its immutable signal pending_delivery and receipts.
-    SignalCommit(Box<crate::signal::Commit>),
+    NoticeCommit(Box<crate::notice::Commit>),
     Alternate {
         alternate: crate::NewAlternate,
     },
@@ -145,10 +137,12 @@ pub enum UserWrite {
         targets: Vec<crate::Reference>,
         reason: Option<String>,
     },
-    /// Context prepared for a recipient, with its exact text.
+    /// Text queued for a recipient before it is handed over (a message in
+    /// the mailbox, an act about to be sent), with its exact text.
     Deliver(Delivery),
-    /// Advice already printed by a hook, recorded with its delivered outcome.
-    DeliveredAdvice(Delivery),
+    /// Context a hook has written to its harness (a brief, an advisory),
+    /// recorded with its `delivered` outcome in one write.
+    Delivered(Delivery),
     /// What happened to a prepared delivery.
     DeliveryEvent {
         delivery: String,
@@ -223,11 +217,11 @@ pub struct Delivery {
     pub refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<LeftOut>,
-    /// The archive write counter of the read the content was prepared from:
-    /// what the recipient's next brief counts as already seen. Absent where
-    /// it was not recorded.
+    /// The read position the content was prepared from: its `authored`
+    /// commit is what the recipient's next brief counts notes as already
+    /// seen through. Absent where it was not recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prepared_position: Option<i64>,
+    pub read_position: Option<crate::ReadPosition>,
 }
 
 /// A reference or section a delivery did not include, and why.
@@ -250,13 +244,13 @@ impl UserWrite {
                 watch: save.watch.clone(),
                 outcomes: None,
             })),
-            Self::Deliver(delivery) | Self::DeliveredAdvice(delivery) => {
+            Self::Deliver(delivery) | Self::Delivered(delivery) => {
                 let mut delivery = delivery.clone();
-                delivery.prepared_position = None;
+                delivery.read_position = None;
                 if matches!(self, Self::Deliver(_)) {
                     Self::Deliver(delivery)
                 } else {
-                    Self::DeliveredAdvice(delivery)
+                    Self::Delivered(delivery)
                 }
             }
             _ => self.clone(),
@@ -283,8 +277,6 @@ pub struct UserOutcome {
     pub id: String,
     /// The request had already been written; nothing changed.
     pub repeat: bool,
-    #[serde(default)]
-    pub pending: bool,
 }
 
 /// A bulk annotation retains the exact resolved target population count.
@@ -294,10 +286,8 @@ pub struct AssertQueryOutcome {
     /// Absent when every row was already tagged and no write was submitted.
     pub id: Option<String>,
     pub repeat: bool,
-    pub pending: bool,
     pub targets: usize,
-    /// Revisions in the accepting request's recorded effects; confirmation
-    /// is still reported separately by `pending`.
+    /// Revisions in the accepting request's recorded effects.
     pub written: usize,
     /// Human reference spellings for targets skipped by the original request.
     pub already: Vec<String>,
@@ -312,7 +302,6 @@ impl AssertQueryOutcome {
         Self {
             id: Some(outcome.id),
             repeat: outcome.repeat,
-            pending: outcome.pending,
             targets,
             written,
             already: already.iter().map(ToString::to_string).collect(),
@@ -322,7 +311,6 @@ impl AssertQueryOutcome {
         Self {
             id: None,
             repeat: false,
-            pending: false,
             targets: already.len(),
             written: 0,
             already: already.iter().map(ToString::to_string).collect(),

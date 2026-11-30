@@ -1,10 +1,13 @@
 //! Captured bytes reach the index in the one order the two writers need:
-//! their blobs are put into the byte home ([`crate::bytes`]), their input,
+//! their blobs are put into the byte store ([`crate::bytes`]), their input,
 //! revision, extent and observation rows commit in the archive
 //! ([`crate::archive::writer`]), and only then are their parsed rows handed
 //! to the index writer, as parses of stored bytes. The first two steps run
-//! on the calling thread; puts waiting together share one sync and groups
-//! waiting together share one archive commit.
+//! on the capture thread: a group handed over returns at once, and the
+//! groups waiting together, up to [`CAPTURE_BYTES`] of new bytes, share one
+//! segment sync and one archive commit. An atomic group is stored alone; a
+//! merged group that fails is stored again group by group, so one bad group
+//! costs only itself.
 use super::*;
 use crate::archive::writer::agreement::Agreement;
 use crate::archive::writer::{Group, Outcome};
@@ -13,10 +16,10 @@ use polylogue_model::LockExt as _;
 use std::collections::BTreeMap;
 use std::io::Read as _;
 
-/// Parsed rows of bytes the archive has committed, handed to the index
+/// ParsedGroup rows of bytes the archive has committed, handed to the index
 /// writer together. An atomic group's rows commit together or not at all.
 /// A group with no rows waits for the index to take in its archive commit.
-pub(super) struct Parsed {
+pub(super) struct ParsedGroup {
     pub batches: Vec<Batch>,
     pub atomic: bool,
     /// Every batch only parses bytes stored before (no capture of new bytes
@@ -26,7 +29,7 @@ pub(super) struct Parsed {
     pub reply: Reply,
 }
 
-/// Who waits for a [`Parsed`] group.
+/// Who waits for a [`ParsedGroup`] group.
 pub(super) enum Reply {
     /// Nobody: a failure is reported at the next flush.
     Nobody,
@@ -36,7 +39,7 @@ pub(super) enum Reply {
     Stored {
         stored: Vec<StoredInput>,
         positions: Vec<usize>,
-        reply: SyncSender<Vec<Result<StoredInput>>>,
+        reply: SyncSender<Vec<Result<Committed>>>,
     },
 }
 
@@ -55,10 +58,10 @@ fn is_atomic_capture_group(items: &[PreparedBatch]) -> bool {
                 .capture_read
                 .as_ref()
                 .is_some_and(|capture_read| {
-                    capture_read.route == crate::capture_read::ReadRoute::ExplicitImport
+                    capture_read.route == crate::source_read::ReadRoute::ExplicitImport
                         || matches!(
-                            capture_read.generation,
-                            Some(crate::capture_read::ObservedState::Database { .. })
+                            capture_read.file_state,
+                            Some(crate::source_read::SourceFileState::Database { .. })
                         )
                 })
     })
@@ -105,7 +108,7 @@ impl WriterSender {
     /// failure after the hand-over is reported at the next flush.
     pub fn send(&self, mut batch: Batch) -> Result<()> {
         prepare_batches(&self.0.location, &mut [&mut batch])?;
-        let replay = replayed_input(&batch);
+        let replay = caught_up_input(&batch);
         if batch.stores() {
             if batch.parse.is_empty() {
                 return self.0.archive.hand_over(Group::Captured {
@@ -113,6 +116,7 @@ impl WriterSender {
                     added: Default::default(),
                     agreements: Vec::new(),
                     atomic: false,
+                    staged: Default::default(),
                 });
             }
             let committed = self.0.archive.commit(Group::Captured {
@@ -120,6 +124,7 @@ impl WriterSender {
                 added: Default::default(),
                 agreements: Vec::new(),
                 atomic: false,
+                staged: Default::default(),
             })?;
             let Outcome::Stored(stored) = committed.outcome else {
                 return Err(StoreError::internal("a captured group restored a record"));
@@ -131,7 +136,7 @@ impl WriterSender {
             batch = batch.into_parsed(chain);
         }
         self.0
-            .send(Msg::Batch(Parsed {
+            .send(IndexWriterMessage::Batch(ParsedGroup {
                 batches: vec![batch],
                 atomic: false,
                 replay,
@@ -141,8 +146,9 @@ impl WriterSender {
     }
 
     /// Stores a group of batches and their prepared files and waits for
-    /// their parsed rows to commit.
-    pub fn store_group(&self, group: Vec<PreparedBatch>) -> Result<Vec<Result<StoredInput>>> {
+    /// their parsed rows to commit; answers, per batch, where its bytes are
+    /// stored and what its parse committed.
+    pub fn store_group(&self, group: Vec<PreparedBatch>) -> Result<Vec<Result<Committed>>> {
         self.enqueue_group(group)?
             .recv()
             .map_err(|_| StoreError::WriterGone)
@@ -150,14 +156,32 @@ impl WriterSender {
 
     /// Puts the group's files and commits its archive rows, then hands its
     /// parsed rows to the index writer; the receiver answers once they are
-    /// committed, with where each batch is stored. Parsed rows of independent
+    /// committed, with where each batch is stored. ParsedGroup rows of independent
     /// inputs that are refused together are written again batch by batch, so
     /// one bad batch costs only itself; one capture group (a package, one
     /// consistent database read) succeeds or fails as a whole.
     pub fn enqueue_group(
         &self,
+        group: Vec<PreparedBatch>,
+    ) -> Result<Receiver<Vec<Result<Committed>>>> {
+        self.enqueue(group, false)
+    }
+
+    /// As [`Self::enqueue_group`], for a live input's group: the capture
+    /// thread closes the commit it is forming when this group arrives, so a
+    /// live change waits for at most the groups already taken.
+    pub fn enqueue_live_group(
+        &self,
+        group: Vec<PreparedBatch>,
+    ) -> Result<Receiver<Vec<Result<Committed>>>> {
+        self.enqueue(group, true)
+    }
+
+    fn enqueue(
+        &self,
         mut group: Vec<PreparedBatch>,
-    ) -> Result<Receiver<Vec<Result<StoredInput>>>> {
+        live: bool,
+    ) -> Result<Receiver<Vec<Result<Committed>>>> {
         let mut batches: Vec<_> = group.iter_mut().map(|item| &mut item.batch).collect();
         prepare_batches(&self.0.location, &mut batches)?;
         let (reply, wait) = sync_channel(1);
@@ -166,15 +190,189 @@ impl WriterSender {
             return Ok(wait);
         }
         let atomic = is_atomic_capture_group(&group);
-        let replay = group.iter().all(|item| replayed_input(&item.batch));
-        let stored = match self.store_rows(&mut group, atomic) {
-            Ok(stored) => stored,
-            Err(StoreError::WriterGone) => return Err(StoreError::WriterGone),
-            Err(error) => {
-                let _ = reply.send(errors(group.len(), error));
-                return Ok(wait);
+        let replay = group.iter().all(|item| caught_up_input(&item.batch));
+        self.0.capture.hand(CaptureJob {
+            group,
+            atomic,
+            replay,
+            live,
+            reply,
+        })?;
+        Ok(wait)
+    }
+}
+
+/// A group handed to the capture thread, with who waits for it.
+pub(super) struct CaptureJob {
+    group: Vec<PreparedBatch>,
+    atomic: bool,
+    replay: bool,
+    /// A live input's group: it closes the commit being formed.
+    live: bool,
+    reply: SyncSender<Vec<Result<Committed>>>,
+}
+
+impl CaptureJob {
+    /// The decoded size of the bytes the group puts.
+    fn new_bytes(&self) -> u64 {
+        self.group
+            .iter()
+            .flat_map(|item| &item.files)
+            .map(PreparedBytes::len)
+            .sum()
+    }
+}
+
+/// New bytes of the groups one capture commit takes together at most.
+pub(super) const CAPTURE_BYTES: u64 = 64 << 20;
+
+/// The capture thread's queue and how many groups it still holds.
+#[derive(Default)]
+pub(super) struct CaptureQueue {
+    sender: Mutex<Option<std::sync::mpsc::Sender<CaptureJob>>>,
+    held: Mutex<usize>,
+    handed_on: std::sync::Condvar,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl CaptureQueue {
+    pub(super) fn start(queue: &WriterQueue) -> Result<()> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        *queue.capture.sender.locked() = Some(sender);
+        let writer = WriterSender(queue.clone());
+        let thread = polylogue_model::spawn_named("polylogue-capture", move || {
+            writer.capture_loop(&receiver);
+        })?;
+        *queue.capture.thread.locked() = Some(thread);
+        Ok(())
+    }
+
+    fn hand(&self, job: CaptureJob) -> Result<()> {
+        let sender = self.sender.locked();
+        let sender = sender.as_ref().ok_or(StoreError::WriterGone)?;
+        *self.held.locked() += 1;
+        sender.send(job).map_err(|failed| {
+            *self.held.locked() -= 1;
+            drop(failed);
+            StoreError::WriterGone
+        })
+    }
+
+    fn done(&self, count: usize) {
+        let mut held = self.held.locked();
+        *held -= count;
+        if *held == 0 {
+            self.handed_on.notify_all();
+        }
+    }
+
+    /// Waits until every group handed over so far has gone on to the index
+    /// writer (or failed).
+    pub(super) fn wait_handed_on(&self) {
+        let mut held = self.held.locked();
+        while *held > 0 {
+            held = polylogue_model::unpoisoned(self.handed_on.wait(held));
+        }
+    }
+
+    /// Ends the thread after the groups it holds; later groups are refused.
+    pub(super) fn stop(&self) {
+        drop(self.sender.locked().take());
+        if let Some(thread) = self.thread.locked().take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl WriterSender {
+    fn capture_loop(&self, receiver: &std::sync::mpsc::Receiver<CaptureJob>) {
+        let mut next = None;
+        loop {
+            let first = match next.take() {
+                Some(job) => job,
+                None => match receiver.recv() {
+                    Ok(job) => job,
+                    Err(_) => return,
+                },
+            };
+            let mut jobs = vec![first];
+            if !jobs[0].atomic && !jobs[0].live {
+                let mut bytes = jobs[0].new_bytes();
+                // Every group waiting now, never waiting for more. A live
+                // group closes the commit: it is stored next, on its own.
+                while bytes < CAPTURE_BYTES {
+                    match receiver.try_recv() {
+                        Ok(job) if !job.atomic && !job.live => {
+                            bytes += job.new_bytes();
+                            jobs.push(job);
+                        }
+                        Ok(job) => {
+                            next = Some(job);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
             }
-        };
+            let count = jobs.len();
+            self.store_jobs(jobs);
+            self.0.capture.done(count);
+        }
+    }
+
+    /// Stores the groups together, then hands each one's parsed rows on. A
+    /// failure of the groups together stores each again on its own.
+    fn store_jobs(&self, mut jobs: Vec<CaptureJob>) {
+        if jobs.len() == 1 {
+            let job = jobs.pop().expect("one job");
+            self.store_job(job);
+            return;
+        }
+        let mut merged: Vec<PreparedBatch> = jobs
+            .iter()
+            .flat_map(|job| job.group.iter())
+            .map(|item| PreparedBatch {
+                batch: item.batch.archive_rows(),
+                files: item.files.clone(),
+            })
+            .collect();
+        match self.store_rows(&mut merged, false) {
+            Ok(stored) => {
+                let mut stored = stored.into_iter();
+                for job in jobs {
+                    let stored: Vec<StoredInput> = stored.by_ref().take(job.group.len()).collect();
+                    self.hand_on(job, stored);
+                }
+            }
+            Err(_) => {
+                for job in jobs {
+                    self.store_job(job);
+                }
+            }
+        }
+    }
+
+    fn store_job(&self, mut job: CaptureJob) {
+        match self.store_rows(&mut job.group, job.atomic) {
+            Ok(stored) => self.hand_on(job, stored),
+            // A writer that is gone drops the reply: the caller is told the
+            // writer is gone, not that its group failed.
+            Err(StoreError::WriterGone) => {}
+            Err(error) => {
+                let _ = job.reply.send(errors(job.group.len(), error));
+            }
+        }
+    }
+
+    /// Hands a stored group's parsed rows to the index writer.
+    fn hand_on(&self, job: CaptureJob, stored: Vec<StoredInput>) {
+        let CaptureJob {
+            group,
+            atomic,
+            replay,
+            live: _,
+            reply,
+        } = job;
         let mut parsed = Vec::new();
         let mut positions = Vec::new();
         for (position, (item, stored)) in group.into_iter().zip(&stored).enumerate() {
@@ -187,19 +385,17 @@ impl WriterSender {
         // A group without parsed rows is answered once the index has taken
         // in what its commit changed (the progress of the chains it stored),
         // as one with parsed rows is once they commit.
-        self.0
-            .send(Msg::Batch(Parsed {
-                batches: parsed,
-                atomic,
-                replay,
-                reply: Reply::Stored {
-                    stored,
-                    positions,
-                    reply,
-                },
-            }))
-            .map_err(|_| StoreError::WriterGone)?;
-        Ok(wait)
+        // A writer gone drops the reply: its receiver reports it gone.
+        let _ = self.0.send(IndexWriterMessage::Batch(ParsedGroup {
+            batches: parsed,
+            atomic,
+            replay,
+            reply: Reply::Stored {
+                stored,
+                positions,
+                reply,
+            },
+        }));
     }
 
     /// Puts the group's files and commits its archive rows.
@@ -211,20 +407,31 @@ impl WriterSender {
             .iter_mut()
             .flat_map(|item| item.files.drain(..))
             .collect();
-        let put = if files.is_empty() {
-            crate::bytes::Put::default()
-        } else {
-            self.0.bytes.put_all(files)?
-        };
-        put.report(&mut self.0.archive.report().locked());
+        // The bytes are synced here; their blob rows commit with the
+        // capture rows in one `inputs.db` transaction.
+        // Agreements read the new bytes from their encodings: their blob
+        // rows are not committed until the capture commit below.
+        let encodings: BTreeMap<polylogue_model::BlobHash, PreparedBytes> = files
+            .iter()
+            .map(|file| (file.hash(), file.clone()))
+            .collect();
+        let staged = self.0.bytes.stage_all(files)?;
+        staged.put.report(&mut self.0.archive.report().locked());
         crate::fault::check("capture.between_put_and_commit", "")?;
-        let agreements = self.agreements(group)?;
+        let agreements = self.agreements(group, &encodings)?;
+        let rows = crate::archive::writer::Staged {
+            extents: staged.extents.clone(),
+            end: staged.end.clone(),
+        };
         let committed = self.0.archive.commit(Group::Captured {
             batches: group.iter().map(|item| item.batch.archive_rows()).collect(),
-            added: put.added,
+            added: Default::default(),
             agreements,
             atomic,
-        })?;
+            staged: rows,
+        });
+        staged.finish(committed.is_ok());
+        let committed = committed?;
         crate::fault::check("capture.after_commit", "")?;
         let Outcome::Stored(stored) = committed.outcome else {
             return Err(StoreError::internal("a captured group restored a record"));
@@ -241,7 +448,11 @@ impl WriterSender {
     /// byte ([`crate::archive::writer::agreement`]). The new bytes are put
     /// already; they are compared here, before the commit, so the archive
     /// writer never reads bytes while user writes wait.
-    fn agreements(&self, group: &[PreparedBatch]) -> Result<Vec<Option<Agreement>>> {
+    fn agreements(
+        &self,
+        group: &[PreparedBatch],
+        encodings: &BTreeMap<polylogue_model::BlobHash, PreparedBytes>,
+    ) -> Result<Vec<Option<Agreement>>> {
         let mut agreements = Vec::with_capacity(group.len());
         let mut reads = None;
         for item in group {
@@ -255,16 +466,13 @@ impl WriterSender {
                 continue;
             };
             if reads.is_none() {
-                let conn = rusqlite::Connection::open_in_memory()?;
-                let uri = format!("file:{}?mode=ro", self.0.location.archive_db().display());
-                conn.execute("ATTACH DATABASE ?1 AS a", [uri])?;
-                crate::source::views(&conn)?;
+                let conn = super::open_archive_reads(&self.0.location)?;
                 reads = Some((conn, Arc::new(self.0.location.blobs()?)));
             }
             let (conn, store) = reads.as_ref().expect("opened reads");
             let lengths: BTreeMap<i64, u64> = conn
                 .prepare_cached(
-                    "SELECT chain, max(length) FROM source_revision WHERE input = ?1 GROUP BY chain",
+                    "SELECT chain, max(length) FROM inputs.revision WHERE input = ?1 GROUP BY chain",
                 )?
                 .query_map([&b.input.id], |row| {
                     Ok((row.get(0)?, row.get::<_, i64>(1)?))
@@ -273,7 +481,7 @@ impl WriterSender {
                 .collect::<rusqlite::Result<_>>()?;
             let latest: Option<i64> = conn
                 .prepare_cached(
-                    "SELECT chain FROM source_revision WHERE input = ?1 ORDER BY number DESC LIMIT 1",
+                    "SELECT chain FROM inputs.revision WHERE input = ?1 ORDER BY number DESC LIMIT 1",
                 )?
                 .query_row([&b.input.id], |row| row.get(0))
                 .optional()?;
@@ -281,7 +489,10 @@ impl WriterSender {
             let new_bytes = || -> Result<Box<dyn std::io::Read>> {
                 let mut reader: Box<dyn std::io::Read> = Box::new(std::io::empty());
                 for part in new_blob.parts().filter(|part| part.size > 0) {
-                    let blob = store.read(&hashed_blobs::Hash(part.hash.0))?;
+                    let blob: Box<dyn std::io::Read> = match encodings.get(&part.hash) {
+                        Some(encoding) => Box::new(encoding.reader()?),
+                        None => Box::new(store.read(&hashed_blobs::Hash(part.hash.0))?),
+                    };
                     reader = Box::new(reader.chain(blob));
                 }
                 Ok(reader)
@@ -293,7 +504,6 @@ impl WriterSender {
                 let length = lengths.get(&chain).copied().unwrap_or(0);
                 let stored = crate::blobs::StoredChain::load_on(
                     conn,
-                    "source_",
                     &source,
                     &b.input.id,
                     chain,
@@ -338,6 +548,7 @@ impl WriterSender {
         }])?
         .pop()
         .or_internal("a stored group answered nothing")?
+        .map(|committed| committed.stored)
     }
 
     /// Stores bytes no input holds as one blob; `file` is the private file
@@ -348,9 +559,8 @@ impl WriterSender {
         file: Option<PreparedBytes>,
     ) -> Result<BlobHash> {
         let Some(file) = file else {
-            let conn = crate::archive::open_read(&self.0.location.archive_db())?;
-            return match crate::blobs::load_extent(&conn, "", &hashed_blobs::Hash(new_blob.hash.0))?
-            {
+            let conn = super::open_archive_reads(&self.0.location)?;
+            return match crate::blobs::load_extent(&conn, &hashed_blobs::Hash(new_blob.hash.0))? {
                 Some(_) => Ok(new_blob.hash),
                 None => Err(StoreError::Invalid("new blob has no prepared bytes".into())),
             };
@@ -367,6 +577,189 @@ impl WriterSender {
         put.report(&mut self.0.archive.report().locked());
         Ok(new_blob.hash)
     }
+}
+
+/// Takes in what the index keeps of inputs.db commits after `after` through
+/// `through` (group `capture_facts`, layout/GROUPS.md): each touched input's
+/// place in the catch-up order, with its newest activity (the file's
+/// modification time when the observation has file facts, else the time it
+/// was read), and, for an input whose path is a side file of its origin, the
+/// file's kind and the session its path names. Upserts only, so taking a
+/// commit in again changes nothing.
+pub(crate) fn take_in_inputs(tx: &Transaction<'_>, after: u64, through: u64) -> Result<()> {
+    let (after, through) = (after as i64, through as i64);
+    tx.prepare_cached(
+        "INSERT INTO catch_up_order(input, format, chain, observed_at)
+         SELECT t.input, i.origin,
+                coalesce((SELECT r.chain FROM inputs.revision r
+                          WHERE r.input = t.input AND r.commit_number <= ?2
+                          ORDER BY r.number DESC LIMIT 1), 0),
+                max(t.at)
+         FROM (SELECT input, coalesce(file_mtime_ns / 1000000, seen_at) AS at FROM inputs.observation
+               WHERE commit_number > ?1 AND commit_number <= ?2
+               UNION ALL
+               SELECT input, coalesce(file_mtime_ns / 1000000, seen_at) FROM inputs.revision
+               WHERE commit_number > ?1 AND commit_number <= ?2) t
+         JOIN inputs.input i ON i.id = t.input
+         WHERE true
+         GROUP BY t.input
+         ON CONFLICT(input) DO UPDATE SET chain = excluded.chain, format = excluded.format,
+             observed_at = CASE WHEN excluded.observed_at IS NULL THEN observed_at
+                                WHEN observed_at IS NULL THEN excluded.observed_at
+                                ELSE max(observed_at, excluded.observed_at) END",
+    )?
+    .execute(params![after, through])?;
+    // Side files: the newest path each touched input was observed at.
+    let observed: Vec<(String, String, Vec<u8>)> = tx
+        .prepare_cached(
+            "SELECT o.input, i.origin, o.path_bytes FROM inputs.observation o
+             JOIN inputs.input i ON i.id = o.input
+             WHERE o.commit_number > ?1 AND o.commit_number <= ?2
+               AND o.id = (SELECT max(n.id) FROM inputs.observation n
+                           WHERE n.input = o.input AND n.commit_number <= ?2)",
+        )?
+        .query_map(params![after, through], |row| {
+            <(String, String, Vec<u8>)>::try_from(row)
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (input, origin, path) in observed {
+        let path = String::from_utf8_lossy(&path);
+        let Some(side) = polylogue_sources::locations::side_file(&origin, &path) else {
+            continue;
+        };
+        tx.prepare_cached(
+            "INSERT INTO side_file(input, origin, kind, session_id) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(input) DO UPDATE SET origin = excluded.origin, kind = excluded.kind,
+                 session_id = excluded.session_id",
+        )?
+        .execute(params![
+            input,
+            // The tool whose file it is: `tool-context` holds every tool's.
+            side.tool,
+            side.kind.as_str(),
+            side.session.as_ref().map(SessionId::to_string),
+        ])?;
+    }
+    Ok(())
+}
+
+/// Takes in how recent each parsed chain is after inputs.db commits `after`
+/// through `through` ([`crate::parse_state::take_in_latest_revision`]): a
+/// new revision of a chain, an append or a rewrite back to its bytes, makes
+/// it its input's latest. Returns the inputs whose current chain (the most
+/// recent parsed one) changed; their sessions are composed again, as a newly
+/// current chain shows other parses.
+pub(crate) fn take_in_revisions(
+    tx: &Transaction<'_>,
+    after: u64,
+    through: u64,
+) -> Result<Vec<i64>> {
+    let chains: Vec<(i64, i64)> = tx
+        .prepare_cached(
+            "SELECT DISTINCT k.pk, r.chain FROM inputs.revision r JOIN input_key k ON k.id = r.input
+             JOIN parse_state p ON p.input_pk = k.pk AND p.chain = r.chain
+             WHERE r.commit_number > ?1 AND r.commit_number <= ?2",
+        )?
+        .query_map(params![after as i64, through as i64], |row| {
+            <(i64, i64)>::try_from(row)
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    // The input's most recent parsed chain, which composition shows.
+    let current = |input_pk: i64| -> Result<Option<i64>> {
+        Ok(tx
+            .prepare_cached(
+                "SELECT chain FROM parse_state WHERE input_pk = ?1 AND state = 'parsed'
+                 ORDER BY coalesce(latest_revision, chain) DESC, chain DESC LIMIT 1",
+            )?
+            .query_row([input_pk], |row| row.get(0))
+            .optional()?)
+    };
+    let mut before = BTreeMap::new();
+    for &(input_pk, _) in &chains {
+        if let std::collections::btree_map::Entry::Vacant(entry) = before.entry(input_pk) {
+            entry.insert(current(input_pk)?);
+        }
+    }
+    for &(input_pk, chain) in &chains {
+        crate::parse_state::take_in_latest_revision(tx, input_pk, chain)?;
+    }
+    // An append moves its own chain's revision and leaves it current; only
+    // a change of the current chain shows other parses.
+    let mut moved = Vec::new();
+    for (input_pk, was) in before {
+        if current(input_pk)? != was {
+            moved.push(input_pk);
+        }
+    }
+    Ok(moved)
+}
+
+impl WriterSender {
+    /// Replaces the stored file census with `counts`, measured now: replies
+    /// use it, marked as from the previous run, after a start until the
+    /// first new census is in. Sent without waiting; a failure is logged.
+    pub fn record_file_census(&self, counts: crate::read::FileCounts) {
+        if self.0.send(IndexWriterMessage::Census(counts)).is_err() {
+            crate::log!(warning, "writer: file census: the writer has stopped");
+        }
+    }
+
+    /// Stores finished stages' rates for later estimates (`stage_run`),
+    /// keeping the latest 20 of each stage. Sent without waiting.
+    pub fn record_stage_runs(&self, runs: Vec<crate::activity::StageRun>) {
+        if runs.is_empty() {
+            return;
+        }
+        if self.0.send(IndexWriterMessage::StageRuns(runs)).is_err() {
+            crate::log!(warning, "writer: stage runs: the writer has stopped");
+        }
+    }
+}
+
+/// Writes a census in one index transaction, replacing the last one.
+pub(super) fn write_census(tx: &Transaction<'_>, counts: &crate::read::FileCounts) -> Result<()> {
+    let measured_at = Timestamp::from(jiff::Timestamp::now()).unix_ms();
+    tx.execute("DELETE FROM file_census", [])?;
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO file_census(origin, kind, state, count, measured_at) VALUES (?1, '', ?2, ?3, ?4)
+         ON CONFLICT(origin, kind, state) DO UPDATE SET count = count + excluded.count",
+    )?;
+    for count in &counts.counts {
+        insert.execute(params![
+            count.origin,
+            polylogue_model::StoredName::as_str(count.state),
+            i64::try_from(count.count).unwrap_or(i64::MAX),
+            measured_at
+        ])?;
+    }
+    Ok(())
+}
+
+/// Stores stage runs, keeping the latest 20 of each stage.
+pub(super) fn write_stage_runs(
+    tx: &Transaction<'_>,
+    runs: &[crate::activity::StageRun],
+) -> Result<()> {
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO stage_run(name, unit, done, seconds, ended_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for run in runs {
+        insert.execute(params![
+            run.name,
+            polylogue_model::StoredName::as_str(run.unit),
+            i64::try_from(run.done).unwrap_or(i64::MAX),
+            run.seconds,
+            run.ended_at
+        ])?;
+    }
+    drop(insert);
+    tx.execute(
+        "DELETE FROM stage_run WHERE id IN (
+             SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY name ORDER BY ended_at DESC, id DESC) AS n
+                             FROM stage_run) WHERE n > 20)",
+        [],
+    )?;
+    Ok(())
 }
 
 /// What a batch's private files must satisfy before any of them is put.
@@ -399,7 +792,7 @@ fn check_files(item: &PreparedBatch, root: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-fn errors(count: usize, error: StoreError) -> Vec<Result<StoredInput>> {
+fn errors(count: usize, error: StoreError) -> Vec<Result<Committed>> {
     if count == 1 {
         return vec![Err(error)];
     }
@@ -409,39 +802,49 @@ fn errors(count: usize, error: StoreError) -> Vec<Result<StoredInput>> {
 /// The answer for a batch whose bytes are `stored` and whose rows `error`
 /// lost: a refusal of the rows' content keeps where the bytes are.
 fn rows_refused(stored: &StoredInput, error: StoreError) -> Result<StoredInput> {
-    if polylogue_model::Caused::cause(&error).recurs() {
+    if polylogue_model::HasCause::cause(&error).recurs() {
         return Err(StoreError::RowsRefused {
             stored: stored.clone(),
             reason: error.to_string(),
-            cause: polylogue_model::Caused::cause(&error),
+            cause: polylogue_model::HasCause::cause(&error),
         });
     }
     Err(error)
 }
 
-/// Where each batch of a capture group is stored, given what became of the
-/// parsed rows of the batches at `positions`. When the rows of an atomic
-/// group fail, every batch of the group answers with the failure.
+/// Where each batch of a capture group is stored and what its parse
+/// committed, given what became of the parsed rows of the batches at
+/// `positions`. When the rows of an atomic group fail, every batch of the
+/// group answers with the failure.
 pub(super) fn stored_answer(
     stored: Vec<StoredInput>,
     positions: &[usize],
-    rows: Vec<Result<()>>,
+    rows: Vec<Result<Option<ParseCommitted>>>,
     atomic: bool,
-) -> Vec<Result<StoredInput>> {
+) -> Vec<Result<Committed>> {
     let failed = rows.iter().position(Result::is_err);
     if atomic && let Some(at) = failed {
         let Some(Err(error)) = rows.into_iter().nth(at) else {
             unreachable!("a failed row")
         };
         if stored.len() == 1 {
-            return vec![rows_refused(&stored[0], error)];
+            return vec![rows_refused(&stored[0], error).map(|stored| Committed {
+                stored,
+                parse: None,
+            })];
         }
         return stored
             .iter()
-            .map(|stored| rows_refused(stored, error.for_group_member()))
+            .map(|stored| {
+                rows_refused(stored, error.for_group_member()).map(|stored| Committed {
+                    stored,
+                    parse: None,
+                })
+            })
             .collect();
     }
-    let mut answers: Vec<Option<Result<()>>> = stored.iter().map(|_| None).collect();
+    let mut answers: Vec<Option<Result<Option<ParseCommitted>>>> =
+        stored.iter().map(|_| None).collect();
     for (position, row) in positions.iter().zip(rows) {
         answers[*position] = Some(row);
     }
@@ -449,8 +852,15 @@ pub(super) fn stored_answer(
         .into_iter()
         .zip(answers)
         .map(|(stored, row)| match row {
-            Some(Err(error)) => rows_refused(&stored, error),
-            _ => Ok(stored),
+            Some(Err(error)) => rows_refused(&stored, error).map(|stored| Committed {
+                stored,
+                parse: None,
+            }),
+            Some(Ok(parse)) => Ok(Committed { stored, parse }),
+            None => Ok(Committed {
+                stored,
+                parse: None,
+            }),
         })
         .collect()
 }

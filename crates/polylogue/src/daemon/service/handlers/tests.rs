@@ -3,11 +3,10 @@ use serde_json::json;
 #[test]
 fn embed_without_yes_previews() {
     let daemon = crate::test_daemon::start("Embedding preview specimen");
-    let setting = crate::test_daemon::call(
-        &daemon.daemon,
-        "set",
-        json!({"key":"embed.provider","value":"local"}),
-    );
+    let setting =
+        crate::test_daemon::Call::new("set", json!({"key":"embed.provider","value":"local"}))
+            .by_operator()
+            .answer(&daemon.daemon);
     assert!(setting.value().is_some(), "{setting:?}");
     let answer = crate::test_daemon::call(&daemon.daemon, "embed", json!({}));
     let value = answer
@@ -47,30 +46,6 @@ fn help_topic_pages_units() {
 }
 
 #[test]
-fn historical_drive_setting_reads_with_hint_and_public_writes_name_install_remove() {
-    let daemon = crate::test_daemon::start("Historical setting specimen");
-    let answer = crate::test_daemon::call(&daemon.daemon, "set", json!({"key":"drive.ai-studio"}));
-    assert!(answer.value().is_some(), "{answer:?}");
-    assert!(
-        answer
-            .envelope
-            .notes
-            .iter()
-            .any(|note| note.contains("polylogue install drive --remove"))
-    );
-    for value in ["on", "off"] {
-        let answer = crate::test_daemon::call(
-            &daemon.daemon,
-            "set",
-            json!({"key":"drive.ai-studio","value":value}),
-        );
-        let text = serde_json::to_string(&answer).unwrap();
-        assert!(answer.value().is_none(), "{answer:?}");
-        assert!(text.contains("polylogue install drive --remove"), "{text}");
-    }
-}
-
-#[test]
 fn absent_drive_authorization_is_a_status_note_without_a_pass_fault() {
     let daemon = crate::test_daemon::start("Unsigned Drive status specimen");
     let answer = crate::test_daemon::call(&daemon.daemon, "status", json!({}));
@@ -84,4 +59,31 @@ fn absent_drive_authorization_is_a_status_note_without_a_pass_fault() {
         "{answer:?}"
     );
     assert!(daemon.daemon.status.get().last_pass.errors.is_empty());
+}
+
+/// A paid embedding run is the operator's to confirm: another author's
+/// `embed --yes` is refused with the preview he would confirm, and with the
+/// local provider anyone may run it.
+#[test]
+fn a_paid_embedding_run_by_another_author_is_refused_with_its_preview() {
+    let daemon = crate::test_daemon::start("Paid embedding specimen");
+    daemon.set("embed.provider", "voyage");
+    daemon.set("embed.calls", "on");
+    let refused = crate::test_daemon::call(&daemon.daemon, "embed", json!({"yes": true}));
+    let failure = refused.failure().unwrap_or_else(|| panic!("{refused:?}"));
+    assert_eq!(failure.code.as_deref(), Some("operator_required"));
+    assert!(
+        failure.message.contains("polylogue embed --yes"),
+        "{}",
+        failure.message
+    );
+    let preview = &failure.reason().unwrap().fields["preview"];
+    assert_eq!(preview["texts"], 1, "{preview}");
+    daemon.set("embed.provider", "local");
+    let local = crate::test_daemon::call(&daemon.daemon, "embed", json!({"yes": true}));
+    assert_ne!(
+        local.failure().and_then(|failure| failure.code.as_deref()),
+        Some("operator_required"),
+        "{local:?}"
+    );
 }

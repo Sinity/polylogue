@@ -5,15 +5,12 @@ use crate::OptionExt as _;
 use crate::{Reader, Result, StoreError};
 use polylogue_model::bundle::{
     TextSpanOrigin,
-    fragments::seek::{
-        SourceSpanSeek, SourceTextBody, SourceTextPiece, SourceTextPosition, TextField,
-    },
+    fragments::seek::{SourceSpanSeek, SourceTextPiece, SourceTextPosition},
 };
 use polylogue_model::{
     BlobHash, Reference, SpanBounds,
-    bundle::{TextCoverage, TextSourceVersion},
+    bundle::{TextFragmentRange, TextSourceVersion},
 };
-use rusqlite::params;
 use std::ops::ControlFlow;
 
 /// Keeps the Reader snapshot that resolved both coordinate bounds.
@@ -22,7 +19,7 @@ pub struct SpanSource<'reader, 'pool> {
     reader: &'reader Reader<'pool>,
     origin: TextSpanOrigin,
     version: TextSourceVersion,
-    coverage: TextCoverage,
+    coverage: TextFragmentRange,
     committed: Option<u64>,
     seek: SourceSpanSeek,
 }
@@ -41,7 +38,7 @@ impl SpanSource<'_, '_> {
     pub fn version(&self) -> &TextSourceVersion {
         &self.version
     }
-    pub fn coverage(&self) -> TextCoverage {
+    pub fn coverage(&self) -> TextFragmentRange {
         self.coverage
     }
     pub fn committed(&self) -> Option<u64> {
@@ -201,7 +198,7 @@ impl<'pool> Reader<'pool> {
                 end: range.end,
             },
             version,
-            coverage: TextCoverage {
+            coverage: TextFragmentRange {
                 start: range.start,
                 end: range.end,
                 total_bytes: (!stopped).then_some(bytes),
@@ -209,75 +206,6 @@ impl<'pool> Reader<'pool> {
             committed,
             seek,
         }))
-    }
-    /// Replays coordinates restored from the existing authenticated Run. The
-    /// caller must validate that Run's selection/scope binding before passing
-    /// metadata here; a plain DTO does not vouch for its global byte mapping.
-    pub fn resume_span_source<'reader>(
-        &'reader self,
-        origin: &TextSpanOrigin,
-        version: &TextSourceVersion,
-        seek: SourceSpanSeek,
-    ) -> Result<SpanSource<'reader, 'pool>> {
-        self.check()?;
-        let Reference::Span { container, .. } = &origin.reference else {
-            return Err(StoreError::internal(
-                "span replay needs original Span coordinates",
-            ));
-        };
-        version
-            .validate_container(container)
-            .map_err(crate::StoreError::internal)?;
-        let coverage = TextCoverage {
-            start: origin.start,
-            end: origin.end,
-            total_bytes: None,
-        };
-        seek.validate(container, &coverage)
-            .map_err(crate::StoreError::internal)?;
-        let Some((current, committed)) = self.span_identity(container)? else {
-            return Err(stale(&origin.reference));
-        };
-        if current != *version {
-            return Err(stale(&origin.reference));
-        }
-        for position in [seek.start, seek.end] {
-            match position.piece {
-                SourceTextPiece::Body { body } => self.require_span_field(container, body)?,
-                SourceTextPiece::Separator { before, after } => {
-                    self.require_span_field(container, before)?;
-                    self.require_span_field(container, after)?;
-                }
-                SourceTextPiece::Empty => {}
-            }
-        }
-        Ok(SpanSource {
-            reader: self,
-            origin: origin.clone(),
-            version: version.clone(),
-            coverage,
-            committed,
-            seek,
-        })
-    }
-    fn require_span_field(&self, container: &Reference, body: SourceTextBody) -> Result<()> {
-        let kind: Option<String> = match container {
-            Reference::Message(id) | Reference::Block { message: id, .. } => self.conn()?.scalar_optional("SELECT b.kind FROM block b JOIN message m ON m.pk=b.message_pk WHERE m.id=?1 AND coalesce(b.source_position,cast(b.position AS TEXT))=?2", params![id.to_string(), body.block.to_string()])?,
-            Reference::Document(id) => {
-                let Ok(ordinal) = i64::try_from(body.block) else { return Err(stale(container)) };
-                self.conn()?.scalar_optional("SELECT b.kind FROM document_block b JOIN document d ON d.pk=b.document_pk WHERE d.id=?1 AND b.position=?2", params![id.to_string(), ordinal])?
-            }
-            _ => return Err(stale(container)),
-        };
-        let expected = match body.field {
-            TextField::Text => "text",
-            TextField::Thinking => "thinking",
-            TextField::ToolOutput => "tool_result",
-        };
-        if kind.as_deref() != Some(expected) {
-            return Err(stale(container));
-        }
-        Ok(())
     }
     fn span_identity(
         &self,
@@ -329,7 +257,6 @@ fn stale(reference: &Reference) -> StoreError {
 }
 
 #[cfg(test)]
-#[path = "span/tests.rs"]
 mod tests;
 
 fn bad_span(error: impl ToString) -> StoreError {

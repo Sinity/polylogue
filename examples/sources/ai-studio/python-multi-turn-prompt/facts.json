@@ -42,5 +42,15 @@
         }
       ]
     }
-  ]
+  ],
+  "counts": {
+    "records": 6,
+    "used": {
+      "model": 3,
+      "prompt": 1,
+      "user": 2
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

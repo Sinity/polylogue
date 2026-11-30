@@ -5,7 +5,7 @@ use polylogue_model::{BlobHash, Reference};
 
 fn not_built(target: &str) -> Error {
     let mut failure = command_surface::Failure::new(
-        command_surface::FailureKind::NotYetAvailable,
+        command_surface::FailureKind::NotBuilt,
         format!(
             "trace of {target} is not built yet; record-to-bytes tracing supports messages, blocks, tool calls and text spans"
         ),
@@ -17,7 +17,7 @@ fn not_built(target: &str) -> Error {
 fn prepare(
     reader: &Reader<'_>,
     request: &ReadRequest,
-) -> Result<(Reading, ReadRecord, BlobHash), Error> {
+) -> Result<(ResolvedRead, ReadRecord, BlobHash), Error> {
     if request.target.starts_with("file:") {
         return Err(not_built("file-line lineage"));
     }
@@ -34,7 +34,9 @@ fn prepare(
         _ => false,
     };
     if !supported {
-        return Err(not_built(&item.to_string()));
+        return Err(Error::invalid_query(format!(
+            "trace reads a message, block, tool call, text span or file line, not {item}"
+        )));
     }
     let card = reader
         .record_chain(&item)?
@@ -44,7 +46,7 @@ fn prepare(
         .chain
         .iter()
         .find_map(|step| match step {
-            ChainStep::Record {
+            TraceStep::Record {
                 reference: Reference::Message(message),
             } => Some(message.clone()),
             _ => None,
@@ -69,7 +71,7 @@ fn prepare(
 fn trace_header(
     reader: &Reader<'_>,
     request: &ReadRequest,
-    compiled: &Compiled<'_>,
+    compiled: &CompiledTarget<'_>,
     mut header: ReadHeader,
     near: Option<&NearFn<'_>>,
 ) -> Result<ReadHeader, Error> {
@@ -112,7 +114,7 @@ pub(super) fn page(
                 snapshot,
                 header,
                 ReadFraming::Query {
-                    query_id: compiled.selection.question_id(),
+                    query_id: compiled.selection.query_id(),
                 },
                 digest,
                 None,

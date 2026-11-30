@@ -131,7 +131,7 @@ fn a_growing_rewrite_after_restart_replaces_the_input_with_its_new_contents() {
     assert_eq!(w.texts("target"), [body]);
     exactly_stored(&w, "rewrite.jsonl");
     assert_eq!(
-        w.count("SELECT count(DISTINCT chain) AS n FROM a.revision"),
+        w.count("SELECT count(DISTINCT chain) AS n FROM inputs.revision"),
         2
     );
 }

@@ -15,7 +15,7 @@ fn a_panicking_operation_answers_internal_and_the_next_request_succeeds() {
         json!({"statement":"SELECT 'panic-answer-probe' AS example"}),
         "panic-answer",
     );
-    let failed = crate::client::call_ready(&daemon.daemon.archive, &call).unwrap();
+    let failed = crate::client::call_ready(&daemon.daemon.address(), &call).unwrap();
     let failure = failed.failure().unwrap();
     assert_eq!(failure.code.as_deref(), Some("internal"));
     assert!(
@@ -30,7 +30,7 @@ fn a_panicking_operation_answers_internal_and_the_next_request_succeeds() {
             .ends_with("); report it with the request ID"),
         "{failure:?}"
     );
-    let next = crate::client::call_ready(&daemon.daemon.archive, &call).unwrap();
+    let next = crate::client::call_ready(&daemon.daemon.address(), &call).unwrap();
     assert_eq!(next.exit_code(), 0, "{next:?}");
     assert_eq!(
         next.value(),

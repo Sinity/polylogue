@@ -9,17 +9,25 @@ struct Fixture {
 }
 impl Fixture {
     fn new(length: u64) -> Self {
+        // The archive directory holds inputs.db and the segments; the
+        // catalog connection has it attached as `inputs`, as the capture
+        // writer's has.
         let dir = tempfile::tempdir().unwrap();
-        let catalog = dir.path().join("archive.db");
-        let conn = Connection::open(&catalog).unwrap();
-        conn.pragma_update(None, "journal_mode", "wal").unwrap();
-        crate::schema::ensure_archive(&conn).unwrap();
+        std::fs::create_dir(dir.path().join("segments")).unwrap();
+        let catalog = dir.path().join("inputs.db");
+        let created = Connection::open(&catalog).unwrap();
+        created.pragma_update(None, "journal_mode", "wal").unwrap();
+        created.execute_batch(crate::schema::INPUTS.base).unwrap();
+        drop(created);
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute("ATTACH DATABASE ?1 AS inputs", [catalog.to_str().unwrap()])
+            .unwrap();
         conn.execute(
-            "INSERT INTO input(id,origin) VALUES ('input','synthetic')",
+            "INSERT INTO inputs.input(id,origin) VALUES ('input','synthetic')",
             [],
         )
         .unwrap();
-        conn.execute("INSERT INTO revision(input,number,produced,chain,length,commit_seq) VALUES ('input',1,'first',1,?1,1)", [length as i64]).unwrap();
+        conn.execute("INSERT INTO inputs.revision(input,number,kind,chain,length,commit_number) VALUES ('input',1,'first',1,?1,1)", [length as i64]).unwrap();
         let store = Arc::new(crate::blobs::Blobs::new(dir.path().to_owned(), catalog));
         Self {
             conn,
@@ -45,14 +53,14 @@ impl Fixture {
         let end: i64 = self
             .conn
             .query_row(
-                "SELECT coalesce(max(committed_end), 0) FROM segment",
+                "SELECT coalesce(max(committed_length), 0) FROM inputs.segment_file",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
         let mut writer = hashed_blobs::SegmentWriter::open(
             self._dir.path(),
-            "segments/current.hb",
+            crate::paths::segment_name(1),
             end as u64,
             &[],
             0o600,
@@ -60,7 +68,7 @@ impl Fixture {
         .unwrap();
         let group = writer
             .append_group(prepared.into_iter().map(Ok), |hash| {
-                crate::blobs::load_extent(&self.conn, "", hash)
+                crate::blobs::load_extent(&self.conn, hash)
                     .map_err(|e| hashed_blobs::Error::Refused(e.to_string()))
             })
             .unwrap()
@@ -69,9 +77,9 @@ impl Fixture {
         let tx = self.conn.unchecked_transaction().unwrap();
         for ((at, length, blob_offset, _), extent) in rows.iter().zip(&group.extents) {
             crate::blobs::insert_extent(&tx, extent).unwrap();
-            tx.execute("INSERT INTO extent(input,chain,offset,length,blob,blob_offset,commit_seq) VALUES ('input',1,?1,?2,?3,?4,1)",params![*at as i64,*length as i64,extent.hash.0.as_slice(),*blob_offset as i64]).unwrap();
+            tx.execute("INSERT INTO inputs.extent(input,chain,chain_offset,length,blob,blob_offset,commit_number) VALUES ('input',1,?1,?2,?3,?4,1)",params![*at as i64,*length as i64,extent.hash.0.as_slice(),*blob_offset as i64]).unwrap();
         }
-        tx.execute("INSERT INTO segment(name,committed_end) VALUES ('segments/current.hb',?1) ON CONFLICT(name) DO UPDATE SET committed_end=excluded.committed_end",[group.end as i64]).unwrap();
+        crate::blobs::record_committed_end(&tx, &crate::paths::segment_name(1), group.end).unwrap();
         tx.commit().unwrap();
         writer.acknowledge(&group).unwrap();
         group
@@ -82,8 +90,7 @@ impl Fixture {
     }
     fn source(&self) -> ChainSource {
         ChainSource {
-            path: self._dir.path().join("archive.db"),
-            table_prefix: "",
+            path: self._dir.path().join("inputs.db"),
         }
     }
     fn load(&self, length: u64) -> StoredChain {
@@ -144,23 +151,21 @@ fn a_chain_captured_on_a_read_snapshot_detects_later_extent_changes() {
     let snapshot = Connection::open_in_memory().unwrap();
     snapshot
         .execute(
-            "ATTACH DATABASE ?1 AS a",
+            "ATTACH DATABASE ?1 AS inputs",
             [w.source().path.to_str().unwrap()],
         )
         .unwrap();
-    crate::source::views(&snapshot).unwrap();
     snapshot.execute_batch("BEGIN").unwrap();
     snapshot
-        .query_row("SELECT count(*) FROM source_extent", [], |r| {
+        .query_row("SELECT count(*) FROM inputs.extent", [], |r| {
             r.get::<_, u64>(0)
         })
         .unwrap();
     w.conn
-        .execute("DELETE FROM extent WHERE offset=3", [])
+        .execute("DELETE FROM extent WHERE chain_offset=3", [])
         .unwrap();
 
-    let captured =
-        StoredChain::load_on(&snapshot, "source_", &w.source(), "input", 1, 0..6).unwrap();
+    let captured = StoredChain::load_on(&snapshot, &w.source(), "input", 1, 0..6).unwrap();
     assert_eq!(captured.extent_fingerprint(), before.extent_fingerprint());
     drop(snapshot);
     assert!(matches!(
@@ -194,7 +199,7 @@ fn many_segment_blobs_stay_compressed_and_clones_share_one_extent_view() {
     let extents = chain.extents.as_ref().unwrap();
     let (new_blobs, compressed): (i64, i64) = w
         .conn
-        .query_row("SELECT count(*),sum(stored_size) FROM blob", [], |r| {
+        .query_row("SELECT count(*),sum(stored_length) FROM blob", [], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })
         .unwrap();
@@ -244,7 +249,7 @@ fn unrelated_corruption_is_not_decoded_but_selected_corruption_and_gaps_refuse()
     assert_eq!(chain.read_range(&w.store, 3, 6).unwrap(), b"def");
     assert!(chain.read_range(&w.store, 2, 6).is_err());
     w.conn
-        .execute("DELETE FROM extent WHERE offset=3", [])
+        .execute("DELETE FROM extent WHERE chain_offset=3", [])
         .unwrap();
     let gap = w.load(6);
     assert!(gap.read_range(&w.store, 3, 6).is_err());
@@ -300,7 +305,9 @@ fn large_segment_blobs_refuse_changed_catalog_size_before_exposing_ranges() {
         chain.read_range(&w.store, 100, 117).unwrap(),
         vec![b'z'; 17]
     );
-    w.conn.execute("UPDATE blob SET size=size+1", []).unwrap();
+    w.conn
+        .execute("UPDATE blob SET length=length+1", [])
+        .unwrap();
     let changed = w.load(bytes.len() as u64);
     assert!(matches!(
         changed.read_range(&w.store, 100, 117),
@@ -315,7 +322,7 @@ fn a_selected_blob_descriptor_must_name_the_extent_hash() {
     let other = w.add(3, 3, 0, b"def");
     w.conn
         .execute(
-            "UPDATE blob SET storage=(SELECT storage FROM blob WHERE hash=?1) WHERE hash=?2",
+            "UPDATE blob SET location=(SELECT location FROM blob WHERE hash=?1) WHERE hash=?2",
             params![other.0.as_slice(), selected.0.as_slice()],
         )
         .unwrap();
@@ -412,7 +419,7 @@ fn chain_read_creates_no_database() {
     {
         let tx = w.conn.unchecked_transaction().unwrap();
         let mut insert = tx
-            .prepare("INSERT INTO extent(input,chain,offset,length,blob,blob_offset,commit_seq) VALUES ('input',1,?1,256,?2,0,1)")
+            .prepare("INSERT INTO inputs.extent(input,chain,chain_offset,length,blob,blob_offset,commit_number) VALUES ('input',1,?1,256,?2,0,1)")
             .unwrap();
         for n in 1u64..32768 {
             insert
@@ -438,12 +445,15 @@ fn chain_read_creates_no_database() {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    let archive = w._dir.path().join("archive.db").canonicalize().unwrap();
+    let inputs = w._dir.path().join("inputs.db").canonicalize().unwrap();
     assert_eq!(
         databases,
-        vec![("main".to_owned(), archive.display().to_string())]
+        vec![
+            ("main".to_owned(), String::new()),
+            ("inputs".to_owned(), inputs.display().to_string())
+        ]
     );
-    assert!(handle.is_readonly("main").unwrap());
+    assert!(handle.is_readonly("inputs").unwrap());
     let temporary: i64 = handle
         .query_row("PRAGMA temp.page_count", [], |r| r.get(0))
         .unwrap();
@@ -464,7 +474,7 @@ fn checkpoint_blocked(w: &Fixture) -> bool {
     w.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
     let (busy, log): (i64, i64) = w
         .conn
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        .query_row("PRAGMA inputs.wal_checkpoint(TRUNCATE)", [], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })
         .unwrap();
@@ -480,7 +490,7 @@ fn loaded_chains_waiting_to_be_read_let_a_truncating_checkpoint_complete() {
     // As a pass's queued plans: every chain loaded, none read yet.
     let queued: Vec<_> = (1..=64).map(|n| w.load(n * 3)).collect();
     w.conn
-        .execute("UPDATE revision SET produced='rewritten'", [])
+        .execute("UPDATE inputs.revision SET kind='rewritten'", [])
         .unwrap();
     assert!(!checkpoint_blocked(&w));
     assert_eq!(queued[9].read_range(&w.store, 27, 30).unwrap(), b"009");
@@ -496,7 +506,7 @@ fn a_released_chain_lets_a_checkpoint_complete_and_reads_on() {
     let mut first = [0; 2];
     reader.read_exact(&mut first).unwrap();
     w.conn
-        .execute("UPDATE revision SET produced='rewritten'", [])
+        .execute("UPDATE inputs.revision SET kind='rewritten'", [])
         .unwrap();
     assert!(
         checkpoint_blocked(&w),

@@ -2,8 +2,8 @@
 use crate::{QueryError, ast::*};
 use query_language::time::Clock;
 use serde::{Deserialize, Serialize};
-mod kept;
 pub(crate) mod saved;
+mod saved_result;
 pub(crate) mod schema;
 pub(crate) mod source;
 /// What compiling needs besides the text.
@@ -32,8 +32,8 @@ pub struct Options {
     /// The columns to show instead of the unit's defaults (`--fields`):
     /// field names, `prefix.field` paths included.
     pub fields: Vec<String>,
-    /// Kept results by ID (`result:<id>`): what their stored rows hold.
-    pub kept: std::collections::BTreeMap<String, Kept>,
+    /// SavedResultSource results by ID (`result:<id>`): what their stored rows hold.
+    pub saved_results: std::collections::BTreeMap<String, SavedResultSource>,
     /// Declared provider conversation URLs, when this caller accepts them.
     pub provider_catalog: Option<std::sync::Arc<references::Catalog>>,
 }
@@ -46,9 +46,9 @@ pub struct SavedQuery {
     pub revision: String,
     /// The annotation family's root identity.
     pub root: String,
-    /// The question identity the current annotation declares.
-    pub hash: query_language::identity::QuestionId,
-    pub denominator: Option<query_language::identity::QuestionId>,
+    /// The query identity the current annotation declares.
+    pub hash: query_language::identity::QueryId,
+    pub denominator: Option<query_language::identity::QueryId>,
     /// Every current head when the owning family forks, across all names.
     pub conflicts: Vec<polylogue_model::Reference>,
     pub body: SavedQueryBody,
@@ -94,13 +94,13 @@ pub struct Definition {
     pub revision: String,
 }
 
-/// A kept result's stored shape: the unit
+/// A saved result's stored shape: the unit
 /// its rows are, their columns, and the columns of its match rows when it
 /// stored them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Kept {
+pub struct SavedResultSource {
     #[serde(default)]
-    pub output_metadata: polylogue_model::kept::OutputMetadata,
+    pub output_metadata: polylogue_model::saved_result::OutputMetadata,
     pub unit: String,
     pub columns: Vec<Column>,
     #[serde(default)]
@@ -186,9 +186,7 @@ pub struct Column {
 fn parse_query(text: &str, opts: &Bindings) -> Result<Query, QueryError> {
     crate::parse::with_catalog(text, &source::catalog(opts))
 }
-fn not_built(what: &str) -> QueryError {
-    QueryError::NotBuilt { what: what.into() }
-}
+use crate::filter::not_built;
 fn value_text(value: &Value) -> Result<String, QueryError> {
     match value {
         Value::Scalar { text, .. } => Ok(text.clone()),
@@ -210,7 +208,7 @@ pub fn definition_parameters(
 }
 #[cfg(any(test, feature = "fixture"))]
 pub fn columns_schema(unit: &str, columns: &[Column]) -> query_language::catalog::OutputSchema {
-    kept::physical_schema(unit, columns)
+    saved_result::physical_schema(unit, columns)
 }
 impl Options {
     pub fn definition_parameters(&self, text: &str) -> Result<Vec<String>, QueryError> {
@@ -235,9 +233,9 @@ pub fn compile(text: &str, options: &Options) -> Result<crate::plan::Plan, Query
 pub struct Bindings {
     pub origins: Vec<String>,
     pub saved: std::collections::BTreeMap<String, Vec<SavedQuery>>,
-    pub kept: std::collections::BTreeMap<String, Kept>,
-    /// Names resolved in this snapshot, before the question is identified.
-    pub kept_names: std::collections::BTreeMap<String, String>,
+    pub saved_results: std::collections::BTreeMap<String, SavedResultSource>,
+    /// Names resolved in this snapshot, before the query is identified.
+    pub saved_result_names: std::collections::BTreeMap<String, String>,
 }
 impl Bindings {
     /// Add an accepted query object under a saved annotation's name.
@@ -281,9 +279,6 @@ impl Bindings {
         ),
         QueryError,
     > {
-        for kept in self.kept.values() {
-            kept.validate_output_metadata()?;
-        }
         let (query, _) = source::expand(text, self)?;
         schema::output_metadata(&query, &self.catalog())
     }
@@ -324,7 +319,7 @@ impl Options {
             seen_marks_of: None,
             saved: Default::default(),
             fields: vec![],
-            kept: Default::default(),
+            saved_results: Default::default(),
             provider_catalog: None,
         }
     }
@@ -332,8 +327,8 @@ impl Options {
         Bindings {
             origins: self.origins.clone(),
             saved: self.saved.clone(),
-            kept: self.kept.clone(),
-            kept_names: Default::default(),
+            saved_results: self.saved_results.clone(),
+            saved_result_names: Default::default(),
         }
     }
 }

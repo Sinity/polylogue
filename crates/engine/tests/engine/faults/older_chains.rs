@@ -35,7 +35,7 @@ fn an_older_chain_parse_failure_waits_across_restart_until_the_parser_version_ch
         assert_eq!(first.errors.len(), 1, "{:?}", first.errors);
         assert!(first.errors[0].to_string().contains("panicked"));
         assert_eq!(w.texts("history"), ["current sibling"]);
-        assert_eq!(w.count("SELECT count(*) AS n FROM a.revision"), 2);
+        assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), 2);
         assert_eq!(
             w.count("SELECT count(*) AS n FROM parse_state WHERE state<>'failed'"),
             1,
@@ -60,17 +60,18 @@ fn an_older_chain_parse_failure_waits_across_restart_until_the_parser_version_ch
         assert!(unchanged.errors.is_empty(), "{unchanged:?}");
         assert_eq!(unchanged.bytes_read, 0, "{unchanged:?}");
         assert_eq!(w.texts("history"), ["current sibling"]);
-        polylogue_store::fixture::older_reading(&restarted.archive, "claude-code").unwrap();
+        polylogue_store::fixture::older_parse(&restarted.archive, "claude-code").unwrap();
         let after = restarted.run_pass().unwrap();
         assert!(after.errors.is_empty(), "{:?}", after.errors);
         assert_eq!(after.bytes_stored, 0, "{after:?}");
         assert_eq!(w.texts("history"), before);
-        assert_eq!(w.count("SELECT count(*) AS n FROM a.revision"), 2);
+        assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), 2);
     }
 }
 
-/// A failed scratch reading leaves no rows. Its diagnosis belongs at the
-/// start of the stored chain, even after the worker read an earlier range.
+/// A rebuild's reading commits batch by batch: a parser failure after a
+/// committed range keeps that range and records the diagnosis at the
+/// committed cursor.
 #[test]
 fn a_failure_after_a_build_range_leaves_a_diagnosis_at_the_committed_cursor() {
     fault::clear();
@@ -94,21 +95,21 @@ fn a_failure_after_a_build_range_leaves_a_diagnosis_at_the_committed_cursor() {
     fs::remove_file(&path).unwrap();
     delete_index(&w.root);
 
-    // Read one complete line into scratch before the next parser call fails.
+    // Commit one complete line before the next parser call fails.
     fault::arm("parse", "scratch-failure.jsonl", Action::Panic, 1, 1);
     let (mut engine, _lock) = w.engine(first.len() as u64);
     let pass = engine.run_pass().unwrap();
     assert_eq!(pass.errors.len(), 1, "{:?}", pass.errors);
     assert!(pass.errors[0].to_string().contains("panicked"));
-    assert_eq!(w.count("SELECT count(*) AS n FROM message_parse"), 0);
+    assert_eq!(w.count("SELECT count(*) AS n FROM message_parse"), 1);
     let state = w.read(|reader| reader.chain_state(&watched.input_id, chain));
     let polylogue_model::chain::ChainState::Failed {
         parsed_to, seen_to, ..
     } = state
     else {
-        panic!("the failed scratch reading should have a recorded diagnosis: {state:?}");
+        panic!("the failed reading should have a recorded diagnosis: {state:?}");
     };
-    assert_eq!(parsed_to, 0);
+    assert_eq!(parsed_to, first.len() as u64);
     assert_eq!(seen_to, (first.len() + second.len()) as u64);
 
     // The one-shot fault is gone, but this version's failed attempt is

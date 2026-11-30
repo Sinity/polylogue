@@ -1,7 +1,7 @@
 //! Saved execution inputs reuse the saved query object and Store lowering.
 use super::*;
 use polylogue_model::query_objects::{
-    ExecutionBinding, ExecutionPresentation, FrozenDefinition, QueryExecutionOptions, ReplayBinding,
+    ExecutionBinding, ExecutionPresentation, FrozenDefinition, QueryExecutionOptions, RerunBinding,
 };
 
 impl PreparedSelection<'_> {
@@ -89,7 +89,7 @@ pub fn bind_execution(
             let saved = object
                 .definitions
                 .iter()
-                .find(|saved| saved.query_id == definition.question_id)
+                .find(|saved| saved.query_id == definition.query_id)
                 .ok_or_else(|| {
                     SelectionError::invalid(
                         polylogue_model::Code::Internal,
@@ -100,7 +100,7 @@ pub fn bind_execution(
                 name: definition.name.clone(),
                 root: definition.root.clone(),
                 revision: definition.revision.clone(),
-                query_id: definition.question_id,
+                query_id: definition.query_id,
                 ast: saved.query.clone(),
             })
         })
@@ -122,19 +122,19 @@ pub fn bind_execution(
             source_outputs.push(output.clone());
         }
     }
-    let replay = ReplayBinding {
+    let replay = RerunBinding {
         bound_ast: object.query,
         source_outputs,
         definitions,
         context: CursorContext {
-            question: context.question,
+            query: context.query,
             clock: context.clock.wire(),
             resolved_times: program.resolved_times.clone(),
             random_seed: context.random_seed,
             read_positions: context.read_positions.clone(),
             versions,
         },
-        access_fingerprint: context.versions.get("access").cloned(),
+        access_fingerprint: None,
         original_text: plan.text().to_owned(),
     };
     Ok(ExecutionBinding {

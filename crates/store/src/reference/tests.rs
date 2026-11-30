@@ -1,4 +1,31 @@
 use super::*;
+
+fn hash(
+    original: &rusqlite::Connection,
+    authored: &rusqlite::Connection,
+    reference: &Reference,
+) -> Result<Option<BlobHash>> {
+    pinned(original)?;
+    match hash_source(|visit| {
+        ReferenceText::new(original, authored)
+            .reference_text(reference, visit)
+            .map(|present| {
+                if present {
+                    TextState::Present
+                } else {
+                    TextState::Missing
+                }
+            })
+    })? {
+        LinkHash::Text(hash) => Ok(Some(hash)),
+        LinkHash::Missing => Ok(None),
+        LinkHash::NotApplicable => Err(unavailable(
+            reference,
+            "this reference has no recorded text body",
+        )),
+    }
+}
+
 use crate::fixture::writer::{WriterArchive, message};
 use polylogue_model::Role;
 
@@ -346,8 +373,21 @@ fn preparation_hashes_source_text_and_overlay_text() {
     );
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let reader = pool.reader().unwrap();
+    // The preflight overlay's shape: main in memory, an empty authored.db
+    // attached as `authored`.
+    let overlay = tempfile::tempdir().unwrap();
+    let overlay_file = overlay.path().join("authored.db");
+    rusqlite::Connection::open(&overlay_file)
+        .unwrap()
+        .execute_batch(crate::schema::AUTHORED.base)
+        .unwrap();
     let scratch = rusqlite::Connection::open_in_memory().unwrap();
-    scratch.execute_batch(&crate::schema::ARCHIVE).unwrap();
+    scratch
+        .execute(
+            "ATTACH DATABASE ?1 AS authored",
+            [overlay_file.to_str().unwrap()],
+        )
+        .unwrap();
 
     let fact = AnnotationFact {
         id: "pending".into(),
@@ -432,7 +472,7 @@ fn structured_annotations_remain_readable_with_unavailable_text_and_not_applicab
         };
         let record = reader.annotation(&pinned).unwrap().unwrap();
         assert!(
-            matches!(record.fact.validate().unwrap(),values::Value::Setting(value) if value.fields.value==polylogue_model::settings::Value::Boolean(true))
+            matches!(record.fact.validate().unwrap(),values::Value::Setting(value) if value.value==polylogue_model::settings::Value::Boolean(true))
         );
         let reference = Reference::Annotation(pinned);
         assert!(matches!(

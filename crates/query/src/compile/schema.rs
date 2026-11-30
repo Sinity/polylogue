@@ -33,11 +33,7 @@ fn unit_schema(unit: &str, catalog: &Catalog) -> Result<OutputSchema, QueryError
         .unit(unit)
         .ok_or_else(|| QueryError::invalid(format!("unknown output unit {unit:?}")))?;
     let product = crate::units::Unit::from_name(&unit.name).ok_or_else(|| {
-        if crate::units::DesignedUnit::named(&unit.name).is_some() {
-            not_built(&format!("unit {}", unit.name))
-        } else {
-            QueryError::invalid(format!("unknown built-in output unit {:?}", unit.name))
-        }
+        QueryError::invalid(format!("unknown built-in output unit {:?}", unit.name))
     })?;
     let spec = crate::units::spec(product);
     // The queryable catalog also contains reference atoms and filter-only fields.

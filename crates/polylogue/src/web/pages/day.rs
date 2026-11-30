@@ -28,8 +28,8 @@ pub fn day(date: jiff::civil::Date, replies: &[Value; 4]) -> String {
     let [sessions, usage, calendar, other_years] = replies;
     let line = |query: &str| {
         format!(
-            "<p class=\"meta\"><code>polylogue {}</code></p>",
-            esc(&shell_quote(query))
+            "<p class=\"meta\"><code>{}</code></p>",
+            esc(&query_command(query, false, None))
         )
     };
     let link = |day: Option<jiff::civil::Date>, label: &str| {
@@ -69,7 +69,7 @@ pub fn day(date: jiff::civil::Date, replies: &[Value; 4]) -> String {
     layout(
         &date.to_string(),
         &queries[0],
-        &format!("polylogue {}", shell_quote(&queries[0])),
+        &query_command(&queries[0], false, None),
         &body,
     )
 }

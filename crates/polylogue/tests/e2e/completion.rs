@@ -74,7 +74,7 @@ fn environment(base: &Path, root: &Path) -> process::Fixture {
 }
 
 /// Keeps the rows of a query through the daemon, as `QUERY save` does,
-/// and returns the kept result's ID.
+/// and returns the saved result's ID.
 fn keep(environment: &process::Fixture) -> String {
     let output = environment
         .command()
@@ -487,5 +487,10 @@ fn normal_drive_install_without_client_names_the_setting_and_creates_no_token() 
         text.contains("polylogue set drive.client_id CLIENT_ID"),
         "{text}"
     );
-    assert!(!temp.path().join("archive/drive-token.json").exists());
+    assert!(
+        !temp
+            .path()
+            .join("state/polylogue/drive/token.json")
+            .exists()
+    );
 }

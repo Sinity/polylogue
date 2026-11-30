@@ -3,6 +3,8 @@ use polylogue_model::attachment_binding::{AttachmentBinding, AttachmentNamespace
 use polylogue_model::bundle::{self, Record};
 use polylogue_model::{Attachment, BlobHash, Block, MessageId};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Read as _;
+use std::sync::Arc;
 
 polylogue_model::stored_names! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,10 +50,10 @@ impl Reader<'_> {
         attachment_index: usize,
     ) -> Result<AttachmentResolution> {
         let conn = self.conn()?;
-        let (version,piece,source_input,source_chain,origin):(Vec<u8>,crate::content::Piece,String,i64,String)=conn.query_row(
-            "SELECT m.version_hash,b.content_group,b.content_start,b.content_length,b.data_length,i.id,m.source_chain,i.origin FROM message m JOIN input_ref i ON i.pk=m.input_pk JOIN block b ON b.message_pk=m.pk WHERE m.id=?1 AND m.version_hash IS NOT NULL AND coalesce(b.source_position,CAST(b.position AS TEXT))=?2",
+        let (version,piece,source_input,source_chain,origin):(Vec<u8>,crate::content::ContentPiece,String,i64,String)=conn.query_row(
+            "SELECT m.version_hash,b.content_group,b.content_start,b.content_length,b.data_length,i.id,m.source_chain,i.origin FROM message m JOIN input_key i ON i.pk=m.input_pk JOIN block b ON b.message_pk=m.pk WHERE m.id=?1 AND m.version_hash IS NOT NULL AND coalesce(b.source_position,CAST(b.position AS TEXT))=?2",
             params![message.to_string(),block.to_string()],
-            |r| Ok((r.get(0)?, crate::content::Piece::of(r, 1)?, r.get(5)?, r.get(6)?, r.get(7)?))).optional()?
+            |r| Ok((r.get(0)?, crate::content::ContentPiece::of(r, 1)?, r.get(5)?, r.get(6)?, r.get(7)?))).optional()?
             .ok_or_else(||StoreError::NotFound(format!("attachment block {message}:{block}")))?;
         let source = match crate::ordered_blocks::body(
             conn,
@@ -73,42 +75,6 @@ impl Reader<'_> {
                 .into());
             }
         };
-        let bound =
-            self.attachment_binding_contexts(message, block as u64, attachment_index as u64)?;
-        if bound.namespace_count != 0 {
-            let mut matches = Vec::new();
-            for context in &bound.contexts {
-                if source.blob.is_some()
-                    || source.source_id.as_deref() != Some(context.claim.source_id.as_str())
-                {
-                    return Err(StoreError::stored_data(
-                        "a stated attachment binding differs from the selected attachment",
-                    ));
-                }
-                for member in &context.members {
-                    matches.push(super::bindings::asset_match(conn, member)?);
-                }
-            }
-            let binding = blake3::hash(&serde_json::to_vec(&(
-                message,
-                block,
-                attachment_index,
-                &version,
-                &source,
-                &bound,
-            ))?)
-            .to_hex()
-            .to_string();
-            return Ok(AttachmentResolution {
-                message: message.clone(),
-                block,
-                attachment_index,
-                source,
-                state: bound.state,
-                matches,
-                binding,
-            });
-        }
         let scopes = import_scopes(conn, &source_input, source_chain)?;
         let mut matches = BTreeMap::new();
         let identity = source.source_id.as_deref().filter(|id| !id.is_empty());
@@ -221,7 +187,7 @@ fn bundle_matches(
          ORDER BY member,observation",
     )?;
     let mut members = stmt.query(params![scope, input, path])?;
-    let Some(current) = asset_source(conn, conn, "source_", &input)? else {
+    let Some(current) = asset_source(conn, conn, &input, None)? else {
         return Ok(());
     };
     if current.length != size || current.blob != Some(hash) {
@@ -232,7 +198,6 @@ fn bundle_matches(
             let Some(pin) = super::empty::source(
                 conn,
                 conn,
-                "source_",
                 &input,
                 current.chain,
                 Some(&member.get::<_, String>(1)?),
@@ -268,8 +233,8 @@ fn bundle_matches(
 pub(super) fn import_scopes(conn: &Connection, input: &str, chain: i64) -> Result<Vec<String>> {
     let mut scopes = conn.prepare(
         "SELECT DISTINCT own.import_id FROM import_member own
-        JOIN source_observation o ON o.id=own.observation AND o.input=own.input
-        LEFT JOIN source_revision r ON r.input=o.input AND r.number=o.revision
+        JOIN inputs.observation o ON o.id=own.observation AND o.input=own.input
+        LEFT JOIN inputs.revision r ON r.input=o.input AND r.number=o.revision
         WHERE own.input=?1 AND coalesce(o.chain,r.chain)=?2
           AND json_extract(o.details_json,'$.import.import_id')=own.import_id
         ORDER BY own.import_id",
@@ -292,7 +257,7 @@ pub(super) fn scope_matches(
     let mut stmt = conn.prepare(
         "SELECT DISTINCT m.input,m.member,m.observation FROM import_member m
         WHERE m.import_id=?1 AND m.source_id=?2
-          AND EXISTS(SELECT 1 FROM source_revision r WHERE r.input=m.input)
+          AND EXISTS(SELECT 1 FROM inputs.revision r WHERE r.input=m.input)
         ORDER BY m.input,m.member,m.observation",
     )?;
     for row in stmt.query_map(params![scope, source_id], |r| {
@@ -300,21 +265,14 @@ pub(super) fn scope_matches(
     })? {
         let (input, member, observation) = row?;
         if !known.contains_key(&input) {
-            known.insert(input.clone(), asset_source(conn, conn, "source_", &input)?);
+            known.insert(input.clone(), asset_source(conn, conn, &input, None)?);
         }
         let Some(mut current) = known[&input].clone() else {
             continue;
         };
         if current.length == 0 {
-            let Some(bound) = super::empty::source(
-                conn,
-                conn,
-                "source_",
-                &input,
-                current.chain,
-                Some(&observation),
-                None,
-            )?
+            let Some(bound) =
+                super::empty::source(conn, conn, &input, current.chain, Some(&observation), None)?
             else {
                 continue;
             };
@@ -336,7 +294,7 @@ pub(super) fn scope_matches(
             JOIN import_asset_metadata x ON x.input=m.input AND x.sidecar=m.sidecar
             JOIN import_asset_sidecar s ON s.input=x.input AND s.sidecar=x.sidecar AND s.error IS NULL
             WHERE m.import_id=?1 AND x.source_id=?2 AND m.sidecar IS NOT NULL
-              AND EXISTS(SELECT 1 FROM source_revision r WHERE r.input=m.input)
+              AND EXISTS(SELECT 1 FROM inputs.revision r WHERE r.input=m.input)
             ORDER BY m.input,x.position")?;
         for row in meta.query_map(params![scope, source_id], |r| {
             <(
@@ -349,7 +307,7 @@ pub(super) fn scope_matches(
         })? {
             let (name, media, size, input, recorded) = row?;
             if !known.contains_key(&input) {
-                known.insert(input.clone(), asset_source(conn, conn, "source_", &input)?);
+                known.insert(input.clone(), asset_source(conn, conn, &input, None)?);
             }
             if known[&input].as_ref().map(|source| source.version.as_str())
                 != Some(recorded.as_str())
@@ -390,7 +348,7 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let mut shown = conn.prepare(
             "SELECT i.id,m.source_chain,i.origin FROM message m
-             JOIN input_ref i ON i.pk=m.input_pk
+             JOIN input_key i ON i.pk=m.input_pk
              WHERE m.id=?1 AND m.version_hash=?2 ORDER BY i.id,m.source_chain",
         )?;
         let shown = shown
@@ -454,7 +412,7 @@ impl Reader<'_> {
                                     version: asset.source_version.clone(),
                                     blob: None,
                                 };
-                                super::bindings::hash_member(self, &asset.input, asset.chain, &pin)?
+                                hash_member(self, &asset.input, asset.chain, &pin)?
                             }
                         };
                         candidates
@@ -495,6 +453,42 @@ impl Reader<'_> {
         }
         Ok(stated)
     }
+}
+
+/// The BLAKE3 hash of a pinned member's bytes, read in fixed-size chunks.
+fn hash_member(
+    reader: &Reader<'_>,
+    input: &str,
+    chain: i64,
+    pin: &AssetSource,
+) -> Result<BlobHash> {
+    if pin.length == 0 {
+        return Ok(BlobHash::of(&super::empty::read(reader, pin)?));
+    }
+    let size = pin.length;
+    let mut source = reader
+        .stored_chain(input, chain, size)?
+        .reader(Arc::new(reader.blob_reader()?));
+    let mut buffer = [0u8; 64 * 1024];
+    let mut digest = blake3::Hasher::new();
+    let mut length = 0u64;
+    loop {
+        reader.conn()?;
+        let read = source.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+        length = length
+            .checked_add(read as u64)
+            .ok_or_else(|| crate::StoreError::stored_data("attachment size overflow"))?;
+    }
+    if length != size {
+        return Err(crate::StoreError::stored_data(
+            "pinned attachment length differs",
+        ));
+    }
+    Ok(BlobHash(*digest.finalize().as_bytes()))
 }
 
 fn unique<T: Ord + Clone>(values: &mut Vec<T>) {

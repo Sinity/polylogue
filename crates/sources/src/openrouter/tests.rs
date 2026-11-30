@@ -1,5 +1,5 @@
 use super::*;
-fn parse(bytes: &[u8]) -> crate::Step {
+fn parse(bytes: &[u8]) -> crate::ParseStep {
     crate::export::fixture::parse(&mut open(Path::new("room.json")).unwrap(), bytes).unwrap()
 }
 use serde_json::json;
@@ -204,4 +204,20 @@ fn content_parts_become_the_message_text() {
     }));
     let step = parse(&bytes);
     assert_eq!(step.output.messages[0].message.text(), "Use\nflakes.");
+}
+
+/// `messages` is an object keyed by message ID, and its declaration says so,
+/// so the wire-shape report shows no type change for it.
+#[test]
+fn the_message_map_is_declared_as_the_object_it_is() {
+    let step = parse(&room(json!({
+        "m1": {"id": "m1", "type": "user", "content": "hi", "createdAt": "2025-08-04T20:00:00.000Z"}
+    })));
+    let shape =
+        &step.counts.wire_shapes[&serde_json::to_string(&("document", "/messages")).unwrap()];
+    assert!(shape.types.contains_key("object"), "{shape:?}");
+    assert!(
+        shape.expected.iter().any(|kind| kind == "object"),
+        "{shape:?}"
+    );
 }

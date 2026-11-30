@@ -191,25 +191,4 @@ impl Link {
 #[cfg(test)]
 mod tests;
 
-impl Event {
-    pub fn time_accuracy(&self) -> crate::TimeAccuracy {
-        crate::TimeAccuracy {
-            quality: self.at_quality,
-            precision: self.at_precision,
-            until: self.at_until,
-        }
-    }
-
-    pub fn set_time(
-        &mut self,
-        at: Option<Timestamp>,
-        accuracy: crate::TimeAccuracy,
-    ) -> Result<(), crate::TimeAccuracyError> {
-        accuracy.validate(at)?;
-        self.at = at;
-        self.at_quality = accuracy.quality;
-        self.at_precision = accuracy.precision;
-        self.at_until = accuracy.until;
-        Ok(())
-    }
-}
+source_time!(Event, at, at_quality, at_precision, at_until);

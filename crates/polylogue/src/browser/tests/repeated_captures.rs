@@ -16,7 +16,8 @@ fn rapid_captures_show_the_latest_and_keep_retry_identity() {
     let config = config_at(dir.path());
     std::fs::create_dir_all(&config.home).unwrap();
     let (archive, _lock) = Archive::open_or_create(&dir.path().join("archive")).unwrap();
-    let host = Arc::new(BrowserHost::at(&config, &archive).unwrap());
+    // Captures are stored in the spool; no daemon answers on this socket.
+    let host = Arc::new(BrowserHost::at(&config, dir.path().join("daemon.sock")).unwrap());
     let first = capture("rapid", "first earlier version");
     let second = capture("rapid", "second current version");
     let ack = store_capture(&host, &first);

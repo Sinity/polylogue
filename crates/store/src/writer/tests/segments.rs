@@ -40,6 +40,7 @@ fn append(archive: &Archive, writer: &Writer, input: &str, bytes: &[u8]) -> Resu
         .into_iter()
         .next()
         .expect("one batch")
+        .map(|committed| committed.stored)
 }
 
 #[test]
@@ -83,7 +84,7 @@ fn group_commits_one_sync_and_one_blob_for_equal_bytes() {
         (3, 3 * b"the exact source bytes\n".len() as u64, 1, 1, 1)
     );
     assert!(writer.flush_rows().unwrap().archive_write.is_empty());
-    let conn = crate::archive::open_read(&archive.archive_db()).unwrap();
+    let conn = crate::archive::open_read(&archive.paths.inputs_db()).unwrap();
     assert_eq!(
         conn.query_row("SELECT count(*) FROM blob", [], |r| r.get::<_, i64>(0))
             .unwrap(),
@@ -122,12 +123,12 @@ fn segment_crash_child() {
 /// The rows an uninterrupted run leaves, apart from observation identities.
 #[cfg(feature = "faults")]
 fn record(archive: &Archive) -> Vec<String> {
-    let conn = crate::archive::open_read(&archive.archive_db()).unwrap();
+    let conn = crate::archive::open_read(&archive.paths.inputs_db()).unwrap();
     let mut rows = Vec::new();
     for sql in [
-        "SELECT 'revision', input, number, chain, length, produced FROM revision ORDER BY input, number",
-        "SELECT 'extent', input, chain, offset, length, hex(blob) FROM extent ORDER BY input, chain, offset",
-        "SELECT 'blob', hex(hash), size, '', '', '' FROM blob ORDER BY hash",
+        "SELECT 'revision', input, number, chain, length, kind FROM revision ORDER BY input, number",
+        "SELECT 'extent', input, chain, chain_offset, length, hex(blob) FROM extent ORDER BY input, chain, chain_offset",
+        "SELECT 'blob', hex(hash), length, '', '', '' FROM blob ORDER BY hash",
     ] {
         let mut statement = conn.prepare(sql).unwrap();
         let mut query = statement.query([]).unwrap();
@@ -151,8 +152,9 @@ fn record(archive: &Archive) -> Vec<String> {
 
 /// A crash during a put, between a put and the archive commit that cites
 /// it, inside that commit or after it restarts to the state of an
-/// uninterrupted run: an uncommitted tail is cut, and a blob put before the
-/// crash is found by the resumed write and not stored again.
+/// uninterrupted run: an uncommitted tail is cut. A capture's blob rows
+/// commit with its capture rows, so before that commit the synced bytes are
+/// an uncommitted tail too, and the resumed write stores them again.
 #[cfg(feature = "faults")]
 #[test]
 fn crash_leaves_only_a_tail_at_each_product_commit_boundary() {
@@ -169,8 +171,8 @@ fn crash_leaves_only_a_tail_at_each_product_commit_boundary() {
     for (point, put, committed) in [
         ("segment.after_append", false, false),
         ("segment.after_sync", false, false),
-        ("capture.between_put_and_commit", true, false),
-        ("write.archive_commit", true, false),
+        ("capture.between_put_and_commit", false, false),
+        ("write.archive_commit", false, false),
         ("capture.after_commit", true, true),
     ] {
         let directory = tempfile::tempdir().unwrap();
@@ -184,18 +186,20 @@ fn crash_leaves_only_a_tail_at_each_product_commit_boundary() {
                 .extent(&hashed_blobs::Hash::of(first))
                 .unwrap()
         };
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "writer::tests::segments::segment_crash_child",
-                "--nocapture",
-            ])
-            .env("POLYLOGUE_SEGMENT_CRASH_ROOT", directory.path())
-            .env("POLYLOGUE_SEGMENT_CRASH_POINT", point)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = polylogue_testkit::die_with_parent(&mut std::process::Command::new(
+            std::env::current_exe().unwrap(),
+        ))
+        .args([
+            "--exact",
+            "writer::tests::segments::segment_crash_child",
+            "--nocapture",
+        ])
+        .env("POLYLOGUE_SEGMENT_CRASH_ROOT", directory.path())
+        .env("POLYLOGUE_SEGMENT_CRASH_POINT", point)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
         let pid = child.id() as libc::pid_t;
         let status = wait_stopped(pid);
         assert!(
@@ -215,11 +219,15 @@ fn crash_leaves_only_a_tail_at_each_product_commit_boundary() {
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut reader, &mut bytes).unwrap();
         assert_eq!(bytes, first);
-        let conn = crate::archive::open_read(&archive.archive_db()).unwrap();
-        let end: i64 = conn
-            .query_row("SELECT committed_end FROM segment", [], |row| row.get(0))
+        let conn = crate::archive::open_read(&archive.paths.inputs_db()).unwrap();
+        let (name, end): (String, i64) = conn
+            .query_row(
+                "SELECT name, committed_length FROM segment_file",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
             .unwrap();
-        let segment = directory.path().join("segments/current.hb");
+        let segment = archive.paths.archive_dir().join(name);
         assert_eq!(
             std::fs::metadata(&segment).unwrap().len(),
             end as u64,

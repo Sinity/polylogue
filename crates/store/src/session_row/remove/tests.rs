@@ -6,8 +6,8 @@ fn database() -> Connection {
     crate::schema::create_index(&db).unwrap();
     db.pragma_update(None, "foreign_keys", true).unwrap();
     db.execute_batch(
-        "INSERT INTO input_ref(pk,id) VALUES(1,'first'),(2,'second');
-         INSERT INTO session(pk,id,origin,native_id,kind,changed) VALUES
+        "INSERT INTO input_key(pk,id) VALUES(1,'first'),(2,'second');
+         INSERT INTO session(pk,id,origin,native_id,kind,commit_number) VALUES
              (1,'claude-code:removed','claude-code','removed','main',1),
              (2,'claude-code:survivor','claude-code','survivor','main',1);",
     )
@@ -23,7 +23,7 @@ fn message(tx: &Transaction<'_>, pk: i64, session: i64) {
             pk,
             format!("claude-code:m-{pk}"),
             session,
-            crate::encoding::session_order(None, "fixture", pk, 0)
+            crate::encoding::message_order_key(None, "fixture", pk, 0)
         ],
     )
     .unwrap();

@@ -9,7 +9,9 @@ use std::io::{BufRead, BufReader, Read, Seek};
 /// A file named by the ID it states rather than by its place (a Codex
 /// rollout, plain or compressed), with how it states it. The origin's
 /// other files are locations.
-pub(crate) fn provider_id(found: &collect::Found) -> Option<polylogue_sources::origin::ProviderId> {
+pub(crate) fn provider_id(
+    found: &collect::FoundFile,
+) -> Option<polylogue_sources::origin::ProviderId> {
     match found.origin.input_identity {
         polylogue_sources::InputIdentity::ProviderId(id)
             if is_compressed(found) || (id.named)(&found.path) =>
@@ -20,7 +22,7 @@ pub(crate) fn provider_id(found: &collect::Found) -> Option<polylogue_sources::o
     }
 }
 
-pub(crate) fn is_rollout(found: &collect::Found) -> bool {
+pub(crate) fn is_rollout(found: &collect::FoundFile) -> bool {
     provider_id(found).is_some()
 }
 
@@ -55,20 +57,23 @@ pub(crate) fn rollout_refusal(input: &InputKey) -> Option<&'static str> {
         .then_some("first complete Codex rollout record does not name a session")
 }
 
-fn is_compressed(found: &collect::Found) -> bool {
+fn is_compressed(found: &collect::FoundFile) -> bool {
     found.origin.compressed_form_of.is_some()
 }
 
 /// The origin whose parser reads a found file: its own, or for a compressed
 /// file the origin it is a compressed form of.
-fn read_as(found: &'static OriginSpec) -> &'static OriginSpec {
+pub(crate) fn read_as(found: &'static OriginSpec) -> &'static OriginSpec {
     found
         .compressed_form_of
         .and_then(polylogue_sources::origin::by_name)
         .unwrap_or(found)
 }
 
-fn decoded(source: &std::fs::File, compressed: bool) -> std::io::Result<Box<dyn BufRead>> {
+pub(crate) fn decoded(
+    source: &std::fs::File,
+    compressed: bool,
+) -> std::io::Result<Box<dyn BufRead>> {
     let mut file = source.try_clone()?;
     file.rewind()?;
     if compressed {
@@ -143,7 +148,7 @@ pub(crate) enum RolloutStep {
 }
 
 /// The writer's answer to a stored group.
-type GroupReply = Receiver<Vec<polylogue_store::Result<polylogue_store::staging::StoredInput>>>;
+type GroupReply = Receiver<Vec<polylogue_store::Result<polylogue_store::writer::Committed>>>;
 
 struct RolloutReply {
     receiver: GroupReply,
@@ -159,15 +164,16 @@ pub(crate) struct RolloutCapture {
     /// The input named by the rollout or, when it names none, by its location.
     pub(crate) input: String,
     pub(crate) priority: pool::Priority,
-    found_origin: &'static OriginSpec,
+    pub(crate) found_origin: &'static OriginSpec,
     pub(crate) facts: FileFacts,
-    context: crate::capture_read::SourceReadContext,
-    original_context: Option<crate::capture_read::SourceReadContext>,
+    context: crate::source_read::SourceReadContext,
     observation: Observation,
-    /// A build's storing turn stores the rollout and leaves its reading to
+    /// A build's storing turn stores the rollout and leaves its parse to
     /// the build's workers, as it does for every other found file
     /// ([`Plan::storing_only`]).
     pub(crate) storing_only: bool,
+    /// Its place in the turn's reading order ([`Plan::turn`]).
+    pub(crate) turn: Option<usize>,
 }
 
 /// What a worker's rollout capture did, for the feeder to record.
@@ -181,14 +187,12 @@ pub(crate) struct CapturedRollout {
     storing_only: bool,
     /// None when the file changed before or while it was read: nothing was
     /// stored, and the capture is prepared again from the new file facts.
-    outcome: Result<Option<Captured>, EngineError>,
+    outcome: Result<Option<RolloutCaptureState>, EngineError>,
     /// The writer's answer for the group the capture handed it.
     reply: Option<RolloutReply>,
 }
 
-struct Captured {
-    previous: Option<polylogue_store::LatestChain>,
-    original_added: u64,
+struct RolloutCaptureState {
     added: u64,
     /// Bytes of the file read to capture it.
     read: u64,
@@ -196,7 +200,7 @@ struct Captured {
 
 impl CapturedRollout {
     /// Waits for the writer's answer to the stored group: off the thread
-    /// that hands out work, which then plans the reading.
+    /// that hands out work, which then plans the parse.
     pub(crate) fn answered(&mut self) {
         let Some(reply) = self.reply.take() else {
             return;
@@ -234,40 +238,42 @@ impl RolloutCapture {
         let (found_origin, storing_only) = (self.found_origin, self.storing_only);
         let mut capture = crate::FileCaptureWork::default();
         let started = std::time::Instant::now();
-        let stored = polylogue_store::timing::time(polylogue_store::timing::Stage::Store, || {
-            let compressed = self.found_origin.compressed_form_of.is_some();
-            // A live plain rollout can grow again while its committed
-            // prefix is read. Pin one version before expensive comparison
-            // when the source and staging mount can share its blocks.
-            let sample = if compressed {
-                None
-            } else {
-                read::FrozenFile::sample(&self.path, self.facts, &archive.staging_dir())?
-            };
-            let first = self.store(
-                archive,
-                blobs,
-                writer,
-                read_memory,
-                sample.as_ref(),
-                &mut capture,
-            )?;
-            if first.is_some() || compressed || sample.is_some() {
-                return Ok(first);
-            }
-            let frozen = read::freeze_after_growth(&self.path, self.facts, &archive.staging_dir())?;
-            match frozen {
-                Some(frozen) => self.store(
+        let stored =
+            polylogue_store::timing::time(polylogue_store::timing::PassStage::Store, || {
+                let compressed = self.found_origin.compressed_form_of.is_some();
+                // A live plain rollout can grow again while its committed
+                // prefix is read. Pin one version before expensive comparison
+                // when the source and staging mount can share its blocks.
+                let sample = if compressed {
+                    None
+                } else {
+                    read::FrozenFile::sample(&self.path, self.facts, &archive.staging_dir())?
+                };
+                let first = self.store(
                     archive,
                     blobs,
                     writer,
                     read_memory,
-                    Some(&frozen),
+                    sample.as_ref(),
                     &mut capture,
-                ),
-                None => Ok(None),
-            }
-        });
+                )?;
+                if first.is_some() || compressed || sample.is_some() {
+                    return Ok(first);
+                }
+                let frozen =
+                    read::freeze_after_growth(&self.path, self.facts, &archive.staging_dir())?;
+                match frozen {
+                    Some(frozen) => self.store(
+                        archive,
+                        blobs,
+                        writer,
+                        read_memory,
+                        Some(&frozen),
+                        &mut capture,
+                    ),
+                    None => Ok(None),
+                }
+            });
         capture.worker_seconds = started.elapsed().as_secs_f64();
         let (outcome, reply) = match stored {
             Ok(Some((captured, reply))) => (Ok(Some(captured)), Some(reply)),
@@ -295,13 +301,12 @@ impl RolloutCapture {
         read_memory: u64,
         frozen: Option<&read::FrozenFile>,
         work: &mut crate::FileCaptureWork,
-    ) -> Result<Option<(Captured, RolloutReply)>, EngineError> {
+    ) -> Result<Option<(RolloutCaptureState, RolloutReply)>, EngineError> {
         let path = &self.path;
         let id = &self.input;
         let found_origin = self.found_origin;
         let facts = self.facts;
         let context = &self.context;
-        let original_context = &self.original_context;
         let mut observation = self.observation.clone();
         let origin = read_as(found_origin);
         let compressed = found_origin.compressed_form_of.is_some();
@@ -327,10 +332,17 @@ impl RolloutCapture {
                 (source, read::file_snapshot(&metadata)?)
             }
         };
-        // The compressed file itself, with the read context taken before it.
-        let original = match original_context {
-            Some(context) => Some((archive.prepare_bytes(&mut source)?, context)),
-            None => None,
+        // The compressed file is recorded as the container of its decoded
+        // bytes, by its hash and length; its own bytes are not stored.
+        let original = if compressed {
+            let mut hasher = blake3::Hasher::new();
+            let length = std::io::copy(&mut source, &mut hasher)?;
+            Some((
+                polylogue_model::BlobHash(*hasher.finalize().as_bytes()),
+                length,
+            ))
+        } else {
+            None
         };
         // A read holds the index file against the writer's commits, so each
         // read ends before the file's bytes are compared or prepared.
@@ -406,49 +418,26 @@ impl RolloutCapture {
         } else {
             prepared.as_ref().expect("new bytes").len()
         };
-        let original_observation = observation.clone();
         let mut group = Vec::new();
-        let mut original_added = 0;
-        if let Some((original, original_context)) = original {
-            let original_id = original.hash().to_string();
-            let exists = reads.reader()?.latest_chain(&original_id)?.is_some();
-            if !exists {
-                original_added = original.len();
-            }
-            let original_length = original.len();
-            group.push(Engine::rollout_batch(
-                if exists {
-                    Change::Unchanged
-                } else {
-                    Change::First
-                },
-                original_observation,
-                Some(original.clone()),
-                original_context,
-                original_context.observed_file(
-                    InputKey {
-                        id: original_id.clone(),
-                        format: found_origin.name.into(),
-                        route: found_origin.route.imported(),
-                    },
-                    observed.clone(),
-                    polylogue_store::capture_read::RawStreamRole::ProviderBytes,
-                    polylogue_store::capture_read::RawRange {
-                        start: 0,
-                        end: original_length,
-                    },
-                ),
-            ));
+        if let Some((container, container_length)) = original {
             observation.container = Some(polylogue_store::InContainer {
-                input: original_id,
-                member_index: 0,
-                kind: "zstd".into(),
+                container,
+                format: "zstd".into(),
+                container_length,
+                member_count: 1,
+                position: 0,
+                kind: "file".into(),
                 path_bytes: path
                     .with_extension("")
                     .file_name()
                     .unwrap_or_default()
                     .as_encoded_bytes()
                     .to_vec(),
+                stored_length: Some(container_length),
+                checksum: None,
+                modified_at: i64::try_from(facts.mtime_ns / 1_000_000).ok(),
+                within: None,
+                directories: Vec::new(),
             });
         }
         let change = if shorter.is_some() {
@@ -474,7 +463,7 @@ impl RolloutCapture {
             Change::First
         };
         let role = if compressed {
-            polylogue_store::capture_read::RawStreamRole::DecodedMember {
+            polylogue_store::source_read::RawStreamRole::DecodedMember {
                 codec: "zstd".into(),
                 member_index: 0,
                 path_bytes: observation
@@ -485,7 +474,7 @@ impl RolloutCapture {
                     .clone(),
             }
         } else {
-            polylogue_store::capture_read::RawStreamRole::ProviderBytes
+            polylogue_store::source_read::RawStreamRole::ProviderBytes
         };
         group.push(Engine::rollout_batch(
             change,
@@ -493,14 +482,10 @@ impl RolloutCapture {
             prepared,
             context,
             context.observed_file(
-                InputKey {
-                    id: id.clone(),
-                    format: origin.name.into(),
-                    route: origin.route,
-                },
+                crate::plan::input_key(id.clone(), origin, false),
                 observed.clone(),
                 role,
-                polylogue_store::capture_read::RawRange {
+                polylogue_store::source_read::RawRange {
                     start: 0,
                     end: length,
                 },
@@ -509,9 +494,7 @@ impl RolloutCapture {
         let queued_at = std::time::Instant::now();
         let reply = writer.enqueue_group(group)?;
         Ok(Some((
-            Captured {
-                previous,
-                original_added,
+            RolloutCaptureState {
                 added,
                 read: facts.size,
             },
@@ -571,7 +554,7 @@ impl Engine {
     /// here; new bytes become a [`RolloutCapture`] for a parse worker.
     pub(crate) fn rollout_step(
         &mut self,
-        found: &collect::Found,
+        found: &collect::FoundFile,
         facts: FileFacts,
         priority: pool::Priority,
     ) -> Result<RolloutStep, EngineError> {
@@ -581,18 +564,9 @@ impl Engine {
         let mut context = self.source_read_context(
             path,
             origin.name,
-            polylogue_store::capture_read::ReadRoute::NativeCapture,
+            polylogue_store::source_read::ReadRoute::NativeCapture,
         );
         context.facts = Some(facts);
-        let original_context = if compressed {
-            Some(self.source_read_context(
-                path,
-                found.origin.name,
-                polylogue_store::capture_read::ReadRoute::NativeCapture,
-            ))
-        } else {
-            None
-        };
         if self
             .inputs
             .get(path)
@@ -622,13 +596,13 @@ impl Engine {
             found_origin: found.origin,
             facts,
             context,
-            original_context,
             observation: self.observation(path, Some(facts)),
             storing_only: false,
+            turn: None,
         })))
     }
 
-    /// Records a worker's rollout capture and plans the reading of what it
+    /// Records a worker's rollout capture and plans the parse of what it
     /// stored, unless the capture only stores.
     pub(crate) fn captured_rollout(
         &mut self,
@@ -653,7 +627,8 @@ impl Engine {
         let outcome = match outcome {
             Err(error) if error.source_changed() => Ok(None),
             Err(EngineError::Store(error))
-                if polylogue_model::Caused::cause(&error) == polylogue_model::Cause::Transient =>
+                if polylogue_model::HasCause::cause(&error)
+                    == polylogue_model::Cause::Transient =>
             {
                 Ok(None)
             }
@@ -664,22 +639,10 @@ impl Engine {
             return Ok(None);
         };
         pass.bytes_read += captured.read;
-        pass.bytes_stored += captured.original_added + captured.added;
+        pass.bytes_stored += captured.added;
         let progress = self.reads.reader()?.latest_chain(&id)?.ok_or_else(|| {
             EngineError::internal("captured rollout input has no current revision")
         })?;
-        let previous = captured.previous;
-        if let Some(build) = self.archive.index_build() {
-            let bytes = build
-                .bytes
-                .saturating_sub(previous.as_ref().map_or(0, |p| p.stored))
-                .saturating_add(progress.stored);
-            let read = build
-                .bytes_read
-                .saturating_sub(previous.as_ref().map_or(0, |p| p.state.parsed_to()))
-                .saturating_add(progress.state.parsed_to());
-            self.archive.record_build_bytes(bytes, read);
-        }
         let mut state = InputState::new(id, read_as(found_origin));
         state.facts = Some(facts);
         state.take_progress(&progress);
@@ -694,71 +657,39 @@ impl Engine {
         }))
     }
 
-    /// Captures a rollout on this thread, as the pass does on a worker.
-    #[cfg(test)]
-    pub(crate) fn capture_rollout(
-        &mut self,
-        found: &collect::Found,
-        facts: FileFacts,
-        pass: &mut Pass,
-    ) -> Result<Option<Plan>, EngineError> {
-        match self.rollout_step(found, facts, pool::Priority::Bulk)? {
-            RolloutStep::Planned(plan) => Ok(plan.map(|plan| *plan)),
-            RolloutStep::Capture(capture) => {
-                let read_memory = self.config.reader_memory_per_connection()?;
-                let mut captured = capture.run(
-                    &self.archive,
-                    &self.blobs,
-                    &self.writer.sender(),
-                    read_memory,
-                );
-                captured.answered();
-                self.captured_rollout(captured, pass)
-            }
-        }
-    }
-
     fn rollout_batch(
         change: Change,
         observation: Observation,
         bytes: Option<PreparedBytes>,
-        context: &crate::capture_read::SourceReadContext,
-        generation: polylogue_store::capture_read::ObservedState,
+        context: &crate::source_read::SourceReadContext,
+        file_state: polylogue_store::source_read::SourceFileState,
     ) -> PreparedBatch {
-        let input = generation.stream().input.clone();
-        let length = generation.window().end;
+        let input = file_state.stream().input.clone();
+        let length = file_state.window().end;
         let body_only = matches!(change, Change::Unchanged | Change::Observed { .. });
         let source_read = bytes.as_ref().map(|bytes| {
             context.finish_observed(
-                polylogue_store::capture_read::RawRange {
+                polylogue_store::source_read::RawRange {
                     start: length - bytes.len(),
                     end: length,
                 },
                 bytes.hash(),
-                generation,
+                file_state,
             )
         });
+        let mut batch = crate::plan::batch(input, change, length);
+        batch.observation = Some(observation);
+        let blob = bytes
+            .as_ref()
+            .map(|bytes| polylogue_store::NewBlob::whole(bytes.hash(), bytes.len()));
+        if body_only {
+            batch.blobs = blob.into_iter().collect();
+        } else {
+            batch.new_blob = blob;
+        }
+        batch.capture_read = source_read;
         PreparedBatch {
-            batch: polylogue_store::Batch {
-                input,
-                change,
-                observation: Some(observation),
-                continues: false,
-                length,
-                new_blob: bytes
-                    .as_ref()
-                    .filter(|_| !body_only)
-                    .map(|bytes| polylogue_store::NewBlob::whole(bytes.hash(), bytes.len())),
-                blobs: bytes
-                    .as_ref()
-                    .filter(|_| body_only)
-                    .map(|bytes| polylogue_store::NewBlob::whole(bytes.hash(), bytes.len()))
-                    .into_iter()
-                    .collect(),
-                parse: Vec::new(),
-                capture_read: source_read,
-                release: Default::default(),
-            },
+            batch,
             files: bytes.into_iter().collect(),
         }
     }

@@ -13,9 +13,9 @@ fn load_prefix(
     input: &str,
     chain: i64,
     version: &str,
-) -> Result<Option<Reading>> {
+) -> Result<Option<ChainParse>> {
     let previous: Option<String> = conn.scalar_optional(
-        "SELECT w.state FROM wire_parse w JOIN input_ref i ON i.pk=w.input_pk WHERE i.id=?1 AND w.chain=?2 AND w.parser_version=?3",
+        "SELECT w.state FROM field_shape_parse w JOIN input_key i ON i.pk=w.input_pk WHERE i.id=?1 AND w.chain=?2 AND w.parser_version=?3",
         params![input,chain,version])?;
     previous
         .map(|json| Ok(serde_json::from_str(&json)?))
@@ -36,16 +36,16 @@ pub(crate) fn admit_export(
     )
 }
 
-fn accept(previous: Option<&Reading>, length: u64, step: &ParsePart) -> Result<bool> {
+fn accept(previous: Option<&ChainParse>, length: u64, step: &ParsePart) -> Result<bool> {
     // A failure carries no records and moves no cursor, so it switches
-    // neither an export reading nor a byte-range reading.
+    // neither an export parse nor a byte-range reading.
     if step.failure.is_some() && !is_refusal(step) {
         return Ok(true);
     }
     let Some(delivery) = step.delivery.as_ref() else {
         if previous.is_some_and(|old| old.export_cursor.is_some() || old.refused_export) {
             return Err(StoreError::internal(
-                "an export reading cannot switch to byte ranges",
+                "an export parse cannot switch to byte ranges",
             ));
         }
         return Ok(true);
@@ -149,7 +149,7 @@ fn accept(previous: Option<&Reading>, length: u64, step: &ParsePart) -> Result<b
         ExportCursor::from_first(delivery).map_err(crate::StoreError::internal)?;
         if !step.reset {
             return Err(StoreError::internal(
-                "the first export callback must begin its reading",
+                "the first export callback must begin its parse",
             ));
         }
         ReadRange::Export {

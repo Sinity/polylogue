@@ -1,29 +1,23 @@
 //! The archive writer's commits: positions, read-back after a position, the
 //! request ID rule, and user writes beside the index writer.
 use super::*;
-use crate::bytes::{Bytes, Directory, Segments};
+use crate::bytes::{Bytes, Segments};
+use crate::source::ArchiveSchema;
 use crate::{InputKey, Observation};
 
 type Start = fn(&Archive) -> crate::Result<Arc<dyn Bytes>>;
 
-fn homes() -> [(&'static str, Start); 2] {
-    [
-        ("segments", |archive| {
-            Ok(Arc::new(Segments::start(archive)?))
-        }),
-        ("directory", |archive| {
-            Ok(Arc::new(Directory::start(archive)?))
-        }),
-    ]
+/// The byte store, started on an archive.
+fn homes() -> [(&'static str, Start); 1] {
+    [("segments", |archive| {
+        Ok(Arc::new(Segments::start(archive)?))
+    })]
 }
 
-/// The writers of the archive at `root`, its empty first index installed.
+/// The writers of the archive at `root`.
 fn open(root: &std::path::Path, start: Start) -> (Archive, crate::ArchiveLock, Writer) {
     let (archive, lock) = Archive::open_or_create(root).unwrap();
     let writer = Writer::start_with(&archive, start(&archive).unwrap()).unwrap();
-    if archive.index_build.building() {
-        crate::fixture::install_empty_rebuild(&archive, &writer.sender()).unwrap();
-    }
     (archive, lock, writer)
 }
 
@@ -64,7 +58,7 @@ fn after(archive: &Archive, position: Position) -> Vec<ArchiveRow> {
     let pool = crate::ReadPool::open(archive).unwrap();
     pool.reader()
         .unwrap()
-        .after(position, Followed::ALL)
+        .after(position, FollowedRows::ALL)
         .unwrap()
 }
 
@@ -88,7 +82,7 @@ fn commit_after_returns_rows_in_commit_order_across_restart() {
             let (archive, _lock, writer) = open(&root, start);
             capture(&archive, &writer, "first", b"first synthetic file\n");
             capture(&archive, &writer, "second", b"second synthetic file\n");
-            let rows = after(&archive, Position(0));
+            let rows = after(&archive, Position::default());
             assert_eq!(
                 shape(&rows),
                 [
@@ -112,7 +106,7 @@ fn commit_after_returns_rows_in_commit_order_across_restart() {
             rows
         };
         let (archive, _lock, writer) = open(&root, start);
-        assert_eq!(after(&archive, Position(0)), first, "{name}");
+        assert_eq!(after(&archive, Position::default()), first, "{name}");
         capture(&archive, &writer, "third", b"third synthetic file\n");
         let later = after(&archive, first[3].position());
         assert_eq!(
@@ -144,8 +138,11 @@ fn setting(id: &str, value: &str) -> UserRequest {
     }
 }
 
-fn write_counter(archive: &Archive) -> i64 {
-    crate::write_counter(&crate::archive::open_read(&archive.archive_db()).unwrap()).unwrap()
+/// The committed commit number of one archive file.
+fn commit_number(archive: &Archive, schema: ArchiveSchema) -> u64 {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    crate::source::attach(&conn, &archive.paths, &[schema]).unwrap();
+    crate::source::commit_number(&conn, schema).unwrap()
 }
 
 #[test]
@@ -162,7 +159,7 @@ fn a_repeated_request_id_answers_the_first_commit_and_writes_nothing() {
         .submit(setting("intervening", "off"), None)
         .unwrap();
     assert!(first.position < intervening.position);
-    let counter = write_counter(&archive.archive);
+    let counter = commit_number(&archive.archive, ArchiveSchema::Authored);
     let again = archive
         .writer
         .archive()
@@ -171,7 +168,10 @@ fn a_repeated_request_id_answers_the_first_commit_and_writes_nothing() {
     assert_eq!(again.position, first.position);
     assert_eq!(again.outcome.outcome.id, first.outcome.outcome.id);
     assert!(again.outcome.outcome.repeat);
-    assert_eq!(write_counter(&archive.archive), counter);
+    assert_eq!(
+        commit_number(&archive.archive, ArchiveSchema::Authored),
+        counter
+    );
     let committed = archive
         .writer
         .archive()
@@ -185,7 +185,7 @@ fn a_repeated_request_id_answers_the_first_commit_and_writes_nothing() {
 fn accepted_deliveries_are_pending_until_their_commit() {
     let archive = crate::fixture::writer::WriterArchive::new();
     let sender = archive.writer.archive().clone();
-    let pause = sender.pause_user_dispatch_for_test("delivery-one", DispatchPhase::Owned);
+    let pause = sender.pause_user_dispatch_for_test("delivery-one", DispatchStage::Owned);
     let delivery = UserRequest {
         id: "delivery-one".into(),
         write: UserWrite::Deliver(polylogue_model::user::Delivery {
@@ -197,7 +197,13 @@ fn accepted_deliveries_are_pending_until_their_commit() {
             text: "synthetic brief".into(),
             refs: Vec::new(),
             left_out: Vec::new(),
-            prepared_position: Some(7),
+            read_position: Some(polylogue_model::ReadPosition {
+                index_instance: "synthetic".into(),
+                index: 1,
+                inputs: 1,
+                authored: 7,
+                queries: 0,
+            }),
         }),
         ..setting("delivery-one", "on")
     };
@@ -208,7 +214,13 @@ fn accepted_deliveries_are_pending_until_their_commit() {
             .pending_deliveries()
             .iter()
             .map(|request| match &request.write {
-                UserWrite::Deliver(delivery) => (request.id.clone(), delivery.prepared_position),
+                UserWrite::Deliver(delivery) => (
+                    request.id.clone(),
+                    delivery
+                        .read_position
+                        .as_ref()
+                        .map(|position| position.authored),
+                ),
                 _ => panic!("a delivery"),
             })
             .collect::<Vec<_>>()
@@ -276,6 +288,11 @@ fn followed_returns_once_the_index_holds_the_alternate_text() {
 
 #[test]
 fn followed_ends_with_the_writer_and_at_a_past_deadline() {
+    let far_ahead = || Position {
+        inputs: u64::MAX,
+        authored: u64::MAX,
+        queries: u64::MAX,
+    };
     let mut archive = crate::fixture::writer::WriterArchive::new();
     let sender = archive.writer.sender();
     let limit = crate::read::limit::ReadLimit::new(
@@ -283,12 +300,12 @@ fn followed_ends_with_the_writer_and_at_a_past_deadline() {
         crate::cancellation::Cancellation::default(),
     );
     assert!(matches!(
-        sender.followed(Position(u64::MAX), Some(&limit)),
+        sender.followed(far_ahead(), Some(&limit)),
         Err(StoreError::ReadDeadlineExceeded)
     ));
     archive.writer.stop();
     assert!(matches!(
-        sender.followed(Position(u64::MAX), None),
+        sender.followed(far_ahead(), None),
         Err(StoreError::WriterGone)
     ));
 }
@@ -345,11 +362,18 @@ fn step(
         .pop()
         .unwrap()
         .unwrap()
+        .stored
+}
+
+/// A connection with inputs.db attached read-only.
+fn inputs(archive: &Archive) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    crate::source::attach(&conn, &archive.paths, &[ArchiveSchema::Inputs]).unwrap();
+    conn
 }
 
 fn rows(archive: &Archive, sql: &str) -> i64 {
-    crate::archive::open_read(&archive.archive_db())
-        .unwrap()
+    inputs(archive)
         .query_row(sql, [], |row| row.get(0))
         .unwrap()
 }
@@ -382,14 +406,14 @@ fn appends_at_same_location_add_no_observation() {
     assert_eq!(
         rows(
             archive,
-            "SELECT count(*) FROM revision WHERE input = 'file'"
+            "SELECT count(*) FROM inputs.revision WHERE input = 'file'"
         ),
         2
     );
     assert_eq!(
         rows(
             archive,
-            "SELECT count(*) FROM observation WHERE input = 'file'"
+            "SELECT count(*) FROM inputs.observation WHERE input = 'file'"
         ),
         1
     );
@@ -405,7 +429,7 @@ fn appends_at_same_location_add_no_observation() {
     assert_eq!(
         rows(
             archive,
-            "SELECT count(*) FROM observation WHERE input = 'file' AND class = 'appended'"
+            "SELECT count(*) FROM inputs.observation WHERE input = 'file' AND kind = 'appended'"
         ),
         1
     );
@@ -421,7 +445,7 @@ fn appends_at_same_location_add_no_observation() {
     assert_eq!(
         rows(
             archive,
-            "SELECT count(*) FROM observation WHERE input = 'file'"
+            "SELECT count(*) FROM inputs.observation WHERE input = 'file'"
         ),
         3
     );
@@ -429,10 +453,96 @@ fn appends_at_same_location_add_no_observation() {
     assert_eq!(
         rows(
             archive,
-            "SELECT count(*) FROM revision WHERE input = 'file' AND seen_at = 1"
+            "SELECT count(*) FROM inputs.revision WHERE input = 'file' AND seen_at = 1"
         ),
         4
     );
+}
+
+/// A rewrite back to bytes an earlier chain of the same input holds
+/// continues that chain: a revision of it, no second chain and no extent.
+#[test]
+fn a_rewrite_to_an_earlier_chains_bytes_continues_that_chain() {
+    let w = crate::fixture::writer::WriterArchive::new();
+    let (archive, writer) = (&w.archive, &w.writer);
+    let first = step(
+        archive,
+        writer,
+        "file",
+        "/home/op/a",
+        crate::Change::First,
+        b"one\n",
+        4,
+    );
+    step(
+        archive,
+        writer,
+        "file",
+        "/home/op/a",
+        crate::Change::Rewritten,
+        b"other\n",
+        6,
+    );
+    let back = step(
+        archive,
+        writer,
+        "file",
+        "/home/op/a",
+        crate::Change::Rewritten,
+        b"one\n",
+        4,
+    );
+    assert_eq!(back.chain, first.chain);
+    assert_eq!(
+        rows(
+            archive,
+            "SELECT count(DISTINCT chain) FROM inputs.revision WHERE input = 'file'"
+        ),
+        2
+    );
+    assert_eq!(
+        rows(
+            archive,
+            "SELECT chain FROM inputs.revision WHERE input = 'file' ORDER BY number DESC LIMIT 1"
+        ),
+        first.chain
+    );
+    assert_eq!(
+        rows(
+            archive,
+            "SELECT count(*) FROM inputs.extent WHERE input = 'file'"
+        ),
+        2
+    );
+    assert_eq!(
+        rows(
+            archive,
+            "SELECT count(*) FROM inputs.chain WHERE input = 'file'"
+        ),
+        2
+    );
+    // The file then grows from the earlier chain's bytes.
+    let grown = step(
+        archive,
+        writer,
+        "file",
+        "/home/op/a",
+        crate::Change::Appended { from: 4 },
+        b"two\n",
+        8,
+    );
+    assert_eq!(grown.chain, first.chain);
+    // A rewrite to a prefix of an earlier chain is new bytes: a chain of its own.
+    let prefix = step(
+        archive,
+        writer,
+        "file",
+        "/home/op/a",
+        crate::Change::Rewritten,
+        b"on",
+        2,
+    );
+    assert_ne!(prefix.chain, first.chain);
 }
 
 /// The observation's length is the length of the revision when it was
@@ -477,13 +587,16 @@ fn an_observation_keeps_the_length_its_step_stored() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        rows(archive, "SELECT length FROM revision WHERE input = 'file'"),
+        rows(
+            archive,
+            "SELECT length FROM inputs.revision WHERE input = 'file'"
+        ),
         23
     );
     assert_eq!(
         rows(
             archive,
-            "SELECT length FROM observation WHERE input = 'file'"
+            "SELECT length FROM inputs.observation WHERE input = 'file'"
         ),
         11
     );
@@ -510,31 +623,34 @@ fn imported_on_two_archives() -> Vec<Vec<String>> {
     let mut record = Vec::new();
     for _ in 0..2 {
         let w = crate::fixture::writer::WriterArchive::new();
-        let before = write_counter(&w.archive);
+        let before = commit_number(&w.archive, ArchiveSchema::Inputs);
         w.writer
             .store_group(vec![super::imported(&w.archive, bytes)])
             .unwrap()
             .pop()
             .unwrap()
             .unwrap();
-        assert_eq!(write_counter(&w.archive), before + 1);
+        assert_eq!(commit_number(&w.archive, ArchiveSchema::Inputs), before + 1);
         assert_eq!(
-            rows(&w.archive, "SELECT count(DISTINCT chain) FROM revision"),
+            rows(
+                &w.archive,
+                "SELECT count(DISTINCT chain) FROM inputs.revision"
+            ),
             1
         );
         assert_eq!(
             rows(
                 &w.archive,
-                "SELECT count(*) FROM chain WHERE begins_like IS NULL AND agrees_to = 0"
+                "SELECT count(*) FROM inputs.chain WHERE agrees_with_chain IS NULL AND agrees_through = 0"
             ),
             1
         );
-        let conn = crate::archive::open_read(&w.archive.archive_db()).unwrap();
+        let conn = inputs(&w.archive);
         let mut statement = conn
             .prepare(
-                "SELECT 'input', id, origin, '', '' FROM input
-                 UNION ALL SELECT 'revision', input, number, chain, length FROM revision
-                 UNION ALL SELECT 'extent', input, chain, offset, hex(blob) FROM extent
+                "SELECT 'input', id, origin, '', '' FROM inputs.input
+                 UNION ALL SELECT 'revision', input, number, chain, length FROM inputs.revision
+                 UNION ALL SELECT 'extent', input, chain, chain_offset, hex(blob) FROM inputs.extent
                  ORDER BY 1, 2, 3",
             )
             .unwrap();
@@ -592,11 +708,33 @@ fn after_vacuum_the_known_inputs_and_the_import_cursor_read_the_same() {
         )
     };
     let before = read();
-    crate::archive::open_write(&archive.archive_db(), crate::archive::cache::SETUP)
+    crate::archive::open_write(&archive.paths.inputs_db(), crate::archive::cache::SETUP)
         .unwrap()
         .execute_batch("VACUUM")
         .unwrap();
     assert_eq!(read(), before);
     // Two locations and one import.
     assert_eq!(before.0.len(), 3);
+}
+
+/// An archive writer with nothing to do truncates its write-ahead log once.
+#[test]
+fn an_idle_archive_writer_truncates_its_log() {
+    let archive = crate::fixture::writer::WriterArchive::new();
+    archive
+        .writer
+        .archive()
+        .submit(setting("before-idle", "on"), None)
+        .unwrap();
+    let log = crate::index::file::with_suffix(&archive.archive.paths.authored_db(), "-wal");
+    assert!(std::fs::metadata(&log).unwrap().len() > 0);
+    let deadline =
+        std::time::Instant::now() + crate::archive::IDLE_AFTER + std::time::Duration::from_secs(10);
+    while std::fs::metadata(&log).unwrap().len() > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the idle writer kept its log"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }

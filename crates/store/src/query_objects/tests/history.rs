@@ -4,18 +4,18 @@ use super::*;
 fn completed_history_acknowledges_one_committed_record() {
     let archive = WriterArchive::new();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let object = question("sessions");
+    let object = sample_object("sessions");
     let expected = run(
         &object,
         "acknowledged-history",
         123,
-        pool.reader().unwrap().change_position().unwrap(),
+        pool.reader().unwrap().read_position().unwrap(),
     );
     let completed = outcome(&expected, 3);
     let sender = archive.writer.sender();
     let pause = sender.pause_user_dispatch_for_test(
         expected.id.as_str(),
-        crate::writer::DispatchPhase::BeforeParentCheck,
+        crate::writer::DispatchStage::BeforeParentCheck,
     );
     let slot = sender.archive().reserve_history().unwrap();
     let limit = crate::read::limit::ReadLimit::without_deadline(Default::default());
@@ -69,12 +69,12 @@ fn completed_history_acknowledges_one_committed_record() {
 fn conflicting_history_rolls_back_its_question_and_run() {
     let archive = WriterArchive::new();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let object = question("sessions where since:7d");
+    let object = sample_object("sessions where since:7d");
     let expected = run(
         &object,
         "conflicting-history",
         123,
-        pool.reader().unwrap().change_position().unwrap(),
+        pool.reader().unwrap().read_position().unwrap(),
     );
     let completed = outcome(&expected, 3);
     let mut previous = completed.clone();

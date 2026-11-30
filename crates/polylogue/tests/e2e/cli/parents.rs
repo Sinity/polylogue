@@ -54,15 +54,14 @@ fn write_bundle(path: &Path, sessions: Vec<Vec<Record>>) -> Vec<u8> {
         query: format!("query:{}", "a".repeat(64)),
         query_text: "sessions".into(),
         ran_at: polylogue_model::Timestamp::from_unix_ms(1).unwrap(),
-        read_position: polylogue_model::ChangePosition {
+        read_position: polylogue_model::ReadPosition {
             index_instance: "synthetic".into(),
             index: 1,
-            archive: 1,
+            inputs: 1,
+            authored: 1,
+            queries: 1,
         },
-        freshness: polylogue_model::freshness::ReadFreshness {
-            local: polylogue_model::freshness::ReadCompleteness::empty(),
-            sinex: polylogue_model::freshness::IndexFreshness::Standalone,
-        },
+        missing: Vec::new(),
         counts: bundle::Counts {
             sessions: records
                 .iter()

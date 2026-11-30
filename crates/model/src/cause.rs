@@ -1,5 +1,5 @@
 //! What ends a failure, declared once. Every error type that crosses a crate
-//! boundary answers [`Caused::cause`]; whether work is tried again, recorded
+//! boundary answers [`HasCause::cause`]; whether work is tried again, recorded
 //! against its input, reported to the caller, or stops the unit doing it is
 //! decided from that answer and never from an error's text.
 
@@ -82,12 +82,12 @@ impl fmt::Display for Cause {
 }
 
 /// An error that knows what ends it and which product code names it.
-pub trait Caused: fmt::Display {
+pub trait HasCause: fmt::Display {
     fn cause(&self) -> Cause;
     fn code(&self) -> Code;
 }
 
-impl Caused for crate::Reason {
+impl HasCause for crate::Reason {
     fn cause(&self) -> Cause {
         Cause::Request
     }
@@ -114,7 +114,7 @@ pub struct Failure {
 
 impl Failure {
     /// `error` as it happened to `subject`.
-    pub fn new(subject: impl fmt::Display, error: &(impl Caused + ?Sized)) -> Self {
+    pub fn new(subject: impl fmt::Display, error: &(impl HasCause + ?Sized)) -> Self {
         Self {
             subject: subject.to_string(),
             cause: error.cause(),
@@ -130,7 +130,7 @@ impl Failure {
     }
 
     /// A failure of a whole turn, with no one subject.
-    pub fn of(error: &(impl Caused + ?Sized)) -> Self {
+    pub fn of(error: &(impl HasCause + ?Sized)) -> Self {
         Self::new("", error)
     }
 
@@ -193,7 +193,7 @@ impl fmt::Display for Failure {
     }
 }
 
-impl Caused for Failure {
+impl HasCause for Failure {
     fn cause(&self) -> Cause {
         self.cause
     }
@@ -265,8 +265,8 @@ impl From<crate::CountMismatch> for ChainFailure {
     }
 }
 
-impl From<Panicked> for ChainFailure {
-    fn from(panic: Panicked) -> Self {
+impl From<CaughtPanic> for ChainFailure {
+    fn from(panic: CaughtPanic) -> Self {
         Self {
             kind: ChainFailureKind::ParserPanicked,
             detail: panic.to_string(),
@@ -282,7 +282,7 @@ impl fmt::Display for ChainFailure {
 
 impl std::error::Error for ChainFailure {}
 
-impl Caused for ChainFailure {
+impl HasCause for ChainFailure {
     fn cause(&self) -> Cause {
         match self.kind {
             ChainFailureKind::Malformed | ChainFailureKind::Refused => Cause::Content,
@@ -303,12 +303,12 @@ impl Caused for ChainFailure {
 /// A panic caught by [`caught`]: its message and, when the process panic
 /// hook recorded it, where it was raised.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Panicked {
+pub struct CaughtPanic {
     pub message: String,
     pub location: Option<String>,
 }
 
-impl fmt::Display for Panicked {
+impl fmt::Display for CaughtPanic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.location {
             Some(location) => write!(f, "panicked at {location}: {}", self.message),
@@ -317,9 +317,9 @@ impl fmt::Display for Panicked {
     }
 }
 
-impl std::error::Error for Panicked {}
+impl std::error::Error for CaughtPanic {}
 
-impl Caused for Panicked {
+impl HasCause for CaughtPanic {
     fn cause(&self) -> Cause {
         Cause::Bug
     }
@@ -336,7 +336,7 @@ thread_local! {
 
 /// Runs `work`, turning a panic into a value with its message and location.
 /// The one place a panic becomes a value.
-pub fn caught<T>(work: impl FnOnce() -> T) -> Result<T, Panicked> {
+pub fn caught<T>(work: impl FnOnce() -> T) -> Result<T, CaughtPanic> {
     CATCHING.with_borrow_mut(|(depth, location)| {
         *depth += 1;
         *location = None;
@@ -346,7 +346,7 @@ pub fn caught<T>(work: impl FnOnce() -> T) -> Result<T, Panicked> {
         *depth -= 1;
         location.take()
     });
-    result.map_err(|payload| Panicked {
+    result.map_err(|payload| CaughtPanic {
         message: panic_message(payload.as_ref()),
         location,
     })
@@ -365,7 +365,7 @@ pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// location for `caught` to return and prints nothing; any other panic is
 /// handed to `uncaught` with the thread's name, the panic and a backtrace.
 /// Called once by each binary's `main`.
-pub fn install_panic_hook(uncaught: impl Fn(&str, &Panicked, &str) + Send + Sync + 'static) {
+pub fn install_panic_hook(uncaught: impl Fn(&str, &CaughtPanic, &str) + Send + Sync + 'static) {
     std::panic::set_hook(Box::new(move |info| {
         let location = info
             .location()
@@ -383,7 +383,7 @@ pub fn install_panic_hook(uncaught: impl Fn(&str, &Panicked, &str) + Send + Sync
             return;
         }
         let thread = std::thread::current();
-        let panic = Panicked {
+        let panic = CaughtPanic {
             message: panic_message(info.payload()),
             location,
         };

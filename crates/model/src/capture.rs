@@ -4,20 +4,20 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Coverage {
+pub struct FileWalk {
     pub version: u8,
     pub machine: String,
     pub observed_at: Timestamp,
-    pub roots: Vec<RootCoverage>,
+    pub roots: Vec<RootFileCounts>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct RootCoverage {
+pub struct RootFileCounts {
     /// Native path bytes; displays are derived without replacing invalid bytes.
     pub path_bytes: Vec<u8>,
     pub status: Accessibility,
-    pub entries: Vec<Entry>,
+    pub entries: Vec<PatternFileCount>,
     pub unavailable_paths: Vec<Vec<u8>>,
 }
 
@@ -37,12 +37,15 @@ pub enum Accessibility {
 pub enum Classification {
     Collected,
     Ignored,
+    /// Matched by a location, but its origin does not claim it (its first
+    /// bytes are not the origin's, or could not be read); not stored.
+    Declined,
     Unrecognized,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Entry {
+pub struct PatternFileCount {
     pub class: Classification,
     pub pattern: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -52,7 +55,7 @@ pub struct Entry {
     pub newest_mtime_ms: Option<u64>,
 }
 
-impl Coverage {
+impl FileWalk {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.version != 1 {
             return Err("unsupported coverage version");
@@ -73,10 +76,12 @@ impl Coverage {
                 if !entries.insert((entry.class, &entry.pattern, &entry.reason)) {
                     return Err("coverage entries must be unique within a root");
                 }
-                if entry.class == Classification::Ignored
-                    && entry.reason.as_deref().is_none_or(str::is_empty)
+                if matches!(
+                    entry.class,
+                    Classification::Ignored | Classification::Declined
+                ) && entry.reason.as_deref().is_none_or(str::is_empty)
                 {
-                    return Err("ignored coverage needs a reason");
+                    return Err("ignored or declined coverage needs a reason");
                 }
             }
         }

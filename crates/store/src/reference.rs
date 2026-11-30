@@ -59,7 +59,6 @@ impl Reader<'_> {
         let mut stopped = false;
         let found = ReferenceText::new(self.conn()?, self.conn()?).reference_text(
             reference,
-            true,
             &mut |text| {
                 self.check()?;
                 bytes = bytes.checked_add(text.len() as u64).ok_or_else(|| {
@@ -142,12 +141,9 @@ impl<'a> ReferenceText<'a> {
         }
         Ok(())
     }
-    fn reference_text(
-        &self,
-        reference: &Reference,
-        complete: bool,
-        visit: &mut Visit<'_>,
-    ) -> Result<bool> {
+    /// The reference's complete recorded text: a message missing source blocks
+    /// is unavailable rather than partial.
+    fn reference_text(&self, reference: &Reference, visit: &mut Visit<'_>) -> Result<bool> {
         let conn = self.original;
         match reference {
             Reference::Session(id) => {
@@ -170,13 +166,13 @@ impl<'a> ReferenceText<'a> {
                 Ok(true)
             }
             Reference::Message(_) | Reference::Block { .. } | Reference::Document(_) => {
-                self.source_text_while(reference, complete, None, &mut |_, text| visit(text))
+                self.source_text_while(reference, true, None, &mut |_, text| visit(text))
             }
             Reference::ToolCall(session, call) => {
                 let Some(result) = crate::read::tool_result_reference(conn, session, call)? else {
                     return Ok(false);
                 };
-                self.source_text_while(&result, complete, None, &mut |_, text| visit(text))
+                self.source_text_while(&result, true, None, &mut |_, text| visit(text))
             }
             Reference::MessageRange { first, last } => self.range_text(first, last, visit),
             Reference::Alternate { revision, part } => {
@@ -306,7 +302,7 @@ impl<'a> ReferenceText<'a> {
         }
         if first.3 || last.3 {
             return Err(StoreError::ReferenceUnavailable {
-                reference: format!("message:{}..{}", first.2, last.2),
+                reference: reference.to_string(),
                 reason: "range endpoints are outside the physical source selection".into(),
             });
         }
@@ -346,7 +342,7 @@ impl<'a> ReferenceText<'a> {
         visit: &mut Visit<'_>,
     ) -> Result<bool> {
         let mut bounds = SpanBounds::new(unit, start, end).map_err(span_error)?;
-        let found = self.reference_text(container, true, &mut |text| {
+        let found = self.reference_text(container, &mut |text| {
             bounds.push(text).map_err(span_error)?;
             Ok(ControlFlow::Continue(()))
         })?;
@@ -355,7 +351,7 @@ impl<'a> ReferenceText<'a> {
         }
         let range = bounds.finish().map_err(span_error)?;
         let mut position = 0u64;
-        self.reference_text(container, true, &mut |text| {
+        self.reference_text(container, &mut |text| {
             let next = position
                 .checked_add(text.len() as u64)
                 .ok_or(SpanError::Overflow)
@@ -394,7 +390,7 @@ pub(crate) fn link_quote(
     let view = ReferenceText::new(original, authored);
     let mut bounds = SpanBounds::new(*unit, *start, *end).map_err(span_error)?;
     let mut text = String::new();
-    let found = view.reference_text(container, true, &mut |chunk| {
+    let found = view.reference_text(container, &mut |chunk| {
         bounds.push(chunk).map_err(span_error)?;
         text.push_str(chunk);
         Ok(ControlFlow::Continue(()))
@@ -445,32 +441,6 @@ fn pinned(original: &rusqlite::Connection) -> Result<()> {
     }
     Ok(())
 }
-#[cfg(test)]
-fn hash(
-    original: &rusqlite::Connection,
-    authored: &rusqlite::Connection,
-    reference: &Reference,
-) -> Result<Option<BlobHash>> {
-    pinned(original)?;
-    match hash_source(|visit| {
-        ReferenceText::new(original, authored)
-            .reference_text(reference, true, visit)
-            .map(|present| {
-                if present {
-                    TextState::Present
-                } else {
-                    TextState::Missing
-                }
-            })
-    })? {
-        LinkHash::Text(hash) => Ok(Some(hash)),
-        LinkHash::Missing => Ok(None),
-        LinkHash::NotApplicable => Err(unavailable(
-            reference,
-            "this reference has no recorded text body",
-        )),
-    }
-}
 /// Link capture distinguishes an absent target from an existing,
 /// validated non-text annotation. Neither null state is a future text wildcard.
 pub(crate) fn link_hash(
@@ -482,7 +452,7 @@ pub(crate) fn link_hash(
     let view = ReferenceText::new(original, authored);
     hash_source(|visit| match reference {
         Reference::Annotation(revision) => view.annotation_text(revision, visit),
-        _ => view.reference_text(reference, true, visit).map(|present| {
+        _ => view.reference_text(reference, visit).map(|present| {
             if present {
                 TextState::Present
             } else {

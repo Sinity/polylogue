@@ -79,7 +79,7 @@ class ClientTests(unittest.TestCase):
                             raw = incoming.readline()
                         observed["request"] = json.loads(raw)
                         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as upstream:
-                            upstream.connect(str(self.archive_alias / "daemon.sock"))
+                            upstream.connect(self.direct.status().json()["value"]["socket"])
                             upstream.sendall(raw)
                             upstream.shutdown(socket.SHUT_WR)
                             with upstream.makefile("rb") as response:
@@ -88,7 +88,11 @@ class ClientTests(unittest.TestCase):
                         connection.sendall(raw_answer)
                 worker = threading.Thread(target=forward, daemon=True)
                 worker.start()
-                client = Client(directory, executable=EXECUTABLE)
+                client = Client(
+                    self.archive_alias,
+                    executable=EXECUTABLE,
+                    socket=Path(directory) / "daemon.sock",
+                )
                 refusal = None
                 try:
                     answer = client.follow_read(request).json()
@@ -163,19 +167,20 @@ class ClientTests(unittest.TestCase):
         while True:
             page = read_page(answer)
             # Every executed page writes its own run, which records when it
-            # ran and the archive position its run row advanced; everything
-            # else continues the first page's question and index read
-            # position (docs/query.md, Runs and Paging).
+            # ran and the archive files' commits its run rows advanced;
+            # everything else continues the first page's question and index
+            # read position (docs/query.md, Runs and Paging).
             ran = dict(page["snapshot"])
             first = dict(snapshot)
             self.assertIsInstance(ran.pop("ran_at"), str)
             first.pop("ran_at")
             ran["read_position"], first["read_position"] = dict(ran["read_position"]), dict(first["read_position"])
-            self.assertGreaterEqual(ran["read_position"].pop("archive"), first["read_position"].pop("archive"))
+            for part in ("inputs", "authored", "queries"):
+                self.assertGreaterEqual(ran["read_position"].pop(part), first["read_position"].pop(part))
             self.assertEqual(ran, first)
             for read_item in page["document"]["items"]:
                 item = read_item["kind"]
-                if item["kind"] != "fragment":
+                if item["kind"] not in ("fragment", "text_piece"):
                     self.assertNotIn(read_item, complete)
                     complete.append(read_item)
                     continue
@@ -187,7 +192,10 @@ class ClientTests(unittest.TestCase):
                 text += item["text"]
                 self.assertLessEqual(item["until"], item["total"])
                 if item["until"] == item["total"]:
-                    decoded = json.loads(text)
+                    # A text piece joins to the text of an item with the
+                    # piece's source; a fragment to the item's JSON encoding.
+                    decoded = ({"source": read_item["source"], "kind": {"kind": "text", "text": text}}
+                        if item["kind"] == "text_piece" else json.loads(text))
                     self.assertNotIn(decoded, complete)
                     complete.append(decoded)
                     partial.pop(key, None)
@@ -300,13 +308,13 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(len(answer.data["rows"]), 1)
 
     def test_resent_write_is_idempotent(self):
-        arguments = ("set", "signal.interrupts_per_hour", "9", "--request-id", "python-write")
+        arguments = ("set", "notice.interrupts_per_hour", "9", "--request-id", "python-write")
         first = self.checked(lambda: self.client.call(*arguments))["value"]
         again = self.checked(lambda: self.client.call(*arguments))["value"]
         self.assertEqual(first["id"], again["id"])
         self.assertFalse(first["repeat"])
         self.assertTrue(again["repeat"])
-        current = self.checked(lambda: self.client.call("set", "signal.interrupts_per_hour"))["value"]
+        current = self.checked(lambda: self.client.call("set", "notice.interrupts_per_hour"))["value"]
         self.assertEqual(current["value"], {"type": "interrupt_budget", "value": 9})
         self.assertEqual(first["id"], "python-write")
         self.assertEqual(current["authored"]["reference"], "annotation:python-write@python-write")
@@ -322,7 +330,8 @@ class ClientTests(unittest.TestCase):
         self.assertFalse(following[-1]["replacement"])
         index_instance = first[-1]["position"].split(":")[0]
         with self.assertRaises(Refused) as raised:
-            list(self.direct.feed(f"{index_instance}:9223372036854775807:9223372036854775807"))
+            ahead = ":".join(["9223372036854775807"] * 4)
+            list(self.direct.feed(f"{index_instance}:{ahead}"))
         self.assertEqual(raised.exception.kind, "bad_request")
 
 

@@ -37,7 +37,7 @@ fn headless_resume_uses_each_harness_own_command() {
 #[test]
 fn resumed_runs_of_one_session_queue_in_order() {
     let (reports, received) = std::sync::mpsc::channel();
-    let acts = Acts::new(
+    let acts = LiveActs::new(
         PathBuf::from("/nonexistent"),
         PathBuf::from("/nonexistent"),
         PathBuf::new(),
@@ -79,7 +79,7 @@ fn resumed_runs_of_one_session_queue_in_order() {
 #[test]
 fn a_resume_nobody_can_run_leaves_the_session_free() {
     let (reports, received) = std::sync::mpsc::channel();
-    let acts = Acts::new(
+    let acts = LiveActs::new(
         PathBuf::from("/nonexistent"),
         PathBuf::from("/nonexistent"),
         PathBuf::new(),
@@ -190,7 +190,7 @@ fn one_session_adapter_block_does_not_delay_another() {
     let hosts = fixture.path().join("hosts");
     std::fs::create_dir_all(&hosts).unwrap();
     let (reports, _received) = std::sync::mpsc::channel();
-    let acts = Arc::new(Acts::new(
+    let acts = Arc::new(LiveActs::new(
         fixture.path().join("mail"),
         hosts,
         fixture.path().join("spool"),
@@ -200,7 +200,8 @@ fn one_session_adapter_block_does_not_delay_another() {
     ));
     let start = |text: &str| {
         let hosted = HostedCodex::start(&program, &socket, "/home/op/work", text).unwrap();
-        acts.host_codex(hosted).unwrap()
+        acts.host_codex(hosted, &polylogue_model::Author::Operator)
+            .unwrap()
     };
     let (blocked, free) = (start("first turn"), start("first turn"));
     // The first turns finished: further sends start new turns.
@@ -241,7 +242,7 @@ fn a_delivery_is_released_even_when_the_flag_cannot_be_raised() {
     let dir = tempfile::tempdir().unwrap();
     let mail = dir.path().join("mail");
     std::fs::write(&mail, b"not a directory").unwrap();
-    let acts = Acts::new(
+    let acts = LiveActs::new(
         mail.clone(),
         PathBuf::new(),
         PathBuf::new(),

@@ -37,27 +37,27 @@ fn input_id(input: &str, route: Route) -> String {
     }
 }
 
-struct Reading {
+struct RouteInput {
     batch: Batch,
     bytes: Vec<u8>,
 }
 
-fn reading(input: &str, route: Route, message: Message, page_text: bool) -> Reading {
+fn route_input(input: &str, route: Route, message: Message, page_text: bool) -> RouteInput {
     let mut row = row(0, message);
     row.page_text = page_text;
     let mut batch = batch(input, route, 0, vec![row], &["s"]);
     batch.input.id = input_id(input, route);
-    Reading {
+    RouteInput {
         batch,
         bytes: bytes(input),
     }
 }
 
-/// Stores the readings in the given order, each through the writer.
-fn store(readings: &[Reading], order: &[usize]) -> TestArchive {
+/// Stores the parses in the given order, each through the writer.
+fn store(inputs: &[RouteInput], order: &[usize]) -> TestArchive {
     let w = test_archive();
     for &n in order {
-        w.store_reading(readings[n].batch.clone(), Some(&readings[n].bytes))
+        w.store_reading(inputs[n].batch.clone(), Some(&inputs[n].bytes))
             .unwrap();
         let report = w.writer.flush().unwrap();
         assert!(report.errors.is_empty(), "{:?}", report.errors);
@@ -77,14 +77,14 @@ fn routes(w: &TestArchive) -> (String, Vec<(String, String)>) {
     let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
     let main = conn
         .query_row(
-            "SELECT i.id FROM message m JOIN input_ref i ON i.pk=m.input_pk",
+            "SELECT i.id FROM message m JOIN input_key i ON i.pk=m.input_pk",
             [],
             |r| r.get(0),
         )
         .unwrap();
     let groups = conn
         .prepare(
-            "SELECT r.field_group,i.id FROM message_route r JOIN input_ref i ON i.pk=r.input_pk
+            "SELECT r.field_group,i.id FROM message_route r JOIN input_key i ON i.pk=r.input_pk
              ORDER BY r.field_group",
         )
         .unwrap()
@@ -104,9 +104,9 @@ fn routes_merge_by_field() {
     let mut exported = timed(answer("exported text"), 5_000);
     exported.model = Some("model-x".into());
     exported.usage.output = Some(7);
-    let readings = [
-        reading("capture", Route::Capture, captured.clone(), false),
-        reading("export", Route::Export, exported.clone(), false),
+    let inputs = [
+        route_input("capture", Route::Capture, captured.clone(), false),
+        route_input("export", Route::Export, exported.clone(), false),
     ];
     let mut expected = captured;
     expected.at = exported.at;
@@ -115,7 +115,7 @@ fn routes_merge_by_field() {
     expected.model = exported.model.clone();
     expected.usage = exported.usage.clone();
     for order in [[0, 1], [1, 0]] {
-        let w = store(&readings, &order);
+        let w = store(&inputs, &order);
         assert_eq!(shown(&w), expected, "order {order:?}");
         super::items::assert_entry_kinds(
             &w,
@@ -148,12 +148,12 @@ fn newer_export_keeps_dropped_field() {
     older.stop_reason = Some("end_turn".into());
     let mut newer = older.clone();
     newer.model = None;
-    let readings = [
-        reading("export-older", Route::Export, older.clone(), false),
-        reading("export-newer", Route::Export, newer, false),
+    let inputs = [
+        route_input("export-older", Route::Export, older.clone(), false),
+        route_input("export-newer", Route::Export, newer, false),
     ];
     for order in [[0, 1], [1, 0]] {
-        let w = store(&readings, &order);
+        let w = store(&inputs, &order);
         assert_eq!(shown(&w), older, "order {order:?}");
     }
 }
@@ -166,14 +166,14 @@ fn page_capture_never_overrides_a_field() {
     page.model = Some("model-from-page".into());
     let mut exported = timed(answer("exported text"), 5_000);
     exported.stop_reason = Some("end_turn".into());
-    let readings = [
-        reading("page", Route::Capture, page, true),
-        reading("export", Route::Export, exported.clone(), false),
+    let inputs = [
+        route_input("page", Route::Capture, page, true),
+        route_input("export", Route::Export, exported.clone(), false),
     ];
     let mut expected = exported;
     expected.model = Some("model-from-page".into());
     for order in [[0, 1], [1, 0]] {
-        let w = store(&readings, &order);
+        let w = store(&inputs, &order);
         assert_eq!(shown(&w), expected, "order {order:?}");
         assert_eq!(
             routes(&w),
@@ -192,14 +192,14 @@ fn composed_rows(w: &TestArchive) -> Vec<String> {
     crate::sql_functions::register(&conn).unwrap();
     let mut rows = Vec::new();
     for sql in [
-        "SELECT m.id,s.id,i.id,m.source_chain,m.source_start,m.source_end,m.session_order,
+        "SELECT m.id,s.id,i.id,m.source_chain,m.source_start,m.source_length,m.session_order,
                 m.role,m.written_by,m.prompt_kind,m.model,m.at,hex(m.at_time),m.parent_id,m.in_progress,
                 m.input_tokens,m.output_tokens,m.stop_reason,m.attrs_json,m.words,m.cost_nusd
-         FROM message m JOIN session s ON s.pk=m.session_pk JOIN input_ref i ON i.pk=m.input_pk",
-        "SELECT r.field_group,i.id,r.chain FROM message_route r JOIN input_ref i ON i.pk=r.input_pk",
+         FROM message m JOIN session s ON s.pk=m.session_pk JOIN input_key i ON i.pk=m.input_pk",
+        "SELECT r.field_group,i.id,r.chain FROM message_route r JOIN input_key i ON i.pk=r.input_pk",
         "SELECT b.position,b.kind,(SELECT pl_text_at(g.body,b.content_start,b.content_length) FROM content_group g WHERE g.id=b.content_group),t.id IS NOT NULL FROM block b LEFT JOIN text t ON t.id=b.text_id",
-        "SELECT i.id,s.chain,s.route,s.state,hex(s.hash) FROM message_parse s
-         JOIN input_ref i ON i.pk=s.input_pk",
+        "SELECT i.id,s.chain,s.route,s.finish_state,hex(s.hash) FROM message_parse s
+         JOIN input_key i ON i.pk=s.input_pk",
     ] {
         let mut statement = conn.prepare(sql).unwrap();
         let columns = statement.column_count();
@@ -219,7 +219,7 @@ fn composed_rows(w: &TestArchive) -> Vec<String> {
     rows
 }
 
-/// A reading's route as the precedence names it: page text is its own class.
+/// A parse's route as the precedence names it: page text is its own class.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Class {
     route: Route,
@@ -269,9 +269,9 @@ impl Generated {
 /// taken from the highest-precedence reading that has it. The classes of one
 /// case are distinct, so the same-route and content-hash tie-breaks never
 /// apply. Returns the message and the class that supplied its content.
-fn precedence_model(readings: &[Generated]) -> (Message, Class) {
+fn precedence_model(inputs: &[Generated]) -> (Message, Class) {
     let supplier = |has: fn(&Message) -> bool| {
-        readings
+        inputs
             .iter()
             .filter(|r| has(&r.message()))
             .min_by_key(|r| precedence(r.class))
@@ -335,27 +335,27 @@ fn generated() -> impl Strategy<Value = Vec<Generated>> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(24))]
 
-    /// Readings arriving in any order show the message the route precedence
+    /// Parses arriving in any order show the message the route precedence
     /// composes and write identical rows.
     #[test]
     fn arrival_order_property_identical_rows(
-        readings in generated(),
+        inputs in generated(),
         rotation in 0usize..4,
     ) {
-        let batches: Vec<_> = readings
+        let batches: Vec<_> = inputs
             .iter()
             .enumerate()
             .map(|(n, r)| {
-                reading(&format!("input-{n}"), r.class.route, r.message(), r.class.page_text)
+                route_input(&format!("input-{n}"), r.class.route, r.message(), r.class.page_text)
             })
             .collect();
         let forward: Vec<usize> = (0..batches.len()).collect();
         let reversed: Vec<usize> = forward.iter().rev().copied().collect();
         let mut rotated = forward.clone();
         rotated.rotate_left(rotation % batches.len());
-        let (expected, content) = precedence_model(&readings);
+        let (expected, content) = precedence_model(&inputs);
         let main = {
-            let n = readings.iter().position(|r| r.class == content).unwrap();
+            let n = inputs.iter().position(|r| r.class == content).unwrap();
             input_id(&format!("input-{n}"), content.route)
         };
         let mut first_rows = None;

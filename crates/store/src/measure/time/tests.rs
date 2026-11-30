@@ -102,17 +102,13 @@ fn span_and_parties_match_a_hand_computed_session() {
     );
     assert_eq!(
         (
-            <crate::summary::span::SessionSpan as crate::summary::fold::Fold>::VERSION,
+            <crate::summary::span::SessionSpan as crate::summary::ordered::OrderedSummary>::VERSION,
             serde_json::to_value(&span).unwrap()
         ),
         (
-            // 2: the human party is unknown without a provider turn end.
-            // 3: a stored prefix ends at a session order of the message.
-            // 4: folded from the session summary's stored state.
-            // 5: a stored prefix holds the session order as bytes.
-            // 6: a compound shell call has one timing key.
-            // 7: untimed messages can end a stored prefix.
-            7,
+            // A change to the stored span moves the fold's version with it
+            // (versions restarted at 1 with the stored layout).
+            1,
             serde_json::json!({
                 "first_at":0,"last_at":4500000,"time_source":"messages","wall_ms":4500000,"clustered_ms":3720000,"tool_sum_ms":3434000,"tool_union_ms":1704000,"tool_overlap_ms":1730000,
                 "tool_untimed":0,"tool_no_result":0,"tool_same_timestamp":0,"tool_reversed":0,"timed_messages":18,"untimed_messages":0,"unordered_gaps":0,"first_failure_at":2262000,"prompts_to_failure":1,"prompted":true,"ends_with":"model_text","ends_with_message":"m17","last_stop_reason":"end_turn"
@@ -297,7 +293,11 @@ fn writer_pairs_tools_and_behind_reads_equal_the_next_derivation() {
     assert_eq!(party(&row.parties, "human"), 0);
     drop(reader);
     drop(pool);
+    // The summary worker runs after every commit; it is held at its first
+    // wave so the session stays behind while it is read.
+    let pause = f.writer.sender().pause_derive_for_test();
     f.write_underived("clock", prose("clock", 2, 15 * MINUTE, "Thanks"));
+    pause.wait().unwrap();
     let pool = crate::ReadPool::open(&f.archive).unwrap();
     let reader = pool.reader().unwrap();
     let computed = times(&reader, &Selection::default())
@@ -307,6 +307,7 @@ fn writer_pairs_tools_and_behind_reads_equal_the_next_derivation() {
     assert!(computed.computed_at_read);
     drop(reader);
     drop(pool);
+    pause.release();
     f.writer.derive().unwrap();
     let pool = crate::ReadPool::open(&f.archive).unwrap();
     let reader = pool.reader().unwrap();
@@ -429,7 +430,9 @@ fn stored_and_computed(conn: &rusqlite::Connection, session: &str) -> (Json, Jso
         )
         .unwrap();
     let parties: Vec<PartyTime> = conn
-        .prepare("SELECT party,key,ms FROM session_time WHERE session_pk=?1 ORDER BY party,key")
+        .prepare(
+            "SELECT party,key,ms FROM session_party_time WHERE session_pk=?1 ORDER BY party,key",
+        )
         .unwrap()
         .query_map([pk], |r| {
             Ok(PartyTime {
@@ -715,11 +718,11 @@ fn a_stored_prefix_changes_shape_only_with_a_new_rule_version() {
     };
     assert_eq!(
         (
-            <crate::summary::span::SessionSpan as crate::summary::fold::Fold>::VERSION,
+            <crate::summary::span::SessionSpan as crate::summary::ordered::OrderedSummary>::VERSION,
             serde_json::to_value(&prefix).unwrap()
         ),
         (
-            7,
+            1,
             json!({
                 "end":[[[49,111,114,100,101,114],"m"],3],"first":4,"last":5,"timed":6,"untimed":7,
                 "unordered_gaps":8,"previous":[9,"model"],"tools":10,"intervals":11,"tool_untimed":12,
@@ -729,5 +732,42 @@ fn a_stored_prefix_changes_shape_only_with_a_new_rule_version() {
                 "parties":[{"party":"tool","key":"bash","ms":22}]
             })
         )
+    );
+}
+
+#[test]
+fn compound_shell_calls_are_keyed_by_their_stages_command_names() {
+    let key = |command: &str| {
+        tool_time_key(
+            Some("shell"),
+            Some("Bash"),
+            Some(command),
+            polylogue_model::command::normalize(command).as_deref(),
+        )
+    };
+    // Two calls that differ only in their arguments share a key.
+    assert_eq!(
+        key("cd /work/a && cargo test -p store --lib"),
+        key("cd /work/b && cargo test -p model")
+    );
+    assert_eq!(key("cd /work/a && cargo test -p store"), "cd && cargo test");
+    // A single stage keeps its normalized command.
+    assert_eq!(key("cargo test --lib"), "cargo test");
+    // Two thousand distinct pipelines over a few programs give a few keys.
+    let keys: std::collections::BTreeSet<String> = (0..2_000)
+        .map(|n| {
+            key(&format!(
+                "cd /work/{n} && git add file{n}.rs && git commit -m 'change {n}' && {}",
+                ["cargo test", "cargo build --release", "rg pattern{n}"][n % 3]
+            ))
+        })
+        .collect();
+    assert_eq!(
+        keys.into_iter().collect::<Vec<_>>(),
+        [
+            "cd && git add && git commit && cargo build",
+            "cd && git add && git commit && cargo test",
+            "cd && git add && git commit && rg",
+        ]
     );
 }

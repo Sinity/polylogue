@@ -211,7 +211,7 @@ pub(crate) fn answer_result(
 }
 
 /// A session Polylogue holds a control connection to.
-pub(crate) enum Hosted {
+pub(crate) enum HostedSession {
     /// A Codex thread on the shared app-server.
     Codex(HostedCodex),
     /// A session a `polylogue internal host` process holds (Claude Code
@@ -219,7 +219,7 @@ pub(crate) enum Hosted {
     Stdio(crate::hosting::HostedStdio),
 }
 
-impl Hosted {
+impl HostedSession {
     /// `true` when written now; `false` when it waits for the running
     /// ACP prompt, its outcome then reported when it is written.
     fn send(&mut self, text: &str, delivery: Option<&str>) -> Result<bool, SendFailure> {
@@ -306,10 +306,10 @@ pub(crate) enum Report {
 
 /// One hosted session's connection. Each session has its own lock, so an
 /// act blocked on one session's adapter never delays another session.
-type Handle = Arc<Mutex<Hosted>>;
+type Handle = Arc<Mutex<HostedSession>>;
 
 /// What the daemon keeps for live-session acts.
-pub(crate) struct Acts {
+pub(crate) struct LiveActs {
     mail: PathBuf,
     claims: Mutex<()>,
     /// Deliveries handed to a hook or a resumed run and not yet recorded:
@@ -332,7 +332,7 @@ pub(crate) struct Acts {
     pub(crate) host_reattachment_failures: AtomicU64,
 }
 
-impl Acts {
+impl LiveActs {
     pub(crate) fn new(
         mail: PathBuf,
         hosts: PathBuf,
@@ -432,12 +432,16 @@ impl Acts {
             return true;
         }
         let asks = {
-            let confirmed = crate::hook::HarnessVersion::parse(
-                crate::hook::CONFIRMED_FROM
-                    .iter()
-                    .find(|(event, _)| *event == "PermissionRequest")
-                    .map_or("", |(_, from)| from),
-            );
+            let confirmed =
+                polylogue_model::live::channel::harness(crate::hook::Harness::ClaudeCode.origin())
+                    .and_then(|declared| {
+                        let event = declared.permission_hook?;
+                        declared
+                            .hook_events_from
+                            .iter()
+                            .find(|(known, _)| *known == event)
+                            .and_then(|(_, from)| crate::hook::HarnessVersion::parse(from))
+                    });
             crate::hook::probe_version(crate::hook::Harness::ClaudeCode)
                 .zip(confirmed)
                 .is_some_and(|(installed, from)| installed >= from)
@@ -465,7 +469,11 @@ impl Acts {
 
     /// Takes a hosted Codex thread in, recording it for reattachment; its
     /// thread names the session.
-    pub(crate) fn host_codex(&self, hosted: HostedCodex) -> std::io::Result<SessionId> {
+    pub(crate) fn host_codex(
+        &self,
+        hosted: HostedCodex,
+        started_by: &polylogue_model::Author,
+    ) -> std::io::Result<SessionId> {
         let session = SessionId::parse(&format!("codex:{}", hosted.thread()))
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         crate::hosting::write_record(
@@ -474,17 +482,17 @@ impl Acts {
             &crate::hosting::Record {
                 session: session.to_string(),
                 protocol: polylogue_model::live::channel::HostProtocol::CodexAppServer,
-                socket: None,
                 protocol_session: Some(hosted.thread().to_owned()),
+                started_by: started_by.clone(),
             },
         )?;
-        self.hold(&session, Hosted::Codex(hosted));
+        self.hold(&session, HostedSession::Codex(hosted));
         Ok(session)
     }
 
     /// Takes a hosted session's connection in.
-    pub(crate) fn hold(&self, session: &SessionId, hosted: Hosted) {
-        if let Hosted::Stdio(stdio) = &hosted {
+    pub(crate) fn hold(&self, session: &SessionId, hosted: HostedSession) {
+        if let HostedSession::Stdio(stdio) = &hosted {
             // A message that waited for the running prompt is recorded
             // when it is written, or `not_sent` when it is dropped.
             let reports = self.reports.locked().clone();
@@ -574,9 +582,12 @@ impl Acts {
                     &codex_socket,
                     record.protocol_session.as_deref().unwrap_or_default(),
                 )
-                .map(|hosted| (Hosted::Codex(hosted), Vec::new())),
-                _ => crate::hosting::HostedStdio::reattach(&record)
-                    .map(|(hosted, deliveries)| (Hosted::Stdio(hosted), deliveries)),
+                .map(|hosted| (HostedSession::Codex(hosted), Vec::new())),
+                _ => crate::hosting::HostedStdio::reattach(
+                    &crate::hosting::socket_path(&self.hosts, &key),
+                    &record,
+                )
+                .map(|(hosted, deliveries)| (HostedSession::Stdio(hosted), deliveries)),
             };
             match hosted {
                 Ok((hosted, deliveries)) => {
@@ -610,6 +621,15 @@ impl Acts {
             .collect()
     }
 
+    /// Who started the hosted session `session` here, from its record.
+    pub(crate) fn host_starter(&self, session: &SessionId) -> Option<polylogue_model::Author> {
+        crate::hosting::records(&self.hosts)
+            .into_iter()
+            .flatten()
+            .find(|(_, record)| record.session == session.to_string())
+            .map(|(_, record)| record.started_by)
+    }
+
     /// Lets go of a session that ended: its connection and its record.
     pub(crate) fn release_host(&self, session: &SessionId) {
         self.hosted.locked().remove(&session.to_string());
@@ -625,7 +645,7 @@ impl Acts {
     fn with_hosted<T>(
         &self,
         session: &SessionId,
-        act: impl FnOnce(&mut Hosted) -> std::io::Result<T>,
+        act: impl FnOnce(&mut HostedSession) -> std::io::Result<T>,
     ) -> Result<T, String> {
         let handle = self
             .handle(session)
@@ -652,8 +672,8 @@ impl Acts {
     pub(crate) fn host_queued(&self, session: &SessionId, delivery: &str) -> bool {
         self.handle(session)
             .is_some_and(|handle| match &*handle.locked() {
-                Hosted::Stdio(host) => host.queued(delivery),
-                Hosted::Codex(_) => false,
+                HostedSession::Stdio(host) => host.queued(delivery),
+                HostedSession::Codex(_) => false,
             })
     }
 
@@ -667,7 +687,7 @@ impl Acts {
     }
 
     pub(crate) fn host_interrupt(&self, session: &SessionId) -> Result<(), String> {
-        self.with_hosted(session, Hosted::interrupt)
+        self.with_hosted(session, HostedSession::interrupt)
     }
 
     /// Starts a resumed run, or queues it behind the session's run in
@@ -716,7 +736,7 @@ impl Acts {
 /// Polylogue hosts it, whether its live events show the hook installed,
 /// whether the installed harness asks the permission hook, and whether it
 /// has a headless resume.
-pub(crate) fn probe(acts: &Acts, session: &SessionId, facts: &LiveFacts) -> Probe {
+pub(crate) fn probe(acts: &LiveActs, session: &SessionId, facts: &LiveFacts) -> Probe {
     let harness = session.origin().as_str().to_owned();
     Probe {
         hosted: acts.is_hosted(session),
@@ -737,5 +757,8 @@ fn gone(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
         ErrorKind::NotFound | ErrorKind::ConnectionRefused
-    ) || error.to_string().contains("refused thread/resume")
+    ) || error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<CodexRefusal>())
+        .is_some_and(|refusal| refusal.method == "thread/resume")
 }

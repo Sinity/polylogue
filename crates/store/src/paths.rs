@@ -1,0 +1,157 @@
+//! Every path of an archive home, defined once. Nothing else joins a file
+//! name onto the home: `archive/` holds what cannot be rebuilt, `index/` what
+//! is derived from it, `scratch/` work files the open path clears.
+use std::path::{Path, PathBuf};
+
+/// The size past which the segment put thread starts the next segment, after
+/// the group that crossed it.
+pub const SEGMENT_TARGET: u64 = 4 << 30;
+
+/// The files of one archive home.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HomePaths {
+    home: PathBuf,
+}
+
+impl HomePaths {
+    pub fn of(home: &Path) -> Self {
+        Self {
+            home: home.to_path_buf(),
+        }
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    /// The daemon's lock: a file under flock holding its pid.
+    pub fn lock(&self) -> PathBuf {
+        self.home.join("lock")
+    }
+
+    /// Everything that cannot be rebuilt: what a backup copies.
+    pub fn archive_dir(&self) -> PathBuf {
+        self.home.join("archive")
+    }
+
+    /// The archive's mode, identity and the format of each archive file.
+    pub fn archive_json(&self) -> PathBuf {
+        self.archive_dir().join("archive.json")
+    }
+
+    pub fn inputs_db(&self) -> PathBuf {
+        self.archive_dir().join("inputs.db")
+    }
+
+    pub fn authored_db(&self) -> PathBuf {
+        self.archive_dir().join("authored.db")
+    }
+
+    pub fn queries_db(&self) -> PathBuf {
+        self.archive_dir().join("queries.db")
+    }
+
+    pub fn vectors_db(&self) -> PathBuf {
+        self.archive_dir().join("vectors.db")
+    }
+
+    pub fn segments_dir(&self) -> PathBuf {
+        self.archive_dir().join("segments")
+    }
+
+    pub fn segment(&self, number: u32) -> PathBuf {
+        self.archive_dir().join(segment_name(number))
+    }
+
+    /// The largest committed length any commit recorded for the current
+    /// segment, written unsynced after each commit (`bytes/segments.rs`).
+    pub fn segment_committed_length(&self) -> PathBuf {
+        self.segments_dir().join("committed-length")
+    }
+
+    /// Everything derived: deleting it starts the index empty.
+    pub fn index_dir(&self) -> PathBuf {
+        self.home.join("index")
+    }
+
+    pub fn index_db(&self) -> PathBuf {
+        self.index_dir().join("index.db")
+    }
+
+    /// The directory of one full-text file set, named by index meta `search_files`.
+    pub fn search_dir(&self, set: &str) -> PathBuf {
+        self.index_dir().join("search").join(set)
+    }
+
+    pub fn search_file(&self, set: &str, number: usize) -> PathBuf {
+        self.search_dir(set).join(format!("{number}.db"))
+    }
+
+    /// Work files, all deleted at open after the lock is taken.
+    pub fn scratch_dir(&self) -> PathBuf {
+        self.home.join("scratch")
+    }
+
+    /// Prepared encodings waiting for a put.
+    pub fn staging_dir(&self) -> PathBuf {
+        self.scratch_dir().join("staging")
+    }
+
+    /// An empty index being prepared before it is renamed to `index/index.db`.
+    pub fn catch_up_db(&self) -> PathBuf {
+        self.scratch_dir().join("catch-up.db")
+    }
+
+    /// A file of the earlier layout at the top of the home, which the open
+    /// path refuses: there is no reader for it.
+    pub fn earlier_layout(&self) -> Option<PathBuf> {
+        [
+            "archive.db",
+            "embeddings.db",
+            "index.db",
+            "meta.json",
+            "segments",
+        ]
+        .into_iter()
+        .map(|name| self.home.join(name))
+        .find(|path| path.exists())
+    }
+}
+
+/// A segment's name as stored in `segment_file.name` and in each blob's
+/// location: relative to the archive directory.
+pub fn segment_name(number: u32) -> String {
+    format!("segments/{number:08}.seg")
+}
+
+/// The number in a stored segment name; `None` for any other text.
+pub fn segment_number(name: &str) -> Option<u32> {
+    let digits = name.strip_prefix("segments/")?.strip_suffix(".seg")?;
+    (digits.len() == 8 && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| digits.parse().ok())
+        .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_names_round_trip_and_sort_by_number() {
+        assert_eq!(segment_name(1), "segments/00000001.seg");
+        assert_eq!(segment_number(&segment_name(42)), Some(42));
+        assert!(segment_name(9) < segment_name(10));
+        assert_eq!(segment_number("segments/current.hb"), None);
+        assert_eq!(segment_number("segments/1.seg"), None);
+    }
+
+    #[test]
+    fn the_three_directories_hold_their_files() {
+        let paths = HomePaths::of(Path::new("/synthetic/home"));
+        assert!(paths.inputs_db().starts_with(paths.archive_dir()));
+        assert!(paths.segment(1).starts_with(paths.archive_dir()));
+        assert!(paths.search_file("s", 3).starts_with(paths.index_dir()));
+        assert!(paths.catch_up_db().starts_with(paths.scratch_dir()));
+        assert_eq!(paths.lock().parent(), Some(paths.home()));
+    }
+}

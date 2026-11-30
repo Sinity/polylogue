@@ -2,7 +2,7 @@
 //! items through the record projection, and what the reading adds around
 //! them (`continues` lines, cards, turn dividers, the context meter, stored
 //! bytes for the raw view).
-use super::compose::{Composed, Runs};
+use super::compose::{ComposedSession, Runs};
 use super::entries::{PageEntry, ShownEntries};
 use super::still_wanted;
 use crate::records::SelectedRecord;
@@ -17,7 +17,7 @@ use std::collections::HashSet;
 /// prefix shown as one line, link problems, and for the context view what
 /// was not recorded and what the newest boundary removed.
 pub(super) fn lead_items(
-    composed: &Composed,
+    composed: &ComposedSession,
     runs: &Runs,
     options: &ReadOptions,
     target: &str,
@@ -200,18 +200,14 @@ fn item_key(item: &ReadItem) -> Option<EntryKey> {
             block,
         }),
         (None, _) => {
-            let reference = &item.source.reference;
-            if let Some(event) = reference.strip_prefix("event:") {
-                Some(EntryKey::Event {
-                    event: event.to_owned(),
-                })
-            } else {
+            match polylogue_model::Reference::parse(&item.source.reference) {
+                Ok(polylogue_model::Reference::Event(event)) => Some(EntryKey::Event { event }),
                 // A line beside a message (a collapsed harness message's
                 // indicator) belongs to that message's header.
-                reference
-                    .strip_prefix("message:")
-                    .and_then(|id| MessageId::parse(id).ok())
-                    .map(|message| EntryKey::header(&message))
+                Ok(polylogue_model::Reference::Message(message)) => {
+                    Some(EntryKey::header(&message))
+                }
+                _ => None,
             }
         }
     }
@@ -237,7 +233,7 @@ pub(super) struct LaidOut {
 pub(super) fn lay_out(
     reader: &Reader<'_>,
     services: &impl ReadServices,
-    composed: &Composed,
+    composed: &ComposedSession,
     reading: &Runs,
     page: &[PageEntry],
     options: &ReadOptions,
@@ -279,7 +275,7 @@ pub(super) fn lay_out(
     let mut footer = ReadFooter::default();
     let mut captured = HashSet::new();
     for (slot, entry) in page.iter().enumerate() {
-        still_wanted()?;
+        still_wanted(reader)?;
         let inherited = composed.parts[entry.part].inherited;
         let key = match &entry.entry.key {
             EntryKey::Message { message, .. } => EntryKey::header(message),
@@ -353,7 +349,7 @@ pub(super) fn lay_out(
 pub(super) fn decorate(
     services: &impl ReadServices,
     reader: &Reader<'_>,
-    composed: &Composed,
+    composed: &ComposedSession,
     shown: &ShownEntries,
     page: &[PageEntry],
     laid: &mut [Vec<ReadItem>],
@@ -454,7 +450,7 @@ pub(super) fn decorate(
 /// across the pieces of a part split at a spawning call.
 fn turn(
     reader: &Reader<'_>,
-    composed: &Composed,
+    composed: &ComposedSession,
     part: usize,
     at: usize,
 ) -> Result<(u64, u64), Error> {
@@ -505,7 +501,7 @@ fn turn(
 /// removed), from the stored running sums.
 fn context_meter(
     reader: &Reader<'_>,
-    composed: &Composed,
+    composed: &ComposedSession,
     part: usize,
     at: usize,
     entry: &IndexEntry,
@@ -597,7 +593,7 @@ type PlacedCards = std::collections::HashMap<usize, (Vec<ReadItem>, Vec<ReadItem
 fn place_cards(
     services: &impl ReadServices,
     reader: &Reader<'_>,
-    composed: &Composed,
+    composed: &ComposedSession,
     shown: &ShownEntries,
     page: &[PageEntry],
     options: &ReadOptions,

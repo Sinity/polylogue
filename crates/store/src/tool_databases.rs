@@ -35,7 +35,7 @@ pub enum DatabaseError {
     Stopped,
 }
 
-impl polylogue_model::Caused for DatabaseError {
+impl polylogue_model::HasCause for DatabaseError {
     fn cause(&self) -> polylogue_model::Cause {
         match self {
             Self::Io(error) => crate::StoreError::io_cause(error),
@@ -100,7 +100,7 @@ pub struct DatabaseReader {
 pub struct ReadReport {
     /// Created only inside the consistent provider read. It records where the
     /// bytes came from, never a resumable database revision or data_version.
-    pub snapshot: Option<crate::capture_read::DatabaseSnapshotToken>,
+    pub snapshot: Option<crate::source_read::DatabaseSnapshotToken>,
     /// Rows written as changed since the last read.
     pub changed: u64,
     pub gone: u64,
@@ -166,21 +166,6 @@ impl DatabaseReader {
         Ok(())
     }
 
-    pub fn capture(
-        &mut self,
-        db: &Path,
-        archive: &Archive,
-        input: &InputKey,
-        observation: &Observation,
-        send: impl FnMut(Vec<u8>, &Observation) -> Result<(), DatabaseError>,
-    ) -> Result<Option<ReadReport>, DatabaseError> {
-        self.recall(db, archive, input, observation)?;
-        let Some(due) = self.observe(db) else {
-            return Ok(None);
-        };
-        self.read(db, archive, input, observation, due, send)
-            .map(Some)
-    }
     /// Queue complete groups while earlier groups commit. The caller
     /// waits for acknowledgment before reading the same input again. Each
     /// group is sent with the observation it records: `observation` with
@@ -203,7 +188,7 @@ impl DatabaseReader {
         let mut sent = false;
         let done = read_rows(
             db,
-            Some((archive, input.id.as_str())),
+            (archive, input.id.as_str()),
             json!({"machine": observation.machine, "path": observation.path}),
             Some(observation.seen_at_ms),
             self.stop.as_deref(),
@@ -257,9 +242,11 @@ row! {
         details_json: Option<String>,
     }
     statements {
-        const LATEST = "SELECT device,inode,size,mtime_ns,ctime_ns,details_json FROM source_observation
+        const LATEST = "SELECT file_device AS device, file_inode AS inode, file_length AS size,
+                 file_mtime_ns AS mtime_ns, file_ctime_ns AS ctime_ns, details_json
+             FROM inputs.observation
              WHERE input=?1 AND machine=?2 AND path_bytes=?3
-             ORDER BY commit_seq DESC, id DESC LIMIT 1";
+             ORDER BY commit_number DESC, id DESC LIMIT 1";
     }
 }
 
@@ -306,13 +293,13 @@ fn recorded(
     input: &InputKey,
     observation: &Observation,
 ) -> crate::Result<Option<DbFacts>> {
-    let conn = archive.open_index_connection(
-        &archive.index_db(),
-        crate::archive::index_build::Reads::Pipeline,
+    // Only inputs.db holds observations; no index is read.
+    let conn = Connection::open_in_memory()?;
+    crate::source::attach(
+        &conn,
+        &archive.paths,
+        &[crate::source::ArchiveSchema::Inputs],
     )?;
-    let uri = format!("file:{}?mode=ro", archive.archive_db().display());
-    conn.execute("ATTACH DATABASE ?1 AS a", [uri])?;
-    crate::source::views(&conn)?;
     let Some(DatabaseObservation {
         device: Some(device),
         inode: Some(inode),
@@ -440,9 +427,8 @@ fn tables(conn: &Connection) -> rusqlite::Result<Vec<Table>> {
     Ok(out)
 }
 
-/// The tables' SQL and SQLite metadata, as a row-dump header states them.
-/// Comparison includes the metadata so a pre-metadata capture emits the
-/// additive header even when its SQL declaration has not changed.
+/// The tables' SQL and SQLite metadata, as a row-dump header states them. A
+/// change to either writes a new header.
 fn signature(tables: &[Table]) -> Value {
     let schema: Map<String, Value> = tables
         .iter()
@@ -458,6 +444,14 @@ fn signature(tables: &[Table]) -> Value {
 /// Whether the archive's comparison state holds the header this database's
 /// tables give now; reading only its schema, no rows.
 fn header_current(db: &Path, archive: &Archive, input: &InputKey) -> Result<bool, DatabaseError> {
+    let (_source, tables) = open_read(db)?;
+    let index = archive.open_index_read()?;
+    let schema = catalog::recorded_schema(&index, &input.id)?;
+    Ok(schema.as_ref() == Some(&signature(&tables)))
+}
+
+/// Opens a tool database read-only in one read transaction, with its tables.
+fn open_read(db: &Path) -> Result<(Connection, Vec<Table>), DatabaseError> {
     let sql_err = |e| DatabaseError::Sqlite(db.to_owned(), e);
     let source = Connection::open_with_flags(
         db,
@@ -469,35 +463,19 @@ fn header_current(db: &Path, archive: &Archive, input: &InputKey) -> Result<bool
         .map_err(sql_err)?;
     source.execute_batch("BEGIN").map_err(sql_err)?;
     let tables = tables(&source).map_err(sql_err)?;
-    let index = archive.open_index_read()?;
-    let schema = catalog::recorded_schema(&index, &input.id)?;
-    Ok(schema.as_ref() == Some(&signature(&tables)))
+    Ok((source, tables))
 }
 
-/// Reads every row of a retained snapshot using the live database row format.
-///
-/// `db` is a private, stable materialization of the original. `source_path`
-/// is the recorded path, which can carry provider identity such as a profile.
-pub fn read_snapshot(
-    db: &Path,
-    source_path: &Path,
-    captured_at_ms: Option<i64>,
-    mut send: impl FnMut(Vec<u8>) -> Result<(), DatabaseError>,
-) -> Result<(), DatabaseError> {
-    read_rows(
-        db,
-        None,
-        json!({"path": source_path}),
-        captured_at_ms,
-        None,
-        &mut send,
-    )?;
+/// Appends one row-dump record as a JSON line.
+fn push_record(bytes: &mut Vec<u8>, record: &Value) -> Result<(), DatabaseError> {
+    serde_json::to_writer(&mut *bytes, record).map_err(std::io::Error::from)?;
+    bytes.push(b'\n');
     Ok(())
 }
 
 fn read_rows(
     db: &Path,
-    previous: Option<(&Archive, &str)>,
+    (archive, input): (&Archive, &str),
     source_identity: Value,
     at_ms: Option<i64>,
     stop: Option<&std::sync::atomic::AtomicBool>,
@@ -511,32 +489,22 @@ fn read_rows(
         }
     };
     stopped()?;
-    let _busy = crate::timing::start_stage(crate::timing::Stage::Database);
+    let _busy = crate::timing::start_stage(crate::timing::PassStage::Database);
     let sql_err = |e| DatabaseError::Sqlite(db.to_owned(), e);
-    let source = Connection::open_with_flags(
-        db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(sql_err)?;
-    source
-        .busy_timeout(Duration::from_secs(10))
-        .map_err(sql_err)?;
-    source.execute_batch("BEGIN").map_err(sql_err)?;
-    let tables = tables(&source).map_err(sql_err)?;
-    let catalog = previous
-        .map(|(archive, input)| catalog::Catalog::open(archive, input))
-        .transpose()?;
+    let (source, tables) = open_read(db)?;
+    let catalog = catalog::Catalog::open(archive, input)?;
     let signature = signature(&tables);
     let (schema, table_metadata) = (&signature["schema"], &signature["table_metadata"]);
-    let changed_schema =
-        catalog.as_ref().and_then(|catalog| catalog.schema.as_ref()) != Some(&signature);
+    let changed_schema = catalog.schema.as_ref() != Some(&signature);
     let mut bytes = Vec::new();
     if changed_schema {
-        serde_json::to_writer(&mut bytes, &json!({"db":db.file_name().map(|n| n.to_string_lossy()), "at_ms":at_ms, "schema":schema, "table_metadata":table_metadata, "source":source_identity})).map_err(std::io::Error::from)?;
-        bytes.push(b'\n');
+        push_record(
+            &mut bytes,
+            &json!({"db":db.file_name().map(|n| n.to_string_lossy()), "at_ms":at_ms, "schema":schema, "table_metadata":table_metadata, "source":source_identity}),
+        )?;
     }
     let mut done = ReadReport {
-        snapshot: Some(crate::capture_read::DatabaseSnapshotToken {
+        snapshot: Some(crate::source_read::DatabaseSnapshotToken {
             nonce: uuid::Uuid::now_v7().to_string(),
         }),
         ..Default::default()
@@ -585,16 +553,11 @@ fn read_rows(
                 json!({"position":position})
             };
             let encoded = Value::Object(values);
-            if match &catalog {
-                Some(catalog) => catalog.changed(&table.name, &key, &encoded)?,
-                None => true,
-            } {
-                serde_json::to_writer(
+            if catalog.changed(&table.name, &key, &encoded)? {
+                push_record(
                     &mut bytes,
                     &json!({"t":table.name,"k":key,"r":encoded,"at_ms":at_ms,"encoding":"sqlite"}),
-                )
-                .map_err(std::io::Error::from)?;
-                bytes.push(b'\n');
+                )?;
                 done.changed += 1;
                 crate::fault::check("database.after_row", &table.name)?;
             }
@@ -602,43 +565,35 @@ fn read_rows(
                 send(std::mem::take(&mut bytes))?;
             }
         }
-        if let Some(catalog) = &catalog {
-            catalog.gone(&table.name, &mut |key| {
-                stopped()?;
-                serde_json::to_writer(
-                    &mut bytes,
-                    &json!({"t":table.name,"k":key,"gone":true,"at_ms":at_ms}),
-                )
-                .map_err(std::io::Error::from)?;
-                bytes.push(b'\n');
-                done.gone += 1;
-                crate::fault::check("database.after_gone", &table.name)?;
-                if bytes.len() >= APPEND_BYTES {
-                    send(std::mem::take(&mut bytes))?;
-                }
-                Ok(())
-            })?;
-        }
+        catalog.gone(&table.name, &mut |key| {
+            stopped()?;
+            push_record(
+                &mut bytes,
+                &json!({"t":table.name,"k":key,"gone":true,"at_ms":at_ms}),
+            )?;
+            done.gone += 1;
+            crate::fault::check("database.after_gone", &table.name)?;
+            if bytes.len() >= APPEND_BYTES {
+                send(std::mem::take(&mut bytes))?;
+            }
+            Ok(())
+        })?;
     }
-    if let Some(catalog) = &catalog {
-        catalog.dropped(
-            &tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
-            &mut |table, key| {
-                stopped()?;
-                serde_json::to_writer(
-                    &mut bytes,
-                    &json!({"t":table,"k":key,"gone":true,"at_ms":at_ms}),
-                )
-                .map_err(std::io::Error::from)?;
-                bytes.push(b'\n');
-                done.gone += 1;
-                if bytes.len() >= APPEND_BYTES {
-                    send(std::mem::take(&mut bytes))?;
-                }
-                Ok(())
-            },
-        )?;
-    }
+    catalog.dropped(
+        &tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        &mut |table, key| {
+            stopped()?;
+            push_record(
+                &mut bytes,
+                &json!({"t":table,"k":key,"gone":true,"at_ms":at_ms}),
+            )?;
+            done.gone += 1;
+            if bytes.len() >= APPEND_BYTES {
+                send(std::mem::take(&mut bytes))?;
+            }
+            Ok(())
+        },
+    )?;
     stopped()?;
     if !bytes.is_empty() {
         send(bytes)?;

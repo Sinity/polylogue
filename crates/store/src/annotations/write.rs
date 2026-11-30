@@ -41,6 +41,53 @@ fn exact_fact(conn: &Connection, reference: &Reference) -> Result<AnnotationFact
         .ok_or_else(|| StoreError::NotFound(reference.to_string()))
 }
 
+/// The one check of settings only the operator changes
+/// ([`polylogue_model::settings::Declaration::operator_only`]): a statement setting one, or
+/// revising or withdrawing a revision of one, by any other author is
+/// refused, naming the line the operator runs.
+fn operator_only_settings(
+    conn: &Connection,
+    request: &UserRequest,
+    statement: &NewAnnotation,
+) -> Result<()> {
+    if request.authorship.author == polylogue_model::Author::Operator {
+        return Ok(());
+    }
+    let refuse = |key: &str| -> Result<()> {
+        match polylogue_model::settings::declaration(key)
+            .ok()
+            .and_then(|spec| spec.operator_only)
+        {
+            Some(reason) => Err(Reason::OperatorOnlySetting {
+                key: key.into(),
+                reason: reason.into(),
+            }
+            .into()),
+            None => Ok(()),
+        }
+    };
+    if statement.kind == AnnotationKind::Setting
+        && let Some(key) = statement.key.as_deref()
+    {
+        refuse(key)?;
+    }
+    for link in &statement.links {
+        if !matches!(link.role, LinkRole::Withdraws | LinkRole::Revises) {
+            continue;
+        }
+        if let Reference::Annotation(RevisionReference {
+            revision: Some(id), ..
+        }) = &link.reference
+            && let Some(row) = get(conn, id)?
+            && row.fact.kind == AnnotationKind::Setting
+            && let Some(key) = row.fact.key.as_deref()
+        {
+            refuse(key)?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_value(
     conn: &Connection,
     request: &UserRequest,
@@ -54,26 +101,18 @@ fn validate_value(
         .map_err(|error| Reason::BadAnnotationLinks {
             problem: error.to_string(),
         })?;
-    let mut value = if live_value {
-        values::decode_live(
-            statement.kind,
-            statement.key.as_deref(),
-            statement.value.as_ref(),
-        )
-    } else {
-        values::decode(
-            statement.kind,
-            statement.key.as_deref(),
-            statement.value.as_ref(),
-        )
-    }
+    let mut value = values::decode(
+        statement.kind,
+        statement.key.as_deref(),
+        statement.value.as_ref(),
+    )
     .map_err(|error| Reason::BadAnnotationValue {
         kind: statement.kind.as_str().into(),
         problem: error.to_string(),
     })?;
     if let values::Value::Setting(setting) = &mut value {
-        setting.fields = setting
-            .fields
+        **setting = setting
+            .as_ref()
             .clone()
             .resolve(
                 statement.key.as_deref().expect("setting key checked"),
@@ -85,7 +124,7 @@ fn validate_value(
     }
     if let values::Value::SavedQuery(value) = &value {
         saved(SavedInput::Stored {
-            value: &value.fields,
+            value,
             changed: live_value,
         })?;
     }
@@ -119,50 +158,52 @@ fn validate_value(
             part: part.into(),
         };
         if key == "abstain" {
-            if !rubric.fields.abstain || !annotation.fields.value.is_string() {
+            if !rubric.abstain || !annotation.value.is_string() {
                 return Err(refused("an abstention without an allowed text reason").into());
             }
         } else {
             let field = rubric
                 .fields
-                .fields
                 .iter()
                 .find(|field| field.name == key)
                 .ok_or_else(|| refused("this field"))?;
-            if !field.allows(&annotation.fields.value) {
+            if !field.allows(&annotation.value) {
                 return Err(refused("this value").into());
             }
         }
-        if annotation.fields.confidence.is_some() && !rubric.fields.confidence {
+        if annotation.confidence.is_some() && !rubric.confidence {
             return Err(refused("a confidence").into());
         }
-        if annotation.fields.rationale.is_some() && rubric.fields.rationale == Some(false) {
+        if annotation.rationale.is_some() && rubric.rationale == Some(false) {
             return Err(refused("a rationale").into());
         }
-        let mut pass_found = false;
+        let mut rubric_run_found = false;
         for origin in statement
             .links
             .iter()
             .filter(|link| link.role == LinkRole::Origin)
         {
-            let pass = exact_fact(conn, &origin.reference)?;
-            if pass.kind != AnnotationKind::Pass || pass.author != request.authorship.author {
-                return Err(Reason::PassNotByAuthor {}.into());
+            let rubric_run = exact_fact(conn, &origin.reference)?;
+            if rubric_run.kind != AnnotationKind::RubricRun
+                || rubric_run.author != request.authorship.author
+            {
+                return Err(Reason::RubricRunNotByAuthor {}.into());
             }
-            let values::Value::Pass(pass) =
-                pass.validate().map_err(crate::StoreError::stored_data)?
+            let values::Value::RubricRun(rubric_run) = rubric_run
+                .validate()
+                .map_err(crate::StoreError::stored_data)?
             else {
                 return Err(crate::StoreError::stored_data(
-                    "a pass annotation holds another value kind",
+                    "a rubric_run annotation holds another value kind",
                 ));
             };
-            if pass.fields.rubric.as_ref() != Some(&reference) {
-                return Err(Reason::PassForAnotherRubric {}.into());
+            if rubric_run.rubric.as_ref() != Some(&reference) {
+                return Err(Reason::RubricRunForAnotherRubric {}.into());
             }
-            pass_found = true;
+            rubric_run_found = true;
         }
-        if !pass_found {
-            return Err(Reason::PassRequired {}.into());
+        if !rubric_run_found {
+            return Err(Reason::RubricRunRequired {}.into());
         }
         Some(reference)
     } else {
@@ -198,7 +239,7 @@ fn check_alternate_targets(conn: &Connection, statement: &NewAnnotation) -> Resu
 }
 
 /// A statement ready to place: its validated content and its slots.
-struct Prepared {
+struct PreparedStatement {
     statement: NewAnnotation,
     unique: Option<authored::Unique>,
 }
@@ -241,37 +282,6 @@ fn refusal(kind: &NewAnnotation, refused: Refused<StoreError>) -> StoreError {
         .into(),
         Refusal::Links(error) => error,
     }
-}
-
-#[cfg(test)]
-fn unavailable_saved(_: SavedInput<'_>) -> Result<values::SavedQuery> {
-    Err(StoreError::ReferenceUnavailable {
-        reference: "saved query text".into(),
-        reason: "trusted query preparation context is missing".into(),
-    })
-}
-
-#[cfg(test)]
-pub(crate) fn write(
-    conn: &Connection,
-    request: &UserRequest,
-    statements: &[NewAnnotation],
-    counter: i64,
-    hash: &Hash<'_>,
-    mode: SettingMode,
-) -> Result<UserOutcome> {
-    write_preparing(
-        conn,
-        statements,
-        WriteContext {
-            request,
-            counter,
-            hash,
-            quote: &|_| Ok(None),
-            mode,
-        },
-        &mut unavailable_saved,
-    )
 }
 
 /// Writes statements as one request. A tag about several targets is one
@@ -326,15 +336,15 @@ pub(crate) fn write_parts_preparing(
 }
 
 /// Inserts one write of the request being checked, under the ID it will
-/// take, recomputes its family's current revisions and returns the family root. Only
-/// `accept` calls this, and it removes every preview again.
+/// take, and recomputes its family's current revisions. Only `accept` calls
+/// this, inside a savepoint it rolls back.
 fn preview(
     conn: &Connection,
     request: &UserRequest,
     id: &str,
     statement: &NewAnnotation,
     counter: i64,
-) -> Result<String> {
+) -> Result<()> {
     let mut root = id.to_owned();
     for link in &statement.links {
         if let (LinkRole::Revises, Reference::Annotation(base)) = (link.role, &link.reference) {
@@ -353,30 +363,8 @@ fn preview(
         .collect();
     let fact =
         AnnotationFact::from_request(id.into(), root.clone(), statement.clone(), links, request);
-    insert(conn, Source::of(conn)?, &fact, &[], counter)?;
-    current_revisions::recompute(conn, [root.clone()].into())?;
-    Ok(root)
-}
-
-/// Removes previewed writes and restores their families' current revisions.
-fn remove_previews(conn: &Connection, previews: Vec<(String, String)>) -> Result<()> {
-    if previews.is_empty() {
-        return Ok(());
-    }
-    let source = Source::of(conn)?;
-    let mut roots = std::collections::BTreeSet::new();
-    for (id, root) in previews {
-        conn.execute(
-            &source.sql("DELETE FROM @source.annotation_link WHERE annotation=?1"),
-            [&id],
-        )?;
-        conn.execute(
-            &source.sql("DELETE FROM @source.annotation WHERE id=?1"),
-            [&id],
-        )?;
-        roots.insert(root);
-    }
-    current_revisions::recompute(conn, roots)
+    insert(conn, &fact, &[], counter)?;
+    current_revisions::recompute(conn, [root].into())
 }
 
 fn accept(
@@ -400,12 +388,10 @@ fn accept(
     // request's earlier writes, so a later write may name an earlier one (a
     // saved query using one defined before it, an annotation of a rubric
     // written before it). The earlier writes are previewed under their final
-    // IDs and removed again before the plan below places them all against the
-    // archive as it was. The removal is explicit rather than a savepoint
-    // rollback: the preparation scratch runs with `journal_mode=OFF`, where
-    // a rollback does not undo writes.
-    let mut previews = Vec::new();
-    let previewed = (|| -> Result<Vec<Prepared>> {
+    // IDs inside a savepoint that is rolled back before the plan below places
+    // them all against the archive as it was.
+    conn.execute_batch("SAVEPOINT preview")?;
+    let previewed = (|| -> Result<Vec<PreparedStatement>> {
         let mut prepared = Vec::with_capacity(statements.len());
         for (index, original) in statements.iter().enumerate() {
             let mut statement = original.clone();
@@ -456,6 +442,7 @@ fn accept(
                     });
                 }
             }
+            operator_only_settings(conn, request, &statement)?;
             let (value, rubric) =
                 validate_value(conn, request, &mut statement, live_value, mode, saved)?;
             check_alternate_targets(conn, &statement)?;
@@ -480,14 +467,13 @@ fn accept(
             // Only a write that a later one could name is previewed.
             if index + 1 < statements.len() {
                 let id = authored::write_id(&request.id, index + 1, statements.len());
-                let root = preview(conn, request, &id, &statement, counter)?;
-                previews.push((id, root));
+                preview(conn, request, &id, &statement, counter)?;
             }
-            prepared.push(Prepared { statement, unique });
+            prepared.push(PreparedStatement { statement, unique });
         }
         Ok(prepared)
     })();
-    remove_previews(conn, previews)?;
+    conn.execute_batch("ROLLBACK TO preview; RELEASE preview")?;
     let prepared = previewed?;
     let arrival = Arrival {
         author: request.authorship.author.to_string(),
@@ -505,7 +491,7 @@ fn accept(
     let mut first = None;
     let mut written = false;
     let mut parts = Vec::with_capacity(statements.len());
-    for Prepared { statement, unique } in prepared {
+    for PreparedStatement { statement, unique } in prepared {
         let mut revises = Vec::new();
         let mut withdraws = Vec::new();
         for link in &statement.links {
@@ -541,7 +527,6 @@ fn accept(
                 parts.push(UserOutcome {
                     id: revision.rev,
                     repeat: false,
-                    pending: false,
                 });
                 written = true;
             }
@@ -551,7 +536,6 @@ fn accept(
                     parts.push(UserOutcome {
                         id: head.rev.clone(),
                         repeat: true,
-                        pending: false,
                     });
                 }
             }
@@ -560,7 +544,6 @@ fn accept(
     let planned = plan
         .finish()
         .map_err(|refused| refusal(statements.first().expect("a nonempty request"), refused))?;
-    let source = Source::of(conn)?;
     for record in &planned.records {
         let header = &record.header;
         let statement = &record.body;
@@ -596,42 +579,16 @@ fn accept(
             links,
             request,
         ))?;
-        insert(conn, source, &fact, &record.slots, counter)?;
+        insert(conn, &fact, &record.slots, counter)?;
     }
     current_revisions::recompute(conn, planned.affected_roots)?;
     Ok((
         UserOutcome {
             id: first.expect("a nonempty request places at least one write"),
             repeat: !written,
-            pending: false,
         },
         parts,
     ))
-}
-
-#[cfg(test)]
-pub(crate) fn revise(
-    conn: &Connection,
-    request: &UserRequest,
-    bases: &[RevisionReference],
-    patch: &AnnotationPatch,
-    counter: i64,
-    hash: &Hash<'_>,
-    mode: SettingMode,
-) -> Result<UserOutcome> {
-    revise_preparing(
-        conn,
-        bases,
-        patch,
-        WriteContext {
-            request,
-            counter,
-            hash,
-            quote: &|_| Ok(None),
-            mode,
-        },
-        &mut unavailable_saved,
-    )
 }
 
 pub(crate) fn revise_preparing(

@@ -1,13 +1,13 @@
 use super::*;
 
 #[test]
-fn question_identity_is_only_a_full_query_hash() {
+fn query_identity_is_only_a_full_query_hash() {
     let hash = crate::BlobHash([0xab; 32]);
     assert_eq!(
         Reference::parse(&format!("query:{hash}"))
             .unwrap()
-            .question_id(),
-        Some(query_language::identity::QuestionId(hash.0))
+            .query_id(),
+        Some(query_language::identity::QueryId(hash.0))
     );
     for reference in [
         "query:recent".to_owned(),
@@ -16,7 +16,7 @@ fn question_identity_is_only_a_full_query_hash() {
         format!("query:{hash}(repo=morrow)"),
     ] {
         assert_eq!(
-            Reference::parse(&reference).unwrap().question_id(),
+            Reference::parse(&reference).unwrap().query_id(),
             None,
             "{reference}"
         );
@@ -70,6 +70,121 @@ fn reference_full_forms_round_trip_without_losing_source_names() {
         );
     }
 }
+#[test]
+fn ids_holding_separators_print_escaped_and_parse_back() {
+    let message = |text| crate::MessageId::parse(text).unwrap();
+    let session = |text| SessionId::parse(text).unwrap();
+    let exact = |root: &str, revision: &str| RevisionReference::exact(root.into(), revision.into());
+    // An AI Studio call ID repeats its message's native, which holds `#`.
+    let ai_studio_call = "5:notes#id:3:c1a:code1";
+    for (reference, printed) in [
+        (
+            Reference::Message(message("codex:019d0f2a-0005")),
+            "message:codex:019d0f2a-0005",
+        ),
+        (
+            Reference::Message(message("claude-code:s1~user-0123456789abcdef")),
+            "message:claude-code:s1~user-0123456789abcdef",
+        ),
+        (
+            Reference::ToolCall(session("ai-studio:notes"), ai_studio_call.into()),
+            "tool:ai-studio:notes#5:notes#id:3:c1a:code1",
+        ),
+        (
+            Reference::ToolCall(session("ai-studio:a#b"), "c#d".into()),
+            "tool:ai-studio:a%23b#c#d",
+        ),
+        (
+            Reference::Session(session("ai-studio:a#b@c..d")),
+            "session:ai-studio:a#b@c..d",
+        ),
+        (
+            Reference::Message(message("cursor:/home/op/a..b")),
+            "message:cursor:/home/op/a%2E.b",
+        ),
+        (
+            Reference::MessageRange {
+                first: message("codex:a."),
+                last: message("codex:b...c"),
+            },
+            "message:codex:a%2E..codex:b%2E%2E.c",
+        ),
+        (
+            Reference::Message(message("codex:50%41 and 7%")),
+            "message:codex:50%2541 and 7%",
+        ),
+        (
+            Reference::Block {
+                message: message("openai-chat:conv#3"),
+                n: 0,
+            },
+            "block:openai-chat:conv#3#0",
+        ),
+        (
+            Reference::Annotation(exact("request@1", "request@1.2")),
+            "annotation:request%401@request@1.2",
+        ),
+        (
+            Reference::Alternate {
+                revision: exact("r#1", "v#2"),
+                part: Some(3),
+            },
+            "alternate:r%231@v%232#3",
+        ),
+        (
+            Reference::Query {
+                key: "by-repo".into(),
+                parameters: vec![("repo".into(), "a,b(c)=d".into())],
+            },
+            "query:by-repo(repo=a%2Cb(c)=d)",
+        ),
+        (
+            Reference::Result {
+                id: "kept#2".into(),
+                row: Some(0),
+            },
+            "result:kept%232#0",
+        ),
+        (
+            Reference::File {
+                path: "docs/@types/a#b.md".into(),
+                commit: "4e1d2c9".into(),
+            },
+            "file:docs/%40types/a%23b.md@4e1d2c9",
+        ),
+        (
+            Reference::Span {
+                container: Box::new(Reference::ToolCall(
+                    session("ai-studio:notes"),
+                    ai_studio_call.into(),
+                )),
+                unit: SpanUnit::Utf16,
+                start: 0,
+                end: 4,
+            },
+            "span:tool:ai-studio:notes#5:notes#id:3:c1a:code1#u16=0-4",
+        ),
+    ] {
+        assert_eq!(reference.to_string(), printed);
+        assert_eq!(Reference::parse(printed), Ok(reference), "{printed}");
+    }
+}
+
+#[test]
+fn escapes_read_in_either_case_and_must_decode_to_text() {
+    assert_eq!(
+        Reference::parse("tool:x:a%23b%2ec#c").unwrap(),
+        Reference::ToolCall(SessionId::parse("x:a#b.c").unwrap(), "c".into())
+    );
+    assert_eq!(
+        Reference::parse("result:%FF"),
+        Err(ReferenceError::Invalid(
+            "result:%FF".into(),
+            "escapes do not decode to UTF-8 text"
+        ))
+    );
+}
+
 #[test]
 fn malformed_references_are_typed_errors() {
     const SPAN_CONTAINER: &str = "span container must be a message, document, block, tool call, exact annotation or exact alternate part";
@@ -366,5 +481,141 @@ fn read_targets_refuse_what_has_no_selected_row_reading() {
     ] {
         let refused = ReadTarget::try_from(Reference::parse(text).unwrap()).unwrap_err();
         assert_eq!(refused.reason, reason, "{text}");
+    }
+}
+
+mod round_trip {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// IDs over every character an origin's IDs hold, and the shapes the
+    /// parsers in `crates/sources` write.
+    fn native() -> impl Strategy<Value = String> {
+        prop_oneof![
+            "[a-z0-9:#@.~%(),=/ _é-]{1,16}",
+            "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+            // AI Studio: `<len>:<prompt>#<kind>:<len>:<value>`, calls add `:code<n>`.
+            ("[a-z #@.]{1,8}", "[a-z0-9#:.]{0,8}", 0u8..4).prop_map(|(prompt, value, n)| {
+                format!(
+                    "{}:{prompt}#id:{}:{value}:code{n}",
+                    prompt.len(),
+                    value.len()
+                )
+            }),
+            // Content names and copies: `<session>~<role>-<hash>`, `~<hash>-<n>`.
+            ("[a-z0-9.]{0,8}", "[0-9a-f]{16}")
+                .prop_map(|(head, hash)| format!("{head}~user-{hash}")),
+            ("[0-9a-f]{16}", 0u8..9).prop_map(|(hash, n)| format!("~{hash}-{n}@{n}")),
+            // Paths and `<conversation>#<n>`.
+            "(/[a-z.]{1,6}){1,4}(\\.\\.)?",
+            ("[a-z0-9-]{4,12}", 0u8..9).prop_map(|(conversation, n)| format!("{conversation}#{n}")),
+        ]
+    }
+
+    fn origin() -> impl Strategy<Value = crate::Origin> {
+        "[a-z][a-z0-9-]{0,10}".prop_map(|name| crate::Origin::new(&name).unwrap())
+    }
+
+    fn session() -> impl Strategy<Value = SessionId> {
+        (origin(), native()).prop_map(|(origin, native)| {
+            SessionId::new(origin, crate::NativeId::new(&native).unwrap())
+        })
+    }
+
+    fn message() -> impl Strategy<Value = crate::MessageId> {
+        (origin(), native()).prop_map(|(origin, native)| {
+            crate::MessageId::new(origin, crate::NativeId::new(&native).unwrap())
+        })
+    }
+
+    fn revision() -> impl Strategy<Value = RevisionReference> {
+        (native(), proptest::option::of(native()))
+            .prop_map(|(root, revision)| RevisionReference { root, revision })
+    }
+
+    fn exact() -> impl Strategy<Value = RevisionReference> {
+        (native(), native()).prop_map(|(root, revision)| RevisionReference::exact(root, revision))
+    }
+
+    fn container() -> impl Strategy<Value = Reference> {
+        prop_oneof![
+            message().prop_map(Reference::Message),
+            (origin(), native()).prop_map(|(origin, native)| Reference::Document(DocumentId::new(
+                origin,
+                crate::NativeId::new(&native).unwrap()
+            ))),
+            (message(), any::<u64>()).prop_map(|(message, n)| Reference::Block { message, n }),
+            (session(), native()).prop_map(|(session, call)| Reference::ToolCall(session, call)),
+            exact().prop_map(Reference::Annotation),
+            (exact(), any::<u64>()).prop_map(|(revision, n)| Reference::Alternate {
+                revision,
+                part: Some(n),
+            }),
+        ]
+    }
+
+    fn reference() -> impl Strategy<Value = Reference> {
+        let parameters = proptest::collection::btree_map(native(), native(), 0..3)
+            .prop_map(|map| map.into_iter().collect::<Vec<_>>());
+        prop_oneof![
+            session().prop_map(Reference::Session),
+            message().prop_map(Reference::Message),
+            (message(), message())
+                .prop_map(|(first, last)| Reference::MessageRange { first, last }),
+            container(),
+            native().prop_map(Reference::Event),
+            "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+                .prop_map(|id| Reference::Run(RunId::parse(&id).unwrap())),
+            native().prop_map(Reference::Request),
+            (message(), any::<u64>(), any::<u64>()).prop_map(|(message, block, attachment)| {
+                Reference::Attachment {
+                    message,
+                    block,
+                    attachment,
+                }
+            }),
+            revision().prop_map(Reference::Annotation),
+            (revision(), proptest::option::of(any::<u64>()))
+                .prop_map(|(revision, part)| Reference::Alternate { revision, part }),
+            revision().prop_map(Reference::Page),
+            revision().prop_map(Reference::Role),
+            (native(), parameters)
+                .prop_map(|(key, parameters)| Reference::Query { key, parameters }),
+            (native(), proptest::option::of(any::<u64>()))
+                .prop_map(|(id, row)| Reference::Result { id, row }),
+            native().prop_map(Reference::Delivery),
+            (native(), native()).prop_map(|(path, commit)| Reference::File { path, commit }),
+            native().prop_map(Reference::Repo),
+            native().prop_map(Reference::Cwd),
+            native().prop_map(|tail| Reference::Url(format!("https://example.test/{tail}"))),
+            (
+                container(),
+                prop_oneof![
+                    Just(SpanUnit::Bytes),
+                    Just(SpanUnit::CodePoints),
+                    Just(SpanUnit::Utf16)
+                ],
+                any::<u64>(),
+                any::<u64>()
+            )
+                .prop_map(|(container, unit, a, b)| Reference::Span {
+                    container: Box::new(container),
+                    unit,
+                    start: a.min(b),
+                    end: a.max(b),
+                }),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 4096, ..ProptestConfig::default() })]
+
+        /// docs/references.md#escapes: a printed reference parses back to
+        /// itself for any ID, in every form.
+        #[test]
+        fn reference_round_trips(reference in reference()) {
+            let printed = reference.to_string();
+            prop_assert_eq!(Reference::parse(&printed), Ok(reference), "{}", printed);
+        }
     }
 }

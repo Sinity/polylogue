@@ -1,4 +1,5 @@
 use super::*;
+use polylogue_store::Archive;
 
 fn status() -> command_surface::RunnableRequest {
     crate::client::request("status", serde_json::json!({}), "status".into())
@@ -8,10 +9,17 @@ fn status() -> command_surface::RunnableRequest {
 fn a_missing_daemon_is_down_to_the_client() {
     let dir = tempfile::tempdir().unwrap();
     let err = crate::client::call(&dir.path().join("daemon.sock"), &status()).unwrap_err();
-    assert!(is_down(&err));
+    assert!(crate::client::is_down(&err));
     assert!(!Archive::at(dir.path()).lock_held());
-    let err = crate::client::call_ready(&Archive::at(dir.path()), &status()).unwrap_err();
-    assert!(is_down(&err));
+    let err = crate::client::call_ready(
+        &crate::client::Address {
+            archive: Archive::at(dir.path()),
+            socket: dir.path().join("daemon.sock"),
+        },
+        &status(),
+    )
+    .unwrap_err();
+    assert!(crate::client::is_down(&err));
 }
 
 #[test]
@@ -21,7 +29,7 @@ fn a_starting_daemon_is_waited_for() {
     // The daemon's order: take the lock, open the archive, then bind.
     let (_, lock) = Archive::open_or_create(dir.path()).unwrap();
     assert!(archive.lock_held());
-    let socket = archive.socket();
+    let socket = dir.path().join("daemon.sock");
     let server = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(300));
         let listener = crate::socket::bind(&socket).unwrap();
@@ -51,7 +59,11 @@ fn a_starting_daemon_is_waited_for() {
     // A deadline longer than the start; the status class's own is shorter.
     let mut request = status();
     request.deadline = command_surface::Deadline::Milliseconds(30_000);
-    let response = crate::client::call_ready(&archive, &request).unwrap();
+    let daemon = crate::client::Address {
+        archive,
+        socket: dir.path().join("daemon.sock"),
+    };
+    let response = crate::client::call_ready(&daemon, &request).unwrap();
     assert_eq!(
         crate::test_answers::ok(response),
         serde_json::json!({"ready": true})
@@ -142,7 +154,8 @@ fn an_answer_frame_without_its_end_is_the_daemon_gone() {
     use std::io::{BufRead, Write};
     let directory = tempfile::tempdir().unwrap();
     let archive = Archive::at(directory.path());
-    let listener = std::os::unix::net::UnixListener::bind(archive.socket()).unwrap();
+    let listener =
+        std::os::unix::net::UnixListener::bind(directory.path().join("daemon.sock")).unwrap();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream
@@ -172,7 +185,11 @@ fn an_answer_frame_without_its_end_is_the_daemon_gone() {
         fresh: false,
         format: Default::default(),
     };
-    let answer = crate::client::call_ready(&archive, &call).unwrap();
+    let daemon = crate::client::Address {
+        archive,
+        socket: directory.path().join("daemon.sock"),
+    };
+    let answer = crate::client::call_ready(&daemon, &call).unwrap();
     assert_eq!(
         answer.failure().and_then(|failure| failure.code.as_deref()),
         Some("not_running"),
@@ -186,7 +203,7 @@ fn captured_output_policy_reaches_query_and_error_renderers_per_sink() {
     use crate::config::OutputConfig;
     let daemon = crate::test_daemon::start("match stored \x1b[31m λ");
     let answer = crate::client::call(
-        &daemon.daemon.archive.socket(),
+        &daemon.daemon.address().socket,
         &crate::client::request(
             "rows",
             serde_json::json!({"selection": "messages where match", "fields": ["role"]}),
@@ -452,4 +469,52 @@ fn resume_exec_failure_exits_4() {
             4
         );
     }
+}
+
+#[test]
+fn explain_reads_the_line_back_in_words_without_the_daemon() {
+    // `repo:` first would be a reference shape (rule 7), whatever follows.
+    let args = ["since:7d repo:sinex", "tag", "needs-tests", "--all"].map(String::from);
+    let parsed = line::parse(&args, &line::SavedNames::default(), true).unwrap();
+    let text = run_line::explain(&parsed);
+    assert!(
+        text.starts_with("first word: query text, rule 8\n"),
+        "{text}"
+    );
+    assert!(text.contains("selection:  'since:7d repo:sinex'"), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("step 1:     tag") && line.contains("needs-tests")),
+        "{text}"
+    );
+    assert!(text.contains("line:       --all"), "{text}");
+}
+
+#[test]
+fn help_without_a_topic_answers_without_the_daemon() {
+    let answer = crate::explain::help(&serde_json::json!({}), None).unwrap();
+    let text = crate::explain::print(&answer, TextStyle::Plain);
+    // The cheatsheet: one screen of at most 24 lines (docs/terminal.md#help).
+    assert!(text.starts_with("polylogue 'QUERY' [VERB …]"), "{text}");
+    assert!(text.lines().count() <= 24, "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("commands") && line.contains("status")),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("annotate") && line.contains("tag")),
+        "{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("look") && line.contains("pick")),
+        "{text}"
+    );
+    let verb = crate::explain::help(&serde_json::json!({"topic": "tag"}), None).unwrap();
+    assert!(
+        crate::explain::print(&verb, TextStyle::Plain).starts_with("tag(name)\n"),
+        "{verb}"
+    );
 }

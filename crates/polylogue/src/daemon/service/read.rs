@@ -1,10 +1,11 @@
-//! The daemon's services to the reading library: ranking, freshness and the
+//! The daemon's services to the reading library: ranking, what a reply is
+//! missing, and the
 //! ready calls of continuations and attachments.
 use super::Daemon;
 use command_surface::{Deadline, RunnableRequest};
-use polylogue_model::{freshness::ReadFreshness, read::*};
+use polylogue_model::read::*;
 use polylogue_reading::{
-    AttachmentPlace, Compile, Error, ReadRequest, ReadServices, operation::Context,
+    AttachmentPlace, CompileInput, Error, ReadRequest, ReadServices, operation::Context,
 };
 use polylogue_store::{Reader, WriterSender};
 use std::sync::Arc;
@@ -13,40 +14,33 @@ impl ReadServices for Daemon {
     fn requests(&self) -> &polylogue_model::user::RequestMetadata {
         &self.config.requests
     }
-    fn freshness(&self, reader: &Reader<'_>) -> polylogue_store::Result<ReadFreshness> {
-        self.freshness(reader)
+    fn missing(
+        &self,
+        reader: &Reader<'_>,
+    ) -> polylogue_store::Result<Vec<polylogue_model::missing::Missing>> {
+        Daemon::missing(self, reader)
     }
     fn compiled<T>(
         &self,
         reader: &Reader<'_>,
         operation: &Arc<Context>,
         target: &str,
-        run: impl FnOnce(Compile<'_>) -> Result<T, Error>,
+        run: impl FnOnce(CompileInput<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         crate::daemon::query::with_ranking(
             reader,
             &self.warm,
             &self.config,
-            |embeddings, ranking_identity, near| {
-                let ask = crate::daemon::query::Ask {
-                    text: target,
-                    cursor: None,
-                    page_size: None,
-                    why: false,
-                    session: None,
-                    context: Arc::clone(operation),
-                    embeddings,
-                    ranking_identity: ranking_identity.clone(),
-                    near: Some(near),
-                    fields: &[],
-                };
+            |ranking_identity, near| {
+                let ask = crate::daemon::query::QueryRequest::new(target, Arc::clone(operation))
+                    .ranked(ranking_identity.clone(), near);
                 let options = crate::daemon::query::execution_options(
                     reader,
                     &ask,
                     polylogue_reading::seed(target),
                 )
                 .map_err(|failure| Error::Operation(failure.error))?;
-                run(Compile {
+                run(CompileInput {
                     options,
                     ranking_identity,
                     near,
@@ -97,6 +91,6 @@ impl ReadServices for Daemon {
         .map_err(Error::Operation)
     }
     fn writer(&self) -> Option<&WriterSender> {
-        self.writes.as_ref()
+        Some(&self.writes)
     }
 }

@@ -21,7 +21,7 @@ fn count(conn: &Connection, table: &str) -> i64 {
 /// Every prepared text, read back from its group as the writer stores it.
 fn read_back(prepared: &PreparedTexts, text: &str) -> String {
     let found = prepared.get(&hash(text)).unwrap();
-    slice(
+    crate::content::text(
         &found.group.body,
         found.text.start as i64,
         found.text.length as i64,
@@ -167,8 +167,8 @@ fn reads_switching_between_groups_return_each_groups_text() {
         )
         .unwrap();
     assert_eq!(text, "alpha two");
-    assert!(slice(body, start, 64).is_err());
-    assert!(slice(b"not zstd", 0, 1).is_err());
+    assert!(crate::content::text(body, start, 64).is_err());
+    assert!(crate::content::text(b"not zstd", 0, 1).is_err());
 }
 
 #[test]

@@ -4,7 +4,7 @@
 
 Enter with `nix develop`, or run `direnv allow` to load the same shell. Keep local settings in the ignored `.envrc.local`. Cargo uses `target/` unless `CARGO_TARGET_DIR` is set or the shell selects a per-checkout target through `sinnix-cargo-target`. The shell supplies the check tools, SQLite, the time zone database, and coverage and fuzzing tools. `nix develop .#format` supplies just the pinned toolchain, Git and diff. Both shells select `.githooks` if Git has no hooks path. Rustup, the shells and the package take Rust and its components from `rust-toolchain.toml`. Change the compiler in polylogue-sinex-common and both products together.
 
-With `SCCACHE_DIR` and `XDG_RUNTIME_DIR` set and no custom Rust compiler wrapper, the development shell uses sccache. The host target helper can set the cache location beside the checkout targets. Set `SCCACHE_CACHE_SIZE` to override the 4 GB default. Checkouts share cached compilations and have separate server sockets. Look for hits, misses and uncacheable compilations in the xtask summary.
+Where the host runs a shared sccache server (it exports `SCCACHE_DIR` and `SCCACHE_SERVER_UDS`, and the socket exists) and no custom Rust compiler wrapper is set, the development shell compiles through it; it never starts or stops a server, and without one builds run uncached. Checkouts, jobs and interactive shells share cached compilations. The xtask summary gives the server's hits, misses and uncacheable compilations during the run (other builds running at the same time count too), or says the cache did not serve the run.
 
 ## While writing
 
@@ -20,7 +20,7 @@ GitHub runs these jobs in parallel for pull requests, pushes to master and manua
 
 | Job | Command |
 |---|---|
-| `lint` | `cargo xtask fast` checks formatting, the workspace-hack crate and Clippy with and without the application's `sinex` feature. |
+| `lint` | `cargo xtask fast` checks formatting, the workspace-hack crate and Clippy. |
 | `test` | `cargo xtask test --partition hash:K/4` runs one of four nextest shards. |
 | `nix` | `cargo xtask nix` checks Nix formatting, settings rendering and module evaluation. |
 | `browser` | `npm --prefix extension run check` runs lint, manifest validation and the JavaScript suite, including generating and checking release archives. |
@@ -33,9 +33,9 @@ Read the test job summary for failed tests and tests taking at least 10 s. Logs 
 
 Use `cargo xtask check` locally to reproduce a hosted failure. It runs formatting, workspace-hack verification when unlinked, Nix checks, Clippy and Rust tests in sequence. Add `--changed` or `--base REF` to narrow the Nix checks and tests. With either flag a diff confined to Nix inputs selects the Nix checks in place of Clippy and Rust tests.
 
-Hosted Rust jobs use rustup and the flake's `check-tools` package for nextest, cargo-hakari, zsh, fish, zip and Node. Hosted builds use unpacked split debug information, including for tests. The local profile keeps debug information together because sccache does not store the split files. The development shell uses mold and compressed debug sections.
+Hosted Rust jobs use rustup and the flake's `check-tools` package for nextest, cargo-hakari, zsh, fish, zip, Node and mold. Hosted builds link with mold and use unpacked split debug information, including for tests. The local profile keeps debug information together because sccache does not store the split files. The development shell uses mold and compressed debug sections.
 
-Hosted jobs can reuse master's saved build for unchanged packages. Only `lint` on a master push saves it, after `cargo xtask test --no-run` builds the test binaries and `cargo xtask prune-build` removes artifacts unused by Clippy, tests and xtask. Use `cargo xtask warm` to prepare a target with both Clippy configurations and the test binaries.
+Hosted jobs can reuse master's saved build for unchanged packages. Only `lint` on a master push saves it, after `cargo xtask test --no-run` builds the test binaries and `cargo xtask prune-build` removes artifacts unused by Clippy, tests and xtask. Use `cargo xtask warm` to prepare a target with Clippy's results and the test binaries.
 
 ## Landing
 
@@ -64,7 +64,7 @@ Omit `--root` for a temporary archive removed on shutdown. The sandbox passes
 through `PATH`, sets home, XDG, source and temporary directories under the
 root, and chooses a free web port.
 
-Use a fresh root when testing first capture. For a replay comparison,
+Use a fresh root when testing first capture. To compare two builds,
 start both binaries from separate copies of the same stopped archive and
 check which parser and conversation calculation versions the copies contain.
 A version change can schedule work across the entire archive even for a
@@ -75,28 +75,36 @@ Use `--watch` to subscribe to source changes before the first build and restart 
 
 ## Measuring
 
-Compare ingest changes on the same host and sample. Draw a sample with `cargo xtask bench sample` and measure a first build with `cargo xtask bench run`. Use `cargo xtask bench pair --a BASE=PATH --b CHANGE=PATH` with two prebuilt `first_build` executables. The pair alternates builds and limits each repetition with `--memory-max`. Read saved results with `cargo xtask bench runs` and `cargo xtask bench show`.
-
-Use `cargo xtask bench tails` for the last pages of archived sessions or `cargo xtask bench reads` for synthetic cold and warm reads. Choose where to keep benchmark manifests, sample copies, archives and reports with `--root DIR`. By default the location comes from `POLYLOGUE_BENCH_HOME` or the `polylogue-bench` directory under XDG data. See [Testing](testing.md#benchmarks) for figures to report.
-
-On the host runner, use `measure` for benchmarks, index rebuilds with a prebuilt binary and measurement drivers. Coordinate measurements that share a disk. The host's declared operation sets admission and resource priority.
-
-Use Linux `perf` from the development shell for CPU stacks. Build the release executable with symbols for the profiling run, keep the binary and profile together, and use a separate run from the paired timings.
+Measure on a sample of real inputs with `cargo xtask bench` (see [Testing](testing.md#benchmarks) for what each command measures and the results schema). Keep the population, samples and results private and outside the repository.
 
 ```sh
-CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_STRIP=none \
-  cargo build --release --locked -p polylogue-engine --example first_build
-build_dir=${CARGO_TARGET_DIR:-target}/release
-perf record -e cpu-clock:u -F 99 --call-graph dwarf -o "$profile_dir/first-build.data" -- \
-  "$build_dir/examples/first_build" --home "$sample_home" --dir "$profile_dir/archive"
-perf report --stdio --no-inline -i "$profile_dir/first-build.data"
+cargo xtask bench inventory "$population" --lister "$lister" --out "$inventory"
+cargo xtask bench sample --inventory "$inventory" --size 1G --seed 1 --out "$samples"
+cargo xtask bench cold --sample "$samples/1G-seed1" --binary "$polylogue" --memory-max 8G --cpus 0-7
+cargo xtask bench pair --before base="$old" --after change="$new" --out "$pairs" \
+  cold --sample "$samples/1G-seed1" --memory-max 8G --cpus 0-7
+cargo xtask bench compare "$pairs/pair-ID/base" "$pairs/pair-ID/change"
 ```
 
-Use an existing private directory for `profile_dir` and a fresh archive inside it. In hosted runs use the matching unstripped binary or matching build-ID debug output. Compare CPU stacks with native phase wall times and systemd I/O accounting so time spent waiting for storage is visible. Keep raw profiles and the sample home private.
+`$lister` prints discovery's input list for a home ([Testing](testing.md#benchmarks)). Run benchmarks through the host's `measure` operation, which sets their admission and priority, and coordinate measurements that share a disk. `bench tails` and `bench reads` keep their reports and lock under `--root DIR`, by default `POLYLOGUE_BENCH_HOME` or the `polylogue-bench` directory under XDG data. Read the reports `bench reads` records with `cargo xtask bench runs` and `cargo xtask bench show`.
+
+### Profiling
+
+`cargo xtask bench profile --tool samply|perf WORKLOAD <options>` runs a workload once under samply or `perf record --call-graph fp` and writes one profile per daemon (`profile.json.gz-N` or `perf.data-N`) in the run directory, beside the results. A profiled run is not a timed run, and `bench compare` refuses it. Profile the `profiling` build, which keeps symbols and line tables, with frame pointers:
+
+```sh
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS -C force-frame-pointers=yes" \
+  cargo build --locked --profile profiling -p polylogue
+cargo xtask bench profile --tool samply cold --sample "$samples/1G-seed1" \
+  --binary "${CARGO_TARGET_DIR:-target}/profiling/polylogue"
+samply load "$run_directory/profile.json.gz-0"
+```
+
+The development shell provides `perf`, `samply` and `sqlite3_analyzer` (table and index sizes of a kept archive's databases). The kernel's `perf_event_paranoid` of 2 allows `perf` user-space profiles (`--tool perf` records `cycles:u`); samply needs 1 or lower and refuses to start otherwise, and kernel stacks and time spent off the CPU need a lower setting or `sudo` for that run. In hosted runs use the matching unstripped binary or matching build-ID debug output. Compare CPU stacks with the daemon's own phase times and the unit's I/O accounting, so time spent waiting for storage is visible.
 
 Normal journal priorities are error, warning and information. Set `POLYLOGUE_LOG_PERFORMANCE=1` on the process to add debug-priority pass timings for captures, slow passes and failures. The record gives the outcome, phase times, work counts and archive writes. It stays out of the recent events returned by `status` and includes no file names or conversation text.
 
-Set `POLYLOGUE_TIMING_WORKERS` to print pipeline stage and worker CPU times at daemon exit. On GNU/Linux this also prints C allocator statistics.
+Set `POLYLOGUE_TIMING_WORKERS` to print pipeline stage and worker CPU times at daemon exit; `bench` sets it and copies those lines into the results. On GNU/Linux this also prints C allocator statistics.
 
 ## Shared crates
 
@@ -104,7 +112,7 @@ Start shared changes in polylogue-sinex-common. Use `cargo xtask link-common PAT
 
 ## Package
 
-`nix build` builds the optimized release package with Sinex event kinds and standalone archive support. The runtime is stripped and keeps unwinding. A separate `debug` output keeps the symbol table and line tables from the same build. `polylogue --version` reports the package revision, and version and help work before deployment. `nix flake check` also checks extension packaging, Rust and Nix formatting, settings and both modules. Its `behavior` VM exercises the packaged daemon, CLI, MCP and native messaging. Its `services` VM exercises the Home Manager service and aliases, literal paths and Git discovery.
+`nix build` builds the optimized release package. The runtime is stripped and keeps unwinding. A separate `debug` output keeps the symbol table and line tables from the same build. `polylogue --version` reports the package revision, and version and help work before deployment. `nix flake check` also checks extension packaging, Rust and Nix formatting, settings and both modules. Its `behavior` VM exercises the packaged daemon, CLI, MCP and native messaging. Its `services` VM exercises the Home Manager service and aliases, literal paths and Git discovery.
 
 `nix build .#polylogue-extension` produces Chrome and Firefox archives and an unpacked Chrome extension. The overlay exports both packages. Standalone setups using the bare package need Git on `PATH` for repository identity and commit capture. For a local artifact use `npm --prefix extension run build -- --out DIR`, with `--version VERSION` after the separator to override the artifact version only. The builder strips development suffixes and validates the browser version. Output includes `build-manifest.json`. For a source release use `npm --prefix extension version VERSION --no-git-tag-version`, then update `extension/manifest.json` to the browser version and review it with the package and lock. Test the unpacked extension in a browser to qualify runtime behaviour.
 
@@ -128,7 +136,7 @@ services.polylogue = {
 
 Each archive gets a `polylogue-NAME` command and service sharing explicit archive and XDG paths. With several archives, set `defaultArchive` for the `polylogue`, `plg` and `plog` aliases. NixOS also requires an existing `user` and runs its commands with that account's home and configured XDG paths. Wrappers put the caller's Git first and supply their own when needed.
 
-Set `settings`, `sinex` and `signals` as described in [configuration](installing.md#configuration). Omitted settings use the binary defaults. Supply credential file paths. For deployments on Sinex the module requires the day setting to come from Sinex. Activation restarts services on a package change. Restart after a configuration-only change to apply it. Services use readiness notification, a watchdog and CPU and I/O weights below interactive work. After a storage failure or archive refusal the service stays stopped. Register hooks, MCP and shell completion with [`polylogue install TARGET`](installing.md#installing). Home Manager can configure [browser native messaging](installing.md#deployment) for the selected archive.
+Set `settings`, `sinex` and `notices` as described in [configuration](installing.md#configuration). Omitted settings use the binary defaults. Supply credential file paths. For deployments on Sinex the module requires the day setting to come from Sinex. Activation restarts services on a package change. Restart after a configuration-only change to apply it. Services use readiness notification, a watchdog and CPU and I/O weights below interactive work. After a storage failure or archive refusal the service stays stopped. Register hooks, MCP and shell completion with [`polylogue install TARGET`](installing.md#installing). Home Manager can configure [browser native messaging](installing.md#deployment) for the selected archive.
 
 ## Host job runner
 

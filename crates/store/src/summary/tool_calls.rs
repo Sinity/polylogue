@@ -2,14 +2,13 @@
 //! call), and the outcome reason a call without a result earns once its
 //! session moved on. The call's action comes from its origin's parser.
 
-use super::fold::{Context, Flow, Fold, SessionRow};
+use super::ordered::{Context, OrderedSummary, ResumeCheck, SessionRow};
 use super::{Kind, Output, Summary, Version};
 use crate::Result;
 use rusqlite::{Connection, Transaction, params};
 
 pub(super) const COMMAND_NORM: Summary = Summary {
     name: "command_norm",
-    products: &[],
     version: Version::Rules(2),
     kind: Kind::Row(|conn, pk, _, out| {
         out.command_norm = normalize(conn, pk)?;
@@ -53,7 +52,8 @@ pub(super) fn apply_command_norm(
     Ok(())
 }
 
-/// The outcome reason of calls without a result. A call still without a
+/// The outcome reason of calls without a result, which this summary alone
+/// writes. A call still without a
 /// result once a later model response exists in its session never gets
 /// one, since a harness answers only after every call of the earlier
 /// response has its result. The reason is a fact of the records; whether a
@@ -67,31 +67,19 @@ pub(crate) struct State {
     open: Vec<i64>,
 }
 
-impl State {
-    pub(super) fn offset_keys(&mut self, offset: i64) -> bool {
-        if offset == 0 || self.open.is_empty() {
-            return false;
-        }
-        for pk in &mut self.open {
-            *pk += offset;
-        }
-        true
-    }
-}
-
-impl Fold for Reasons {
+impl OrderedSummary for Reasons {
     type State = State;
     const NAME: &'static str = "tool_calls";
-    const VERSION: i64 = 4;
+    const VERSION: i64 = 1;
 
     fn step(
         state: &mut State,
         row: &SessionRow,
         _: &Context<'_>,
         out: &mut Output,
-    ) -> Result<Flow> {
+    ) -> Result<ResumeCheck> {
         let SessionRow::Message(m) = row else {
-            return Ok(Flow::Continue);
+            return Ok(ResumeCheck::Continue);
         };
         if m.role == "assistant" && m.written_by == "model" && !m.boundary_unknown {
             for call in state.open.drain(..) {
@@ -99,11 +87,14 @@ impl Fold for Reasons {
             }
         }
         for call in &m.calls {
+            // The reason of an unanswered call is this summary's alone:
+            // composition writes none (`writer/shown.rs`, `Pairing`) and keeps
+            // the one given here.
             let open = !call.paired
                 && call.outcome == "unknown"
                 && matches!(
                     call.outcome_reason.as_deref(),
-                    Some("no_result" | "passed_without_result")
+                    None | Some("no_result" | "passed_without_result")
                 );
             if !open {
                 continue;
@@ -114,7 +105,7 @@ impl Fold for Reasons {
                 state.open.push(call.pk);
             }
         }
-        Ok(Flow::Continue)
+        Ok(ResumeCheck::Continue)
     }
 
     fn end(state: &State, _: &Context<'_>, out: &mut Output) -> Result<()> {

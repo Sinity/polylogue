@@ -1,7 +1,7 @@
 //! Transcript lines (`transcript_line`, `transcript_call`): per session,
 //! the ordered lines a transcript can show, with token estimates and
 //! running counts, written by the session summary from the session's
-//! assembled rows. The writer only marks the session due with the earliest
+//! assembled rows. The writer only marks the session pending with the earliest
 //! row key its changes reached; nothing here runs in its transaction.
 //!
 //! The lines are kept from a stored state: the lines themselves, each
@@ -23,10 +23,10 @@
 //! greatest clock up to that message (`time_bound`), so a run can find the
 //! same boundary in already written lines.
 
-use super::fold::Key;
-use crate::encoding::Columns;
+use super::ordered::Key;
 use crate::items::entry_bytes::{EntryOf, decode, encode};
 use crate::items::{decode_counts, encode_counts, read_entries};
+use crate::row::Columns;
 use crate::row::{Row as _, row};
 use crate::{Result, StoreError};
 use polylogue_model::read::{
@@ -39,12 +39,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// Its key in `summary_state`.
 pub(crate) const NAME: &str = "transcript_lines";
 /// Bumped when the rules change; every session's lines are written again.
-pub(crate) const VERSION: i64 = 2;
+pub(crate) const VERSION: i64 = 1;
 
 row! {
     /// A session's line counters and totals, stored as the `state` of its
     /// `transcript_lines` row in `summary_state`: what cursors bind and
-    /// readings page with.
+    /// parses page with.
     pub(crate) struct LineState {
         /// Moves when lines are added at the end.
         pub append_seq: i64,
@@ -185,8 +185,14 @@ pub(crate) fn apply(tx: &Connection, session_pk: i64, lines: &Lines) -> Result<(
             }
         }
     }
-    let mut state = Vec::new();
-    lines.state.to_bytes(&mut state);
+    // A session without lines keeps no line state, however it came to have
+    // none (never had a line, or its last line moved to another session):
+    // its next run starts whole and a read finds it empty.
+    let state = (lines.state.entries > 0).then(|| {
+        let mut state = Vec::new();
+        lines.state.to_bytes(&mut state);
+        state
+    });
     tx.prepare_cached(
         "INSERT INTO summary_state(name, session_pk, version, state) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(name, session_pk) DO UPDATE SET version = excluded.version, state = excluded.state",
@@ -206,7 +212,7 @@ pub(crate) fn compute(conn: &Connection, session_pk: i64, from: &Key) -> Result<
     };
     let links = links_identity(conn, session_pk)?;
     let changed: i64 = conn
-        .prepare_cached("SELECT changed FROM session WHERE pk = ?1")?
+        .prepare_cached("SELECT commit_number FROM session WHERE pk = ?1")?
         .query_row([session_pk], |r| r.get(0))?;
     match (start, state) {
         (Start::Links, Some(state)) => Ok(Lines {
@@ -487,7 +493,7 @@ enum EventBody {
         data_bytes: u64,
         data: Option<Vec<u8>>,
         /// Where `data` is stored, until it is read.
-        data_at: Option<crate::content::Stretch>,
+        data_at: Option<crate::content::ContentRange>,
     },
     /// An unchanged event: its stored identity and entry stand for its row.
     Kept {
@@ -564,7 +570,7 @@ fn message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
         digest.update(b"\0");
         digest.update(value.as_deref().unwrap_or("").as_bytes());
     }
-    // The blocks shown: readings of one version can each hold some.
+    // The blocks shown: parses of one version can each hold some.
     let shown: Option<String> = row.get(12)?;
     digest.update(b"\0");
     digest.update(shown.as_deref().unwrap_or("").as_bytes());
@@ -629,7 +635,7 @@ fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
             data_bytes: row.get::<_, i64>(4)?.max(0) as u64,
             data: None,
             data_at: match row.get::<_, Option<i64>>(7)? {
-                Some(group) => Some(crate::content::Stretch {
+                Some(group) => Some(crate::content::ContentRange {
                     group,
                     start: row.get(8)?,
                     length: row.get(9)?,
@@ -698,7 +704,7 @@ fn units_from(
             }
             // An anchor outside the loaded suffix and its events stay put.
             (Some(_), _) => {}
-            // Written events ahead of the start stay there. Any changed
+            // WrittenLine events ahead of the start stay there. Any changed
             // event whose new time reaches back moves the start with it.
             (None, Some(at)) => timed.push((at, event.unit())),
             (None, None) => unplaced.push(event.unit()),
@@ -724,7 +730,7 @@ fn units_from(
             content: row.content,
             place: MessagePlace {
                 // Unknown and on the path read the same; only off the path
-                // changes what a reading shows.
+                // changes what a parse shows.
                 active_path: (row.active == Some(false)).then_some(false),
                 branch_point: row.branch_point,
             },
@@ -877,7 +883,7 @@ fn reached_events(conn: &Connection, session_pk: i64, from: &Key) -> Result<BTre
 
 /// A unit already written from the run's start on: where it is and its
 /// identity.
-struct Written {
+struct WrittenLine {
     seq: i64,
     unit: Vec<u8>,
     message_pk: Option<i64>,
@@ -904,13 +910,13 @@ fn rebuild(
     };
     let units = units_from(conn, session_pk, point, &extra)?;
     let identities: Vec<Vec<u8>> = units.iter().map(Unit::identity).collect::<Result<_>>()?;
-    let written: Vec<Written> = conn
+    let written: Vec<WrittenLine> = conn
         .prepare_cached(
             "SELECT position, source_key, message_pk, event_pk, row_key, time_bound FROM transcript_line
              WHERE session_pk = ?1 AND position >= ?2 AND source_key IS NOT NULL ORDER BY position",
         )?
         .query_map(params![session_pk, first_seq], |row| {
-            Ok(Written {
+            Ok(WrittenLine {
                 seq: row.get(0)?,
                 unit: row.get(1)?,
                 message_pk: row.get(2)?,
@@ -1025,7 +1031,7 @@ fn rebuild(
         counted::add(&counted::UNITS, units.len() as u64);
         counted::add(&counted::LINES, lines.len() as u64);
     }
-    // A rewrite version is never below the write counter of the change that
+    // A rewrite version is never below the commit number of the change that
     // set it, so a session removed and stored again never repeats a version
     // an earlier cursor saw.
     let (append_seq, rewrite_version) = match &state {
@@ -1336,7 +1342,7 @@ pub(crate) fn write_fixture_lines(
     written: &mut std::collections::HashMap<i64, i64>,
 ) -> Result<()> {
     let sessions: Vec<(i64, i64)> = conn
-        .prepare("SELECT pk, changed FROM session ORDER BY pk")?
+        .prepare("SELECT pk, commit_number FROM session ORDER BY pk")?
         .query_map([], |row| <(i64, i64)>::try_from(row))?
         .filter(|row| !matches!(row, Ok((pk, changed)) if written.get(pk) == Some(changed)))
         .collect::<rusqlite::Result<_>>()?;

@@ -183,11 +183,12 @@ fn displayed_progress_is_surface_bound_and_partial_entries_remain_unseen() {
     while let Some(call) = next.take() {
         let page =
             crate::test_answers::read(call.channel(command_surface::Via::Mcp).answer(&d.daemon));
-        saw_fragment |= page
-            .document
-            .items
-            .iter()
-            .any(|item| matches!(item.kind, ItemKind::Fragment { .. }));
+        saw_fragment |= page.document.items.iter().any(|item| {
+            matches!(
+                item.kind,
+                ItemKind::Fragment { .. } | ItemKind::TextPiece { .. }
+            )
+        });
         if saw_fragment {
             assert!(
                 marks(&d).is_empty(),
@@ -527,7 +528,7 @@ fn logical_historical_context_continuation_retains_root_without_a_copied_prefix_
         .reads
         .reader()
         .unwrap()
-        .change_position()
+        .read_position()
         .unwrap()
         .to_string();
     let step = json!({"verb":"read","view":"context","at":at,"from":"seen","budget":12,"hide":["annotations","tools"]});

@@ -1,6 +1,8 @@
 //! Input bytes are encoded once, off the writer thread; the writer appends
-//! that encoding to its segment.
-use crate::ConnExt as _;
+//! that encoding to its segment. An encoding is held in memory, up to
+//! [`MEMORY_ENCODING`] each and [`MEMORY_ENCODINGS`] together; a larger one,
+//! or one past that total, is kept in one staged file, so memory stays
+//! bounded.
 use crate::{Result, StoreError};
 use polylogue_model::BlobHash;
 use rusqlite::Connection;
@@ -14,9 +16,29 @@ pub struct PreparedBatch {
     pub files: Vec<PreparedBytes>,
 }
 
-/// One private encoded file and the descriptor produced by its encoder.
-/// The archive lock holds its path until storing it opens a file handle.
-/// Closed preparations keep read-ahead independent of the descriptor limit.
+/// The largest encoding held in memory rather than in a staged file.
+pub const MEMORY_ENCODING: u64 = 64 << 20;
+
+/// The encodings held in memory at once in this process, at most: past it,
+/// a new encoding moves to a staged file, so a container of many members
+/// prepared before its first commit never holds them all in memory.
+pub const MEMORY_ENCODINGS: u64 = 256 << 20;
+
+/// Bytes of encodings held in memory now.
+static HELD_IN_MEMORY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Bytes of encodings held in staged files now.
+static HELD_STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The encoded bytes prepared and not yet released in this process, in
+/// memory and in staged files together: what scratch holds now.
+pub fn held_bytes() -> u64 {
+    HELD_IN_MEMORY.load(Ordering::Relaxed) + HELD_STAGED.load(Ordering::Relaxed)
+}
+
+/// One private encoding and the descriptor produced by its encoder. It holds
+/// no file descriptor: an in-memory encoding is copied into an anonymous
+/// memory file only while it is read or appended, and a staged one is opened
+/// by its name then, so a group of any size holds no descriptor per member.
 #[derive(Clone)]
 pub struct PreparedBytes {
     pub(crate) owner: std::path::PathBuf,
@@ -25,9 +47,51 @@ pub struct PreparedBytes {
 }
 
 struct StagedEncoding {
-    path: tempfile::TempPath,
+    held: Held,
     preparation: Duration,
     reported: AtomicBool,
+}
+
+impl Drop for StagedEncoding {
+    fn drop(&mut self) {
+        match &self.held {
+            Held::Memory(bytes) => {
+                HELD_IN_MEMORY.fetch_sub(bytes.len() as u64, Ordering::Relaxed);
+            }
+            Held::Staged(_, length) => {
+                HELD_STAGED.fetch_sub(*length, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Where an encoding waits for its append.
+enum Held {
+    Memory(Arc<[u8]>),
+    /// A staged file and its length.
+    Staged(tempfile::TempPath, u64),
+}
+
+impl Held {
+    /// A file holding the encoding, positioned at its start.
+    fn file(&self) -> std::io::Result<std::fs::File> {
+        match self {
+            Self::Memory(bytes) => {
+                use std::io::{Seek as _, Write as _};
+                let mut file = memory_file()?;
+                file.write_all(bytes)?;
+                file.rewind()?;
+                Ok(file)
+            }
+            Self::Staged(path, _) => std::fs::File::open(path),
+        }
+    }
+}
+
+/// An anonymous file in memory: nothing reaches a disk.
+fn memory_file() -> std::io::Result<std::fs::File> {
+    let fd = rustix::fs::memfd_create("polylogue-encoding", rustix::fs::MemfdFlags::CLOEXEC)?;
+    Ok(std::fs::File::from(fd))
 }
 
 impl PreparedBytes {
@@ -42,15 +106,33 @@ impl PreparedBytes {
     }
     pub fn reader(&self) -> Result<hashed_blobs::BlobReader> {
         Ok(self.descriptor.open(
-            std::fs::File::open(&self.temporary.path)?,
+            self.temporary.held.file()?,
             None,
             hashed_blobs::ReadLimits::default(),
         )?)
     }
-    /// Where the encoding is staged, for tests that damage it.
+    /// The encoded bytes, for tests that damage them.
     #[cfg(test)]
-    pub(crate) fn staged_path(&self) -> &std::path::Path {
-        self.temporary.path.as_ref()
+    pub(crate) fn encoding(&self) -> Vec<u8> {
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        self.temporary
+            .held
+            .file()
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        bytes
+    }
+    /// Replaces the encoded bytes, for tests that damage them.
+    #[cfg(test)]
+    pub(crate) fn replace_encoding(&mut self, bytes: &[u8]) {
+        HELD_IN_MEMORY.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        self.temporary = Arc::new(StagedEncoding {
+            held: Held::Memory(bytes.into()),
+            preparation: self.temporary.preparation,
+            reported: AtomicBool::new(false),
+        });
     }
     /// Aliases may be held by a parser that also reads the staged encoding.
     pub(crate) fn record_preparation(&self, work: &mut crate::ArchiveWriteWork) {
@@ -70,7 +152,10 @@ impl PreparedBytes {
     /// while it copies, and refuses a changed file.
     pub(crate) fn into_prepared(self) -> hashed_blobs::Result<hashed_blobs::Prepared> {
         hashed_blobs::Prepared::from_own_encoding(
-            std::fs::File::open(&self.temporary.path).map_err(hashed_blobs::Error::Io)?,
+            self.temporary
+                .held
+                .file()
+                .map_err(hashed_blobs::Error::Io)?,
             self.descriptor,
         )
     }
@@ -144,26 +229,45 @@ impl crate::Archive {
         .map(|(prepared, ())| prepared)
     }
 
-    /// Stream generated bytes directly into the shared encoding. A refusal
-    /// drops the private file before anything stores it.
+    /// Stream generated bytes directly into the shared encoding, in memory.
+    /// An encoding larger than [`MEMORY_ENCODING`] moves to one staged file.
+    /// A refusal drops it before anything stores it.
     pub fn prepare_write<T>(
         &self,
         write: impl FnOnce(&mut dyn std::io::Write) -> Result<T>,
     ) -> Result<(PreparedBytes, T)> {
+        use std::io::{Read as _, Seek as _};
         let started = Instant::now();
         let directory = self.staging_dir();
-        std::fs::create_dir_all(&directory)?;
-        let temporary = tempfile::NamedTempFile::new_in(&directory)?;
+        let mut memory = memory_file()?;
         let mut encoded = hashed_blobs::Preparation::new(&directory)?
-            .plain_writer(temporary.as_file().try_clone()?, crate::blobs::LEVEL)?;
+            .plain_writer(memory.try_clone()?, crate::blobs::LEVEL)?;
         let value = write(&mut encoded)?;
         let descriptor = encoded.finish()?.descriptor();
+        memory.rewind()?;
+        let in_memory = descriptor.stored_len <= MEMORY_ENCODING
+            && HELD_IN_MEMORY
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                    (held + descriptor.stored_len <= MEMORY_ENCODINGS)
+                        .then_some(held + descriptor.stored_len)
+                })
+                .is_ok();
+        let held = if in_memory {
+            let mut bytes = Vec::with_capacity(usize::try_from(descriptor.stored_len).unwrap_or(0));
+            memory.read_to_end(&mut bytes)?;
+            Held::Memory(bytes.into())
+        } else {
+            let mut staged = tempfile::NamedTempFile::new_in(&directory)?;
+            std::io::copy(&mut memory, staged.as_file_mut())?;
+            HELD_STAGED.fetch_add(descriptor.stored_len, Ordering::Relaxed);
+            Held::Staged(staged.into_temp_path(), descriptor.stored_len)
+        };
         Ok((
             PreparedBytes {
                 owner: self.root.clone(),
                 descriptor,
                 temporary: Arc::new(StagedEncoding {
-                    path: temporary.into_temp_path(),
+                    held,
                     preparation: started.elapsed(),
                     reported: AtomicBool::new(false),
                 }),
@@ -190,7 +294,6 @@ pub struct StoredInput {
 /// while constructing a stored chain; no blob can be partly installed.
 pub(crate) fn require_range(
     conn: &Connection,
-    schema: &str,
     input: &str,
     chain: i64,
     range: std::ops::Range<u64>,
@@ -198,13 +301,8 @@ pub(crate) fn require_range(
     if range.start > range.end {
         return Err(StoreError::stored_data("invalid stored range"));
     }
-    let length: Option<i64> = conn
-        .scalar_optional(
-            &format!("SELECT max(length) FROM {schema}revision WHERE input=?1 AND chain=?2"),
-            rusqlite::params![input, chain],
-        )?
-        .flatten();
-    if length.is_none_or(|length| length < 0 || range.end > length as u64) {
+    let length = crate::source::chain_length(conn, input, chain)?;
+    if length.is_none_or(|length| range.end > length) {
         return Err(StoreError::NotFound(format!(
             "stored input {input} chain {chain} range {}..{}",
             range.start, range.end

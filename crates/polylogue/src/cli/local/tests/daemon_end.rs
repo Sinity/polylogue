@@ -1,5 +1,5 @@
 use super::super::DaemonEnd;
-use crate::daemon::server::Failed;
+use crate::daemon::server::ServeFailure;
 use polylogue_store::storage_failure::StorageFailure;
 
 fn failure() -> StorageFailure {
@@ -40,23 +40,23 @@ fn each_way_a_run_ends_has_its_exit_status() {
             1,
         ),
         (
-            Err(Failed::Run(std::io::Error::other(
+            Err(ServeFailure::Run(std::io::Error::other(
                 "synthetic worker failure",
             ))),
             DaemonEnd::Failed,
             1,
         ),
         (
-            Err(Failed::Start(std::io::Error::other(
+            Err(ServeFailure::Start(std::io::Error::other(
                 crate::daemon::storage_stop::StorageStopped("refusing to start".into()),
             ))),
             DaemonEnd::StorageFailedEarlier,
             74,
         ),
         (
-            Err(Failed::Start(std::io::Error::other(
+            Err(ServeFailure::Start(std::io::Error::other(
                 polylogue_store::StoreError::OtherFormat {
-                    database: "archive.db",
+                    database: "inputs",
                     found: 1,
                 },
             ))),
@@ -64,7 +64,7 @@ fn each_way_a_run_ends_has_its_exit_status() {
             78,
         ),
         (
-            Err(Failed::Start(std::io::Error::other(
+            Err(ServeFailure::Start(std::io::Error::other(
                 polylogue_store::StoreError::Locked {
                     path: "/home/op/archive".into(),
                     holder: Some(41),
@@ -74,14 +74,14 @@ fn each_way_a_run_ends_has_its_exit_status() {
             1,
         ),
         (
-            Err(Failed::Start(std::io::Error::other(
+            Err(ServeFailure::Start(std::io::Error::other(
                 polylogue_store::StoreError::Io(std::io::Error::from_raw_os_error(20)),
             ))),
             DaemonEnd::StartFailed(command_surface::FailureKind::Io),
             4,
         ),
         (
-            Err(Failed::Start(std::io::Error::from_raw_os_error(13))),
+            Err(ServeFailure::Start(std::io::Error::from_raw_os_error(13))),
             DaemonEnd::StartFailed(command_surface::FailureKind::Io),
             4,
         ),
@@ -102,7 +102,7 @@ fn a_recorded_storage_failure_decides_the_exit_however_the_run_ended() {
         Ok(None),
         Ok(Some(idle(&[]))),
         Ok(Some(idle(&["read input: synthetic"]))),
-        Err(Failed::Run(std::io::Error::other(
+        Err(ServeFailure::Run(std::io::Error::other(
             "the register failed a disk sync",
         ))),
     ];

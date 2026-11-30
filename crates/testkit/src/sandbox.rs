@@ -138,7 +138,8 @@ impl Sandbox {
         command.env_clear().envs(self.environment())
     }
 
-    fn runtime(&self) -> PathBuf {
+    /// The sandbox's `XDG_RUNTIME_DIR`.
+    pub fn runtime(&self) -> PathBuf {
         self.root.join("runtime")
     }
 }

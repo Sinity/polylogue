@@ -103,7 +103,7 @@ impl Invocation {
 }
 
 /// The evaluation context of one accepted invocation: its clock, authorship,
-/// Sinex mode, calling session and parent lifetime. The accepted request and
+/// calling session and parent lifetime. The accepted request and
 /// calling session stay out of `Debug` output and the run context.
 #[derive(Clone)]
 pub struct Context {
@@ -111,7 +111,6 @@ pub struct Context {
     pub clock: Clock,
     pub machine: String,
     pub authorship: Authorship,
-    sinex: SinexContext,
     calling_session: Option<String>,
     working_directory: Option<std::path::PathBuf>,
     accepted_request: Option<Arc<command_surface::RunnableRequest>>,
@@ -127,15 +126,11 @@ impl std::fmt::Debug for Context {
 }
 impl Context {
     pub fn standalone(invocation: Invocation, day: DaySetting) -> Self {
-        Self::primary(invocation, day, SinexContext::Standalone)
-    }
-    pub fn primary(invocation: Invocation, day: DaySetting, sinex: SinexContext) -> Self {
         Self {
             ran_at: invocation.at,
             clock: Clock::new(invocation.at.into(), day),
             machine: invocation.machine,
             authorship: invocation.authorship,
-            sinex,
             calling_session: invocation.calling_session,
             working_directory: invocation.working_directory,
             accepted_request: invocation.accepted_request,
@@ -177,24 +172,12 @@ impl Context {
             clock: self.clock.wire(),
             machine: self.machine.clone(),
             authorship: self.authorship.clone(),
-            sinex: self.sinex.clone(),
+            sinex: SinexContext::Standalone,
         }
     }
     /// Callers authenticate the cursor and compare these versions before replay.
-    /// Only the settings identify a Sinex context; its observation time and age
-    /// change on every read and would stale every cursor.
     pub fn cursor_versions(&self) -> BTreeMap<String, String> {
-        let sinex = match &self.sinex {
-            SinexContext::Standalone => serde_json::json!({"mode":"standalone"}),
-            SinexContext::Primary {
-                settings_identity,
-                settings_revision,
-                ..
-            } => {
-                serde_json::json!({"mode":"primary","settings_identity":settings_identity,"settings_revision":settings_revision})
-            }
-        };
-        let value = serde_json::json!({"sinex":sinex,"day":self.clock.day.wire()});
+        let value = serde_json::json!({"sinex":{"mode":"standalone"},"day":self.clock.day.wire()});
         [(
             "operation_context".into(),
             canonical_json::canonical_hash("polylogue-operation-context", &value)
@@ -205,7 +188,7 @@ impl Context {
         .into()
     }
     /// Only an authenticated evaluation clock may be replayed; capture time stays current.
-    pub fn replay_clock(&self, clock: Clock) -> Result<Self, Error> {
+    pub fn rerun_clock(&self, clock: Clock) -> Result<Self, Error> {
         if clock.day != self.clock.day {
             return Err(Error::StaleCursor {
                 changed: "the logical day setting changed since this cursor was issued".into(),

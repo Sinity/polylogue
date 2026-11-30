@@ -6,14 +6,14 @@
 //! value's spelling again (docs/query.md: Units and fields, Times). A saved
 //! query where a condition stands binds to the relation its frozen body
 //! selects. A condition over other rows holds those rows bound to their own
-//! unit, and a query inside a condition is bound whole ([`Bound`]), so the
+//! unit, and a query inside a condition is bound whole ([`QueryBinding`]), so the
 //! store lowers one bound tree and binds nothing itself. A computed
 //! comparison keeps its expressions, whose operand types the shared binder
 //! already fixed.
 use crate::{
     QueryError,
     ast::*,
-    bound::Bound,
+    bound::QueryBinding,
     defaults::Defaults,
     fields::{self, Field, FieldId, Kind},
     selection::top_level_refs,
@@ -23,14 +23,14 @@ use crate::{
 /// What binding needs from the query: its text (for diagnostics), the
 /// origin names a reference may start with, the clock times resolve
 /// against, the saved queries it may name, the columns every selection
-/// shows, and the kept results a source may read.
+/// shows, and the saved results a source may read.
 #[derive(Clone, Copy)]
 pub struct Binder<'a> {
     pub text: &'a str,
     pub origins: &'a [String],
     pub clock: &'a Clock,
     pub provider_catalog: Option<&'a references::Catalog>,
-    /// The saved definitions this question resolved, by name and by hash.
+    /// The saved definitions this query resolved, by name and by hash.
     pub saved: &'a std::collections::BTreeMap<String, Vec<crate::SavedQuery>>,
     pub catalog: &'a query_language::catalog::Catalog,
     /// The saved queries whose bodies are being bound around this
@@ -39,11 +39,11 @@ pub struct Binder<'a> {
     /// The columns asked for (`--fields`), which every selection of the
     /// query shows.
     pub fields: &'a [String],
-    /// Kept results by ID: the unit a kept source's rows are.
-    pub kept: &'a std::collections::BTreeMap<String, crate::Kept>,
-    /// The shared binder's typing of the question whose text this binds,
+    /// Saved results by ID: the unit a saved result's rows are.
+    pub saved_results: &'a std::collections::BTreeMap<String, crate::SavedResultSource>,
+    /// The shared binder's typing of the query whose text this binds,
     /// which types the queries nested in it.
-    pub typing: Option<&'a crate::bound::QuestionTyping<'a>>,
+    pub typing: Option<&'a crate::bound::QueryTyping<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -107,7 +107,7 @@ pub enum Filter {
     /// the query.
     In {
         field: String,
-        query: std::sync::Arc<Bound>,
+        query: std::sync::Arc<QueryBinding>,
         span: Span,
     },
     /// A comparison of computed values.
@@ -191,7 +191,7 @@ pub enum Test {
     NumberBetween(String, String),
     Time(TimeTest),
     /// A field with its own rule, which reads this value.
-    Special(Special),
+    Special(SpecialCondition),
 }
 
 impl Test {
@@ -204,7 +204,7 @@ impl Test {
                 | Test::NumberCompare(..)
                 | Test::NumberBetween(..)
                 | Test::Time(TimeTest::Compare(..) | TimeTest::Between(..))
-                | Test::Special(Special::Compare(..) | Special::Between(..))
+                | Test::Special(SpecialCondition::Compare(..) | SpecialCondition::Between(..))
         )
     }
 }
@@ -213,7 +213,7 @@ impl Test {
 /// values flattened from sets, a comparison's operator and operand, or the
 /// condition a session's tool-call field puts on its tool calls.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Special {
+pub enum SpecialCondition {
     /// `F:VALUE`, and whether the value was quoted.
     One {
         text: String,
@@ -235,29 +235,29 @@ pub enum Special {
     ToolCalls(Box<Filter>),
 }
 
-impl Special {
+impl SpecialCondition {
     /// The values a match lists, as [`alternatives`] gives them; none for
     /// a comparison.
     pub fn listed(&self) -> Vec<String> {
         match self {
-            Special::One { text, .. } => vec![text.clone()],
-            Special::Set(values) => values.clone(),
-            Special::Parameter(name) => vec![format!("${name}")],
-            Special::Unknown => vec!["unknown".into()],
-            Special::Known => vec!["known".into()],
-            Special::Compare(..)
-            | Special::Between(..)
-            | Special::SinceSeen
-            | Special::ToolCalls(_) => vec![],
+            SpecialCondition::One { text, .. } => vec![text.clone()],
+            SpecialCondition::Set(values) => values.clone(),
+            SpecialCondition::Parameter(name) => vec![format!("${name}")],
+            SpecialCondition::Unknown => vec!["unknown".into()],
+            SpecialCondition::Known => vec!["known".into()],
+            SpecialCondition::Compare(..)
+            | SpecialCondition::Between(..)
+            | SpecialCondition::SinceSeen
+            | SpecialCondition::ToolCalls(_) => vec![],
         }
     }
 
     /// The one value a match names, as [`value_text`] reads it.
     pub fn text(&self) -> Option<&str> {
         match self {
-            Special::One { text, .. } => Some(text),
-            Special::Unknown => Some("unknown"),
-            Special::Parameter(name) => Some(name),
+            SpecialCondition::One { text, .. } => Some(text),
+            SpecialCondition::Unknown => Some("unknown"),
+            SpecialCondition::Parameter(name) => Some(name),
             _ => None,
         }
     }
@@ -456,27 +456,27 @@ impl Binder<'_> {
         Ok(Filter::In {
             field: field.clone(),
             query: std::sync::Arc::new(
-                self.nested_query(query, crate::bound::Nested::condition(span))?,
+                self.nested_query(query, crate::bound::NestedQueryPlace::condition(span))?,
             ),
             span,
         })
     }
 
     /// A query inside this one, standing at `at`, after its inherited unit
-    /// was bound. The question's typing types it; a query outside that
+    /// was bound. The query's typing types it; a query outside that
     /// typing (in a saved body) is bound on its own, and so are the
     /// queries inside it.
     pub fn nested_query(
         &self,
         query: &Query,
-        at: crate::bound::Nested,
-    ) -> Result<Bound, QueryError> {
+        at: crate::bound::NestedQueryPlace,
+    ) -> Result<QueryBinding, QueryError> {
         let mut query = query.clone();
         if let Source::Unit { implicit, .. } = &mut query.source {
             *implicit = false;
         }
         if let Some(typing) = self.typing.and_then(|typing| typing.at(at)) {
-            return Bound::of(query, Some(typing), self);
+            return QueryBinding::of(query, Some(typing), self);
         }
         let bound = query_language::bind::bind(&query, self.catalog)
             .map_err(|error| QueryError::language(error, self.text))?;
@@ -484,7 +484,7 @@ impl Binder<'_> {
             typing: bound.typing(),
             base: Default::default(),
         };
-        Bound::of(
+        QueryBinding::of(
             bound.query().clone(),
             Some(typing),
             &Binder {
@@ -508,7 +508,6 @@ impl Binder<'_> {
         let (body, definition) = crate::compile::source::saved_body(
             name,
             arguments,
-            self.text,
             span.start,
             self.saved,
             self.catalog,
@@ -607,7 +606,6 @@ impl Binder<'_> {
         let (body, _) = crate::compile::source::saved_body(
             name,
             arguments,
-            self.text,
             0,
             self.saved,
             self.catalog,
@@ -632,25 +630,12 @@ impl Binder<'_> {
         }
     }
 
+    /// A reference where a condition stands. A `kind:value` reference goes
+    /// through [`Self::field`], which holds every reference form.
     fn reference(&self, reference: &str, unit: Unit, span: Span) -> Result<Filter, QueryError> {
-        let kind = reference.split_once(':').map(|(kind, _)| kind);
-        if matches!(
-            kind,
-            Some("block" | "document" | "event" | "span" | "annotation" | "delivery")
-        ) || (reference.starts_with("message:") && reference.contains(".."))
-        {
-            return Ok(Filter::Rows {
-                reference: reference.into(),
-                span,
-            });
-        }
-        // Membership in a kept result is designed and has no producer yet.
+        // Membership in a saved result is designed and has no producer yet.
         if reference.starts_with("in:result:") {
             return Err(not_built("in:result: conditions"));
-        }
-        // Pages and commits are designed reference forms with no producer yet.
-        if let Some(kind @ ("page" | "file")) = kind {
-            return Err(not_built(&format!("{kind} references")));
         }
         if reference.starts_with("http") {
             let invalid = || QueryError::Invalid {
@@ -711,8 +696,7 @@ impl Binder<'_> {
             {
                 return Ok(rows(format!("tool:{text}")));
             }
-            if (lower == "message" && text.contains(".."))
-                || (lower == "event" && unit != Unit::Deliveries)
+            if (lower == "event" && unit != Unit::Deliveries)
                 || matches!(
                     lower.as_str(),
                     "block" | "document" | "span" | "annotation" | "delivery"
@@ -781,11 +765,7 @@ impl Binder<'_> {
                 span,
             });
         }
-        let Some(id) = fields::lookup(unit, &lower).or_else(|| {
-            fields::has_session(unit)
-                .then(|| fields::lookup(Unit::Sessions, &lower))
-                .flatten()
-        }) else {
+        let Some(id) = fields::lookup_with_session(unit, &lower) else {
             return Err(unknown_field(self.text, field, unit, span));
         };
         let def = id.declaration();
@@ -806,7 +786,7 @@ impl Binder<'_> {
                         message: "since:seen applies to sessions, annotations and the feed".into(),
                     });
                 }
-                Test::Special(Special::SinceSeen)
+                Test::Special(SpecialCondition::SinceSeen)
             }
             _ if id == FieldId::FeedSince => {
                 return Err(QueryError::Invalid {
@@ -829,7 +809,7 @@ impl Binder<'_> {
                     FieldId::SessionsPath | FieldId::SessionsTool | FieldId::SessionsAction
                 ) =>
             {
-                Test::Special(Special::ToolCalls(Box::new(self.field(
+                Test::Special(SpecialCondition::ToolCalls(Box::new(self.field(
                     Unit::ToolCalls,
                     def.name,
                     comparison,
@@ -837,14 +817,14 @@ impl Binder<'_> {
                 )?)))
             }
             Comparison::Match(value) => Test::Special(match value {
-                Value::Scalar { text, quoted } => Special::One { text, quoted },
-                Value::Unknown => Special::Unknown,
-                Value::Known => Special::Known,
-                Value::Parameter { name } => Special::Parameter(name),
-                set => Special::Set(alternatives(&set)),
+                Value::Scalar { text, quoted } => SpecialCondition::One { text, quoted },
+                Value::Unknown => SpecialCondition::Unknown,
+                Value::Known => SpecialCondition::Known,
+                Value::Parameter { name } => SpecialCondition::Parameter(name),
+                set => SpecialCondition::Set(alternatives(&set)),
             }),
-            Comparison::Compare(op, value) => Test::Special(Special::Compare(op, value)),
-            Comparison::Between(from, to) => Test::Special(Special::Between(from, to)),
+            Comparison::Compare(op, value) => Test::Special(SpecialCondition::Compare(op, value)),
+            Comparison::Between(from, to) => Test::Special(SpecialCondition::Between(from, to)),
         };
         Ok(Filter::Field(FieldTest {
             field: id,
@@ -981,18 +961,12 @@ impl Binder<'_> {
 /// relation; otherwise it is a computed comparison.
 fn compares_as_field(unit: Unit, name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    let numeric = fields::lookup(unit, &lower)
-        .or_else(|| {
-            fields::has_session(unit)
-                .then(|| fields::lookup(Unit::Sessions, &lower))
-                .flatten()
-        })
-        .is_some_and(|id| {
-            matches!(
-                id.declaration().kind,
-                Kind::Number | Kind::Money | Kind::Duration | Kind::Time
-            )
-        });
+    let numeric = fields::lookup_with_session(unit, &lower).is_some_and(|id| {
+        matches!(
+            id.declaration().kind,
+            Kind::Number | Kind::Money | Kind::Duration | Kind::Time
+        )
+    });
     numeric || names_time(unit, &lower)
 }
 
@@ -1006,16 +980,10 @@ fn names_time(unit: Unit, name: &str) -> bool {
     {
         return names_time(target, rest);
     }
-    fields::lookup(unit, name)
-        .or_else(|| {
-            fields::has_session(unit)
-                .then(|| fields::lookup(Unit::Sessions, name))
-                .flatten()
-        })
-        .is_some_and(|id| {
-            let def = id.declaration();
-            def.kind != Kind::Special && def.column_kind() == crate::ColKind::Time
-        })
+    fields::lookup_with_session(unit, name).is_some_and(|id| {
+        let def = id.declaration();
+        def.kind != Kind::Special && def.column_kind() == crate::ColKind::Time
+    })
 }
 
 fn search_word(text: &str, mode: TextMode) -> Result<String, QueryError> {
@@ -1054,7 +1022,7 @@ pub fn bind_unit(name: &str) -> Result<Unit, QueryError> {
         .ok_or_else(|| not_built(&format!("unit {name}")))
 }
 
-fn not_built(what: &str) -> QueryError {
+pub(crate) fn not_built(what: &str) -> QueryError {
     QueryError::NotBuilt {
         what: what.to_owned(),
     }

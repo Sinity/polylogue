@@ -44,7 +44,7 @@ fn an_event_kind_can_be_read_in_reverse_time_without_other_events() {
 fn unreadable_event_coordinates_are_stored_value_failures() {
     for (change, column, reason) in [
         (
-            "UPDATE event SET source_end=-1",
+            "UPDATE event SET source_start=0,source_length=-1",
             5,
             Some("negative event source coordinate"),
         ),
@@ -64,17 +64,24 @@ fn unreadable_event_coordinates_are_stored_value_failures() {
             .unwrap();
         fixture.event(session, "marker", None).unwrap();
         // The event's byte range, and the archive extent its commit is read from.
-        rusqlite::Connection::open(fixture.archive.archive_db())
-            .unwrap()
+        let inputs = rusqlite::Connection::open_in_memory().unwrap();
+        crate::source::attach_writable(
+            &inputs,
+            &fixture.archive.paths,
+            crate::source::ArchiveSchema::Inputs,
+        )
+        .unwrap();
+        inputs
             .execute_batch(
                 "PRAGMA foreign_keys=OFF;
-                 INSERT INTO input VALUES('fixture','fixture');
-                 INSERT INTO revision(input,number,produced,chain,length,commit_seq) VALUES('fixture',1,'first',1,1,1);
-                 INSERT INTO extent(input,chain,offset,length,blob,blob_offset,commit_seq) VALUES('fixture',1,0,1,x'00',0,1);",
+                 INSERT INTO inputs.input VALUES('fixture','fixture');
+                 INSERT INTO inputs.revision(input,number,kind,chain,length,commit_number) VALUES('fixture',1,'first',1,1,1);
+                 INSERT INTO inputs.extent(input,chain,chain_offset,length,blob,blob_offset,commit_number) VALUES('fixture',1,0,1,x'00',0,1);",
             )
             .unwrap();
-        let conn = crate::archive::open_write(&fixture.archive.index_db(), 1).unwrap();
-        conn.execute("UPDATE event SET source_end=1", []).unwrap();
+        let conn = crate::archive::open_write(&fixture.archive.paths.index_db(), 1).unwrap();
+        conn.execute("UPDATE event SET source_start=0,source_length=1", [])
+            .unwrap();
         let pool = ReadPool::open(&fixture.archive).unwrap();
         {
             let reader = pool.reader().unwrap();

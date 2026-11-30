@@ -1,35 +1,69 @@
 //! The archive directory, its single-writer lock and connection settings.
 
-pub mod build_progress;
-pub(crate) mod generation;
 pub mod index_build;
-mod metadata;
+pub(crate) mod index_instance;
+pub(crate) mod metadata;
 pub mod writer;
 pub use metadata::Mode;
+pub use writer::Position;
 
 use crate::ConnExt as _;
 use crate::OptionExt as _;
 use crate::{Result, StoreError, schema};
-use rusqlite::{Connection, OpenFlags, Transaction};
+use rusqlite::{Connection, OpenFlags, OptionalExtension as _, Transaction};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-/// Increments the database's write counter; one value per transaction.
+/// Raises the index's commit number (`main.meta.commit_number`); one value
+/// per transaction.
 pub(crate) fn bump_counter(tx: &Transaction<'_>) -> Result<i64> {
-    let next: i64 = crate::write_counter(tx)?
+    raise_commit_number(tx, "main").map(|next| next as i64)
+}
+
+/// Raises the commit number of the archive file attached as `schema`; one
+/// value per committed transaction of its writer. Every row the
+/// transaction writes carries it in its `commit_number` column.
+pub(crate) fn bump_file_counter(
+    tx: &Transaction<'_>,
+    schema: crate::source::ArchiveSchema,
+) -> Result<u64> {
+    raise_commit_number(tx, schema.name())
+}
+
+fn raise_commit_number(tx: &Transaction<'_>, schema: &str) -> Result<u64> {
+    let current: Option<String> = tx
+        .query_row(
+            &format!("SELECT value FROM {schema}.meta WHERE key='commit_number'"),
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let current: u64 = match current {
+        Some(value) => value.parse().map_err(|_| {
+            StoreError::stored_data(format!("{schema}.meta commit_number is not a number"))
+        })?,
+        None => 0,
+    };
+    let next = current
         .checked_add(1)
-        .or_internal("write counter exhausted")?;
-    crate::meta_set(tx, "write_counter", next.to_string())?;
+        .or_internal("commit number exhausted")?;
+    tx.execute(
+        &format!(
+            "INSERT INTO {schema}.meta(key,value) VALUES ('commit_number',?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+        ),
+        [next.to_string()],
+    )?;
     Ok(next)
 }
 
-/// One process allowance, split between the index pipeline's resident caches
-/// and its work. The allowance is the memory available when the process
-/// starts, capped by its cgroup and ancestors. The budget is three quarters
-/// of it, leaving room for the
-/// program, the allocator's slack and the kernel. Nothing is capped at a
-/// fixed size: a machine with more memory gives every share more.
+/// One process allowance, split between the index writer's and readers'
+/// caches and the work in flight. The allowance is the memory available when
+/// the process starts, capped by its cgroup and ancestors. The budget is three
+/// quarters of it, leaving room for the program, the allocator's slack and
+/// the kernel. Nothing is capped at a fixed size: a machine with more memory
+/// gives every share more.
 #[derive(Debug, Clone, Copy)]
 pub struct MemoryBudget {
     total: u64,
@@ -40,8 +74,8 @@ impl Default for MemoryBudget {
     }
 }
 
-/// A parse worker's own memory, at least: the cache of its working index
-/// and its sort buffer, from the third of the budget workers share.
+/// A parse worker's own memory, at least, from the third of the budget the
+/// workers share.
 const WORKER_MEMORY: u64 = 128 << 20;
 
 impl MemoryBudget {
@@ -53,73 +87,29 @@ impl MemoryBudget {
     pub fn total(self) -> u64 {
         self.total
     }
+    /// The index writer's page cache: a quarter, so the pages of the indexes
+    /// keyed at random (message and text IDs) stay resident while the index
+    /// grows (layout/WRITE-PATH.md 2.8).
     pub fn writer_cache_mib(self) -> i64 {
-        ((self.total / 8) >> 20).max(1) as i64
+        ((self.total / 4) >> 20).max(1) as i64
     }
-    /// The build file's cache while the workers prepare: the writer then
-    /// only applies what upkeep writes meanwhile. Each later step of the
-    /// writer's build sets it to what that step leaves ([`Self::build_cache_beside`]).
-    pub fn build_cache_mib(self) -> i64 {
-        ((self.total / 8) >> 20).max(1) as i64
-    }
-    /// The build file's cache beside `held` bytes the process holds or will
-    /// hold outside it in the writer's build step (what is resident beside
-    /// the cache, and the step's run readers, sort buffers and composition
-    /// read-ahead): the budget less that and a reserve for the work itself,
-    /// at most a quarter of the budget. Composing a session holds its rows'
-    /// item entries, values and the like in proportion to the session, which
-    /// no share bounds, so the cache leaves it that room.
-    pub fn build_cache_beside(self, held: u64) -> i64 {
-        let others = held.saturating_add(self.total / 8);
-        (self.total.saturating_sub(others).min(self.total / 4) >> 20).max(32) as i64
-    }
+    /// The page cache of each archive file's writer.
     pub fn archive_cache_mib(self) -> i64 {
         ((self.total / 32) >> 20).max(1) as i64
-    }
-    /// What the merge of a build's runs may read them with: the share the
-    /// workers' prepared readings held, free once they are done.
-    pub(crate) fn run_merge_memory(self) -> usize {
-        (self.total / 3) as usize
-    }
-    /// What each smaller merge or sort beside it takes.
-    pub(crate) fn side_merge_memory(self) -> usize {
-        (self.total / 16) as usize
-    }
-    /// What a build's composition holds besides the build file's cache: the
-    /// stream decoded ahead of the composers, the composers' own indexes and
-    /// the rows they composed that wait for the writer.
-    pub(crate) fn composition_memory(self) -> usize {
-        (self.total / 8) as usize
-    }
-    /// What a build's full-text fill holds of texts read ahead of its
-    /// files' threads.
-    pub(crate) fn search_fill_memory(self) -> usize {
-        (self.total / 16) as usize
     }
     pub fn search_cache_mib(self) -> i64 {
         ((self.total / 64) >> 20).max(1) as i64
     }
+    /// The read pool's caches together, and the parsed work in flight: each
+    /// a sixteenth.
     pub fn readers(self) -> u64 {
         self.total / 16
     }
     pub fn in_flight(self) -> u64 {
         self.total / 16
     }
-    /// The parse workers' prepared readings in flight, at most: a worker
-    /// waits before it starts a chain until the chain's share fits.
-    pub fn prepared_in_flight(self) -> u64 {
-        self.total / 3
-    }
-    /// Each of `workers` build workers' own memory: its sort buffer and the
-    /// cache of its working index, together a third of the budget.
-    pub fn build_worker_memory(self, workers: usize) -> usize {
-        (self.total / 3 / workers.max(1) as u64) as usize
-    }
-    /// Parse workers: one per core the process may use, as long as each
-    /// has at least [`WORKER_MEMORY`] of its own ([`Self::build_worker_memory`]).
-    /// The count does not trade against the caches: memory a worker's
-    /// prepared readings need is admitted per chain
-    /// ([`Self::prepared_in_flight`]).
+    /// Parse workers: one per core the process may use, as long as each has
+    /// at least [`WORKER_MEMORY`] of a third of the budget.
     pub fn worker_count(self, cores: usize, requested: usize) -> usize {
         cores
             .min(requested)
@@ -130,22 +120,23 @@ impl MemoryBudget {
 
 /// An opened archive directory (`$XDG_DATA_HOME/polylogue`). A directory
 /// Polylogue creates has copy-on-write turned off on btrfs; an existing one
-/// keeps its own setting. Polylogue checks its own data with BLAKE3 for blobs. SQLite's checksum VFS is not wired in yet: it
-/// needs the `cksumvfs` extension, which the bundled build does not ship.
+/// keeps its own setting. Blobs are checked with BLAKE3.
 #[derive(Debug, Clone)]
 pub struct Archive {
     memory: MemoryBudget,
     pub root: PathBuf,
+    /// Every path under the archive home ([`crate::paths`]).
+    pub paths: crate::paths::HomePaths,
     pub(crate) read_scope: std::sync::Arc<crate::read::scope::ReadScopeState>,
     /// The stop request of the process using this archive. Every reader the
     /// store hands out, the writer's long work and the engine's loop observe
     /// it; clones share it.
     stop: crate::cancellation::Cancellation,
-    /// The index files' state and a rebuild's progress, shared by every
-    /// value for this root ([`index_build`]).
+    /// The index's state, shared by every value for this root
+    /// ([`index_build`]).
     pub(crate) index_build: std::sync::Arc<index_build::State>,
     /// The summary worker readers of this root ask, shared like `index_build`.
-    pub(crate) summaries: std::sync::Arc<crate::summary::ask::Asking>,
+    pub(crate) summaries: std::sync::Arc<crate::summary::ask::SummaryWorkerHandle>,
 }
 
 /// Held by the daemon for as long as it runs. Only the holder writes.
@@ -162,6 +153,11 @@ impl Drop for ArchiveLock {
 }
 
 impl Archive {
+    /// Every path under the archive home.
+    pub fn paths(&self) -> &crate::paths::HomePaths {
+        &self.paths
+    }
+
     pub fn memory_budget(&self) -> MemoryBudget {
         self.memory
     }
@@ -199,50 +195,27 @@ impl Archive {
         self.read_scope.token()
     }
 
-    /// Start a new index generation in synthetic transport tests.
+    /// Start a new index instance in synthetic transport tests.
     /// This changes cursor identity only.
     #[cfg(any(test, feature = "fixture"))]
-    pub fn advance_generation_for_test(&self) -> Result<()> {
+    pub fn advance_index_instance_for_test(&self) -> Result<()> {
         let mut index = open_write(&self.index_db(), cache::SETUP)?;
         index.pragma_update(None, "synchronous", 2)?;
         self.read_scope.begin_reset()?;
         let tx = index.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        generation::rotate(&tx)?;
+        index_instance::rotate(&tx)?;
         tx.commit()?;
         self.read_scope.finish_reset();
         Ok(())
     }
 
-    /// Where the archive's record is kept: inputs, revisions, extents,
-    /// observations, blobs and authored records.
-    pub fn archive_db(&self) -> PathBuf {
-        self.root.join("archive.db")
-    }
-
-    /// Resolve content hashes in Polylogue's committed catalog and read the
-    /// immutable segment extents with the shared reader.
+    /// Resolve content hashes in the committed catalog (`inputs.blob`) and
+    /// read the immutable segment extents with the shared reader.
     pub fn blobs(&self) -> Result<crate::blobs::Blobs> {
-        self.blob_reader()
-    }
-
-    pub fn blob_reader(&self) -> Result<crate::blobs::Blobs> {
         Ok(crate::blobs::Blobs::new(
-            self.root.clone(),
-            self.archive_db(),
+            self.paths.archive_dir(),
+            self.paths.inputs_db(),
         ))
-    }
-
-    pub fn embeddings_db(&self) -> PathBuf {
-        self.root.join("embeddings.db")
-    }
-
-    pub fn blobs_dir(&self) -> PathBuf {
-        self.root.join("segments")
-    }
-
-    /// The daemon's socket. Clients find the daemon of an archive here.
-    pub fn socket(&self) -> PathBuf {
-        self.root.join("daemon.sock")
     }
 
     /// The archive at `root` without opening it, for clients and readers.
@@ -250,6 +223,7 @@ impl Archive {
         Self {
             memory: MemoryBudget::default(),
             root: root.to_path_buf(),
+            paths: crate::paths::HomePaths::of(root),
             read_scope: crate::read::scope::state(root),
             stop: crate::cancellation::Cancellation::stop_request(),
             index_build: index_build::state(root),
@@ -261,7 +235,7 @@ impl Archive {
     /// the lock before it opens the archive and binds its socket, so a held
     /// lock with no socket answering means a daemon is still starting.
     pub fn lock_held(&self) -> bool {
-        let Ok(file) = OpenOptions::new().read(true).open(self.root.join("lock")) else {
+        let Ok(file) = OpenOptions::new().read(true).open(self.paths.lock()) else {
             return false;
         };
         match file.try_lock_shared() {
@@ -271,76 +245,85 @@ impl Archive {
         }
     }
 
-    /// Creates the directory with copy-on-write off and the three databases
-    /// at their current versions, or opens an existing one. Takes the writer
-    /// lock; a second daemon on the same archive is refused.
+    /// Creates the directory with copy-on-write off and the databases at
+    /// their current versions, or opens an existing one. Takes the writer
+    /// lock; a second daemon on the same archive is refused. Without a usable
+    /// index, the installed index starts empty and catch-up fills it.
     pub fn open_or_create(root: &Path) -> Result<(Self, ArchiveLock)> {
-        Self::open_configured(Self::at(root), false, |_| {})
-    }
-
-    /// Opens the archive for the daemon. Without a usable index, the
-    /// installed index starts empty and catches up through ordinary writes.
-    pub fn open_for_serving(root: &Path) -> Result<(Self, ArchiveLock)> {
         Self::open_for_serving_with_progress(root, |_| {})
     }
 
-    /// Opens the serving archive, reporting each step before it starts.
+    /// [`Self::open_or_create`], reporting each step before it starts.
     pub fn open_for_serving_with_progress(
         root: &Path,
-        step: impl FnMut(&'static str),
-    ) -> Result<(Self, ArchiveLock)> {
-        Self::open_configured(Self::at(root), true, step)
-    }
-
-    fn open_configured(
-        archive: Self,
-        serving: bool,
         mut step: impl FnMut(&'static str),
     ) -> Result<(Self, ArchiveLock)> {
+        let archive = Self::at(root);
         step("locking the archive");
-        metadata::check(&archive)?;
+        metadata::check_layout(&archive.paths)?;
         let lock = archive.lock()?;
-        metadata::check(&archive)?;
-        metadata::create(&archive)?;
-        fs::create_dir_all(archive.blobs_dir())?;
-        step("opening the archive register");
-        let source = if serving {
-            let source = open_runtime_writer(&archive.archive_db(), cache::SETUP)?;
-            // Schema setup commits outside the runtime's synced write path.
-            source.pragma_update(None, "synchronous", "full")?;
-            source
-        } else {
-            open_write(&archive.archive_db(), cache::SETUP)?
-        };
-        step("checking the archive register schema");
-        let schema_lock = crate::write_lock::hold(&source)?;
-        schema::ensure_archive(&source)?;
-        drop(schema_lock);
-        archive.finish_open(serving, &mut step)?;
-        step("closing the archive setup connection");
-        drop(source);
+        metadata::check_layout(&archive.paths)?;
+        step("clearing scratch");
+        clear_directory(&archive.paths.scratch_dir())?;
+        fs::create_dir_all(archive.paths.staging_dir())?;
+        let mut json = metadata::open(&archive.paths)?;
+        // Stored bytes without their record: `inputs.db` was lost or left out
+        // of a restore. A new record would treat them as an uncommitted tail
+        // and cut them.
+        if !archive.paths.inputs_db().try_exists()?
+            && fs::read_dir(archive.paths.segments_dir())
+                .is_ok_and(|mut entries| entries.next().is_some())
+        {
+            return Err(polylogue_model::Reason::ArchiveRecordMissing {
+                archive: archive.root.display().to_string(),
+            }
+            .into());
+        }
+        fs::create_dir_all(archive.paths.segments_dir())?;
+        let mut changed = false;
+        for file in schema::ARCHIVE_FILES {
+            step("opening and checking an archive file");
+            let recorded = json.formats.get(file.schema);
+            // A file archive.json records was lost; making it again empty
+            // would hide the loss.
+            if recorded != 0 && !file.schema.path(&archive.paths).try_exists()? {
+                return Err(StoreError::stored_data(format!(
+                    "archive.json names {}.db at format {recorded}, but the file is missing; \
+                     put archive/ back from the backup it was taken with",
+                    file.schema.name()
+                )));
+            }
+            let conn = Connection::open_in_memory()?;
+            // Closing the check must not copy a serving archive's committed
+            // log into its file; the writers checkpoint between turns.
+            conn.set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            )?;
+            crate::source::attach_unopened(&conn, &archive.paths, file.schema)?;
+            let format = schema::archive_file::open(
+                &conn,
+                file,
+                (recorded != 0).then_some(recorded),
+                &json.archive_id,
+            )?;
+            if format != recorded {
+                json.formats.set(file.schema, format);
+                changed = true;
+            }
+        }
+        if changed {
+            metadata::write(&archive.paths, &json)?;
+        }
+        index_build::prepare(&archive, &mut step)?;
+        step("collecting unused search files");
+        crate::search::files::sweep(&archive.root)?;
         Ok((archive, lock))
     }
 
     /// The archive's recorded mode, read without opening or creating a database.
     pub fn recorded_mode(root: &Path) -> Result<Option<Mode>> {
-        metadata::read(root)
-    }
-
-    /// Broken deployment settings pause capture and writes while the recorded
-    /// archive remains readable. They never choose another storage mode: an
-    /// archive recorded as primary is refused, as every open refuses it.
-    pub fn open_blocked(root: &Path) -> Result<(Self, ArchiveLock)> {
-        let archive = match Self::recorded_mode(root)? {
-            Some(_) => Self::at(root),
-            None => {
-                return Err(polylogue_model::Reason::ArchiveModeMissing {
-                    archive: root.display().to_string(),
-                }
-                .into());
-            }
-        };
-        Self::open_configured(archive, false, |_| {})
+        Ok(metadata::read(&crate::paths::HomePaths::of(root))?.map(|json| json.mode))
     }
 
     fn lock(&self) -> Result<ArchiveLock> {
@@ -354,11 +337,11 @@ impl Archive {
             .create(true)
             .truncate(false)
             .write(true)
-            .open(root.join("lock"))?;
+            .open(self.paths.lock())?;
         match file.try_lock() {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => {
-                let holder = fs::read_to_string(root.join("lock"))
+                let holder = fs::read_to_string(self.paths.lock())
                     .ok()
                     .and_then(|text| text.trim().parse().ok());
                 return Err(StoreError::Locked {
@@ -379,41 +362,20 @@ impl Archive {
 
     /// Private prepared output, cleared after the archive lock is taken on open.
     pub fn staging_dir(&self) -> PathBuf {
-        self.root.join("staging")
-    }
-
-    fn finish_open(
-        &self,
-        install_for_catch_up: bool,
-        mut step: impl FnMut(&'static str),
-    ) -> Result<()> {
-        step("clearing archive staging");
-        fs::create_dir_all(self.staging_dir())?;
-        clear_directory(&self.staging_dir())?;
-        step("opening and checking the embeddings database");
-        let e = open_write(&self.embeddings_db(), cache::SETUP)?;
-        schema::ensure_embeddings(&e)?;
-        drop(e);
-        index_build::prepare(self, install_for_catch_up, &mut step)?;
-        step("collecting unused search files");
-        crate::search::files::sweep(&self.root)
+        self.paths.staging_dir()
     }
 
     /// Creates the index schema in an empty file or opens the one there.
-    /// `building`: the file is a build, which leaves out the
-    /// indexes it builds when it ends.
-    pub(crate) fn ensure_index(&self, index: &Connection, building: bool) -> Result<()> {
-        let fresh = schema::version(index)? == 0;
+    pub(crate) fn ensure_index(&self, index: &Connection) -> Result<()> {
+        let fresh = !index.exists(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='meta')",
+            [],
+        )?;
         if fresh {
             self.read_scope.begin_reset()?;
         }
-        let archive = open_read(&self.archive_db())?;
-        let _write = crate::write_lock::hold(&archive)?;
-        if building {
-            schema::ensure_build_index(index)?;
-        } else {
-            schema::ensure_index(index)?;
-        }
+        let _write = crate::write_lock::hold(&self.paths)?;
+        schema::ensure_index(index)?;
         if fresh {
             self.read_scope.finish_reset();
         }
@@ -421,9 +383,9 @@ impl Archive {
     }
 }
 
-/// Deletes every entry in `dir`. Blob files are written there before they
-/// are moved under their content names; only the lock holder writes there,
-/// so when the archive opens anything in it is left from a stop.
+/// Deletes every entry in `dir` (`scratch/`): prepared encodings and the
+/// empty index being made. Only the lock holder writes there, so when the
+/// archive opens anything in it is left from a stop.
 fn clear_directory(dir: &Path) -> Result<()> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -535,6 +497,44 @@ pub(crate) fn restart_full_log(
     Ok(busy? == 0)
 }
 
+/// How long an archive writer waits with nothing to do before it truncates
+/// its write-ahead log (docs/operations.md, idle and steady-state work).
+pub(crate) const IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A writer thread's wait for its next message: once it has been idle for
+/// [`IDLE_AFTER`], its idle work runs once, and the wait then has no bound
+/// until a message comes.
+#[derive(Default)]
+pub(crate) struct Idle {
+    done: bool,
+}
+
+impl Idle {
+    /// The next message, or `None` when every sender is gone.
+    pub(crate) fn receive<T>(
+        &mut self,
+        rx: &std::sync::mpsc::Receiver<T>,
+        mut idle: impl FnMut(),
+    ) -> Option<T> {
+        use std::sync::mpsc::RecvTimeoutError;
+        loop {
+            if self.done {
+                let message = rx.recv().ok();
+                self.done = false;
+                return message;
+            }
+            match rx.recv_timeout(IDLE_AFTER) {
+                Ok(message) => return Some(message),
+                Err(RecvTimeoutError::Timeout) => {
+                    idle();
+                    self.done = true;
+                }
+                Err(RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    }
+}
+
 /// Prepared statements a write connection keeps.
 const WRITER_STATEMENTS: usize = 512;
 
@@ -582,14 +582,42 @@ pub(crate) fn open_runtime_writer(path: &Path, cache_mib: i64) -> Result<Connect
     Ok(conn)
 }
 
-/// The writer's `archive.db` connection; its temporary tables spill to disk.
-/// Its commits do not sync: every one goes through
-/// [`crate::write_lock::commit`], which syncs the log after the commit is
-/// visible, outside the readers' lock.
-pub(crate) fn open_archive_writer(archive: &Archive) -> Result<Connection> {
-    let conn = open_runtime_writer(
-        &archive.archive_db(),
-        archive.memory_budget().archive_cache_mib(),
+/// The connection of one archive file's writer: `main` in memory with the
+/// file attached writable under its schema name, so every statement names
+/// its tables as `<schema>.<table>`. Its temporary tables spill to disk. Its
+/// commits do not sync: every one goes through [`crate::write_lock::commit`],
+/// which syncs the file's log after the commit is visible, outside the
+/// readers' lock.
+pub(crate) fn open_archive_writer(
+    archive: &Archive,
+    schema: crate::source::ArchiveSchema,
+) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        ":memory:",
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    crate::source::attach_writable(&conn, &archive.paths, schema)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.pragma_update(Some(schema.name()), "synchronous", "normal")?;
+    conn.pragma_update(Some(schema.name()), "journal_size_limit", WAL_FILE_LIMIT)?;
+    conn.pragma_update(
+        Some(schema.name()),
+        "wal_autocheckpoint",
+        WAL_AUTOCHECKPOINT,
+    )?;
+    conn.pragma_update(
+        Some(schema.name()),
+        "cache_size",
+        -(archive.memory_budget().archive_cache_mib() * 1024),
+    )?;
+    conn.set_prepared_statement_cache_capacity(WRITER_STATEMENTS);
+    conn.pragma_update(None, "mmap_size", 0)?;
+    crate::sql_functions::register(&conn)?;
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
     )?;
     conn.pragma_update(None, "temp_store", "file")?;
     conn.pragma_update(Some("temp"), "cache_size", -1024)?;
@@ -599,20 +627,15 @@ pub(crate) fn open_archive_writer(archive: &Archive) -> Result<Connection> {
 
 /// A read-only connection.
 pub fn open_read(path: &Path) -> Result<Connection> {
-    open_read_connection(path, false)
+    open_read_connection(path)
 }
 
-/// Private build readers may perform SQLite's journal recovery. Application
-/// writes remain disabled by their caller; preserved databases use open_read.
-fn open_read_connection(path: &Path, recover: bool) -> Result<Connection> {
-    let access = if recover {
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-    } else {
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-    };
+fn open_read_connection(path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(
         path,
-        access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI,
     )?;
     conn.set_db_config(
         rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
@@ -623,18 +646,14 @@ fn open_read_connection(path: &Path, recover: bool) -> Result<Connection> {
     if let Some(limit) = crate::read::limit::ReadLimit::current() {
         limit.install(&conn)?;
     }
-    // One-off readers use the setup allocation; pools override both databases
-    // from their aggregate budget after attaching archive.db.
+    // One-off readers use the setup allocation; pools override every
+    // database from their aggregate budget after attaching the archive files.
     conn.pragma_update(None, "cache_size", -(cache::SETUP * 1024))?;
     conn.pragma_update(None, "mmap_size", 0)?;
     conn.pragma_update(None, "temp_store", "file")?;
     conn.pragma_update(Some("temp"), "cache_size", -1024)?;
     crate::sql_functions::register(&conn)?;
-    // Private readers plan and compose from the build database. Its search
-    // files belong to the fill threads and can be replaced during recovery.
-    if !recover {
-        crate::search::files::attach(&conn)?;
-    }
+    crate::search::files::attach(&conn)?;
     Ok(conn)
 }
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::brief::Ask;
+use crate::brief::BriefRequest;
 use crate::test_daemon;
 use polylogue_engine::Config;
 use polylogue_model::user::UserWrite;
@@ -15,8 +15,7 @@ fn each_runtime_joins_its_storage_watcher() {
     config.reads_sources = false;
     let mut ended = Vec::new();
     for _ in 0..3 {
-        let mut runtime =
-            test_daemon::start_runtime(&root, config.clone(), ArchiveMode::Standalone).unwrap();
+        let mut runtime = test_daemon::start_runtime(&root, config.clone()).unwrap();
         let events = runtime.worker_events();
         runtime.shutdown().unwrap();
         assert_eq!(runtime.worker_events.sender_count(), 1);
@@ -156,7 +155,7 @@ fn reading_alternates_setting_is_the_default_and_is_bound_in_the_cursor() {
         let reader = w.daemon.reads.reader().unwrap();
         let seal = CursorSeal {
             key: reader.cursor_key().unwrap(),
-            index_instance: reader.change_position().unwrap().index_instance,
+            index_instance: reader.read_position().unwrap().index_instance,
         };
         PageCursor::open(
             call.arguments["steps"][0]["cursor"].as_str().unwrap(),
@@ -220,7 +219,7 @@ fn several_setting_alternates_survive_next_and_previous_when_the_setting_changes
         let reader = w.daemon.reads.reader().unwrap();
         let seal = CursorSeal {
             key: reader.cursor_key().unwrap(),
-            index_instance: reader.change_position().unwrap().index_instance,
+            index_instance: reader.read_position().unwrap().index_instance,
         };
         PageCursor::open(
             request.arguments["steps"][0]["cursor"].as_str().unwrap(),
@@ -265,8 +264,7 @@ fn config(home: &std::path::Path) -> Config {
 fn runtime_shutdown_wakes_signals_releases_lock_and_refuses_old_handles() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("archive");
-    let mut runtime =
-        test_daemon::start_runtime(&root, config(dir.path()), ArchiveMode::Standalone).unwrap();
+    let mut runtime = test_daemon::start_runtime(&root, config(dir.path())).unwrap();
     let daemon = Arc::clone(&runtime.daemon);
     assert!(daemon.archive.lock_held());
     let (done, stopped) = sync_channel(1);
@@ -291,11 +289,10 @@ fn startup_failure_after_workers_start_releases_the_runtime_and_lock() {
     let root = dir.path().join("archive");
     let weak;
     {
-        let runtime =
-            test_daemon::start_runtime(&root, config(dir.path()), ArchiveMode::Standalone).unwrap();
+        let runtime = test_daemon::start_runtime(&root, config(dir.path())).unwrap();
         weak = Arc::downgrade(&runtime.daemon);
         // A directory cannot be replaced by the Unix socket binder.
-        std::fs::create_dir(runtime.daemon.archive.socket()).unwrap();
+        std::fs::create_dir_all(runtime.daemon.address().socket).unwrap();
         let Err(error) = crate::daemon::server::Server::start(Arc::clone(&runtime.daemon)) else {
             panic!("the server replaced a directory with its listening socket");
         };
@@ -332,8 +329,7 @@ fn repeated_test_daemon_drops_release_every_shared_daemon_reference() {
 fn an_old_daemon_handle_does_not_prevent_empty_archive_restart() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("archive");
-    let mut runtime =
-        test_daemon::start_runtime(&root, config(dir.path()), ArchiveMode::Standalone).unwrap();
+    let mut runtime = test_daemon::start_runtime(&root, config(dir.path())).unwrap();
     let old = Arc::clone(&runtime.daemon);
     let check_empty_status = |daemon: &Daemon| {
         let mut request =
@@ -346,8 +342,7 @@ fn an_old_daemon_handle_does_not_prevent_empty_archive_restart() {
     check_empty_status(&old);
     runtime.shutdown().unwrap();
     assert!(matches!(old.reads.reader(), Err(StoreError::Stopped)));
-    let mut next =
-        test_daemon::start_runtime(&root, config(dir.path()), ArchiveMode::Standalone).unwrap();
+    let mut next = test_daemon::start_runtime(&root, config(dir.path())).unwrap();
     check_empty_status(&next.daemon);
     next.shutdown().unwrap();
     assert!(
@@ -355,32 +350,11 @@ fn an_old_daemon_handle_does_not_prevent_empty_archive_restart() {
     );
 }
 
-#[cfg(feature = "sinex")]
-#[test]
-fn standalone_start_does_not_read_the_sinex_configuration() {
-    let dir = tempfile::tempdir().unwrap();
-    let configuration = dir.path().join(".config/polylogue");
-    std::fs::create_dir_all(&configuration).unwrap();
-    std::fs::write(configuration.join("sinex.toml"), "invalid deployment bytes").unwrap();
-    let mut runtime = test_daemon::start_runtime(
-        &dir.path().join("archive"),
-        config(dir.path()),
-        ArchiveMode::Standalone,
-    )
-    .unwrap();
-    assert!(runtime.daemon.archive.archive_db().ends_with("archive.db"));
-    runtime.shutdown().unwrap();
-}
-
 #[test]
 fn stopping_releases_requests_waiting_for_a_full_pool_before_workers_or_running_readers_finish() {
     let dir = tempfile::tempdir().unwrap();
-    let mut runtime = test_daemon::start_runtime(
-        &dir.path().join("archive"),
-        config(dir.path()),
-        ArchiveMode::Standalone,
-    )
-    .unwrap();
+    let mut runtime =
+        test_daemon::start_runtime(&dir.path().join("archive"), config(dir.path())).unwrap();
     let daemon = Arc::clone(&runtime.daemon);
     let reader = daemon.reads.reader().unwrap();
     assert_eq!(reader.query("SELECT 42 AS n", &[]).unwrap()[0]["n"], 42);
@@ -397,7 +371,7 @@ fn stopping_releases_requests_waiting_for_a_full_pool_before_workers_or_running_
                 polylogue_store::read::limit::ReadLimit::without_deadline(Default::default());
             let reader = daemon
                 .reads
-                .checkout(polylogue_store::Lane::Interactive, &limit)
+                .checkout(polylogue_store::ConnectionClass::Interactive, &limit)
                 .unwrap();
             assert_eq!(reader.query("SELECT 42 AS n", &[]).unwrap()[0]["n"], 42);
             held.send(()).unwrap();
@@ -463,7 +437,7 @@ fn invalid_reader_resource_configuration_refuses_startup_and_releases_the_lock()
         let mut config = config(dir.path());
         config.workers = workers;
         config.reader_memory_bytes = memory;
-        let Err(error) = test_daemon::start_runtime(&root, config, ArchiveMode::Standalone) else {
+        let Err(error) = test_daemon::start_runtime(&root, config) else {
             panic!("{workers} workers with {memory} bytes started");
         };
         assert!(error.to_string().contains(refusal), "{error}");
@@ -491,14 +465,13 @@ fn read_and_query_share_stored_titles() {
             fresh: false,
             format: Default::default(),
         };
-        let mut socket =
-            std::os::unix::net::UnixStream::connect(w.daemon.archive.socket()).unwrap();
+        let mut socket = crate::socket::connect(&w.daemon.address().socket).unwrap();
         socket
             .set_read_timeout(Some(std::time::Duration::from_secs(30)))
             .unwrap();
         serde_json::to_writer(
             &mut socket,
-            &crate::protocol::wire::Outgoing {
+            &crate::protocol::wire::OutgoingRequest {
                 request: &envelope,
                 caller: Default::default(),
                 parent_deadline_ms: None,
@@ -556,7 +529,6 @@ fn read_and_query_share_stored_titles() {
     assert_eq!(std::fs::read(source).unwrap(), original);
 }
 
-#[cfg(feature = "sinex")]
 mod mode;
 
 mod read_pages;
@@ -595,14 +567,18 @@ fn an_invalidated_read_phase_does_not_enter_the_authored_writer() {
     let limit = polylogue_store::read::limit::ReadLimit::without_deadline(Default::default());
     let response = limit.scope(|| {
         drop(daemon.daemon.reads.reader().unwrap());
-        daemon.daemon.archive.advance_generation_for_test().unwrap();
+        daemon
+            .daemon
+            .archive
+            .advance_index_instance_for_test()
+            .unwrap();
         write(
             &daemon.daemon,
             &invocation,
             "stale-read-write".into(),
             UserWrite::SetSetting {
-                key: "browser.actions".into(),
-                value: "on".into(),
+                key: "drive.client_id".into(),
+                value: "synthetic-client".into(),
                 machine: None,
             },
         )
@@ -613,13 +589,10 @@ fn an_invalidated_read_phase_does_not_enter_the_authored_writer() {
     );
     let reader = daemon.daemon.reads.reader().unwrap();
     let current = reader
-        .setting_current("browser.actions", &invocation.machine)
+        .setting_current("drive.client_id", &invocation.machine)
         .unwrap();
     assert!(current.authored.is_none());
-    assert_eq!(
-        current.value,
-        Some(polylogue_model::settings::Value::Boolean(false))
-    );
+    assert_eq!(current.value, None);
 }
 
 #[test]
@@ -634,15 +607,19 @@ fn read_derived_write_keeps_its_selected_scope_after_reader_release() {
     let reader = daemon.daemon.reads.reader().unwrap();
     let selected_scope = reader.scope_token();
     drop(reader);
-    daemon.daemon.archive.advance_generation_for_test().unwrap();
+    daemon
+        .daemon
+        .archive
+        .advance_index_instance_for_test()
+        .unwrap();
     // No active ReadLimit: the queued read scope token decides here.
     let response = write_from_read(
         &daemon.daemon,
         &invocation,
         "old-generation-write".into(),
         UserWrite::SetSetting {
-            key: "browser.actions".into(),
-            value: "on".into(),
+            key: "drive.client_id".into(),
+            value: "synthetic-client".into(),
             machine: None,
         },
         selected_scope,
@@ -659,7 +636,7 @@ fn read_derived_write_keeps_its_selected_scope_after_reader_release() {
             .is_none()
     );
     let current = reader
-        .setting_current("browser.actions", &invocation.machine)
+        .setting_current("drive.client_id", &invocation.machine)
         .unwrap();
     assert!(current.authored.is_none());
     let selected_scope = reader.scope_token();
@@ -669,8 +646,8 @@ fn read_derived_write_keeps_its_selected_scope_after_reader_release() {
         &invocation,
         "current-generation-write".into(),
         UserWrite::SetSetting {
-            key: "browser.actions".into(),
-            value: "on".into(),
+            key: "drive.client_id".into(),
+            value: "synthetic-client".into(),
             machine: None,
         },
         selected_scope,

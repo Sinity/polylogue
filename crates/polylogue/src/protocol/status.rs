@@ -17,12 +17,15 @@ pub struct Arguments {
     /// Check the stored bytes against their hashes (CLI only)
     #[serde(default)]
     pub verify: bool,
+    /// With --verify, check only the index and its full-text files
+    #[serde(default)]
+    pub index: bool,
     /// Write the checked revisions to this manifest
     pub manifest: Option<PathBuf>,
     /// Every log record the daemon keeps (200), not only the last 20
     #[serde(default)]
     pub log: bool,
-    /// Include per-pattern capture counts, unread fields and rebuild measurements
+    /// Include per-pattern capture counts, unread fields, readers, every thread, the parts of finished stages and progress log lines
     #[serde(default)]
     pub details: bool,
     /// Redraw the view every 2 seconds until interrupted (CLI on a color terminal only)
@@ -37,40 +40,83 @@ pub struct Arguments {
 /// How many log records an ordinary status answer carries.
 pub const RECENT_LOG: usize = 20;
 
+/// Seconds without progress after which a busy thread or stage says so.
+pub const PROGRESS_SHOWN_AFTER: f64 = 10.;
+
 /// How long a SQL statement runs before status lists it.
 pub const STATEMENTS_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The web reader's listener as `status` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WebListener {
+    /// What a browser opens, without the token: `https://NAME:PORT` under
+    /// TLS, NAME being the certificate's first DNS name off loopback.
+    pub origin: String,
+    /// Whether the listener serves TLS.
+    pub tls: bool,
+    /// Why the certificate files on disk are not the ones served: a renewed
+    /// pair that does not load, while the previous pair is still served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_problem: Option<String>,
+}
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Answer {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archive: Option<PathBuf>,
+    /// The daemon's socket in its runtime directory, where a client sends
+    /// the generated requests of an answer unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<PathBuf>,
+    /// The web reader's listener; absent when it is not serving.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<WebListener>,
     pub pid: u32,
     pub uptime_seconds: u64,
+    /// This binary's version and the parser version of every origin.
+    pub version: Version,
     /// What the archive's figures in this reply come from.
-    pub answers_from: AnswersFrom,
+    pub figures_from: FiguresFrom,
     /// Changes to what status reports since the daemon started: the loop's
     /// work, and the snapshot read after a commit.
     pub changes: u64,
-    /// The daemon has finished the work it has: no index being built, no
-    /// pass running or due, derived figures and search text current, and
-    /// this answer read after the latest commit.
+    /// Converged for everything found so far: the first check of the
+    /// watched folders is done, no import or other work is running, every
+    /// stored file is read, session details and search are filled (`missing`
+    /// is empty), and this answer was read after the latest commit.
     pub caught_up: bool,
+    /// The work the daemon has not finished, each item with its count and
+    /// time left; empty when caught up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<polylogue_model::missing::Missing>,
+    /// How long the pending work will take, computed by status: per kind
+    /// of work in the unit it is paid in, with a range from the spread of
+    /// the recent rate, and overall (the longest kind, since they run at
+    /// once). Absent when nothing is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_left: Option<crate::daemon::service::time_left::TimeLeft>,
+    /// The long work running now and what ended in the last minute: name,
+    /// unit, done of total, rate, time left, and the stages inside it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work: Vec<polylogue_store::activity::Stage>,
+    /// Every stored file's state by origin, from the latest count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<polylogue_store::read::FileCounts>,
+    /// Side files tools write beside their sessions, by origin and kind,
+    /// with how many are linked to their session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub side_files: Vec<polylogue_store::read::SideFiles>,
+    /// Each origin's sessions and newest activity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<polylogue_store::read::OriginSessions>,
     /// The archive totals, from the snapshot; absent when none is read
-    /// (`answers_from`) or it could not be read (`totals_error`).
+    /// (`figures_from`) or it could not be read (`totals_error`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<Store>,
-    /// The rebuild of `index.db` in progress, with its reason and counts.
-    /// Read with `build_progress`, so both are present or neither.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub index_build: Option<polylogue_store::archive::index_build::IndexBuild>,
     /// Which index files exist and what they mean: the installed index
-    /// (`none`, `current` or `unusable` with why) and the rebuild (`no`,
-    /// `writing` with its reason, or `ready`), with a failed install's error.
+    /// (`none`, `current` or `unusable` with why).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<polylogue_store::archive::index_build::IndexStatus>,
-    /// The build's steps, rates and estimate.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub build_progress: Option<polylogue_store::archive::build_progress::BuildProgress>,
     /// Why the snapshot holds no archive totals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totals_error: Option<String>,
@@ -93,16 +139,14 @@ pub struct Answer {
     pub session_starts_without_context: Option<MissingContext>,
     #[serde(flatten)]
     pub loop_status: polylogue_engine::LoopStatus,
-    pub signals: Option<Signals>,
+    pub notice_rules: Option<NoticeRules>,
     /// Absent until a snapshot is read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notices: Option<Notices>,
     /// Absent until a snapshot is read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub running: Option<Running>,
-    pub warm: Warm,
-    pub mode: Mode,
-    pub freshness: polylogue_model::freshness::ReadFreshness,
+    pub running: Option<RunningSessions>,
+    pub cache: CacheSummary,
     /// The daemon's latest log records, oldest first: the last
     /// [`RECENT_LOG`], or every kept one with `--log`.
     #[serde(default)]
@@ -116,17 +160,46 @@ pub struct Answer {
     pub slow_statements: Vec<polylogue_store::activity::SlowStatement>,
 }
 
+/// This binary and the readers it carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Version {
+    /// The crate version (`0.41.0`).
+    pub polylogue: String,
+    /// The source revision it was built from, when the build recorded one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// Each origin with a reader and its parser version; with `--details`
+    /// only, as the view's READERS section.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parsers: BTreeMap<String, String>,
+}
+
+impl Version {
+    pub fn of_this_binary() -> Self {
+        Self {
+            polylogue: env!("CARGO_PKG_VERSION").to_owned(),
+            revision: option_env!("POLYLOGUE_REVISION")
+                .filter(|revision| *revision != "unavailable")
+                .map(str::to_owned),
+            parsers: polylogue_engine::parser_contracts()
+                .into_iter()
+                .filter_map(|contract| match contract {
+                    polylogue_store::ParserContract::Expected { origin, version } => {
+                        Some((origin, version))
+                    }
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+}
+
 /// What a status reply's archive figures come from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum AnswersFrom {
-    /// The status snapshot read at `read_at`. An index build beside a
-    /// readable index is shown with it; the figures are the installed
-    /// index's.
+pub enum FiguresFrom {
+    /// The status snapshot read at `read_at`.
     Snapshot { read_at: polylogue_model::Timestamp },
-    /// No index can be read while one is built: `build_progress` is the
-    /// content.
-    Build,
     /// No snapshot has been read since `since`.
     NotReadYet { since: NotReadSince },
 }
@@ -141,13 +214,12 @@ polylogue_model::stored_names! {
     }
 }
 
-impl AnswersFrom {
+impl FiguresFrom {
     /// The one wording of a reply without figures, used by the reply's note,
-    /// the view's headline and `--line`; none for a snapshot, and none for a
-    /// build, which the build's progress describes.
+    /// the view's headline and `--line`; none for a snapshot.
     pub fn words(&self) -> Option<&'static str> {
         match self {
-            Self::Snapshot { .. } | Self::Build => None,
+            Self::Snapshot { .. } => None,
             Self::NotReadYet {
                 since: NotReadSince::Start,
             } => Some("figures not read yet since the daemon started"),
@@ -175,32 +247,21 @@ pub struct PendingWrites {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Mode {
-    Standalone,
-    Blocked {
-        configured: Option<String>,
-        path: PathBuf,
-        error: String,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]
-pub enum Signals {
+pub enum NoticeRules {
     Observed {
-        rules: Vec<SignalRule>,
+        rules: Vec<NoticeRule>,
         unusable: Vec<UnusableRule>,
         #[serde(default)]
-        held: Vec<HeldSignal>,
+        held: Vec<HeldNotice>,
     },
     Held {
-        held: Vec<HeldSignal>,
+        held: Vec<HeldNotice>,
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct HeldSignal {
+pub struct HeldNotice {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub reason: String,
@@ -209,7 +270,7 @@ pub struct HeldSignal {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct SignalRule {
+pub struct NoticeRule {
     pub id: String,
     pub name: String,
     pub query: String,
@@ -246,10 +307,10 @@ pub struct Notice {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Warm {
-    /// Whether the scope index briefs answer from has been read since the
+pub struct CacheSummary {
+    /// Whether the map of sessions by directory briefs answer from has been read since the
     /// daemon started.
-    pub scope_index_loaded: bool,
+    pub sessions_by_directory_loaded: bool,
     pub vectors: Option<Vectors>,
     pub vector_loads: u64,
     pub query_vectors_reused: u64,
@@ -267,7 +328,7 @@ mod tests;
 /// The sessions running now, waiting first; or why they could not be read.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
-pub enum Running {
+pub enum RunningSessions {
     Measured {
         /// How many of them wait on the operator.
         waiting: usize,
@@ -278,7 +339,7 @@ pub enum Running {
     },
 }
 
-impl Running {
+impl RunningSessions {
     /// The status line's running part: `3 running · 1 waiting 7m`, the
     /// wait being the longest; empty with nothing running.
     pub fn line(&self, now_ms: i64) -> String {
@@ -321,8 +382,9 @@ pub struct Store {
     /// Bytes of input content stored, decoded: what the inputs hold, not
     /// what the segment log takes on disk.
     pub stored_bytes: u64,
-    /// Input chains by how they are shown: `parsing`, `repeated`, `no_parser`,
-    /// `done`, `waiting`, `refused`, or `failed`.
+    /// Stored files by the state of their parse: `parsing`, `repeated`,
+    /// `no_parser`, `done`, `waiting`, `refused`, or `failed` (`files` says
+    /// the same by origin in plain states).
     pub parse_states: BTreeMap<String, u64>,
     /// The 20 most frequent unread fields, with --details only.
     pub unused: Vec<(String, u64)>,
@@ -336,18 +398,18 @@ pub struct Store {
     pub search_pending: u64,
     /// The count stopped at its bound. More texts are waiting when this is true.
     pub search_pending_is_minimum: bool,
-    /// Sessions waiting for their summaries to be folded.
-    pub summaries_due: u64,
+    /// Sessions whose titles, counts and transcript lines are not computed yet.
+    pub summaries_pending: u64,
     /// The latest confirmed full discovery walk from each source machine.
-    pub capture_coverage: Vec<Coverage>,
-    /// Why this index replaced the one before it, as its rebuild recorded.
+    pub file_walks: Vec<MachineScan>,
+    /// Why this index started empty, as its creation recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub index_rebuild: Option<polylogue_store::index::file::IndexRebuild>,
+    pub index_start: Option<polylogue_store::index::file::IndexStart>,
 }
 
 /// The last scan on one machine.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Coverage {
+pub struct MachineScan {
     pub machine: String,
     pub observed_at: polylogue_model::Timestamp,
     pub roots: Vec<Root>,
@@ -364,10 +426,12 @@ pub struct Root {
     pub error: Option<String>,
     pub collected: u64,
     pub ignored: u64,
+    /// Matched by a location but not claimed by its origin; not stored.
+    pub declined: u64,
     pub unrecognized: u64,
     pub unreadable: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub entries: Vec<polylogue_model::capture::Entry>,
+    pub entries: Vec<polylogue_model::capture::PatternFileCount>,
 }
 
 impl Store {
@@ -393,9 +457,9 @@ impl Store {
             capture_faults: store.capture_faults,
             search_pending: store.search_pending,
             search_pending_is_minimum: store.search_pending_is_minimum,
-            summaries_due: store.summaries_due,
-            capture_coverage: store
-                .capture_coverage
+            summaries_pending: store.summaries_pending,
+            file_walks: store
+                .file_walks
                 .into_iter()
                 .map(|coverage| {
                     let errors = if coverage.machine == machine {
@@ -403,7 +467,7 @@ impl Store {
                     } else {
                         &[]
                     };
-                    Coverage {
+                    MachineScan {
                         machine: coverage.machine,
                         observed_at: coverage.observed_at,
                         roots: coverage
@@ -432,6 +496,7 @@ impl Store {
                                     status: root.status,
                                     collected: count(Classification::Collected),
                                     ignored: count(Classification::Ignored),
+                                    declined: count(Classification::Declined),
                                     unrecognized: count(Classification::Unrecognized),
                                     unreadable: root.unavailable_paths.len(),
                                     entries: if details { root.entries } else { Vec::new() },
@@ -441,7 +506,7 @@ impl Store {
                     }
                 })
                 .collect(),
-            index_rebuild: store.index_rebuild,
+            index_start: store.index_start,
         }
     }
 }

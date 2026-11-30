@@ -43,5 +43,20 @@
         }
       ]
     }
-  ]
+  ],
+  "counts": {
+    "records": 9,
+    "used": {
+      "response_item/function_call": 1,
+      "response_item/function_call_output": 1,
+      "response_item/message": 2,
+      "session_meta": 1,
+      "realtime_item": 2,
+      "retained_context": 1
+    },
+    "skipped": {
+      "unknown_context: unrecognized record type": 1
+    },
+    "unreadable": {}
+  }
 }

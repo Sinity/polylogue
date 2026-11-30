@@ -36,8 +36,8 @@ fn saved_outputs_ignore_parser_atoms() {
         let bytes = serde_json::to_vec(&object).unwrap();
         assert!(!String::from_utf8_lossy(&bytes).contains("match_patterns"));
         let decoded = serde_json::from_slice(&bytes).unwrap();
-        let restored = replay(&decoded, catalog_fingerprint()).unwrap();
-        assert_eq!(restored.question_id(), plan.question_id());
+        let restored = rerun(&decoded).unwrap();
+        assert_eq!(restored.query_id(), plan.query_id());
         assert_eq!(
             restored.output_schema().unwrap(),
             plan.output_schema().unwrap()
@@ -154,7 +154,7 @@ fn metadata_preparation_uses_shared_binding_before_value_and_reference_formattin
             };
             assert_eq!(error.kind, query_language::ErrorKind::Ambiguous);
             assert_eq!(error.message, "duplicate source output schema");
-            let replayed = replay(&object, catalog_fingerprint()).unwrap();
+            let replayed = rerun(&object).unwrap();
             assert_eq!(
                 identity::normal_form(replayed.expanded_query().query(), replayed.catalog())
                     .unwrap(),

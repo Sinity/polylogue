@@ -63,18 +63,15 @@ impl Blobs {
     }
 
     pub fn extent(&self, hash: &hashed_blobs::Hash) -> Result<hashed_blobs::Extent> {
-        let _timing = crate::timing::start_stage(crate::timing::Stage::BlobCatalog);
+        let _timing = crate::timing::start_stage(crate::timing::PassStage::BlobCatalog);
         let mut slot = self
             .connection
             .lock()
             .or_internal("blob catalog lock poisoned")?;
         if slot.is_none() {
-            *slot = Some(Connection::open_with_flags(
-                &self.catalog,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?);
+            *slot = Some(open_catalog(&self.catalog)?);
         }
-        load_extent(slot.as_ref().expect("opened catalog"), "", hash)?
+        load_extent(slot.as_ref().expect("opened catalog"), hash)?
             .ok_or_else(|| StoreError::NotFound(format!("blob {}", BlobHash(hash.0))))
     }
 
@@ -96,8 +93,8 @@ impl Blobs {
     /// Check each committed extent without changing stored bytes.
     #[cfg(test)]
     pub fn scan(&self) -> Result<Vec<hashed_blobs::Mismatch>> {
-        let conn = Connection::open_with_flags(&self.catalog, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let mut statement = conn.prepare("SELECT storage FROM blob ORDER BY hash")?;
+        let conn = open_catalog(&self.catalog)?;
+        let mut statement = conn.prepare("SELECT location FROM inputs.blob ORDER BY hash")?;
         let mut rows = statement.query([])?;
         let reader = hashed_blobs::Reader::new(&self.root);
         let mut mismatches = Vec::new();
@@ -165,17 +162,31 @@ impl Blobs {
     }
 }
 
+/// A read-only connection with the catalog (`inputs.db`) attached as `inputs`.
+fn open_catalog(catalog: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        ":memory:",
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    conn.execute(
+        "ATTACH DATABASE ?1 AS inputs",
+        [format!("file:{}?mode=ro", catalog.display())],
+    )?;
+    Ok(conn)
+}
+
+/// The extent descriptor of a blob, from `inputs.blob` on a connection
+/// with `inputs.db` attached.
 pub(crate) fn load_extent(
     conn: &Connection,
-    table_prefix: &str,
     hash: &hashed_blobs::Hash,
 ) -> Result<Option<hashed_blobs::Extent>> {
-    let sql = match table_prefix {
-        "" => "SELECT storage FROM blob WHERE hash=?1",
-        "source_" => "SELECT storage FROM source_blob WHERE hash=?1",
-        _ => return Err(StoreError::internal("invalid blob catalog prefix")),
-    };
-    let bytes: Option<Vec<u8>> = conn.value(sql, [hash.0.as_slice()])?;
+    let bytes: Option<Vec<u8>> = conn.value(
+        "SELECT location FROM inputs.blob WHERE hash=?1",
+        [hash.0.as_slice()],
+    )?;
     bytes
         .map(|bytes| hashed_blobs::Extent::decode(&bytes).map_err(StoreError::from))
         .transpose()
@@ -184,7 +195,7 @@ pub(crate) fn load_extent(
 /// Catalogs an extent, or checks the already recorded extent for the hash.
 pub(crate) fn insert_extent(conn: &Connection, extent: &hashed_blobs::Extent) -> Result<bool> {
     let inserted = conn.execute(
-        "INSERT INTO blob(hash,size,stored_size,storage) VALUES (?1,?2,?3,?4)
+        "INSERT INTO inputs.blob(hash,length,stored_length,location) VALUES (?1,?2,?3,?4)
          ON CONFLICT(hash) DO NOTHING",
         rusqlite::params![
             extent.hash.0.as_slice(),
@@ -194,7 +205,7 @@ pub(crate) fn insert_extent(conn: &Connection, extent: &hashed_blobs::Extent) ->
         ],
     )? > 0;
     if !inserted
-        && !load_extent(conn, "", &extent.hash)?
+        && !load_extent(conn, &extent.hash)?
             .is_some_and(|old| old.decoded_len == extent.decoded_len)
     {
         return Err(StoreError::BlobCorrupt(BlobHash(extent.hash.0)));
@@ -202,22 +213,23 @@ pub(crate) fn insert_extent(conn: &Connection, extent: &hashed_blobs::Extent) ->
     Ok(inserted)
 }
 
-/// Records how far the current segment is committed, in the transaction that
-/// stores the extents written up to `end`. The committed end only grows:
-/// the segment is cut back to it when a writer opens, so an earlier end
-/// recorded over a later one would cut off bytes committed rows name.
-pub(crate) fn record_committed_end(conn: &Connection, end: u64) -> Result<()> {
-    let end = crate::to_i64(end, "segment exceeds archive address space")?;
+/// Records how far the segment `segment` is committed, in the transaction
+/// that stores the extents written up to `length`; a new segment's row first
+/// appears here. The committed length only grows: the segment is cut back to
+/// it when a writer opens, so an earlier length recorded over a later one
+/// would cut off bytes committed rows name.
+pub(crate) fn record_committed_end(conn: &Connection, segment: &str, length: u64) -> Result<()> {
+    let length = crate::to_i64(length, "segment exceeds archive address space")?;
     let kept: i64 = conn.query_row(
-        "INSERT INTO segment(name,committed_end) VALUES (?1,?2)
-         ON CONFLICT(name) DO UPDATE SET committed_end=max(committed_end,excluded.committed_end)
-         RETURNING committed_end",
-        rusqlite::params![crate::bytes::CURRENT_SEGMENT, end],
+        "INSERT INTO inputs.segment_file(name,committed_length) VALUES (?1,?2)
+         ON CONFLICT(name) DO UPDATE SET committed_length=max(committed_length,excluded.committed_length)
+         RETURNING committed_length",
+        rusqlite::params![segment, length],
         |row| row.get(0),
     )?;
-    if kept != end {
+    if kept != length {
         return Err(crate::StoreError::internal(format!(
-            "the segment's committed end would move back from {kept} to {end}"
+            "the segment's committed length would move back from {kept} to {length}"
         )));
     }
     Ok(())

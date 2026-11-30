@@ -31,13 +31,11 @@ fn request(id: &str, base: Option<&str>, text: &str) -> UserRequest {
 }
 fn write_request(conn: &mut Connection, r: &UserRequest, counter: i64) {
     let tx = conn.transaction().unwrap();
-    crate::user_writes::apply(&tx, r, counter).unwrap();
+    crate::user_writes::tests::apply(&tx, r, counter).unwrap();
     tx.commit().unwrap();
 }
 fn archive() -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
-    crate::schema::ensure_archive(&conn).unwrap();
-    conn
+    crate::authored_records::test_db::archive()
 }
 #[test]
 fn alternate_revisions_follow_the_graph_and_keep_parts() {
@@ -66,7 +64,7 @@ fn alternate_revisions_follow_the_graph_and_keep_parts() {
     let stale = request("stale", Some("first"), "Stary");
     let tx = conn.transaction().unwrap();
     assert!(matches!(
-        crate::user_writes::apply(&tx, &stale, 10),
+        crate::user_writes::tests::apply(&tx, &stale, 10),
         Err(StoreError::Stale { .. })
     ));
     drop(tx);
@@ -91,12 +89,9 @@ fn alternate_application_keeps_forks_and_restores_base() {
     apply(&to, &first_effect, 10).unwrap();
     apply(&to, &effect, 4).unwrap();
     let sql_heads = |root: &str| {
-        let predicate = current_sql("v")
-            .replace("source_alternate", "alternate")
-            .replace("source_annotation_link", "annotation_link")
-            .replace("source_revision_state", "revision_state");
+        let predicate = current_sql("v");
         to.prepare(&format!(
-            "SELECT v.id FROM alternate v WHERE v.root=?1 AND {predicate} ORDER BY v.id"
+            "SELECT v.id FROM authored.alternate v WHERE v.root=?1 AND {predicate} ORDER BY v.id"
         ))
         .unwrap()
         .query_map([root], |row| row.get::<_, String>(0))
@@ -166,9 +161,6 @@ fn alternate_application_keeps_forks_and_restores_base() {
     withdraw("restore", &["annotation:withdraw@withdraw"], 21);
     assert_eq!(heads(&to, "first").unwrap().len(), 2);
     assert_eq!(sql_heads("first"), graph_heads("first"));
-    let scratch = archive();
-    copy(&to, &scratch).unwrap();
-    assert_eq!(rows::get(&scratch, "fork").unwrap().unwrap().commit_seq, 0);
 }
 #[test]
 fn alternate_source_binding_cannot_be_changed_by_a_revision() {
@@ -191,7 +183,7 @@ fn alternate_source_binding_cannot_be_changed_by_a_revision() {
         let tx = conn.transaction().unwrap();
         assert!(
             matches!(
-                crate::user_writes::apply(&tx, &changed, 2),
+                crate::user_writes::tests::apply(&tx, &changed, 2),
                 Err(StoreError::Refused(
                     polylogue_model::Reason::AlternateRevisionChanges {}
                 ))
@@ -203,7 +195,7 @@ fn alternate_source_binding_cannot_be_changed_by_a_revision() {
     write_request(&mut conn, &request("first", None, "Text"), 1);
     let same = request("same", Some("first"), "Corrected");
     let tx = conn.transaction().unwrap();
-    crate::user_writes::apply(&tx, &same, 2).unwrap();
+    crate::user_writes::tests::apply(&tx, &same, 2).unwrap();
 }
 
 #[test]
@@ -214,9 +206,7 @@ fn alternate_text_is_derived_and_tracks_source_lifecycle() {
     let effect = capture(&standalone, &request, 1).unwrap();
     let index = Connection::open_in_memory().unwrap();
     crate::schema::create_index(&index).unwrap();
-    index
-        .execute_batch(&crate::source::schema().unwrap().ddl)
-        .unwrap();
+    crate::authored_records::test_db::attach(&index, "authored", crate::schema::AUTHORED.base);
     apply(&index, &effect, 7).unwrap();
     project(&index).unwrap();
     project(&index).unwrap();
@@ -236,9 +226,9 @@ fn alternate_text_is_derived_and_tracks_source_lifecycle() {
         1
     );
     index
-        .execute("DELETE FROM source_alternate_part", [])
+        .execute("DELETE FROM authored.alternate_part", [])
         .unwrap();
-    index.execute("DELETE FROM source_alternate", []).unwrap();
+    index.execute("DELETE FROM authored.alternate", []).unwrap();
     project(&index).unwrap();
     assert_eq!(
         index
@@ -259,7 +249,11 @@ fn alternate_restoration_is_idempotent_and_refuses_changed_facts() {
     request.at = Timestamp::parse_rfc3339("2026-01-02T03:04:05.123456789Z").unwrap();
     write_request(&mut original, &request, 1);
     let effect = capture(&original, &request, 1).unwrap();
-    assert_eq!(effect.alternates[0].created_at, request.at);
+    // Stored at millisecond precision.
+    assert_eq!(
+        effect.alternates[0].created_at,
+        Timestamp::from_unix_ms(request.at.unix_ms()).unwrap()
+    );
     let restored = archive();
     apply(&restored, &effect, 10).unwrap();
     apply(&restored, &effect, 11).unwrap();
@@ -274,10 +268,10 @@ fn alternate_restoration_is_idempotent_and_refuses_changed_facts() {
     assert_eq!(stored.to_lang.as_deref(), Some("pl"));
     assert_eq!(stored.method.as_deref(), Some("translation"));
     assert_eq!(stored.machine, "machine");
-    assert_eq!(stored.created_at, request.at);
-    assert_eq!(stored.commit_seq, 10);
+    assert_eq!(stored.created_at, effect.alternates[0].created_at);
+    assert_eq!(stored.commit_number, 10);
     let mut expected = effect.alternates[0].clone();
-    expected.commit_seq = 10;
+    expected.commit_number = 10;
     assert_eq!(rows::get(&restored, "first").unwrap(), Some(expected));
     let mut changed = effect.clone();
     changed.alternate_parts[0].body = "Changed".into();
@@ -295,7 +289,7 @@ fn alternate_restoration_is_idempotent_and_refuses_changed_facts() {
 }
 
 #[test]
-fn copied_alternate_keeps_authorship() {
+fn an_applied_alternate_keeps_authorship() {
     let mut origin = archive();
     let request = request("first", None, "Original");
     write_request(&mut origin, &request, 1);
@@ -305,13 +299,6 @@ fn copied_alternate_keeps_authorship() {
     let original = rows::get(&target, "first").unwrap().unwrap();
     assert_eq!(original.author, Author::Agent(None));
     assert_eq!(original.machine, "machine");
-    let copied = archive();
-    copy(&target, &copied).unwrap();
-    let copied = rows::get(&copied, "first").unwrap().unwrap();
-    assert_eq!(
-        (copied.author, copied.machine, copied.created_at),
-        (original.author, original.machine, original.created_at)
-    );
 }
 
 #[test]
@@ -329,7 +316,7 @@ fn alternate_early_stop_precedes_later_body_decode() {
     });
     write_request(&mut conn, &request, 10);
     conn.execute(
-        "UPDATE alternate_part SET body=?1 WHERE alternate='early-stop' AND position=1",
+        "UPDATE authored.alternate_part SET body=?1 WHERE alternate='early-stop' AND position=1",
         [vec![255u8]],
     )
     .unwrap();

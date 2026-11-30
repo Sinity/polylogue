@@ -2,13 +2,13 @@
 //! use ProcessInputs; loading deployment files happens after those early exits.
 //! Every client loads a `Client` (paths, the archive, output settings);
 //! only the daemon and the commands that run the engine in the calling
-//! process extend it into a `Startup` (identity, the token file,
-//! `sinex.toml`, `signals.toml`).
-pub mod signals;
+//! process extend it into a `Startup` (identity, the token and TLS files,
+//! `sinex.toml`, `notices.toml`).
+pub mod notices;
+pub use notices::NoticeDeployment;
 use polylogue_model::WallClock;
 use query_language::time::DaySetting;
 use serde::Deserialize;
-pub use signals::SignalDeployment;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -67,6 +67,8 @@ impl EnvSnapshot {
             "POLYLOGUE_LISTEN",
             "POLYLOGUE_MCP_SOCKET",
             "POLYLOGUE_AUTH_TOKEN_FILE",
+            "POLYLOGUE_TLS_CERT",
+            "POLYLOGUE_TLS_KEY",
             "PAGER",
             "ZDOTDIR",
             "NO_COLOR",
@@ -119,29 +121,6 @@ impl EnvSnapshot {
                     .ok_or_else(|| Error::Invalid(format!("{key} is not UTF-8")))
             })
             .transpose()
-    }
-    #[cfg(test)]
-    pub fn caller_environment(&self) -> BTreeMap<String, String> {
-        [
-            "CLAUDE_CODE_SESSION_ID",
-            "CLAUDE_PID",
-            "CLAUDECODE",
-            "CODEX_THREAD_ID",
-            "CODEX_TOOL_CALL_ID",
-            "HERMES_SESSION_ID",
-            "GEMINI_CLI",
-            "HOME",
-            "HERMES_HOME",
-            "KITTY_PID",
-            "KITTY_WINDOW_ID",
-        ]
-        .into_iter()
-        .filter_map(|key| {
-            self.get_os(key)
-                .and_then(OsStr::to_str)
-                .map(|value| (key.into(), value.into()))
-        })
-        .collect()
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,7 +245,11 @@ impl Paths {
     pub fn runtime_dir(&self, archive: &Path) -> PathBuf {
         self.runtime
             .join("polylogue")
-            .join(crate::runtime_dir::archive_key(archive))
+            .join(crate::runtime_dir::archive_path_hash(archive))
+    }
+    /// The socket the archive's daemon answers on, in its runtime directory.
+    pub fn socket(&self, archive: &Path) -> PathBuf {
+        self.runtime_dir(archive).join("daemon.sock")
     }
     /// Rebuildable Git roots, scoped to the working tree whose HEAD was read.
     pub fn git_roots(&self, repository: &Path) -> PathBuf {
@@ -281,6 +264,16 @@ impl Paths {
 pub struct HttpConfig {
     pub listen: SocketAddr,
     pub token: Option<BearerToken>,
+    /// The certificate and key the listener serves TLS with, on any bind;
+    /// required off loopback.
+    pub tls: Option<TlsFiles>,
+}
+/// The two PEM files of the web listener's TLS: the certificate chain
+/// and its private key. The listener rereads them when either changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsFiles {
+    pub cert: PathBuf,
+    pub key: PathBuf,
 }
 #[derive(Clone)]
 pub struct BearerToken(String);
@@ -301,7 +294,7 @@ pub struct Config {
     pub http: HttpConfig,
     pub identity: Identity,
     pub requests: polylogue_model::user::RequestMetadata,
-    pub signals: SignalDeployment,
+    pub notices: NoticeDeployment,
     pub notification_bus_address: Option<String>,
     pub embedding_credentials: crate::embeddings::Credentials,
     standalone_day: Option<DaySetting>,
@@ -328,8 +321,9 @@ impl Config {
         config.http = HttpConfig {
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             token: None,
+            tls: None,
         };
-        config.signals = SignalDeployment::default();
+        config.notices = NoticeDeployment::default();
         config.notification_bus_address = None;
         config.embedding_credentials = crate::embeddings::Credentials::new(None);
         Ok(Arc::new(config))
@@ -378,7 +372,8 @@ pub struct Startup {
     pub client: Client,
     pub config: Arc<Config>,
     pub engine: polylogue_engine::Config,
-    pub mode: crate::daemon::service::ArchiveMode,
+    /// Why `sinex.toml` keeps the daemon from starting, if it does.
+    pub mode_refusal: Option<crate::daemon::service::ModeRefused>,
     pub hook: crate::hook::Inputs,
     pub(crate) lifecycle: crate::daemon::lifecycle::Inputs,
 }
@@ -388,6 +383,8 @@ pub struct Overrides {
     pub archive: Option<PathBuf>,
     pub listen: Option<SocketAddr>,
     pub auth_token_file: Option<PathBuf>,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
 }
 impl Overrides {
     pub fn config_path(&self, paths: &Paths, cwd: &Path) -> PathBuf {
@@ -409,6 +406,8 @@ struct FileConfig {
 struct HttpFile {
     listen: Option<SocketAddr>,
     auth_token_file: Option<PathBuf>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -418,6 +417,29 @@ struct DayFile {
     /// When a logical day starts; 04:00 when absent.
     start: Option<jiff::civil::Time>,
 }
+/// Creates `directory` (an archive's runtime directory) readable only by
+/// this user, as the daemon and its clients both may first.
+pub(crate) fn create_private_dir(directory: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)?;
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+}
+
+/// A top-level string setting of a tool's TOML configuration file; `None`
+/// when the file, or the key, is absent or the file is not TOML.
+fn tool_setting(file: &Path, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let table = toml::from_str::<toml::Table>(&text).ok()?;
+    table.get(key)?.as_str().map(str::to_owned)
+}
+
+/// Why the daemon refuses a listen address off loopback without both a
+/// token and TLS.
+pub const OFF_LOOPBACK: &str = "a non-loopback listen address requires an authentication token file (auth_token_file) and a TLS certificate and key (tls_cert and tls_key, PEM files); on a tailnet, `tailscale cert <name>` writes the two files";
+
 fn absolute(path: PathBuf, base: &Path) -> PathBuf {
     use std::path::Component;
     let joined = if path.is_absolute() {
@@ -537,7 +559,7 @@ impl Startup {
     /// Adds what only the daemon and the commands that run the engine in
     /// this process need: the machine identity, the HTTP listener and its
     /// token, the archive mode from `sinex.toml` and the outlets in
-    /// `signals.toml`.
+    /// `notices.toml`.
     pub fn extend(client: Client, process: &ProcessInputs) -> Result<Self, Error> {
         let identity = process.identity.clone().map(Ok).unwrap_or_else(|| {
             let read_line = |path: &str| -> Result<String, Error> {
@@ -576,12 +598,38 @@ impl Startup {
             .or(overrides.listen)
             .or(http.listen)
             .unwrap_or(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8765));
-        let token_file = process
-            .environment
-            .get_os("POLYLOGUE_AUTH_TOKEN_FILE")
-            .map(|path| absolute(path.into(), &cwd))
-            .or_else(|| overrides.auth_token_file.map(|path| absolute(path, &cwd)))
-            .or_else(|| http.auth_token_file.map(|path| absolute(path, &base)));
+        // A file setting: the environment, then the flag (both against the
+        // working directory), then the deployment file (against its folder).
+        let file_setting = |variable: &str, flag: Option<PathBuf>, file: Option<PathBuf>| {
+            process
+                .environment
+                .get_os(variable)
+                .map(|path| absolute(path.into(), &cwd))
+                .or_else(|| flag.map(|path| absolute(path, &cwd)))
+                .or_else(|| file.map(|path| absolute(path, &base)))
+        };
+        let token_file = file_setting(
+            "POLYLOGUE_AUTH_TOKEN_FILE",
+            overrides.auth_token_file,
+            http.auth_token_file,
+        );
+        let tls = match (
+            file_setting("POLYLOGUE_TLS_CERT", overrides.tls_cert, http.tls_cert),
+            file_setting("POLYLOGUE_TLS_KEY", overrides.tls_key, http.tls_key),
+        ) {
+            (Some(cert), Some(key)) => Some(TlsFiles { cert, key }),
+            (None, None) => None,
+            (Some(_), None) => {
+                return Err(Error::Invalid(
+                    "tls_cert is set without tls_key; the web listener needs both PEM files or neither".into(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(Error::Invalid(
+                    "tls_key is set without tls_cert; the web listener needs both PEM files or neither".into(),
+                ));
+            }
+        };
         let token = token_file
             .map(|path| {
                 let value = std::fs::read_to_string(&path).map_err(|source| Error::File {
@@ -598,28 +646,39 @@ impl Startup {
                 Ok(BearerToken(value.into()))
             })
             .transpose()?;
-        if !listen.ip().is_loopback() && token.is_none() {
-            return Err(Error::Invalid(
-                "a non-loopback listen address requires an authentication token file".into(),
-            ));
+        if !listen.ip().is_loopback() && (token.is_none() || tls.is_none()) {
+            return Err(Error::Invalid(OFF_LOOPBACK.into()));
+        }
+        if let Some(files) = &tls {
+            crate::web::tls::Pair::load(files).map_err(Error::Invalid)?;
         }
         let mode_path = if overrides.config_file.is_some() {
             base.join("sinex.toml")
         } else {
             client.archive.join("sinex.toml")
         };
-        let mode = archive_mode(&mode_path);
-        let standalone = matches!(mode, crate::daemon::service::ArchiveMode::Standalone);
-        let tool_dirs = polylogue_sources::origin::variable_roots()
-            .into_iter()
-            .filter_map(|(name, _)| {
-                process
-                    .environment
-                    .get_os(name)
-                    .map(|value| (name.to_string(), absolute(value.into(), &cwd)))
-            })
-            .collect();
-        let signals = SignalDeployment::read(&base.join("signals.toml"))?;
+        let mode_refusal = mode_refusal(&mode_path);
+        let standalone = mode_refusal.is_none();
+        let mut tool_dirs: std::collections::BTreeMap<String, PathBuf> =
+            polylogue_sources::origin::variable_roots()
+                .into_iter()
+                .filter_map(|(name, _)| {
+                    process
+                        .environment
+                        .get_os(name)
+                        .map(|value| (name.to_string(), absolute(value.into(), &cwd)))
+                })
+                .collect();
+        // Roots a tool's own configuration file moves (Codex's
+        // `sqlite_home`), resolved as the tool resolves them.
+        for setting in polylogue_sources::origin::ROOT_SETTINGS {
+            let Some(variable) = setting.root.env else {
+                continue;
+            };
+            let dir = setting.resolve(&client.paths.home, &tool_dirs, tool_setting);
+            tool_dirs.insert(variable.to_string(), dir);
+        }
+        let notices = NoticeDeployment::read(&base.join("notices.toml"))?;
         let notification_bus_address = process
             .environment
             .text("DBUS_SESSION_BUS_ADDRESS")?
@@ -637,13 +696,13 @@ impl Startup {
         let config = Arc::new(Config {
             paths: client.paths.clone(),
             archive: client.archive.clone(),
-            http: HttpConfig { listen, token },
+            http: HttpConfig { listen, token, tls },
             requests: polylogue_model::user::RequestMetadata::new(
                 identity.machine.clone(),
                 process.clock.clone(),
             ),
             identity,
-            signals,
+            notices,
             notification_bus_address,
             embedding_credentials: crate::embeddings::Credentials::new(
                 process
@@ -658,7 +717,7 @@ impl Startup {
         Ok(Self {
             config,
             engine,
-            mode,
+            mode_refusal,
             lifecycle: crate::daemon::lifecycle::Inputs::from_environment(
                 &process.environment,
                 std::process::id(),
@@ -681,19 +740,27 @@ impl Startup {
         })
     }
 }
+/// A fixture archive's runtime root, beside the archive and derived from
+/// its path alone, so a test that holds only the archive finds its daemon
+/// ([`crate::client::Address::for_test`]).
+#[cfg(test)]
+pub(crate) fn test_runtime(archive: &Path) -> PathBuf {
+    let mut name = archive.file_name().unwrap_or_default().to_os_string();
+    name.push(".runtime");
+    archive.with_file_name(name)
+}
 #[cfg(test)]
 impl Config {
     /// A fixture configuration from explicit engine inputs. It never captures
     /// environment, opens deployment files or connects a notification bus.
     pub(crate) fn for_test(engine: &polylogue_engine::Config, archive: &Path) -> Arc<Self> {
         assert!(engine.home.is_absolute() && archive.is_absolute());
-        let state = engine.home.join(".local/state");
         let paths = Paths {
             home: engine.home.clone(),
             config: engine.home.join(".config"),
             data: engine.home.join(".local/share"),
             cache: engine.home.join(".cache"),
-            runtime: state.join("runtime"),
+            runtime: test_runtime(archive),
         };
         Arc::new(Self {
             paths,
@@ -701,6 +768,7 @@ impl Config {
             http: HttpConfig {
                 listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
                 token: None,
+                tls: None,
             },
             identity: Identity {
                 machine: engine.machine.clone(),
@@ -710,7 +778,7 @@ impl Config {
                 engine.machine.clone(),
                 engine.clock.clone(),
             ),
-            signals: SignalDeployment::default(),
+            notices: NoticeDeployment::default(),
             notification_bus_address: None,
             embedding_credentials: crate::embeddings::Credentials::new(None),
             standalone_day: Some(
@@ -756,7 +824,7 @@ impl Startup {
             client: Client::for_test(&config, engine.clock.clone()),
             config,
             engine,
-            mode: crate::daemon::service::ArchiveMode::Standalone,
+            mode_refusal: None,
             lifecycle: crate::daemon::lifecycle::Inputs::from_environment(
                 &EnvSnapshot::from_values([]),
                 0,
@@ -770,37 +838,30 @@ impl Startup {
     }
 }
 
-/// The mode `sinex.toml` asks for. Primary mode is not built in this version
-/// (`docs/primary-mode.md`): with the `sinex` feature a configuration asking
-/// for it is refused at start; without it the archive is blocked, readable
-/// with writes paused.
-pub(crate) fn archive_mode(path: &Path) -> crate::daemon::service::ArchiveMode {
-    use crate::daemon::service::ArchiveMode;
+/// Why `sinex.toml` keeps the daemon from starting: it cannot be read, or
+/// it names a mode other than standalone. Primary mode is not built in this
+/// version (`docs/primary-mode.md`); the start refuses rather than run in
+/// another mode. No file is standalone.
+pub(crate) fn mode_refusal(path: &Path) -> Option<crate::daemon::service::ModeRefused> {
     #[derive(Deserialize)]
     struct Header {
         mode: String,
     }
-    let result = optional_file(path).and_then(|text| match text {
-        None => Ok(ArchiveMode::Standalone),
-        Some(text) => {
-            let header: Header =
-                toml::from_str(&text).map_err(|error| Error::Invalid(error.to_string()))?;
-            match header.mode.as_str() {
-                "standalone" => Ok(ArchiveMode::Standalone),
-                #[cfg(feature = "sinex")]
-                "primary" => Ok(ArchiveMode::Primary),
-                #[cfg(not(feature = "sinex"))]
-                "primary" => Err(Error::Invalid(
-                    "this build has no primary-mode support".into(),
-                )),
-                mode => Err(Error::Invalid(format!("unknown archive mode {mode:?}"))),
+    let problem = match optional_file(path) {
+        Ok(None) => return None,
+        Ok(Some(text)) => match toml::from_str::<Header>(&text) {
+            Ok(header) if header.mode == "standalone" => return None,
+            Ok(header) if header.mode == "primary" => {
+                "it asks for primary mode, which is not built in this version".to_owned()
             }
-        }
-    });
-    result.unwrap_or_else(|error| ArchiveMode::Blocked {
-        configured: None,
+            Ok(header) => format!("unknown archive mode {:?}", header.mode),
+            Err(error) => error.to_string(),
+        },
+        Err(error) => error.to_string(),
+    };
+    Some(crate::daemon::service::ModeRefused {
         path: path.into(),
-        error: error.to_string(),
+        problem,
     })
 }
 

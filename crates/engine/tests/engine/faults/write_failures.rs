@@ -35,14 +35,17 @@ fn failed_write_child() {
         BTreeSet::from([String::new()]),
         "{point}: the armed fault did not fire"
     );
+    // The file's capture and the stored chain's catch-up parse in the same
+    // pass may each meet the failing write.
     assert_eq!(
         failed
             .errors
             .iter()
             .map(|error| (error.cause, error.code))
-            .collect::<Vec<_>>(),
-        [(polylogue_model::Cause::Transient, polylogue_model::Code::Io)],
-        "{point}: a failed write must be reported"
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([(polylogue_model::Cause::Transient, polylogue_model::Code::Io)]),
+        "{point}: a failed write must be reported: {:?}",
+        failed.errors
     );
     // Exit without dropping the engine: no shutdown work may change the archive.
     std::process::exit(86);
@@ -50,18 +53,20 @@ fn failed_write_child() {
 
 #[allow(unsafe_code)]
 fn interrupt_write(w: &ClaudeHome, point: &str, fail: bool) {
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "faults::write_failures::failed_write_child",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env("POLYLOGUE_WRITE_BASE", w.dir.path())
-        .env("POLYLOGUE_WRITE_POINT", point)
-        .env("POLYLOGUE_WRITE_ACTION", if fail { "fail" } else { "stop" })
-        .spawn()
-        .unwrap();
+    let mut child = polylogue_testkit::die_with_parent(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "faults::write_failures::failed_write_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("POLYLOGUE_WRITE_BASE", w.dir.path())
+            .env("POLYLOGUE_WRITE_POINT", point)
+            .env("POLYLOGUE_WRITE_ACTION", if fail { "fail" } else { "stop" }),
+    )
+    .spawn()
+    .unwrap();
     if fail {
         assert_eq!(
             child.wait().unwrap().code(),
@@ -191,7 +196,7 @@ fn status_is_correct_after_a_writer_killed_mid_transaction() {
         assert_eq!(engine.run_pass().unwrap().errors, []);
     }
 
-    let status = || w.read(|reader| reader.status(&polylogue_engine::reading_contracts()));
+    let status = || w.read(|reader| reader.status(&polylogue_engine::parser_contracts()));
     let figures = |status: &polylogue_store::read::Status| {
         (
             status.sessions,
@@ -218,4 +223,120 @@ fn status_is_correct_after_a_writer_killed_mid_transaction() {
     assert_eq!(figures(&after), (2, 2, 2, 0, 0));
     assert_eq!(after.parse_states.get("done"), Some(&2));
     assert_eq!(w.texts("second"), ["second body"]);
+}
+
+/// The scenario every declared point is tried on: a watched file and an
+/// imported ChatGPT export of several conversations, read in small batches.
+fn kill_scenario(w: &ClaudeHome) -> std::path::PathBuf {
+    w.append(
+        "watched.jsonl",
+        &claude_user("one", "watched", "watched body"),
+    );
+    let export = w.dir.path().join("conversations.json");
+    let conversations: Vec<_> = (0..6)
+        .map(|n| {
+            serde_json::json!({
+                "id": format!("c{n}"), "conversation_id": format!("c{n}"), "title": "T",
+                "create_time": 1_700_000_000.0 + f64::from(n), "current_node": "n1",
+                "mapping": {"n1": {"id": "n1", "parent": null, "children": [], "message": {
+                    "id": format!("c{n}-m1"), "author": {"role": "user"},
+                    "create_time": 1_700_000_000.0 + f64::from(n),
+                    "content": {"content_type": "text", "parts": [format!("conversation {n}")]},
+                    "status": "finished_successfully", "recipient": "all", "metadata": {}
+                }}}
+            })
+        })
+        .collect();
+    fs::write(&export, serde_json::to_vec(&conversations).unwrap()).unwrap();
+    export
+}
+
+/// Runs the scenario: a pass, then the import.
+fn run_kill_scenario(engine: &mut polylogue_engine::Engine, export: &std::path::Path) {
+    engine.run_pass().unwrap();
+    engine.import(&[export.to_path_buf()]).unwrap();
+}
+
+/// What a reader sees of the scenario's sessions.
+fn kill_scenario_view(w: &ClaudeHome) -> Vec<Vec<polylogue_model::bundle::Record>> {
+    std::iter::once("claude-code:watched".to_owned())
+        .chain((0..6).map(|n| format!("chatgpt:c{n}")))
+        .map(|id| w.export(&id))
+        .collect()
+}
+
+#[test]
+#[ignore = "child process of a_kill_at_any_declared_point_leaves_a_state_the_next_start_continues_from"]
+fn killed_child() {
+    let base = std::path::PathBuf::from(std::env::var_os("POLYLOGUE_KILL_BASE").unwrap());
+    let point = std::env::var("POLYLOGUE_KILL_POINT").unwrap();
+    let mut w = ClaudeHome::new();
+    w.home = base.join("home");
+    w.root = base.join("archive");
+    let export = base.join("conversations.json");
+    let (mut engine, _lock) = w.engine(512);
+    fault::arm(&point, "", Action::StopProcess, 0, 1);
+    run_kill_scenario(&mut engine, &export);
+    // The scenario does not reach this point.
+    std::process::exit(87);
+}
+
+/// A process killed at any declared point the loop reaches leaves an
+/// archive and index the next start continues from: running the scenario
+/// again gives what an uninterrupted run gives.
+#[allow(unsafe_code)]
+#[test]
+fn a_kill_at_any_declared_point_leaves_a_state_the_next_start_continues_from() {
+    let clean = ClaudeHome::new();
+    let export = kill_scenario(&clean);
+    {
+        let (mut engine, _lock) = clean.engine(512);
+        run_kill_scenario(&mut engine, &export);
+    }
+    let expected = kill_scenario_view(&clean);
+    assert!(expected.iter().all(|records| !records.is_empty()));
+    let mut reached = Vec::new();
+    for &point in fault::DECLARED_POINTS {
+        let w = ClaudeHome::new();
+        let export = kill_scenario(&w);
+        let mut child = polylogue_testkit::die_with_parent(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "faults::write_failures::killed_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("POLYLOGUE_KILL_BASE", w.dir.path())
+                .env("POLYLOGUE_KILL_POINT", point)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        )
+        .spawn()
+        .unwrap();
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(child.id() as libc::pid_t, &mut status, libc::WUNTRACED) },
+            child.id() as libc::pid_t
+        );
+        if libc::WIFEXITED(status) {
+            assert_eq!(libc::WEXITSTATUS(status), 87, "{point}: child failed");
+            continue;
+        }
+        assert!(libc::WIFSTOPPED(status), "{point}: {status}");
+        child.kill().unwrap();
+        let _ = child.wait();
+        reached.push(point);
+        let (mut engine, _lock) = w.engine(512);
+        run_kill_scenario(&mut engine, &export);
+        assert_eq!(kill_scenario_view(&w), expected, "{point}: after restart");
+    }
+    for point in [
+        "parse",
+        "write.index_commit",
+        "export.delivery",
+        "segment.after_sync",
+    ] {
+        assert!(reached.contains(&point), "{point} not reached: {reached:?}");
+    }
 }

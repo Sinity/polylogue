@@ -22,7 +22,7 @@ fn call_with_limit(w: &TestDaemon, id: &str, session: &str, limit: &ReadLimit) -
             via: Channel::Mcp,
         })
         .unwrap();
-    let ask = Ask::Advisory {
+    let ask = BriefRequest::Advisory {
         prompt: "Inspect src/parser.rs".into(),
         cwd: CWD.into(),
         session: SessionId::parse(session).unwrap(),
@@ -32,7 +32,7 @@ fn call_with_limit(w: &TestDaemon, id: &str, session: &str, limit: &ReadLimit) -
             &w.daemon,
             id.into(),
             &ask,
-            Some(polylogue_model::DeliverySender::Mcp),
+            true,
             Default::default(),
             &operation,
         )
@@ -152,6 +152,29 @@ fn advisory_cooldown_and_once_pair_history_have_distinct_lifetimes() {
         call(&w, "second-advisory", "codex:advisory-test")["prepared"]["empty"],
         true
     );
+    // Preparation writes nothing; the hook's receipt records the advisory.
+    assert!(
+        w.daemon
+            .reads
+            .reader()
+            .unwrap()
+            .delivery("first-advisory")
+            .unwrap()
+            .is_none(),
+        "preparation is not emission"
+    );
+    crate::test_answers::ok(
+        crate::test_daemon::Call::new(
+            "internal delivery-event",
+            json!({
+                "delivery": "first-advisory",
+                "outcome": "delivered",
+                "record": first["record"],
+            }),
+        )
+        .channel(command_surface::Via::Hook)
+        .answer(&w.daemon),
+    );
     // A synchronous authored write follows the off-writer handoff and proves it committed.
     operator(
         &w,
@@ -178,7 +201,8 @@ fn advisory_cooldown_and_once_pair_history_have_distinct_lifetimes() {
         .unwrap()
         .unwrap()
         .0;
-    assert!(row.events.is_empty(), "preparation is not emission");
+    assert_eq!(row.events, ["delivered"]);
+    assert_eq!(row.event, polylogue_model::DeliveryEvent::Advice);
     assert_eq!(
         positive(&w, "different-prefix-recipient", "codex:advisory")["delivery"],
         "different-prefix-recipient",
@@ -206,6 +230,74 @@ fn advisory_cooldown_and_once_pair_history_have_distinct_lifetimes() {
     );
 }
 
+/// An advisory the hook printed is one `advice` delivery to its session,
+/// recorded from the hook's receipt with its `delivered` outcome and the
+/// pair it pointed at; preparing it wrote nothing.
+#[test]
+fn advisory_records_its_delivery() {
+    let (w, _) = fixture();
+    let reference = statement(
+        &w,
+        "recorded-advisory-file",
+        AnnotationKind::Decision,
+        "file:src/parser.rs@fixture-commit",
+        Some("cwd:/synthetic/repo"),
+        true,
+    );
+    let advisory = positive(&w, "recorded-advisory", "codex:advisory-recorded");
+    let count = |w: &TestDaemon| {
+        let request = crate::test_daemon::Call::new(
+            "rows",
+            json!({"selection": "deliveries where event:advice"}),
+        );
+        // No rows is an empty answer, not an ok one.
+        crate::test_answers::listing(request.answer(&w.daemon))
+            .value()
+            .expect("the deliveries listing answers")["count"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(count(&w), 0, "preparation is not emission");
+    assert_eq!(advisory["record"]["sender"], "hook");
+    crate::test_answers::ok(
+        crate::test_daemon::Call::new(
+            "internal delivery-event",
+            json!({
+                "delivery": "recorded-advisory",
+                "outcome": "delivered",
+                "detail": "written to the harness hook output",
+                "record": advisory["record"],
+            }),
+        )
+        .channel(command_surface::Via::Hook)
+        .answer(&w.daemon),
+    );
+    // The receipt is queued; a synchronous write commits after it.
+    operator(
+        &w,
+        "after-recorded-advisory",
+        polylogue_model::user::UserWrite::SetSetting {
+            key: "browser.actions".into(),
+            value: "on".into(),
+            machine: None,
+        },
+    );
+    assert_eq!(count(&w), 1);
+    let reader = w.daemon.reads.reader().unwrap();
+    let (row, body) = reader.delivery("recorded-advisory").unwrap().unwrap();
+    assert_eq!(body, advisory["prepared"]["text"].as_str().unwrap());
+    assert_eq!(row.event, polylogue_model::DeliveryEvent::Advice);
+    assert_eq!(row.recipient_id.as_deref(), Some("codex:advisory-recorded"));
+    assert_eq!(row.events, ["delivered"]);
+    assert_eq!(
+        reader.delivery_refs("recorded-advisory").unwrap().unwrap(),
+        [
+            Reference::Annotation(reference).to_string(),
+            "file:src/parser.rs@fixture-commit".to_owned(),
+        ]
+    );
+}
+
 #[test]
 fn an_advisory_store_failure_is_reported() {
     let (w, _) = fixture();
@@ -224,7 +316,7 @@ fn an_advisory_store_failure_is_reported() {
             via: Channel::Mcp,
         })
         .unwrap();
-    let ask = Ask::Advisory {
+    let ask = BriefRequest::Advisory {
         prompt: "Inspect src/parser.rs".into(),
         cwd: CWD.into(),
         session: SessionId::parse("codex:advisory-store-failure").unwrap(),
@@ -245,7 +337,7 @@ fn an_advisory_store_failure_is_reported() {
                 &w.daemon,
                 "advisory-store-failure".into(),
                 &ask,
-                Some(polylogue_model::DeliverySender::Mcp),
+                true,
                 Default::default(),
                 &operation,
             )

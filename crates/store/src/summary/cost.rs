@@ -7,7 +7,6 @@ use rusqlite::{Connection, Transaction, params};
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "cost",
-    products: &[],
     version: Version::Catalog(1),
     kind: Kind::Row(|conn, pk, catalog, out| {
         out.cost = compute(conn, pk, catalog)?;

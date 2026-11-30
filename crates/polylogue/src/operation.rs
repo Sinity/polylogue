@@ -79,13 +79,6 @@ impl Caller {
         self.authorship.via
     }
 
-    /// The sender a prepared context is recorded under: MCP hands it to a
-    /// model and a hook to its harness; the command line and the web show
-    /// it to a person.
-    pub fn sender(&self) -> Option<polylogue_model::DeliverySender> {
-        sender(self.channel())
-    }
-
     /// The request as accepted: its clock, authorship, calling session and
     /// working directory, and the caller's bound and cancellation, which a
     /// write checks before the writer takes it.
@@ -108,15 +101,6 @@ impl Caller {
                 self.outer_deadline,
                 self.stop.clone(),
             )))
-    }
-}
-
-/// The sender a channel's prepared context is recorded under.
-pub fn sender(channel: Channel) -> Option<polylogue_model::DeliverySender> {
-    match channel {
-        Channel::Mcp => Some(polylogue_model::DeliverySender::Mcp),
-        Channel::Hook => Some(polylogue_model::DeliverySender::Hook),
-        _ => None,
     }
 }
 

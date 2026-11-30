@@ -1,4 +1,5 @@
 use super::*;
+use polylogue_store::read::limit::ReadLimit;
 use polylogue_store::{Archive, ArchiveLock, Batch, Change, InputKey, Observation, Writer};
 use std::sync::mpsc::channel;
 use std::time::Duration;
@@ -14,9 +15,6 @@ impl Stored {
         let dir = tempfile::tempdir().unwrap();
         let (archive, lock) = Archive::open_or_create(&dir.path().join("archive")).unwrap();
         let writer = Writer::start(&archive).unwrap();
-        // The new archive's empty build is installed, as a daemon's first
-        // pass over nothing does.
-        polylogue_store::fixture::install_empty_rebuild(&archive, &writer.sender()).unwrap();
         Self {
             writer: Some(writer),
             archive,
@@ -63,7 +61,7 @@ impl Stored {
             )
             .unwrap();
     }
-    fn read(&self, selection: Infer) -> Inference {
+    fn read(&self, selection: InferArguments) -> Inference {
         observe(
             &ReadPool::open(&self.archive).unwrap(),
             &IdleGate::default(),
@@ -72,8 +70,8 @@ impl Stored {
         .unwrap()
     }
 }
-fn selection(origin: Option<&str>, inputs: &[&str], revision: Option<i64>) -> Infer {
-    Infer {
+fn selection(origin: Option<&str>, inputs: &[&str], revision: Option<i64>) -> InferArguments {
+    InferArguments {
         origin: origin.map(str::to_owned),
         inputs: inputs.iter().map(|s| (*s).into()).collect(),
         revision,
@@ -345,7 +343,7 @@ fn idle_inference_yields_at_stream_reads_and_cancellation_releases_its_lease() {
             .unwrap();
         chain.reader(Arc::new(reader.blob_reader().unwrap()))
     };
-    let archive = rusqlite::Connection::open(stored.archive.archive_db()).unwrap();
+    let archive = rusqlite::Connection::open(stored.archive.paths.inputs_db()).unwrap();
     archive.busy_timeout(Duration::ZERO).unwrap();
     let checkpoint = || -> i64 {
         archive
@@ -431,7 +429,7 @@ fn schema_infer_and_unread_use_the_real_daemon_socket() {
         serde_json::json!({"origin": "claude-code", "input": [imported_input]}),
         "schema-infer".into(),
     );
-    let socket = daemon.daemon.archive.root.join("daemon.sock");
+    let socket = daemon.daemon.address().socket;
     let response = crate::client::call(&socket, &request).unwrap();
     let Some(data) = response.value().cloned() else {
         panic!("{response:?}");

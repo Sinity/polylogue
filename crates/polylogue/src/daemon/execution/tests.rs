@@ -1,5 +1,5 @@
 use super::*;
-use crate::daemon::handler::{Bound, Policy, within_limit};
+use crate::daemon::handler::{Policy, ReadTimeLimit, within_limit};
 use crate::test_daemon;
 use std::time::{Duration, Instant};
 
@@ -174,7 +174,7 @@ fn write_requests_do_not_enter_a_read_scope_even_with_an_expired_cancelled_limit
         crate::test_daemon::Call::new("embed", serde_json::json!({"yes":true})),
     ] {
         let policy = policy(&request);
-        assert_eq!(policy.bound, Bound::None, "{}", request.operation);
+        assert_eq!(policy.bound, ReadTimeLimit::None, "{}", request.operation);
         let response = within_limit(&limit, false, false, "write", &|| None, || {
             assert!(ReadLimit::current().is_none());
             super::super::service::ok(serde_json::json!({"done": true}))
@@ -193,7 +193,7 @@ fn streamed_read_has_no_default_deadline_and_explicit_deadlines_still_apply() {
         serde_json::json!({"selection":"sessions", "steps":[{"verb":"read", "delivery":"stream", "format":"json"}]}),
     );
     let policy = policy(&call);
-    assert_eq!(policy.bound, Bound::CallerOnly);
+    assert_eq!(policy.bound, ReadTimeLimit::CallerOnly);
     let row = crate::commands::command("rows").unwrap();
     let limit_for = |deadline, caller: &crate::operation::Caller| {
         crate::daemon::handler::limit(deadline, &policy, row.latency, caller)
@@ -240,7 +240,7 @@ fn other_read_requests_use_their_operation_name_in_refusals() {
 }
 
 #[test]
-fn context_writes_keep_the_read_phase_deadline() {
+fn a_brief_is_a_read_with_the_whole_deadline() {
     let daemon = test_daemon::start("synthetic context deadline");
     let request = crate::test_daemon::Call::new(
         "rows",
@@ -249,7 +249,8 @@ fn context_writes_keep_the_read_phase_deadline() {
     .id("synthetic-context")
     .channel(command_surface::Via::Mcp);
     let policy = policy(&request);
-    assert!(policy.changes_archive && policy.bound == Bound::UntilHandOver);
+    // A brief writes nothing (agent-context.md#deliveries).
+    assert!(!policy.changes_archive && policy.bound == ReadTimeLimit::Whole);
     let response = request
         .within(&ReadLimit::new(Duration::ZERO, Default::default()))
         .answer(&daemon.daemon);
@@ -266,7 +267,8 @@ fn an_authored_write_commits_with_an_expired_read_deadline() {
         "set",
         serde_json::json!({"key":"browser.actions", "value":"on"}),
     )
-    .id(id.clone().as_ref());
+    .id(id.clone().as_ref())
+    .by_operator();
     // A pure write has no read deadline (docs/latency.md, writes and deadlines).
     call.deadline = command_surface::Deadline::Milliseconds(0);
     let response = call.answer(&daemon.daemon);

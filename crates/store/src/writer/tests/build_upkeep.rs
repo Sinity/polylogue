@@ -43,7 +43,7 @@ fn event_reference(event: &Event) -> String {
     )
 }
 
-fn move_events(restart_after_install: bool) -> SessionEvents {
+fn move_events(restart: bool) -> SessionEvents {
     let mut w = test_archive();
     let copy = SessionId::parse("ai-studio:content-copy").unwrap();
     let known = SessionId::parse("ai-studio:drive-file").unwrap();
@@ -56,7 +56,7 @@ fn move_events(restart_after_install: bool) -> SessionEvents {
     input.parse[0].output.events.push(copied_event(&copy));
     w.store_reading(input, Some(&SOURCE_RECORD)).unwrap();
     w.writer.derive().unwrap();
-    if restart_after_install {
+    if restart {
         w.writer.stop();
         w.archive = w.archive.reopened();
         w.writer = Writer::start(&w.archive).unwrap();
@@ -89,12 +89,12 @@ fn move_events(restart_after_install: bool) -> SessionEvents {
 }
 
 #[test]
-fn installed_build_moves_copy_events_like_a_restarted_writer() {
+fn a_restarted_writer_moves_copy_events_as_one_that_kept_running() {
     assert_eq!(move_events(false), move_events(true));
 }
 
 #[test]
-fn rebuilding_an_aliased_session_keeps_unchanged_and_rewritten_event_ids() {
+fn reading_an_aliased_session_again_keeps_unchanged_and_rewritten_event_ids() {
     let w = test_archive();
     let copy = SessionId::parse("ai-studio:content-copy").unwrap();
     let known = SessionId::parse("ai-studio:drive-file").unwrap();
@@ -159,19 +159,143 @@ fn rebuilding_an_aliased_session_keeps_unchanged_and_rewritten_event_ids() {
             .collect()
     );
 
-    // Aliases require both sessions to be assembled from the loaded index.
+    // From an empty index the ordinary writer reads each chain whole again,
+    // both in one transaction and the declaring input first: the alias is
+    // known before the copy's rows arrive, the reverse of the order above.
     let w = w.reopened_without_index();
-    let writer = w.writer.sender();
-    let mut run = crate::index::rebuild::RebuildWorker::create(&w.archive, 0, 32 << 20).unwrap();
-    for (mut input, chain) in inputs {
-        let mut reading = run
-            .begin(&writer, &input.input, chain, input.length)
-            .unwrap();
-        for part in std::mem::take(&mut input.parse) {
-            crate::parse::ParseSink::part(&mut reading, part).unwrap();
-        }
-        crate::parse::ParseSink::end(Box::new(reading)).unwrap();
-    }
-    crate::fixture::rebuild_from_runs(&w.archive, &writer, run.finish().unwrap()).unwrap();
+    let group = inputs
+        .into_iter()
+        .rev()
+        .map(|(mut batch, chain)| {
+            batch.change = Change::Reparse { chain };
+            batch.observation = None;
+            crate::staging::PreparedBatch {
+                batch,
+                files: Vec::new(),
+            }
+        })
+        .collect();
+    let results = w.writer.store_group(group).unwrap();
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    w.writer.derive().unwrap();
     assert_eq!(selected(&w, &sessions), before);
+}
+
+/// A copy's messages are named in both forms `writer/identity.rs` renames:
+/// `<origin>:<session>~<rest>` and the session-scoped native
+/// `<origin>:<length>:<session>#<rest>`. Shown in the session that records
+/// the copy as an alias, each finds the copy's parse through
+/// `composed_message_parse`, which reads trace and message times from.
+#[test]
+fn a_copied_session_finds_its_parses_through_both_renamed_id_forms() {
+    let w = test_archive();
+    let copy = SessionId::parse("ai-studio:content-copy").unwrap();
+    let known = SessionId::parse("ai-studio:drive-file").unwrap();
+    let message = |id: &str, text: &str| {
+        let mut message = text_message("m", "m", Role::User, text, None);
+        message.id = MessageId::parse(id).unwrap();
+        message.session = copy.clone();
+        message
+    };
+    let mut copied = batch(
+        "copied",
+        Route::Capture,
+        0,
+        vec![
+            row(1, message("ai-studio:content-copy~tilde", "tilde form")),
+            row(
+                2,
+                message("ai-studio:12:content-copy#scoped", "scoped form"),
+            ),
+        ],
+        &[],
+    );
+    copied.parse[0]
+        .output
+        .sessions
+        .push(Session::new(copy.clone(), SessionKind::Main));
+    w.store_reading(copied, Some(&SOURCE_RECORD)).unwrap();
+    let mut native = batch("native", Route::Live, 0, vec![], &[]);
+    let mut facts = Session::new(known.clone(), SessionKind::Main);
+    facts.aliases.push(copy.clone());
+    native.parse[0].output.sessions.push(facts);
+    w.store_reading(native, Some(&SOURCE_RECORD)).unwrap();
+    w.writer.derive().unwrap();
+
+    let index = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let found: Vec<(String, String, i64)> = index
+        .prepare(
+            "SELECT m.id, s.id, (SELECT count(*) FROM composed_message_parse c WHERE c.message_pk = m.pk)
+             FROM message m JOIN session s ON s.pk = m.session_pk ORDER BY m.id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        found,
+        [
+            (
+                "ai-studio:10:drive-file#scoped".to_owned(),
+                known.to_string(),
+                1
+            ),
+            (
+                "ai-studio:drive-file~tilde".to_owned(),
+                known.to_string(),
+                1
+            ),
+        ]
+    );
+}
+
+/// A session whose last line moves to another session keeps no line state
+/// and reads as an empty item index, the same as a session that never had a
+/// line (plnext-o54o).
+#[test]
+fn a_session_that_loses_its_last_line_reads_like_one_that_never_had_one() {
+    let first = batch(
+        "a",
+        Route::Live,
+        0,
+        vec![row(1, text_message("m", "x", Role::User, "moving", None))],
+        &["x", "y"],
+    );
+    let mut moved = first.clone();
+    moved.parse[0].output.messages[0].message.session = sid("y");
+    let read = |w: &TestArchive| {
+        w.writer.derive().unwrap();
+        let pool = ReadPool::open(&w.archive).unwrap();
+        let r = pool.reader().unwrap();
+        let items = r.item_index(&sid("x")).unwrap().map(|items| items.entries);
+        let state = r
+            .query(
+                "SELECT d.state IS NULL AS empty FROM summary_state d JOIN session s ON s.pk = d.session_pk
+                 WHERE s.id = 'claude-code:x' AND d.name = 'transcript_lines'",
+                &[],
+            )
+            .unwrap();
+        (items, state)
+    };
+    // The line leaves: the chain is read again with the message in `y`.
+    let lost = test_archive();
+    let chain = lost
+        .store_reading(first, Some(&SOURCE_RECORD))
+        .unwrap()
+        .chain;
+    lost.writer.derive().unwrap();
+    let mut parse = Replacement::new().unwrap();
+    let mut replacement = moved.clone();
+    parse.push(&mut replacement.parse[0]).unwrap();
+    lost.writer
+        .replace_chain(replacement.input, chain, replacement.length, parse)
+        .unwrap();
+    let after_loss = read(&lost);
+    // Never had one: the same reading from the start.
+    let never = test_archive();
+    never.store_reading(moved, Some(&SOURCE_RECORD)).unwrap();
+    assert_eq!(after_loss, read(&never));
+    assert_eq!(after_loss.0, Some(Vec::new()));
+    assert_eq!(after_loss.1, vec![serde_json::json!({"empty": 1})]);
 }

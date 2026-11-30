@@ -55,20 +55,10 @@ impl ClaudeHome {
         )
     }
 
-    /// [`Self::engine`] on an archive with an installed index: a new
-    /// archive's first pass, run without sources, installs its empty
-    /// rebuild, as a daemon started before any file is found does
-    /// (docs/installing.md). Imports then parse into the installed index;
-    /// with none installed they are stored and read after the rebuild.
+    /// [`Self::engine`]: opening an archive installs an empty index when it
+    /// has none, so imports parse into it at once.
     pub fn installed_engine(&self, chunk: u64) -> (Engine, ArchiveLock) {
-        let (mut engine, lock) = self.engine(chunk);
-        if engine.archive.index_build().is_some() {
-            engine.config.reads_sources = false;
-            let pass = engine.run_pass().expect("install the empty rebuild");
-            assert!(pass.errors.is_empty(), "{pass:?}");
-            engine.config.reads_sources = true;
-        }
-        (engine, lock)
+        self.engine(chunk)
     }
 
     /// A session file in the project directory.
@@ -140,16 +130,15 @@ pub fn install_empty_index(engine: &mut Engine) {
     let pass = engine.run_pass().expect("the first pass");
     engine.config.reads_sources = reads_sources;
     assert!(pass.errors.is_empty(), "{pass:?}");
-    assert!(
-        engine.archive.index_build().is_none(),
-        "the index is installed"
-    );
 }
 
-/// Deletes `index.db` (and its WAL files) of a closed archive.
+/// Deletes the index file (and its WAL files) of a closed archive.
 pub fn delete_index(root: &Path) {
+    let index = Archive::at(root).index_db();
     for suffix in ["", "-wal", "-shm"] {
-        let _ = fs::remove_file(root.join(format!("index.db{suffix}")));
+        let mut path = index.clone().into_os_string();
+        path.push(suffix);
+        let _ = fs::remove_file(path);
     }
 }
 

@@ -1,6 +1,6 @@
 //! Recorded clocks and interval calculations. No notes, settings or clock reads.
 use super::Selection;
-use crate::encoding::Columns as _;
+use crate::row::Columns as _;
 use crate::session_sql;
 use crate::{Reader, Result};
 use polylogue_model::derived::CLUSTER_GAP_MS;
@@ -162,26 +162,39 @@ pub(crate) enum TimeRow<'a> {
     Untimed(&'a UntimedRows),
 }
 
-/// Attribute the call as one interval even when its command contains several stages.
+/// The key a tool call's time is attributed under. A shell call of one
+/// stage is keyed by its normalized command; a compound one, attributed as
+/// one interval, by its stages' command names (program, and the subcommand
+/// of a multi-command program) in order, so calls that differ only in their
+/// arguments share a key (docs/measures.md, where the time went).
 pub(crate) fn tool_time_key(
     action: Option<&str>,
-    tool: &str,
+    tool: Option<&str>,
     command: Option<&str>,
     normalized: Option<&str>,
 ) -> String {
+    // A call with neither an action nor a tool name is of no known kind.
+    let named = action
+        .or(tool)
+        .unwrap_or(polylogue_model::ToolAction::Other.as_str());
     if action == Some("shell") {
         if let Some(command) = command
-            && normalized != Some(command)
-            && matches!(
-                polylogue_model::command::parse(command),
-                polylogue_model::command::Line::Stages(stages) if stages.len() > 1
-            )
+            && let polylogue_model::command::Line::Stages(stages) =
+                polylogue_model::command::parse(command)
+            && stages.len() > 1
         {
-            return command.to_owned();
+            return stages
+                .iter()
+                .map(|stage| match stage.subcommand() {
+                    Some(subcommand) => format!("{} {subcommand}", stage.program),
+                    None => stage.program.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join(" && ");
         }
-        return normalized.unwrap_or(tool).to_owned();
+        return normalized.unwrap_or(named).to_owned();
     }
-    action.unwrap_or(tool).to_owned()
+    named.to_owned()
 }
 
 /// The session's own messages and their calls, in session order.
@@ -226,7 +239,7 @@ fn read_rows(conn: &Connection, pk: i64) -> Result<(Vec<Message>, Vec<Tool>)> {
                 .ok_or(rusqlite::Error::InvalidQuery)?,
             key: tool_time_key(
                 r.get::<_, Option<String>>(6)?.as_deref(),
-                &r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(0)?.as_deref(),
                 r.get::<_, Option<String>>(7)?.as_deref(),
                 r.get::<_, Option<String>>(8)?.as_deref(),
             ),
@@ -588,12 +601,13 @@ fn split(
 }
 
 pub(crate) fn write(conn: &Connection, pk: i64, span: &Span, parties: &[PartyTime]) -> Result<()> {
-    conn.prepare_cached("INSERT OR REPLACE INTO session_span(session_pk,first_at,last_at,time_source,wall_ms,clustered_ms,tool_sum_ms,tool_union_ms,tool_overlap_ms,tool_untimed,tool_no_result,tool_same_timestamp,tool_reversed,timed_messages,untimed_messages,unordered_gaps,first_failure_at,prompts_to_failure,prompted,ends_with,ends_with_message,last_stop_reason) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)")?
+    conn.prepare_cached("INSERT OR REPLACE INTO session_timing(session_pk,first_at,last_at,time_source,wall_ms,clustered_ms,tool_sum_ms,tool_union_ms,tool_overlap_ms,tool_untimed,tool_no_result,tool_same_timestamp,tool_reversed,timed_messages,untimed_messages,unordered_gaps,first_failure_at,prompts_to_failure,prompted,ends_with,ends_with_message,last_stop_reason) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)")?
         .execute(params![pk,span.first_at,span.last_at,span.time_source,span.wall_ms,span.clustered_ms,span.tool_sum_ms,span.tool_union_ms,span.tool_overlap_ms,span.tool_untimed,span.tool_no_result,span.tool_same_timestamp,span.tool_reversed,span.timed_messages,span.untimed_messages,span.unordered_gaps,span.first_failure_at,span.prompts_to_failure,span.prompted,span.ends_with,span.ends_with_message,span.last_stop_reason])?;
-    conn.prepare_cached("DELETE FROM session_time WHERE session_pk=?1")?
+    conn.prepare_cached("DELETE FROM session_party_time WHERE session_pk=?1")?
         .execute([pk])?;
-    let mut statement = conn
-        .prepare_cached("INSERT INTO session_time(session_pk,party,key,ms) VALUES(?1,?2,?3,?4)")?;
+    let mut statement = conn.prepare_cached(
+        "INSERT INTO session_party_time(session_pk,party,key,ms) VALUES(?1,?2,?3,?4)",
+    )?;
     for l in parties {
         statement.execute(params![pk, l.party.as_str(), l.key, l.ms])?;
     }
@@ -630,7 +644,7 @@ fn span_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Span> {
 fn stored(conn: &Connection, pk: i64) -> Result<Option<Span>> {
     Ok(conn
         .prepare_cached(&format!(
-            "SELECT {SPAN_COLUMNS} FROM session_span WHERE session_pk=?1"
+            "SELECT {SPAN_COLUMNS} FROM session_timing WHERE session_pk=?1"
         ))?
         .query_row([pk], span_row)
         .optional()?)
@@ -663,7 +677,7 @@ pub(crate) fn selected_spans(
         .map(|c| format!("f.{c}"))
         .collect::<Vec<_>>()
         .join(",");
-    let spans=conn.prepare(&format!("SELECT {columns} FROM session s JOIN session_span f ON f.session_pk=s.pk WHERE {condition} AND {}",session_sql::current("s","session_span")))?.query_map(rusqlite::params_from_iter(params.iter()),span_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let spans=conn.prepare(&format!("SELECT {columns} FROM session s JOIN session_timing f ON f.session_pk=s.pk WHERE {condition} AND {}",session_sql::current("s","session_span")))?.query_map(rusqlite::params_from_iter(params.iter()),span_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
     let pending = count as u64 - spans.len() as u64;
     Ok((spans, pending))
 }
@@ -684,7 +698,7 @@ pub(crate) fn read(
     let span = stored(conn, pk)?;
     let parties = conn
         .prepare_cached(
-            "SELECT party,key,ms FROM session_time WHERE session_pk=?1 ORDER BY party,key",
+            "SELECT party,key,ms FROM session_party_time WHERE session_pk=?1 ORDER BY party,key",
         )?
         .query_map([pk], |r| {
             Ok(PartyTime {

@@ -95,7 +95,7 @@ fn an_unreferenced_private_stage_is_refused_before_any_group_installation() {
         store.extent(&hashed_blobs::Hash(stray_hash.0)),
         Err(StoreError::NotFound(_))
     ));
-    let db = crate::archive::open_read(&archive.archive_db()).unwrap();
+    let db = crate::archive::open_read(&archive.paths.inputs_db()).unwrap();
     assert_eq!(
         db.query_row("SELECT count(*) FROM blob", [], |r| r.get::<_, i64>(0))
             .unwrap(),
@@ -136,7 +136,9 @@ fn open_releases_encoded_preparations_after_process_death() {
     {
         let directory = tempfile::tempdir().unwrap();
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command
+        // The child parks until it is killed; it dies with this test's
+        // thread if the test ends first.
+        polylogue_testkit::die_with_parent(&mut command)
             .args([
                 "--exact",
                 "writer::capture::tests::encoded_preparation_crash_child",
@@ -158,7 +160,13 @@ fn open_releases_encoded_preparations_after_process_death() {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let path = directory.path().join("archive");
-        assert_eq!(std::fs::read_dir(path.join("staging")).unwrap().count(), 1);
+        // A small encoding is held in memory: nothing is staged on disk
+        // while the process lives, so nothing is left once it dies.
+        let staging = crate::paths::HomePaths::of(&path).staging_dir();
+        assert_eq!(
+            std::fs::read_dir(&staging).map_or(0, |entries| entries.count()),
+            0
+        );
         child.kill().unwrap();
         assert!(!child.wait().unwrap().success());
         let (archive, _lock) = Archive::open_or_create(&path).unwrap();
@@ -186,8 +194,7 @@ fn late_encoding_refusal_spools_no_group_and_reopen_retries() {
                 files: vec![prepared],
             });
         }
-        let late = group[1].files[0].staged_path().to_path_buf();
-        std::fs::write(late, b"synthetic damaged encoding").unwrap();
+        group[1].files[0].replace_encoding(b"synthetic damaged encoding");
         let result = writer.store_group(group).unwrap();
         assert_eq!(result.len(), 2);
         assert!(result.iter().all(Result::is_err));
@@ -238,10 +245,10 @@ fn an_equal_length_change_to_a_staged_file_is_refused_at_append() {
     item.new_blob = Some(NewBlob::whole(prepared.hash(), prepared.len()));
     // One encoded byte changes and the length stays: only the append's
     // encoded digest can see it.
-    let path = prepared.staged_path().to_path_buf();
-    let mut encoded = std::fs::read(&path).unwrap();
+    let mut prepared = prepared;
+    let mut encoded = prepared.encoding();
     encoded[0] ^= 1;
-    std::fs::write(&path, &encoded).unwrap();
+    prepared.replace_encoding(&encoded);
     let results = writer
         .store_group(vec![crate::staging::PreparedBatch {
             batch: item,
@@ -278,13 +285,13 @@ fn an_equal_length_change_to_a_staged_file_is_refused_at_append() {
         .unwrap();
 }
 
-fn reading(input: &str, chain: i64, length: u64) -> PreparedBatch {
+fn prepared(input: &str, chain: i64, length: u64) -> PreparedBatch {
     PreparedBatch {
         batch: Batch {
             input: InputKey {
                 id: input.into(),
                 // An imported input can keep export-file as its register
-                // format while its reading uses the recognized provider.
+                // format while its parse uses the recognized provider.
                 format: "claude-code".into(),
                 route: polylogue_model::Route::Live,
             },
@@ -304,8 +311,8 @@ fn reading(input: &str, chain: i64, length: u64) -> PreparedBatch {
 
 fn kept() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(&crate::schema::ARCHIVE).unwrap();
-    conn.execute("INSERT INTO input VALUES ('input','synthetic')", [])
+    crate::authored_records::test_db::attach(&conn, "inputs", crate::schema::INPUTS.base);
+    conn.execute("INSERT INTO inputs.input VALUES ('input','synthetic')", [])
         .unwrap();
     conn
 }
@@ -317,7 +324,7 @@ fn stored_reading_validation_uses_logical_lengths_without_archive_writes() {
     // states. Their parser diagnosis must not require full byte coverage.
     for (number, chain, length) in [(1, 1, 0), (2, 2, 100), (3, 2, 200), (4, 4, 10)] {
         conn.execute(
-            "INSERT INTO revision(input,number,produced,chain,length,commit_seq) VALUES ('input',?1,'rewritten',?2,?3,1)",
+            "INSERT INTO inputs.revision(input,number,kind,chain,length,commit_number) VALUES ('input',?1,'rewritten',?2,?3,1)",
             params![number, chain, length],
         )
         .unwrap();
@@ -331,7 +338,7 @@ fn stored_reading_validation_uses_logical_lengths_without_archive_writes() {
     }))
     .unwrap();
     for (chain, length) in [(1, 0), (2, 0), (2, 100), (2, 200), (4, 10)] {
-        let stored = stored_readings(&conn, &[reading("input", chain, length)])
+        let stored = stored_parses(&conn, &[prepared("input", chain, length)])
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -345,15 +352,15 @@ fn stored_reading_validation_uses_logical_lengths_without_archive_writes() {
         );
     }
     for item in [
-        reading("other", 2, 100),
-        reading("input", 3, 0),
-        reading("input", 2, 201),
-        reading("input", 4, 200),
-        reading("input", 1, 1),
-        reading("input", 1, u64::MAX),
+        prepared("other", 2, 100),
+        prepared("input", 3, 0),
+        prepared("input", 2, 201),
+        prepared("input", 4, 200),
+        prepared("input", 1, 1),
+        prepared("input", 1, u64::MAX),
     ] {
         assert!(matches!(
-            stored_readings(&conn, &[item]),
+            stored_parses(&conn, &[item]),
             Err(StoreError::Invalid(_) | StoreError::Internal(_))
         ));
     }
@@ -361,13 +368,13 @@ fn stored_reading_validation_uses_logical_lengths_without_archive_writes() {
 
 /// Where each batch of a group that only reads stored bytes is, as the
 /// archive writer answers it without writing.
-fn stored_readings(conn: &Connection, group: &[PreparedBatch]) -> Result<Option<Vec<StoredInput>>> {
+fn stored_parses(conn: &Connection, group: &[PreparedBatch]) -> Result<Option<Vec<StoredInput>>> {
     group
         .iter()
         .map(|item| {
             Ok(StoredInput {
                 input: item.batch.input.id.clone(),
-                chain: crate::archive::writer::captured::stored_reading_chain(conn, &item.batch)?,
+                chain: crate::archive::writer::captured::stored_parse_chain(conn, &item.batch)?,
                 length: item.batch.length,
                 already_stored: true,
                 bytes_written: 0,
@@ -383,7 +390,7 @@ fn validation_steps(revisions: usize) -> usize {
         let tx = conn.transaction().unwrap();
         for number in 1..=revisions {
             tx.execute(
-                "INSERT INTO revision(input,number,produced,chain,length,commit_seq) VALUES ('input',?1,'appended',1,?1,1)",
+                "INSERT INTO inputs.revision(input,number,kind,chain,length,commit_number) VALUES ('input',?1,'appended',1,?1,1)",
                 [number as i64],
             )
             .unwrap();
@@ -400,7 +407,7 @@ fn validation_steps(revisions: usize) -> usize {
         }),
     )
     .unwrap();
-    let stored = stored_readings(&conn, &[reading("input", 1, revisions as u64)])
+    let stored = stored_parses(&conn, &[prepared("input", 1, revisions as u64)])
         .unwrap()
         .unwrap();
     assert_eq!(stored[0].length, revisions as u64);

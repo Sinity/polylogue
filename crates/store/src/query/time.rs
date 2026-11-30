@@ -10,18 +10,19 @@ pub trait Milliseconds {
 }
 impl Milliseconds for Time {
     fn start_ms(self) -> i64 {
-        crate::calendar::boundary_ms(self.start())
+        ceil_ms(self.start())
     }
     fn end_ms(self) -> Result<i64, QueryError> {
         match self {
-            Time::Span { end, .. } => Ok(crate::calendar::boundary_ms(end)),
-            Time::Instant { at } => i64::try_from(at.as_nanosecond().div_euclid(1_000_000))
-                .expect("jiff timestamps fit the millisecond index")
-                .checked_add(1)
-                .ok_or_else(|| QueryError::Invalid {
-                    message: "time boundary cannot be represented by the index".into(),
-                    position: 0,
-                }),
+            Time::Span { end, .. } => Ok(ceil_ms(end)),
+            Time::Instant { at } => {
+                floor_ms(at)
+                    .checked_add(1)
+                    .ok_or_else(|| QueryError::Invalid {
+                        message: "time boundary cannot be represented by the index".into(),
+                        position: 0,
+                    })
+            }
         }
     }
 }

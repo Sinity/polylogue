@@ -5,11 +5,11 @@ mod parent_check;
 use super::*;
 use crate::fixture::writer::WriterArchive;
 use polylogue_model::{
-    ChangePosition, SessionId, Timestamp,
+    ReadPosition, SessionId, Timestamp,
     authorship::{Author, Authorship, Channel},
     query_objects::{
         ExecutionBinding, ExecutionPresentation, QueryExecutionOptions, QueryRunOutcome,
-        ReadSpanBinding, ReplayBinding, RunBinding, RunOutcome,
+        ReadSpanBinding, RerunBinding, RunBinding, RunOutcome,
     },
 };
 use query_language::{
@@ -17,7 +17,7 @@ use query_language::{
     time::{Clock, DaySetting},
 };
 
-pub(super) fn question(text: &str) -> QueryObject {
+pub(super) fn sample_object(text: &str) -> QueryObject {
     polylogue_query::plan::prepare(text, &polylogue_query::Bindings::default(), |_| Ok(()))
         .unwrap()
         .query_object()
@@ -37,7 +37,7 @@ fn run_id(label: &str) -> polylogue_model::RunId {
     .unwrap()
 }
 
-pub(super) fn run(object: &QueryObject, id: &str, at: i64, position: ChangePosition) -> QueryRun {
+pub(super) fn run(object: &QueryObject, id: &str, at: i64, position: ReadPosition) -> QueryRun {
     let clock = Clock::new(
         jiff::Timestamp::from_millisecond(at).unwrap(),
         DaySetting::new(
@@ -75,19 +75,21 @@ pub(super) fn run(object: &QueryObject, id: &str, at: i64, position: ChangePosit
                 accepted_request: Some(
                     serde_json::json!({"id":"accepted-request-id","operation":"rows","arguments":{"selection":"sessions"}}),
                 ),
-                replay: ReplayBinding {
+                replay: RerunBinding {
                     bound_ast: object.query.clone(),
                     source_outputs: object.source_outputs.clone(),
                     definitions: vec![],
                     context: CursorContext {
-                        question: object.id,
+                        query: object.id,
                         clock: clock.wire(),
                         resolved_times: vec![],
                         random_seed: 7,
                         read_positions: BTreeMap::from([
                             ("index_instance".into(), position.index_instance),
                             ("index".into(), position.index.to_string()),
-                            ("archive".into(), position.archive.to_string()),
+                            ("inputs".into(), position.inputs.to_string()),
+                            ("authored".into(), position.authored.to_string()),
+                            ("queries".into(), position.queries.to_string()),
                         ]),
                         versions: BTreeMap::from([("compiler".into(), "shared-query-v1".into())]),
                     },
@@ -115,20 +117,20 @@ fn outcome(run: &QueryRun, count: u64) -> QueryRunOutcome {
 #[test]
 fn query_objects_keep_one_body_and_reject_forged_identity() {
     let archive = WriterArchive::new();
-    let first = question("sessions where title:focus | limit 5");
+    let first = sample_object("sessions where title:focus | limit 5");
     archive
         .writer
         .archive()
         .query_object(first.clone(), None)
         .unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let position = pool.reader().unwrap().change_position().unwrap();
+    let position = pool.reader().unwrap().read_position().unwrap();
     archive
         .writer
         .archive()
         .query_object(first.clone(), None)
         .unwrap();
-    assert_eq!(pool.reader().unwrap().change_position().unwrap(), position);
+    assert_eq!(pool.reader().unwrap().read_position().unwrap(), position);
     let read = pool
         .reader()
         .unwrap()
@@ -142,15 +144,15 @@ fn query_objects_keep_one_body_and_reject_forged_identity() {
             .query_object(&first.id.to_string()[..7])
             .is_err()
     );
-    let equivalent = question("sessions  where title:focus | limit 5");
+    let equivalent = sample_object("sessions  where title:focus | limit 5");
     assert_eq!(equivalent.id, first.id);
     archive
         .writer
         .archive()
         .query_object(equivalent, None)
         .unwrap();
-    assert_eq!(pool.reader().unwrap().change_position().unwrap(), position);
-    let mut forged = question("sessions where title:focus | limit 6");
+    assert_eq!(pool.reader().unwrap().read_position().unwrap(), position);
+    let mut forged = sample_object("sessions where title:focus | limit 6");
     forged.id = first.id;
     assert!(archive.writer.archive().query_object(forged, None).is_err());
     assert_eq!(
@@ -166,7 +168,7 @@ fn query_objects_keep_one_body_and_reject_forged_identity() {
 #[test]
 fn run_begin_is_visible_before_completion_and_both_facts_are_immutable() {
     let archive = WriterArchive::new();
-    let object = question("sessions where since:7d");
+    let object = sample_object("sessions where since:7d");
     archive
         .writer
         .archive()
@@ -177,7 +179,7 @@ fn run_begin_is_visible_before_completion_and_both_facts_are_immutable() {
         &object,
         "run:opaque:one",
         123_456,
-        pool.reader().unwrap().change_position().unwrap(),
+        pool.reader().unwrap().read_position().unwrap(),
     );
     archive
         .writer
@@ -187,14 +189,14 @@ fn run_begin_is_visible_before_completion_and_both_facts_are_immutable() {
     let reader = pool.reader().unwrap();
     assert_eq!(reader.query_run(&expected.id).unwrap().unwrap(), expected);
     assert!(reader.query_run_outcome(&expected.id).unwrap().is_none());
-    let position = reader.change_position().unwrap();
+    let position = reader.read_position().unwrap();
     drop(reader);
     archive
         .writer
         .archive()
         .begin_query_run(expected.clone(), None)
         .unwrap();
-    assert_eq!(pool.reader().unwrap().change_position().unwrap(), position);
+    assert_eq!(pool.reader().unwrap().read_position().unwrap(), position);
     let mut reordered = expected.binding.original().unwrap().clone();
     let mut envelope = serde_json::Map::new();
     envelope.insert("operation".into(), serde_json::json!("rows"));
@@ -206,13 +208,15 @@ fn run_begin_is_visible_before_completion_and_both_facts_are_immutable() {
     reordered.accepted_request = Some(serde_json::Value::Object(envelope));
     assert_eq!(reordered.hash().unwrap(), expected.binding_hash().unwrap());
     let completed = outcome(&expected, 3);
-    drop(
-        archive
-            .writer
-            .archive()
-            .finish_query_run(completed.clone())
-            .unwrap(),
-    );
+    // The outcome is written by the query writer; wait for its answer.
+    archive
+        .writer
+        .archive()
+        .finish_query_run(completed.clone())
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
     assert!(archive.writer.flush_rows().unwrap().errors.is_empty());
     let reader = pool.reader().unwrap();
     assert_eq!(
@@ -230,7 +234,7 @@ fn run_begin_is_visible_before_completion_and_both_facts_are_immutable() {
         .replay
         .context
         .read_positions
-        .insert("archive".into(), "999".into());
+        .insert("inputs".into(), "999".into());
     assert!(
         archive
             .writer
@@ -288,7 +292,7 @@ fn a_large_question_and_replay_body_survive_writer_restart_whole() {
         "synthetic-word ".repeat(3_000)
     );
     assert!(text.len() > 25_000);
-    let object = question(&text);
+    let object = sample_object(&text);
     let expected;
     {
         let (archive, _lock) = crate::Archive::open_or_create(&path).unwrap();
@@ -299,7 +303,7 @@ fn a_large_question_and_replay_body_survive_writer_restart_whole() {
             &object,
             "large-question",
             42,
-            pool.reader().unwrap().change_position().unwrap(),
+            pool.reader().unwrap().read_position().unwrap(),
         );
         binding.binding.original_mut().unwrap().replay.original_text = text.clone();
         binding
@@ -363,9 +367,9 @@ fn result_output_schemas_require_the_kept_columns() {
     };
     archive.writer.archive().user(request).unwrap();
     let mut bindings = polylogue_query::Bindings::default();
-    bindings.kept.insert(
+    bindings.saved_results.insert(
         "kept".into(),
-        polylogue_query::Kept {
+        polylogue_query::SavedResultSource {
             output_metadata: Default::default(),
             shape: None,
             row_identity: false,
@@ -378,7 +382,7 @@ fn result_output_schemas_require_the_kept_columns() {
         .unwrap()
         .query_object()
         .unwrap();
-    bindings.kept.get_mut("kept").unwrap().columns[0].name = "invented".into();
+    bindings.saved_results.get_mut("kept").unwrap().columns[0].name = "invented".into();
     let forged = polylogue_query::plan::prepare("result:kept", &bindings, |_| Ok(()))
         .unwrap()
         .query_object()
@@ -416,30 +420,19 @@ fn executed_selection_records_its_clock_resolution_and_read_context() {
     {
         let reader = pool.reader().unwrap();
         let options = polylogue_query::Options {
-            clock: Clock::new(
-                "2026-10-29T12:00:00.123456789Z".parse().unwrap(),
-                DaySetting::new(
-                    jiff::tz::TimeZone::get("Europe/Warsaw").unwrap(),
-                    jiff::civil::time(4, 0, 0, 0),
-                )
-                .unwrap(),
-            ),
-            origins: vec![],
             page_size: Some(20),
             random_seed: Some(91),
-            embeddings: false,
-            self_session: None,
-            here: None,
-            seen_marks_of: None,
-            saved: BTreeMap::new(),
-            fields: vec![],
-            kept: BTreeMap::new(),
-            provider_catalog: None,
+            ..crate::fixture::options::query_options(
+                "2026-10-29T12:00:00.123456789Z",
+                "Europe/Warsaw",
+                4,
+                &[],
+            )
         };
         let text = "sessions where since:7d";
         let selection = reader.prepare_selection(text, &options).unwrap();
         let object = selection.query_object().unwrap();
-        let read_position = reader.change_position().unwrap();
+        let read_position = reader.read_position().unwrap();
         archive
             .writer
             .archive()
@@ -480,18 +473,18 @@ fn executed_selection_records_its_clock_resolution_and_read_context() {
         );
         assert_eq!(binding.replay.access_fingerprint, None);
         assert_eq!(binding.replay.original_text, text);
-        let restored = polylogue_query::plan::replay_binding(&binding.replay).unwrap();
-        assert_eq!(restored.question_id(), object.id);
+        let restored = polylogue_query::plan::rerun_binding(&binding.replay).unwrap();
+        assert_eq!(restored.query_id(), object.id);
         assert_eq!(restored.query_object().unwrap(), object);
-        let replay_options = crate::query::execute::options_from_snapshot(
+        let rerun_options = crate::query::execute::options_from_snapshot(
             &binding.query_options,
             options.clock.clone(),
             binding.replay.context.random_seed,
             None,
         );
-        let replay_program = reader.lower_plan(&restored, &replay_options).unwrap();
+        let rerun_program = reader.lower_plan(&restored, &rerun_options).unwrap();
         assert_eq!(
-            replay_program.resolved_times,
+            rerun_program.resolved_times,
             selection.program().resolved_times
         );
 
@@ -537,7 +530,7 @@ fn writer_keeps_normalized_span_metadata_bound_to_the_accepted_direct_target() {
     };
     use polylogue_model::query_objects::NormalizedReadSpan;
     let archive = WriterArchive::new();
-    let object = question("messages");
+    let object = sample_object("messages");
     archive
         .writer
         .archive()
@@ -581,7 +574,7 @@ fn writer_keeps_normalized_span_metadata_bound_to_the_accepted_direct_target() {
         &object,
         "normalized-span-storage",
         1,
-        pool.reader().unwrap().change_position().unwrap(),
+        pool.reader().unwrap().read_position().unwrap(),
     );
     execution
         .binding
@@ -657,11 +650,13 @@ fn writer_keeps_normalized_span_metadata_bound_to_the_accepted_direct_target() {
 #[test]
 fn object_run_has_no_question_and_query_run_cannot_omit_one() {
     use polylogue_model::query_objects::ObjectExecutionBinding;
-    let object = question("sessions");
-    let position = ChangePosition {
+    let object = sample_object("sessions");
+    let position = ReadPosition {
         index_instance: "synthetic".into(),
         index: 1,
-        archive: 1,
+        inputs: 1,
+        authored: 1,
+        queries: 1,
     };
     let mut original = run(&object, "query", 1, position.clone());
     assert!(validate_run(&original).is_ok());
@@ -686,26 +681,26 @@ fn object_run_has_no_question_and_query_run_cannot_omit_one() {
         }),
     };
     validate_run(&object_run).unwrap();
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch(&crate::schema::QUERY_OBJECTS).unwrap();
-    apply_run(&conn, &object_run, 1, 0).unwrap();
+    let conn = crate::authored_records::test_db::archive();
+    apply_run(&conn, &object_run, 1).unwrap();
     assert_eq!(
-        conn.query_row("SELECT count(*) FROM query", [], |row| row.get::<_, i64>(0))
+        conn.query_row("SELECT count(*) FROM queries.query", [], |row| row
+            .get::<_, i64>(0))
             .unwrap(),
         0
     );
     let stored: (Option<String>, String) = conn
-        .query_row("SELECT query,object_ref FROM query_run", [], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
+        .query_row(
+            "SELECT query,query_reference FROM queries.query_run",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .unwrap();
     assert_eq!(stored, (None, "request:accepted:opaque@#..id".into()));
     let mut invalid = object_run.clone();
     invalid.query_id = Some(object.id);
     assert!(validate_run(&invalid).is_err());
-    let fetched = lookup_run(&conn, Source::Standalone, &object_run.id)
-        .unwrap()
-        .unwrap();
+    let fetched = lookup_run(&conn, &object_run.id).unwrap().unwrap();
     assert_eq!(fetched, object_run);
 }
 
@@ -714,8 +709,8 @@ fn query_commit_positions_share_the_source_cursor() {
     let archive = WriterArchive::new();
     let reads = crate::ReadPool::open(&archive.archive).unwrap();
     let subscription = archive.writer.completion_commits();
-    let first = question("sessions");
-    let before = reads.reader().unwrap().change_position().unwrap();
+    let first = sample_object("sessions");
+    let before = reads.reader().unwrap().read_position().unwrap();
     archive
         .writer
         .archive()
@@ -723,8 +718,8 @@ fn query_commit_positions_share_the_source_cursor() {
         .unwrap();
     subscription.try_recv().unwrap();
     let reader = reads.reader().unwrap();
-    let after = reader.change_position().unwrap();
-    assert!(after.archive > before.archive);
+    let after = reader.read_position().unwrap();
+    assert!(after.queries > before.queries);
     drop(reader);
     // A repeat keeps its first position and emits no new commit cue.
     archive
@@ -736,55 +731,19 @@ fn query_commit_positions_share_the_source_cursor() {
         subscription.try_recv(),
         Err(std::sync::mpsc::TryRecvError::Empty)
     ));
-    assert_eq!(reads.reader().unwrap().change_position().unwrap(), after);
-    let conn = Connection::open(archive.archive.archive_db()).unwrap();
-    let original: Vec<u8> = conn
-        .query_row(
-            "SELECT object FROM query WHERE hash=?1",
-            [first.id.to_string()],
-            |row| row.get(0),
-        )
-        .unwrap();
+    assert_eq!(reads.reader().unwrap().read_position().unwrap(), after);
+    let conn = Connection::open(archive.archive.paths.queries_db()).unwrap();
     assert_eq!(
         conn.query_row(
-            "SELECT commit_seq FROM query WHERE hash=?1",
+            "SELECT commit_number FROM query WHERE hash=?1",
             [first.id.to_string()],
-            |row| row.get::<_, Option<i64>>(0)
+            |row| row.get::<_, i64>(0)
         )
         .unwrap(),
-        Some(after.archive)
-    );
-    // A true old NULL row remains unknown even if the same body is offered again.
-    conn.execute(
-        "UPDATE query SET commit_seq=NULL WHERE hash=?1",
-        [first.id.to_string()],
-    )
-    .unwrap();
-    archive
-        .writer
-        .archive()
-        .query_object(first.clone(), None)
-        .unwrap();
-    assert_eq!(
-        conn.query_row(
-            "SELECT commit_seq FROM query WHERE hash=?1",
-            [first.id.to_string()],
-            |row| row.get::<_, Option<i64>>(0)
-        )
-        .unwrap(),
-        None
-    );
-    assert_eq!(
-        conn.query_row(
-            "SELECT object FROM query WHERE hash=?1",
-            [first.id.to_string()],
-            |row| row.get::<_, Vec<u8>>(0)
-        )
-        .unwrap(),
-        original
+        after.queries
     );
     conn.execute_batch("CREATE TRIGGER stop_query BEFORE INSERT ON query BEGIN SELECT raise(ABORT,'stop query'); END").unwrap();
-    let second = question("messages");
+    let second = sample_object("messages");
     let error = archive
         .writer
         .archive()
@@ -794,7 +753,7 @@ fn query_commit_positions_share_the_source_cursor() {
         matches!(&error,StoreError::Sqlite(rusqlite::Error::SqliteFailure(code,Some(message))) if code.extended_code==rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER && message=="stop query"),
         "{error:?}"
     );
-    assert_eq!(reads.reader().unwrap().change_position().unwrap(), after);
+    assert_eq!(reads.reader().unwrap().read_position().unwrap(), after);
     assert!(matches!(
         subscription.try_recv(),
         Err(std::sync::mpsc::TryRecvError::Empty)
@@ -809,12 +768,12 @@ fn query_commit_positions_share_the_source_cursor() {
     let reader = reads.reader().unwrap();
     assert_eq!(
         conn.query_row(
-            "SELECT commit_seq FROM query WHERE hash=?1",
+            "SELECT commit_number FROM query WHERE hash=?1",
             [second.id.to_string()],
-            |row| row.get::<_, Option<i64>>(0)
+            |row| row.get::<_, i64>(0)
         )
         .unwrap(),
-        Some(reader.change_position().unwrap().archive)
+        reader.read_position().unwrap().queries
     );
 }
 

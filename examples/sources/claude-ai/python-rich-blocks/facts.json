@@ -51,5 +51,15 @@
         }
       ]
     }
-  ]
+  ],
+  "counts": {
+    "records": 5,
+    "used": {
+      "assistant": 2,
+      "conversation": 1,
+      "human": 2
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

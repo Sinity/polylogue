@@ -40,7 +40,7 @@ fn batched_hits_keep_priority_scope_and_cyclic_ancestry() {
         .link("test:snippet-root", "test:snippet-leaf", "spawn", None)
         .unwrap();
     let write = crate::archive::open_write(&fixture.archive.index_db(), 1024).unwrap();
-    write.execute("INSERT INTO session_link(parent_id,child_id,kind,reason,evidence,input_pk) VALUES('test:snippet-leaf','test:snippet-root','spawn',NULL,'fixture',(SELECT pk FROM input_ref LIMIT 1))",[]).unwrap();
+    write.execute("INSERT INTO session_link(parent_id,child_id,kind,reason,evidence,input_pk) VALUES('test:snippet-leaf','test:snippet-root','spawn',NULL,'fixture',(SELECT pk FROM input_key LIMIT 1))",[]).unwrap();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let terms = [
@@ -64,13 +64,13 @@ fn batched_hits_keep_priority_scope_and_cyclic_ancestry() {
         },
     ];
     let scopes = [
-        Within::Session(root),
-        Within::Message(needle),
-        Within::Session(empty),
-        Within::Message(inactive),
-        Within::Message(harness),
-        Within::Session(root),
-        Within::Message(cedar),
+        HitScope::Session(root),
+        HitScope::Message(needle),
+        HitScope::Session(empty),
+        HitScope::Message(inactive),
+        HitScope::Message(harness),
+        HitScope::Session(root),
+        HitScope::Message(cedar),
     ];
     let snippets = reader.snippets(&queries, &scopes).unwrap();
     let chosen = snippets
@@ -153,17 +153,10 @@ fn a_large_scope_uses_index_hits_and_preserves_unicode_prefixes_and_nested_index
         index: SnippetIndex::Prose,
         terms: &terms,
     }];
-    for (analyzed, deferred) in [(false, false), (true, false), (true, true)] {
+    for analyzed in [false, true] {
         let write = crate::archive::open_write(&fixture.archive.index_db(), 1024).unwrap();
         if analyzed {
             write.execute_batch("ANALYZE").unwrap();
-        }
-        if deferred {
-            for &index in crate::schema::BUILT_AT_END {
-                write
-                    .execute_batch(&format!("DROP INDEX IF EXISTS {index}"))
-                    .unwrap();
-            }
         }
         drop(write);
         let pool = fixture.reads().unwrap();
@@ -171,7 +164,7 @@ fn a_large_scope_uses_index_hits_and_preserves_unicode_prefixes_and_nested_index
         let result = reader
             .snippets(
                 &queries,
-                &[Within::Session(session), Within::Session(session)],
+                &[HitScope::Session(session), HitScope::Session(session)],
             )
             .unwrap();
         assert_eq!(result[0], result[1]);

@@ -3,7 +3,6 @@ use super::*;
 #[test]
 fn saved_denominator_is_a_query_hash_not_a_name() {
     let mut value = serde_json::json!({"text":"sessions","hash":BlobHash([2;32]),"denominator":format!("query:{}",BlobHash([3;32]))});
-    value["predecessor"] = serde_json::json!({"denominator":format!("query:{}",BlobHash([3;32]))});
     assert_eq!(
         decode(
             super::super::AnnotationKind::SavedQuery,
@@ -11,11 +10,11 @@ fn saved_denominator_is_a_query_hash_not_a_name() {
             Some(&value)
         )
         .unwrap(),
-        Value::SavedQuery(Box::new(Structured::plain(SavedQuery {
+        Value::SavedQuery(Box::new(SavedQuery {
             text: "sessions".into(),
             hash: BlobHash([2; 32]),
             denominator: Some(format!("query:{}", BlobHash([3; 32]))),
-        })))
+        }))
     );
     value["denominator"] = "query:population".into();
     assert_eq!(
@@ -485,7 +484,7 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
             ),
         ),
         (
-            K::Pass,
+            K::RubricRun,
             None,
             Some(
                 serde_json::json!({"rubric":"annotation:rubric@revision","population":"result:population","counts":{"covered":2}}),
@@ -542,7 +541,7 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
             K::Seen,
             Some("session:codex:session"),
             Some(
-                serde_json::json!({"position":{"item":"message:codex:item","at":"generation:2:3"}}),
+                serde_json::json!({"position":{"item":"message:codex:item","at":"generation:2:3:4:5"}}),
             ),
         ),
         (K::Withdrawal, None, None),
@@ -593,11 +592,11 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
         to: vec![],
         enabled: true,
     };
-    let page_value = Value::Page(Box::new(Structured::plain(Page {
+    let page_value = Value::Page(Box::new(Page {
         title: "Project".into(),
         layout: Layout::Linear,
         template: None,
-    })));
+    }));
     let reference = |text| Reference::parse(text).unwrap();
     for kind in K::ALL {
         let (_, key, value) = cases
@@ -605,12 +604,12 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
             .find(|(candidate, _, _)| candidate == kind)
             .unwrap_or_else(|| panic!("missing value for {kind:?}"));
         let expected = match kind {
-            K::Tag => Value::Tag(Box::new(Structured::plain(Tag {
+            K::Tag => Value::Tag(Box::new(Tag {
                 value: Some(serde_json::json!("indexed")),
                 confidence: Some(Probability(number("0.8"))),
-            }))),
+            })),
             K::Highlight | K::Member | K::Withdrawal => Value::Absent,
-            K::Hidden => Value::Text(TextValue::Plain("duplicate".into())),
+            K::Hidden => Value::Text("duplicate".into()),
             K::Note
             | K::Title
             | K::Lesson
@@ -618,30 +617,30 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
             | K::Problem
             | K::Handoff
             | K::Correction
-            | K::Memory => Value::Text(TextValue::Plain("authored text".into())),
+            | K::Memory => Value::Text("authored text".into()),
             K::Claim | K::Finding | K::Question => {
                 Value::Claim(Box::new(ClaimValue::Text("authored text".into())))
             }
             K::Decision => Value::Decision(Box::new(DecisionValue::Text("authored text".into()))),
             K::Outcome => Value::Outcome(Outcome::Partial),
-            K::Forecast => Value::Forecast(Box::new(Structured::plain(Forecast {
+            K::Forecast => Value::Forecast(Box::new(Forecast {
                 probability: Probability(number("0.5")),
                 horizon: Timestamp::parse_rfc3339("2026-11-01T12:00:00Z").unwrap(),
                 resolves_by: "the published result".into(),
-            }))),
-            K::Judgment => Value::Judgment(Box::new(Structured::plain(Judgment {
+            })),
+            K::Judgment => Value::Judgment(Box::new(Judgment {
                 reason: Some("supported".into()),
                 blind: Some(Blind {
                     order: 3,
                     hidden: vec!["author".into(), "model".into()],
                     seed: Some("sample-a".into()),
                 }),
-            }))),
-            K::Comparison => Value::Comparison(Box::new(Structured::plain(Comparison {
+            })),
+            K::Comparison => Value::Comparison(Box::new(Comparison {
                 verdict: Verdict::Tie,
                 rubric: None,
-            }))),
-            K::Rubric => Value::Rubric(Box::new(Structured::plain(Rubric {
+            })),
+            K::Rubric => Value::Rubric(Box::new(Rubric {
                 instructions: "Assess clarity".into(),
                 unit_query: "messages".into(),
                 fields: vec![Field {
@@ -656,18 +655,18 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
                 abstain: true,
                 confidence: false,
                 rationale: None,
-            }))),
-            K::Pass => Value::Pass(Box::new(Structured::plain(Pass {
+            })),
+            K::RubricRun => Value::RubricRun(Box::new(RubricRun {
                 rubric: Some(reference("annotation:rubric@revision")),
                 population: Some(reference("result:population")),
                 counts: BTreeMap::from([("covered".into(), 2)]),
-            }))),
-            K::RubricValue => Value::RubricValue(Box::new(Structured::plain(RubricValue {
+            })),
+            K::RubricValue => Value::RubricValue(Box::new(RubricValue {
                 value: Json::Bool(true),
                 confidence: None,
                 rationale: None,
-            }))),
-            K::Method => Value::Method(Box::new(Structured::plain(Method {
+            })),
+            K::Method => Value::Method(Box::new(Method {
                 inputs: vec!["archive".into()],
                 conditions: vec![Condition {
                     name: "ready".into(),
@@ -679,15 +678,15 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
                 steps: vec!["inspect".into()],
                 expected: "evidence".into(),
                 stop: vec!["source unavailable".into()],
-            }))),
-            K::SavedQuery => Value::SavedQuery(Box::new(Structured::plain(SavedQuery {
+            })),
+            K::SavedQuery => Value::SavedQuery(Box::new(SavedQuery {
                 text: "messages".into(),
                 hash: BlobHash([2; 32]),
                 denominator: None,
-            }))),
-            K::Signal => Value::Signal(Box::new(Structured::plain(rule.clone()))),
+            })),
+            K::Signal => Value::Signal(Box::new(rule.clone())),
             K::Page => page_value.clone(),
-            K::Slot => Value::Slot(Box::new(Structured::plain(Slot {
+            K::Slot => Value::Slot(Box::new(Slot {
                 section: "Evidence".into(),
                 position: number("0.5"),
                 mode: SlotMode::Follow,
@@ -698,125 +697,52 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
                 y: None,
                 w: None,
                 h: None,
-            }))),
-            K::Role => Value::Role(Box::new(Structured::plain(Role {
+            })),
+            K::Role => Value::Role(Box::new(Role {
                 instructions: "Review the evidence".into(),
                 harness: Origin::new("codex").unwrap(),
-            }))),
-            K::Message => Value::Message(Box::new(Structured::plain(SentMessage {
+            })),
+            K::Message => Value::Message(Box::new(SentMessage {
                 text: "Please review".into(),
                 subject: Some(reference("annotation:claim@revision")),
                 reply_to: Some(ReplyTo {
                     page: reference("page:project"),
                     section: "Discussion".into(),
                 }),
-            }))),
-            K::Setting => Value::Setting(Box::new(Structured::plain(Setting {
+            })),
+            K::Setting => Value::Setting(Box::new(Setting {
                 machine: None,
                 value: crate::settings::Value::Boolean(true),
-            }))),
-            K::Seen => Value::Seen(Box::new(Structured::plain(Seen {
+            })),
+            K::Seen => Value::Seen(Box::new(Seen {
                 position: SeenPosition {
                     item: Some("message:codex:item".into()),
-                    at: "generation:2:3".into(),
+                    at: "generation:2:3:4:5".into(),
                 },
-            }))),
+            })),
         };
         assert_eq!(
             decode(*kind, *key, value.as_ref()),
             Ok(expected.clone()),
             "{kind:?}"
         );
-        let (mut with_author, refusal) = match kind {
-            K::Note
-            | K::Title
-            | K::Lesson
-            | K::Goal
-            | K::Problem
-            | K::Handoff
-            | K::Correction
-            | K::Memory => (
-                serde_json::json!({"text":value,"predecessor":{}}),
-                "data did not match any variant of untagged enum TextValue".into(),
-            ),
-            K::Hidden | K::Highlight | K::Withdrawal => (
-                serde_json::json!({"text":value,"predecessor":{}}),
-                "data did not match any variant of untagged enum OptionalTextValue".into(),
-            ),
-            K::Outcome => (
-                serde_json::json!({"text":value,"predecessor":{}}),
-                "data did not match any variant of untagged enum OutcomeValue".into(),
-            ),
-            K::Claim | K::Finding | K::Question => (
-                serde_json::json!({"text":value}),
-                "data did not match any variant of untagged enum ClaimValue".into(),
-            ),
-            K::Decision => (
-                serde_json::json!({"text":value}),
-                "data did not match any variant of untagged enum DecisionValue".into(),
-            ),
-            _ => {
-                let fields = match kind {
-                    K::Tag => "`value` or `confidence`",
-                    K::Forecast => "one of `probability`, `horizon`, `resolves_by`",
-                    K::Judgment => "`reason` or `blind`",
-                    K::Comparison => "`verdict` or `rubric`",
-                    K::Rubric => {
-                        "one of `instructions`, `unit_query`, `fields`, `abstain`, `confidence`, `rationale`"
-                    }
-                    K::Pass => "one of `rubric`, `population`, `counts`",
-                    K::RubricValue => "one of `value`, `confidence`, `rationale`",
-                    K::Method => "one of `inputs`, `conditions`, `steps`, `expected`, `stop`",
-                    K::SavedQuery => "one of `text`, `hash`, `denominator`",
-                    K::Signal => {
-                        "one of `name`, `query`, `fires`, `for`, `min_change`, `deliver`, `target`, `command`, `interrupt`, `quiet_hours`, `rate_limit`, `scope`, `to`, `enabled`"
-                    }
-                    K::Page => "one of `title`, `layout`, `template`",
-                    K::Slot => {
-                        "one of `section`, `position`, `mode`, `heading`, `query`, `caption`, `x`, `y`, `w`, `h`"
-                    }
-                    K::Role => "`instructions` or `harness`",
-                    K::Message => "one of `text`, `subject`, `reply_to`",
-                    K::Setting => "`machine` or `value`",
-                    K::Seen => "`position`",
-                    K::Member => "",
-                    _ => unreachable!(),
-                };
-                let refusal = if fields.is_empty() {
-                    "unknown field `author`, there are no fields".into()
-                } else {
-                    format!("unknown field `author`, expected {fields}")
-                };
-                (
-                    value.clone().unwrap_or_else(|| serde_json::json!({})),
-                    refusal,
-                )
-            }
+        // A value never carries an author: authorship is the request's.
+        let mut with_author = match value {
+            Some(Json::Object(object)) => Json::Object(object.clone()),
+            other => serde_json::json!({ "text": other }),
         };
-        assert_eq!(
-            decode(*kind, *key, Some(&with_author)),
-            Ok(expected),
-            "{kind:?}"
-        );
         with_author["author"] = "operator".into();
-        assert_eq!(
-            decode(*kind, *key, Some(&with_author)),
-            Err(ShapeError {
-                kind: kind.as_str().into(),
-                message: refusal
-            }),
-            "{kind:?}"
-        );
+        assert!(decode(*kind, *key, Some(&with_author)).is_err(), "{kind:?}");
         let without_value = match kind {
             K::Highlight | K::Member | K::Hidden | K::Withdrawal => Ok(Value::Absent),
-            K::Tag => Ok(Value::Tag(Box::new(Structured::plain(Tag {
+            K::Tag => Ok(Value::Tag(Box::new(Tag {
                 value: None,
                 confidence: None,
-            })))),
-            K::Judgment => Ok(Value::Judgment(Box::new(Structured::plain(Judgment {
+            }))),
+            K::Judgment => Ok(Value::Judgment(Box::new(Judgment {
                 reason: None,
                 blind: None,
-            })))),
+            }))),
             _ => Err(ShapeError {
                 kind: kind.as_str().into(),
                 message: "value is required".into(),
@@ -824,12 +750,7 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
         };
         assert_eq!(decode(*kind, *key, None), without_value, "{kind:?}");
     }
-    assert_eq!(
-        decode(K::Outcome, None, Some(&serde_json::json!("complete")))
-            .unwrap_err()
-            .message,
-        "data did not match any variant of untagged enum OutcomeValue"
-    );
+    assert!(decode(K::Outcome, None, Some(&serde_json::json!("complete"))).is_err());
     assert_eq!(
         decode(K::Outcome, None, Some(&serde_json::json!("solved"))),
         Ok(Value::Outcome(Outcome::Solved))
@@ -842,10 +763,10 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
     );
     assert_eq!(
         decode(K::Judgment, Some("accepted"), None),
-        Ok(Value::Judgment(Box::new(Structured::plain(Judgment {
+        Ok(Value::Judgment(Box::new(Judgment {
             reason: None,
             blind: None
-        }))))
+        })))
     );
     let mut page = serde_json::json!({"title":"Project","layout":"linear"});
     assert_eq!(
@@ -862,7 +783,7 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
     let signal = serde_json::json!({"name":"changed","query":"saved:recent"});
     assert_eq!(
         decode(K::Signal, Some("changed"), Some(&signal)),
-        Ok(Value::Signal(Box::new(Structured::plain(rule))))
+        Ok(Value::Signal(Box::new(rule)))
     );
     assert_eq!(
         decode(K::Signal, Some("different"), Some(&signal))
@@ -892,11 +813,11 @@ fn checked_claims_and_experiment_assignments_keep_their_declared_shapes() {
         implies: "the source is absent".into(),
     };
     let claim_value = |check, outcomes| {
-        Value::Claim(Box::new(ClaimValue::Detail(Structured::plain(Claim {
+        Value::Claim(Box::new(ClaimValue::Detail(Claim {
             text: "There is evidence".into(),
             check,
             outcomes,
-        }))))
+        })))
     };
     let mut claim = serde_json::json!({"text":"There is evidence","check":{"query":"messages","expect":"count >= 2"},"outcomes":[{"observation":"no rows","implies":"the source is absent"}]});
     assert_eq!(
@@ -984,12 +905,12 @@ fn checked_claims_and_experiment_assignments_keep_their_declared_shapes() {
     assert_eq!(
         decode(K::Decision, None, Some(&assignment)),
         Ok(Value::Decision(Box::new(DecisionValue::Assignment(
-            Structured::plain(Assignment {
+            Assignment {
                 units: Reference::parse("result:population").unwrap(),
                 arms: vec!["baseline".into(), "changed".into()],
                 method: "seeded:sample-a".into(),
                 assignment: BTreeMap::from([("message:codex:m".into(), "baseline".into())]),
-            })
+            }
         ))))
     );
     let mut invalid = assignment;
@@ -1014,284 +935,32 @@ fn checked_claims_and_experiment_assignments_keep_their_declared_shapes() {
 }
 
 #[test]
-fn python_polylogue_text_keeps_only_its_content() {
-    use super::super::{AnnotationFact, AnnotationKind as K};
-    let original = "original a\u{301}\n\rβ";
-    let metadata = serde_json::json!({"id":"note:older","author":"operator","scope":"repo:claimed","text":"not the body","unknown":{"nested":[1,"kept"]}});
-    let raw = serde_json::json!({"text":original,"predecessor":metadata});
-    let carried = decode(K::Note, None, Some(&raw)).unwrap();
-    let plain = decode(K::Note, None, Some(&serde_json::json!(original))).unwrap();
-    assert_eq!(carried, plain);
-    let Value::Text(text) = carried else {
-        panic!("Python Polylogue text")
-    };
-    assert_eq!(serde_json::to_value(text).unwrap(), raw);
-    assert_eq!(
-        decode_live(K::Note, None, Some(&raw)).unwrap_err().message,
-        "predecessor metadata belongs to the Python Polylogue import"
-    );
-    assert_eq!(
-        decode_live(K::Note, None, Some(&serde_json::json!(original))),
-        Ok(Value::Text(TextValue::Plain(original.into())))
-    );
-    let annotation = AnnotationFact {
-        id: "old".into(),
-        root: "old".into(),
-        kind: K::Note,
-        key: None,
-        value: Some(raw.clone()),
-        author: crate::Author::Unattributed,
-        via: crate::authorship::Channel::Import,
-        machine: "importing-host".into(),
-        created_at: Some(crate::Timestamp::from_unix_ms(0).unwrap()),
-        valid_until: None,
-        links: Vec::new(),
-    };
-    assert_eq!(annotation.text(), Some(original));
-
-    for invalid in [
-        serde_json::json!({"text":original}),
-        serde_json::json!({"text":0,"predecessor":metadata}),
-        serde_json::json!({"text":original,"predecessor":metadata,"author":"operator"}),
-    ] {
-        assert_eq!(
-            decode(K::Note, None, Some(&invalid)).unwrap_err().message,
-            "data did not match any variant of untagged enum TextValue",
-            "{invalid}"
-        );
-    }
-    let absent = serde_json::json!({"text":null,"predecessor":metadata});
-    assert_eq!(
-        decode(K::Withdrawal, None, Some(&absent)).unwrap(),
-        decode(K::Withdrawal, None, None).unwrap()
-    );
-    assert_eq!(
-        decode(K::Note, None, Some(&absent)).unwrap_err().message,
-        "data did not match any variant of untagged enum TextValue"
-    );
-}
-#[test]
-fn python_polylogue_metadata_never_overrides_fields() {
-    use super::super::AnnotationKind as K;
-    let plain = serde_json::json!({"value":"blue","confidence":0.5});
-    let carried = serde_json::json!({"value":"blue","confidence":0.5,"predecessor":{"author":"operator","value":"red","confidence":2,"scope":"repo:other"}});
-    assert_eq!(
-        decode(K::Tag, Some("colour"), Some(&plain)).unwrap(),
-        decode(K::Tag, Some("colour"), Some(&carried)).unwrap()
-    );
-    let typed: Structured<Tag> = serde_json::from_value(carried.clone()).unwrap();
-    assert_eq!(typed.fields.value, Some(serde_json::json!("blue")));
-    assert_eq!(serde_json::to_value(typed).unwrap(), carried);
-    let tag = Value::Tag(Box::new(Structured::plain(Tag {
-        value: Some(serde_json::json!("blue")),
-        confidence: Some(Probability(number("0.5"))),
-    })));
-    assert_eq!(
-        decode_live(K::Tag, Some("colour"), Some(&plain)),
-        Ok(tag.clone())
-    );
-    assert_eq!(
-        decode_live(K::Tag, Some("colour"), Some(&carried))
-            .unwrap_err()
-            .message,
-        "predecessor metadata belongs to the Python Polylogue import"
-    );
-    let mut invalid = carried.clone();
-    invalid["predecessor"]["confidence"] = serde_json::json!(0.5);
-    assert_eq!(decode(K::Tag, Some("colour"), Some(&invalid)), Ok(tag));
-    invalid["confidence"] = 2.into();
-    assert_eq!(
-        decode(K::Tag, Some("colour"), Some(&invalid))
-            .unwrap_err()
-            .message,
-        "expected a probability from zero through one"
-    );
-    let mut invalid = carried;
-    invalid["scope"] = "repo:other".into();
-    assert_eq!(
-        decode(K::Tag, Some("colour"), Some(&invalid))
-            .unwrap_err()
-            .message,
-        "unknown field `scope`, expected `value` or `confidence`"
-    );
-    for kind in [K::Claim, K::Finding, K::Question, K::Decision] {
-        assert_eq!(
-            decode(kind, None, Some(&serde_json::json!("body"))).unwrap(),
-            decode(
-                kind,
-                None,
-                Some(&serde_json::json!({"text":"body","predecessor":{"text":"different"}}))
-            )
-            .unwrap(),
-            "{kind:?}"
-        );
-    }
-    assert_eq!(
-        decode(K::Member, Some("reviewer"), None).unwrap(),
-        decode(
-            K::Member,
-            Some("reviewer"),
-            Some(&serde_json::json!({"predecessor":{"old":"metadata"}}))
-        )
-        .unwrap()
-    );
-    let mut outcome = serde_json::json!({"text":"partial","predecessor":{"text":"solved"}});
-    assert_eq!(
-        decode(K::Outcome, None, Some(&outcome)),
-        Ok(Value::Outcome(Outcome::Partial))
-    );
-    outcome["text"] = "complete".into();
-    assert_eq!(
-        decode(K::Outcome, None, Some(&outcome))
-            .unwrap_err()
-            .message,
-        "data did not match any variant of untagged enum OutcomeValue"
-    );
-}
-#[test]
-fn annotation_fields_and_import_sources_have_distinct_addresses() {
-    use super::super::AnnotationKind as K;
-    let field = serde_json::json!({"predecessor":{"author":"operator"},"score":1});
-    let raw = serde_json::json!({"value":field,"predecessor":{"old_id":"old"}});
-    let Value::RubricValue(annotation) =
-        decode(K::RubricValue, Some("object"), Some(&raw)).unwrap()
-    else {
-        panic!("annotation")
-    };
-    assert_eq!(annotation.fields.value, field);
-    assert_eq!(
-        annotation.predecessor,
-        Some(serde_json::json!({"old_id":"old"}))
-    );
-    assert_eq!(
-        decode_live(K::RubricValue, Some("object"), Some(&raw))
-            .unwrap_err()
-            .message,
-        "predecessor metadata belongs to the Python Polylogue import"
-    );
-    let accepted = serde_json::json!({"value":field});
-    assert_eq!(
-        decode_live(K::RubricValue, Some("object"), Some(&accepted)),
-        Ok(Value::RubricValue(Box::new(Structured::plain(
-            RubricValue {
-                value: field,
-                confidence: None,
-                rationale: None,
-            }
-        ))))
-    );
-    let mut extra = accepted;
-    extra["score"] = 1.into();
-    assert_eq!(
-        decode(K::RubricValue, Some("object"), Some(&extra))
-            .unwrap_err()
-            .message,
-        "unknown field `score`, expected one of `value`, `confidence`, `rationale`"
-    );
-    assert_eq!(
-        decode(K::RubricValue, Some("object"), Some(&serde_json::json!({})))
-            .unwrap_err()
-            .message,
-        "missing field `value`"
-    );
-}
-
-#[test]
-fn accepting_and_stored_schemas_differ_on_python_record() {
-    fn value<'a>(schema: &'a Json, kind: &str) -> &'a Json {
-        &schema["allOf"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|condition| condition["if"]["properties"]["kind"]["const"] == kind)
-            .unwrap()["then"]["properties"]["value"]
-    }
-    fn objects(schema: &Json, mut inspect: impl FnMut(&serde_json::Map<String, Json>)) {
-        let mut pending = vec![schema];
-        while let Some(value) = pending.pop() {
-            match value {
-                Json::Object(object) => {
-                    inspect(object);
-                    pending.extend(object.values());
-                }
-                Json::Array(array) => pending.extend(array),
-                _ => {}
-            }
-        }
-    }
-    let live = schemars::schema_for!(super::super::NewAnnotation).to_value();
-    let stored = schemars::schema_for!(super::super::AnnotationFact).to_value();
-    assert_eq!(live["additionalProperties"], false);
-    assert_eq!(live["properties"].get("author"), None);
-    assert_eq!(value(&live, "note")["type"], "string");
-    let mut python_record_text = false;
-    objects(value(&stored, "note"), |object| {
-        if object.get("properties").is_some_and(|properties| {
-            properties.get("text").is_some() && properties.get("predecessor").is_some()
-        }) {
-            assert_eq!(object.get("additionalProperties"), Some(&Json::Bool(false)));
-            python_record_text = true;
-        }
-    });
-    assert!(python_record_text);
-    let mut stored_tag = false;
-    objects(value(&stored, "tag"), |object| {
-        if object
-            .get("properties")
-            .is_some_and(|properties| properties.get("predecessor").is_some())
-        {
-            assert_eq!(object.get("additionalProperties"), Some(&Json::Bool(false)));
-            stored_tag = true;
-        }
-    });
-    assert!(stored_tag);
-    objects(value(&live, "tag"), |object| {
-        assert_eq!(
-            object
-                .get("properties")
-                .and_then(|properties| properties.get("predecessor")),
-            None
-        )
-    });
-    for schema in [&live, &stored] {
-        for condition in schema["allOf"].as_array().unwrap() {
-            objects(&condition["then"]["properties"]["value"], |object| {
-                assert!(
-                    !object.contains_key("$ref"),
-                    "embedded value schema must not borrow unrelated root definitions"
-                )
-            });
-        }
-    }
-}
-
-#[test]
-fn seen_values_require_a_reference_and_a_valid_change_position() {
+fn seen_values_require_a_reference_and_a_valid_read_position() {
     use crate::annotation::AnnotationKind;
     let target = "session:codex:session";
     let item = "message:codex:item";
-    let position = "generation:2:3";
+    let position = "generation:2:3:4:5";
     let valid = serde_json::json!({"position":{"item":item,"at":position}});
     assert_eq!(
         decode(AnnotationKind::Seen, Some(target), Some(&valid)),
-        Ok(Value::Seen(Box::new(Structured::plain(Seen {
+        Ok(Value::Seen(Box::new(Seen {
             position: SeenPosition {
                 item: Some(item.into()),
                 at: position.into()
             },
-        }))))
+        })))
     );
     let without_item = serde_json::json!({"position":{"item":null,"at":position}});
     assert_eq!(
         decode(AnnotationKind::Seen, Some(target), Some(&without_item)),
-        Ok(Value::Seen(Box::new(Structured::plain(Seen {
+        Ok(Value::Seen(Box::new(Seen {
             position: SeenPosition {
                 item: None,
                 at: position.into()
             },
-        }))))
+        })))
     );
-    let bad_position = "seen position needs INDEX_INSTANCE:INDEX:ARCHIVE";
+    let bad_position = "seen position needs INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES";
     for (invalid, expected) in [
         (serde_json::json!({}), "missing field `position`"),
         (
@@ -1303,7 +972,7 @@ fn seen_values_require_a_reference_and_a_valid_change_position() {
             bad_position,
         ),
         (
-            serde_json::json!({"position":{"item":null,"at":"generation:-1:3"}}),
+            serde_json::json!({"position":{"item":null,"at":"generation:-1:3:4:5"}}),
             bad_position,
         ),
         (

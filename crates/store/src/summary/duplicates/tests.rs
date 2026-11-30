@@ -36,11 +36,11 @@ fn empty_prompts_are_never_paired() {
 
 #[test]
 fn hermes_leaves_repeated_or_different_messages_unpaired() {
-    fn readings(messages: &[(&str, &[(&'static str, i64)])]) -> Vec<Reading> {
+    fn candidates(messages: &[(&str, &[(&'static str, i64)])]) -> Vec<DuplicateCandidate> {
         messages
             .iter()
             .enumerate()
-            .map(|(i, (role, pieces))| Reading {
+            .map(|(i, (role, pieces))| DuplicateCandidate {
                 pk: i as i64,
                 id: i.to_string(),
                 text: Some(TextMessage {
@@ -50,14 +50,14 @@ fn hermes_leaves_repeated_or_different_messages_unpaired() {
             })
             .collect()
     }
-    let db = readings(&[
+    let db = candidates(&[
         ("user", &[("text", 1)]),
         ("user", &[("text", 8)]),
         ("user", &[("text", 8)]),
         ("assistant", &[("thinking", 2), ("text", 3)]),
         ("assistant", &[("text", 4)]),
     ]);
-    let snapshot = readings(&[
+    let snapshot = candidates(&[
         ("user", &[("text", 1)]),
         ("user", &[("text", 8)]),
         ("assistant", &[("text", 3), ("thinking", 2)]),
@@ -100,7 +100,7 @@ fn unmarked_sessions_do_not_read_all_message_rows_and_marks_without_capture_clea
     });
     let index = crate::archive::open_write(&fixture.archive.index_db(), 64).unwrap();
     let input: i64 = index
-        .query_row("SELECT pk FROM input_ref LIMIT 1", [], |r| r.get(0))
+        .query_row("SELECT pk FROM input_key LIMIT 1", [], |r| r.get(0))
         .unwrap();
     let attrs = format!("{{\"kept\":\"{}\"}}", "x".repeat(2048));
     for session in sessions {

@@ -17,9 +17,12 @@ pub fn daemon(
     startup: &crate::config::Startup,
     json: bool,
 ) -> ExitCode {
-    let run = crate::daemon::server::Run {
-        reads_sources: !v.request.arguments.bool("no_sources").unwrap_or(false),
-        lifetime: if v.request.arguments.bool("until_idle").unwrap_or(false) {
+    // `validate_local` has checked the arguments against their type.
+    let arguments: arguments::Daemon =
+        serde_json::from_value(v.request.arguments.clone()).unwrap_or_default();
+    let run = crate::daemon::server::DaemonRun {
+        reads_sources: !arguments.no_sources,
+        lifetime: if arguments.until_idle {
             polylogue_engine::Lifetime::UntilIdle
         } else {
             polylogue_engine::Lifetime::UntilStopped
@@ -75,14 +78,15 @@ pub fn daemon(
 /// the boot is remembered as failed, so no way of stopping can skip either.
 #[derive(Debug, PartialEq, Eq)]
 enum DaemonEnd {
-    /// This process recorded a failed sync of the register. It comes first
+    /// This process recorded a failed sync of the archive. It comes first
     /// whatever else ended the run: a stop signal that arrives with the
     /// failure must not let the next start write again in this boot.
     StorageFailed(polylogue_store::storage_failure::StorageFailure),
     /// The start was refused because an earlier process of this boot
     /// recorded a storage failure.
     StorageFailedEarlier,
-    /// The archive or the embeddings are in a format this build refuses.
+    /// The archive or the embeddings are in a format this build refuses,
+    /// or `sinex.toml` asks for a mode this build does not run.
     ArchiveRefused,
     /// Another process holds the archive lock.
     Locked,
@@ -100,10 +104,10 @@ enum DaemonEnd {
 
 impl DaemonEnd {
     fn of(
-        served: &Result<Option<polylogue_engine::RunSummary>, crate::daemon::server::Failed>,
+        served: &Result<Option<polylogue_engine::RunSummary>, crate::daemon::server::ServeFailure>,
         recorded: Option<polylogue_store::storage_failure::StorageFailure>,
     ) -> Self {
-        use crate::daemon::server::Failed;
+        use crate::daemon::server::ServeFailure;
         if let Some(failure) = recorded {
             return Self::StorageFailed(failure);
         }
@@ -120,20 +124,24 @@ impl DaemonEnd {
         if inner.is_some_and(|inner| inner.is::<crate::daemon::storage_stop::StorageStopped>()) {
             return Self::StorageFailedEarlier;
         }
+        if inner.is_some_and(|inner| inner.is::<crate::daemon::service::ModeRefused>()) {
+            return Self::ArchiveRefused;
+        }
         let store = inner.and_then(|inner| inner.downcast_ref::<polylogue_store::StoreError>());
         match store {
             Some(
                 polylogue_store::StoreError::NewerSchema { .. }
                 | polylogue_store::StoreError::OtherFormat { .. }
-                | polylogue_store::StoreError::EmbeddingsSchemaDiffers { .. }
-                | polylogue_store::StoreError::OlderFormat { .. },
+                | polylogue_store::StoreError::SchemaDiffers { .. }
+                | polylogue_store::StoreError::OtherArchive { .. }
+                | polylogue_store::StoreError::EarlierLayout { .. },
             ) => return Self::ArchiveRefused,
             Some(polylogue_store::StoreError::Locked { .. }) => return Self::Locked,
             _ => {}
         }
         match failed {
-            Failed::Run(_) => Self::Failed,
-            Failed::Start(error) => Self::StartFailed(match store {
+            ServeFailure::Run(_) => Self::Failed,
+            ServeFailure::Start(error) => Self::StartFailed(match store {
                 Some(store) => crate::protocol::store_failure(store).kind,
                 None => crate::protocol::failure(polylogue_model::Code::Io, error.to_string()).kind,
             }),
@@ -159,7 +167,10 @@ pub fn mcp(
 ) -> ExitCode {
     let target = match &client.mcp_socket {
         Some(socket) => crate::client::Target::Socket(socket.clone()),
-        None => crate::client::Target::Archive(polylogue_store::Archive::at(&client.archive)),
+        None => crate::client::Target::Daemon(crate::client::Address::of(
+            &client.paths,
+            &client.archive,
+        )),
     };
     match crate::mcp::serve_stdio(target) {
         Ok(()) => ExitCode::SUCCESS,
@@ -208,9 +219,145 @@ pub fn browser_host(
 ) -> ExitCode {
     crate::browser::native::run(
         &startup.engine,
-        &polylogue_store::Archive::at(&startup.config.archive),
-        &startup.config.paths,
+        startup.config.paths.socket(&startup.config.archive),
     )
+}
+
+/// `dev discover ROOT`: every file the daemon's discovery walk finds with
+/// ROOT as home, newest first, one line each (one JSON object with
+/// `--json`). It opens no archive and needs no daemon.
+pub fn discover(
+    _: &Command,
+    v: &command_surface::ParsedCommand,
+    startup: &crate::config::Startup,
+    json: bool,
+) -> ExitCode {
+    use std::io::Write as _;
+    let output = startup.client.output;
+    let arguments: arguments::Discover = match serde_json::from_value(v.request.arguments.clone()) {
+        Ok(arguments) => arguments,
+        Err(error) => {
+            return fail(
+                output,
+                json,
+                polylogue_model::Code::BadRequest,
+                &error.to_string(),
+            );
+        }
+    };
+    let root = match std::path::Path::new(&arguments.root).canonicalize() {
+        Ok(root) => root,
+        Err(error) => {
+            return fail(
+                output,
+                json,
+                polylogue_model::Code::Io,
+                &format!("{}: {error}", arguments.root),
+            );
+        }
+    };
+    let engine = &startup.engine;
+    let config = match polylogue_engine::Config::new(
+        root,
+        std::collections::BTreeMap::new(),
+        engine.machine.clone(),
+        engine.host.clone(),
+        1,
+        engine.clock.clone(),
+    ) {
+        Ok(config) => config,
+        Err(error) => {
+            return fail(
+                output,
+                json,
+                polylogue_model::Code::BadRequest,
+                &error.to_string(),
+            );
+        }
+    };
+    let mut out = std::io::stdout().lock();
+    for file in polylogue_engine::collect::discover(&config) {
+        let line = if json {
+            serde_json::to_string(&file).expect("a discovered file serializes")
+        } else {
+            let kind = serde_json::to_value(file.kind).expect("a file kind serializes");
+            format!(
+                "{}\t{}\t{}\t{}",
+                kind.as_str().unwrap_or_default(),
+                file.origin,
+                file.bytes,
+                file.path.display()
+            )
+        };
+        if writeln!(out, "{line}").is_err() {
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// `dev census`: what the roots and import items would add, per origin,
+/// counted by the product's own discovery, member walk and parsers with
+/// nothing stored. Runs here, without a daemon or an archive.
+pub fn census(
+    _: &Command,
+    v: &command_surface::ParsedCommand,
+    startup: &crate::config::Startup,
+    json: bool,
+) -> ExitCode {
+    use std::io::Write as _;
+    let output = startup.client.output;
+    let arguments: arguments::Census = match serde_json::from_value(v.request.arguments.clone()) {
+        Ok(arguments) => arguments,
+        Err(error) => {
+            return fail(
+                output,
+                json,
+                polylogue_model::Code::BadRequest,
+                &error.to_string(),
+            );
+        }
+    };
+    let mut imports: Vec<polylogue_engine::ImportItem> =
+        arguments.import.into_iter().map(Into::into).collect();
+    for named in &arguments.import_as {
+        let Some((origin, path)) = named
+            .split_once('=')
+            .filter(|(o, p)| !o.is_empty() && !p.is_empty())
+        else {
+            return fail(
+                output,
+                json,
+                polylogue_model::Code::BadRequest,
+                &format!("--import-as takes ORIGIN=PATH, not {named:?}"),
+            );
+        };
+        imports.push(polylogue_engine::ImportItem {
+            path: path.into(),
+            origin: Some(origin.to_owned()),
+        });
+    }
+    if arguments.roots.is_empty() && imports.is_empty() {
+        return fail(
+            output,
+            json,
+            polylogue_model::Code::BadRequest,
+            "name at least one root, --import or --import-as item",
+        );
+    }
+    let engine = &startup.engine;
+    let census = match polylogue_engine::census(&arguments.roots, &imports, engine, engine.workers)
+    {
+        Ok(census) => census,
+        Err(error) => {
+            return fail(output, json, polylogue_model::Code::Io, &error.to_string());
+        }
+    };
+    let text = serde_json::to_string_pretty(&census).expect("a census serializes");
+    if writeln!(std::io::stdout().lock(), "{text}").is_err() {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 /// Install harness hooks, browser or shell integration, or Drive authorization.
@@ -249,34 +396,20 @@ fn install_with_output(
     };
     let target = arguments.target.as_str();
     if arguments.instructions {
-        return match instructions::install(startup, &arguments, json, output) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => fail(
-                startup.client.output,
-                json,
-                if error.kind() == std::io::ErrorKind::InvalidInput {
-                    polylogue_model::Code::BadRequest
-                } else {
-                    polylogue_model::Code::Io
-                },
-                &error.to_string(),
-            ),
-        };
+        return installed(
+            startup,
+            json,
+            instructions::install(startup, &arguments, json, output),
+            polylogue_model::Code::BadRequest,
+        );
     }
     if matches!(target, "zsh" | "bash" | "fish") {
-        return match shell::install(startup, &arguments, json, output) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => fail(
-                startup.client.output,
-                json,
-                if error.kind() == std::io::ErrorKind::InvalidInput {
-                    polylogue_model::Code::BadRequest
-                } else {
-                    polylogue_model::Code::Io
-                },
-                &error.to_string(),
-            ),
-        };
+        return installed(
+            startup,
+            json,
+            shell::install(startup, &arguments, json, output),
+            polylogue_model::Code::BadRequest,
+        );
     }
     if target == "chrome" {
         return install_chrome(startup, &arguments, json, output);
@@ -295,12 +428,15 @@ fn install_with_output(
         );
     };
     if arguments.dry_run {
-        let unbuilt = crate::unbuilt::refusal("install", "HARNESS --dry-run");
+        let not_built = crate::protocol::not_built(
+            &format!("install {target} --dry-run"),
+            "installing.md#installing",
+        );
         return fail(
             startup.client.output,
             json,
             polylogue_model::Code::NotBuilt,
-            &unbuilt.message,
+            &not_built.message,
         );
     }
     let path = match arguments.settings {
@@ -372,28 +508,35 @@ fn install_drive(
 ) -> ExitCode {
     let result = (|| -> std::io::Result<()> {
         let archive = polylogue_store::Archive::at(&startup.config.archive);
-        let path = polylogue_sources::ai_studio::drive::token_path(&archive.root);
-        let client_id = if arguments.remove || path.exists() || !archive.root.exists() {
-            None
-        } else {
-            let pool = polylogue_store::ReadPool::serving(
-                &archive,
-                1,
-                startup
-                    .engine
-                    .reader_memory_per_connection()
-                    .map_err(std::io::Error::other)?,
-            )
-            .map_err(std::io::Error::other)?;
-            let reader = pool.reader().map_err(std::io::Error::other)?;
-            match reader
-                .setting_value("drive.client_id", &startup.config.identity.machine)
-                .map_err(std::io::Error::other)?
-            {
-                Some(polylogue_model::settings::Value::Text(value)) => Some(value),
-                _ => None,
-            }
-        };
+        let state = startup.engine.state_dir();
+        let path = polylogue_sources::ai_studio::drive::token_path(&state);
+        let (client_id, client_secret) =
+            if arguments.remove || path.exists() || !archive.root.exists() {
+                (None, None)
+            } else {
+                let pool = polylogue_store::ReadPool::with_budget(
+                    &archive,
+                    1,
+                    startup
+                        .engine
+                        .reader_memory_per_connection()
+                        .map_err(std::io::Error::other)?,
+                )
+                .map_err(std::io::Error::other)?;
+                let reader = pool.reader().map_err(std::io::Error::other)?;
+                let text = |key: &str| -> std::io::Result<Option<String>> {
+                    Ok(
+                        match reader
+                            .setting_value(key, &startup.config.identity.machine)
+                            .map_err(std::io::Error::other)?
+                        {
+                            Some(polylogue_model::settings::Value::Text(value)) => Some(value),
+                            _ => None,
+                        },
+                    )
+                };
+                (text("drive.client_id")?, text("drive.client_secret")?)
+            };
         let wait = match parsed.request.deadline {
             command_surface::Deadline::Default => Some(std::time::Duration::from_secs(600)),
             command_surface::Deadline::None => None,
@@ -402,8 +545,9 @@ fn install_drive(
             }
         };
         let report = drive.install(
-            &archive.root,
+            &state,
             client_id.as_deref(),
+            client_secret.as_deref(),
             arguments.remove,
             arguments.dry_run,
             wait,
@@ -440,13 +584,24 @@ fn install_drive(
         }
         Ok(())
     })();
+    installed(startup, json, result, polylogue_model::Code::BadValue)
+}
+
+/// The exit of an installation: success, or its failure, where input the
+/// caller can correct is `invalid` and anything else `io`.
+fn installed(
+    startup: &crate::config::Startup,
+    json: bool,
+    result: std::io::Result<()>,
+    invalid: polylogue_model::Code,
+) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(
             startup.client.output,
             json,
             if error.kind() == std::io::ErrorKind::InvalidInput {
-                polylogue_model::Code::BadValue
+                invalid
             } else {
                 polylogue_model::Code::Io
             },
@@ -462,11 +617,7 @@ fn completion_script(shell: &str, program: &str) -> Result<String, String> {
         .completer(shell)
         .ok_or_else(|| format!("unknown shell {shell:?}"))?;
     let mut registration = Vec::new();
-    // Shell function names are separate from the quoted command they run.
-    let name = format!(
-        "polylogue_{}",
-        &blake3::hash(program.as_bytes()).to_hex()[..12]
-    );
+    let name = super::completion::function_name(program);
     completer
         .write_registration("COMPLETE", &name, program, program, &mut registration)
         .map_err(|error| error.to_string())?;
@@ -569,7 +720,21 @@ fn install_chrome(
     };
     let result = (|| -> std::io::Result<()> {
         if dry_run && !remove {
-            return output.write_all(manifest.as_deref().expect("an install has a manifest"));
+            let manifest = manifest.as_deref().expect("an install has a manifest");
+            if json {
+                let files: Vec<_> = host_manifest_dirs(&startup.config.paths.config)
+                    .into_iter()
+                    .map(|directory| directory.join(format!("{}.json", crate::browser::HOST_NAME)))
+                    .collect();
+                let content: serde_json::Value =
+                    serde_json::from_slice(manifest).map_err(std::io::Error::other)?;
+                return writeln!(
+                    output,
+                    "{}",
+                    serde_json::json!({"dry_run": true, "files": files, "content": content})
+                );
+            }
+            return output.write_all(manifest);
         }
         let mut changed = Vec::new();
         let name = format!("{}.json", crate::browser::HOST_NAME);

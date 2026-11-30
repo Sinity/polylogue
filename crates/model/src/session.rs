@@ -93,28 +93,15 @@ pub struct Session {
     pub gone: bool,
 }
 
+source_time!(
+    Session,
+    started,
+    started_quality,
+    started_precision,
+    started_until
+);
+
 impl Session {
-    pub fn time_accuracy(&self) -> crate::TimeAccuracy {
-        crate::TimeAccuracy {
-            quality: self.started_quality,
-            precision: self.started_precision,
-            until: self.started_until,
-        }
-    }
-
-    pub fn set_time(
-        &mut self,
-        at: Option<Timestamp>,
-        accuracy: crate::TimeAccuracy,
-    ) -> Result<(), crate::TimeAccuracyError> {
-        accuracy.validate(at)?;
-        self.started = at;
-        self.started_quality = accuracy.quality;
-        self.started_precision = accuracy.precision;
-        self.started_until = accuracy.until;
-        Ok(())
-    }
-
     pub fn new(id: SessionId, kind: SessionKind) -> Self {
         Self {
             id,

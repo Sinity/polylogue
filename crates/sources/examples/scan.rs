@@ -89,18 +89,18 @@ impl Failure {
     }
 }
 
-struct Scanned {
+struct ScannedInput {
     outcome: Outcome,
     counts: Counts,
     remaining: usize,
 }
 
-fn scan_file(origin: &str, path: &Path) -> Scanned {
+fn scan_file(origin: &str, path: &Path) -> ScannedInput {
     let parser = (polylogue_sources::origin::by_name(origin)
         .expect("validated origin")
         .open)(path);
     let Some(parser) = parser else {
-        return Scanned {
+        return ScannedInput {
             outcome: Outcome::Failed {
                 stage: "open_parser",
                 error: Failure::UnsupportedPath,
@@ -111,7 +111,7 @@ fn scan_file(origin: &str, path: &Path) -> Scanned {
     };
     match File::open(path) {
         Ok(file) => scan_reader(&parser, file),
-        Err(error) => Scanned {
+        Err(error) => ScannedInput {
             outcome: Outcome::Failed {
                 stage: "open",
                 error: Failure::io(error),
@@ -122,11 +122,12 @@ fn scan_file(origin: &str, path: &Path) -> Scanned {
     }
 }
 
-fn scan_reader(parser: &Parse, mut reader: impl Read) -> Scanned {
+fn scan_reader(parser: &Parse, mut reader: impl Read) -> ScannedInput {
     let mut counts = Counts::default();
     let mut parser_state = None;
-    let mut names =
-        polylogue_sources::chain_names::Formed::new(polylogue_sources::chain_names::NoEarlierRows);
+    let mut names = polylogue_sources::chain_names::ChainNames::new(
+        polylogue_sources::chain_names::NoEarlierRows,
+    );
     let mut pending = Vec::new();
     let mut base = 0;
     let mut chunk = vec![0; STEP];
@@ -135,7 +136,7 @@ fn scan_reader(parser: &Parse, mut reader: impl Read) -> Scanned {
             Ok(n) => n,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => {
-                return Scanned {
+                return ScannedInput {
                     outcome: Outcome::Failed {
                         stage: "read",
                         error: Failure::io(error),
@@ -153,7 +154,7 @@ fn scan_reader(parser: &Parse, mut reader: impl Read) -> Scanned {
         let (steps, next) = match parser.steps(parser_state.as_ref(), &pending, base, false) {
             Ok(result) => result,
             Err(error) => {
-                return Scanned {
+                return ScannedInput {
                     outcome: Outcome::Failed {
                         stage: "parse",
                         error: Failure::parse(error),
@@ -190,7 +191,7 @@ fn scan_reader(parser: &Parse, mut reader: impl Read) -> Scanned {
         pending.drain(..consumed);
         base += consumed as u64;
         if n == 0 {
-            return Scanned {
+            return ScannedInput {
                 outcome: if pending.is_empty() {
                     Outcome::Complete
                 } else {
@@ -215,7 +216,7 @@ fn top(map: &BTreeMap<String, u64>) -> Vec<(&str, u64)> {
 }
 
 fn run(selection: input::Selection) -> (serde_json::Value, bool) {
-    let results: Mutex<Vec<Option<Scanned>>> =
+    let results: Mutex<Vec<Option<ScannedInput>>> =
         Mutex::new((0..selection.files.len()).map(|_| None).collect());
     let next = AtomicUsize::new(0);
     let started = Instant::now();

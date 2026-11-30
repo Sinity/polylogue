@@ -1,17 +1,18 @@
 //! The views `polylogue dev sql` offers outside programs. The tables are
-//! internal and change with the owning index format; these views keep their names
-//! and columns from index format 23 on. Before that their columns were renamed
-//! once, in place, with the stored names they show. A later change that would
-//! alter a view's columns adds the next version beside it (`v2_sessions`), so
-//! a program written against one version keeps working. They are temporary views of each read connection,
-//! because a view stored in `index.db` cannot read the attached
-//! `archive.db`, where notes live.
+//! internal and change with the owning index format; these views keep their
+//! names and columns. A change that would alter a view's columns adds the
+//! next version beside it (`v2_sessions`), so a program written against one
+//! version keeps working. They are temporary views of each read connection,
+//! because a view stored in the index cannot read the attached archive files
+//! (`authored.db` holds notes).
 
 use rusqlite::Connection;
 
 /// Each view: its name and its query. Times are Unix milliseconds, costs
 /// nano-USD; an unknown value is NULL, never 0. `{title}` stands for the
-/// session's displayed title ([`crate::session_sql::display_title`]).
+/// session's displayed title ([`crate::session_sql::display_title`]),
+/// `{conflict}` whether annotation `a` is in conflict
+/// ([`crate::annotations::sql::in_conflict`], the rule queries use).
 pub const VIEWS: &[(&str, &str)] = &[
     (
         "v1_sessions",
@@ -43,19 +44,26 @@ pub const VIEWS: &[(&str, &str)] = &[
     (
         "v1_annotations",
         "SELECT a.id,a.root,a.kind,a.key,a.value,a.author,a.via,a.machine,a.created_at,a.valid_until, \
-         (SELECT group_concat(ref,' ') FROM (SELECT ref FROM source_annotation_link WHERE annotation=a.id AND role='about' ORDER BY ref)) AS about, \
-         rs.current,rs.withdrawn,(SELECT count(*) FROM source_revision_state c WHERE c.root=a.root AND c.current=1)>1 AS conflict \
-         FROM source_annotation a JOIN source_revision_state rs ON rs.id=a.id",
+         (SELECT group_concat(ref,' ') FROM (SELECT ref FROM authored.annotation_link WHERE annotation=a.id AND role='about' ORDER BY ref)) AS about, \
+         rs.state='current' AS current,rs.state='withdrawn' AS withdrawn,{conflict} AS conflict \
+         FROM authored.annotation a JOIN authored.annotation_current rs ON rs.id=a.id",
     ),
 ];
 
-/// Creates the views on a read connection with `archive.db` attached as `a`.
+/// Creates the views on a read connection with the archive files attached
+/// as `inputs`, `authored` and `queries`.
 pub fn create(conn: &Connection) -> rusqlite::Result<()> {
     for (name, query) in VIEWS {
-        let query = query.replace("{title}", &crate::session_sql::display_title("s"));
-        conn.execute_batch(&format!("CREATE TEMP VIEW {name} AS {query}"))?;
+        conn.execute_batch(&format!("CREATE TEMP VIEW {name} AS {}", filled(query)))?;
     }
     Ok(())
+}
+
+/// A view's query with its placeholders filled.
+pub(crate) fn filled(query: &str) -> String {
+    query
+        .replace("{title}", &crate::session_sql::display_title("s"))
+        .replace("{conflict}", &crate::annotations::sql::in_conflict("a"))
 }
 
 #[cfg(test)]

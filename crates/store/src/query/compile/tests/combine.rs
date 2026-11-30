@@ -229,9 +229,9 @@ fn measurements_share_the_scoped_combination_selection() {
 #[test]
 fn snapshot_operands_refuse_rebuilding_current_rows() {
     let mut options = opts(&[]);
-    options.kept.insert(
+    options.saved_results.insert(
         "captured".into(),
-        Kept {
+        SavedResultSource {
             output_metadata: Default::default(),
             shape: Some(Shape::Rows),
             row_identity: true,

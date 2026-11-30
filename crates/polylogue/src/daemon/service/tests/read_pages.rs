@@ -161,6 +161,11 @@ impl Text {
                     self.push(&original);
                 }
             }
+            // A text cut at a page bound reads as its text.
+            ItemKind::TextPiece { text, .. } => {
+                assert!(self.item.is_empty(), "an item interrupted a JSON fragment");
+                self.value.push_str(text);
+            }
             _ => assert!(self.item.is_empty(), "an item interrupted a JSON fragment"),
         }
     }
@@ -978,7 +983,7 @@ fn continuation_pages_write_nothing() {
     // The first page's run record enters the writer's queue before the page
     // answers; a blocking write queued after it commits after it.
     d.set("browser.actions", "on");
-    let before = d.daemon.reads.reader().unwrap().change_position().unwrap();
+    let before = d.daemon.reads.reader().unwrap().read_position().unwrap();
     let mut cursor = next(&first);
     let mut pages = 0;
     while let Some(current) = cursor {
@@ -994,7 +999,7 @@ fn continuation_pages_write_nothing() {
         cursor = next(&continued);
     }
     assert!(pages > 0);
-    let after = d.daemon.reads.reader().unwrap().change_position().unwrap();
+    let after = d.daemon.reads.reader().unwrap().read_position().unwrap();
     assert_eq!(before, after);
 }
 

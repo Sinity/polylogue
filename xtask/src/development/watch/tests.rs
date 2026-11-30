@@ -2,15 +2,17 @@ use super::*;
 
 #[test]
 fn observes_edits_during_initial_build_and_directory_changes() {
-    let checkout = tempfile::tempdir().unwrap();
-    let source = checkout.path().join("crates/polylogue/src");
+    let directory = tempfile::tempdir().unwrap();
+    // The watch reports resolved paths.
+    let checkout = fs::canonicalize(directory.path()).unwrap();
+    let source = checkout.join("crates/polylogue/src");
     let embedded = source.join("query.sql");
-    let scratch = checkout.path().join("scratch");
+    let scratch = checkout.join("scratch");
     fs::create_dir_all(&source).unwrap();
     fs::create_dir(&scratch).unwrap();
     fs::write(&embedded, b"SELECT 1").unwrap();
 
-    let mut watch = SourceWatch::new(checkout.path(), &scratch).unwrap();
+    let mut watch = SourceWatch::new(&checkout, &scratch).unwrap();
     let before_build = watch.fingerprint().unwrap();
     // An editor can replace a file while the initial build is running.
     let replacement = source.join(".replace");
@@ -44,15 +46,17 @@ fn observes_edits_during_initial_build_and_directory_changes() {
 
 #[test]
 fn fingerprints_source_bytes_and_ignores_sandbox_and_outputs() {
-    let checkout = tempfile::tempdir().unwrap();
-    let source = checkout.path().join("crates/polylogue");
+    let directory = tempfile::tempdir().unwrap();
+    // The watch reports resolved paths.
+    let checkout = fs::canonicalize(directory.path()).unwrap();
+    let source = checkout.join("crates/polylogue");
     let scratch = source.join("sandbox");
     let build = source.join("target");
     fs::create_dir_all(&scratch).unwrap();
     fs::create_dir_all(&build).unwrap();
     let manifest = source.join("Cargo.toml");
     fs::write(&manifest, b"name = 'probe'").unwrap();
-    let mut watch = SourceWatch::new(checkout.path(), &scratch).unwrap();
+    let mut watch = SourceWatch::new(&checkout, &scratch).unwrap();
     let before = watch.fingerprint().unwrap();
 
     fs::write(scratch.join("input.json"), b"synthetic input").unwrap();

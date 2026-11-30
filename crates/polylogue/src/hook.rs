@@ -22,7 +22,7 @@
 pub(crate) mod open_calls;
 mod spool;
 
-use crate::brief::{Ask, StartSource};
+use crate::brief::StartSource;
 use crate::config::Startup;
 use base64::Engine as _;
 use polylogue_model::DeliveryOutcome;
@@ -89,20 +89,6 @@ impl Harness {
     }
 }
 
-/// The events Polylogue registers for in Claude Code's and Codex's
-/// settings.
-pub const EVENTS: &[&str] = &[
-    "SessionStart",
-    "UserPromptSubmit",
-    "PreToolUse",
-    "PostToolUse",
-    "Notification",
-    "Stop",
-    "SubagentStop",
-    "PreCompact",
-    "SessionEnd",
-];
-
 /// Terminal adapter facts resolved from the binary's captured environment.
 #[derive(Debug, Clone)]
 pub struct Inputs {
@@ -113,7 +99,7 @@ pub struct Inputs {
 /// Appends one event line to the spool of the harness process that
 /// called the hook (this process's parent), naming the session the event
 /// belongs to when the payload names one.
-pub fn append_to_spool(
+fn append_to_spool(
     dir: &Path,
     harness: Harness,
     event: &str,
@@ -264,7 +250,7 @@ fn request_id(at: jiff::Timestamp) -> std::io::Result<String> {
 /// Why a hook has no usable answer from the daemon. Each cause prints
 /// differently, so a hook that cannot reach the daemon says why.
 #[derive(Debug)]
-pub(crate) enum Unanswered {
+pub(crate) enum HookNoAnswer {
     /// Nothing listens on the socket: the daemon is not running.
     NotRunning(std::io::Error),
     ArchiveUnavailable(PathBuf),
@@ -278,7 +264,7 @@ pub(crate) enum Unanswered {
     Exchange(std::io::Error),
 }
 
-impl std::fmt::Display for Unanswered {
+impl std::fmt::Display for HookNoAnswer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotRunning(error) => write!(f, "the daemon is not running ({error})"),
@@ -304,7 +290,7 @@ impl std::fmt::Display for Unanswered {
     }
 }
 
-impl Unanswered {
+impl HookNoAnswer {
     fn of(error: std::io::Error, budget: Duration) -> Self {
         use std::io::ErrorKind;
         match error.kind() {
@@ -335,10 +321,10 @@ pub(crate) fn exchange(
     socket: &Path,
     request: &command_surface::RunnableRequest,
     budget: Duration,
-) -> Result<Value, Unanswered> {
+) -> Result<Value, HookNoAnswer> {
     let answer = crate::client::call_with_budget(socket, request, budget)
-        .map_err(|error| Unanswered::of(error, budget))?;
-    crate::protocol::into_value(answer).map_err(Unanswered::Failed)
+        .map_err(|error| HookNoAnswer::of(error, budget))?;
+    crate::protocol::into_value(answer).map_err(HookNoAnswer::Failed)
 }
 
 /// Sends one request with a time budget for the whole exchange.
@@ -348,13 +334,13 @@ fn ask_daemon(
     arguments: Value,
     request_id: String,
     budget: Duration,
-) -> Result<Value, Unanswered> {
+) -> Result<Value, HookNoAnswer> {
     let mut request = crate::client::request(operation, arguments, request_id);
     request.deadline = command_surface::Deadline::Milliseconds(
         u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
     );
     exchange(
-        &Archive::at(&startup.config.archive).socket(),
+        &startup.config.paths.socket(&startup.config.archive),
         &request,
         budget,
     )
@@ -410,7 +396,7 @@ fn session_of(harness: Harness, payload: &Value, startup: &Startup) -> Option<Se
 /// Session IDs pasted into a prompt: `origin:native` forms Polylogue
 /// prints, and bare UUIDs, which name a session of each origin that takes
 /// them.
-pub fn pasted_session_ids(prompt: &str) -> Vec<SessionId> {
+fn pasted_session_ids(prompt: &str) -> Vec<SessionId> {
     let mut out: Vec<SessionId> = Vec::new();
     let mut push = |id: SessionId| {
         if !out.contains(&id) {
@@ -438,37 +424,13 @@ pub fn pasted_session_ids(prompt: &str) -> Vec<SessionId> {
     out
 }
 
-/// Resolve only conversation pages declared by the supported web origins.
+/// A conversation page of a supported web origin, read by the origins'
+/// one URL catalog (`conversation_session`).
 fn session_link(word: &str) -> Option<SessionId> {
-    let url = word.split('#').next()?.parse::<axum::http::Uri>().ok()?;
-    if url.scheme_str() != Some("https") {
-        return None;
-    }
-    let host = url.authority()?.as_str();
-    let mut parts: Vec<_> = url
-        .path()
-        .trim_end_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
-    let origin = ORIGINS.iter().find(|o| {
-        o.web
-            .as_ref()
-            .is_some_and(|web| web.hosts.iter().any(|h| h.eq_ignore_ascii_case(host)))
-    })?;
-    let web = origin.web.as_ref()?;
-    if parts.len() == 4
-        && web.prefixes.iter().any(|prefix| {
-            parts[0] == prefix.path
-                && (!prefix.numeric || parts[1].bytes().all(|b| b.is_ascii_digit()))
-        })
-    {
-        parts.drain(..2);
-    }
-    if parts.len() != 2 || parts[0] != web.path {
-        return None;
-    }
-    polylogue_sources::browser_capture::session_for(origin.name, parts[1])
+    let url = word.split('#').next()?;
+    url.starts_with("https://")
+        .then(|| polylogue_sources::origin::conversation_session(url))
+        .flatten()
 }
 
 fn is_uuid(w: &str) -> bool {
@@ -571,19 +533,169 @@ fn spool_error(what: &str, error: &std::io::Error) {
     }
 }
 
-/// Asks for context and returns its text, recording it as delivered once
-/// it is handed to the harness by the caller. Context that cannot be had is
-/// none, and the hook says why on its standard error; a timed-out advisory
-/// says nothing.
+/// The brief a hook asks the daemon for.
+#[derive(Debug, Clone, PartialEq)]
+enum BriefAsk {
+    /// The brief at session start, resume, clear or after compaction.
+    SessionStart {
+        cwd: PathBuf,
+        session: Option<SessionId>,
+        source: StartSource,
+    },
+    /// The takeover of a session pasted into a prompt.
+    Session {
+        session: SessionId,
+        for_session: Option<SessionId>,
+    },
+    /// Three or more sessions pasted together: one index of them.
+    Sessions {
+        sessions: Vec<SessionId>,
+        for_session: Option<SessionId>,
+    },
+}
+
+/// A delivery the hook hands the harness: its ID and, for context the
+/// daemon prepared for this hook, the record its receipt carries, since
+/// that context becomes a delivery only once it is written.
+#[derive(Debug, Clone, PartialEq)]
+struct Receipt {
+    id: String,
+    record: Option<polylogue_model::user::Delivery>,
+}
+
+/// Context the hook hands the harness, with the deliveries it carries.
+#[derive(Debug, PartialEq)]
+struct Context {
+    deliveries: Vec<Receipt>,
+    text: String,
+    /// The text is the timeout notice alone, not prepared context.
+    timed_out: bool,
+}
+
+impl Context {
+    fn timed_out() -> Self {
+        Self {
+            deliveries: Vec::new(),
+            text: TIMEOUT_NOTICE.into(),
+            timed_out: true,
+        }
+    }
+
+    fn prepared(reply: crate::brief::BriefReply) -> Self {
+        Self {
+            // An unreferenced missing-session notice still belongs in hook output.
+            deliveries: reply
+                .delivery
+                .map(|id| Receipt {
+                    id,
+                    record: reply.record,
+                })
+                .into_iter()
+                .collect(),
+            text: reply.prepared.text,
+            timed_out: false,
+        }
+    }
+
+    /// This context followed by `other`.
+    fn join(self, other: Self) -> Self {
+        Self {
+            deliveries: [self.deliveries, other.deliveries].concat(),
+            text: format!("{}\n\n{}", self.text, other.text),
+            timed_out: false,
+        }
+    }
+}
+
+/// One context request to the daemon within `allowance`. A stopped daemon
+/// with no archive at the configured path is reported as a wrong path.
+fn ask_for_context(
+    startup: &Startup,
+    operation: &str,
+    arguments: Value,
+    request_id: String,
+    budget_tokens: Option<u32>,
+    allowance: Duration,
+) -> Result<Value, HookNoAnswer> {
+    let request = command_surface::Request {
+        operation: operation.into(),
+        arguments,
+        request_id,
+        deadline: command_surface::Deadline::Milliseconds(
+            u64::try_from(allowance.as_millis()).unwrap_or(u64::MAX),
+        ),
+        budget_tokens: budget_tokens.map_or(
+            command_surface::TokenBudget::Default,
+            command_surface::TokenBudget::Tokens,
+        ),
+        cursor: None,
+        fresh: false,
+        format: Default::default(),
+    };
+    let archive = Archive::at(&startup.config.archive);
+    let socket = startup.config.paths.socket(&startup.config.archive);
+    exchange(&socket, &request, allowance).map_err(|cause| {
+        if matches!(cause, HookNoAnswer::NotRunning(_)) && !archive.paths.archive_json().is_file() {
+            HookNoAnswer::ArchiveUnavailable(archive.root.clone())
+        } else {
+            cause
+        }
+    })
+}
+
+/// A file advisory for a prompt: one pointer line, or nothing. It waits at
+/// most its own cap and never reports a timeout.
+fn advisory(
+    startup: &Startup,
+    prompt: &str,
+    cwd: &str,
+    session: &SessionId,
+    until: Instant,
+) -> Option<Context> {
+    let remaining = until.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
+    let request_id = match request_id(startup.client.clock.now()) {
+        Ok(id) => id,
+        Err(error) => {
+            report("no context", &error);
+            return None;
+        }
+    };
+    let answer = ask_for_context(
+        startup,
+        "internal advisory",
+        json!({"prompt": prompt, "cwd": cwd, "session": session}),
+        request_id,
+        None,
+        remaining.min(crate::advisory::BUDGET),
+    )
+    .and_then(|data| {
+        serde_json::from_value::<crate::brief::BriefReply>(data)
+            .map_err(|error| HookNoAnswer::Undecodable(error.to_string()))
+    });
+    match answer {
+        Ok(answer) => (!answer.prepared.empty).then(|| Context::prepared(answer)),
+        Err(cause) if cause.timed_out() => None,
+        Err(cause) => {
+            report("no context", &cause);
+            None
+        }
+    }
+}
+
+/// Asks for a brief and returns it, recorded as delivered once the caller
+/// hands it to the harness. A brief that cannot be had is none, and the
+/// hook says why on its standard error; a timeout gives the timeout notice.
 fn context(
     startup: &Startup,
-    ask: Ask,
+    ask: BriefAsk,
     budget_tokens: Option<u32>,
     until: Instant,
-) -> Option<(String, String)> {
-    let advisory = matches!(&ask, Ask::Advisory { .. });
+) -> Option<Context> {
     let start = match &ask {
-        Ask::SessionStart {
+        BriefAsk::SessionStart {
             session,
             cwd,
             source,
@@ -616,127 +728,54 @@ fn context(
             return None;
         }
     };
-    let (operation, arguments) = match ask {
-        Ask::SessionStart {
+    let arguments = match ask {
+        BriefAsk::SessionStart {
             cwd,
             session,
             source,
-        } => (
-            "rows",
-            json!({"steps": [{"verb": "brief", "cwd": cwd, "for": session, "source": source}]}),
-        ),
-        Ask::Advisory {
-            prompt,
-            cwd,
-            session,
-        } => (
-            "internal advisory",
-            json!({"prompt":prompt,"cwd":cwd,"session":session}),
-        ),
-        Ask::Session {
+        } => json!({"steps": [{"verb": "brief", "cwd": cwd, "for": session, "source": source}]}),
+        BriefAsk::Session {
             session,
             for_session,
-        } => (
-            "rows",
-            json!({"selection": format!("session:{session}"), "steps": [{"verb": "brief", "for": for_session}]}),
-        ),
-        Ask::Sessions {
+        } => json!({
+            "selection": format!("session:{session}"),
+            "steps": [{"verb": "brief", "for": for_session}],
+        }),
+        BriefAsk::Sessions {
             sessions,
             for_session,
-        } => (
-            "rows",
-            json!({
-                "references": sessions.iter().map(|session| format!("session:{session}")).collect::<Vec<_>>(),
-                "steps": [{"verb": "brief", "for": for_session}],
-            }),
-        ),
-        Ask::Words {
-            text,
-            cwd,
-            for_session,
-            cursor,
-        } => (
-            "rows",
-            json!({"selection": text, "steps": [{"verb": "brief", "cwd": cwd, "for": for_session, "cursor": cursor}]}),
-        ),
+        } => json!({
+            "references": sessions.iter().map(|session| format!("session:{session}")).collect::<Vec<_>>(),
+            "steps": [{"verb": "brief", "for": for_session}],
+        }),
     };
     let remaining = until.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         unavailable("timeout", TIMEOUT_NOTICE.into());
-        return (!advisory).then(|| (String::new(), TIMEOUT_NOTICE.into()));
+        return Some(Context::timed_out());
     }
-    let allowance = if advisory {
-        remaining.min(crate::advisory::BUDGET)
-    } else {
-        remaining
-    };
-    let request = command_surface::Request {
-        operation: operation.into(),
+    let answer = ask_for_context(
+        startup,
+        "rows",
         arguments,
-        request_id: request_id.clone(),
-        deadline: command_surface::Deadline::Milliseconds(allowance.as_millis() as u64),
-        budget_tokens: budget_tokens.map_or(
-            command_surface::TokenBudget::Default,
-            command_surface::TokenBudget::Tokens,
-        ),
-        cursor: None,
-        fresh: false,
-        format: Default::default(),
-    };
-    let archive = Archive::at(&startup.config.archive);
-    let answer = exchange(&archive.socket(), &request, allowance)
-        .map_err(|cause| {
-            if matches!(cause, Unanswered::NotRunning(_)) && !archive.archive_db().is_file() {
-                Unanswered::ArchiveUnavailable(archive.root.clone())
-            } else {
-                cause
-            }
-        })
-        .and_then(|data| {
-            if advisory {
-                serde_json::from_value::<crate::brief::BriefReply>(data)
-                    .map_err(|error| Unanswered::Undecodable(error.to_string()))
-            } else {
-                brief_of(data)
-            }
-        });
+        request_id.clone(),
+        budget_tokens,
+        remaining,
+    )
+    .and_then(brief_of);
     let answer = match answer {
         Ok(answer) => answer,
-        Err(cause) if cause.timed_out() && advisory => return None,
         Err(cause) if cause.timed_out() => {
+            // Nothing was written, so there is no delivery to record.
             unavailable("timeout", cause.to_string());
-            // No prepared bytes were emitted. Only the daemon's existing
-            // queue may confirm preparation; without it, acceptance stays
-            // unresolved.
-            let accepted = self::request_id(startup.client.clock.now())
-                .map_err(Unanswered::Exchange)
-                .and_then(|id| {
-                    ask_daemon(
-                        startup,
-                        "internal delivery-event",
-                        json!({
-                            "delivery": format!("{request_id}-1"),
-                            "outcome": DeliveryOutcome::NotSent,
-                            "detail": "timeout",
-                        }),
-                        id,
-                        DELIVERED_BUDGET,
-                    )
-                });
-            if let Err(cause) = accepted {
-                report(
-                    "could not hand the timed-out delivery outcome to the daemon",
-                    &cause,
-                );
-            }
-            return Some((String::new(), TIMEOUT_NOTICE.into()));
+            return Some(Context::timed_out());
         }
         Err(cause) => {
             let reason = match &cause {
-                Unanswered::NotRunning(_) => "daemon_unreachable",
-                Unanswered::ArchiveUnavailable(_) => "archive_path",
-                Unanswered::Failed(_) => "refusal",
-                Unanswered::Undecodable(_) => "answer",
+                HookNoAnswer::NotRunning(_) => "daemon_unreachable",
+                HookNoAnswer::ArchiveUnavailable(_) => "archive_path",
+                HookNoAnswer::Failed(_) => "refusal",
+                HookNoAnswer::Undecodable(_) => "answer",
                 _ => "exchange",
             };
             unavailable(reason, cause.to_string());
@@ -748,17 +787,16 @@ fn context(
         unavailable("empty", "the daemon returned no context".into());
         return None;
     }
-    // An unreferenced missing-session notice still belongs in hook output.
-    Some((answer.delivery.unwrap_or_default(), answer.prepared.text))
+    Some(Context::prepared(answer))
 }
 
 /// The brief a one-step `rows` line answered, or why there is none.
-fn brief_of(data: Value) -> Result<crate::brief::BriefReply, Unanswered> {
+fn brief_of(data: Value) -> Result<crate::brief::BriefReply, HookNoAnswer> {
     use crate::protocol::line::{LineAnswer, StepAnswer, StepOutcome};
     let line = serde_json::from_value::<LineAnswer>(data)
-        .map_err(|error| Unanswered::Undecodable(error.to_string()))?;
+        .map_err(|error| HookNoAnswer::Undecodable(error.to_string()))?;
     let LineAnswer::Steps(mut answer) = line else {
-        return Err(Unanswered::Undecodable(
+        return Err(HookNoAnswer::Undecodable(
             "the line answered rows, not its brief step".into(),
         ));
     };
@@ -767,32 +805,43 @@ fn brief_of(data: Value) -> Result<crate::brief::BriefReply, Unanswered> {
             reply: StepAnswer::Brief(prepared),
             ..
         }) => Ok(*prepared),
-        Some(StepOutcome::Failed { error }) => Err(Unanswered::Failed(error)),
-        _ => Err(Unanswered::Undecodable(
+        Some(StepOutcome::Failed { error }) => Err(HookNoAnswer::Failed(error)),
+        _ => Err(HookNoAnswer::Undecodable(
             "the line has no brief step answer".into(),
         )),
     }
 }
 
-fn delivered(startup: &Startup, delivery: &str, budget: Duration) {
+/// Hands the daemon the receipt of a delivery the hook has written: with
+/// its record for context prepared for this hook, which is recorded only
+/// now.
+fn delivered(startup: &Startup, receipt: &Receipt, budget: Duration) {
     let accepted = request_id(startup.client.clock.now())
-        .map_err(Unanswered::Exchange)
+        .map_err(HookNoAnswer::Exchange)
         .and_then(|request_id| {
+            let mut arguments = json!({
+                "delivery": receipt.id,
+                "outcome": DeliveryOutcome::Delivered,
+                "detail": "written to the harness hook output",
+            });
+            if let Some(record) = &receipt.record {
+                arguments["record"] = serde_json::to_value(record)
+                    .map_err(|error| HookNoAnswer::Exchange(std::io::Error::other(error)))?;
+            }
             ask_daemon(
                 startup,
                 "internal delivery-event",
-                json!({
-                    "delivery": delivery,
-                    "outcome": DeliveryOutcome::Delivered,
-                    "detail": "written to the harness hook output",
-                }),
+                arguments,
                 request_id,
                 budget,
             )
         });
     if let Err(cause) = accepted {
         report(
-            &format!("could not hand delivery outcome {delivery} to the daemon"),
+            &format!(
+                "could not hand delivery outcome {} to the daemon",
+                receipt.id
+            ),
             &cause,
         );
     }
@@ -829,7 +878,7 @@ fn start(
     source: StartSource,
     startup: &Startup,
     until: Instant,
-) -> Option<(String, String)> {
+) -> Option<Context> {
     let Some(cwd) = payload["cwd"].as_str().map(PathBuf::from) else {
         record_start_context(
             startup,
@@ -843,7 +892,7 @@ fn start(
     };
     context(
         startup,
-        Ask::SessionStart {
+        BriefAsk::SessionStart {
             cwd,
             session: session_of(harness, payload, startup),
             source,
@@ -862,10 +911,8 @@ fn pasted_sessions(
     prompt: &str,
     startup: &Startup,
     until: Instant,
-) -> Option<(String, String)> {
+) -> Option<Context> {
     let me = session_of(harness, payload, startup);
-    let mut texts = Vec::new();
-    let mut deliveries = Vec::new();
     let sessions: Vec<_> = pasted_session_ids(prompt)
         .into_iter()
         .filter(|id| Some(id) != me.as_ref())
@@ -873,7 +920,7 @@ fn pasted_sessions(
     if sessions.len() >= 3 {
         return context(
             startup,
-            Ask::Sessions {
+            BriefAsk::Sessions {
                 sessions,
                 for_session: me,
             },
@@ -890,28 +937,28 @@ fn pasted_sessions(
     let available =
         crate::brief::DEFAULT_BUDGET.saturating_sub(u32::try_from(separators).unwrap_or(u32::MAX));
     let budget = available.checked_div(u32::try_from(sessions.len()).ok()?)?;
+    let mut joined: Option<Context> = None;
     for id in sessions {
-        if let Some((d, t)) = context(
+        if let Some(found) = context(
             startup,
-            Ask::Session {
+            BriefAsk::Session {
                 session: id,
                 for_session: me.clone(),
             },
             Some(budget),
             until,
         ) {
-            let timed_out = t == TIMEOUT_NOTICE;
-            deliveries.push(d);
-            texts.push(t);
+            let timed_out = found.timed_out;
+            joined = Some(match joined {
+                Some(earlier) => earlier.join(found),
+                None => found,
+            });
             if timed_out {
                 break;
             }
         }
     }
-    if texts.is_empty() {
-        return None;
-    }
-    Some((deliveries.join(","), texts.join("\n\n")))
+    joined
 }
 
 fn prompt_context(
@@ -920,7 +967,7 @@ fn prompt_context(
     prompt: &str,
     startup: &Startup,
     until: Instant,
-) -> Option<(String, String)> {
+) -> Option<Context> {
     if !pasted_session_ids(prompt).is_empty() {
         return pasted_sessions(harness, payload, prompt, startup, until);
     }
@@ -929,21 +976,12 @@ fn prompt_context(
     }
     let session = session_of(harness, payload, startup)?;
     let cwd = payload.str("cwd")?;
-    context(
-        startup,
-        Ask::Advisory {
-            prompt: prompt.into(),
-            cwd: cwd.into(),
-            session,
-        },
-        None,
-        until,
-    )
+    advisory(startup, prompt, cwd, &session, until)
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 struct HookContext {
-    deliveries: String,
+    deliveries: Vec<Receipt>,
     text: String,
     session_start: bool,
 }
@@ -986,31 +1024,24 @@ fn respond(
             let brief = (extra["is_first_turn"].as_bool() == Some(true))
                 .then(|| start(harness, payload, StartSource::Startup, startup, until))
                 .flatten();
-            let pasted = if brief
-                .as_ref()
-                .is_some_and(|(_, text)| text == TIMEOUT_NOTICE)
-            {
+            let pasted = if brief.as_ref().is_some_and(|brief| brief.timed_out) {
                 None
             } else {
                 prompt_context(harness, payload, prompt, startup, until)
             };
-            let session_start = brief
-                .as_ref()
-                .is_some_and(|(_, text)| text != TIMEOUT_NOTICE);
+            let session_start = brief.as_ref().is_some_and(|brief| !brief.timed_out);
             let reply = match (brief, pasted) {
-                (Some((d1, t1)), Some((d2, t2))) => {
-                    Some((format!("{d1},{d2}"), format!("{t1}\n\n{t2}")))
-                }
+                (Some(brief), Some(pasted)) => Some(brief.join(pasted)),
                 (one, other) => one.or(other),
             };
             (reply, session_start)
         }
         _ => return None,
     };
-    reply.map(|(deliveries, text)| HookContext {
-        session_start: session_start && text != TIMEOUT_NOTICE,
-        deliveries,
-        text,
+    reply.map(|context| HookContext {
+        session_start: session_start && !context.timed_out,
+        deliveries: context.deliveries,
+        text: context.text,
     })
 }
 
@@ -1119,22 +1150,20 @@ fn run_event(
         })
         .and_then(|s| claim(startup, s, until));
     let responded = respond(harness, event, &payload, startup, until);
-    let mut ids: Vec<String> = Vec::new();
+    let mut receipts: Vec<Receipt> = Vec::new();
     let mut texts: Vec<String> = Vec::new();
     if let Some(context) = &responded {
-        ids.extend(
-            context
-                .deliveries
-                .split(',')
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned),
-        );
+        receipts.extend(context.deliveries.iter().cloned());
         texts.push(context.text.clone());
     }
     if let Some((claimed, text)) = &mail {
-        ids.extend(claimed.iter().cloned());
+        receipts.extend(claimed.iter().map(|id| Receipt {
+            id: id.clone(),
+            record: None,
+        }));
         texts.push(text.clone());
     }
+    let ids: Vec<String> = receipts.iter().map(|receipt| receipt.id.clone()).collect();
     let emitted = !texts.is_empty() && recorder.emit(&ids, &texts.join("\n\n"), output);
     if responded
         .as_ref()
@@ -1152,8 +1181,8 @@ fn run_event(
         );
     }
     if emitted {
-        for d in &ids {
-            delivered(startup, d, DELIVERED_BUDGET);
+        for receipt in &receipts {
+            delivered(startup, receipt, DELIVERED_BUDGET);
         }
     }
     ExitCode::SUCCESS
@@ -1162,7 +1191,7 @@ fn run_event(
 /// The events at which a harness accepts context between steps: after a
 /// tool result and at a prompt, never before a tool runs. Declared with
 /// the harness's other channels (`polylogue_model::live::channel`).
-pub fn accepts_mail(harness: Harness, event: &str) -> bool {
+fn accepts_mail(harness: Harness, event: &str) -> bool {
     polylogue_model::live::channel::harness(harness.origin())
         .is_some_and(|declared| declared.mail_events.contains(&event))
 }
@@ -1229,13 +1258,17 @@ fn permission(startup: &Startup, session: &SessionId, payload: &Value, until: In
         if written.is_ok()
             && let Some(delivery) = data["delivery"].as_str()
         {
-            delivered(startup, delivery, DELIVERED_BUDGET);
+            let receipt = Receipt {
+                id: delivery.to_owned(),
+                record: None,
+            };
+            delivered(startup, &receipt, DELIVERED_BUDGET);
         }
     }
 }
 
 /// The hook output for a daemon decision, or `None` without one.
-pub fn permission_output(data: &Value) -> Option<Value> {
+fn permission_output(data: &Value) -> Option<Value> {
     let behavior = match data["decision"].as_str()? {
         "approve" => "allow",
         "deny" => "deny",
@@ -1255,7 +1288,7 @@ pub fn permission_output(data: &Value) -> Option<Value> {
 
 mod environment;
 mod settings;
-pub use settings::{CONFIRMED_FROM, HarnessVersion, install, probe_version, settings_path};
+pub use settings::{HarnessVersion, install, probe_version, settings_path};
 
 #[cfg(test)]
 mod tests;

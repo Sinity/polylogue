@@ -79,9 +79,10 @@ impl Stored {
         .unwrap()
     }
 
+    /// Runs `sql` on inputs.db, whose tables it names unqualified.
     fn edit(&self, sql: &str) {
         self.writer.flush().unwrap();
-        crate::archive::open_write(&self.archive.archive_db(), 1)
+        crate::archive::open_write(&self.archive.paths.inputs_db(), 1)
             .unwrap()
             .execute_batch(sql)
             .unwrap();
@@ -210,10 +211,39 @@ fn a_consistent_archive_has_no_problems_and_counts_every_class() {
         "{schemas:?}"
     );
     assert!(
-        schemas.contains(&("a", vec!["ok".to_string()])),
+        schemas.contains(&("inputs", vec!["ok".to_string()])),
+        "{schemas:?}"
+    );
+    assert!(
+        schemas.contains(&("vectors", vec!["ok".to_string()])),
         "{schemas:?}"
     );
     assert_eq!(found.manifest, None);
+}
+
+#[test]
+fn unreadable_vector_pages_under_an_intact_schema_are_reported() {
+    let stored = two_inputs();
+    let path = stored.archive.paths.vectors_db();
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+    }
+    // Page 1 holds the schema; the pages after it hold the tables.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let page = 4096;
+    assert!(bytes.len() > 2 * page, "{} bytes", bytes.len());
+    bytes[page..2 * page].fill(0xff);
+    std::fs::write(&path, &bytes).unwrap();
+    let found = stored.verify(None);
+    assert!(kinds(&found).contains(&ProblemKind::Database), "{found:?}");
+    let vectors = found
+        .databases
+        .iter()
+        .find(|database| database.schema == "vectors")
+        .unwrap();
+    assert_ne!(vectors.result, ["ok"]);
 }
 
 #[test]
@@ -274,10 +304,10 @@ fn a_corrupted_stored_byte_is_named_and_left_as_it_is() {
     let stored = two_inputs();
     stored.writer.flush().unwrap();
     let blob = blake3::hash(b"second line\n");
-    let storage: Vec<u8> = crate::archive::open_read(&stored.archive.archive_db())
+    let storage: Vec<u8> = crate::archive::open_read(&stored.archive.paths.inputs_db())
         .unwrap()
         .query_row(
-            "SELECT storage FROM blob WHERE hash = ?1",
+            "SELECT location FROM blob WHERE hash = ?1",
             [blob.as_bytes().as_slice()],
             |row| row.get(0),
         )
@@ -326,7 +356,7 @@ fn verifying_changes_no_row() {
     let stored = two_inputs();
     stored.writer.flush().unwrap();
     let snapshot = || {
-        let conn = crate::archive::open_read(&stored.archive.archive_db()).unwrap();
+        let conn = crate::archive::open_read(&stored.archive.paths.inputs_db()).unwrap();
         let tables: Vec<String> = conn
             .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
             .unwrap()
@@ -352,37 +382,17 @@ fn verifying_changes_no_row() {
             })
             .collect::<Vec<_>>()
     };
-    let write_counter = || -> String {
-        crate::archive::open_read(&stored.archive.archive_db())
-            .unwrap()
-            .query_row(
-                "SELECT coalesce((SELECT value FROM meta WHERE key = 'write_counter'), '')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap()
-    };
-    let (before, counter) = (snapshot(), write_counter());
+    // The snapshot includes meta, and with it the commit number.
+    let before = snapshot();
     let found = stored.verify(Some(&mut Vec::new()));
     assert_eq!(found.problems, []);
     assert_eq!(snapshot(), before);
-    assert_eq!(write_counter(), counter);
-}
-
-#[test]
-fn a_counter_that_differs_from_its_rows_is_reported() {
-    let stored = two_inputs();
-    stored.edit("UPDATE row_count SET count = count + 1 WHERE name = 'revision'");
-    let found = stored.verify(None);
-    assert_eq!(kinds(&found), [ProblemKind::RowCount]);
-    assert_eq!(found.problems[0].subject, "revision");
-    assert_eq!(found.problems[0].detail, "kept 5, counted 4");
 }
 
 #[test]
 fn a_missing_middle_extent_is_a_gap() {
     let stored = two_inputs();
-    stored.edit("DELETE FROM extent WHERE input = 'growing' AND offset = 11");
+    stored.edit("DELETE FROM extent WHERE input = 'growing' AND chain_offset = 11");
     let found = stored.verify(None);
     assert_eq!(kinds(&found), [ProblemKind::ExtentGap]);
     assert_eq!(found.problems[0].subject, "growing/1@23");
@@ -392,7 +402,7 @@ fn a_missing_middle_extent_is_a_gap() {
 #[test]
 fn a_revision_longer_than_its_extents_is_reported() {
     let stored = two_inputs();
-    stored.edit("DELETE FROM extent WHERE input = 'growing' AND offset = 23");
+    stored.edit("DELETE FROM extent WHERE input = 'growing' AND chain_offset = 23");
     let found = stored.verify(None);
     assert_eq!(kinds(&found), [ProblemKind::RevisionUncovered]);
     assert_eq!(found.problems[0].subject, "growing#3");
@@ -451,5 +461,19 @@ fn verification_stops_when_its_pace_refuses() {
     assert!(
         matches!(result, Err(StoreError::ReadCancelled)),
         "{result:?}"
+    );
+}
+
+#[test]
+fn an_archive_file_whose_schema_differs_from_its_format_is_reported() {
+    let stored = two_inputs();
+    stored.edit("CREATE INDEX synthetic_extra ON input(origin)");
+    let found = stored.verify(None);
+    assert_eq!(kinds(&found), [ProblemKind::Schema], "{found:?}");
+    assert_eq!(found.problems[0].subject, "inputs.db");
+    assert!(
+        found.problems[0].detail.contains("synthetic_extra"),
+        "{}",
+        found.problems[0].detail
     );
 }

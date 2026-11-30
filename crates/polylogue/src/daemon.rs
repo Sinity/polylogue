@@ -1,27 +1,27 @@
 //! The daemon: the only path to the archive. It holds the archive lock,
-//! runs the loop, keeps a pool of read connections and its warm state
+//! runs the loop, keeps a pool of read connections and its the daemon's cache
 //! ([`warm`]: embedding vectors, query vectors, completion
 //! data), and serves every client over one request format: an operation, its typed
 //! arguments and the request's identity and deadline.
 
 pub(crate) mod attachment;
-pub mod execution;
+pub mod daemon_cache;
+pub(crate) mod execution;
 mod failure;
 pub(crate) mod handler;
 pub(crate) mod hangup;
 pub(crate) mod here;
+mod idle;
 pub(crate) mod lifecycle;
-pub mod measure;
+pub(crate) mod measure;
 pub(crate) mod output;
-pub mod query;
+pub(crate) mod query;
 pub(crate) mod schema;
-pub mod scope;
-pub mod seen;
+pub(crate) mod scope;
 pub mod server;
 pub mod service;
 pub(crate) mod storage_stop;
 pub(crate) mod verbs;
 mod verify;
-pub mod warm;
 
 pub use failure::Failure;

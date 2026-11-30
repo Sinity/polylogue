@@ -44,7 +44,7 @@ fn bytes_only_origins_and_empty_files_leave_replies_ok_with_rows_and_empty_witho
     let d = test_daemon::start_over_morrow(&bytes_only_and_empty);
     let reader = d.daemon.reads.reader().unwrap();
     let census = reader
-        .chain_census(&polylogue_engine::reading_contracts())
+        .chain_census(&polylogue_engine::parser_contracts())
         .unwrap();
     assert_eq!(
         census
@@ -54,7 +54,10 @@ fn bytes_only_origins_and_empty_files_leave_replies_ok_with_rows_and_empty_witho
         "{census:?}"
     );
     let empty = reader
-        .query("SELECT count(*) AS n FROM a.revision WHERE length = 0", &[])
+        .query(
+            "SELECT count(*) AS n FROM inputs.revision WHERE length = 0",
+            &[],
+        )
         .unwrap();
     assert_eq!(empty[0]["n"], 1);
     drop(reader);
@@ -94,19 +97,25 @@ fn a_failed_parse_leaves_reads_ok_and_status_names_it_with_its_origin() {
     let [count, detail] = notes.as_slice() else {
         panic!("the census and source failure must both be reported: {notes:?}");
     };
-    assert_eq!(count, "1 claude-code input failed to parse");
+    assert_eq!(
+        count,
+        "1 claude-code file could not be parsed: the claude-code reader failed on it; it is parsed again when the file or the reader changes"
+    );
     assert!(
         detail.contains("generated-broken.jsonl: panicked: injected panic at parse"),
         "{detail}"
     );
-    assert_eq!(
-        value["freshness"]["local"]["failed_parses"],
-        json!([{"reason": "parse_failed", "origin": "claude-code", "count": 1, "waiting_ends": false}])
+    // Counted as a failed file with its stored bytes, never as pending work.
+    let counts = value["files"]["counts"].as_array().unwrap();
+    assert!(
+        counts.iter().any(|count| count["origin"] == "claude-code"
+            && count["state"] == "failed"
+            && count["count"] == 1
+            && count["bytes"].as_u64().is_some_and(|bytes| bytes > 0)),
+        "{value}"
     );
-    assert_eq!(
-        value["freshness"]["local"]["parsing"],
-        json!({"state": "complete"})
-    );
+    assert!(value.get("missing").is_none(), "{value}");
+    assert!(value.get("time_left").is_none(), "{value}");
     drop(d);
     fault::clear();
 }
@@ -119,7 +128,7 @@ fn a_reply_while_the_index_catches_up_is_degraded_with_the_count_and_origin() {
     // Every Claude Code chain read under an earlier parser version, and
     // every parse held, so the daemon stays catching up while it is asked.
     d.restart_after_stop(|| {
-        older = polylogue_store::fixture::older_reading(&archive, "claude-code")
+        older = polylogue_store::fixture::older_parse(&archive, "claude-code")
             .unwrap()
             .0;
         fault::arm("parse", "", Action::Hold, 0, u32::MAX);
@@ -130,18 +139,18 @@ fn a_reply_while_the_index_catches_up_is_degraded_with_the_count_and_origin() {
     fault::release();
     assert_eq!(rows.exit_code(), 5, "{rows:?}");
     let (value, notes) = test_answers::degraded(rows);
+    // The held parse also holds the restarted daemon's first scan of its
+    // watched folders.
     assert_eq!(
         notes,
-        [format!(
-            "{older} claude-code inputs await the current parser; status counts them, and no query lists stored inputs yet"
-        )]
+        [
+            "watched folders are still being checked for new files since the start; files not reached yet are not in this reply".to_owned(),
+            format!(
+                "{older} claude-code files are being parsed again by the updated claude-code reader; until then they show what the earlier reader found"
+            )
+        ]
     );
-    assert_eq!(
-        value["reply"]["read_position"]["freshness"]["local"]["parsing"],
-        json!({"state": "incomplete", "reasons": [
-            {"reason": "parse_version_changed", "origin": "claude-code", "count": older, "waiting_ends": true}
-        ]})
-    );
+    let _ = value;
     d.wait_for(|status| status["caught_up"] == true);
     test_answers::ok(listing(&d, ROWS));
     fault::clear();
@@ -168,7 +177,7 @@ fn import_status_requires_the_serving_daemons_current_parser() {
 
     let archive = d.daemon.archive.clone();
     d.restart_after_stop(|| {
-        polylogue_store::fixture::older_reading(&archive, "claude-code").unwrap();
+        polylogue_store::fixture::older_parse(&archive, "claude-code").unwrap();
         fault::arm("parse", "", Action::Hold, 0, u32::MAX);
     });
     fault::wait_held();
@@ -178,7 +187,7 @@ fn import_status_requires_the_serving_daemons_current_parser() {
     assert_eq!(stored["state"], "parsing");
     assert_eq!(stored["readable"], false);
     assert_eq!(stored["bytes"], text.len());
-    assert_eq!(stored["checkpoint_version"], "older reading");
+    assert_eq!(stored["checkpoint_version"], "older parse");
     assert_eq!(
         stored["parser_version"],
         current["inputs"][0]["stored"]["parser_version"]
@@ -196,7 +205,7 @@ fn a_waiting_listing_keeps_its_deadline_while_the_index_catches_up() {
     let mut d = test_daemon::start("source read under the previous parser");
     let archive = d.daemon.archive.clone();
     d.restart_after_stop(|| {
-        let (older, _) = polylogue_store::fixture::older_reading(&archive, "claude-code").unwrap();
+        let (older, _) = polylogue_store::fixture::older_parse(&archive, "claude-code").unwrap();
         assert!(older > 0);
         fault::arm("parse", "", Action::Hold, 0, 1);
     });

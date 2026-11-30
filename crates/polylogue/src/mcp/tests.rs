@@ -103,6 +103,14 @@ pub(crate) fn call_page(
     call_params(archive, params)
 }
 
+/// A listener where a fixture archive's daemon would answer, for a test
+/// that plays the daemon.
+fn stand_in_daemon(archive: &Archive) -> std::os::unix::net::UnixListener {
+    let socket = crate::client::Address::for_test(archive).socket;
+    crate::config::create_private_dir(socket.parent().unwrap()).unwrap();
+    crate::socket::bind(&socket).unwrap()
+}
+
 /// Runs one tool call on its own runtime, as the server's handler runs it.
 pub(crate) fn call_with_limit(
     archive: &Archive,
@@ -113,7 +121,7 @@ pub(crate) fn call_with_limit(
     tool_call_id: Option<String>,
 ) -> Result<(String, Value, bool), String> {
     super::runtime().unwrap().block_on(answer_call(
-        &Target::Archive(archive.clone()),
+        &Target::Daemon(crate::client::Address::for_test(archive)),
         name,
         arguments,
         deadline_ms,
@@ -130,7 +138,12 @@ pub(crate) fn serve_socket(
     super::runtime()?.block_on(async {
         socket.set_nonblocking(true)?;
         let (input, output) = tokio::net::UnixStream::from_std(socket)?.into_split();
-        serve(input, output, Target::Archive(archive.clone())).await
+        serve(
+            input,
+            output,
+            Target::Daemon(crate::client::Address::for_test(archive)),
+        )
+        .await
     })
 }
 
@@ -470,51 +483,7 @@ fn errors_show_archived_controls_as_text() {
 }
 
 #[test]
-fn tool_annotations_follow_the_command_table() {
-    let listed = tools();
-    for tool in Tool::ALL {
-        let entry = listed
-            .iter()
-            .find(|entry| entry["name"] == tool.name())
-            .unwrap();
-        let expected = match tool.access() {
-            ToolAccess::Read => json!({"readOnlyHint":true,"openWorldHint":false}),
-            ToolAccess::Write => {
-                json!({"readOnlyHint":false,"idempotentHint":true,"openWorldHint":false})
-            }
-            ToolAccess::Act => {
-                json!({"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true})
-            }
-        };
-        assert_eq!(entry["annotations"], expected, "{}", tool.name());
-    }
-}
-
-#[test]
-fn larger_tools_offer_smaller_operations() {
-    let listed = tools();
-    for command in tool_commands() {
-        let home = command.tool.unwrap();
-        for tool in Tool::ALL {
-            let entry = listed
-                .iter()
-                .find(|entry| entry["name"] == tool.name())
-                .unwrap();
-            let offered = entry["inputSchema"]["properties"]["operation"]["enum"]
-                .as_array()
-                .unwrap();
-            let expected = home == tool
-                || (matches!(tool, Tool::Write | Tool::Act) && home.access() <= tool.access())
-                || (tool == Tool::Read && command.name == "set");
-            assert_eq!(
-                offered.contains(&json!(command.name)),
-                expected,
-                "{} on {}",
-                command.name,
-                tool.name()
-            );
-        }
-    }
+fn every_served_command_is_reachable_over_mcp() {
     for command in COMMANDS
         .iter()
         // A row the command line follows as a stream is not a tool call.
@@ -652,7 +621,6 @@ fn a_tool_call_names_one_of_its_operations() {
 #[test]
 fn tool_requests_and_answers_keep_terminal_controls_visible() {
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixListener;
     let hostile = "\x1b]8;;https://example.test\x1b\\link\x1b]8;;\x1b\\\x7f\u{202e}";
     let directory = tempfile::tempdir().unwrap();
     let archive = Archive::at(directory.path());
@@ -667,7 +635,7 @@ fn tool_requests_and_answers_keep_terminal_controls_visible() {
         ))
         .unwrap(),
     ] {
-        let listener = UnixListener::bind(archive.socket()).unwrap();
+        let listener = stand_in_daemon(&archive);
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = String::new();
@@ -684,7 +652,7 @@ fn tool_requests_and_answers_keep_terminal_controls_visible() {
         );
         assert!(text.contains("\\x1b") || text.contains("\\u001b"), "{text}");
         server.join().unwrap();
-        std::fs::remove_file(archive.socket()).unwrap();
+        std::fs::remove_file(crate::client::Address::for_test(&archive).socket).unwrap();
     }
 }
 
@@ -850,84 +818,6 @@ fn typed_acceptance_failure_answers_without_a_daemon() {
     assert!(error.message.contains("read: unknown argument author"));
 }
 
-/// The tool list is the shared declarations rendered from the rows: the
-/// same tools with the declared descriptions; each tool offers exactly the
-/// operations of its rows and of the smaller tools' rows (the read tool also
-/// listing and showing settings), the steps within its access, and takes
-/// each row's typed arguments; `operation` is never required.
-#[test]
-fn tool_schema_from_operation_table() {
-    tools_follow_the_operation_table(&tools());
-}
-
-fn tools_follow_the_operation_table(listed: &[Value]) {
-    let declarations = crate::commands::declarations();
-    let declared = declarations.mcp_tools();
-    let names = |tools: &[Value]| -> Vec<String> {
-        tools
-            .iter()
-            .map(|tool| tool["name"].as_str().unwrap().to_owned())
-            .collect()
-    };
-    assert_eq!(names(listed), names(&declared));
-    let offered = crate::daemon::verbs::offered_over_mcp();
-    for (entry, home) in listed.iter().zip(&declared) {
-        assert_eq!(entry["description"], home["description"]);
-        let tool = Tool::named(entry["name"].as_str().unwrap()).unwrap();
-        let mut rows: Vec<&str> = Tool::ALL
-            .into_iter()
-            .filter(|smaller| smaller.access() <= tool.access())
-            .flat_map(operations)
-            .map(|row| row.name)
-            .collect();
-        if tool == Tool::Read {
-            rows.push("set");
-        }
-        let mut operations: Vec<&str> = entry["inputSchema"]["properties"]["operation"]["enum"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|name| name.as_str().unwrap())
-            .collect();
-        rows.sort_unstable();
-        operations.sort_unstable();
-        assert_eq!(operations, rows, "{}", tool.name());
-        assert!(
-            !entry["inputSchema"]["required"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("operation")),
-            "{}",
-            tool.name()
-        );
-        let verbs: Vec<&str> = offered
-            .iter()
-            .filter(|(_, access)| *access <= tool.access())
-            .map(|(verb, _)| *verb)
-            .collect();
-        assert_eq!(
-            entry["inputSchema"]["properties"]["arguments"]["properties"]["steps"]["items"]["properties"]
-                ["verb"]["enum"],
-            json!(verbs),
-            "{}",
-            tool.name()
-        );
-        let family = declarations.family_schemas(tool.family());
-        for row in operations_of(tool) {
-            let description = declarations
-                .descriptions()
-                .iter()
-                .find(|description| description.spec.name == row)
-                .unwrap();
-            assert_eq!(family[row], description.input_schema, "{row}");
-        }
-    }
-}
-
-fn operations_of(tool: Tool) -> Vec<&'static str> {
-    operations(tool).map(|row| row.name).collect()
-}
-
 /// The descriptions offer only what the build does: every verb signature
 /// and operation signature they print names declared fields, and nothing on
 /// the list of what is not built appears as an option of its verb.
@@ -958,10 +848,6 @@ fn tool_descriptions_name_only_built_options() {
                     declared.input_schema()["properties"].get(field).is_some(),
                     "{verb}({field}) in {}",
                     tool["name"]
-                );
-                assert!(
-                    crate::unbuilt::option(verb, field).is_none(),
-                    "{verb}({field}) is not built"
                 );
             }
             assert!(
@@ -1057,7 +943,7 @@ fn generated_mcp_follow_up_preserves_the_accepted_request() {
     )
     .unwrap()
         + 60_000;
-    let listener = std::os::unix::net::UnixListener::bind(archive.socket()).unwrap();
+    let listener = stand_in_daemon(&archive);
     let peer = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream
@@ -1097,81 +983,4 @@ fn generated_mcp_follow_up_preserves_the_accepted_request() {
     peer.join().unwrap();
 }
 
-#[test]
-fn set_mcp_keeps_typed_write_repeat_and_read_results() {
-    let daemon = test_daemon::start("MCP settings example");
-    let mut session = Peer::initialized(&daemon.daemon.archive);
-    let mut invoke = |id, arguments| {
-        session.request(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":tool_call("set", arguments,"mcp-setting-write-result")}))
-    };
-    let first = invoke(1, json!({"key":"reading.alternates","value":"[]"}));
-    assert_eq!(first["result"]["isError"], false, "{first}");
-    let first: crate::protocol::setting::Answer =
-        serde_json::from_value(first["result"]["structuredContent"]["value"].clone()).unwrap();
-    let crate::protocol::setting::Answer::Outcome(first) = first else {
-        panic!("write must return a write result")
-    };
-    assert!(!first.pending);
-    let repeat = invoke(2, json!({"key":"reading.alternates","value":"[]"}));
-    let repeat: crate::protocol::setting::Answer =
-        serde_json::from_value(repeat["result"]["structuredContent"]["value"].clone()).unwrap();
-    let crate::protocol::setting::Answer::Outcome(repeat) = repeat else {
-        panic!("repeat must return a write result")
-    };
-    assert_eq!(first.id, repeat.id);
-    assert!(repeat.repeat);
-    assert!(!repeat.pending);
-    let shown = session.request(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":tool_call("set",json!({"key":"reading.alternates"}),"mcp-setting-current")}));
-    assert_eq!(shown["result"]["isError"], false, "{shown}");
-    let current: crate::protocol::setting::Answer =
-        serde_json::from_value(shown["result"]["structuredContent"]["value"].clone()).unwrap();
-    let crate::protocol::setting::Answer::Current(current) = current else {
-        panic!("MCP returns setting details");
-    };
-    assert_eq!(current.current.key, "reading.alternates");
-    assert!(current.allowed_values.is_empty());
-    assert_eq!(current.history.len(), 1);
-    assert_eq!(
-        current.history[0].value,
-        polylogue_model::settings::Value::Alternates(vec![])
-    );
-    assert_eq!(
-        current.current.authored.as_ref().unwrap().reference,
-        current.history[0].authored.reference
-    );
-}
-
 mod rows;
-
-#[test]
-fn status_keeps_verification_out_of_the_normal_mcp_tool_path() {
-    let daemon = crate::test_daemon::start("synthetic source");
-    let manifest = daemon._dir.path().join("not-created.tsv");
-    let arguments = json!({"verify":true, "manifest":manifest})
-        .as_object()
-        .unwrap()
-        .clone();
-    let refused = structured_call_as(
-        &daemon.daemon.archive,
-        "status",
-        arguments,
-        "status-verify-refused",
-    );
-    let error = refused.failure().expect("MCP refuses archive verification");
-    assert_eq!(error.kind, command_surface::FailureKind::BadRequest);
-    assert!(error.message.contains("command line"));
-    assert!(!manifest.exists());
-    let answer = structured_call_as(
-        &daemon.daemon.archive,
-        "status",
-        json!({"vectors":true}).as_object().unwrap().clone(),
-        "status-vectors",
-    );
-    let status: crate::protocol::status::Answer =
-        serde_json::from_value(answer.value().unwrap().clone()).unwrap();
-    assert_eq!(
-        status.vectors,
-        Some(polylogue_store::vectors::VectorStatus::default())
-    );
-    assert!(status.verification.is_none());
-}

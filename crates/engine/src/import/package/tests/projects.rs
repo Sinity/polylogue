@@ -56,7 +56,7 @@ fn project_sidecar_declares_only_its_own_member() {
         assert_eq!(member.class, "refused");
     }
     assert_eq!(report.refused.len(), 2, "{report:?}");
-    assert_eq!(home.count("SELECT count(*) AS n FROM a.input"), 0);
+    assert_eq!(home.count("SELECT count(*) AS n FROM inputs.input"), 0);
 }
 
 #[test]

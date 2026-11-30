@@ -1,16 +1,14 @@
-//! Alternate rows, current revisions and typed reads. Confirmation applies
-//! prepared records unchanged through the same codec as standalone writes.
+//! Alternate rows, current revisions and typed reads. Restored records are
+//! applied through the same row codec as new writes.
 mod rows;
 mod search;
 mod sql;
-pub(crate) use search::project_through;
-pub use search::{AlternateMatch, SCHEMA, project};
+pub(crate) use search::project;
 pub(crate) use sql::{current_sql, withdrawn_sql};
 #[cfg(test)]
 mod tests;
 
 use crate::ResultExt as _;
-use crate::source::Source;
 use crate::{Reader, Result, StoreError};
 use polylogue_model::user::{UserOutcome, UserRequest};
 use polylogue_model::{
@@ -147,8 +145,8 @@ pub(crate) fn write(
         via: r.authorship.via.as_str().to_owned(),
         method: new.method.clone(),
         machine: r.machine.clone(),
-        created_at: r.at,
-        commit_seq: counter.try_into().or_stored("negative alternate counter")?,
+        created_at: rows::millis(r.at)?,
+        commit_number: counter.try_into().or_stored("negative alternate counter")?,
     };
     rows::insert(conn, &v, counter)?;
     for (n, p) in new.parts.iter().enumerate() {
@@ -167,13 +165,12 @@ pub(crate) fn write(
     Ok(UserOutcome {
         id: r.id.clone(),
         repeat: false,
-        pending: false,
     })
 }
 
 pub fn capture(conn: &Connection, _request: &UserRequest, counter: i64) -> Result<AlternateEffect> {
     let mut effect = AlternateEffect::default();
-    rows::visit(conn, "WHERE commit_seq=?1", Some(counter), |v| {
+    rows::visit(conn, "WHERE commit_number=?1", Some(counter), |v| {
         rows::parts(conn, &v.id, |p| {
             effect.alternate_parts.push(p);
             Ok(())
@@ -183,7 +180,7 @@ pub fn capture(conn: &Connection, _request: &UserRequest, counter: i64) -> Resul
     })?;
     Ok(effect)
 }
-/// No selector or stale-base check runs during confirmed application.
+/// Stores recorded alternates as they are; no stale-base check runs again.
 pub fn apply(conn: &Connection, effect: &AlternateEffect, counter: i64) -> Result<()> {
     for v in &effect.alternates {
         rows::insert(conn, v, counter)?;
@@ -193,13 +190,6 @@ pub fn apply(conn: &Connection, effect: &AlternateEffect, counter: i64) -> Resul
     }
     Ok(())
 }
-pub fn copy(from: &Connection, to: &Connection) -> Result<()> {
-    rows::visit(from, "", None, |v| {
-        rows::insert(to, &v, 0)?;
-        rows::parts(from, &v.id, |p| rows::insert_part(to, &p))
-    })
-}
-
 impl Reader<'_> {
     pub fn alternate(&self, id: &str) -> Result<Option<Alternate>> {
         rows::get(self.conn()?, id)
@@ -215,12 +205,9 @@ impl Reader<'_> {
         allow_stale: bool,
     ) -> Result<Option<Alternate>> {
         let conn = self.conn()?;
-        let namespace = Source::reading(conn)?;
         let roots: Vec<String> = conn
             .prepare_cached(
-                &namespace.sql(
-                    "SELECT DISTINCT root FROM @source.alternate WHERE source=?1 ORDER BY root",
-                ),
+                "SELECT DISTINCT root FROM authored.alternate WHERE source=?1 ORDER BY root",
             )?
             .query_map([source], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;

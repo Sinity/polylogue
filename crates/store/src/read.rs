@@ -4,7 +4,6 @@
 
 use crate::ConnExt as _;
 use crate::archive::Archive;
-use crate::archive::index_build::Reads;
 use crate::archive::writer::Position;
 use crate::blobs::FileFacts;
 use crate::row::{Json, MessagePk, Rows as _, SessionPk, Statement, row};
@@ -28,9 +27,9 @@ pub mod scope;
 pub mod authored_read;
 mod object;
 pub use object::{ObjectRead, ObjectRecord};
-mod behind_index;
 pub(crate) mod completeness;
-pub use completeness::ReadingContract;
+mod pending_chains;
+pub use completeness::{COUNT_BOUND, FileCount, FileCounts, FileState, ParserContract};
 mod captured;
 mod cursor_index_instance;
 pub use cursor_index_instance::{authenticate as authenticate_cursor, open_cursor};
@@ -42,21 +41,23 @@ mod parents;
 mod revisions;
 mod trace;
 pub use revisions::RevisionPoint;
+#[cfg(any(test, feature = "fixture"))]
 mod tool_outcomes;
 mod tool_pairs;
-pub use behind_index::{BehindChain, ChainCensus, RevisionChains, StoredSource};
 pub use captured::{CapturedSession, StoredFile};
+pub use pending_chains::{ChainCensus, OrderKey, Page, PendingChain, StoredSource};
 pub(crate) use tool_pairs::tool_result_reference;
 mod order;
 mod record_seek;
 pub use record_seek::PhysicalRecordCounts;
+mod notices;
 mod rows;
 pub(crate) mod session_counts;
-mod signals;
-mod source_commit;
+mod snapshot_cache;
 mod span;
 mod status_totals;
 pub use span::SpanSource;
+pub use status_totals::{OriginSessions, SideFiles};
 mod source_snapshot;
 use order::RecordOrder;
 
@@ -78,6 +79,9 @@ pub struct MessageParse {
     pub blocks: ShownBlocks,
     pub committed: Option<u64>,
     pub ordinal: u64,
+    /// Whether the message is on its session's active path; unknown when
+    /// the session marks no active leaf.
+    pub on_active_path: Option<bool>,
 }
 
 /// Where a shown message sits, and the version its commit is read for.
@@ -85,15 +89,18 @@ struct MessageArrival {
     order: Option<i64>,
     /// The message's ID and shown version, when it has one.
     version: Option<(String, Vec<u8>)>,
+    on_active_path: Option<bool>,
 }
 
 impl MessageArrival {
-    fn record(self, conn: &Connection) -> Result<(Option<u64>, u64)> {
+    /// The commit, the snapshot ordinal and the active-path state.
+    fn record(self, conn: &Connection) -> Result<(Option<u64>, u64, Option<bool>)> {
         let order =
             order::checked(self.order.ok_or_else(|| {
                 StoreError::stored(0, "message snapshot ordinal was not selected")
             })?)?;
-        Ok((self.resolve(conn)?, order))
+        let on_active_path = self.on_active_path;
+        Ok((self.resolve(conn)?, order, on_active_path))
     }
 
     fn resolve(self, conn: &Connection) -> Result<Option<u64>> {
@@ -105,58 +112,65 @@ impl MessageArrival {
 }
 
 row! {
-    /// Where one reading of a message's version ends in its chain.
-    struct VersionReading {
+    /// Where one parse of a message's version ends in its chain.
+    struct MessageVersionParse {
         input: String,
         chain: i64,
         source_end: i64,
     }
     statements {
         const OF_VERSION = "SELECT i.id AS input, r.chain, r.source_start + r.source_length AS source_end
-            FROM message_parse r JOIN input_ref i ON i.pk=r.input_pk WHERE r.message_id=?1 AND r.hash=?2";
+            FROM message_parse r JOIN input_key i ON i.pk=r.input_pk WHERE r.message_id=?1 AND r.hash=?2";
     }
 }
 
 /// The commit of a message's version: the latest of the commits of the
-/// readings that state it, since a shown version can join the blocks of
-/// several (a sparse export's union). Each reading's commit is the
+/// parses that state it, since a shown version can join the blocks of
+/// several (a sparse export's union). Each parse's commit is the
 /// archive's for its byte range.
 fn version_commit(conn: &Connection, id: &str, hash: &[u8]) -> Result<Option<u64>> {
     let mut latest = None;
-    for reading in conn.all(&VersionReading::OF_VERSION, rusqlite::params![id, hash])? {
-        let end = u64::try_from(reading.source_end)
+    for parse in conn.all(
+        &MessageVersionParse::OF_VERSION,
+        rusqlite::params![id, hash],
+    )? {
+        let end = u64::try_from(parse.source_end)
             .map_err(|_| StoreError::stored(0, "negative message source endpoint"))?;
-        let commit =
-            crate::source::Source::committed_through(conn, &reading.input, reading.chain, end)?;
+        let commit = crate::source::committed_through(conn, &parse.input, parse.chain, end)?;
         latest = latest.max(commit);
     }
     Ok(latest)
 }
 
 row! {
-    /// Both write counters and the index instance.
-    struct ChangePosition {
+    /// The index instance and the commit numbers of the index and the three
+    /// attached archive files.
+    struct ReadPosition {
         index_instance: String,
         index: i64,
-        archive: i64,
+        inputs: i64,
+        authored: i64,
+        queries: i64,
     }
     statements {
         const CURRENT = "SELECT (SELECT value FROM main.meta WHERE key='index_instance') AS index_instance,
-            COALESCE((SELECT CAST(value AS INTEGER) FROM main.meta WHERE key='write_counter'),0) AS \"index\",
-            COALESCE((SELECT CAST(value AS INTEGER) FROM source_meta WHERE key='write_counter'),0) AS archive";
+            COALESCE((SELECT CAST(value AS INTEGER) FROM main.meta WHERE key='commit_number'),0) AS \"index\",
+            COALESCE((SELECT CAST(value AS INTEGER) FROM inputs.meta WHERE key='commit_number'),0) AS inputs,
+            COALESCE((SELECT CAST(value AS INTEGER) FROM authored.meta WHERE key='commit_number'),0) AS authored,
+            COALESCE((SELECT CAST(value AS INTEGER) FROM queries.meta WHERE key='commit_number'),0) AS queries";
     }
 }
 
 row! {
-    /// The shown message and the input and chain its reading came from.
-    struct ShownSource {
+    /// The shown message and the input and chain its parse came from.
+    struct SessionMessageSource {
         pk: MessagePk,
         input: String,
         source_chain: Option<i64>,
     }
     statements {
         const OF_MESSAGE = "SELECT m.pk, i.id AS input, m.source_chain FROM message m
-            JOIN input_ref i ON i.pk=m.input_pk WHERE m.id=?1";
+            JOIN input_key i ON i.pk=m.input_pk WHERE m.id=?1";
     }
 }
 
@@ -192,6 +206,7 @@ macro_rules! message_columns {
                 (SELECT count(*) FROM block WHERE message_pk=m.pk) ELSE 0 END AS stored_block_count,
             CASE WHEN m.version_hash IS NOT NULL THEN source_input.id END AS source_input,
             CASE WHEN m.version_hash IS NOT NULL THEN m.source_chain END AS source_chain,
+            m.on_active_path,
             "
     };
 }
@@ -222,6 +237,7 @@ row! {
         stored_block_count: i64,
         source_input: Option<String>,
         source_chain: Option<i64>,
+        on_active_path: Option<bool>,
         record_order: Option<i64>,
     }
     statements {
@@ -230,13 +246,13 @@ row! {
         const GIVEN_ORDER = concat!(
             message_columns!(),
             "?2 AS record_order
-            FROM message m LEFT JOIN input_ref source_input ON source_input.pk=m.input_pk
+            FROM message m LEFT JOIN input_key source_input ON source_input.pk=m.input_pk
             WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL ORDER BY m.session_order, m.id"
         );
         const GIVEN_ORDER_FROM = concat!(
             message_columns!(),
             "?4 AS record_order
-            FROM message m LEFT JOIN input_ref source_input ON source_input.pk=m.input_pk
+            FROM message m LEFT JOIN input_key source_input ON source_input.pk=m.input_pk
             WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL AND (m.session_order, m.id) >= (?2, ?3)
             ORDER BY m.session_order, m.id"
         );
@@ -244,7 +260,7 @@ row! {
             order::record_ranks!(),
             message_columns!(),
             "record_ranks.record_order
-            FROM message m LEFT JOIN input_ref source_input ON source_input.pk=m.input_pk
+            FROM message m LEFT JOIN input_key source_input ON source_input.pk=m.input_pk
             JOIN record_ranks ON record_ranks.pk=m.pk
             WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL ORDER BY m.session_order, m.id"
         );
@@ -252,7 +268,7 @@ row! {
             order::record_ranks!(),
             message_columns!(),
             "record_ranks.record_order
-            FROM message m LEFT JOIN input_ref source_input ON source_input.pk=m.input_pk
+            FROM message m LEFT JOIN input_key source_input ON source_input.pk=m.input_pk
             JOIN record_ranks ON record_ranks.pk=m.pk
             WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL AND (m.session_order, m.id) >= (?2, ?3)
             ORDER BY m.session_order, m.id"
@@ -267,20 +283,9 @@ row! {
         n: u64,
     }
     statements {
-        const CAPTURE = "SELECT item AS name, sum(count) AS n FROM unused
+        const CAPTURE = "SELECT item AS name, sum(count) AS n FROM parse_unused
             WHERE item GLOB 'field:*' OR item GLOB 'unreadable:*' OR item GLOB 'fault:*'
             GROUP BY item HAVING sum(count) > 0 ORDER BY n DESC, item";
-    }
-}
-
-row! {
-    /// An input's latest revision.
-    struct LatestRevision {
-        chain: i64,
-        length: i64,
-    }
-    statements {
-        const OF_INPUT = "SELECT chain, length FROM source_revision WHERE input=?1 ORDER BY number DESC LIMIT 1";
     }
 }
 
@@ -310,19 +315,17 @@ row! {
         chain: i64,
     }
     statements {
-        const OF_INPUT = "SELECT length, produced, chain FROM source_revision
+        const OF_INPUT = "SELECT length, kind AS produced, chain FROM inputs.revision
             WHERE input = ?1 ORDER BY number DESC LIMIT 1";
     }
 }
 
 /// Read-only connections to one archive, reused across requests.
 /// `max_readers` connections serve every read; one more is kept for the
-/// [`Lane::Interactive`] checkouts, so status, completion and brief answers
+/// [`ConnectionClass::Interactive`] checkouts, so status, completion and brief answers
 /// never wait behind a full pool.
 pub struct ReadPool {
     archive: Archive,
-    /// Which index file the pool reads.
-    reads: Reads,
     state: Arc<Mutex<PoolState>>,
     available: Arc<Condvar>,
     max_readers: usize,
@@ -330,22 +333,20 @@ pub struct ReadPool {
     counts: Mutex<crate::query::execute::CountCache>,
     /// Parsing coverage shared by pools serving the same archive.
     census: Arc<completeness::CensusCache>,
-    /// Capture counts change only when a chain is parsed.
-    capture_counts: Mutex<Option<(completeness::ParsingPosition, Arc<CaptureCounts>)>>,
-    session_counts: Mutex<Option<session_counts::CachedCounts>>,
-    activity_counts: Mutex<Option<status_totals::CachedTotals>>,
+    /// Capture counts change only when a chain is parsed: held with the
+    /// parsing position they were read at.
+    capture_counts: snapshot_cache::SnapshotCache<(i64, Arc<CaptureCounts>)>,
+    session_counts: snapshot_cache::SnapshotCache<session_counts::Count>,
+    activity_counts: snapshot_cache::SnapshotCache<status_totals::CachedTotals>,
     /// Wakes waiting checkouts when the access scope changes.
     _scope_wake: Arc<scope::ResetWake>,
-    /// A pipeline pool closes its idle connections before a build file is
-    /// installed ([`crate::archive::index_build`]).
-    _release: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     changed: Condvar,
 }
 
 /// Which connections a checkout may take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Lane {
+pub enum ConnectionClass {
     /// Answers that keep a budget while bulk reads hold every other
     /// connection: they may also take the reserved one.
     Interactive,
@@ -377,14 +378,13 @@ struct PoolState {
 /// index starts it on the installed index; a read that has started keeps the
 /// file it opened until it ends, and the read after a [`Reader::restart`]
 /// starts on the installed index.
-/// Current annotation revisions are stored (`revision_state`), so no read builds it.
 pub struct Reader<'a> {
     pool: &'a ReadPool,
     /// The connection opened for this reader and the index file it names,
     /// until its read starts.
     opened: std::cell::RefCell<Option<(Connection, IndexIdentity)>>,
     /// The connection and its index file once the read has started.
-    started: std::cell::OnceCell<Box<Started>>,
+    started: std::cell::OnceCell<Box<StartedRead>>,
     holder: ThreadId,
     background: bool,
     limit: Option<limit::ReadLimit>,
@@ -407,13 +407,13 @@ pub struct Reader<'a> {
 /// that finds the index replaced starts on a new connection, `next`; the
 /// earlier one stays open until the reader is dropped, since what it
 /// returned may still be borrowed.
-struct Started {
+struct StartedRead {
     conn: Connection,
     identity: IndexIdentity,
-    next: std::cell::OnceCell<Box<Started>>,
+    next: std::cell::OnceCell<Box<StartedRead>>,
 }
 
-impl Started {
+impl StartedRead {
     fn new((conn, identity): (Connection, IndexIdentity)) -> Box<Self> {
         Box::new(Self {
             conn,
@@ -545,7 +545,7 @@ pub struct Status {
     pub unused: Vec<(String, u64)>,
     /// The number of distinct unread fields.
     pub unused_fields: u64,
-    /// Unreadable record and field faults in the indexed readings.
+    /// Unreadable record and field faults in the indexed parses.
     #[serde(default)]
     pub capture_faults: Vec<CaptureFault>,
     /// Texts stored but not yet in the search index: how far search lags
@@ -553,50 +553,44 @@ pub struct Status {
     pub search_pending: u64,
     /// The count stopped at its bound: more texts than `search_pending` wait.
     pub search_pending_is_minimum: bool,
-    /// Sessions whose summaries are due: until they are folded, their
+    /// Sessions whose summaries are pending: until they are folded, their
     /// messages and tool calls are missing from the totals.
-    pub summaries_due: u64,
+    pub summaries_pending: u64,
     /// The latest confirmed full discovery walk from each source machine.
-    pub capture_coverage: Vec<polylogue_model::capture::Coverage>,
-    /// Why this index replaced the one before it, as its rebuild recorded.
+    pub file_walks: Vec<polylogue_model::capture::FileWalk>,
+    /// Why this index started empty, as its creation recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub index_rebuild: Option<crate::index::file::IndexRebuild>,
+    pub index_start: Option<crate::index::file::IndexStart>,
 }
 
+/// The page-cache shares of one reader slot: the index, each of the three
+/// attached archive files, the full-text files together, and the vectors.
+const CACHE_SHARES: u64 = 6;
+
+/// The archive files every read connection attaches.
+const ARCHIVE_SCHEMAS: &[crate::source::ArchiveSchema] = &[
+    crate::source::ArchiveSchema::Inputs,
+    crate::source::ArchiveSchema::Authored,
+    crate::source::ArchiveSchema::Queries,
+];
+
 impl ReadPool {
-    /// A pipeline pool with a bounded connection and page-cache allocation.
+    /// A pool with a small connection and page-cache allocation.
     pub fn open(archive: &Archive) -> Result<Self> {
         Self::with_budget(archive, 4, 128 << 20)
     }
 
-    /// The pool client-facing reads use. While an index is being built and
-    /// no previous index can be served, a checkout answers
-    /// [`StoreError::IndexBuilding`] with the build's progress.
-    pub fn serving(archive: &Archive, max_readers: usize, memory_bytes: u64) -> Result<Self> {
-        Self::create(archive, Reads::Serving, max_readers, memory_bytes)
-    }
-
     /// `memory_bytes` is the combined SQLite page-cache target of the
-    /// `max_readers` reader slots, including index, attached archive and
-    /// optional embeddings; the reserved connection takes one slot's share
-    /// on top. Mmap is disabled
+    /// `max_readers` reader slots. Each slot holds [`CACHE_SHARES`] equal
+    /// shares: the index, each archive file, the full-text files together,
+    /// and the optional vectors; the reserved connection takes one slot's
+    /// share on top. Mmap is disabled
     /// so mapped pages cannot multiply outside that allocation.
     /// This is not a process RSS limit: result values and SQLite work space vary.
-    /// The pool reads what the build pipeline writes; only the build pipeline
-    /// uses one.
     pub fn with_budget(archive: &Archive, max_readers: usize, memory_bytes: u64) -> Result<Self> {
-        Self::create(archive, Reads::Pipeline, max_readers, memory_bytes)
-    }
-
-    fn create(
-        archive: &Archive,
-        reads: Reads,
-        max_readers: usize,
-        memory_bytes: u64,
-    ) -> Result<Self> {
         let divisor = u64::try_from(max_readers)
             .ok()
-            .and_then(|n| n.checked_mul(3 * 1024))
+            .and_then(|n| n.checked_mul(CACHE_SHARES * 1024))
             .filter(|n| *n != 0)
             .ok_or_else(|| polylogue_model::Reason::NotPositive {
                 field: "the read pool's connection limit".into(),
@@ -605,7 +599,7 @@ impl ReadPool {
             .ok()
             .filter(|n| *n > 0)
             .ok_or_else(|| polylogue_model::Reason::BadConfiguration {
-                problem: "the read pool budget needs at least 1 KiB per database per connection"
+                problem: "the read pool budget needs at least 1 KiB per cache share per connection"
                     .into(),
             })?;
         let state = Arc::new(Mutex::new(PoolState::default()));
@@ -615,29 +609,17 @@ impl ReadPool {
             Arc::new(move || wake_all(&state, &available))
         };
         archive.read_scope.on_reset(&scope_wake);
-        let release = (reads == Reads::Pipeline).then(|| {
-            let state = Arc::clone(&state);
-            let release: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                let mut state = state.locked();
-                state.live -= state.idle.len();
-                state.idle.clear();
-            });
-            archive.index_build.on_release(Arc::clone(&release));
-            release
-        });
         Ok(Self {
             archive: archive.clone(),
-            reads,
-            _release: release,
             state,
             available,
             max_readers,
             cache_kib,
             counts: Mutex::default(),
             census: completeness::CensusCache::for_archive(&archive.root),
-            capture_counts: Mutex::default(),
-            session_counts: Mutex::default(),
-            activity_counts: Mutex::default(),
+            capture_counts: Default::default(),
+            session_counts: Default::default(),
+            activity_counts: Default::default(),
             _scope_wake: scope_wake,
             #[cfg(test)]
             changed: Condvar::new(),
@@ -655,60 +637,34 @@ impl ReadPool {
         self.state.lock().unwrap().holders.values().sum()
     }
 
-    #[cfg(any(test, feature = "fixture"))]
-    pub fn checked_out_by(&self, thread: ThreadId) -> usize {
-        self.state
-            .lock()
-            .unwrap()
-            .holders
-            .get(&thread)
-            .copied()
-            .unwrap_or(0)
-    }
-
-    /// The index file this pool reads now.
-    fn index_path(&self) -> Result<PathBuf> {
-        match self.reads {
-            Reads::Pipeline => Ok(self.archive.index_db()),
-            Reads::Serving => self.archive.served_index(),
-        }
-    }
-
+    /// The index file this pool reads and the file it names now: a file
+    /// moved into its place is a new file, and a connection to the old one
+    /// is not reused.
     fn index_identity(&self) -> Result<IndexIdentity> {
-        self.archive.with_index_path(self.reads, |path| {
-            let metadata = std::fs::metadata(path)?;
-            Ok((path.to_path_buf(), metadata.dev(), metadata.ino()))
-        })
-    }
-
-    /// Whether this pool reads a build in progress.
-    pub(crate) fn reads_build(&self) -> bool {
-        self.reads == Reads::Pipeline && self.archive.index_build.building()
+        let path = self.archive.index_db();
+        let metadata = std::fs::metadata(&path)?;
+        Ok((path, metadata.dev(), metadata.ino()))
     }
 
     fn connect(&self, path: &Path) -> Result<Connection> {
-        let conn = self.archive.open_index_connection(path, self.reads)?;
+        let conn = self.archive.open_index_connection(path)?;
         // Set temp storage before creating views: changing it drops TEMP objects.
         conn.pragma_update(None, "temp_store", "file")?;
         conn.pragma_update(Some("temp"), "cache_size", -1024)?;
-        let uri = format!("file:{}?mode=ro", self.archive.archive_db().display());
-        conn.execute("ATTACH DATABASE ?1 AS a", [uri])?;
+        // The archive files, read-only, under their own names
+        // (`inputs.observation`, `authored.annotation`, ...).
+        crate::source::attach(&conn, &self.archive.paths, ARCHIVE_SCHEMAS)?;
         // Each view is a write to the temporary schema: one transaction per
         // connection instead of one per view.
         conn.execute_batch("BEGIN")?;
-        let created = (|| {
-            crate::source::views(&conn)?;
-            crate::sql_views::create(&conn)?;
-            Ok::<_, StoreError>(())
-        })();
-        match created {
+        match crate::sql_views::create(&conn) {
             Ok(()) => conn.execute_batch("COMMIT")?,
             Err(error) => {
                 let _ = conn.execute_batch("ROLLBACK");
-                return Err(error);
+                return Err(error.into());
             }
         }
-        for schema in ["main", "a"] {
+        for schema in ["main", "inputs", "authored", "queries"] {
             conn.pragma_update(Some(schema), "cache_size", -self.cache_kib)?;
             conn.pragma_update(Some(schema), "mmap_size", 0)?;
         }
@@ -740,7 +696,7 @@ impl ReadPool {
     /// existing Reader within a request. Nested checkouts are allowed while
     /// capacity remains; waiting while this thread already holds a slot
     /// refuses to avoid deadlock.
-    pub fn checkout(&self, lane: Lane, limit: &limit::ReadLimit) -> Result<Reader<'_>> {
+    pub fn checkout(&self, lane: ConnectionClass, limit: &limit::ReadLimit) -> Result<Reader<'_>> {
         limit::ReadLimit::during_stage("read connection checkout", || {
             self.acquire(lane, Some(limit.clone()))
         })
@@ -752,17 +708,16 @@ impl ReadPool {
         &self,
         writer: &WriterSender,
         position: Position,
-        lane: Lane,
+        lane: ConnectionClass,
         limit: &limit::ReadLimit,
     ) -> Result<Reader<'_>> {
         loop {
-            if writer.followed_position() < position {
-                self.index_path()?;
+            if !writer.followed_position().index_covers(&position) {
                 limit::ReadLimit::set_stage("waiting for the index");
                 writer.followed(position, Some(limit))?;
             }
             let mut reader = self.checkout(lane, limit)?;
-            if crate::index::file::index_position(reader.conn()?)? >= position {
+            if crate::index::file::index_position(reader.conn()?)?.index_covers(&position) {
                 reader.after = Some((writer.clone(), position));
                 return Ok(reader);
             }
@@ -772,29 +727,31 @@ impl ReadPool {
     /// A reader for work outside a request (the loop, workers): the ordinary
     /// lane, under the limit of the scope this thread runs in, if any.
     pub fn reader(&self) -> Result<Reader<'_>> {
-        self.acquire(Lane::Ordinary, limit::ReadLimit::current())
+        self.acquire(ConnectionClass::Ordinary, limit::ReadLimit::current())
     }
 
-    fn acquire(&self, lane: Lane, limit: Option<limit::ReadLimit>) -> Result<Reader<'_>> {
+    fn acquire(
+        &self,
+        lane: ConnectionClass,
+        limit: Option<limit::ReadLimit>,
+    ) -> Result<Reader<'_>> {
         self.acquire_with(lane, limit, |path| self.connect(path))
     }
 
     /// [`Self::acquire`] with the first connection opened by `connect`.
     fn acquire_with(
         &self,
-        lane: Lane,
+        lane: ConnectionClass,
         limit: Option<limit::ReadLimit>,
         connect: impl FnOnce(&Path) -> Result<Connection>,
     ) -> Result<Reader<'_>> {
-        // Refused before a slot is taken: nothing can be read until the build ends.
-        self.index_path()?;
         let scope = self.archive.read_scope.token()?;
         if let Some(limit) = &limit {
             limit.bind_scope(scope.clone())?;
         }
         let holder = std::thread::current().id();
-        let capacity = self.max_readers + usize::from(lane == Lane::Interactive);
-        let background = lane == Lane::Background;
+        let capacity = self.max_readers + usize::from(lane == ConnectionClass::Interactive);
+        let background = lane == ConnectionClass::Background;
         // The process's stop and a cancelled request wake a waiting checkout;
         // the deadline bounds the wait. Nothing polls.
         let stop = self.archive.stop();
@@ -934,7 +891,7 @@ impl Drop for Reader<'_> {
         let mut started = self.started.take();
         let mut latest = None;
         while let Some(link) = started {
-            let Started {
+            let StartedRead {
                 conn,
                 identity,
                 next,
@@ -1004,15 +961,12 @@ struct MessageContent<'a> {
     visibility: Option<&'a parents::Visibility>,
 }
 
-/// A chain's parse standing from its stored status word, waiting length and
-/// reason.
 impl Reader<'_> {
     /// Pages this reader's connection had to read from its database files
     /// (`SQLITE_DBSTATUS_CACHE_MISS`, every attached database) since the last
     /// call, which resets the count. Tests bound a request's reads with it.
     #[cfg(any(test, feature = "fixture"))]
     #[allow(unsafe_code)]
-    #[cfg(any(test, feature = "fixture"))]
     pub fn take_page_reads(&self) -> Result<u64> {
         let conn = self.conn()?;
         let (mut current, mut highest) = (0, 0);
@@ -1098,10 +1052,6 @@ impl Reader<'_> {
         &self.pool.counts
     }
 
-    pub(crate) fn read_limit(&self) -> Option<&limit::ReadLimit> {
-        self.limit.as_ref()
-    }
-
     pub(crate) fn conn(&self) -> Result<&Connection> {
         self.check()?;
         if let Some(started) = self.started.get() {
@@ -1118,7 +1068,7 @@ impl Reader<'_> {
                 }
                 let reopened = self.open()?;
                 self.prepare(&reopened.0)?;
-                let _ = latest.next.set(Started::new(reopened));
+                let _ = latest.next.set(StartedRead::new(reopened));
             }
         }
         loop {
@@ -1128,7 +1078,7 @@ impl Reader<'_> {
                     .borrow_mut()
                     .take()
                     .expect("a started reader holds its connection");
-                let started = self.started.get_or_init(|| Started::new(started));
+                let started = self.started.get_or_init(|| StartedRead::new(started));
                 return Ok(&started.conn);
             }
             // The index was replaced before this read started: it starts on
@@ -1249,12 +1199,10 @@ impl Reader<'_> {
         // Start all installed or ready databases under one lock, so search
         // can still read its generation after publication removes its paths.
         const START: &str =
-            "SELECT (SELECT count(*) FROM main.meta), (SELECT count(*) FROM source_meta)";
+            "SELECT (SELECT count(*) FROM main.meta), (SELECT count(*) FROM inputs.meta),
+             (SELECT count(*) FROM authored.meta), (SELECT count(*) FROM queries.meta)";
         static WITH_SEARCH: OnceLock<String> = OnceLock::new();
-        let sql = if identity
-            .is_some_and(|(path, _, _)| path.file_name().is_some_and(|name| name != "build.db"))
-            && crate::search::files::attached(conn)?
-        {
+        let sql = if crate::search::files::attached(conn)? {
             WITH_SEARCH.get_or_init(|| {
                 let mut sql = START.to_owned();
                 for n in 0..crate::search::files::FILES {
@@ -1270,7 +1218,7 @@ impl Reader<'_> {
             .prepare_cached(sql)
             .and_then(|mut read| read.query_row([], |_| Ok(())));
         if let Err(error) = started {
-            // Finishing a private build can also move build.db to ready.db.
+            // The index file may have been replaced before the read began.
             if identity
                 .is_some_and(|identity| self.pool.index_identity().ok().as_ref() != Some(identity))
             {
@@ -1279,7 +1227,7 @@ impl Reader<'_> {
             return Err(error.into());
         }
         if let Some((writer, position)) = &self.after
-            && crate::index::file::index_position(conn)? < *position
+            && !crate::index::file::index_position(conn)?.index_covers(position)
         {
             conn.execute_batch("ROLLBACK; BEGIN")?;
             drop(_shared);
@@ -1342,12 +1290,12 @@ impl Reader<'_> {
         Ok(*blake3::hash(secret.as_bytes()).as_bytes())
     }
 
-    /// Opens a read cursor sealed with this index generation's key; see
+    /// Opens a read cursor sealed with this index instance's key; see
     /// [`open_cursor`] for how a cursor from an earlier generation is refused.
     pub fn open_cursor(
         &self,
         cursor: &query_language::cursor::SealedCursor,
-        question: query_language::identity::QuestionId,
+        query_id: query_language::identity::QueryId,
         resolve_zone: impl FnOnce(
             &str,
         )
@@ -1356,24 +1304,26 @@ impl Reader<'_> {
     ) -> std::result::Result<query_language::cursor::Continuation, crate::selection::SelectionError>
     {
         let seal = query_language::cursor::CursorSeal::new(self.cursor_key()?);
-        let index_instance = self.change_position()?.index_instance;
+        let index_instance = self.read_position()?.index_instance;
         Ok(open_cursor(
             &seal,
             &index_instance,
             cursor,
-            question,
+            query_id,
             resolve_zone,
             available,
         )?)
     }
 
-    /// Both counters and the index identity from this reader's read.
-    pub fn change_position(&self) -> Result<polylogue_model::ChangePosition> {
-        let position = self.conn()?.one(&ChangePosition::CURRENT, [])?;
-        Ok(polylogue_model::ChangePosition {
+    /// The commit numbers and the index identity of this reader's read.
+    pub fn read_position(&self) -> Result<polylogue_model::ReadPosition> {
+        let position = self.conn()?.one(&ReadPosition::CURRENT, [])?;
+        Ok(polylogue_model::ReadPosition {
             index_instance: position.index_instance,
             index: position.index,
-            archive: position.archive,
+            inputs: position.inputs,
+            authored: position.authored,
+            queries: position.queries,
         })
     }
 
@@ -1425,17 +1375,17 @@ impl Reader<'_> {
     ) -> Result<Option<(Message, ShownBlocks)>> {
         let conn = self.conn()?;
         let id = crate::chain_names::resolved_message(conn, id)?;
-        let Some(ShownSource {
+        let Some(SessionMessageSource {
             pk,
             input,
             source_chain: chain,
-        }) = conn.maybe(&ShownSource::OF_MESSAGE, [id.to_string()])?
+        }) = conn.maybe(&SessionMessageSource::OF_MESSAGE, [id.to_string()])?
         else {
             return Ok(None);
         };
-        let (mut message, selection) = crate::writer::shown_message(conn, pk.0)?
-            .ok_or_else(|| StoreError::stored(0, "the message has no source reading"))?;
-        // A message read whole shows what its reading left in the stored
+        let (mut message, selection) = crate::writer::session_message(conn, pk.0)?
+            .ok_or_else(|| StoreError::stored(0, "the message has no source parse"))?;
+        // A message read whole shows what its parse left in the stored
         // bytes. Reading a message does not depend on those bytes being at
         // hand (docs/archive.md, text): without them the value keeps its
         // place, which still reads as encrypted reasoning or restated history.
@@ -1451,7 +1401,7 @@ impl Reader<'_> {
     }
 
     /// Commit of the shown stored rows, including all contributing sparse
-    /// readings. A reading of a source file uses its source extent commit; an
+    /// parses. A parse of a source file uses its source extent commit; an
     /// older record without one stays unknown.
     pub fn message_commit(&self, id: &MessageId) -> Result<Option<u64>> {
         let conn = self.conn()?;
@@ -1460,6 +1410,7 @@ impl Reader<'_> {
             Some(commit) => MessageArrival {
                 order: None,
                 version: Some((id.to_string(), commit.version_hash)),
+                on_active_path: None,
             }
             .resolve(conn),
             None => Ok(None),
@@ -1587,7 +1538,7 @@ impl Reader<'_> {
             } else {
                 Vec::new()
             };
-            // A read of whole values shows what the reading left in the
+            // A read of whole values shows what the parse left in the
             // stored bytes.
             if content.structured
                 && let (Some(input), Some(chain)) = (&row.source_input, row.source_chain)
@@ -1663,6 +1614,7 @@ impl Reader<'_> {
             let commit = MessageArrival {
                 order: row.record_order,
                 version,
+                on_active_path: row.on_active_path,
             };
             Ok(visit(pk, message, block_selection, commit))
         })
@@ -1671,12 +1623,15 @@ impl Reader<'_> {
     /// Capture counts, read once for each read position.
     fn capture_counts_at_position(&self) -> Result<Arc<CaptureCounts>> {
         let position = self.parsing_position()?;
-        let cache = !self.pool.reads_build();
-        if cache
-            && let Some((at, counts)) = self.pool.capture_counts.locked().as_ref()
-            && *at == position
+        let scope = self.scope_token();
+        if let Some(counts) =
+            self.pool
+                .capture_counts
+                .with(&scope, &position.index_instance, |held| {
+                    held.and_then(|(at, counts)| (*at == position.commit).then(|| counts.clone()))
+                })
         {
-            return Ok(counts.clone());
+            return Ok(counts);
         }
         let mut counts = CaptureCounts::default();
         let mut faults = BTreeMap::new();
@@ -1720,15 +1675,18 @@ impl Reader<'_> {
             )
             .collect();
         let counts = Arc::new(counts);
-        if cache {
-            *self.pool.capture_counts.locked() = Some((position, counts.clone()));
-        }
+        self.pool.capture_counts.store(
+            scope,
+            position.index_instance,
+            (position.commit, counts.clone()),
+            |_| false,
+        );
         Ok(counts)
     }
 
     /// Totals for `status`, with every chain shown as the model judges it
     /// against the origins' parser versions in `contracts`.
-    pub fn status(&self, contracts: &[ReadingContract]) -> Result<Status> {
+    pub fn status(&self, contracts: &[ParserContract]) -> Result<Status> {
         limit::ReadLimit::set_stage("status counts");
         let parse_states = self.chain_census_at_position(contracts)?.by_status();
         let c = self.conn()?;
@@ -1747,24 +1705,21 @@ impl Reader<'_> {
             messages,
             documents: count("SELECT count(*) FROM main.document")?,
             tool_calls,
-            inputs: count("SELECT count FROM source_row_count WHERE name = 'input'")?,
-            revisions: count("SELECT count FROM source_row_count WHERE name = 'revision'")?,
-            stored_bytes: count("SELECT count FROM source_row_count WHERE name = 'stored_bytes'")?,
+            inputs: count("SELECT count(*) FROM inputs.input")?,
+            revisions: count("SELECT count(*) FROM inputs.revision")?,
+            stored_bytes: count("SELECT coalesce(sum(length), 0) FROM inputs.blob")?,
             parse_states,
             unused: capture.top.clone(),
             unused_fields: capture.fields,
             capture_faults: capture.faults.clone(),
             search_pending,
             search_pending_is_minimum,
-            summaries_due: count("SELECT count(*) FROM main.summary_due")?,
-            capture_coverage: self.all_capture_coverage()?,
-            index_rebuild: crate::index::file::IndexRebuild::recorded(c)?,
+            summaries_pending: count("SELECT count(*) FROM main.summary_pending")?,
+            file_walks: self.all_file_walks()?,
+            index_start: crate::index::file::IndexStart::recorded(c)?,
         })
     }
 
-    /// Every path this machine observed, with its last facts and how far
-    /// its current chain is stored and parsed. The loop compares these with
-    /// the files now.
     /// Checks that every blob under a range of a chain is present, without
     /// loading the chain's extents.
     pub fn check_bytes_present(
@@ -1773,7 +1728,7 @@ impl Reader<'_> {
         chain: i64,
         range: std::ops::Range<u64>,
     ) -> Result<()> {
-        crate::staging::require_range(self.conn()?, "source_", input, chain, range)
+        crate::staging::require_range(self.conn()?, input, chain, range)
     }
 
     fn chain_source(&self) -> crate::blobs::ChainSource {
@@ -1791,7 +1746,7 @@ impl Reader<'_> {
         self.stored_chain_range(input, chain, 0..length)
     }
 
-    /// Puts back the values a reading of `input`'s chain `chain` left in the
+    /// Puts back the values a parse of `input`'s chain `chain` left in the
     /// stored bytes (docs/archive.md, content): each block value that reads
     /// as a stored marker is read from the record the marker names.
     pub(crate) fn resolve_stored_blocks(
@@ -1851,15 +1806,8 @@ impl Reader<'_> {
         range: std::ops::Range<u64>,
     ) -> Result<crate::blobs::StoredChain> {
         let conn = self.conn()?;
-        crate::staging::require_range(conn, "source_", input, chain, range.clone())?;
-        crate::blobs::StoredChain::load_on(
-            conn,
-            "source_",
-            &self.chain_source(),
-            input,
-            chain,
-            range,
-        )
+        crate::staging::require_range(conn, input, chain, range.clone())?;
+        crate::blobs::StoredChain::load_on(conn, &self.chain_source(), input, chain, range)
     }
 
     /// Reads only the extents a range covers, with their integrity checks.
@@ -1879,13 +1827,8 @@ impl Reader<'_> {
         let current = if asset.size == 0 {
             let latest = self
                 .conn()?
-                .maybe(&LatestRevision::OF_INPUT, [&asset.input])?;
-            if latest
-                != Some(LatestRevision {
-                    chain: asset.chain,
-                    length: 0,
-                })
-            {
+                .maybe(&LatestRevisionOf::OF_INPUT, [&asset.input])?;
+            if !latest.is_some_and(|latest| latest.chain == asset.chain && latest.length == 0) {
                 return Err(polylogue_model::Reason::AttachmentChanged {
                     input: asset.input.clone(),
                 }
@@ -1894,7 +1837,6 @@ impl Reader<'_> {
             crate::assets::empty::source(
                 self.conn()?,
                 self.conn()?,
-                "source_",
                 &asset.input,
                 asset.chain,
                 None,
@@ -1916,15 +1858,10 @@ impl Reader<'_> {
         Ok(())
     }
 
-    /// The content store the archive's bytes are read from.
-    pub fn blob_store(&self) -> Result<crate::blobs::Blobs> {
-        self.blob_reader()
-    }
-
     /// Use the byte catalog belonging to this reader's index snapshot.
     pub fn blob_reader(&self) -> Result<crate::blobs::Blobs> {
         self.conn()?;
-        self.pool.archive.blob_reader()
+        self.pool.archive.blobs()
     }
 
     /// Reads a range of the selected stored attachment in this reader's read.
@@ -1948,7 +1885,7 @@ impl Reader<'_> {
             };
             return crate::assets::empty::read(self, &source);
         }
-        let store = self.blob_store()?;
+        let store = self.blob_reader()?;
         self.stored_range(&asset.input, asset.chain, range.start, range.end, &store)
     }
 
@@ -1964,7 +1901,7 @@ impl Reader<'_> {
             self.current_attachment(asset)?;
             self.stored_chain(&asset.input, asset.chain, asset.size)?
         };
-        Ok(chain.reader(std::sync::Arc::new(self.blob_store()?)))
+        Ok(chain.reader(std::sync::Arc::new(self.blob_reader()?)))
     }
 
     /// A current full hash may span several stored blobs. Compute it
@@ -2028,34 +1965,33 @@ impl Reader<'_> {
             (
                 "x.machine = ?1 AND x.path_bytes = ?2",
                 "SELECT r.input FROM (
-                 SELECT DISTINCT input FROM source_observation WHERE machine = ?1 AND path_bytes = ?2
-             ) paths CROSS JOIN source_revision r ON r.input = paths.input
-             WHERE r.produced = 'imported'",
+                 SELECT DISTINCT input FROM inputs.observation WHERE machine = ?1 AND path_bytes = ?2
+             ) paths CROSS JOIN inputs.revision r ON r.input = paths.input
+             WHERE r.kind = 'imported'",
             )
         } else {
             (
                 "x.machine = ?1",
-                "SELECT input FROM source_revision WHERE produced = 'imported'",
+                "SELECT input FROM inputs.revision WHERE kind = 'imported'",
             )
         };
         let sql = format!(
-            "SELECT o.input, i.origin, o.class, o.device, o.inode,
-                    CASE WHEN nr.commit_seq > o.commit_seq AND o.class <> 'deleted' THEN nr.length ELSE o.size END AS size,
-                    CASE WHEN nr.commit_seq > o.commit_seq AND o.class <> 'deleted' THEN nr.mtime_ns ELSE o.mtime_ns END AS mtime_ns,
-                    CASE WHEN nr.commit_seq > o.commit_seq AND o.class <> 'deleted' THEN nr.ctime_ns ELSE o.ctime_ns END AS ctime_ns,
-                    (SELECT chain FROM source_revision r WHERE r.input = o.input ORDER BY number DESC LIMIT 1) AS chain,
-                    (SELECT length FROM source_revision r WHERE r.input = o.input ORDER BY number DESC LIMIT 1) AS length,
+            "SELECT o.input, i.origin, o.kind AS class, o.file_device AS device, o.file_inode AS inode,
+                    CASE WHEN nr.commit_number > o.commit_number AND o.kind <> 'deleted' THEN nr.length ELSE o.file_length END AS size,
+                    CASE WHEN nr.commit_number > o.commit_number AND o.kind <> 'deleted' THEN nr.file_mtime_ns ELSE o.file_mtime_ns END AS mtime_ns,
+                    CASE WHEN nr.commit_number > o.commit_number AND o.kind <> 'deleted' THEN nr.file_ctime_ns ELSE o.file_ctime_ns END AS ctime_ns,
+                    nr.chain AS chain, nr.length AS length,
                     o.path_bytes
              FROM (
-                 SELECT MAX(x.id) AS latest FROM source_observation x
+                 SELECT MAX(x.id) AS latest FROM inputs.observation x
                  WHERE {location}
                    AND (?3 OR x.input NOT IN ({imported}))
                  GROUP BY x.path_bytes
              ) latest
-             JOIN source_observation o ON o.id = latest.latest
-             JOIN source_input i ON i.id = o.input
-             LEFT JOIN source_revision nr ON nr.input = o.input
-               AND nr.number = (SELECT max(number) FROM source_revision WHERE input = o.input)"
+             JOIN inputs.observation o ON o.id = latest.latest
+             JOIN inputs.input i ON i.id = o.input
+             LEFT JOIN inputs.revision nr ON nr.input = o.input
+               AND nr.number = (SELECT max(number) FROM inputs.revision WHERE input = o.input)"
         );
         let observed = self.conn()?.all(
             &Statement::<Observation>::built(sql),
@@ -2109,9 +2045,9 @@ impl Reader<'_> {
         else {
             return Ok(None);
         };
-        let imported = crate::input_rows::Produced::from_name(&produced)
+        let imported = crate::input_rows::RevisionKind::from_name(&produced)
             .ok_or_else(|| StoreError::stored(1, format!("unknown revision source: {produced}")))?
-            == crate::input_rows::Produced::Imported;
+            == crate::input_rows::RevisionKind::Imported;
         Ok(Some(LatestChain {
             chain,
             imported,
@@ -2142,7 +2078,7 @@ impl StoredRecords {
             .as_ref()
             .is_none_or(|(range, _)| *range != (start, end))
         {
-            let store = reader.blob_store()?;
+            let store = reader.blob_reader()?;
             let bytes = reader.stored_range(input, chain, start, end, &store)?;
             let record: serde_json::Value = serde_json::from_slice(bytes.trim_ascii())?;
             self.last = Some(((start, end), record));
@@ -2157,13 +2093,12 @@ impl StoredRecords {
 /// The rows this module declares statements for, for the every-statement test.
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
-    check.row::<ChangePosition>();
-    check.row::<ShownSource>();
+    check.row::<ReadPosition>();
+    check.row::<SessionMessageSource>();
     check.row::<MessageCommit>();
     check.row::<MessageStart>();
     check.row::<MessageRow>();
     check.row::<NamedCount>();
-    check.row::<LatestRevision>();
     check.row::<LatestRevisionOf>();
     parents::declared_rows(check);
     trace::declared_rows(check);
@@ -2196,9 +2131,9 @@ pub(crate) fn retitled_sessions(
     let mut sessions = std::collections::BTreeSet::new();
     for root in crate::annotations::changed_roots(conn, after)? {
         sessions.extend(conn.values::<String>(
-            "SELECT DISTINCT substr(l.ref, 9) FROM source_annotation a \
-             JOIN source_annotation_link l ON l.annotation = a.id AND l.role = 'about' \
-             WHERE a.root = ?1 AND a.kind = 'title' AND l.ref LIKE 'session:%'",
+            "SELECT DISTINCT pl_reference_session(l.ref) FROM authored.annotation a \
+             JOIN authored.annotation_link l ON l.annotation = a.id AND l.role = 'about' \
+             WHERE a.root = ?1 AND a.kind = 'title' AND l.ref >= 'session:' AND l.ref < 'session;'",
             [&root],
         )?);
     }

@@ -89,7 +89,6 @@ fn value(answer: command_surface::Answer<Value>) -> Result<Value, command_surfac
 /// The whole typed answer one surface gave, with the CLI's exit status.
 fn surface_answer(
     env: &crate::Fixture,
-    archive: &Path,
     mcp: &mut Mcp,
     surface: &str,
     text: &str,
@@ -107,7 +106,7 @@ fn surface_answer(
             answer
         }
         "socket" => {
-            let mut stream = UnixStream::connect(archive.join("daemon.sock")).unwrap();
+            let mut stream = UnixStream::connect(env.socket()).unwrap();
             let request = command_surface::Request {
                 operation: "rows".into(),
                 arguments: json!({"selection":text}),
@@ -150,17 +149,19 @@ fn surface_answer(
 
 fn answer(
     env: &crate::Fixture,
-    archive: &Path,
     mcp: &mut Mcp,
     surface: &str,
     text: &str,
 ) -> Result<Value, command_surface::Failure> {
-    value(surface_answer(env, archive, mcp, surface, text))
+    value(surface_answer(env, mcp, surface, text))
 }
 
 #[test]
 fn running_managed_mcp_reads_each_daemon_after_an_archive_cutover() {
     let directory = tempfile::tempdir().unwrap();
+    // One user's processes share one runtime directory, where each daemon's
+    // socket is; an MCP server picking another archive finds it there.
+    let shared = directory.path().join("shared-runtime");
     let fixture = |name| {
         let root = directory.path().join(name);
         crate::Fixture::new(
@@ -168,6 +169,7 @@ fn running_managed_mcp_reads_each_daemon_after_an_archive_cutover() {
             &root.join("home"),
             &root.join("config"),
         )
+        .with_runtime(shared.clone())
     };
     let first = fixture("first");
     let second = fixture("second");
@@ -204,10 +206,7 @@ fn running_managed_mcp_reads_each_daemon_after_an_archive_cutover() {
     let _copy_daemon = start_daemon_with(&copy, explicit(&copy));
     let mut live_mcp = Mcp::start_command(managed(&first));
     let mut copy_mcp = Mcp::start_command(explicit(&first));
-    assert_eq!(
-        std::fs::read_link(&endpoint).unwrap(),
-        first.archive().join("daemon.sock")
-    );
+    assert_eq!(std::fs::read_link(&endpoint).unwrap(), first.socket());
     assert_eq!(
         status(&mut live_mcp).unwrap()["archive"],
         first.archive().to_str().unwrap()
@@ -223,10 +222,7 @@ fn running_managed_mcp_reads_each_daemon_after_an_archive_cutover() {
         Some("not_running")
     );
     let _second_daemon = start_daemon_with(&second, managed(&second));
-    assert_eq!(
-        std::fs::read_link(&endpoint).unwrap(),
-        second.archive().join("daemon.sock")
-    );
+    assert_eq!(std::fs::read_link(&endpoint).unwrap(), second.socket());
     assert_eq!(
         status(&mut live_mcp).unwrap()["archive"],
         second.archive().to_str().unwrap()
@@ -238,7 +234,7 @@ fn running_managed_mcp_reads_each_daemon_after_an_archive_cutover() {
 }
 
 #[test]
-fn mcp_brief_names_a_delivery_only_when_the_brief_is_not_empty() {
+fn mcp_and_socket_briefs_are_the_same_and_record_no_delivery() {
     let dir = tempfile::tempdir().unwrap();
     let env = crate::Fixture::new(
         &dir.path().join("archive"),
@@ -254,7 +250,7 @@ fn mcp_brief_names_a_delivery_only_when_the_brief_is_not_empty() {
         ("startup", "native-context-startup", false),
         ("resume", "native-context-resume", true),
     ] {
-        let position = reads.reader().unwrap().change_position().unwrap();
+        let position = reads.reader().unwrap().read_position().unwrap();
         let direct: command_surface::Answer<Value> = if source == "startup" {
             let output = cli(
                 &env,
@@ -270,7 +266,7 @@ fn mcp_brief_names_a_delivery_only_when_the_brief_is_not_empty() {
             assert!(output.status.success(), "{output:?}");
             serde_json::from_slice(&output.stdout).unwrap()
         } else {
-            let mut socket = UnixStream::connect(env.archive().join("daemon.sock")).unwrap();
+            let mut socket = UnixStream::connect(env.socket()).unwrap();
             let request = command_surface::RunnableRequest::new(
                 "rows",
                 json!({"steps":[{"verb":"brief","cwd":"/synthetic","source":source}]}),
@@ -287,9 +283,21 @@ fn mcp_brief_names_a_delivery_only_when_the_brief_is_not_empty() {
             assert_eq!(reports[0]["outcome"]["reply"]["kind"], "brief", "{value}");
             reports[0]["outcome"]["reply"]["reply"].clone()
         };
-        let mut expected = brief(direct);
+        let expected = brief(direct);
         assert_eq!(expected["delivery"], Value::Null);
-        assert_eq!(expected["coverage"]["position"], json!(position));
+        // The index may commit derived rows in between; the archive files
+        // must not move, since neither brief writes a delivery.
+        let at = &expected["coverage"]["position"];
+        assert_eq!(at["index_instance"], json!(position.index_instance));
+        assert_eq!(
+            (&at["inputs"], &at["authored"], &at["queries"]),
+            (
+                &json!(position.inputs),
+                &json!(position.authored),
+                &json!(position.queries)
+            ),
+            "{at}"
+        );
         assert_eq!(expected["prepared"]["empty"], empty);
         assert!(
             expected["prepared"]["text"]
@@ -310,30 +318,26 @@ fn mcp_brief_names_a_delivery_only_when_the_brief_is_not_empty() {
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         let mcp: command_surface::Answer<Value> =
             serde_json::from_value(reply["result"]["structuredContent"].clone()).unwrap();
-        if !empty {
-            expected["delivery"] = Value::String(format!("{request_id}-1"));
-        }
+        // A brief the caller asks for itself is no delivery, on MCP as on
+        // the socket (agent-context.md#deliveries).
+        assert_eq!(expected["delivery"], Value::Null, "{expected}");
         assert_eq!(brief(mcp), expected, "native {source} context");
-        if let Some(delivery) = expected["delivery"].as_str() {
-            // The next case should observe the same committed position on
-            // both surfaces, after this asynchronously accepted delivery.
-            wait_status(&env, |_| {
-                reads
-                    .reader()
-                    .unwrap()
-                    .delivery(delivery)
-                    .unwrap()
-                    .is_some()
-            });
-        }
+        assert!(
+            reads
+                .reader()
+                .unwrap()
+                .delivery(&format!("{request_id}-1"))
+                .unwrap()
+                .is_none()
+        );
     }
 }
 
-fn same_question(actual: &str, expected: &str) {
+fn same_query(actual: &str, expected: &str) {
     let catalog = polylogue_query::catalog::catalog(&[]);
     let identity = |text: &str| {
         let query = query_language::parse::parse(text, &catalog).unwrap();
-        query_language::identity::question_id(&query, &catalog, &Default::default()).unwrap()
+        query_language::identity::query_id(&query, &catalog, &Default::default()).unwrap()
     };
     assert_eq!(identity(actual), identity(expected));
 }
@@ -362,7 +366,7 @@ fn every_surface_preserves_query_words_unit_corrections_and_closed_sets() {
     let mut mcp = Mcp::start(&env);
     for surface in ["cli", "socket", "mcp"] {
         for text in ["brief yesterday", "status", "statsu"] {
-            let value = answer(&env, &archive, &mut mcp, surface, text).unwrap();
+            let value = answer(&env, &mut mcp, surface, text).unwrap();
             if surface == "cli" && text == "status" {
                 assert!(value["store"].is_object());
             }
@@ -371,14 +375,14 @@ fn every_surface_preserves_query_words_unit_corrections_and_closed_sets() {
             ("messges cargo", "messages where cargo"),
             ("sesions where repo:morrow", "sessions where repo:morrow"),
         ] {
-            let failure = answer(&env, &archive, &mut mcp, surface, text).unwrap_err();
+            let failure = answer(&env, &mut mcp, surface, text).unwrap_err();
             assert_eq!(failure.kind, command_surface::FailureKind::NotAQuery);
             assert_eq!(failure.position.as_ref().unwrap().offset, 0);
             let Some(command_surface::Suggestion::Query(corrected)) = failure.suggestion() else {
                 panic!("missing typed correction: {failure:?}");
             };
-            same_question(corrected, expected);
-            let found = surface_answer(&env, &archive, &mut mcp, surface, corrected);
+            same_query(corrected, expected);
+            let found = surface_answer(&env, &mut mcp, surface, corrected);
             assert_eq!(found.exit_code(), 1, "{surface} {corrected}: {found:?}");
             assert_eq!(listing(found.value().unwrap().clone())["count"], 0);
         }
@@ -405,7 +409,7 @@ fn every_surface_preserves_query_words_unit_corrections_and_closed_sets() {
             ("kind:continuation", "sessions", "kind", "continuation"),
             ("kind:mian", "sessions", "kind", "mian"),
         ] {
-            let failure = answer(&env, &archive, &mut mcp, surface, text).unwrap_err();
+            let failure = answer(&env, &mut mcp, surface, text).unwrap_err();
             assert_eq!(failure.kind, command_surface::FailureKind::BadValue);
             assert_eq!(
                 failure.position.as_ref().unwrap().offset,
@@ -439,12 +443,12 @@ fn every_surface_preserves_query_words_unit_corrections_and_closed_sets() {
             "kind:subagent",
             "kind:*",
         ] {
-            if let Err(failure) = answer(&env, &archive, &mut mcp, surface, text) {
+            if let Err(failure) = answer(&env, &mut mcp, surface, text) {
                 panic!("{surface}: {text} refused: {failure:?}");
             }
         }
         // A field name is never a search word; quoted, it is one.
-        let failure = answer(&env, &archive, &mut mcp, surface, "test output").unwrap_err();
+        let failure = answer(&env, &mut mcp, surface, "test output").unwrap_err();
         assert_eq!(failure.kind, command_surface::FailureKind::InvalidQuery);
         assert_eq!(failure.position.as_ref().unwrap().offset, 5);
     }
@@ -474,7 +478,7 @@ fn a_degraded_answer_keeps_its_outcome_and_notes_on_every_surface() {
     let text = "walrus similar:\"walrus migration\"";
     let mut answers = Vec::new();
     for surface in ["cli", "socket", "mcp"] {
-        let answer = surface_answer(&env, &archive, &mut mcp, surface, text);
+        let answer = surface_answer(&env, &mut mcp, surface, text);
         let command_surface::Answer {
             outcome:
                 command_surface::Outcome::Degraded {
@@ -504,7 +508,7 @@ fn a_degraded_answer_keeps_its_outcome_and_notes_on_every_surface() {
 
 #[test]
 fn unavailable_rankings_and_empty_reads_explain_themselves_on_morrow() {
-    let morrow = polylogue_testkit::Morrow::build(polylogue_testkit::Set::Main);
+    let morrow = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
     let env = crate::Fixture::new(
         &morrow.root,
         &morrow.home,
@@ -651,12 +655,13 @@ fn unavailable_rankings_and_empty_reads_explain_themselves_on_morrow() {
         error.message.lines().next().unwrap(),
         format!("`origin` on `sessions` is one of: {origins}")
     );
+    // The embedding settings are the operator's to change.
     let set = |key: &str, value: &str| {
-        let output = cli(&env, &["set", key, value]);
+        let output = env.operator_output(&["set", key, value]);
         assert!(output.status.success(), "{output:?}");
     };
     set("embed.provider", "local");
-    let check_missing = |sentence: &str| {
+    let check_note = |is_note: &dyn Fn(&str) -> bool| {
         for read in [false, true] {
             let response = answer("similar:\"ambiguous dates\"", read);
             assert_eq!(response.exit_code(), 5, "{response:?}");
@@ -664,15 +669,13 @@ fn unavailable_rankings_and_empty_reads_explain_themselves_on_morrow() {
                 panic!("{response:?}")
             };
             assert_eq!(
-                missing
-                    .iter()
-                    .filter(|note| note.as_str() == sentence)
-                    .count(),
+                missing.iter().filter(|note| is_note(note)).count(),
                 1,
                 "{missing:?}"
             );
         }
     };
+    let check_missing = |sentence: &str| check_note(&|note| note == sentence);
     check_missing(
         "no vectors are stored for model `qwen3-embedding:0.6b`; preview their cost with `polylogue embed`; rows are ordered by time and unranked",
     );
@@ -681,10 +684,12 @@ fn unavailable_rankings_and_empty_reads_explain_themselves_on_morrow() {
         "semantic search configuration is invalid: embed.endpoint https://example.invalid/v1 is not on this machine; the local provider only sends text to a loopback address; rows are ordered by time and unranked",
     );
     set("embed.endpoint", "http://127.0.0.1:11434/v1");
-    let path = morrow.root.join("embeddings.db");
-    std::fs::rename(&path, morrow.root.join("unreadable-embeddings.db")).unwrap();
+    let path = morrow.root.join("archive/vectors.db");
+    std::fs::rename(&path, morrow.root.join("archive/unreadable-vectors.db")).unwrap();
     std::fs::create_dir(&path).unwrap();
-    check_missing(
-        "the embeddings store cannot be read: disk I/O error; rows are ordered by time and unranked",
-    );
+    // SQLite's own words for the directory follow the first part.
+    check_note(&|note| {
+        note.starts_with("the embeddings store cannot be read: ")
+            && note.ends_with("; rows are ordered by time and unranked")
+    });
 }

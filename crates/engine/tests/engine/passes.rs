@@ -10,10 +10,15 @@ use polylogue_testkit::{
 use std::fs;
 use std::path::Path;
 
+mod catch_up_order;
 mod compaction;
 mod export_round_trip;
+mod export_turns;
+mod group_recompute;
 mod hook_events;
+mod import_reply;
 mod large_sessions;
+mod live_during_catch_up;
 #[cfg(feature = "faults")]
 mod live_first;
 mod one_worker;
@@ -103,9 +108,9 @@ fn appends_verify_the_prefix_and_a_partial_line_waits() {
     );
     assert_eq!(pass.bytes_stored, rest.len() as u64);
     assert_eq!(w.texts("s1"), ["one", "two"]);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.revision"), 3);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.revision"), 3);
     assert_eq!(
-        w.count("SELECT SUM(length) AS n FROM a.extent"),
+        w.count("SELECT SUM(length) AS n FROM inputs.extent"),
         (first.len() + second.len()) as i64
     );
 }
@@ -184,7 +189,7 @@ fn after_restart_only_the_changed_input_resumes() {
     assert_eq!(w.texts("s1"), ["one", "two"]);
     assert_eq!(w.texts("s2"), ["other"]);
     assert_eq!(w.count("SELECT COUNT(*) AS n FROM message"), 3);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.revision"), 3);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.revision"), 3);
 }
 
 #[test]
@@ -198,7 +203,7 @@ fn a_rewritten_file_starts_a_new_chain_and_its_content_wins() {
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(w.texts("s1"), ["final text, longer"]);
     assert_eq!(
-        w.count("SELECT COUNT(DISTINCT chain) AS n FROM a.revision"),
+        w.count("SELECT COUNT(DISTINCT chain) AS n FROM inputs.revision"),
         2
     );
 }
@@ -218,9 +223,9 @@ fn large_files_go_in_chunks_and_a_record_longer_than_a_chunk_still_parses() {
     let mut expected: Vec<String> = (0..40).map(|i| format!("message {i}")).collect();
     expected.push("x".repeat(2000));
     assert_eq!(w.texts("s1"), expected);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.revision"), 1);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.revision"), 1);
     assert_eq!(
-        w.count("SELECT SUM(length) AS n FROM a.extent"),
+        w.count("SELECT SUM(length) AS n FROM inputs.extent"),
         text.len() as i64
     );
     assert_eq!(
@@ -278,11 +283,11 @@ fn a_session_growing_across_range_boundaries_stays_one_chain() {
         .collect();
     assert_eq!(w.texts("grows"), expected);
     assert_eq!(
-        w.count("SELECT count(DISTINCT chain) AS n FROM a.revision"),
+        w.count("SELECT count(DISTINCT chain) AS n FROM inputs.revision"),
         1
     );
     assert_eq!(
-        w.count("SELECT SUM(length) AS n FROM a.extent"),
+        w.count("SELECT SUM(length) AS n FROM inputs.extent"),
         whole.len() as i64
     );
     assert_eq!(
@@ -310,7 +315,7 @@ fn a_vanished_file_is_observed_gone_and_its_messages_stay() {
     e.run_pass().unwrap();
     assert_eq!(w.texts("s1"), ["kept"]);
     assert_eq!(
-        w.count("SELECT COUNT(*) AS n FROM a.observation WHERE class = 'deleted'"),
+        w.count("SELECT COUNT(*) AS n FROM inputs.observation WHERE kind = 'deleted'"),
         1
     );
 }
@@ -498,18 +503,24 @@ fn a_zip_export_imports_its_conversations_and_keeps_its_other_files() {
     let (mut e, _lock) = w.installed_engine(64 << 20);
     let report = e.import(std::slice::from_ref(&zip_path)).unwrap();
     assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
-    assert_eq!(report.imported.len(), 3, "{:?}", report.imported);
-    assert!(report.imported.contains(&zip_path));
+    // The zip's members are imported; the zip itself is recorded, not stored.
+    assert_eq!(report.imported.len(), 2, "{:?}", report.imported);
+    assert!(!report.imported.contains(&zip_path));
     let msgs = messages_of(&w.root, "chatgpt:c1");
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0].text(), "look at this");
     assert_eq!(
-        w.count("SELECT COUNT(*) AS n FROM a.input WHERE origin = 'export-file'"),
-        2,
-        "the original ZIP and image are kept as bytes"
+        w.count("SELECT COUNT(*) AS n FROM inputs.input WHERE origin = 'export-file'"),
+        1,
+        "the image is kept as bytes"
+    );
+    assert_eq!(
+        w.count("SELECT COUNT(*) AS n FROM inputs.container WHERE format = 'zip'"),
+        1,
+        "the ZIP is recorded as a container"
     );
     let again = e.import(std::slice::from_ref(&zip_path)).unwrap();
-    assert_eq!(again.already_stored.len(), 3);
+    assert_eq!(again.already_stored.len(), 2);
     assert!(again.imported.is_empty());
 }
 
@@ -572,7 +583,7 @@ fn a_capture_rewritten_in_place_is_parsed_again_whole() {
     assert_eq!(texts(&w.root), ["one", "two"]);
 }
 
-/// A reading declares one wire shape per record kind and path (docs/archive.md,
+/// A parse declares one field shapes per record kind and path (docs/archive.md,
 /// the wire-shape tables), and every declaration has a kind of its own. A
 /// rollout read in small ranges, with a record nothing reads in an early
 /// range and a response item of a type the parser does not know in a later
@@ -624,7 +635,7 @@ fn a_rollout_with_an_unread_record_and_an_unknown_item_is_read_to_its_end() {
     let state = reads
         .reader()
         .unwrap()
-        .query("SELECT CASE WHEN state='failed' AND failure_kind='refused' THEN 'refused' WHEN state='failed' THEN 'failed' WHEN waiting>0 THEN 'waiting' ELSE 'done' END AS status, parsed_to AS parsed_upto FROM parse_state", &[])
+        .query("SELECT CASE WHEN state='failed' AND failure_kind='refused' THEN 'refused' WHEN state='failed' THEN 'failed' WHEN waiting>0 THEN 'waiting' ELSE 'done' END AS status, parsed_length AS parsed_upto FROM parse_state", &[])
         .unwrap();
     assert_eq!(
         state,
@@ -771,14 +782,14 @@ fn equal_timestamps_order_by_input_and_position_through_a_rebuild() {
     }
     // The three messages share one timestamp, so docs/sessions.md orders
     // them by a digest of the input's ID, then position in the input; the
-    // shared message is placed by the earliest of its two readings.
+    // shared message is placed by the earliest of its two parses.
     let reads = w.reads();
     let r = reads.reader().unwrap();
     let input_of = |native: &str| -> Vec<u8> {
         let rows = r
             .query(
                 &format!(
-                    "SELECT i.id FROM message m JOIN input_ref i ON i.pk = m.input_pk
+                    "SELECT i.id FROM message m JOIN input_key i ON i.pk = m.input_pk
                      WHERE m.id LIKE '%:{native}'"
                 ),
                 &[],
@@ -938,7 +949,7 @@ fn copied_tool_history_keeps_items_after_restart() {
     let reader = reads.reader().unwrap();
     let states = reader
         .query(
-            "SELECT CASE WHEN state='failed' AND failure_kind='refused' THEN 'refused' WHEN state='failed' THEN 'failed' WHEN waiting>0 THEN 'waiting' ELSE 'done' END AS status,parsed_to AS parsed_upto FROM parse_state ORDER BY parsed_to",
+            "SELECT CASE WHEN state='failed' AND failure_kind='refused' THEN 'refused' WHEN state='failed' THEN 'failed' WHEN waiting>0 THEN 'waiting' ELSE 'done' END AS status,parsed_length AS parsed_upto FROM parse_state ORDER BY parsed_length",
             &[],
         )
         .unwrap();
@@ -993,7 +1004,7 @@ fn copied_tool_history_keeps_items_after_restart() {
 }
 
 /// A rate-limit reading that returns to an earlier value is a new report in
-/// its own place: appending it marks the session due from the appended
+/// its own place: appending it marks the session pending from the appended
 /// rows, so the summary worker reads those rows, not the session from the
 /// earlier report's place.
 #[test]
@@ -1022,7 +1033,7 @@ fn a_repeated_rate_limit_reading_costs_the_appended_rows() {
         "session_meta",
         serde_json::json!({"id": thread, "timestamp": "2026-03-03T00:00:00.000Z", "cwd": "/work/q"}),
     );
-    // The first reading, then 1,200 prompts with the limits moving on.
+    // The first parse, then 1,200 prompts with the limits moving on.
     codex += &env(1, "event_msg", limits(10.0));
     for n in 2..1_202 {
         codex += &env(n, "response_item", prompt(n));
@@ -1035,7 +1046,7 @@ fn a_repeated_rate_limit_reading_costs_the_appended_rows() {
     let (mut e, _lock) = w.engine(64 << 20);
     let pass = e.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
-    // A prompt and the first reading again.
+    // A prompt and the first parse again.
     let appended =
         env(1_300, "response_item", prompt(1_300)) + &env(1_301, "event_msg", limits(10.0));
     fs::OpenOptions::new()
@@ -1044,10 +1055,10 @@ fn a_repeated_rate_limit_reading_costs_the_appended_rows() {
         .unwrap()
         .write_all(appended.as_bytes())
         .unwrap();
-    let before = polylogue_store::summary::rows_folded();
+    let before = polylogue_store::summary::rows_summarized();
     let pass = e.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
-    let read = polylogue_store::summary::rows_folded() - before;
+    let read = polylogue_store::summary::rows_summarized() - before;
     assert!(
         read <= 4,
         "the summary worker read {read} rows for an append of two"

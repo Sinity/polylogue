@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum ReadAt {
-    Position(crate::ChangePosition),
+    Position(crate::ReadPosition),
     Time(crate::Timestamp),
     /// A time in the shared time grammar, resolved against the accepted
     /// read's clock.
@@ -26,7 +26,7 @@ impl TryFrom<String> for ReadAt {
                 None => Self::TimeExpression(text),
             });
         }
-        if let Some(position) = crate::ChangePosition::parse(&text) {
+        if let Some(position) = crate::ReadPosition::parse(&text) {
             return Ok(Self::Position(position));
         }
         if text.trim().is_empty() {
@@ -169,24 +169,19 @@ pub struct ReadOptions {
 /// Head and tail lines of a tool's output when `tools` names no number.
 const OUTPUT_LINES: u64 = 100;
 
-/// One row per show kind: the alternate, its word and its levels, fullest
-/// last. The table gives the enum, its words and the `--show` help text, so
-/// the CLI, MCP and the web's show and hide keys cannot drift from it.
+/// One row per show kind: its word, its levels (fullest last) and whether
+/// it takes a number. The table gives the enum and its words, so the CLI,
+/// MCP and the web's show and hide keys cannot drift from it.
 macro_rules! show_hide_table {
     ($($kind:ident $name:literal [$($level:literal),+] $number:tt;)+) => {
         /// The closed set of item kinds a reading shows or hides, one table for the
         /// CLI's `--show`/`--hide`, MCP's `show`/`hide` and the web's show and hide keys.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum ShowKind {
+        pub(crate) enum ShowKind {
             $($kind,)+
         }
         impl ShowKind {
             pub const ALL: [Self; [$(stringify!($kind)),+].len()] = [$(Self::$kind,)+];
-            /// The `--show` help: every kind with its levels.
-            pub const HELP: &'static str = concat!(
-                "Item kinds to show, each with an optional level (the fullest when omitted):"
-                $(, " ", $name, "[:", show_hide_table!(@levels $($level),+), show_hide_table!(@number $number), "]")+
-            );
             pub const fn name(self) -> &'static str {
                 match self {
                     $(Self::$kind => $name,)+
@@ -206,15 +201,6 @@ macro_rules! show_hide_table {
                 }
             }
         }
-    };
-    (@levels $first:literal $(, $rest:literal)*) => {
-        concat!($first $(, "|", $rest)*)
-    };
-    (@number true) => {
-        "|N"
-    };
-    (@number false) => {
-        ""
     };
 }
 show_hide_table! {
@@ -250,7 +236,7 @@ pub enum SpawnDisplay {
 
 /// What the show and hide words ask of one item kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Asked<'a> {
+enum ItemLevelRequest<'a> {
     Hidden,
     /// The level a show word names, its fullest when it names none.
     Level(&'a str),
@@ -259,16 +245,17 @@ enum Asked<'a> {
 impl ReadOptions {
     /// What the words ask of `kind`: a hide word wins, then the last show
     /// word; none when no word names the kind.
-    fn asked(&self, kind: ShowKind) -> Option<Asked<'_>> {
+    fn asked(&self, kind: ShowKind) -> Option<ItemLevelRequest<'_>> {
         if self.hide.iter().any(|word| word == kind.name()) {
-            return Some(Asked::Hidden);
+            return Some(ItemLevelRequest::Hidden);
         }
         self.show.iter().rev().find_map(|word| {
             let (name, level) = word
                 .split_once(':')
                 .map_or((word.as_str(), None), |(name, level)| (name, Some(level)));
-            (name == kind.name())
-                .then(|| Asked::Level(level.unwrap_or(kind.levels()[kind.levels().len() - 1])))
+            (name == kind.name()).then(|| {
+                ItemLevelRequest::Level(level.unwrap_or(kind.levels()[kind.levels().len() - 1]))
+            })
         })
     }
 
@@ -279,17 +266,19 @@ impl ReadOptions {
 
     fn expansion(&self, kind: ShowKind) -> Expansion {
         match self.asked(kind) {
-            Some(Asked::Hidden) => Expansion::None,
-            Some(Asked::Level("full")) => Expansion::Full,
-            Some(Asked::Level(level)) if Self::number(level).is_some() => Expansion::Full,
-            Some(Asked::Level(_)) | None => Expansion::Collapsed,
+            Some(ItemLevelRequest::Hidden) => Expansion::None,
+            Some(ItemLevelRequest::Level("full")) => Expansion::Full,
+            Some(ItemLevelRequest::Level(level)) if Self::number(level).is_some() => {
+                Expansion::Full
+            }
+            Some(ItemLevelRequest::Level(_)) | None => Expansion::Collapsed,
         }
     }
 
     fn shown(&self, kind: ShowKind, default: bool) -> bool {
         match self.asked(kind) {
-            Some(Asked::Hidden) => false,
-            Some(Asked::Level(_)) => true,
+            Some(ItemLevelRequest::Hidden) => false,
+            Some(ItemLevelRequest::Level(_)) => true,
             None => default,
         }
     }
@@ -306,8 +295,8 @@ impl ReadOptions {
     /// Head and tail lines of expanded tool output; zero keeps all of it.
     pub fn output_lines(&self) -> u64 {
         match self.asked(ShowKind::Tools) {
-            Some(Asked::Level("full")) => 0,
-            Some(Asked::Level(level)) => Self::number(level).unwrap_or(OUTPUT_LINES),
+            Some(ItemLevelRequest::Level("full")) => 0,
+            Some(ItemLevelRequest::Level(level)) => Self::number(level).unwrap_or(OUTPUT_LINES),
             _ => OUTPUT_LINES,
         }
     }
@@ -339,10 +328,10 @@ impl ReadOptions {
     /// Spawned sessions at their calls: hidden, a card, or inline.
     pub fn spawns(&self) -> SpawnDisplay {
         match self.asked(ShowKind::Spawns) {
-            Some(Asked::Hidden) => SpawnDisplay::Hidden,
-            Some(Asked::Level("card")) | None => SpawnDisplay::Card,
-            Some(Asked::Level("full")) => SpawnDisplay::Inline { depth: None },
-            Some(Asked::Level(level)) => SpawnDisplay::Inline {
+            Some(ItemLevelRequest::Hidden) => SpawnDisplay::Hidden,
+            Some(ItemLevelRequest::Level("card")) | None => SpawnDisplay::Card,
+            Some(ItemLevelRequest::Level("full")) => SpawnDisplay::Inline { depth: None },
+            Some(ItemLevelRequest::Level(level)) => SpawnDisplay::Inline {
                 // A depth past u32::MAX reaches every level a session tree has.
                 depth: Some(
                     Self::number(level).map_or(u32::MAX, |n| u32::try_from(n).unwrap_or(u32::MAX)),
@@ -403,7 +392,7 @@ impl ReadOptions {
             }
     }
 
-    pub fn annotation_position(&self) -> Option<&crate::ChangePosition> {
+    pub fn annotation_position(&self) -> Option<&crate::ReadPosition> {
         match &self.at {
             Some(ReadAt::Position(position)) => Some(position),
             _ => None,
@@ -412,7 +401,7 @@ impl ReadOptions {
 
     pub fn annotation_at(&self) -> Option<AnnotationAt> {
         match self.at.as_ref()? {
-            ReadAt::Position(position) => Some(AnnotationAt::Position(position.archive)),
+            ReadAt::Position(position) => Some(AnnotationAt::Position(position.authored)),
             ReadAt::Time(at) => Some(AnnotationAt::Time(*at)),
             ReadAt::TimeExpression(_) => None,
         }

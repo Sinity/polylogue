@@ -11,6 +11,16 @@ use std::{
     time::Duration,
 };
 
+/// The shell function that completes `program`. Shell function names must
+/// tell `-` from `_` and other bytes, so the name carries a hash of the
+/// program name rather than the name itself.
+pub(crate) fn function_name(program: &str) -> String {
+    format!(
+        "polylogue_{}",
+        &blake3::hash(program.as_bytes()).to_hex()[..12]
+    )
+}
+
 /// The callback argv follows `--` and includes the invoked wrapper name.
 #[derive(Default)]
 pub struct Context {
@@ -20,6 +30,14 @@ pub struct Context {
     /// The archive whose daemon is asked; `None` when the configuration
     /// does not load, and only the grammar is offered.
     pub archive: Option<PathBuf>,
+    /// Where this terminal's last list is kept, for `@` completion.
+    pub paths: Option<crate::config::Paths>,
+}
+impl Context {
+    /// The socket of the archive's daemon, when the configuration loaded.
+    fn socket(&self) -> Option<PathBuf> {
+        Some(self.paths.as_ref()?.socket(self.archive.as_deref()?))
+    }
 }
 static INVOCATION: OnceLock<Context> = OnceLock::new();
 /// Main supplies its one captured process/configuration boundary.
@@ -37,6 +55,17 @@ impl clap_complete::engine::ValueCompleter for Query {
             return vec![];
         };
         let invocation = INVOCATION.get();
+        // `@` in the selection position: the rows of the last list printed
+        // on this terminal, with their titles.
+        if current.starts_with('@')
+            && let Some(call) = invocation
+            && let (Some(paths), Some(archive)) = (&call.paths, &call.archive)
+        {
+            return crate::row_numbers::candidates(paths, archive, current)
+                .into_iter()
+                .filter_map(|(value, help)| candidate(value, help))
+                .collect();
+        }
         let (text, position, start, end) = invocation
             .and_then(|call| {
                 context(
@@ -49,10 +78,10 @@ impl clap_complete::engine::ValueCompleter for Query {
             })
             .unwrap_or_else(|| (current.to_owned(), current.len(), 0, current.len()));
         let candidates = invocation
-            .and_then(|call| call.archive.as_deref())
-            .and_then(|archive| {
+            .and_then(Context::socket)
+            .and_then(|socket| {
                 ask(
-                    archive,
+                    &socket,
                     crate::protocol::complete::Arguments {
                         text: text.clone(),
                         position: Some(position as u64),
@@ -86,7 +115,7 @@ pub(crate) const KEYSTROKE_WAIT: Duration = Duration::from_millis(250);
 /// The daemon's candidates, or `None` when no daemon answered within the
 /// budget or it refused; the caller then offers what needs no archive.
 pub(crate) fn ask(
-    archive: &std::path::Path,
+    socket: &std::path::Path,
     arguments: crate::protocol::complete::Arguments,
     wait: Option<Duration>,
 ) -> Option<Vec<Completion>> {
@@ -95,10 +124,9 @@ pub(crate) fn ask(
         serde_json::to_value(&arguments).ok()?,
         polylogue_store::user_writes::new_request_id(),
     );
-    let socket = polylogue_store::Archive::at(archive).socket();
     let answer = match wait {
-        Some(wait) => crate::client::call_with_budget(&socket, &request, wait),
-        None => crate::client::Exchange::new(&request).call(&socket),
+        Some(wait) => crate::client::call_with_budget(socket, &request, wait),
+        None => crate::client::Exchange::new(&request).call(socket),
     }
     .ok()?;
     let value = crate::protocol::into_value(answer).ok()?;
@@ -116,10 +144,10 @@ pub(super) fn candidate(value: String, help: String) -> Option<CompletionCandida
 /// Whether a saved query is named `word`: completing `query:WORD` offers
 /// the word itself. The answer decides how the line is read, so it waits
 /// for the daemon as any request does; `false` when no daemon runs.
-pub(crate) fn is_saved_name(archive: &std::path::Path, word: &str) -> bool {
+pub(crate) fn is_saved_name(socket: &std::path::Path, word: &str) -> bool {
     let text = format!("query:{word}");
     ask(
-        archive,
+        socket,
         crate::protocol::complete::Arguments {
             position: Some(text.len() as u64),
             text,
@@ -167,6 +195,74 @@ fn context(
 #[cfg(test)]
 mod tests;
 
+/// The words after the selection: the verbs, each with the first sentence
+/// of its help, and after `judge` or `answer` the closed words they take.
+/// A verb owed free text (`note`, `tag`, `send`, …) is offered nothing.
+pub struct Steps;
+impl clap_complete::engine::ValueCompleter for Steps {
+    fn complete(&self, current: &OsStr) -> Vec<CompletionCandidate> {
+        let Some(current) = current.to_str() else {
+            return vec![];
+        };
+        let before: Vec<String> = INVOCATION
+            .get()
+            .map(|call| {
+                call.arguments
+                    .iter()
+                    .take(call.index)
+                    .skip(1)
+                    .filter_map(|word| word.to_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        step_words(&before, current)
+            .into_iter()
+            .filter_map(|(value, help)| candidate(value, help))
+            .collect()
+    }
+}
+
+/// What may follow `before` (the words typed after the program name) at a
+/// verb position, for the word `current` typed so far.
+pub(crate) fn step_words(before: &[String], current: &str) -> Vec<(String, String)> {
+    let declarations = crate::daemon::verbs::declarations();
+    let closed: &[(&str, &str)] = match before.last().map(String::as_str) {
+        Some("judge") => &[
+            ("accept", "the annotation holds"),
+            ("reject", "the annotation does not hold"),
+            ("defer", "decide later"),
+        ],
+        Some("answer") => &[
+            ("allow", "let the waiting request run"),
+            ("deny", "refuse the waiting request"),
+        ],
+        Some(word)
+            if declarations.verbs().iter().any(|verb| {
+                verb.verb() == word
+                    && verb
+                        .arguments()
+                        .iter()
+                        .any(|argument| argument.form == command_surface::ArgumentForm::Positional)
+            }) =>
+        {
+            return Vec::new();
+        }
+        _ => {
+            return declarations
+                .verbs()
+                .iter()
+                .filter(|verb| verb.verb().starts_with(current))
+                .map(|verb| (verb.verb().to_owned(), crate::commands::verb_sentence(verb)))
+                .collect();
+        }
+    };
+    closed
+        .iter()
+        .filter(|(word, _)| word.starts_with(current))
+        .map(|(word, help)| ((*word).to_owned(), (*help).to_owned()))
+        .collect()
+}
+
 pub struct Setting {
     pub key: bool,
 }
@@ -197,10 +293,10 @@ impl clap_complete::engine::ValueCompleter for Setting {
         };
         INVOCATION
             .get()
-            .and_then(|call| call.archive.as_deref())
-            .and_then(|archive| {
+            .and_then(Context::socket)
+            .and_then(|socket| {
                 ask(
-                    archive,
+                    &socket,
                     crate::protocol::complete::Arguments {
                         text: prefix.to_owned(),
                         setting: true,

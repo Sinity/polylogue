@@ -27,6 +27,8 @@ let
           options = {
             listen = nullableOption types.str "HTTP socket address.";
             auth_token_file = nullableOption absolutePath "File containing the HTTP bearer token.";
+            tls_cert = nullableOption absolutePath "PEM certificate chain the HTTP listener serves TLS with; set with tls_key. A non-loopback listen address needs both and the token file.";
+            tls_key = nullableOption absolutePath "PEM private key of tls_cert.";
           };
         };
       };
@@ -49,7 +51,7 @@ let
       };
     };
   };
-  signalsType = types.submodule {
+  noticesType = types.submodule {
     options = {
       notifications = mkOption {
         default = { };
@@ -66,7 +68,7 @@ let
           types.submodule {
             options.path = mkOption {
               type = absolutePath;
-              description = "File the named signal outlet may update.";
+              description = "File the named notice outlet may update.";
             };
           }
         );
@@ -97,7 +99,7 @@ let
         polylogue = archive.settings // {
           archive = archive.path;
         };
-        signals = archive.signals;
+        notices = archive.notices;
       }
       // lib.optionalAttrs (archive.sinex != null) { sinex = archive.sinex; }
     );
@@ -124,10 +126,10 @@ in
         description = "Deployment values accepted by polylogue.toml.";
       };
       sinex = nullableOption sinexType "Sinex deployment. Omit for standalone storage.";
-      signals = mkOption {
-        type = signalsType;
+      notices = mkOption {
+        type = noticesType;
         default = { };
-        description = "Signal delivery outlets. Attention preferences remain authored settings.";
+        description = "Notice delivery outlets. Attention preferences remain authored settings.";
       };
     };
   };

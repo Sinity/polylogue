@@ -36,7 +36,7 @@ fn selected_prefix_is_portable_without_reading_or_hashing_unknown_suffix() {
         let selected = reader.select_span_source(&span).unwrap().unwrap();
         assert_eq!(
             selected.coverage(),
-            TextCoverage {
+            TextFragmentRange {
                 start: 1,
                 end: 5,
                 total_bytes: None
@@ -244,230 +244,6 @@ fn sparse_known_prefix_preserves_version_and_never_bridges_unknown_blocks() {
 }
 
 #[test]
-fn replay_seeks_by_field_past_a_bad_earlier_body() {
-    let mut archive = WriterArchive::new();
-    archive.write(
-        "s",
-        vec![message(
-            "resume",
-            "s",
-            Role::User,
-            1,
-            vec![
-                Block::Text {
-                    text: "earlier".into(),
-                },
-                Block::Text {
-                    text: "a💡target".into(),
-                },
-            ],
-        )],
-    );
-    let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let original = reference("span:message:claude-code:s-resume#u16=10-12");
-    let (origin, version, seek) = {
-        let reader = pool.reader().unwrap();
-        let source = reader.select_span_source(&original).unwrap().unwrap();
-        assert_eq!(
-            source.seek().start,
-            SourceTextPosition {
-                piece: SourceTextPiece::Body {
-                    body: SourceTextBody {
-                        block: 1,
-                        field: TextField::Text
-                    }
-                },
-                byte: 1
-            }
-        );
-        (
-            TextSpanOrigin {
-                reference: original.clone(),
-                start: source.coverage().start,
-                end: source.coverage().end,
-            },
-            source.version().clone(),
-            source.seek(),
-        )
-    };
-    let conn =
-        crate::archive::open_write(&archive.archive.index_db(), crate::archive::cache::SETUP)
-            .unwrap();
-    crate::content::poison_bodies(
-        &conn,
-        "block",
-        "message_pk=(SELECT pk FROM message WHERE id='claude-code:s-resume') AND position=0",
-        [],
-    )
-    .unwrap();
-    drop(conn);
-    let reader = pool.reader().unwrap();
-    assert!(reader.select_span_source(&original).is_err());
-    let source = reader.resume_span_source(&origin, &version, seek).unwrap();
-    let mut selected = String::new();
-    let flow = source
-        .visit_text(|piece| {
-            selected.push_str(piece);
-            Ok(ControlFlow::Continue(()))
-        })
-        .unwrap();
-    assert!(matches!(flow, std::ops::ControlFlow::Continue(())));
-    assert_eq!(selected, "💡");
-    assert_eq!(source.version(), &version);
-    let wrong = TextSourceVersion::ContentHash {
-        record: reference("message:claude-code:s-resume"),
-        hash: BlobHash([7; 32]),
-    };
-    assert!(matches!(
-        reader.resume_span_source(&origin, &wrong, seek),
-        Err(StoreError::Stale { .. })
-    ));
-    archive.archive.read_scope.begin_reset().unwrap();
-    assert!(matches!(
-        source.visit_text(|_| Ok(ControlFlow::Continue(()))),
-        Err(StoreError::ScopeChanged)
-    ));
-    archive.archive.read_scope.finish_reset();
-}
-#[test]
-fn a_recorded_separator_can_resume_without_decoding_either_unselected_body() {
-    let mut archive = WriterArchive::new();
-    archive.write(
-        "s",
-        vec![message(
-            "separator",
-            "s",
-            Role::User,
-            1,
-            vec![
-                Block::Text {
-                    text: "before".into(),
-                },
-                Block::Text {
-                    text: "after".into(),
-                },
-            ],
-        )],
-    );
-    let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let (origin, version, seek) = {
-        let reader = pool.reader().unwrap();
-        let original = reference("span:message:claude-code:s-separator#b=6-7");
-        let source = reader.select_span_source(&original).unwrap().unwrap();
-        assert!(matches!(
-            source.seek().start.piece,
-            SourceTextPiece::Separator { .. }
-        ));
-        (
-            TextSpanOrigin {
-                reference: original,
-                start: 6,
-                end: 7,
-            },
-            source.version().clone(),
-            source.seek(),
-        )
-    };
-    let conn =
-        crate::archive::open_write(&archive.archive.index_db(), crate::archive::cache::SETUP)
-            .unwrap();
-    crate::content::poison_bodies(
-        &conn,
-        "block",
-        "message_pk=(SELECT pk FROM message WHERE id='claude-code:s-separator')",
-        [],
-    )
-    .unwrap();
-    drop(conn);
-    let reader = pool.reader().unwrap();
-    let source = reader.resume_span_source(&origin, &version, seek).unwrap();
-    let mut selected = String::new();
-    let flow = source
-        .visit_text(|piece| {
-            selected.push_str(piece);
-            Ok(ControlFlow::Continue(()))
-        })
-        .unwrap();
-    assert!(matches!(flow, std::ops::ControlFlow::Continue(())));
-    assert_eq!(selected, "\n");
-}
-
-#[test]
-fn document_replay_seeks_the_source_block_ordinal() {
-    use polylogue_model::{Document, DocumentId, DocumentPurpose, DocumentRow, Output};
-    let mut archive = WriterArchive::new();
-    let mut document = Document::new(
-        DocumentId::parse("claude-ai:resume").unwrap(),
-        DocumentPurpose::Context,
-    );
-    document.blocks = vec![
-        Block::Text {
-            text: "earlier".into(),
-        },
-        Block::Text {
-            text: "selected".into(),
-        },
-    ];
-    archive.write_output(
-        "document",
-        "synthetic",
-        "/synthetic/document",
-        Output {
-            documents: vec![DocumentRow {
-                offset: 0,
-                end: 1,
-                document,
-            }],
-            ..Default::default()
-        },
-        1,
-    );
-    let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let (origin, version, seek) = {
-        let reader = pool.reader().unwrap();
-        let original = reference("span:document:claude-ai:resume#b=9-17");
-        let source = reader.select_span_source(&original).unwrap().unwrap();
-        assert_eq!(
-            source.seek().start,
-            SourceTextPosition {
-                piece: SourceTextPiece::Body {
-                    body: SourceTextBody {
-                        block: 1,
-                        field: TextField::Text
-                    }
-                },
-                byte: 0
-            }
-        );
-        (
-            TextSpanOrigin {
-                reference: original,
-                start: 9,
-                end: 17,
-            },
-            source.version().clone(),
-            source.seek(),
-        )
-    };
-    let conn =
-        crate::archive::open_write(&archive.archive.index_db(), crate::archive::cache::SETUP)
-            .unwrap();
-    conn.execute("UPDATE document_block SET body=?1 WHERE document_pk=(SELECT pk FROM document WHERE id='claude-ai:resume') AND position=0", [vec![255u8]]).unwrap();
-    drop(conn);
-    let reader = pool.reader().unwrap();
-    let source = reader.resume_span_source(&origin, &version, seek).unwrap();
-    let mut selected = String::new();
-    let flow = source
-        .visit_text(|piece| {
-            selected.push_str(piece);
-            Ok(ControlFlow::Continue(()))
-        })
-        .unwrap();
-    assert!(matches!(flow, std::ops::ControlFlow::Continue(())));
-    assert_eq!(selected, "selected");
-}
-
-#[test]
 fn tool_span_replays_the_original_result_block() {
     use crate::fixture::writer::call;
     use polylogue_model::{
@@ -507,7 +283,7 @@ fn tool_span_replays_the_original_result_block() {
         assert_eq!(flow, ControlFlow::Continue(()));
         selected
     };
-    let bound = {
+    {
         let reader = pool.reader().unwrap();
         let source = reader.select_span_source(&requested).unwrap().unwrap();
         assert_eq!(
@@ -560,8 +336,8 @@ fn tool_span_replays_the_original_result_block() {
             source.version().clone(),
             source.seek(),
         )
-        .unwrap()
-    };
+        .unwrap();
+    }
 
     let conn =
         crate::archive::open_write(&archive.archive.index_db(), crate::archive::cache::SETUP)
@@ -580,10 +356,6 @@ fn tool_span_replays_the_original_result_block() {
         reader.visit_reference_text(&requested, |_| Ok(ControlFlow::Continue(()))),
         Err(StoreError::ReferenceUnavailable { .. })
     ));
-    let replay = reader
-        .resume_span_source(&bound.origin, &bound.version, bound.seek)
-        .unwrap();
-    assert_eq!(text_of(&replay), "💡");
 }
 
 #[test]

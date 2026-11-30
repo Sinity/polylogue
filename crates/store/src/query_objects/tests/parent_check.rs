@@ -1,5 +1,5 @@
 use super::*;
-use crate::writer::{DispatchPhase, ParentLifetime};
+use crate::writer::{DispatchStage, ParentLifetime};
 use std::time::Instant;
 
 #[test]
@@ -7,11 +7,11 @@ fn a_parent_cancelled_after_queueing_cannot_store_the_question_or_begin() {
     let archive = WriterArchive::new();
     let sender = archive.writer.sender();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let object = question("sessions where title:guarded");
+    let object = sample_object("sessions where title:guarded");
     let cancellation = crate::cancellation::Cancellation::default();
     let parent = ParentLifetime::capture(None, cancellation.clone());
     let pause = sender
-        .pause_user_dispatch_for_test(&object.id.to_string(), DispatchPhase::BeforeParentCheck);
+        .pause_user_dispatch_for_test(&object.id.to_string(), DispatchStage::BeforeParentCheck);
     let queued = sender.clone();
     let supplied = object.clone();
     let task = std::thread::spawn(move || queued.archive().query_object(supplied, Some(parent)));
@@ -29,18 +29,18 @@ fn a_parent_cancelled_after_queueing_cannot_store_the_question_or_begin() {
             .unwrap()
             .is_none()
     );
-    // Store the question independently, then exercise the closed Begin alternate.
+    // Store the query independently, then exercise the closed Begin alternate.
     sender.archive().query_object(object.clone(), None).unwrap();
     let expected = run(
         &object,
         "parent-queued-begin",
         123_456,
-        pool.reader().unwrap().change_position().unwrap(),
+        pool.reader().unwrap().read_position().unwrap(),
     );
     let cancellation = crate::cancellation::Cancellation::default();
     let parent = ParentLifetime::capture(None, cancellation.clone());
     let pause =
-        sender.pause_user_dispatch_for_test(expected.id.as_str(), DispatchPhase::BeforeParentCheck);
+        sender.pause_user_dispatch_for_test(expected.id.as_str(), DispatchStage::BeforeParentCheck);
     let queued = sender.clone();
     let supplied = expected.clone();
     let task = std::thread::spawn(move || queued.archive().begin_query_run(supplied, Some(parent)));
@@ -61,17 +61,17 @@ fn checked_begin_finishes_after_parent_cancellation() {
     let archive = WriterArchive::new();
     let sender = archive.writer.sender();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let object = question("sessions where title:owned");
+    let object = sample_object("sessions where title:owned");
     sender.archive().query_object(object.clone(), None).unwrap();
     let expected = run(
         &object,
         "parent-owned-begin",
         123_456,
-        pool.reader().unwrap().change_position().unwrap(),
+        pool.reader().unwrap().read_position().unwrap(),
     );
     let cancellation = crate::cancellation::Cancellation::default();
     let parent = ParentLifetime::capture(None, cancellation.clone());
-    let pause = sender.pause_user_dispatch_for_test(expected.id.as_str(), DispatchPhase::Owned);
+    let pause = sender.pause_user_dispatch_for_test(expected.id.as_str(), DispatchStage::Owned);
     let queued = sender.clone();
     let supplied = expected.clone();
     let task = std::thread::spawn(move || queued.archive().begin_query_run(supplied, Some(parent)));
@@ -99,7 +99,7 @@ fn checked_begin_finishes_after_parent_cancellation() {
 #[test]
 fn a_preexpired_parent_cannot_even_replay_an_existing_question() {
     let archive = WriterArchive::new();
-    let object = question("sessions");
+    let object = sample_object("sessions");
     archive
         .writer
         .archive()

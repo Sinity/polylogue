@@ -211,7 +211,7 @@ fn path_under_agrees_in_every_read() {
     }
     let pool = crate::ReadPool::open(&w.archive).unwrap();
     let r = pool.reader().unwrap();
-    let index = crate::ScopeIndex::new(r.scope_changes(None).unwrap());
+    let index = crate::SessionsByDirectory::new(r.scope_changes(None).unwrap());
     for (directory, expected) in [
         ("/", vec![0, 1, 2, 3, 4]),
         ("/a/b", vec![1, 2, 3]),
@@ -286,7 +286,7 @@ fn path_under_agrees_in_every_read() {
 }
 
 #[test]
-fn session_measurement_windows_use_stored_message_milliseconds() {
+fn session_measurement_windows_round_as_the_session_conditions_do() {
     let mut opts = options();
     opts.fields.clear();
     let program = crate::query::compile(
@@ -299,8 +299,10 @@ fn session_measurement_windows_use_stored_message_milliseconds() {
         .parse::<jiff::Timestamp>()
         .unwrap()
         .as_millisecond();
+    // A stored millisecond `t` is at or after a bound exactly when `t` is at
+    // or after the bound's ceiling, for both the condition and the window.
     assert_eq!(
         (measure.since, measure.until),
-        (Some(start), Some(start + 1))
+        (Some(start + 1), Some(start + 2))
     );
 }

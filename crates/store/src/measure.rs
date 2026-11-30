@@ -30,6 +30,7 @@ pub(crate) use usage::{RESPONSE_ROWS, cost_of, own_responses_sum, responses_quer
 
 pub use usage::{
     ModelUsage, Money, RecordedUsage, SessionUsage, TokenCount, TokensByKind, Totals, UsageMeasure,
+    sessions, usage,
 };
 
 use crate::ConnExt as _;
@@ -133,17 +134,6 @@ impl Selection {
     }
 }
 
-/// Tokens by kind and cost over the selection, at the own grain: each model
-/// response once, however many sessions show it.
-pub fn usage(reader: &Reader<'_>, selection: &Selection) -> Result<UsageMeasure> {
-    usage::report(reader, selection)
-}
-
-/// Each session's usage in the selection, own and with parents.
-pub fn sessions(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<SessionUsage>> {
-    usage::per_session(reader, selection)
-}
-
 /// Sessions in `selection` that a current `hidden` note hides. They stay in
 /// every figure; this says how many figures include.
 pub(crate) fn hidden_sessions(reader: &Reader<'_>, selection: &Selection) -> Result<u64> {
@@ -151,7 +141,7 @@ pub(crate) fn hidden_sessions(reader: &Reader<'_>, selection: &Selection) -> Res
     let sql = format!(
         "SELECT count(DISTINCT s.pk) FROM message m JOIN session s ON s.pk = m.session_pk
          WHERE {cond} AND EXISTS (
-           SELECT 1 FROM source_annotation hn JOIN source_annotation_link ht ON ht.annotation = hn.id AND ht.role = 'about'
+           SELECT 1 FROM authored.annotation hn JOIN authored.annotation_link ht ON ht.annotation = hn.id AND ht.role = 'about'
            WHERE hn.kind = 'hidden' AND ht.ref = 'session:' || s.id
              AND {} )",
         crate::annotations::sql::current_annotation("hn")

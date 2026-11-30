@@ -1,5 +1,15 @@
-use super::settings::merge_hooks;
 use super::*;
+
+/// The settings edit over a settings value.
+pub(super) fn merge_hooks(
+    settings: Value,
+    harness: Harness,
+    version: Option<&HarnessVersion>,
+    install: bool,
+) -> std::io::Result<Value> {
+    let text = super::settings::edit(&settings.to_string(), harness, version, install)?;
+    serde_json::from_str(&text).map_err(std::io::Error::other)
+}
 
 pub(super) fn startup() -> Startup {
     let engine = polylogue_engine::Config::new(
@@ -26,6 +36,14 @@ pub(super) fn one_spool_file(dir: &Path) -> PathBuf {
     let files = spool_files(dir);
     assert_eq!(files.len(), 1, "{files:?}");
     files.into_iter().next().unwrap()
+}
+
+/// Where the hook of `startup` finds its daemon, with its runtime
+/// directory made, ready for a stand-in daemon to bind.
+fn daemon_socket(startup: &Startup) -> std::path::PathBuf {
+    let socket = startup.config.paths.socket(&startup.config.archive);
+    crate::config::create_private_dir(socket.parent().unwrap()).unwrap();
+    socket
 }
 
 #[test]
@@ -241,10 +259,9 @@ fn hermes_session_uses_the_resolved_source_profile_and_machine() {
 #[test]
 fn context_uses_the_configured_archive_socket_and_clock() {
     use std::io::{BufRead, BufReader};
-    use std::os::unix::net::UnixListener;
     let dir = tempfile::tempdir().unwrap();
     let startup = Startup::for_test(startup().engine, dir.path());
-    let listener = UnixListener::bind(Archive::at(dir.path()).socket()).unwrap();
+    let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let peer = std::thread::spawn(move || {
         let until = std::time::Instant::now() + Duration::from_secs(2);
@@ -303,7 +320,10 @@ fn context_uses_the_configured_archive_socket_and_clock() {
     assert_eq!(
         reply,
         Some(HookContext {
-            deliveries: "context-1".into(),
+            deliveries: vec![Receipt {
+                id: "context-1".into(),
+                record: None
+            }],
             text: "configured archive".into(),
             session_start: true
         })
@@ -311,31 +331,32 @@ fn context_uses_the_configured_archive_socket_and_clock() {
 }
 
 #[test]
-fn pasted_and_search_briefs_use_rows() {
+fn pasted_session_briefs_use_rows() {
     use std::io::{BufRead, BufReader};
-    use std::os::unix::net::UnixListener;
     let recipient = SessionId::parse("codex:receiving-session").unwrap();
     for (ask, expected) in [
         (
-            Ask::Session {
+            BriefAsk::Session {
                 session: SessionId::parse("claude-code:parser-session").unwrap(),
                 for_session: Some(recipient.clone()),
             },
             json!({"selection":"session:claude-code:parser-session", "steps":[{"verb":"brief", "for":"codex:receiving-session"}]}),
         ),
         (
-            Ask::Words {
-                text: "date parser".into(),
-                cwd: Some("/synthetic/project".into()),
+            BriefAsk::Sessions {
+                sessions: vec![
+                    SessionId::parse("claude-code:first").unwrap(),
+                    SessionId::parse("claude-code:second").unwrap(),
+                    SessionId::parse("claude-code:third").unwrap(),
+                ],
                 for_session: Some(recipient.clone()),
-                cursor: Some("next-page".into()),
             },
-            json!({"selection":"date parser", "steps":[{"verb":"brief", "cwd":"/synthetic/project", "for":"codex:receiving-session", "cursor":"next-page"}]}),
+            json!({"references":["session:claude-code:first", "session:claude-code:second", "session:claude-code:third"], "steps":[{"verb":"brief", "for":"codex:receiving-session"}]}),
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let startup = Startup::for_test(startup().engine, dir.path());
-        let listener = UnixListener::bind(Archive::at(dir.path()).socket()).unwrap();
+        let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let peer = std::thread::spawn(move || {
             let until = std::time::Instant::now() + Duration::from_secs(2);
@@ -377,7 +398,17 @@ fn pasted_and_search_briefs_use_rows() {
         });
         let reply = context(&startup, ask, Some(1000), Instant::now() + CONTEXT_BUDGET);
         peer.join().unwrap();
-        assert_eq!(reply, Some(("brief-1".into(), "prepared context".into())));
+        assert_eq!(
+            reply,
+            Some(Context {
+                deliveries: vec![Receipt {
+                    id: "brief-1".into(),
+                    record: None
+                }],
+                text: "prepared context".into(),
+                timed_out: false,
+            })
+        );
     }
 }
 
@@ -751,7 +782,7 @@ fn context_output_records_a_parsable_emission() {
         assert!(polylogue_sources::hook_spool::open(&path).is_some());
         let step = polylogue_sources::parse::run(
             &polylogue_sources::hook_spool::HookSpool::default(),
-            &mut polylogue_sources::hook_spool::ParserState::default(),
+            &mut polylogue_sources::lines::NoState::default(),
             &bytes,
             0,
         )
@@ -863,12 +894,11 @@ fn a_standing_answer_becomes_the_permission_decision() {
 }
 
 #[test]
-fn a_context_timeout_emits_an_unreferenced_notice_and_names_only_the_original_prepare() {
+fn a_context_timeout_emits_an_unreferenced_notice_and_reports_no_delivery() {
     use std::io::{BufRead, BufReader};
-    use std::os::unix::net::UnixListener;
     let dir = tempfile::tempdir().unwrap();
     let startup = Startup::for_test(startup().engine, dir.path());
-    let listener = UnixListener::bind(Archive::at(dir.path()).socket()).unwrap();
+    let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let peer = std::thread::spawn(move || {
         let accept = || {
@@ -905,33 +935,11 @@ fn a_context_timeout_emits_an_unreferenced_notice_and_names_only_the_original_pr
             serde_json::to_string(&failure).unwrap()
         )
         .unwrap();
-        let mut stream = accept();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        line.clear();
-        BufReader::new(&stream).read_line(&mut line).unwrap();
-        let outcome: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(outcome["operation"], "internal delivery-event");
-        assert_eq!(
-            outcome["arguments"]["delivery"],
-            format!("{}-1", prepare["request_id"].as_str().unwrap())
-        );
-        assert_eq!(outcome["arguments"]["outcome"], "not_sent");
-        assert_eq!(outcome["arguments"]["detail"], "timeout");
-        write!(
-            stream,
-            "event: answer\ndata: {}\n\n",
-            serde_json::to_string(&command_surface::Answer::ok(
-                json!({"queued":false,"preparation":"unconfirmed"})
-            ))
-            .unwrap()
-        )
-        .unwrap();
+        listener
     });
-    let (deliveries, text) = context(
+    let reply = context(
         &startup,
-        Ask::SessionStart {
+        BriefAsk::SessionStart {
             cwd: "/synthetic/project".into(),
             session: None,
             source: StartSource::Startup,
@@ -940,19 +948,22 @@ fn a_context_timeout_emits_an_unreferenced_notice_and_names_only_the_original_pr
         Instant::now() + CONTEXT_BUDGET,
     )
     .unwrap();
-    peer.join().unwrap();
-    assert!(deliveries.is_empty());
-    assert_eq!(text, TIMEOUT_NOTICE);
+    let listener = peer.join().unwrap();
+    assert_eq!(reply, Context::timed_out());
+    // Nothing was written, so the hook reports no delivery.
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[test]
 fn file_advisory_hook_uses_the_shared_request_and_silences_timeout() {
     use std::io::{BufRead, BufReader};
-    use std::os::unix::net::UnixListener;
     for timed_out in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let startup = Startup::for_test(startup().engine, dir.path());
-        let listener = UnixListener::bind(Archive::at(dir.path()).socket()).unwrap();
+        let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
         let (ready, listening) = std::sync::mpsc::sync_channel(0);
         let peer = std::thread::spawn(move || {
             ready.send(()).unwrap();
@@ -1015,10 +1026,9 @@ fn file_advisory_hook_uses_the_shared_request_and_silences_timeout() {
 
 #[test]
 fn a_forked_session_start_asks_for_no_context() {
-    use std::os::unix::net::UnixListener;
     let dir = tempfile::tempdir().unwrap();
     let startup = Startup::for_test(startup().engine, dir.path());
-    let listener = UnixListener::bind(Archive::at(dir.path()).socket()).unwrap();
+    let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
     listener.set_nonblocking(true).unwrap();
     assert!(
         respond(
@@ -1038,10 +1048,9 @@ fn a_forked_session_start_asks_for_no_context() {
 
 #[test]
 fn prompt_without_a_path_needs_no_advisory_exchange() {
-    use std::os::unix::net::UnixListener;
     let dir = tempfile::tempdir().unwrap();
     let startup = Startup::for_test(startup().engine, dir.path());
-    let listener = UnixListener::bind(Archive::at(dir.path()).socket()).unwrap();
+    let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
     listener.set_nonblocking(true).unwrap();
     assert!(respond(Harness::Codex, "UserPromptSubmit", &json!({"session_id":"turn-1","cwd":"/synthetic/project","prompt":"Continue the current work"}), &startup, Instant::now() + CONTEXT_BUDGET).is_none());
     assert_eq!(
@@ -1073,10 +1082,9 @@ fn the_hook_spool_lives_under_the_state_directory() {
 
 #[test]
 fn an_elapsed_hook_deadline_sends_no_request_or_delivery() {
-    use std::os::unix::net::UnixListener;
     let dir = tempfile::tempdir().unwrap();
     let startup = Startup::for_test(startup().engine, dir.path());
-    let listener = UnixListener::bind(Archive::at(dir.path()).socket()).unwrap();
+    let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let until = Instant::now();
     let result = respond(
@@ -1089,7 +1097,7 @@ fn an_elapsed_hook_deadline_sends_no_request_or_delivery() {
     assert_eq!(
         result,
         Some(HookContext {
-            deliveries: String::new(),
+            deliveries: Vec::new(),
             text: TIMEOUT_NOTICE.into(),
             session_start: false
         })
@@ -1120,7 +1128,7 @@ fn expired_multi_session_context_emits_one_unreferenced_notice() {
     assert_eq!(
         result,
         Some(HookContext {
-            deliveries: String::new(),
+            deliveries: Vec::new(),
             text: TIMEOUT_NOTICE.into(),
             session_start: false
         })
@@ -1132,10 +1140,9 @@ fn expired_multi_session_context_emits_one_unreferenced_notice() {
 #[test]
 fn three_pasted_sessions_give_one_index() {
     use std::io::{BufRead, BufReader};
-    use std::os::unix::net::UnixListener;
     let dir = tempfile::tempdir().unwrap();
     let startup = Startup::for_test(startup().engine, dir.path());
-    let listener = UnixListener::bind(Archive::at(dir.path()).socket()).unwrap();
+    let listener = crate::socket::bind(&daemon_socket(&startup)).unwrap();
     let peer = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream
@@ -1178,7 +1185,17 @@ fn three_pasted_sessions_give_one_index() {
         Instant::now() + CONTEXT_BUDGET,
     );
     peer.join().unwrap();
-    assert_eq!(reply, Some(("index-1".into(), "session index".into())));
+    assert_eq!(
+        reply,
+        Some(Context {
+            deliveries: vec![Receipt {
+                id: "index-1".into(),
+                record: None
+            }],
+            text: "session index".into(),
+            timed_out: false,
+        })
+    );
 }
 
 #[test]
@@ -1190,7 +1207,7 @@ fn a_hook_that_cannot_reach_the_daemon_names_the_cause() {
     // Refused: no daemon listens on the socket.
     let missing = dir.path().join("missing.sock");
     let cause = exchange(&missing, &request, budget).unwrap_err();
-    assert!(matches!(cause, Unanswered::NotRunning(_)), "{cause:?}");
+    assert!(matches!(cause, HookNoAnswer::NotRunning(_)), "{cause:?}");
     assert!(
         cause.to_string().starts_with("the daemon is not running ("),
         "{cause}"
@@ -1216,7 +1233,7 @@ fn a_hook_that_cannot_reach_the_daemon_names_the_cause() {
         writeln!(stream, "not an answer").unwrap();
     });
     let cause = exchange(&garbled, &request, budget).unwrap_err();
-    assert!(matches!(cause, Unanswered::Undecodable(_)), "{cause:?}");
+    assert!(matches!(cause, HookNoAnswer::Undecodable(_)), "{cause:?}");
     assert!(
         cause
             .to_string()
@@ -1228,8 +1245,8 @@ fn a_hook_that_cannot_reach_the_daemon_names_the_cause() {
 
 #[test]
 fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_start() {
-    use crate::daemon::{server::Server, service::ArchiveMode};
-    let archive = polylogue_testkit::Morrow::build(polylogue_testkit::Set::Main);
+    use crate::daemon::server::Server;
+    let archive = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
     let startup = Startup::for_test(archive.config(), &archive.root);
     let spool = startup
         .engine
@@ -1259,9 +1276,7 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
         ),
         ExitCode::SUCCESS
     );
-    let mut runtime =
-        crate::test_daemon::start_runtime(&archive.root, archive.config(), ArchiveMode::Standalone)
-            .unwrap();
+    let mut runtime = crate::test_daemon::start_runtime(&archive.root, archive.config()).unwrap();
     let mut server = Server::start(std::sync::Arc::clone(&runtime.daemon)).unwrap();
     runtime
         .daemon
@@ -1353,7 +1368,7 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
     assert_eq!(
         context(
             &startup,
-            Ask::SessionStart {
+            BriefAsk::SessionStart {
                 cwd: "/home/op/morrow".into(),
                 session: Some(session.clone()),
                 source: StartSource::Startup,
@@ -1392,9 +1407,7 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
     );
     server.shutdown().unwrap();
     runtime.shutdown().unwrap();
-    let mut runtime =
-        crate::test_daemon::start_runtime(&archive.root, archive.config(), ArchiveMode::Standalone)
-            .unwrap();
+    let mut runtime = crate::test_daemon::start_runtime(&archive.root, archive.config()).unwrap();
     runtime
         .daemon
         .status
@@ -1433,9 +1446,7 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
         ExitCode::SUCCESS
     );
     assert_eq!(text, TIMEOUT_NOTICE);
-    let mut runtime =
-        crate::test_daemon::start_runtime(&archive.root, archive.config(), ArchiveMode::Standalone)
-            .unwrap();
+    let mut runtime = crate::test_daemon::start_runtime(&archive.root, archive.config()).unwrap();
     runtime
         .daemon
         .status
@@ -1492,11 +1503,9 @@ fn a_session_start_names_a_wrong_archive_path() {
 
 #[test]
 fn a_failed_spool_write_leaves_the_harness_running() {
-    use crate::daemon::{server::Server, service::ArchiveMode};
-    let archive = polylogue_testkit::Morrow::build(polylogue_testkit::Set::Main);
-    let mut runtime =
-        crate::test_daemon::start_runtime(&archive.root, archive.config(), ArchiveMode::Standalone)
-            .unwrap();
+    use crate::daemon::server::Server;
+    let archive = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
+    let mut runtime = crate::test_daemon::start_runtime(&archive.root, archive.config()).unwrap();
     let mut server = Server::start(std::sync::Arc::clone(&runtime.daemon)).unwrap();
     let startup = Startup::for_test(
         crate::test_daemon::engine_config(archive.dir.path().join("blocked-home")),

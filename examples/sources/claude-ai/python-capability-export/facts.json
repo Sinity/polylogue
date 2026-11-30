@@ -13,5 +13,14 @@
         }
       ]
     }
-  ]
+  ],
+  "counts": {
+    "records": 2,
+    "used": {
+      "conversation": 1,
+      "human": 1
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
 }

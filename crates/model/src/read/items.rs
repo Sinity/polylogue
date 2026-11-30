@@ -191,7 +191,7 @@ pub struct SavedQueryHeader {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SavedQueryItem {
     Revision(crate::saved_queries::SavedRevision),
-    Kept(crate::saved_queries::KeptSummary),
+    SavedResult(crate::saved_queries::SavedResultSummary),
     Watch {
         reference: Option<String>,
     },
@@ -318,6 +318,18 @@ pub enum ItemKind {
         until: u64,
         total: u64,
     },
+    /// A piece of a text item that a session page cut at one of its bounds.
+    /// The source is the text item's own; `position` names the item
+    /// (`item_hash` digests its complete encoding) and the piece's first
+    /// character; `position.character`, `until` and `total` count the
+    /// text's Unicode characters. Joining a text's pieces gives back the
+    /// text, and the item is that source with that text.
+    TextPiece {
+        text: String,
+        position: ItemPlace,
+        until: u64,
+        total: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -436,7 +448,7 @@ pub enum Card {
     Trace(Box<super::TraceCard>),
     Run {
         query_id: Option<crate::Reference>,
-        read_position: crate::ChangePosition,
+        read_position: crate::ReadPosition,
         author: Author,
         count: Option<u64>,
         exact: Option<bool>,
@@ -527,7 +539,7 @@ pub struct ReadFooter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimator: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub coverage: Vec<Coverage>,
+    pub coverage: Vec<OmissionCount>,
     #[serde(default)]
     pub referenced_by: Vec<ReferencedBy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -551,13 +563,37 @@ pub struct ReadFooter {
     /// receiver checks it got them all. Pages carry none.
     #[serde(default, skip_serializing_if = "crate::bundle::Counts::is_empty")]
     pub counts: crate::bundle::Counts,
+    /// The bound that ended a page that has a next page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_by: Option<PageEnd>,
+}
+
+/// Which of a page's bounds ended it, with that bound's value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "bound", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PageEnd {
+    /// The token budget (`--budget N`).
+    Tokens { limit: u64 },
+    /// The number of entries a page holds.
+    Items { limit: u64 },
+    /// The transfer bound: the bytes one page may carry, whatever the budget.
+    Bytes { limit: u64 },
+}
+impl std::fmt::Display for PageEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tokens { limit } => write!(f, "the {limit}-token budget"),
+            Self::Items { limit } => write!(f, "the {limit}-entry page size"),
+            Self::Bytes { limit } => write!(f, "the {limit}-byte transfer bound"),
+        }
+    }
 }
 
 /// Aggregated omission counts stay bounded by the finite target kinds/views.
 /// Individual omitted references remain ordinary streamed Omission items.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Coverage {
+pub struct OmissionCount {
     pub target: TargetKind,
     pub view: View,
     pub omitted: u64,

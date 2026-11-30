@@ -1,5 +1,5 @@
 //! Resolve transcript bounds once, then apply their accepted positions.
-use super::{Scope, bind::session_read, compose::Composed};
+use super::{Scope, bind::session_read, compose::ComposedSession};
 use crate::{Error, ReadRequest, ReadStart, operation::Context};
 use polylogue_model::read::{ClassKind, EntryKey, SessionBoundary, SessionRead};
 use polylogue_model::{MessageId, Reason};
@@ -11,7 +11,7 @@ pub(super) fn trim(
     request: &mut ReadRequest,
     operation: &Context,
     scope: &Scope,
-    composed: &mut Composed,
+    composed: &mut ComposedSession,
 ) -> Result<bool, Error> {
     let from = request.options.from_position();
     let until = request.options.until.as_deref();
@@ -69,7 +69,7 @@ pub(super) fn trim(
 
 fn locate(
     reader: &Reader<'_>,
-    composed: &Composed,
+    composed: &ComposedSession,
     cut: &SessionBoundary,
 ) -> Result<(usize, usize), Error> {
     for (i, part) in composed.parts.iter().enumerate() {
@@ -87,7 +87,7 @@ fn locate(
 
 fn resolve(
     reader: &Reader<'_>,
-    composed: &Composed,
+    composed: &ComposedSession,
     operation: &Context,
     scope: &Scope,
     text: &str,
@@ -126,8 +126,11 @@ fn resolve(
         }
         return Err(Error::not_found("the reading has no such compaction"));
     }
-    let message_text = text.strip_prefix("message:").unwrap_or(text);
-    if let Ok(message) = MessageId::parse(message_text) {
+    let (message, written_as_reference) = match polylogue_model::Reference::parse(text) {
+        Ok(polylogue_model::Reference::Message(message)) => (Ok(message), true),
+        _ => (MessageId::parse(text), false),
+    };
+    if let Ok(message) = message {
         let entry = EntryKey::header(&message);
         for (i, part) in composed.parts.iter().enumerate() {
             if let Some(seq) = reader.item_place(composed.indexes[i].pk, &entry)?
@@ -140,7 +143,7 @@ fn resolve(
                 }));
             }
         }
-        if message_text != text || !time::is_time_expression(text) {
+        if written_as_reference || !time::is_time_expression(text) {
             return Err(Error::not_found(format!(
                 "message {message} is not in the reading"
             )));
@@ -167,7 +170,7 @@ fn resolve(
 
 fn before_time(
     reader: &Reader<'_>,
-    composed: &Composed,
+    composed: &ComposedSession,
     at: i128,
 ) -> Result<Option<SessionBoundary>, Error> {
     for (i, part) in composed.parts.iter().enumerate() {

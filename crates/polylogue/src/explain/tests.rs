@@ -122,9 +122,9 @@ fn query_explanation_uses_archive_definitions_session_and_day_without_writes() {
         .answer(&w.daemon),
     );
     let crate::protocol::line::StepAnswer::Saved(kept) = kept else {
-        panic!("expected kept result")
+        panic!("expected saved result")
     };
-    let position = w.daemon.reads.reader().unwrap().change_position().unwrap();
+    let position = w.daemon.reads.reader().unwrap().read_position().unwrap();
     for expression in [
         "tool_calls where outcome:error | group by session | count".to_owned(),
         "sessions where exists tool_calls(outcome:error)".into(),
@@ -169,9 +169,13 @@ fn query_explanation_uses_archive_definitions_session_and_day_without_writes() {
             assert_eq!(explanation["units"], json!(["sessions", "tool_calls"]));
         }
     }
+    // No archive file gained a commit. The index's own counter is left
+    // out: its background work (the saves taken in, summaries, search)
+    // commits whenever it runs.
+    let after = w.daemon.reads.reader().unwrap().read_position().unwrap();
     assert_eq!(
-        w.daemon.reads.reader().unwrap().change_position().unwrap(),
-        position
+        (after.inputs, after.authored, after.queries),
+        (position.inputs, position.authored, position.queries)
     );
     let none = crate::test_answers::ok(explain(None).answer(&w.daemon));
     assert_eq!(none["reply"]["form"], "none");
@@ -275,22 +279,4 @@ fn transforms_list_every_measure_with_its_help() {
             .unwrap_or_else(|| panic!("{name} is not listed"));
         assert_eq!(entry["help"], m.help);
     }
-}
-
-/// `help WORD` for a removed word prints its row of docs/vocabulary.md.
-#[test]
-fn a_removed_word_names_what_says_it_now() {
-    assert_eq!(
-        removed_word("timeline").as_deref(),
-        Some(
-            "timeline, cost, measure NAME (commands): no longer part of the surface; now queries with | measure\n"
-        )
-    );
-    assert_eq!(removed_word("cost"), removed_word("timeline"));
-    assert!(
-        removed_word("chat list")
-            .unwrap()
-            .ends_with("the unit chat_actions\n")
-    );
-    assert_eq!(removed_word("sessions"), None);
 }

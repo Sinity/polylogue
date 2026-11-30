@@ -16,7 +16,7 @@
 //! The number depends on the chain's earlier records, so a parser does not
 //! write it: it names the message by its content and the position of its
 //! record (`<session>~<role>-<hash>@<position>`), and the number is settled
-//! when the chain's reading is formed ([`crate::chain_names`]).
+//! when the chain's parse is formed ([`crate::chain_names`]).
 
 /// Version of the rows this module produces.
 pub const VERSION: u32 = 1;
@@ -26,7 +26,7 @@ parser_modules! {}
 use polylogue_model::{MessageId, Role, SessionId};
 use serde::Serialize;
 
-/// The BLAKE3 of a value's canonical JSON, as the untagged hash text. Readings
+/// The BLAKE3 of a value's canonical JSON, as the untagged hash text. Parses
 /// and messages cite it as an identity, so its bytes carry no tag.
 pub(crate) fn untagged_hash(value: &impl Serialize) -> String {
     polylogue_model::BlobHash::of(
@@ -37,7 +37,11 @@ pub(crate) fn untagged_hash(value: &impl Serialize) -> String {
 
 /// The content name of a message: `<session>~<role>-<hash>`, the native ID
 /// without its number.
-pub fn content_name(session: &SessionId, role: Role, content: &impl Serialize) -> Option<String> {
+pub fn unnumbered_message_id(
+    session: &SessionId,
+    role: Role,
+    content: &impl Serialize,
+) -> Option<String> {
     let hash = canonical_json::canonical_hash("polylogue-message-content", &(role, content))
         .ok()?
         .to_hex();
@@ -61,13 +65,13 @@ pub fn named(
     content: &impl Serialize,
     position: u64,
 ) -> Option<MessageId> {
-    let name = content_name(session, role, content)?;
+    let name = unnumbered_message_id(session, role, content)?;
     crate::document::message_id(session.origin().as_str(), &format!("{name}@{position}"))
 }
 
 /// [`named`] for a message's blocks. Normalized indexing text repeats the
 /// original tool arguments and does not change message identity.
-pub fn named_blocks(
+pub(crate) fn named_blocks(
     session: &SessionId,
     role: Role,
     blocks: &mut [polylogue_model::Block],
@@ -92,19 +96,19 @@ pub fn named_blocks(
 
 /// A message ID as a parser writes it for a content-named message: its
 /// content name and its record's position. `None` for any other ID.
-pub fn as_written(id: &MessageId) -> Option<(&str, u64)> {
+pub(crate) fn as_written(id: &MessageId) -> Option<(&str, u64)> {
     let (name, position) = id.native().as_str().rsplit_once('@')?;
     let position = position.parse().ok()?;
-    is_content_name(name).then_some((name, position))
+    is_unnumbered_message_id(name).then_some((name, position))
 }
 
 /// The settled ID: the content name and how many earlier messages of the
 /// chain have it.
-pub fn numbered(origin: &str, name: &str, number: u64) -> Option<MessageId> {
+pub(crate) fn numbered(origin: &str, name: &str, number: u64) -> Option<MessageId> {
     crate::document::message_id(origin, &format!("{name}-{number}"))
 }
 
-fn is_content_name(name: &str) -> bool {
+fn is_unnumbered_message_id(name: &str) -> bool {
     let Some((head, hash)) = name.rsplit_once('-') else {
         return false;
     };

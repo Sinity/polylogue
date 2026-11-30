@@ -81,7 +81,7 @@ pub mod import {
 
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     pub struct Status {
-        pub position: polylogue_model::ChangePosition,
+        pub position: polylogue_model::ReadPosition,
         pub inputs: Vec<InputStatus>,
     }
 
@@ -176,7 +176,7 @@ pub mod schema {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
-    pub struct Infer {
+    pub struct InferArguments {
         /// One origin (default: all origins)
         #[schemars(extend("argument_form" = "positional"))]
         pub origin: Option<String>,
@@ -202,7 +202,7 @@ pub mod schema {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
-    pub struct Unread {
+    pub struct UnreadArguments {
         /// One origin (default: all origins)
         #[schemars(extend("argument_form" = "positional"))]
         pub origin: Option<String>,
@@ -234,7 +234,7 @@ pub mod setting {
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(untagged)]
     pub enum Answer {
-        Catalog(Vec<polylogue_model::settings::Current>),
+        Catalog(Vec<polylogue_model::settings::SettingValue>),
         Current(Box<polylogue_model::settings::Details>),
         Outcome(polylogue_model::user::UserOutcome),
     }
@@ -293,18 +293,13 @@ pub fn kind(code: polylogue_model::Code) -> FailureKind {
         Code::Ambiguous => FailureKind::Ambiguous,
         Code::StaleCursor => FailureKind::StaleCursor,
         Code::NotBuilt => FailureKind::NotBuilt,
-        Code::NotYetAvailable
-        | Code::IndexBuilding
-        | Code::PrimaryContextMissing
-        | Code::PrimaryContextPending
-        | Code::PrimaryContextStale => FailureKind::NotYetAvailable,
+        Code::NotYetAvailable | Code::IndexBuilding => FailureKind::NotYetAvailable,
         Code::ModelCallsOff
         | Code::Refused
         | Code::OperatorRequired
         | Code::EmbeddingsOff
         | Code::Confirm
-        | Code::Rejected
-        | Code::PrimaryContextRefused => FailureKind::Refused,
+        | Code::Rejected => FailureKind::Refused,
         Code::NotFound
         | Code::UnknownChatAction
         | Code::UnknownChatActionAttachment
@@ -339,10 +334,7 @@ pub fn kind(code: polylogue_model::Code) -> FailureKind {
         | Code::BlobCorrupt
         | Code::Store
         | Code::Import
-        | Code::Embed
-        | Code::SinexUnavailable
-        | Code::PrimaryContextUnavailable
-        | Code::PrimaryContextInvalid => FailureKind::Io,
+        | Code::Embed => FailureKind::Io,
     }
 }
 
@@ -368,6 +360,16 @@ pub fn failure(code: polylogue_model::Code, message: impl Into<String>) -> Failu
     failure
 }
 
+/// The refusal of a designed use the build does not have yet, at the branch
+/// that meets it: `what` as the caller wrote it, `page` the section of
+/// `docs/` that designs it.
+pub fn not_built(what: &str, page: &str) -> Failure {
+    failure(
+        polylogue_model::Code::NotBuilt,
+        format!("{what} is not built yet; docs/{page} designs it"),
+    )
+}
+
 /// A refusal under its reason's code, with the reason's sentence as the
 /// message and the reason itself, its name and fields, on the wire.
 pub fn refusal(reason: &polylogue_model::Reason) -> Failure {
@@ -390,8 +392,7 @@ pub fn query_failure(error: &polylogue_store::query::QueryError) -> Failure {
             failure.retryable = error.retryable;
             Some(error.position)
         }
-        QueryError::Syntax { position, .. }
-        | QueryError::UnknownField { position, .. }
+        QueryError::UnknownField { position, .. }
         | QueryError::BadValue { position, .. }
         | QueryError::Invalid { position, .. } => Some(*position),
         _ => None,
@@ -416,7 +417,7 @@ pub fn store_failure(error: &polylogue_store::StoreError) -> Failure {
         polylogue_store::StoreError::Refused(reason) => refusal(reason),
         error => {
             let mut failure = failure(error.code(), error.to_string());
-            failure.retryable = polylogue_model::Caused::cause(error).retryable();
+            failure.retryable = polylogue_model::HasCause::cause(error).retryable();
             match error {
                 polylogue_store::StoreError::Ambiguous { candidates, .. } => {
                     failure.with_candidates(candidates.clone())
@@ -441,14 +442,20 @@ pub fn notes<T>(answer: &Answer<T>) -> impl Iterator<Item = &String> {
 pub fn suggestion_text(failure: &Failure) -> Option<std::borrow::Cow<'_, str>> {
     match failure.suggestion()? {
         command_surface::Suggestion::Query(text) => Some(text.as_str().into()),
+        // The command line a person can run, as the declarations spell the
+        // request; the typed request stays the suggestion over MCP and HTTP.
         command_surface::Suggestion::Request(request) => Some(
-            format!(
-                "polylogue --request {}",
-                polylogue_render::shell_quote(
-                    &serde_json::to_string(request).expect("request serializes")
-                )
-            )
-            .into(),
+            crate::commands::declarations()
+                .cli_command(request)
+                .unwrap_or_else(|_| {
+                    format!(
+                        "polylogue --request {}",
+                        polylogue_render::shell_quote(
+                            &serde_json::to_string(request).expect("request serializes")
+                        )
+                    )
+                })
+                .into(),
         ),
     }
 }
@@ -471,51 +478,34 @@ pub fn into_value<T>(answer: Answer<T>) -> Result<T, Failure> {
         command_surface::Answer {
             outcome: command_surface::Outcome::Error(error),
             ..
+        }
+        | command_surface::Answer {
+            outcome: command_surface::Outcome::ErrorAfter { error, .. },
+            ..
         } => Err(error),
     }
 }
 
-/// A write accepted into the local primary spool is degraded until Sinex confirms it.
-pub fn written<T>(value: T, pending: bool) -> Answer<T> {
-    if pending {
+/// A read the daemon has not caught up for keeps its value and says what is
+/// missing; a count from before a restart is a note beside a complete read.
+pub fn read<T>(value: T, missing: &[polylogue_model::missing::Missing]) -> Answer<T> {
+    let (gaps, notes) = polylogue_model::missing::sentences(missing);
+    let mut answer = if gaps.is_empty() {
+        Answer::ok(value)
+    } else {
         command_surface::Answer {
             outcome: command_surface::Outcome::Degraded {
                 value,
-                missing: vec![AWAITING_CONFIRMATION.into()],
+                missing: gaps,
             },
             envelope: command_surface::Envelope {
                 next: vec![],
                 ..Default::default()
             },
         }
-    } else {
-        Answer::ok(value)
-    }
-}
-
-pub const AWAITING_CONFIRMATION: &str = "accepted locally; awaiting Sinex confirmation";
-
-/// A read with a known gap keeps its value and says why. An outstanding
-/// parsing count is a note alongside a completed delivery.
-pub fn read<T>(value: T, freshness: &polylogue_model::freshness::ReadFreshness) -> Answer<T> {
-    if freshness.up_to_date() {
-        Answer::ok(value)
-    } else if freshness.only_parsing_coverage_pending() {
-        let mut answer = Answer::ok(value);
-        answer.envelope.notes = freshness.notes();
-        answer
-    } else {
-        command_surface::Answer {
-            outcome: command_surface::Outcome::Degraded {
-                value,
-                missing: freshness.notes(),
-            },
-            envelope: command_surface::Envelope {
-                next: vec![],
-                ..Default::default()
-            },
-        }
-    }
+    };
+    answer.envelope.notes = notes;
+    answer
 }
 
 #[cfg(test)]

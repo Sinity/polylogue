@@ -130,19 +130,14 @@ fn listings_and_read_pages_name_an_unparsed_file() {
         batch.length = bytes.len() as u64;
         batch.parse.clear();
         let prepared = r.w.daemon.archive.prepare_bytes(bytes.as_bytes()).unwrap();
-        r.w.daemon
-            .writes
-            .as_ref()
-            .unwrap()
-            .store_bytes(prepared, batch)
-            .unwrap();
+        r.w.daemon.writes.store_bytes(prepared, batch).unwrap();
     }
     // Measure coverage for the fixture inputs before checking its rendered reasons.
     r.w.daemon
         .reads
         .reader()
         .unwrap()
-        .completeness(&polylogue_engine::reading_contracts())
+        .file_counts(&polylogue_engine::parser_contracts())
         .unwrap();
     rt().block_on(async {
         for path in [
@@ -166,13 +161,15 @@ fn listings_and_read_pages_name_an_unparsed_file() {
                 details.contains("<p>Partial results</p>"),
                 "{path}: {details}"
             );
-            assert!(
-                details
-                    .contains("<li>1 synthetic-unregistered input has no recorded reading declaration; status counts them, and no query lists stored inputs yet</li>"),
+            // A file of an origin this version does not know is a status
+            // problem, which only the overview (status) shows.
+            assert_eq!(
+                details.contains("<li>1 stored file is of an origin this version does not know (synthetic-unregistered); a newer Polylogue stored them</li>"),
+                path == "/",
                 "{path}: {details}"
             );
             assert!(
-                details.contains("<li>1 claude-code input has not been parsed yet; status counts them, and no query lists stored inputs yet</li>"),
+                details.contains("<li>1 claude-code file is stored but not parsed yet; it is being parsed now, newest first</li>"),
                 "{path}: {details}"
             );
         }

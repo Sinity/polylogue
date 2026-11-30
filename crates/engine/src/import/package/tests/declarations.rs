@@ -2,7 +2,7 @@
 //! input (`examples/sources/<origin>/<case>/`), and the cases where the
 //! engine's earlier rules and the parsers' rules disagreed.
 use super::*;
-use polylogue_sources::origin::{Alone, Package};
+use polylogue_sources::origin::{Package, StandaloneRule};
 
 fn examples() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/sources")
@@ -22,10 +22,9 @@ fn routes(
         std::fs::write(at, bytes).unwrap();
     }
     let archive = Archive::at(&scratch.path().join("encoded"));
-    let members = stage(&scratch.path().join(entry), &archive, named)?;
+    let members = staged(&scratch.path().join(entry), &archive, named)?;
     Ok(members
         .iter()
-        .filter(|member| !member.container)
         .map(|member| {
             let path = member
                 .path
@@ -69,19 +68,19 @@ fn every_origin_s_golden_input_is_recognized_as_that_origin() {
                         Some(origin.name),
                     )
                 }
-                Alone::Structure(_) => (
+                StandaloneRule::Structure(_) => (
                     file(recorded),
                     recorded.to_path_buf(),
                     None,
                     Some(origin.name),
                 ),
-                Alone::Named => (
+                StandaloneRule::Named => (
                     file(recorded),
                     recorded.to_path_buf(),
                     Some(origin.name),
                     Some(origin.name),
                 ),
-                Alone::Layout => {
+                StandaloneRule::Layout | StandaloneRule::LayoutOrRecordedId(_) => {
                     let at_root = Path::new(origin.root.default).join(recorded);
                     let kept = [recorded.to_path_buf(), at_root]
                         .into_iter()
@@ -91,7 +90,7 @@ fn every_origin_s_golden_input_is_recognized_as_that_origin() {
                         None => (file(recorded), recorded.to_path_buf(), None, None),
                     }
                 }
-                Alone::No => match origin.import.member.as_ref().map(|m| m.package) {
+                StandaloneRule::No => match origin.import.member.as_ref().map(|m| m.package) {
                     Some(Package::Takeout) => {
                         let path = Path::new(Package::TAKEOUT).join(recorded);
                         (
@@ -222,4 +221,41 @@ fn a_zip_named_file_without_zip_bytes_is_refused() {
         error.to_string().contains("named as a ZIP archive"),
         "{error}"
     );
+}
+
+/// A copied folder of Codex rollouts is recognized under any name by the
+/// rollout's file name and the session its first record states; a file
+/// with a rollout's name and no such record is refused unless its path
+/// keeps Codex's own layout (docs/capture.md, Import).
+#[test]
+fn a_codex_rollout_copied_under_any_folder_is_recognized_by_its_header() {
+    let name = "rollout-2026-11-21T10-34-04-019a0000-0000-7000-8000-0000000000aa.jsonl";
+    let header = concat!(
+        r#"{"timestamp":"2026-11-21T10:34:04.000Z","type":"session_meta","#,
+        r#""payload":{"id":"019a0000-0000-7000-8000-0000000000aa","cwd":"/home/op/w"}}"#,
+        "\n"
+    );
+    let other = "{\"type\":\"note\",\"text\":\"not a rollout\"}\n";
+    for (path, body, expected) in [
+        (
+            format!("saved-codex/2026/11/21/{name}"),
+            header,
+            Some("codex"),
+        ),
+        (name.to_owned(), header, Some("codex")),
+        (format!("saved-codex/2026/11/21/{name}"), other, None),
+        (
+            format!(".codex/sessions/2026/11/21/{name}"),
+            other,
+            Some("codex"),
+        ),
+    ] {
+        let path = PathBuf::from(path);
+        assert_eq!(
+            routes(&[(path.clone(), body.as_bytes().to_vec())], &path, None).unwrap(),
+            [(path.display().to_string(), expected)],
+            "{}",
+            path.display()
+        );
+    }
 }

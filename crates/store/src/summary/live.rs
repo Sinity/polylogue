@@ -2,14 +2,14 @@
 //! and git lines with a time) folded in row order, which is time, then the
 //! input's stable identity, then the line's place in it, so lines at one
 //! instant fold alike in every arrival order and a rebuild orders them as
-//! upkeep does. The fold gives the session's `live_facts`
+//! catch-up does. The fold gives the session's `live_facts`
 //! ([`polylogue_model::live::apply_live_event`]); the intervals each event
 //! closes go to `live_interval` and process lines to `process`, each row
 //! with the place of the event that wrote it, so a run from a stored state
 //! replaces exactly the rows the events after that state wrote.
 
 use super::Output;
-use super::fold::{Context, Flow, Fold, Key, SessionRow};
+use super::ordered::{Context, Key, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
 use polylogue_model::Json;
 use polylogue_model::live::{self, LiveFacts, LiveInterval};
@@ -26,13 +26,13 @@ pub(crate) struct State {
 /// of the events it folded, each with the event's place, and the facts
 /// after every event.
 #[derive(Default)]
-pub(crate) struct Emitted {
+pub(crate) struct LiveSummaryOutput {
     intervals: Vec<(LiveInterval, Key)>,
     lines: Vec<(String, i64, Json, Key)>,
     facts: Option<LiveFacts>,
 }
 
-impl Fold for Live {
+impl OrderedSummary for Live {
     type State = State;
     const NAME: &'static str = "live";
     const VERSION: i64 = 1;
@@ -42,13 +42,13 @@ impl Fold for Live {
         row: &SessionRow,
         cx: &Context<'_>,
         out: &mut Output,
-    ) -> Result<Flow> {
+    ) -> Result<ResumeCheck> {
         let SessionRow::Event(e) = row else {
-            return Ok(Flow::Continue);
+            return Ok(ResumeCheck::Continue);
         };
         // A line without a time cannot be ordered against the others.
         let Some(at) = e.at.filter(|_| live::is_live_event(&e.kind)) else {
-            return Ok(Flow::Continue);
+            return Ok(ResumeCheck::Continue);
         };
         let data: Json = cx.json(e.data)?;
         let closed = live::apply_live_event(&mut state.facts, &e.kind, at, &data);
@@ -60,7 +60,7 @@ impl Fold for Live {
                 .lines
                 .push((e.kind.clone(), at, data, e.key.clone()));
         }
-        Ok(Flow::Continue)
+        Ok(ResumeCheck::Continue)
     }
 
     fn end(state: &State, _: &Context<'_>, out: &mut Output) -> Result<()> {
@@ -77,15 +77,15 @@ pub(super) fn apply(
     tx: &Connection,
     session_pk: i64,
     after: &Key,
-    emitted: &Emitted,
+    emitted: &LiveSummaryOutput,
     counter: i64,
 ) -> Result<()> {
     tx.prepare_cached("DELETE FROM live_interval WHERE session_pk = ?1 AND closed > ?2")?
         .execute(params![session_pk, after.0])?;
-    tx.prepare_cached("DELETE FROM process WHERE session_pk = ?1 AND opened > ?2")?
+    tx.prepare_cached("DELETE FROM live_process WHERE session_pk = ?1 AND opened > ?2")?
         .execute(params![session_pk, after.0])?;
     tx.prepare_cached(
-        "UPDATE process SET ended_at = NULL, ended = NULL WHERE session_pk = ?1 AND ended > ?2",
+        "UPDATE live_process SET ended_at = NULL, ended = NULL WHERE session_pk = ?1 AND ended > ?2",
     )?
     .execute(params![session_pk, after.0])?;
     let mut interval = tx.prepare_cached(
@@ -118,7 +118,7 @@ pub(super) fn apply(
         .optional()?;
     if stored != Some((text.clone(), facts.last_at)) {
         tx.prepare_cached(
-            "UPDATE session SET live_facts = ?2, live_last_at = ?3, live_changed = ?4 WHERE pk = ?1",
+            "UPDATE session SET live_facts = ?2, live_last_at = ?3, live_commit_number = ?4 WHERE pk = ?1",
         )?
         .execute(params![session_pk, text, facts.last_at, counter])?;
     }
@@ -139,7 +139,7 @@ fn record_process(
         // The session's end closes the rows of its processes: the watcher
         // stops watching an ended session, so nothing else would.
         tx.prepare_cached(
-            "UPDATE process SET ended_at = ?2, ended = ?3 WHERE session_pk = ?1 AND ended_at IS NULL",
+            "UPDATE live_process SET ended_at = ?2, ended = ?3 WHERE session_pk = ?1 AND ended_at IS NULL",
         )?
         .execute(params![session_pk, at, key.0])?;
         return Ok(());
@@ -158,7 +158,7 @@ fn record_process(
         "started" => {
             let argv = data.get("argv").map(Json::to_string);
             tx.prepare_cached(
-                "INSERT INTO process(session_pk, boot_id, pid, start, parent_pid, comm, argv, cwd,
+                "INSERT INTO live_process(session_pk, boot_id, pid, start, parent_pid, comm, argv, cwd,
                                      started_at, role, opened)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT DO UPDATE SET parent_pid = excluded.parent_pid, comm = excluded.comm,
@@ -181,7 +181,7 @@ fn record_process(
         }
         "ended" | "root_gone" => {
             tx.prepare_cached(
-                "UPDATE process SET ended_at = ?5, ended = ?6 WHERE session_pk = ?1 AND boot_id = ?2
+                "UPDATE live_process SET ended_at = ?5, ended = ?6 WHERE session_pk = ?1 AND boot_id = ?2
                      AND pid = ?3 AND start = ?4 AND ended_at IS NULL",
             )?
             .execute(params![session_pk, boot, pid, start, at, key.0])?;

@@ -78,19 +78,15 @@ fn the_overview_shows_an_unknown_status_value_as_unknown_and_zero_as_zero() {
 }
 
 #[test]
-fn the_overview_names_an_index_rebuild_and_unreadable_totals() {
+fn the_overview_names_unreadable_and_unread_totals() {
     for (status, expected) in [
-        (
-            json!({"store":null,"index_build":{"chains":10}}),
-            "The index is being rebuilt.",
-        ),
         (
             json!({"store":null,"totals_error":"index is unavailable"}),
             "Totals could not be read: index is unavailable",
         ),
         (
-            json!({"store":null,"warming":true}),
-            "The index is catching up.",
+            json!({"store":null,"figures_from":{"kind":"not_read_yet","since":"start"}}),
+            "Figures not read yet since the daemon started.",
         ),
     ] {
         let page = home(&status, &json!(null));

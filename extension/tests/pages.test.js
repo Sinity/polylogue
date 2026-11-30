@@ -15,8 +15,12 @@ const SRC = join(dirname(fileURLToPath(import.meta.url)), "../src");
 const source = (path) => readFileSync(join(SRC, path), "utf8");
 const chatgptSession = ["https://chatgpt.com/api/auth/session", [200, { accessToken: "token", account: { id: "acct" } }]];
 
-/** A chat page with the extension's page scripts, its fetches answered by `routes`. */
-function page(url, scripts, { html = "<body></body>", routes = {}, resources = [], storage = {} } = {}) {
+/**
+ * A chat page with the extension's page scripts, its fetches answered by
+ * `routes`. With `manualTimers`, a page timer runs only when `elapse` is
+ * called, as if its pause had passed.
+ */
+function page(url, scripts, { html = "<body></body>", routes = {}, resources = [], storage = {}, manualTimers = false } = {}) {
   const dom = new JSDOM(html, { url, runScripts: "outside-only", pretendToBeVisual: true });
   const { window } = dom;
   for (const [key, value] of Object.entries(storage)) window.localStorage.setItem(key, value);
@@ -48,8 +52,21 @@ function page(url, scripts, { html = "<body></body>", routes = {}, resources = [
     return respond(status, typeof body === "string" ? body : JSON.stringify(body), headers);
   };
   window.performance.getEntriesByType = () => resources.map((name) => ({ name }));
+  let pending = null;
+  if (manualTimers) {
+    window.setTimeout = (run) => { pending = run; return 1; };
+    window.clearTimeout = () => { pending = null; };
+  }
+  const delivered = () => new Promise((resolve) => setImmediate(resolve));
+  const elapse = async () => {
+    await delivered();
+    const run = pending;
+    pending = null;
+    run?.();
+    await delivered();
+  };
   for (const script of scripts) window.eval(source(script));
-  return { window, sent, fetched };
+  return { window, sent, fetched, elapse };
 }
 
 describe("the ChatGPT page script", () => {
@@ -258,10 +275,10 @@ describe("the shared page script", () => {
   });
 
   it("tells the background when the conversation's text changes, not when the markup does", async () => {
-    const { window, sent } = page("https://claude.ai/chat/c1", ["content/claude.js", "content/page.js"], {
+    const { window, sent, elapse: pause } = page("https://claude.ai/chat/c1", ["content/claude.js", "content/page.js"], {
       html: "<body><main><p>first answer</p></main><div id='menu'></div></body>",
+      manualTimers: true,
     });
-    const pause = () => new Promise((resolve) => setTimeout(resolve, 3300));
     await pause();
     expect(sent).toEqual([{ type: "polylogue.changed", provider: "claude-ai", reason: "opened" }]);
     // A menu opening and closing, as pages do all the time.
@@ -274,7 +291,7 @@ describe("the shared page script", () => {
     await pause();
     expect(sent).toHaveLength(2);
     expect(sent[1].reason).toBe("changed");
-  }, 20_000);
+  });
 
   it.each(["message IDs", "search and selection markers"])("captures a same-length ChatGPT edit with %s", async (layout) => {
     const url = "https://chatgpt.com/c/c1";
@@ -384,6 +401,33 @@ describe("the in-page panel", () => {
     if (window.document.getElementById("controls")) {
       expect(selectionNote(select("controls", "controls"), window.location.href, window.polylogueProvider)).toBeNull();
     }
+    window.close();
+  });
+
+  it("puts the chip above ChatGPT's Usage button, and in the corner where a provider names no place", () => {
+    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js", "capture_state.js", "wording.js", "content/panel.js"], {
+      html: `<nav><button aria-label="Usage"></button><button aria-label="Open profile menu"></button></nav><main></main>`,
+    });
+    const doc = window.document;
+    const usage = doc.querySelector('button[aria-label="Usage"]');
+    Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
+    usage.getBoundingClientRect = () => ({ left: 8, top: 700, width: 36, height: 36 });
+    expect(window.polylogueProvider.chipPlace(doc)).toEqual({ left: 8, bottom: 108 });
+    // A rail that is not laid out gives the fixed place beside where it would be.
+    usage.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0 });
+    expect(window.polylogueProvider.chipPlace(doc)).toEqual({ left: 8, bottom: 96 });
+
+    const runtime = { sendMessage: async () => ({}) };
+    doc.getElementById("polylogue-panel")?.remove();
+    const { mount } = window.polylogueTestHooks.panel;
+    const corner = mount({ doc, runtime, provider: { ...window.polylogueProvider, chipPlace: undefined } });
+    corner.render({});
+    expect([corner.shell.style.right, corner.shell.style.bottom, corner.shell.classList.contains("left")]).toEqual(["16px", "16px", false]);
+    corner.stop();
+    const rail = mount({ doc, runtime, provider: window.polylogueProvider });
+    rail.render({});
+    expect([rail.shell.style.left, rail.shell.style.bottom, rail.shell.classList.contains("left")]).toEqual(["8px", "96px", true]);
+    rail.stop();
     window.close();
   });
 });

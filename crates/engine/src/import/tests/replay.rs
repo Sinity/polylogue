@@ -3,7 +3,7 @@ use polylogue_testkit::{ClaudeHome, claude_user, delete_index};
 
 fn message_parses(w: &ClaudeHome) -> Vec<polylogue_model::Json> {
     let pool = ReadPool::open(&Archive::at(&w.root)).unwrap();
-    pool.reader().unwrap().query("SELECT m.id,r.id AS input,s.chain,s.source_start,s.source_start+s.source_length AS source_end,hex(s.hash) AS version FROM message_parse s JOIN message m ON m.id=s.message_id JOIN input_ref r ON r.pk=s.input_pk ORDER BY m.id,r.id,s.chain,s.source_start",&[]).unwrap()
+    pool.reader().unwrap().query("SELECT m.id,r.id AS input,s.chain,s.source_start,s.source_start+s.source_length AS source_end,hex(s.hash) AS version FROM message_parse s JOIN message m ON m.id=s.message_id JOIN input_key r ON r.pk=s.input_pk ORDER BY m.id,r.id,s.chain,s.source_start",&[]).unwrap()
 }
 
 #[test]
@@ -171,7 +171,7 @@ fn immutable_imports_sharing_a_path_rebuild_every_source_and_never_become_watche
     let r = pool.reader().unwrap();
     assert_eq!(
         r.query(
-            "SELECT count(DISTINCT input) AS n FROM a.revision WHERE produced='imported'",
+            "SELECT count(DISTINCT input) AS n FROM inputs.revision WHERE kind='imported'",
             &[]
         )
         .unwrap()[0]["n"],
@@ -184,7 +184,7 @@ fn immutable_imports_sharing_a_path_rebuild_every_source_and_never_become_watche
     );
     assert_eq!(
         r.query(
-            "SELECT count(*) AS n FROM a.observation WHERE class='deleted'",
+            "SELECT count(*) AS n FROM inputs.observation WHERE kind='deleted'",
             &[]
         )
         .unwrap()[0]["n"],
@@ -226,7 +226,7 @@ fn an_import_observation_does_not_replace_mutable_source_discovery_state() {
     assert_eq!(watched.len(), 1);
     let imported = r
         .query(
-            "SELECT DISTINCT input FROM a.revision WHERE produced='imported'",
+            "SELECT DISTINCT input FROM inputs.revision WHERE kind='imported'",
             &[],
         )
         .unwrap();
@@ -239,8 +239,11 @@ fn refused_import_can_be_imported_under_its_declared_structure() {
     let w = ClaudeHome::new();
     let unknown = w.dir.path().join("renamed.json");
     let standard = w.dir.path().join("prod-grok-backend.json");
+    // Read whole, a Grok export is recognized whatever its name when its
+    // first conversation has responses; this one's first has none, so only
+    // the export's own name declares it.
     let bytes = format!(
-        r#"{{"metadata":"{}","conversations":[{{"conversation":{{"id":"recognized-later"}},"responses":[{{"responseId":"one","sender":"human","message":"stored later parse"}}]}}]}}"#,
+        r#"{{"metadata":"{}","conversations":[{{"conversation":{{"id":"no-responses"}}}},{{"conversation":{{"id":"recognized-later"}},"responses":[{{"responseId":"one","sender":"human","message":"stored later parse"}}]}}]}}"#,
         "synthetic ".repeat(12)
     );
     std::fs::write(&unknown, &bytes).unwrap();
@@ -248,7 +251,7 @@ fn refused_import_can_be_imported_under_its_declared_structure() {
     let id = blake3::hash(bytes.as_bytes()).to_hex().to_string();
     let (mut e, lock) = engine(&w, 1024);
     let opaque = e.import(std::slice::from_ref(&unknown)).unwrap();
-    assert_eq!(opaque.refused.len(), 1);
+    assert_eq!(opaque.refused.len(), 1, "{opaque:?}");
     assert!(opaque.imported.is_empty());
     let prior = register(&w.root);
     let parsed = e.import(std::slice::from_ref(&standard)).unwrap();
@@ -263,7 +266,7 @@ fn refused_import_can_be_imported_under_its_declared_structure() {
             .reader()
             .unwrap()
             .query(
-                "SELECT origin FROM a.input WHERE id=?1",
+                "SELECT origin FROM inputs.input WHERE id=?1",
                 &[polylogue_store::SqlValue::Text(id.clone())]
             )
             .unwrap()[0]["origin"],
@@ -294,7 +297,7 @@ fn refused_import_can_be_imported_under_its_declared_structure() {
             .reader()
             .unwrap()
             .query(
-                "SELECT origin FROM a.input WHERE id=?1",
+                "SELECT origin FROM inputs.input WHERE id=?1",
                 &[polylogue_store::SqlValue::Text(id)]
             )
             .unwrap()[0]["origin"],
@@ -310,7 +313,7 @@ fn unknown_bytes_are_refused_without_archive_rows() {
     let (mut e, _lock) = engine(&w, 1024);
     let report = e.import(std::slice::from_ref(&path)).unwrap();
     assert_eq!(report.refused.len(), 1);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.input"), 0);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.input"), 0);
 }
 
 #[test]
@@ -326,8 +329,9 @@ fn a_conflicting_new_parsed_origin_is_refused_without_changing_stored_rows() {
             .errors
             .is_empty()
     );
-    let before = w.count("SELECT count(*) AS n FROM a.observation");
-    let mut captured = Captured::stream(&e.archive, std::fs::File::open(&path).unwrap()).unwrap();
+    let before = w.count("SELECT count(*) AS n FROM inputs.observation");
+    let mut captured =
+        StagedImport::stream(&e.archive, std::fs::File::open(&path).unwrap()).unwrap();
     captured.member = Some(polylogue_store::ImportMember {
         version: 1,
         import_id: "competing".into(),
@@ -349,17 +353,20 @@ fn a_conflicting_new_parsed_origin_is_refused_without_changing_stored_rows() {
             .to_string()
             .contains("already parsed as another origin")
     }));
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.observation"), before);
+    assert_eq!(
+        w.count("SELECT count(*) AS n FROM inputs.observation"),
+        before
+    );
 }
 
 /// Every revision, extent and observation row, in write order.
 fn register(root: &std::path::Path) -> Vec<String> {
-    let conn = rusqlite::Connection::open(root.join("archive.db")).unwrap();
+    let conn = rusqlite::Connection::open(root.join("archive/inputs.db")).unwrap();
     let mut rows = Vec::new();
     for sql in [
-        "SELECT input, number, produced, chain, length FROM revision ORDER BY commit_seq, input, number",
-        "SELECT input, chain, offset, length, hex(blob) FROM extent ORDER BY input, chain, offset",
-        "SELECT id, input, class, revision, CAST(path_bytes AS TEXT) FROM observation ORDER BY id",
+        "SELECT input, number, kind, chain, length FROM revision ORDER BY commit_number, input, number",
+        "SELECT input, chain, chain_offset, length, hex(blob) FROM extent ORDER BY input, chain, chain_offset",
+        "SELECT id, input, kind, revision, CAST(path_bytes AS TEXT) FROM observation ORDER BY id",
     ] {
         let mut statement = conn.prepare(sql).unwrap();
         let columns = statement.column_count();

@@ -37,7 +37,7 @@ row! {
         parent_id: String,
     }
     statements {
-        const OF_MESSAGE = "SELECT DISTINCT p.child_id,ir.id AS source_input,s.chain AS source_chain,ps.parser_version,s.position,s.record_position,p.parent_id FROM message m JOIN session_prefix p ON p.parent_id=?2 AND p.copies_prefix=1 AND p.branch_point IS NULL JOIN message_parse s ON s.message_id=m.id JOIN input_ref ir ON ir.pk=s.input_pk JOIN parse_state ps ON ps.input_pk=s.input_pk AND ps.chain=s.chain WHERE m.id=?1 AND m.duplicate_of IS NULL AND EXISTS(SELECT 1 FROM shared_prefix x WHERE x.input_pk=s.input_pk AND x.chain=s.chain AND x.child_id=p.child_id AND x.parent_id=p.parent_id AND x.explicit_members=0) AND NOT EXISTS(SELECT 1 FROM shared_prefix x WHERE x.input_pk=s.input_pk AND x.chain=s.chain AND x.child_id=p.child_id AND x.parent_id=p.parent_id AND x.explicit_members=1)";
+        const OF_MESSAGE = "SELECT DISTINCT p.child_id,ir.id AS source_input,s.chain AS source_chain,ps.parser_version,s.position,s.record_position,p.parent_id FROM message m JOIN session_prefix p ON p.parent_id=?2 AND p.copies_prefix=1 AND p.branch_point IS NULL JOIN message_parse s ON s.message_id=m.id JOIN input_key ir ON ir.pk=s.input_pk JOIN parse_state ps ON ps.input_pk=s.input_pk AND ps.chain=s.chain WHERE m.id=?1 AND m.duplicate_of IS NULL AND EXISTS(SELECT 1 FROM shared_prefix x WHERE x.input_pk=s.input_pk AND x.chain=s.chain AND x.child_id=p.child_id AND x.parent_id=p.parent_id AND x.explicit_members=0) AND NOT EXISTS(SELECT 1 FROM shared_prefix x WHERE x.input_pk=s.input_pk AND x.chain=s.chain AND x.child_id=p.child_id AND x.parent_id=p.parent_id AND x.explicit_members=1)";
     }
 }
 
@@ -66,7 +66,7 @@ row! {
         const OF_SESSION = "SELECT e.content_group,e.content_start,e.content_length,e.data_length,
             s.id AS session_id,e.after_message_id,i.id AS input,e.source_chain
             FROM event e LEFT JOIN session s ON s.pk=e.session_pk
-            JOIN input_ref i ON i.pk=e.input_pk
+            JOIN input_key i ON i.pk=e.input_pk
             WHERE e.session_pk=?1 ORDER BY e.position,e.id";
         const RELOCATED = "SELECT e.content_group,e.content_start,e.content_length,e.data_length,
             s.id AS session_id,e.after_message_id,'' AS input,0 AS source_chain
@@ -81,18 +81,18 @@ impl BundleEvent {
         conn: &rusqlite::Connection,
         reader: &mut crate::content::Reader,
     ) -> Result<(Event, String, i64)> {
-        let mut event = crate::writer::readings::read_event(
+        let event = crate::events::decode_event(
             conn,
             reader,
-            crate::content::Piece {
+            crate::content::ContentPiece {
                 group: self.content_group.0,
                 start: self.content_start,
                 length: self.content_length,
                 data_length: self.data_length,
             },
+            self.session_id,
+            self.after_message_id,
         )?;
-        event.session = self.session_id;
-        event.after = self.after_message_id;
         Ok((event, self.input, self.source_chain))
     }
 }
@@ -130,39 +130,42 @@ impl Reader<'_> {
     /// members never expand when other messages from their parent arrive later.
     pub fn copied_for(&self, id: &MessageId) -> Result<Vec<polylogue_model::bundle::CopiedFor>> {
         use polylogue_model::{PrefixSource, bundle::CopiedFor};
+        let stored = |error: String| crate::StoreError::stored(0, error);
+        let copied = |parent: &str,
+                      child: &str,
+                      input: String,
+                      chain: i64,
+                      parse_version: String,
+                      position: [u64; 2]|
+         -> Result<CopiedFor> {
+            Ok(CopiedFor {
+                parent: SessionId::parse(parent).map_err(|error| stored(error.to_string()))?,
+                child: SessionId::parse(child).map_err(|error| stored(error.to_string()))?,
+                source: PrefixSource {
+                    input,
+                    chain,
+                    parse_version,
+                },
+                position,
+            })
+        };
         let conn = self.conn()?;
         let mut result = Vec::new();
-        let _ = conn.each(
-            &ExplicitCopy::OF_MESSAGE,
-            [id.to_string()],
-            |ExplicitCopy {
-                 child_id: child,
-                 source_input: input,
-                 source_chain: chain,
-                 source_version: parse_version,
-                 position,
-                 record_position,
-                 parent_id: parent,
-             }| {
-                let coordinate = |s: String| {
-                    s.parse::<u64>()
-                        .map_err(|error| crate::StoreError::stored(0, error.to_string()))
-                };
-                result.push(CopiedFor {
-                    parent: SessionId::parse(&parent)
-                        .map_err(|error| crate::StoreError::stored(0, error.to_string()))?,
-                    child: SessionId::parse(&child)
-                        .map_err(|error| crate::StoreError::stored(0, error.to_string()))?,
-                    source: PrefixSource {
-                        input,
-                        chain,
-                        parse_version,
-                    },
-                    position: [coordinate(position)?, coordinate(record_position)?],
-                });
-                Ok(ControlFlow::Continue(()))
-            },
-        )?;
+        let _ = conn.each(&ExplicitCopy::OF_MESSAGE, [id.to_string()], |row| {
+            let coordinate = |s: &str| s.parse::<u64>().map_err(|error| stored(error.to_string()));
+            result.push(copied(
+                &row.parent_id,
+                &row.child_id,
+                row.source_input,
+                row.source_chain,
+                row.source_version,
+                [
+                    coordinate(&row.position)?,
+                    coordinate(&row.record_position)?,
+                ],
+            )?);
+            Ok(ControlFlow::Continue(()))
+        })?;
         // Bind the message's session before expanding the UNION in session_prefix. A join
         // from the selected message leaves that view computing every edge.
         // Use the stored ID here: explicit links above can also name a
@@ -175,27 +178,15 @@ impl Reader<'_> {
         let _ = conn.each(
             &InferredCopy::OF_MESSAGE,
             rusqlite::params![id.to_string(), session],
-            |InferredCopy {
-                 child_id: child,
-                 source_input: input,
-                 source_chain: chain,
-                 parser_version: parse_version,
-                 position,
-                 record_position,
-                 parent_id: parent,
-             }| {
-                result.push(CopiedFor {
-                    parent: SessionId::parse(&parent)
-                        .map_err(|error| crate::StoreError::stored(0, error.to_string()))?,
-                    child: SessionId::parse(&child)
-                        .map_err(|error| crate::StoreError::stored(0, error.to_string()))?,
-                    source: PrefixSource {
-                        input,
-                        chain,
-                        parse_version,
-                    },
-                    position: [position, record_position],
-                });
+            |row| {
+                result.push(copied(
+                    &row.parent_id,
+                    &row.child_id,
+                    row.source_input,
+                    row.source_chain,
+                    row.parser_version,
+                    [row.position, row.record_position],
+                )?);
                 Ok(ControlFlow::Continue(()))
             },
         )?;
@@ -204,7 +195,9 @@ impl Reader<'_> {
         Ok(result)
     }
 
-    /// The session's events in display order, payloads as written.
+    /// The session's events in display order, payloads as written. A value
+    /// left in stored bytes that are not at hand keeps its place
+    /// (docs/archive.md, content): reading an event does not need the bytes.
     pub fn events(&self, id: &SessionId) -> Result<Vec<Event>> {
         let Some(pk) = self.session_pk(id)? else {
             return Ok(Vec::new());
@@ -217,14 +210,20 @@ impl Reader<'_> {
             events.push((event, input, chain));
             Ok(ControlFlow::Continue(()))
         })?;
-        // What a reading left in the stored bytes is shown from them.
-        events
+        // What a parse left in the stored bytes is shown from them.
+        Ok(events
             .into_iter()
             .map(|(mut event, input, chain)| {
-                self.resolve_stored_value(&input, chain, &mut event.data)?;
-                Ok(event)
+                if let Err(error) = self.resolve_stored_value(&input, chain, &mut event.data) {
+                    crate::log!(
+                        warning,
+                        "session {id}: a {} event's value left in the stored bytes is not shown: {error}",
+                        event.kind
+                    );
+                }
+                event
             })
-            .collect()
+            .collect())
     }
 
     /// The directory a session resumes in: where it was launched, or where
@@ -256,8 +255,7 @@ impl Reader<'_> {
     }
 
     /// Links where the session is the parent or the child, in an order fixed
-    /// by their content: the order inputs arrived in never changes the view
-    ///.
+    /// by their content: the order inputs arrived in never changes the view.
     pub fn links(&self, id: &SessionId) -> Result<Vec<Link>> {
         let mut links = Vec::new();
         self.visit_links(id, 0, |link| {

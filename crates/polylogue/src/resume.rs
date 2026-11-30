@@ -30,7 +30,7 @@ pub struct Command {
 }
 
 /// The harness's own resume command for a session, when it has one.
-pub fn harness_resume(session: &SessionId, cwd: Option<&str>) -> Option<Command> {
+fn harness_resume(session: &SessionId, cwd: Option<&str>) -> Option<Command> {
     let resume = polylogue_sources::origin::by_name(session.origin().as_str())?.resume?;
     let mut argv = resume(session.native().as_str())?.into_iter();
     Some(Command {
@@ -91,17 +91,9 @@ pub fn resumable(
     use crate::daemon::query::annotations;
     use polylogue_model::{Reference, annotation::AnnotationKind};
     let text = "query:unfinished | where kind:main | fields id, kind, title, started, last_active as last_activity, messages, cwd";
-    let ask = crate::daemon::query::Ask {
-        text,
-        cursor: None,
+    let ask = crate::daemon::query::QueryRequest {
         page_size: Some(limit),
-        why: false,
-        session: None,
-        context: std::sync::Arc::clone(context),
-        embeddings: false,
-        ranking_identity: None,
-        near: None,
-        fields: &[],
+        ..crate::daemon::query::QueryRequest::new(text, std::sync::Arc::clone(context))
     };
     let mut options = crate::daemon::query::options(reader, &ask, 0)?;
     if context.working_directory() != Some(cwd) {

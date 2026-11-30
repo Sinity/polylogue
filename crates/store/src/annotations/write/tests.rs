@@ -1,15 +1,65 @@
 use super::*;
+
+fn unavailable_saved(_: SavedInput<'_>) -> Result<values::SavedQuery> {
+    Err(StoreError::ReferenceUnavailable {
+        reference: "saved query text".into(),
+        reason: "trusted query preparation context is missing".into(),
+    })
+}
+
+pub(crate) fn write(
+    conn: &Connection,
+    request: &UserRequest,
+    statements: &[NewAnnotation],
+    counter: i64,
+    hash: &Hash<'_>,
+    mode: SettingMode,
+) -> Result<UserOutcome> {
+    write_preparing(
+        conn,
+        statements,
+        WriteContext {
+            request,
+            counter,
+            hash,
+            quote: &|_| Ok(None),
+            mode,
+        },
+        &mut unavailable_saved,
+    )
+}
+
+pub(crate) fn revise(
+    conn: &Connection,
+    request: &UserRequest,
+    bases: &[RevisionReference],
+    patch: &AnnotationPatch,
+    counter: i64,
+    hash: &Hash<'_>,
+    mode: SettingMode,
+) -> Result<UserOutcome> {
+    revise_preparing(
+        conn,
+        bases,
+        patch,
+        WriteContext {
+            request,
+            counter,
+            hash,
+            quote: &|_| Ok(None),
+            mode,
+        },
+        &mut unavailable_saved,
+    )
+}
+
 use polylogue_model::Json;
 use polylogue_model::authorship::{Authorship, Channel};
 use polylogue_model::user::UserWrite;
 use serde_json::json;
 
 fn db() -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.pragma_update(None, "foreign_keys", true).unwrap();
-    conn.execute_batch(&crate::schema::ARCHIVE).unwrap();
-
-    conn
+    crate::authored_records::test_db::archive()
 }
 fn reference(value: &str) -> Reference {
     Reference::parse(value).unwrap()
@@ -242,13 +292,13 @@ fn annotation_checks_rubric_and_pass_before_storing() {
         None,
     );
     write_one(&conn, "rubric", rubric, 1);
-    let pass = statement(
-        AnnotationKind::Pass,
+    let rubric_run = statement(
+        AnnotationKind::RubricRun,
         None,
         json!({"rubric":"annotation:rubric@rubric","population":null,"counts":{}}),
         None,
     );
-    write_one(&conn, "pass", pass, 2);
+    write_one(&conn, "pass", rubric_run, 2);
     let mut annotation = statement(
         AnnotationKind::RubricValue,
         Some("grade"),
@@ -357,7 +407,7 @@ fn withdrawal_of_conflicted_or_already_withdrawn_root_needs_no_text_winner() {
             reason: None,
         };
         let tx = conn.transaction().unwrap();
-        crate::user_writes::apply(&tx, &r, seq).unwrap();
+        crate::user_writes::tests::apply(&tx, &r, seq).unwrap();
         let prepared = crate::authored_records::known_request(&tx, &r)
             .unwrap()
             .unwrap();
@@ -487,7 +537,7 @@ fn accepting_withdrawal_refuses_a_cycle_closed_by_an_imported_forward_link() {
             reason: None,
         };
         assert!(matches!(
-            crate::user_writes::apply(&tx, &local, 2),
+            crate::user_writes::tests::apply(&tx, &local, 2),
             Err(StoreError::Refused(Reason::WithdrawalCycle { .. }))
         ));
         // The accepting writer rolls back the request and every proposed fact.
@@ -499,7 +549,7 @@ fn accepting_withdrawal_refuses_a_cycle_closed_by_an_imported_forward_link() {
     );
     assert!(
         !conn
-            .prepare("SELECT 1 FROM client_request WHERE id='local'")
+            .prepare("SELECT 1 FROM authored.request WHERE id='local'")
             .unwrap()
             .exists([])
             .unwrap()

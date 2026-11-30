@@ -32,12 +32,43 @@ fn rows_file(paths: &crate::config::Paths, root: &Path) -> Option<PathBuf> {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Row {
     pub reference: String,
-    #[serde(default)]
     pub hits: Vec<String>,
+    /// The row's title as shown, which completion offers beside `@N`.
+    pub title: Option<String>,
+}
+
+/// Completion of `@`: each row of the last list on this terminal, its
+/// title as the description, then `@all`; nothing when no list is kept.
+pub(crate) fn candidates(
+    paths: &crate::config::Paths,
+    root: &Path,
+    prefix: &str,
+) -> Vec<(String, String)> {
+    last_listing(paths, root).map_or_else(|_| Vec::new(), |shown| offered(&shown, prefix))
+}
+
+/// The `@` candidates a kept list offers for `prefix`.
+fn offered(shown: &ShownRows, prefix: &str) -> Vec<(String, String)> {
+    let mut candidates: Vec<(String, String)> = shown
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            (
+                format!("@{}", index + 1),
+                row.title.clone().unwrap_or_else(|| row.reference.clone()),
+            )
+        })
+        .collect();
+    if !shown.rows.is_empty() {
+        candidates.push(("@all".into(), format!("every row of '{}'", shown.selection)));
+    }
+    candidates.retain(|(value, _)| value.starts_with(prefix));
+    candidates
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ShownRows {
-    pub question: String,
+    pub selection: String,
     pub shown_at: i64,
     pub rows: Vec<Row>,
 }
@@ -127,7 +158,7 @@ pub(crate) fn remember_listing(paths: &crate::config::Paths, root: &Path, shown:
         let _ = fs::create_dir_all(parent);
     }
     replace_listing(&path, shown, |path, bytes| {
-        polylogue_model::atomic_write::write_atomic(path, bytes, None)
+        polylogue_sources::atomic_write::write_atomic(path, bytes, None)
     });
 }
 /// Remembering rows is a convenience, so a failure is not reported; but a

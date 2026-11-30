@@ -1,5 +1,68 @@
 use super::*;
 
+impl StagedImport {
+    /// Bytes that can be read only once, prepared as an import's are.
+    pub(crate) fn stream(
+        archive: &Archive,
+        mut reader: impl std::io::Read,
+    ) -> polylogue_store::Result<Self> {
+        Ok(Self {
+            prepared: archive.prepare_bytes(&mut reader)?,
+            member: None,
+            container: None,
+        })
+    }
+}
+
+impl Engine {
+    /// Stores one captured import and reads it.
+    pub(crate) fn import_captured(
+        &mut self,
+        path: &Path,
+        origin: &'static OriginSpec,
+        captured: StagedImport,
+        facts: Option<FileFacts>,
+        report: &mut ImportReport,
+    ) -> Result<(), EngineError> {
+        if let Some(plan) = self.import_plan(path, origin, captured, facts, report)? {
+            self.execute_plans(vec![plan], &mut report.pass)?;
+        }
+        Ok(())
+    }
+
+    /// Stores the complete import once, then plans its reading from stored bytes.
+    pub(crate) fn import_plan(
+        &mut self,
+        path: &Path,
+        origin: &'static OriginSpec,
+        captured: StagedImport,
+        facts: Option<FileFacts>,
+        report: &mut ImportReport,
+    ) -> Result<Option<Plan>, EngineError> {
+        let size = captured.prepared.len();
+        let hash = captured.prepared.hash();
+        let batch = self.import_batch(path, origin, captured.member, facts, hash, size);
+        let input = batch.input.clone();
+        let stored = match self.writer.store_bytes(captured.prepared, batch) {
+            Ok(stored) => stored,
+            Err(error) => {
+                report
+                    .pass
+                    .errors
+                    .push(polylogue_model::Failure::new(path.display(), &error));
+                return Ok(None);
+            }
+        };
+        if stored.already_stored {
+            report.already_stored.push(path.to_path_buf());
+        } else {
+            report.imported.push(path.to_path_buf());
+            report.pass.bytes_stored += size;
+        }
+        self.stored_import_plan(path, origin, input, &stored, facts)
+    }
+}
+
 #[test]
 fn capture_keeps_original_identity_after_the_source_is_rewritten_or_deleted() {
     use polylogue_testkit::{ClaudeHome, claude_user};
@@ -10,7 +73,7 @@ fn capture_keeps_original_identity_after_the_source_is_rewritten_or_deleted() {
         std::fs::write(&path, &original).unwrap();
         let (mut engine, _lock) = engine(&w, 64);
         let captured =
-            Captured::stream(&engine.archive, std::fs::File::open(&path).unwrap()).unwrap();
+            StagedImport::stream(&engine.archive, std::fs::File::open(&path).unwrap()).unwrap();
         if delete {
             std::fs::remove_file(&path).unwrap();
         } else {
@@ -30,8 +93,8 @@ fn capture_keeps_original_identity_after_the_source_is_rewritten_or_deleted() {
             .unwrap();
         assert_eq!(stored.stored, original.len() as u64);
         assert_eq!(stored.state.parsed_to(), original.len() as u64);
-        assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.extent"), 1);
-        assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.blob"), 1);
+        assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.extent"), 1);
+        assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.blob"), 1);
     }
 }
 
@@ -45,7 +108,7 @@ fn a_registered_import_retries_after_restart_without_storing_part_blobs() {
     {
         let (mut engine, _lock) = engine(&w, 64);
         let captured =
-            Captured::stream(&engine.archive, std::fs::File::open(&path).unwrap()).unwrap();
+            StagedImport::stream(&engine.archive, std::fs::File::open(&path).unwrap()).unwrap();
         let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
         let mut report = ImportReport::default();
         // Simulate a stop after committing the source and before the parse job.
@@ -70,9 +133,9 @@ fn a_registered_import_retries_after_restart_without_storing_part_blobs() {
     assert_eq!(retry.pass.bytes_stored, 0);
     assert_eq!(retry.readable, Readable::Now);
     assert_eq!(w.texts("s1"), ["stored before parse"]);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.revision"), 1);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.extent"), 1);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.blob"), 1);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.revision"), 1);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.extent"), 1);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.blob"), 1);
 }
 
 fn commit_import_prefix(
@@ -84,7 +147,7 @@ fn commit_import_prefix(
 ) {
     let (mut engine, _lock) = engine(home, cursor);
     let origin = polylogue_sources::origin::by_name(origin).unwrap();
-    let captured = Captured::stream(&engine.archive, original.as_bytes()).unwrap();
+    let captured = StagedImport::stream(&engine.archive, original.as_bytes()).unwrap();
     let mut plan = engine
         .import_plan(path, origin, captured, None, &mut ImportReport::default())
         .unwrap()
@@ -176,7 +239,7 @@ fn a_claude_import_reopens_its_response_from_the_exact_committed_offset() {
             .unwrap(),
         original.as_bytes()
     );
-    assert_eq!(home.count("SELECT count(*) AS n FROM a.extent"), 1);
+    assert_eq!(home.count("SELECT count(*) AS n FROM inputs.extent"), 1);
 }
 
 #[test]
@@ -248,7 +311,7 @@ fn a_codex_import_retry_reads_only_after_its_committed_checkpoint() {
         original.as_bytes()
     );
     let expected = [serde_json::json!({"input": input.to_string()})];
-    for table in ["a.revision", "a.extent"] {
+    for table in ["inputs.revision", "inputs.extent"] {
         let rows = reader
             .query(&format!("SELECT input FROM {table} ORDER BY input"), &[])
             .unwrap();
@@ -299,7 +362,7 @@ fn file_of_declared_origin_without_parser_is_stored_by_import() {
     );
     drop(reader);
     assert_eq!(
-        w.count("SELECT COUNT(*) AS n FROM a.input WHERE origin = 'pi'"),
+        w.count("SELECT COUNT(*) AS n FROM inputs.input WHERE origin = 'pi'"),
         1
     );
     // Named explicitly, the same bytes are already stored.
@@ -349,7 +412,7 @@ fn dry_run_classifies_members_and_stores_nothing() {
     assert_eq!(report.refused.len(), 1);
     assert_eq!(report.refused[0].path, unknown);
     assert!(report.imported.is_empty() && report.already_stored.is_empty());
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.input"), 0);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.input"), 0);
 }
 
 #[test]
@@ -374,16 +437,15 @@ fn capture_failure_leaves_no_catalog_input() {
     }
     let w = polylogue_testkit::ClaudeHome::new();
     let (engine, _lock) = engine(&w, 64);
-    assert!(Captured::stream(&engine.archive, Failed).is_err());
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.input"), 0);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.revision"), 0);
+    assert!(StagedImport::stream(&engine.archive, Failed).is_err());
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.input"), 0);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.revision"), 0);
 }
 
 pub(crate) fn engine(
     w: &polylogue_testkit::ClaudeHome,
     chunk: u64,
 ) -> (Engine, polylogue_store::ArchiveLock) {
-    let new = !w.root.exists();
     let (archive, lock) = Archive::open_or_create(&w.root).unwrap();
     let config = Config {
         clock: polylogue_model::WallClock::fixed("2026-10-07T10:00:00Z".parse().unwrap()),
@@ -396,20 +458,13 @@ pub(crate) fn engine(
         machine: "test-machine".into(),
         host: "test".into(),
         chunk,
-        live_every: std::time::Duration::from_secs(2),
+        // An import here answers once what it started is parsed, however
+        // slow the machine: these tests assert parse outcomes, not the
+        // reply deadline (`passes::import_reply` tests that).
+        live_every: std::time::Duration::from_secs(3600),
         reads_sources: true,
     };
-    let mut engine = Engine::new(config, archive).unwrap();
-    if new {
-        // Imports and these tests' passes meet an installed index: the first
-        // pass of a loop without sources installs a new archive's empty build
-        // (docs/installing.md). Files in the home are left for the tests.
-        engine.config.reads_sources = false;
-        let pass = engine.run_pass().unwrap();
-        assert!(pass.errors.is_empty(), "{pass:?}");
-        assert!(engine.archive.index_build().is_none());
-        engine.config.reads_sources = true;
-    }
+    let engine = Engine::new(config, archive).unwrap();
     (engine, lock)
 }
 
@@ -437,16 +492,16 @@ fn line_import_keeps_a_partial_tail_without_duplicate_parts_on_retry() {
         if attempt == 1 {
             assert_eq!(report.pass.bytes_read, 0);
         }
-        assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.extent"), 1);
+        assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.extent"), 1);
         assert_eq!(
-            w.count("SELECT SUM(length) AS n FROM a.extent"),
+            w.count("SELECT SUM(length) AS n FROM inputs.extent"),
             original.len() as i64
         );
     }
 }
 
 #[test]
-fn container_members_keep_their_original_hash_and_duplicate_members_share_one_blob() {
+fn duplicate_container_members_share_one_blob_and_the_container_is_not_stored() {
     use std::io::Write;
     let w = polylogue_testkit::ClaudeHome::new();
     let path = w.dir.path().join("export.zip");
@@ -471,7 +526,6 @@ fn container_members_keep_their_original_hash_and_duplicate_members_share_one_bl
     assert_eq!(
         report.imported,
         [
-            path.clone(),
             PathBuf::from(format!("{}!/one.bin", path.display())),
             PathBuf::from(format!("{}!/conversations.json", path.display()))
         ]
@@ -492,9 +546,15 @@ fn container_members_keep_their_original_hash_and_duplicate_members_share_one_bl
             .stored,
         bytes.len() as u64
     );
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.input"), 3);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.blob"), 3);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.extent"), 3);
+    // The two equal members share one input and blob; the ZIP is recorded.
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.input"), 2);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.blob"), 2);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.extent"), 2);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.container"), 1);
+    assert_eq!(
+        w.count("SELECT COUNT(*) AS n FROM inputs.container_member"),
+        3
+    );
 }
 
 #[test]
@@ -519,9 +579,8 @@ fn import_reads_bounded_frames_and_keeps_only_a_recognition_prefix() {
         left: size,
         max_request: 0,
     };
-    let captured = Captured::stream(&engine.archive, &mut generated).unwrap();
+    let captured = StagedImport::stream(&engine.archive, &mut generated).unwrap();
     assert_eq!(captured.prepared.len(), size);
-    assert_eq!(captured.head, vec![b'x'; 64]);
     assert_eq!(generated.left, 0);
     assert!(generated.max_request <= hashed_blobs::DEFAULT_FRAME);
 }
@@ -536,7 +595,7 @@ fn restart_replays_a_registered_import_after_the_original_is_deleted() {
     {
         let (mut engine, _lock) = engine(&w, 64);
         let captured =
-            Captured::stream(&engine.archive, std::fs::File::open(&path).unwrap()).unwrap();
+            StagedImport::stream(&engine.archive, std::fs::File::open(&path).unwrap()).unwrap();
         let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
         engine
             .import_plan(&path, origin, captured, None, &mut ImportReport::default())
@@ -548,8 +607,8 @@ fn restart_replays_a_registered_import_after_the_original_is_deleted() {
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(w.texts("s1"), ["stored, source gone"]);
     assert_eq!(w.count(SHOWN_FROM_COPY), 1);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.extent"), 1);
-    assert_eq!(w.count("SELECT COUNT(*) AS n FROM a.blob"), 1);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.extent"), 1);
+    assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.blob"), 1);
 }
 
 /// Messages whose shown reading is an imported copy of a tool's file.
@@ -569,7 +628,7 @@ fn replayed_import_keeps_the_captured_winner() {
         let (mut engine, _lock) = engine(&w, 64);
         engine.run_pass().unwrap();
         let captured =
-            Captured::stream(&engine.archive, std::fs::File::open(&path).unwrap()).unwrap();
+            StagedImport::stream(&engine.archive, std::fs::File::open(&path).unwrap()).unwrap();
         let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
         engine
             .import_plan(&path, origin, captured, None, &mut ImportReport::default())
@@ -595,7 +654,7 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
     let inputs = [
         (
             "first.jsonl",
-            claude_user("shared", "session", "first reading"),
+            claude_user("shared", "session", "first parse"),
         ),
         (
             "second.jsonl",
@@ -607,7 +666,7 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
         inputs
             .iter()
             .map(|(path, text)| {
-                let captured = Captured::stream(&engine.archive, text.as_bytes()).unwrap();
+                let captured = StagedImport::stream(&engine.archive, text.as_bytes()).unwrap();
                 (PathBuf::from(path), origin, None, captured)
             })
             .collect::<Vec<_>>()
@@ -633,7 +692,10 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
         receiver.store_import_group(items, &mut report).unwrap();
         assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
         assert_eq!(batched.texts("session"), expected);
-        assert_eq!(batched.count("SELECT COUNT(*) AS n FROM a.revision"), 2);
+        assert_eq!(
+            batched.count("SELECT COUNT(*) AS n FROM inputs.revision"),
+            2
+        );
         assert_eq!(report.pass.bytes_stored == 0, repeat);
     }
 }
@@ -689,7 +751,7 @@ fn repeated_explicit_import_keeps_a_failed_chain_until_its_parser_version_change
         home.count("SELECT count(*) AS n FROM parse_state WHERE state='failed'"),
         1
     );
-    polylogue_store::fixture::older_reading(&engine.archive, "claude-code").unwrap();
+    polylogue_store::fixture::older_parse(&engine.archive, "claude-code").unwrap();
     let retried = engine
         .import_with_options(std::slice::from_ref(&path), &options)
         .unwrap();
@@ -700,7 +762,7 @@ fn repeated_explicit_import_keeps_a_failed_chain_until_its_parser_version_change
         home.count("SELECT count(*) AS n FROM parse_state WHERE state='parsed'"),
         1
     );
-    assert_eq!(home.count("SELECT count(*) AS n FROM a.revision"), 1);
+    assert_eq!(home.count("SELECT count(*) AS n FROM inputs.revision"), 1);
     drop(engine);
     drop(lock);
 }

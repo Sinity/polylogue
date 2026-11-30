@@ -143,7 +143,7 @@ fn fields_resolve_through_the_session_and_relations() {
         inner,
         Filter::Field(FieldTest {
             field: FieldId::SessionsRepo,
-            test: Test::Special(Special::One { ref text, .. }),
+            test: Test::Special(SpecialCondition::One { ref text, .. }),
             ..
         }) if text == "Morrow"
     ));
@@ -202,7 +202,7 @@ fn values_outside_the_field_are_refused() {
         catalog: &crate::catalog::catalog(&[]),
         expanding: &[],
         fields: &[],
-        kept: &Default::default(),
+        saved_results: &Default::default(),
         typing: None,
     };
     // The declared spelling is what the column holds, however it was written.
@@ -304,7 +304,7 @@ fn declared_annotation_request_field_precedes_request_object_refusal() {
         catalog: &crate::catalog::catalog(&[]),
         expanding: &[],
         fields: &[],
-        kept: &Default::default(),
+        saved_results: &Default::default(),
         typing: None,
     };
     assert_eq!(

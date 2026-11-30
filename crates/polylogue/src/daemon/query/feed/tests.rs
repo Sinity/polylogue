@@ -13,12 +13,13 @@ fn lines(mut file: File) -> Vec<Value> {
         .collect()
 }
 
-fn fixture_counters(fixture: &Fixture, index: i64, archive: i64) {
+/// Sets the index's and authored.db's commit numbers.
+fn fixture_counters(fixture: &Fixture, index: i64, authored: i64) {
     for (path, counter) in [
-        (fixture.archive.index_db(), index),
-        (fixture.archive.archive_db(), archive),
+        (fixture.archive.paths.index_db(), index),
+        (fixture.archive.paths.authored_db(), authored),
     ] {
-        rusqlite::Connection::open(path).unwrap().execute("INSERT INTO meta VALUES ('write_counter',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[counter.to_string()]).unwrap();
+        rusqlite::Connection::open(path).unwrap().execute("INSERT INTO meta VALUES ('commit_number',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[counter.to_string()]).unwrap();
     }
 }
 
@@ -44,7 +45,7 @@ fn replacement_delivers_every_reference_and_policy_before_its_only_new_checkpoin
         .note("note", None, Some("synthetic note"), "session:test:000")
         .unwrap();
     fixture_counters(&fixture, 1, 3);
-    let result = batch(&fixture, Some("old-generation:8:9"));
+    let result = batch(&fixture, Some("old-generation:8:9:9:9"));
     assert_eq!(result[0]["type"], "begin");
     assert_eq!(result[0]["index_instance_changed"], true);
     assert_eq!(result[0]["replacement"], true);
@@ -56,16 +57,15 @@ fn replacement_delivers_every_reference_and_policy_before_its_only_new_checkpoin
         .unwrap()
         .reader()
         .unwrap()
-        .change_position()
-        .unwrap()
-        .to_string();
-    assert!(target.ends_with(":1:3"), "{target}");
-    assert_eq!(result.last().unwrap()["position"], target);
+        .read_position()
+        .unwrap();
+    assert_eq!((target.index, target.authored), (1, 3), "{target}");
+    assert_eq!(result.last().unwrap()["position"], target.to_string());
     let events = &result[1..result.len() - 1];
     assert!(
         events
             .iter()
-            .all(|line| line["position"] == "old-generation:8:9")
+            .all(|line| line["position"] == "old-generation:8:9:9:9")
     );
     assert_eq!(
         events
@@ -109,12 +109,7 @@ fn delta_uses_both_counters_keeps_peers_and_repeats_a_completed_checkpoint_idemp
     use polylogue_store::fixture::writer::{WriterArchive, sid};
     let mut fixture = WriterArchive::new();
     let reads = polylogue_store::ReadPool::open(&fixture.archive).unwrap();
-    let initial = reads
-        .reader()
-        .unwrap()
-        .change_position()
-        .unwrap()
-        .to_string();
+    let initial = reads.reader().unwrap().read_position().unwrap().to_string();
     fixture.write_output(
         "group",
         "claude-code",
@@ -144,7 +139,7 @@ fn delta_uses_both_counters_keeps_peers_and_repeats_a_completed_checkpoint_idemp
         .as_str()
         .unwrap()
         .to_owned();
-    assert_eq!(completed, reader.change_position().unwrap().to_string());
+    assert_eq!(completed, reader.read_position().unwrap().to_string());
     drop(reader);
     let reader = reads.reader().unwrap();
     let repeated =
@@ -152,13 +147,12 @@ fn delta_uses_both_counters_keeps_peers_and_repeats_a_completed_checkpoint_idemp
     assert_eq!(repeated.len(), 2);
     assert_eq!(repeated[1]["count"], 0);
     assert_eq!(repeated[1]["position"], completed);
-    let target = reader.change_position().unwrap();
-    let future = format!(
-        "{}:{}:{}",
-        target.index_instance,
-        target.index + 1,
-        target.archive
-    );
+    let target = reader.read_position().unwrap();
+    let future = polylogue_model::ReadPosition {
+        index: target.index + 1,
+        ..target.clone()
+    }
+    .to_string();
     assert_eq!(
         prepare(&reader, Some(&future), 0, tempfile::tempfile().unwrap())
             .unwrap_err()
@@ -187,13 +181,13 @@ fn archive_counter_peers_arrive_in_local_order_without_cross_component_clock_cla
         .unwrap()
         .to_owned();
     // A synthetic archive transaction with two annotations sharing one counter.
-    let mut db = rusqlite::Connection::open(fixture.archive.archive_db()).unwrap();
+    let mut db = rusqlite::Connection::open(fixture.archive.paths.authored_db()).unwrap();
     let tx = db.transaction().unwrap();
     for id in ["a", "b"] {
-        tx.execute("INSERT INTO annotation(id,root,kind,value,author,via,machine,created_at,commit_seq) VALUES (?1,?1,'note',json_quote('synthetic'),'operator','cli','test',0,1)",[id]).unwrap();
+        tx.execute("INSERT INTO annotation(id,root,kind,value,author,via,machine,created_at,commit_number) VALUES (?1,?1,'note',json_quote('synthetic'),'operator','cli','test',0,1)",[id]).unwrap();
     }
     tx.execute(
-        "INSERT INTO meta VALUES ('write_counter','1') ON CONFLICT(key) DO UPDATE SET value='1'",
+        "INSERT INTO meta VALUES ('commit_number','1') ON CONFLICT(key) DO UPDATE SET value='1'",
         [],
     )
     .unwrap();

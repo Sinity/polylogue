@@ -46,7 +46,7 @@ fn definition(name: &str, text: &str, plan: &polylogue_query::plan::Plan) -> New
         value: Some(
             serde_json::to_value(SavedQuery {
                 text: text.into(),
-                hash: BlobHash(plan.question_id().0),
+                hash: BlobHash(plan.query_id().0),
                 denominator: None,
             })
             .unwrap(),
@@ -77,7 +77,7 @@ fn saved_acceptance_keeps_objects_and_dependencies() {
     archive
         .writer
         .archive()
-        .user(crate::writer::UserSubmission {
+        .user(crate::writer::CheckedRequest {
             request: batch.clone(),
             scope: None,
             preparation: Some(context()),
@@ -89,7 +89,7 @@ fn saved_acceptance_keeps_objects_and_dependencies() {
         let kept = reads
             .reader()
             .unwrap()
-            .query_object(&expected.question_id().to_string())
+            .query_object(&expected.query_id().to_string())
             .unwrap()
             .unwrap();
         assert_eq!(kept, expected.query_object().unwrap());
@@ -102,7 +102,6 @@ fn saved_acceptance_keeps_objects_and_dependencies() {
             "query:beta",
             &bindings(),
             None,
-            None,
         )
         .unwrap()
         .query_object()
@@ -111,7 +110,7 @@ fn saved_acceptance_keeps_objects_and_dependencies() {
     archive
         .writer
         .archive()
-        .user(crate::writer::UserSubmission {
+        .user(crate::writer::CheckedRequest {
             request: save("changed-alpha", "alpha", "messages"),
             scope: None,
             preparation: Some(context()),
@@ -124,7 +123,6 @@ fn saved_acceptance_keeps_objects_and_dependencies() {
         reader.conn().unwrap(),
         "query:beta",
         &bindings(),
-        None,
         None,
     )
     .unwrap();
@@ -145,7 +143,7 @@ fn invalid_saved_batch_acks_no_objects_and_sends_no_assertions() {
         archive
             .writer
             .archive()
-            .user(crate::writer::UserSubmission {
+            .user(crate::writer::CheckedRequest {
                 request: request(
                     "invalid-batch",
                     UserWrite::Assert {
@@ -163,7 +161,7 @@ fn invalid_saved_batch_acks_no_objects_and_sends_no_assertions() {
     assert!(reader.user_request("invalid-batch").unwrap().is_none());
     assert!(
         reader
-            .query_object(&alpha.question_id().to_string())
+            .query_object(&alpha.query_id().to_string())
             .unwrap()
             .is_none()
     );
@@ -186,7 +184,7 @@ fn missing_preparation_context_refuses_new_writes_only() {
     archive
         .writer
         .archive()
-        .user(crate::writer::UserSubmission {
+        .user(crate::writer::CheckedRequest {
             request: original.clone(),
             scope: None,
             preparation: Some(context()),
@@ -218,7 +216,7 @@ fn saved_figure_keeps_its_denominator_as_a_separate_question() {
         archive
             .writer
             .archive()
-            .user(crate::writer::UserSubmission {
+            .user(crate::writer::CheckedRequest {
                 request: missing,
                 scope: None,
                 preparation: Some(context()),
@@ -231,7 +229,7 @@ fn saved_figure_keeps_its_denominator_as_a_separate_question() {
     archive
         .writer
         .archive()
-        .user(crate::writer::UserSubmission {
+        .user(crate::writer::CheckedRequest {
             request: request(
                 "figure",
                 UserWrite::Save(Box::new(polylogue_model::user::Save {
@@ -259,15 +257,15 @@ fn saved_figure_keeps_its_denominator_as_a_separate_question() {
         .unwrap()
         .unwrap();
     let value: SavedQuery = serde_json::from_value(annotation.fact.value.unwrap()).unwrap();
-    assert_eq!(value.hash, BlobHash(figure.question_id().0));
+    assert_eq!(value.hash, BlobHash(figure.query_id().0));
     assert_eq!(
         value.denominator,
-        Some(format!("query:{}", population.question_id()))
+        Some(format!("query:{}", population.query_id()))
     );
     for expected in [figure, population] {
         assert!(
             reader
-                .query_object(&expected.question_id().to_string())
+                .query_object(&expected.query_id().to_string())
                 .unwrap()
                 .is_some()
         );
@@ -287,7 +285,7 @@ fn kept_names_follow_run_time_and_exact_opaque_ids_stay_addressable() {
         archive
             .writer
             .archive()
-            .user(crate::writer::UserSubmission {
+            .user(crate::writer::CheckedRequest {
                 request,
                 scope: None,
                 preparation: Some(context()),
@@ -304,7 +302,6 @@ fn kept_names_follow_run_time_and_exact_opaque_ids_stay_addressable() {
             text,
             &bindings(),
             None,
-            None,
         )
         .unwrap()
     };
@@ -312,14 +309,14 @@ fn kept_names_follow_run_time_and_exact_opaque_ids_stay_addressable() {
     assert_eq!(
         newest
             .bindings()
-            .kept_names
+            .saved_result_names
             .get("other")
             .map(String::as_str),
         Some("example")
     );
     // An exact ID wins over a colliding name, even when that name has newer runs.
     let exact = prepare("result:example");
-    assert!(!exact.bindings().kept_names.contains_key("example"));
+    assert!(!exact.bindings().saved_result_names.contains_key("example"));
     drop(reader);
     // Use a separate name to exercise newest ordering without that collision.
     for (id, at) in [("z-first", 100), ("a-last", 200)] {
@@ -328,7 +325,7 @@ fn kept_names_follow_run_time_and_exact_opaque_ids_stay_addressable() {
         archive
             .writer
             .archive()
-            .user(crate::writer::UserSubmission {
+            .user(crate::writer::CheckedRequest {
                 request,
                 scope: None,
                 preparation: Some(context()),
@@ -343,13 +340,12 @@ fn kept_names_follow_run_time_and_exact_opaque_ids_stay_addressable() {
         "result:chronological",
         &bindings(),
         None,
-        None,
     )
     .unwrap();
     assert_eq!(
         newest
             .bindings()
-            .kept_names
+            .saved_result_names
             .get("chronological")
             .map(String::as_str),
         Some("a-last")

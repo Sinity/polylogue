@@ -65,9 +65,9 @@ fn chosen_hit_batches_preserve_source_text_and_ignore_unselected_corruption() {
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let scopes = [
-        Within::Message(message),
-        Within::Message(message),
-        Within::Session(session),
+        HitScope::Message(message),
+        HitScope::Message(message),
+        HitScope::Session(session),
     ];
     let terms = [polylogue_query::search::SnippetTerms::Word {
         text: "needleprivate".into(),
@@ -102,7 +102,7 @@ fn chosen_hit_batches_preserve_source_text_and_ignore_unselected_corruption() {
             |r| r.get(0),
         )
         .unwrap();
-    crate::text_rows::replace_text(&write, header_text, "ordinary header");
+    crate::text_rows::tests::replace_text(&write, header_text, "ordinary header");
     let fresh = pool.reader().unwrap();
     let changed = fresh.snippets(&queries, &scopes).unwrap();
     assert_eq!(changed, snippets);
@@ -172,7 +172,10 @@ fn credential_shaped_hits_keep_their_text_even_after_an_open_key_header() {
         terms: &terms,
     }];
     let snippets = reader
-        .snippets(&queries, &[Within::Message(first), Within::Message(after)])
+        .snippets(
+            &queries,
+            &[HitScope::Message(first), HitScope::Message(after)],
+        )
         .unwrap();
     let first = snippets[0].as_ref().unwrap();
     assert_eq!(first.text, "wombat token AKIAIOSFODNN7EXAMPLE here");

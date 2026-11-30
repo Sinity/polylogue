@@ -1,10 +1,10 @@
 //! The one mapping between the model's [`Session`] and its `session` row,
-//! both ways. The derive step writes a session's merged facts through it,
+//! both ways. The session summary writes a session's merged facts through it,
 //! and reads and exports read them back through it, so a `Session` field
 //! is stored and read in one place.
 
 use crate::Result;
-use crate::encoding::Columns;
+use crate::row::Columns;
 use polylogue_model::{Session, SessionId, SessionKind, Title, TitleSource};
 use rusqlite::{Connection, Row, params};
 
@@ -45,11 +45,21 @@ pub(crate) fn write(conn: &Connection, pk: i64, s: &Session) -> Result<()> {
 /// The session `id` from a row selecting [`COLUMNS`].
 pub(crate) fn read(id: SessionId, r: &Row<'_>) -> rusqlite::Result<Session> {
     let mut s = Session::new(id, r.name::<SessionKind>(0)?);
-    let title: Option<String> = r.get(1)?;
-    let source = r.optional_name::<TitleSource>(2)?;
-    if let (Some(text), Some(source)) = (title, source) {
-        s.title = Some(Title { text, source });
-    }
+    // A title and its source are one fact: the row has both or neither.
+    s.title = match (
+        r.get::<_, Option<String>>(1)?,
+        r.optional_name::<TitleSource>(2)?,
+    ) {
+        (Some(text), Some(source)) => Some(Title { text, source }),
+        (None, None) => None,
+        _ => {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                1,
+                rusqlite::types::Type::Text,
+                "a session title without its source, or a source without a title".into(),
+            ));
+        }
+    };
     s.cwd = r
         .get::<_, Option<String>>(3)?
         .map(|c| serde_json::from_str(&c).map_err(|e| unreadable_json(3, e)))

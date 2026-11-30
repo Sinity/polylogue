@@ -1,0 +1,223 @@
+use super::*;
+
+/// Samples every `every` seconds through `seconds`, with `done(at)` work
+/// done by each and `pending(at)` left, ending at `start + seconds`.
+fn sampled(
+    start: Instant,
+    seconds: u64,
+    every: u64,
+    done: impl Fn(u64) -> f64,
+    pending: impl Fn(u64) -> f64,
+) -> Samples {
+    let mut samples = Samples::default();
+    for at in (0..=seconds).step_by(every as usize) {
+        samples.record(
+            start + Duration::from_secs(at),
+            vec![Measured {
+                kind: WorkKind::SessionDetails,
+                done: done(at),
+                pending: pending(at),
+                estimated: false,
+                at_least: false,
+                counted: None,
+                read_bytes: 0,
+            }],
+        );
+    }
+    samples
+}
+
+fn only(left: &TimeLeft) -> &KindLeft {
+    let [kind] = left.kinds.as_slice() else {
+        panic!("one kind expected: {left:?}");
+    };
+    kind
+}
+
+/// A steady 10 sessions a second with 6,000 left: ten minutes, one figure.
+#[test]
+fn a_known_rate_gives_the_expected_range() {
+    let start = Instant::now();
+    let samples = sampled(
+        start,
+        300,
+        10,
+        |at| at as f64 * 10.,
+        |at| 9_000. - at as f64 * 10.,
+    );
+    let left = samples.time_left(start + Duration::from_secs(300));
+    let kind = only(&left);
+    assert_eq!(kind.per_second, Some(10.));
+    assert_eq!(kind.left_seconds, Some([600, 600]));
+    assert_eq!(left.left_seconds, Some([600, 600]));
+    assert_eq!(
+        kind.words,
+        "about 10 min left for titles, counts and transcript lines (6,000 sessions, 10/s)"
+    );
+    assert_eq!(left.words, "about 10 min left in all");
+}
+
+/// The rate halving in the last third of the window widens the range: the
+/// soonest at the faster parts' rate, the latest at the halved one.
+#[test]
+fn a_rate_that_halves_widens_the_range() {
+    let start = Instant::now();
+    let done = |at: u64| {
+        let at = at as f64;
+        if at <= 200. {
+            at * 10.
+        } else {
+            2_000. + (at - 200.) * 5.
+        }
+    };
+    let samples = sampled(start, 300, 10, done, |at| 6_000. - done(at) + 2_500.);
+    let left = samples.time_left(start + Duration::from_secs(300));
+    let kind = only(&left);
+    let [soonest, latest] = kind.left_seconds.expect("a range");
+    // 6,000 left: 600 s at 10 a second, 1,200 s at 5.
+    assert_eq!((soonest, latest), (600, 1_200));
+    assert!(
+        kind.words
+            .starts_with("about 10 to 20 min left for titles, counts and transcript lines"),
+        "{}",
+        kind.words
+    );
+}
+
+/// Under a minute of samples, or too few, gives words and no number.
+#[test]
+fn no_history_gives_no_number() {
+    let start = Instant::now();
+    let samples = sampled(start, 50, 10, |at| at as f64, |_| 100.);
+    let left = samples.time_left(start + Duration::from_secs(50));
+    assert_eq!(only(&left).left_seconds, None);
+    assert_eq!(
+        only(&left).words,
+        "not enough yet to say how long titles, counts and transcript lines will take (100 sessions)"
+    );
+    assert_eq!(left.left_seconds, None);
+    assert_eq!(left.words, "not enough yet to say how long in all");
+    let one = sampled(start, 0, 10, |_| 0., |_| 100.);
+    assert_eq!(
+        one.time_left(start + Duration::from_secs(400)).left_seconds,
+        None
+    );
+}
+
+/// A kind with nothing pending is not shown, and nothing pending at all
+/// says so.
+#[test]
+fn a_finished_kind_shows_nothing() {
+    let start = Instant::now();
+    let samples = sampled(
+        start,
+        300,
+        10,
+        |at| at as f64,
+        |at| if at < 300 { 10. } else { 0. },
+    );
+    let left = samples.time_left(start + Duration::from_secs(300));
+    assert!(left.kinds.is_empty(), "{left:?}");
+    assert_eq!(left.left_seconds, None);
+    assert_eq!(left.words, "nothing left to do");
+}
+
+/// No work over the last part of the window says how long nothing moved.
+#[test]
+fn no_progress_says_so_instead_of_a_number() {
+    let start = Instant::now();
+    let samples = sampled(start, 120, 10, |at| at.min(20) as f64, |_| 50.);
+    let left = samples.time_left(start + Duration::from_secs(400));
+    let kind = only(&left);
+    assert_eq!(kind.left_seconds, None);
+    assert!(kind.words.starts_with("no progress on "), "{}", kind.words);
+}
+
+/// The kinds run at once: the whole is the longest, bound by bound, and a
+/// kind without a number leaves the whole without one.
+#[test]
+fn the_whole_is_the_longest_kind() {
+    let kind = |kind, left: Option<[u64; 2]>| KindLeft {
+        kind,
+        pending: 1,
+        unit: "rows".into(),
+        estimated: false,
+        at_least: false,
+        per_second: None,
+        rate_seconds: None,
+        left_seconds: left,
+        words: String::new(),
+    };
+    let both = TimeLeft::of(vec![
+        kind(WorkKind::Parsing, Some([600, 900])),
+        kind(WorkKind::Search, Some([720, 800])),
+    ]);
+    assert_eq!(both.left_seconds, Some([720, 900]));
+    assert_eq!(both.words, "about 12 to 15 min left in all");
+    let unknown = TimeLeft::of(vec![
+        kind(WorkKind::Parsing, Some([600, 900])),
+        kind(WorkKind::Search, None),
+    ]);
+    assert_eq!(unknown.left_seconds, None);
+}
+
+/// Files not read yet are counted in messages from the run's own messages
+/// per byte read, and marked as an estimate.
+#[test]
+fn unread_files_are_estimated_in_messages() {
+    use polylogue_store::read::{FileCount, FileCounts, FileState};
+    let counts = |read_bytes, pending_bytes| FileCounts {
+        counts: vec![
+            FileCount {
+                origin: "codex".into(),
+                state: FileState::Read,
+                count: 10,
+                bytes: read_bytes,
+            },
+            FileCount {
+                origin: "codex".into(),
+                state: FileState::NotRead,
+                count: 5,
+                bytes: pending_bytes,
+            },
+        ],
+        from_previous_run: false,
+    };
+    let start = Instant::now();
+    let mut samples = Samples::default();
+    // Before any byte is read in this run, the archive's ratio: 100 messages
+    // over 1,000 bytes read.
+    let first = measure(
+        Some(&counts(1_000, 4_000)),
+        Some(100),
+        0,
+        None,
+        None,
+        &[],
+        Some(&samples),
+    );
+    assert_eq!(first[0].pending, 400.);
+    assert!(first[0].estimated);
+    samples.record(start, first);
+    // This run then writes 300 messages for 1,000 more bytes read: 0.3 a byte.
+    let next = measure(
+        Some(&counts(2_000, 3_000)),
+        Some(100),
+        300,
+        None,
+        None,
+        &[],
+        Some(&samples),
+    );
+    assert!((next[0].pending - 900.).abs() < 1e-9, "{}", next[0].pending);
+    // With nothing read anywhere, no count and no time.
+    let none = measure(Some(&counts(0, 3_000)), None, 0, None, None, &[], None);
+    assert!(none[0].pending.is_nan());
+    let mut unknown = Samples::default();
+    unknown.record(start, none);
+    let left = unknown.time_left(start);
+    assert!(
+        only(&left).words.contains("not enough parsed yet"),
+        "{left:?}"
+    );
+}

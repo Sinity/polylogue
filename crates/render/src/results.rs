@@ -1,40 +1,33 @@
-//! A query's answer in every format: rows as a table, groups and summaries
-//! the same way, each text hit with its snippet (matches in bold on a
-//! terminal, `«…»` in Markdown, `<mark>` in HTML), then the count, what the
-//! next page needs, notes, and the `--why` breakdown of an empty result.
-//! JSON is the answer as the daemon gave it.
+//! A query's answer as a terminal table or an HTML table: rows, groups and
+//! summaries alike, each text hit with its snippet (matches in bold on a
+//! terminal, `<mark>` in HTML), then the count, what the next page needs,
+//! notes, and the `--why` breakdown of an empty result.
 
 use crate::{Format, html::escape};
 use serde_json::Value;
 use std::io::{self, Write};
 
-pub fn render(data: &Value, format: Format, out: &mut dyn Write) -> io::Result<()> {
-    render_with_links(data, format, out, None, false)
-}
-
 /// The numbered terminal table. The caller decides `color` (a terminal and
 /// no `NO_COLOR`); with it, snippet matches are wrapped in bold ANSI.
 pub fn terminal_with_color(data: &Value, color: bool, out: &mut dyn Write) -> io::Result<()> {
-    render_with_links(data, Format::Terminal, out, None, color)
+    render_table(data, Format::Terminal, out, None, color)
 }
 
 type LinkTarget<'a> = dyn Fn(&Value, &Value) -> Option<String> + 'a;
 
 /// HTML links are chosen per column descriptor and cell, then escaped here.
 pub fn linked_html(data: &Value, out: &mut dyn Write, target: &LinkTarget<'_>) -> io::Result<()> {
-    render_with_links(data, Format::Html, out, Some(target), false)
+    render_table(data, Format::Html, out, Some(target), false)
 }
 
-fn render_with_links(
+/// `format` is `Terminal` or `Html`; `target` is given with `Html`.
+fn render_table(
     data: &Value,
     format: Format,
     out: &mut dyn Write,
     target: Option<&LinkTarget<'_>>,
     color: bool,
 ) -> io::Result<()> {
-    if matches!(format, Format::Json | Format::Jsonl) {
-        return writeln!(out, "{}", crate::terminal::json(data, false));
-    }
     let described: Vec<(String, bool)> = data["columns"]
         .as_array()
         .into_iter()
@@ -67,10 +60,9 @@ fn render_with_links(
                 .collect()
         })
         .collect();
-    match format {
-        Format::Html => html(data, &columns, &cells, &rows, out, target)?,
-        Format::Markdown => markdown(&columns, &cells, &rows, out)?,
-        _ => terminal(&columns, &cells, &rows, out, color)?,
+    match target {
+        Some(target) => html(data, &columns, &cells, &rows, out, target)?,
+        None => terminal(&columns, &cells, &rows, out, color)?,
     }
     footer(data, format, out)
 }
@@ -217,42 +209,13 @@ fn attached(row: &Value, out: &mut dyn Write, indent: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn markdown(
-    columns: &[String],
-    cells: &[Vec<String>],
-    rows: &[&Value],
-    out: &mut dyn Write,
-) -> io::Result<()> {
-    if cells.is_empty() {
-        return Ok(());
-    }
-    let esc = crate::encode::markdown_cell;
-    let with_snippet = has_snippets(rows);
-    let mut head: Vec<String> = columns.iter().map(|c| esc(c)).collect();
-    if with_snippet {
-        head.push("snippet".into());
-    }
-    writeln!(out, "| {} |", head.join(" | "))?;
-    writeln!(out, "|{}|", vec!["---"; head.len()].join("|"))?;
-    for (r, row) in cells.iter().zip(rows) {
-        let mut vals: Vec<String> = r.iter().map(|v| esc(v)).collect();
-        if with_snippet {
-            vals.push(esc(
-                &marked(&row["snippet"], "«", "»", str::to_owned).unwrap_or_default()
-            ));
-        }
-        writeln!(out, "| {} |", vals.join(" | "))?;
-    }
-    Ok(())
-}
-
 fn html(
     data: &Value,
     columns: &[String],
     cells: &[Vec<String>],
     rows: &[&Value],
     out: &mut dyn Write,
-    target: Option<&LinkTarget<'_>>,
+    target: &LinkTarget<'_>,
 ) -> io::Result<()> {
     let descriptors: Vec<_> = data["columns"]
         .as_array()
@@ -260,11 +223,7 @@ fn html(
         .flatten()
         .filter(|column| column["name"].is_string())
         .collect();
-    if target.is_some() {
-        writeln!(out, "<table class=\"results\">")?;
-    } else {
-        writeln!(out, "<table>")?;
-    }
+    writeln!(out, "<table class=\"results\">")?;
     let with_snippet = has_snippets(rows);
     write!(out, "<thead><tr>")?;
     for c in columns {
@@ -275,18 +234,11 @@ fn html(
     }
     writeln!(out, "</tr></thead><tbody>")?;
     for (r, row) in cells.iter().zip(rows) {
-        if target.is_some() {
-            write!(out, "<tr class=\"hit\" tabindex=\"-1\">")?;
-        } else {
-            write!(out, "<tr>")?;
-        }
+        write!(out, "<tr class=\"hit\" tabindex=\"-1\">")?;
         for (i, v) in r.iter().enumerate() {
             let column = descriptors[i];
             let value = &row[columns[i].as_str()];
-            match target
-                .and_then(|target| target(column, value))
-                .filter(|href| crate::html::safe_url(href))
-            {
+            match target(column, value).filter(|href| crate::html::safe_url(href)) {
                 Some(href) => write!(
                     out,
                     "<td><a href=\"{}\">{}</a></td>",

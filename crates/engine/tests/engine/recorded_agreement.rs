@@ -1,7 +1,4 @@
-use polylogue_store::archive::{
-    open_read,
-    writer::agreement::{Agreement, recorded},
-};
+use polylogue_store::archive::writer::agreement::{Agreement, recorded};
 use polylogue_testkit::{ClaudeHome, claude_user};
 use std::{collections::BTreeMap, fs};
 
@@ -37,10 +34,13 @@ fn file_rewrites_record_the_longest_shared_prefix() {
             reader.known_watched_input_at("test-machine", path.as_os_str().as_encoded_bytes())
         })
         .expect("the engine stored the watched file");
-    let conn = open_read(&engine.archive.archive_db()).unwrap();
-    // The typed agreement reader expects the archive table under its source view name.
-    conn.execute_batch("CREATE TEMP VIEW source_chain AS SELECT * FROM main.chain")
-        .unwrap();
+    // The typed agreement reader names the inputs database as `inputs`.
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute(
+        "ATTACH DATABASE ?1 AS inputs",
+        [engine.archive.paths().inputs_db().to_str().unwrap()],
+    )
+    .unwrap();
     let agreements = recorded(&conn, &input.input_id).unwrap();
     let no_agreement = Agreement {
         begins_like: None,
@@ -57,15 +57,9 @@ fn file_rewrites_record_the_longest_shared_prefix() {
                     agrees_to: 100_000,
                 },
             ),
-            // Version 3 repeats all of version 1, the earlier version it
-            // begins like for longest.
-            (
-                3,
-                Agreement {
-                    begins_like: Some(1),
-                    agrees_to: 204_800,
-                },
-            ),
+            // Version 3 is exactly version 1: it continues chain 1 with a
+            // revision and starts no chain. Chains are numbered by the
+            // revision that starts them.
             (4, no_agreement),
         ]),
         "stored agreement for the four file versions"

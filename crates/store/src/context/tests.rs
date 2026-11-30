@@ -21,7 +21,7 @@ fn pending_notices_are_selected_by_directory_scope_and_acknowledgement() {
                     text: format!("{id} {}", "body".repeat(10000)),
                     refs: vec![],
                     left_out: vec![],
-                    prepared_position: None,
+                    read_position: None,
                 }),
             ))
             .unwrap();
@@ -179,7 +179,7 @@ fn delivery_sender_and_event_refuse_unknown_values() {
                 text: "hello".into(),
                 refs: vec![],
                 left_out: vec![],
-                prepared_position: None,
+                read_position: None,
             }),
         ))
         .unwrap();
@@ -191,17 +191,23 @@ fn delivery_sender_and_event_refuse_unknown_values() {
         .unwrap();
     assert_eq!(row[0].sender, polylogue_model::DeliverySender::Send);
     assert_eq!(row[0].event, polylogue_model::DeliveryEvent::Message);
-    let register = rusqlite::Connection::open(archive.archive.root.join("archive.db")).unwrap();
+    let register = rusqlite::Connection::open_in_memory().unwrap();
+    crate::source::attach_writable(
+        &register,
+        &archive.archive.paths,
+        crate::source::ArchiveSchema::Authored,
+    )
+    .unwrap();
     for (column, value) in [("sender", "pager"), ("event", "takeover")] {
         register
             .execute(
-                "UPDATE delivery SET sender='send', event='message' WHERE id='to-session'",
+                "UPDATE authored.delivery SET sender='send', event='message' WHERE id='to-session'",
                 [],
             )
             .unwrap();
         register
             .execute(
-                &format!("UPDATE delivery SET {column}=?1 WHERE id='to-session'"),
+                &format!("UPDATE authored.delivery SET {column}=?1 WHERE id='to-session'"),
                 [value],
             )
             .unwrap();
@@ -223,7 +229,7 @@ fn delivery_sender_and_event_refuse_unknown_values() {
 #[test]
 fn a_delivery_keeps_the_read_position_it_was_prepared_at() {
     let archive = WriterArchive::new();
-    let deliver = |id: &str, prepared_position| {
+    let deliver = |id: &str, read_position| {
         archive
             .writer
             .archive()
@@ -238,12 +244,19 @@ fn a_delivery_keeps_the_read_position_it_was_prepared_at() {
                     text: "brief".into(),
                     refs: vec![],
                     left_out: vec![],
-                    prepared_position,
+                    read_position,
                 }),
             ))
             .unwrap();
     };
-    deliver("prepared", Some(5));
+    let prepared = polylogue_model::ReadPosition {
+        index_instance: "synthetic".into(),
+        index: 2,
+        inputs: 3,
+        authored: 5,
+        queries: 1,
+    };
+    deliver("prepared", Some(prepared.clone()));
     deliver("unrecorded", None);
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let reader = pool.reader().unwrap();
@@ -252,11 +265,12 @@ fn a_delivery_keeps_the_read_position_it_was_prepared_at() {
         rows.iter()
             .find(|row| row.id == id)
             .unwrap()
-            .prepared_position
+            .read_position
+            .clone()
     };
     assert_eq!(
         (position("prepared"), position("unrecorded")),
-        (Some(5), None)
+        (Some(prepared.clone()), None)
     );
     let conn = reader.conn().unwrap();
     let stored = crate::authored_records::stored_request(conn, "prepared")
@@ -265,12 +279,9 @@ fn a_delivery_keeps_the_read_position_it_was_prepared_at() {
     let UserWrite::Deliver(delivery) = &stored.request.write else {
         panic!("a delivery")
     };
-    assert_eq!(delivery.prepared_position, Some(5));
+    assert_eq!(delivery.read_position.as_ref(), Some(&prepared));
     assert_eq!(
-        stored.effect.deliveries[0]
-            .delivery
-            .prepared
-            .prepared_position,
-        Some(5)
+        stored.effect.deliveries[0].delivery.prepared.read_position,
+        Some(prepared)
     );
 }

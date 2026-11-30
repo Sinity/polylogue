@@ -6,20 +6,26 @@ root_markers = ["Cargo.toml", "crates"]
 [environment]
 kind = "direct"
 command = ["env"]
-inherit = ["HOME", "USER", "PATH", "LANG", "XDG_RUNTIME_DIR", "SINEXD", "SCCACHE_DIR"]
+inherit = ["HOME", "USER", "PATH", "LANG", "XDG_RUNTIME_DIR", "SCCACHE_DIR", "SCCACHE_SERVER_UDS"]
 unset = ["CARGO_TARGET_DIR", "PYTHONPATH", "PYTHONHOME"]
 
 [environment.values]
-# Share CPU and memory with other builds.
+# Operations that agents run many at once share CPU and memory with each
+# other. `compile` and `check` run one build at a time and get more: the
+# number set on each, chosen for this job plane's machine (logical CPUs, with
+# room left for memory and for the desktop).
 CARGO_BUILD_JOBS = "2"
-# Avoid extra incremental-cache reads and writes on the shared drive.
-CARGO_INCREMENTAL = "0"
+# Incremental compilation is on in the dev profile and stays on for
+# `compile`, which re-checks the same packages after small edits. Every
+# other building operation sets CARGO_INCREMENTAL=0 itself: it follows many
+# changes at once and would only write incremental state to the drive. The
+# variable is never set to 1: the compiler cache refuses such a build.
 
 [operations.fast]
 description = "Formatting and strict Clippy"
 exec = ["nix", "develop", "--command", "cargo", "run", "--locked", "--quiet", "-p", "xtask", "--", "fast"]
 pool = "compile"
-environment = { CARGO_BUILD_JOBS = "4" }
+environment = { CARGO_BUILD_JOBS = "4", CARGO_INCREMENTAL = "0" }
 result = "exit"
 timeout_seconds = 1800
 scratch = "nvme"
@@ -30,26 +36,28 @@ description = "Type-check while writing: selected packages and targets, e.g. -p 
 exec = ["nix", "develop", "--command", "cargo", "check", "--locked"]
 arguments = "required"
 pool = "compile"
-environment = { CARGO_BUILD_JOBS = "4" }
+environment = { CARGO_BUILD_JOBS = "10" }
 result = "exit"
 timeout_seconds = 1800
 scratch = "nvme"
-unit_properties = ["MemoryHigh=8G"]
+unit_properties = ["MemoryHigh=16G"]
 
 [operations.check]
-description = "Formatting, both clippy configurations and all tests: only to reproduce a failure the hosted check reported, which runs the suite"
+description = "Formatting, Clippy and all tests in one batch build: to reproduce a failure the hosted check reported, or to verify a batch of changes"
 exec = ["nix", "develop", "--command", "cargo", "run", "--locked", "-p", "xtask", "--", "check"]
 pool = "bulk"
+environment = { CARGO_BUILD_JOBS = "10", CARGO_INCREMENTAL = "0" }
 result = "exit"
 timeout_seconds = 7200
 scratch = "tmpfs"
 cache = "none"
-unit_properties = ["MemoryHigh=8G"]
+unit_properties = ["MemoryHigh=16G"]
 
 [operations.scenarios]
 description = "End-to-end runs of the real daemon, CLI and MCP server over synthetic archives"
 exec = ["nix", "develop", "--command", "cargo", "run", "--locked", "-p", "xtask", "--", "scenarios"]
 pool = "bulk"
+environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
 timeout_seconds = 1800
 scratch = "tmpfs"
@@ -63,6 +71,9 @@ arguments = "required"
 # Test builds run beside type checks (compile pool); admission holds
 # either while the job plane lacks memory for it.
 pool = "normal"
+environment = { CARGO_INCREMENTAL = "0" }
+# Measured peak of a focused run of the largest crate: 2.8 GiB.
+admission = { memory_mib = 3072 }
 result = "exit"
 timeout_seconds = 3600
 scratch = "tmpfs"
@@ -82,6 +93,7 @@ cache = "none"
 description = "Full locked Nix checks: package, source, modules and services"
 exec = ["nix", "flake", "check", "--print-build-logs"]
 pool = "bulk"
+environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
 timeout_seconds = 1800
 scratch = "nvme"
@@ -92,6 +104,7 @@ description = "Run a command in the Nix development shell"
 exec = ["nix", "develop", "--command"]
 arguments = "required"
 pool = "bulk"
+environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
 timeout_seconds = 1800
 scratch = "nvme"
@@ -104,6 +117,7 @@ description = "A measurement in the one-at-a-time measure queue: a benchmark (ca
 exec = ["nix", "develop", "--command", "env", "-u", "VOYAGE_API_KEY", "ionice", "-c", "2", "-n", "7", "nice", "-n", "10"]
 arguments = "required"
 pool = "measure"
+environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
 timeout_seconds = 10800
 scratch = "nvme"

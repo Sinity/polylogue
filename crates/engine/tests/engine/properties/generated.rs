@@ -191,7 +191,7 @@ fn archive_row_counts(w: &ClaudeHome) -> Vec<(String, i64)> {
     let pool = w.reads();
     let r = pool.reader().unwrap();
     r.query(
-        "SELECT name FROM a.sqlite_master WHERE type = 'table' ORDER BY name",
+        "SELECT name FROM inputs.sqlite_master WHERE type = 'table' ORDER BY name",
         &[],
     )
     .unwrap()
@@ -199,7 +199,7 @@ fn archive_row_counts(w: &ClaudeHome) -> Vec<(String, i64)> {
     .map(|row| {
         let name = row["name"].as_str().unwrap().to_owned();
         let n = r
-            .query(&format!("SELECT COUNT(*) AS n FROM a.\"{name}\""), &[])
+            .query(&format!("SELECT COUNT(*) AS n FROM inputs.\"{name}\""), &[])
             .unwrap()[0]["n"]
             .as_i64()
             .unwrap();
@@ -312,17 +312,21 @@ proptest! {
         prop_assert_eq!(search_index(&w), whole_search);
     }
 
-    /// Files arriving one by one in any order, a pass after each,
-    /// give the view of running a pass them all at once (children before parents
-    /// included).
+    /// Files arriving one by one in any order, a pass after each, read in
+    /// batches of any size, give the view of running a pass over them all
+    /// at once (children before parents included).
     #[test]
-    fn order_independence(s in shape(), order in prop::collection::vec(any::<u32>(), 8)) {
+    fn order_independence(
+        s in shape(),
+        order in prop::collection::vec(any::<u32>(), 8),
+        chunk in prop::sample::select(vec![1u64, 97, 4096, 64 << 20]),
+    ) {
         let c = corpus(&s);
         let whole = view(&run_all_at_once(&c));
         let mut idx: Vec<usize> = (0..c.files.len()).collect();
         idx.sort_by_key(|i| (order[i % order.len()], *i));
         let w = ClaudeHome::new();
-        let (mut e, _lock) = w.engine(64 << 20);
+        let (mut e, _lock) = w.engine(chunk);
         for i in idx {
             let (name, lines) = &c.files[i];
             w.append(name, &lines.concat());

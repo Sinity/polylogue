@@ -1,4 +1,4 @@
-//! The daemon's scope index ([`ScopeIndex`]): read in full when the daemon
+//! The daemon's map of sessions by directory ([`SessionsByDirectory`]): read in full when the daemon
 //! starts and brought forward after content or authored changes, on a worker
 //! of its own, so a brief never reads it from the archive.
 //! The same worker reads the status snapshot from the same reader, so a
@@ -8,7 +8,7 @@
 
 use polylogue_model::LockExt as _;
 use polylogue_store::completion::CommitSubscription;
-use polylogue_store::{ReadScopeToken, Reader, Result, ScopeIndex};
+use polylogue_store::{ReadScopeToken, Reader, Result, SessionsByDirectory};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Condvar, Mutex};
@@ -17,16 +17,16 @@ use std::time::Instant;
 
 const TERMINATED: &str = "scope worker terminated";
 
-/// The scope index and a signal for its first full read.
+/// The map of sessions by directory and a signal for its first full read.
 #[derive(Default)]
-pub struct SharedScopeIndex {
+pub struct SharedSessionsByDirectory {
     index: Mutex<Option<CachedScope>>,
     loaded: Condvar,
 }
 
 struct CachedScope {
     token: ReadScopeToken,
-    index: ScopeIndex,
+    index: SessionsByDirectory,
 }
 
 impl CachedScope {
@@ -35,7 +35,7 @@ impl CachedScope {
     }
 }
 
-impl SharedScopeIndex {
+impl SharedSessionsByDirectory {
     /// Brings the index forward to `reader`'s snapshot: in full the first
     /// time, then the sessions changed since its position.
     pub fn refresh(&self, reader: &Reader<'_>) -> Result<()> {
@@ -60,7 +60,7 @@ impl SharedScopeIndex {
             }
             None => {
                 *held = Some(CachedScope {
-                    index: ScopeIndex::new(changes),
+                    index: SessionsByDirectory::new(changes),
                     token,
                 });
             }
@@ -75,7 +75,7 @@ impl SharedScopeIndex {
     }
 
     /// Optional hints never wait for a scope change or its lock.
-    pub fn try_read<T>(&self, read: impl FnOnce(&ScopeIndex) -> T) -> Option<T> {
+    pub fn try_read<T>(&self, read: impl FnOnce(&SessionsByDirectory) -> T) -> Option<T> {
         // A lock an earlier owner panicked under is read like any other.
         let index = match self.index.try_lock() {
             Ok(index) => index,
@@ -92,7 +92,7 @@ impl SharedScopeIndex {
     pub fn read<T>(
         &self,
         until: Option<Instant>,
-        read: impl FnOnce(&ScopeIndex) -> T,
+        read: impl FnOnce(&SessionsByDirectory) -> T,
     ) -> Option<T> {
         if until.is_some_and(|until| until <= Instant::now()) {
             return self.try_read(read);
@@ -118,7 +118,7 @@ impl SharedScopeIndex {
     }
 }
 
-/// The worker that keeps [`SharedScopeIndex`] and the status snapshot current.
+/// The worker that keeps [`SharedSessionsByDirectory`] and the status snapshot current.
 pub(crate) struct ScopeWorker {
     stop: Arc<AtomicBool>,
     expected_exit: Arc<AtomicBool>,
@@ -148,17 +148,14 @@ impl ScopeWorker {
             );
             let archive_stop = daemon.archive.stop();
             let expected = polylogue_store::cancellation::under(archive_stop, || {
-                polylogue_store::follow::follow(
+                polylogue_store::activity::follow::follow(
                     "scope index",
                     subscription.as_ref(),
                     &stopped,
                     || daemon.config.requests.now(),
                     || daemon.status.changed(),
                     || {
-                        let commits_read = daemon
-                            .writes
-                            .as_ref()
-                            .map_or(0, polylogue_store::WriterSender::commits_made);
+                        let commits_read = daemon.writes.commits_made();
                         let result = daemon.reads.reader().and_then(|reader| {
                             daemon.scope.refresh(&reader)?;
                             daemon
@@ -182,14 +179,6 @@ impl ScopeWorker {
             wake,
             thread: Some(thread),
         })
-    }
-
-    /// An exit nobody asked for, a panic included, is a failure.
-    pub(crate) fn worker_failure(&self) -> Option<&'static str> {
-        (self.thread.as_ref().is_some_and(JoinHandle::is_finished)
-            && !self.stop.load(Ordering::Acquire)
-            && !self.expected_exit.load(Ordering::Acquire))
-        .then_some(TERMINATED)
     }
 
     /// Stops and joins the worker.

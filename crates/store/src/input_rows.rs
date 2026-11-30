@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 pub struct InputRows {
     /// Receiver-owned evidence for the acquired body, independent of overlap trimming.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capture_read: Option<crate::capture_read::CaptureRead>,
+    pub capture_read: Option<crate::source_read::SourceRead>,
     pub input: String,
     /// The origin that parses it (`claude-code`).
     pub origin: String,
@@ -37,7 +37,7 @@ pub struct InputRows {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Revision {
     pub number: i64,
-    pub produced: Produced,
+    pub produced: RevisionKind,
     pub chain: i64,
     pub length: i64,
     /// When its bytes were read, by Polylogue's clock, and the file's
@@ -67,7 +67,7 @@ pub struct ObservationRow {
     pub host: String,
     /// The location's bytes as read; shown as text where it is shown.
     pub path_bytes: Vec<u8>,
-    pub seen: Seen,
+    pub seen: ObservationEffect,
     pub device: Option<i64>,
     pub inode: Option<i64>,
     pub size: Option<i64>,
@@ -76,8 +76,10 @@ pub struct ObservationRow {
     pub polylogue_version: String,
     pub seen_at: i64,
     pub details_json: Option<String>,
-    /// The exact container membership established by this observation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The container the member was read from, written with the
+    /// observation and not part of what is read back.
+    #[serde(skip)]
+    #[schemars(skip)]
     pub container: Option<crate::InContainer>,
 }
 
@@ -85,7 +87,7 @@ polylogue_model::stored_names! {
     /// What made a revision: a location's first bytes, an imported file,
     /// bytes appended to its chain, or a rewrite that starts a chain.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-    pub enum Produced {
+    pub enum RevisionKind {
         First => "first",
         Imported => "imported",
         Appended => "appended",
@@ -93,8 +95,9 @@ polylogue_model::stored_names! {
     }
 }
 
-impl Produced {
-    /// Whether a revision of this kind starts its own chain.
+impl RevisionKind {
+    /// Whether a revision of this kind may start its own chain. A rewrite
+    /// back to the bytes of an earlier chain continues that chain instead.
     pub fn starts_chain(self) -> bool {
         !matches!(self, Self::Appended)
     }
@@ -120,24 +123,24 @@ polylogue_model::stored_names! {
 /// observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "class", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Seen {
+pub enum ObservationEffect {
     /// A revision this observation stored: a location's first, an import, a
     /// rewrite, or an append found at another location than the last.
     Stored {
-        produced: Produced,
+        produced: RevisionKind,
         revision: i64,
         length: i64,
     },
-    /// Seen again holding exactly a stored revision.
+    /// ObservationEffect again holding exactly a stored revision.
     Back { revision: i64, length: i64 },
-    /// Seen holding a prefix of a stored chain: no byte the chain lacks,
+    /// ObservationEffect holding a prefix of a stored chain: no byte the chain lacks,
     /// `length` of its bytes.
     Prefix { chain: i64, length: i64 },
     /// Gone from its location.
     Deleted,
 }
 
-impl Seen {
+impl ObservationEffect {
     /// The stored columns: class, revision, chain, length. The one encoder.
     pub fn columns(self) -> (ObservationClass, Option<i64>, Option<i64>, Option<i64>) {
         match self {
@@ -147,10 +150,10 @@ impl Seen {
                 length,
             } => (
                 match produced {
-                    Produced::First => ObservationClass::First,
-                    Produced::Imported => ObservationClass::Imported,
-                    Produced::Appended => ObservationClass::Appended,
-                    Produced::Rewritten => ObservationClass::Rewritten,
+                    RevisionKind::First => ObservationClass::First,
+                    RevisionKind::Imported => ObservationClass::Imported,
+                    RevisionKind::Appended => ObservationClass::Appended,
+                    RevisionKind::Rewritten => ObservationClass::Rewritten,
                 },
                 Some(revision),
                 None,
@@ -190,10 +193,10 @@ impl Seen {
             }
             (class, Some(revision), None, Some(length)) => Self::Stored {
                 produced: match class {
-                    ObservationClass::First => Produced::First,
-                    ObservationClass::Imported => Produced::Imported,
-                    ObservationClass::Appended => Produced::Appended,
-                    ObservationClass::Rewritten => Produced::Rewritten,
+                    ObservationClass::First => RevisionKind::First,
+                    ObservationClass::Imported => RevisionKind::Imported,
+                    ObservationClass::Appended => RevisionKind::Appended,
+                    ObservationClass::Rewritten => RevisionKind::Rewritten,
                     ObservationClass::Back | ObservationClass::Deleted => return Err(refused()),
                 },
                 revision,
@@ -204,7 +207,7 @@ impl Seen {
     }
 }
 
-impl Seen {
+impl ObservationEffect {
     /// The revision it names, if it names one.
     pub fn revision(self) -> Option<i64> {
         self.columns().1
@@ -217,7 +220,8 @@ impl Seen {
 }
 
 impl InputRows {
-    /// Inserts the rows of one step at write counter `seq`. A revision already
+    /// Inserts the rows of one step into `inputs.db` (attached as `inputs`)
+    /// at commit number `seq`. A revision already
     /// present takes the incoming length: a later chunk of the same read grew
     /// it. A stored extent never changes: the writer places a step's bytes at
     /// its chain's stored end, so an extent at a stored place is either the
@@ -225,20 +229,17 @@ impl InputRows {
     /// Inserting the rows twice changes nothing.
     pub fn insert(&self, tx: &Connection, seq: i64) -> Result<()> {
         self.validate_source_read()?;
-        let source = crate::source::Source::of(tx)?;
-        tx.prepare_cached(
-            &source.sql("INSERT OR IGNORE INTO @source.input(id, origin) VALUES (?1, ?2)"),
-        )?
-        .execute(params![self.input, self.origin])?;
+        tx.prepare_cached("INSERT OR IGNORE INTO inputs.input(id, origin) VALUES (?1, ?2)")?
+            .execute(params![self.input, self.origin])?;
         if let Some(r) = &self.revision {
-            tx.prepare_cached(&source.sql(
-                "INSERT INTO @source.revision(input, number, produced, chain, length, seen_at,
-                     mtime_ns, ctime_ns, commit_seq)
+            tx.prepare_cached(
+                "INSERT INTO inputs.revision(input, number, kind, chain, length, seen_at,
+                     file_mtime_ns, file_ctime_ns, commit_number)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(input, number) DO UPDATE SET length = excluded.length,
-                     mtime_ns = coalesce(excluded.mtime_ns, mtime_ns),
-                     ctime_ns = coalesce(excluded.ctime_ns, ctime_ns)",
-            ))?
+                     file_mtime_ns = coalesce(excluded.file_mtime_ns, file_mtime_ns),
+                     file_ctime_ns = coalesce(excluded.file_ctime_ns, file_ctime_ns)",
+            )?
             .execute(params![
                 self.input,
                 r.number,
@@ -257,10 +258,10 @@ impl InputRows {
                     "a chain's agreement is written with its first revision",
                 ));
             }
-            tx.prepare_cached(&source.sql(
-                "INSERT INTO @source.chain(input, number, begins_like, agrees_to, commit_seq)
+            tx.prepare_cached(
+                "INSERT INTO inputs.chain(input, number, agrees_with_chain, agrees_through, commit_number)
                  VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(input, number) DO NOTHING",
-            ))?
+            )?
             .execute(params![
                 self.input,
                 r.number,
@@ -274,14 +275,17 @@ impl InputRows {
         }
         // Only the extent already stored there matches; any other
         // changes no row, which is refused below.
-        let replace = "ON CONFLICT(input,chain,offset) DO UPDATE SET
-             commit_seq=min(commit_seq,excluded.commit_seq)
-         WHERE length=excluded.length AND blob=excluded.blob AND blob_offset=excluded.blob_offset";
         for e in &self.extents {
-            let written = tx.prepare_cached(
-                &source.sql(&format!("INSERT INTO @source.extent(input, chain, offset, length, blob, blob_offset, commit_seq)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) {replace}")),
-            )?
+            let written = tx
+                .prepare_cached(
+                    "INSERT INTO inputs.extent(input, chain, chain_offset, length, blob, blob_offset,
+                         commit_number)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(input, chain, chain_offset) DO UPDATE SET
+                         commit_number = min(commit_number, excluded.commit_number)
+                     WHERE length = excluded.length AND blob = excluded.blob
+                         AND blob_offset = excluded.blob_offset",
+                )?
             .execute(params![
                 self.input,
                 e.chain,
@@ -292,22 +296,21 @@ impl InputRows {
                 seq
             ])?;
             if written == 0 {
-                return Err(crate::StoreError::Invalid(
-                    "a stored extent cannot be replaced".into(),
+                return Err(crate::StoreError::internal(
+                    "a stored extent cannot be replaced",
                 ));
             }
         }
         if let Some(o) = &self.observation {
             let details = self.observation_details(o)?;
-            if let Seen::Prefix { chain, length } = o.seen {
+            if let ObservationEffect::Prefix { chain, length } = o.seen {
                 let length = u64::try_from(length).map_err(|_| {
                     crate::StoreError::internal(
                         "a prefix observation needs its observed byte length",
                     )
                 })?;
                 if chain < 1
-                    || crate::source::Source::committed_through(tx, &self.input, chain, length)?
-                        .is_none()
+                    || crate::source::committed_through(tx, &self.input, chain, length)?.is_none()
                 {
                     return Err(crate::StoreError::internal(
                         "a prefix observation needs a committed chain prefix",
@@ -315,15 +318,15 @@ impl InputRows {
                 }
             }
             let (class, revision, chain, length) = o.seen.columns();
-            tx.prepare_cached(&source.sql(
-                "INSERT OR IGNORE INTO @source.machine(id, host, first_seen_at) VALUES (?1, ?2, ?3)",
-            ))?
+            tx.prepare_cached(
+                "INSERT OR IGNORE INTO inputs.machine(id, host, first_seen_at) VALUES (?1, ?2, ?3)",
+            )?
             .execute(params![o.machine, o.host, o.seen_at])?;
             tx.prepare_cached(
-                &source.sql("INSERT OR IGNORE INTO @source.observation(id, input, machine, class, revision, length,
-                     device, inode, size, mtime_ns, ctime_ns, polylogue_version, seen_at, commit_seq,
-                     details_json, chain, path_bytes)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"),
+                "INSERT OR IGNORE INTO inputs.observation(id, input, machine, kind, revision, length,
+                     file_device, file_inode, file_length, file_mtime_ns, file_ctime_ns,
+                     polylogue_version, seen_at, commit_number, details_json, chain, path_bytes)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             )?
             .execute(params![
                 o.id,
@@ -344,17 +347,68 @@ impl InputRows {
                 chain,
                 o.path_bytes,
             ])?;
-            if let Some(c) = &o.container {
+            // The member's container and every container it is nested in,
+            // each recorded once: a repeated import adds no row.
+            let mut member = Some((
+                o.container.as_ref(),
+                Some(self.input.as_str()),
+                None,
+                length,
+            ));
+            while let Some((Some(c), input, nested, member_length)) = member {
                 tx.prepare_cached(
-                    &source.sql("INSERT OR IGNORE INTO @source.observation_container VALUES (?1, ?2, ?3, ?4, ?5)"),
+                    "INSERT OR IGNORE INTO inputs.container(hash, format, length, member_count,
+                         commit_number)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
                 )?
                 .execute(params![
-                    o.id,
-                    c.input,
-                    c.member_index as i64,
-                    c.kind,
-                    c.path_bytes
+                    c.container.0.as_slice(),
+                    c.format,
+                    c.container_length as i64,
+                    c.member_count as i64,
+                    seq,
                 ])?;
+                tx.prepare_cached(
+                    "INSERT OR IGNORE INTO inputs.container_member(container, position, path_bytes,
+                         kind, length, stored_length, checksum, modified_at, input, nested,
+                         commit_number)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                )?
+                .execute(params![
+                    c.container.0.as_slice(),
+                    c.position as i64,
+                    c.path_bytes,
+                    c.kind,
+                    member_length,
+                    c.stored_length.map(|length| length as i64),
+                    c.checksum,
+                    c.modified_at,
+                    input,
+                    nested,
+                    seq,
+                ])?;
+                for directory in &c.directories {
+                    tx.prepare_cached(
+                        "INSERT OR IGNORE INTO inputs.container_member(container, position,
+                             path_bytes, kind, modified_at, commit_number)
+                         VALUES (?1, ?2, ?3, 'directory', ?4, ?5)",
+                    )?
+                    .execute(params![
+                        c.container.0.as_slice(),
+                        directory.position as i64,
+                        directory.path_bytes,
+                        directory.modified_at,
+                        seq,
+                    ])?;
+                }
+                member = c.within.as_deref().map(|within| {
+                    (
+                        Some(within),
+                        None,
+                        Some(c.container.0.to_vec()),
+                        Some(c.container_length as i64),
+                    )
+                });
             }
         }
         Ok(())
@@ -371,7 +425,7 @@ impl InputRows {
         let length = source_read.range.length()?;
         let inconsistent =
             || crate::StoreError::internal("the capture read does not describe these source rows");
-        if source_read.version != crate::capture_read::CaptureRead::VERSION
+        if source_read.version != crate::source_read::SourceRead::VERSION
             || source_read.source.origin != self.origin
             || source_read.source.machine.is_empty()
         {

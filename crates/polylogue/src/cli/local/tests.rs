@@ -136,7 +136,10 @@ fn install_chrome_dry_run_changes_nothing() {
         ],
     );
     assert_eq!(exit, ExitCode::SUCCESS);
-    let manifest: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    // `chrome_install` asks for JSON: the preview carries the manifest.
+    let preview: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(preview["dry_run"], true);
+    let manifest = &preview["content"];
     assert_eq!(manifest["name"], crate::browser::HOST_NAME);
     assert_eq!(
         manifest["allowed_origins"],

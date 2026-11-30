@@ -22,8 +22,8 @@ fn drive(revisions: &[(&str, &str)]) -> FakeDrive {
     drive
 }
 
-fn revision(id: &str) -> Accepted {
-    Accepted {
+fn revision(id: &str) -> DriveRevision {
+    DriveRevision {
         revision: id.to_owned(),
         modified: None,
     }
@@ -334,43 +334,19 @@ fn an_accepted_cursor_survives_restart_before_pending_cleanup() {
     assert_eq!(c.load_state().unwrap().accepted.get("1AbC").unwrap(), "r1");
 }
 
-#[test]
-fn python_download_cursor_waits_for_archive_acceptance() {
-    let drive = drive(&[
-        ("r1", "2026-05-17T12:20:00Z"),
-        ("r2", "2026-05-17T12:30:00Z"),
-    ]);
-    let dir = tempfile::tempdir().unwrap();
-    let c = collector(&drive, dir.path());
-    std::fs::create_dir_all(&c.spool).unwrap();
-    std::fs::write(c.spool.join(STATE), br#"{"1AbC":"r1"}"#).unwrap();
-    std::fs::write(c.spool.join("1AbC.json"), b"older bytes").unwrap();
-    assert_eq!(c.sync().unwrap().revisions_written, 0);
-    assert!(c.load_state().unwrap().accepted.is_empty());
-    assert_eq!(
-        std::fs::read(c.spool.join("1AbC.json")).unwrap(),
-        b"older bytes"
-    );
-    c.advance(&|_, hash, _| {
-        assert_eq!(hash, polylogue_model::BlobHash::of(b"older bytes"));
-        Ok(true)
-    })
-    .unwrap();
-    assert!(c.load_state().unwrap().accepted.is_empty());
-    assert_eq!(c.sync().unwrap().revisions_written, 1);
-    assert_eq!(published(&c, "1AbC"), "r1");
-    c.advance(&|_, _, _| Ok(true)).unwrap();
-    assert_eq!(c.sync().unwrap().revisions_written, 1);
-    assert_eq!(published(&c, "1AbC"), "r2");
-}
-
+/// A state file that is not the current cursor (corrupt, a newer version, or
+/// another tool's bare map of revisions) is kept as it is and refused.
 #[test]
 fn corrupt_or_newer_revision_state_is_preserved_and_refused() {
     let drive = drive(&[]);
     let dir = tempfile::tempdir().unwrap();
     let c = collector(&drive, dir.path());
     std::fs::create_dir_all(&c.spool).unwrap();
-    for state in [b"broken".as_slice(), br#"{"version":2,"accepted":{}}"#] {
+    for state in [
+        b"broken".as_slice(),
+        br#"{"version":2,"accepted":{}}"#,
+        br#"{"1AbC":"r1"}"#,
+    ] {
         std::fs::write(c.spool.join(STATE), state).unwrap();
         assert!(matches!(
             c.sync(),
@@ -504,19 +480,20 @@ fn resume_after_pruned_revision_continues_from_next_newer() {
 }
 
 #[test]
-fn legacy_token_does_not_authorize_new_collector_or_advance_pending_bytes() {
+fn a_token_beside_the_archive_does_not_authorize_the_collector_or_advance_pending_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let archive = dir.path().join("archive");
     let state = dir.path().join("state/polylogue");
     let spool = state.join("drive/ai-studio");
     std::fs::create_dir_all(&archive).unwrap();
     std::fs::create_dir_all(&spool).unwrap();
-    let legacy = state.join("token.json");
-    let bytes = br#"{"type":"authorized_user","client_id":"legacy","client_secret":"legacy-secret","refresh_token":"legacy-refresh"}"#;
-    std::fs::write(&legacy, bytes).unwrap();
+    // Where an earlier build kept the credential: no longer read.
+    let beside = archive.join("drive-token.json");
+    let bytes = br#"{"type":"authorized_user","client_id":"earlier","client_secret":"earlier-secret","refresh_token":"earlier-refresh"}"#;
+    std::fs::write(&beside, bytes).unwrap();
     let pending = Drive {
         endpoints: Endpoints::default(),
-        token_path: token_path(&archive),
+        token_path: token_path(&state),
         spool: spool.clone(),
     }
     .keep_revision("1AbC", Some(revision("r1")), b"retained pending body")
@@ -524,42 +501,41 @@ fn legacy_token_does_not_authorize_new_collector_or_advance_pending_bytes() {
     .body;
     let paths = crate::origin::CollectorPaths {
         home: dir.path(),
-        archive: &archive,
+        state: &state,
         spool: &spool,
     };
-    assert!(COLLECTOR.setting.is_none());
     let messages = (COLLECTOR.sync)(&paths, &std::sync::atomic::AtomicBool::new(false));
     assert!(
         messages.is_empty(),
         "not signing in is not a collector fault: {messages:?}"
     );
-    assert!(needs_authorization(&archive));
+    assert!(needs_authorization(&state));
     (COLLECTOR.advance.unwrap())(&paths, &mut |_, _, _| {
         panic!("unauthorized collector must not publish pending bytes")
     })
     .unwrap();
-    assert_eq!(std::fs::read(legacy).unwrap(), bytes);
+    assert_eq!(std::fs::read(beside).unwrap(), bytes);
     assert_eq!(std::fs::read(pending).unwrap(), b"retained pending body");
-    assert!(!token_path(&archive).exists());
+    assert!(!token_path(&state).exists());
 }
 
 #[test]
 fn invalid_present_credentials_are_reported_instead_of_treated_as_unauthorized() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(token_path(dir.path()), b"not a credential record").unwrap();
-    assert!(!needs_authorization(dir.path()));
+    let state = dir.path().join("polylogue");
+    let spool = state.join("drive/ai-studio");
+    std::fs::create_dir_all(&spool).unwrap();
+    std::fs::write(token_path(&state), b"not a credential record").unwrap();
+    assert!(!needs_authorization(&state));
     let paths = crate::origin::CollectorPaths {
         home: dir.path(),
-        archive: dir.path(),
-        spool: &dir.path().join("spool"),
+        state: &state,
+        spool: &spool,
     };
     let errors = (COLLECTOR.sync)(&paths, &std::sync::atomic::AtomicBool::new(false));
     assert_eq!(errors.len(), 1);
     assert!(
-        errors[0].starts_with(&format!(
-            "Drive token {}: ",
-            token_path(dir.path()).display()
-        )),
+        errors[0].starts_with(&format!("Drive token {}: ", token_path(&state).display())),
         "{errors:?}"
     );
 }

@@ -114,3 +114,69 @@ fn a_new_chain_begins_like_the_earlier_chain_it_shares_most_with() {
     );
     assert_eq!(chains.known(2, 3), Some(7));
 }
+
+#[test]
+fn an_earlier_chain_that_grew_after_its_comparison_still_wins_when_it_shares_more() {
+    // Chain 2 was stored as `header|`, agreeing with chain 1 through its own
+    // length, then grew by appends: its recorded agreement stays 7 while the
+    // true one is 13.
+    let first = b"header|alpha|xyz".to_vec();
+    let second = b"header|alpha|abc".to_vec();
+    let third = b"header|alpha|xy-new".to_vec();
+    let mut chains = Chains::default();
+    chains.0.insert(1, Agreement::NONE);
+    chains.0.insert(
+        2,
+        Agreement {
+            begins_like: Some(1),
+            agrees_to: 7,
+        },
+    );
+    let earlier = [first, second];
+    let agreement = chains
+        .agreement(Some(2), |other, from| {
+            first_difference(
+                third.as_slice(),
+                earlier[other as usize - 1].as_slice(),
+                from,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        agreement,
+        Agreement {
+            begins_like: Some(1),
+            agrees_to: 15
+        }
+    );
+}
+
+#[test]
+fn the_latest_chain_wins_an_equal_agreement() {
+    let earlier = [b"header|one".to_vec(), b"header|two".to_vec()];
+    let mut chains = Chains::default();
+    chains.0.insert(1, Agreement::NONE);
+    chains.0.insert(
+        2,
+        Agreement {
+            begins_like: Some(1),
+            agrees_to: 7,
+        },
+    );
+    let agreement = chains
+        .agreement(Some(2), |other, from| {
+            first_difference(
+                b"header|six".as_slice(),
+                earlier[other as usize - 1].as_slice(),
+                from,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        agreement,
+        Agreement {
+            begins_like: Some(2),
+            agrees_to: 7
+        }
+    );
+}

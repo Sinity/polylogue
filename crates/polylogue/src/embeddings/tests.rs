@@ -15,18 +15,17 @@ mod proxy;
 
 #[test]
 fn provider_consumes_typed_settings_and_captured_credentials() {
-    use polylogue_model::settings::{self, Current, SettingMode, Snapshot};
+    use polylogue_model::settings::{self, SettingMode, SettingValue, Snapshot};
     let snapshot_with = |provider: &str, endpoint: Option<&str>| {
         Snapshot::new(
             settings::CATALOG
                 .iter()
                 .filter(|spec| !spec.key.ends_with('*'))
-                .map(|spec| Current {
+                .map(|spec| SettingValue {
                     key: spec.key.into(),
                     kind: spec.kind,
                     default: None,
                     scope: spec.scope,
-                    supplier: "polylogue".into(),
                     value: settings::current(
                         spec.key,
                         match spec.key {

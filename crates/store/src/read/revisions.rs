@@ -13,7 +13,7 @@ row! {
         chain: i64,
     }
     statements {
-        const LATEST = "SELECT max(number) AS number, chain FROM source_revision
+        const LATEST = "SELECT max(number) AS number, chain FROM inputs.revision
             WHERE input=?1 AND length=?2 GROUP BY chain ORDER BY max(number) DESC";
     }
 }

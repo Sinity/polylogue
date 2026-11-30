@@ -35,7 +35,7 @@ fn seal(daemon: &test_daemon::TestDaemon) -> CursorSeal {
     let reader = daemon.daemon.reads.reader().unwrap();
     CursorSeal {
         key: reader.cursor_key().unwrap(),
-        index_instance: reader.change_position().unwrap().index_instance,
+        index_instance: reader.read_position().unwrap().index_instance,
     }
 }
 fn refused_with(response: command_surface::Answer<BytePage>, code: &str) {
@@ -116,11 +116,11 @@ fn explicit_inputs_and_inline_cursor_sources_never_fall_back_to_other_bytes() {
     );
     let seal = seal(&daemon);
     let mut changed: Cursor = seal.open(SEAL_DOMAIN, &cursor).unwrap();
-    changed.source = Some(CursorSource::Inline {
+    changed.source = CursorSource::Inline {
         message: message.clone(),
         block: 1,
         attachment: 0,
-    });
+    };
     let changed = seal.seal(SEAL_DOMAIN, &changed);
     let refused = read(request(&message, None, Some(changed), 1), &daemon.daemon);
     assert!(
@@ -156,10 +156,9 @@ fn receiving_member_cursors_keep_their_input_selection_and_original_wire_shape()
         cursor = page.next;
         if let Some(cursor) = &cursor {
             let wire: serde_json::Value = seal(&daemon).open(SEAL_DOMAIN, cursor).unwrap();
-            assert_eq!(wire["input"], input);
-            assert!(
-                wire.get("source").is_none(),
-                "old receiving cursors need no inline type field"
+            assert_eq!(
+                wire["source"],
+                serde_json::json!({"kind": "input", "input": input})
             );
             if actual.len() == 3 {
                 let refused = read(

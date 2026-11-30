@@ -7,20 +7,19 @@
 //! choose each input's latest marker; known event time and content identity
 //! resolve different inputs without depending on row insertion order.
 
-use super::{Kind, Summary, Version, When};
+use super::{Kind, Summary, SummaryTrigger, Version};
 use crate::Result;
 use rusqlite::{Connection, Transaction};
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "active_path",
-    products: &[],
     version: Version::Rules(5),
     kind: Kind::Marks {
         compute: |conn, pk, out| {
             out.active_path = compute(conn, pk)?;
             Ok(())
         },
-        when: When::WholeSession,
+        when: SummaryTrigger::WholeSession,
     },
 };
 
@@ -53,10 +52,12 @@ fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Option<i64>)>
              SELECT m.id, e.kind, e.at, e.id AS event_id, r.id AS input_id, r.origin,
                     row_number() OVER (
                       PARTITION BY r.id ORDER BY
-                        e.source_chain DESC, e.position DESC, e.id
+                        (SELECT coalesce(p.latest_revision, p.chain) FROM parse_state p
+                         WHERE p.input_pk = e.input_pk AND p.chain = e.source_chain) DESC,
+                        e.position DESC, e.id
                     ) AS newest
              FROM event e LEFT JOIN message m ON m.id = e.after_message_id
-             JOIN input_ref r ON r.pk = e.input_pk
+             JOIN input_key r ON r.pk = e.input_pk
              WHERE e.session_pk = ?1
                AND e.kind IN ('active_leaf','active_path_empty','active_path_unknown')
                AND ((e.kind = 'active_leaf' AND m.pk IS NOT NULL)
@@ -74,7 +75,7 @@ fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Option<i64>)>
                     CASE WHEN EXISTS (SELECT 1 FROM marker WHERE kind <> 'active_path_unknown') THEN
                       CASE WHEN id IN (SELECT id FROM path) THEN 1
                            WHEN (SELECT origin FROM marker) = 'hermes'
-                             AND (SELECT origin FROM input_ref WHERE pk=message.input_pk) = 'hermes-snapshot'
+                             AND (SELECT origin FROM input_key WHERE pk=message.input_pk) = 'hermes-snapshot'
                            THEN NULL ELSE 0 END
                     END
              FROM message WHERE session_pk = ?1)

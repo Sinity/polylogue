@@ -247,7 +247,9 @@ fn every_relationship_is_reachable_and_search_pages_keep_the_query() {
         assert!(!body.contains("more: --cursor"));
         let (status, _, body) = send(&r, authed(get(&next)).body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert!(body.contains("polylogue messages --cursor"));
+        // The page's line is the request it ran: reasons asked, from the cursor.
+        assert!(body.contains("polylogue --why --cursor "), "{body}");
+        assert!(body.contains(" -- messages"), "{body}");
     });
 }
 
@@ -476,7 +478,7 @@ fn live_initial_queries_page_through_the_real_http_api() {
             assert!(
                 page["read_position"]["cursor"]
                     .as_str()
-                    .and_then(polylogue_model::ChangePosition::parse)
+                    .and_then(polylogue_model::ReadPosition::parse)
                     .is_some(),
                 "{page}"
             );
@@ -503,7 +505,7 @@ fn finite_http_context_streams_share_paged_items_and_require_read_authority() {
             .reads
             .reader()
             .unwrap()
-            .change_position()
+            .read_position()
             .unwrap()
             .to_string();
     rt().block_on(async {

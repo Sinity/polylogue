@@ -4,14 +4,14 @@ fn authored_bundle() -> Vec<u8> {
     // Independent wire literals: the manifest's stated operator is unrelated
     // to the current program accepting this historical setting.
     let manifest = json!({"record":"manifest","data":{
-        "format":"polylogue-bundle","version":7,"query":format!("query:{}","0".repeat(64)),"query_text":"synthetic",
-        "ran_at":"2026-01-01T00:00:00Z","read_position":{"index_instance":"synthetic","index":100,"archive":100},"freshness":{"local":{"parsing":{"state":"complete"},"derivation":{"state":"complete"},"search":{"state":"complete"},"confirmed_stream":{"state":"not_applicable"},"kept_chains":0,"raw_only_chains":0},"sinex":{"mode":"standalone"}},
+        "format":"polylogue-bundle","version":1,"query":format!("query:{}","0".repeat(64)),"query_text":"synthetic",
+        "ran_at":"2026-01-01T00:00:00Z","read_position":{"index_instance":"synthetic","index":100,"inputs":100,"authored":100,"queries":0},
         "counts":{"sessions":1,"messages":0,"documents":0,"events":0,"links":0,"authored":1,"annotations":0,"text_fragments":0,"alternates":0,"alternate_parts":0,"blobs":0},
         "flags":{"format":"jsonl","with_blobs":false,"read":{"view":"transcript"}},"enabled_alternates":[],"author":"operator"}});
     let session = json!({"record":"session","data":{"ref":"session:claude-code:bundle-session","commit":1,"session":{"id":"claude-code:bundle-session","kind":"main","cwd":[]}}});
     let authored = json!({"record":"authored","data":{"ref":"request:setting-request","commit":2,"prepared":{
         "request":{"id":"setting-request","machine":"exported-machine","at":"2026-01-01T00:00:00Z","authorship":{"author":"operator","via":"cli"},"write":{"write":"set_setting","key":"browser.actions","value":"on","machine":null}},
-        "outcome":{"id":"setting-request","repeat":false,"pending":false},
+        "outcome":{"id":"setting-request","repeat":false},
         "effect":{"annotations":[{"id":"setting-request","root":"setting-request","kind":"setting","key":"browser.actions","value":{"machine":null,"value":{"type":"boolean","value":true}},"author":"operator","via":"cli","machine":"exported-machine","created_at":"2026-01-01T00:00:00Z","valid_until":null,"links":[]}],"alternates":{"alternates":[],"alternate_parts":[]},"saved_rows":[],"deliveries":[],"chats":[],"import_jobs":[]}}}});
     [manifest, session, authored]
         .into_iter()
@@ -33,17 +33,14 @@ fn bundle_keeps_authorship_apart_from_import_observation() {
     assert!(report.refused.is_empty(), "{report:?}");
     assert!(report.pass.errors.is_empty(), "{report:?}");
     assert_eq!(report.packages[0].sessions, 1);
-    assert_eq!(
-        (report.user_state.applied, report.user_state.pending),
-        (1, 0)
-    );
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.client_request"), 1);
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.annotation WHERE id='setting-request' AND kind='setting' AND key='browser.actions' AND json_extract(value,'$.value.value')=1 AND author='operator' AND via='cli' AND machine='exported-machine' AND created_at=1767225600000"),1);
+    assert_eq!(report.user_state.applied, 1);
+    assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 1);
+    assert_eq!(w.count("SELECT count(*) AS n FROM authored.annotation WHERE id='setting-request' AND kind='setting' AND key='browser.actions' AND json_extract(value,'$.value.value')=1 AND author='operator' AND via='cli' AND machine='exported-machine' AND created_at=1767225600000"),1);
     assert_eq!(import_actors(&engine), ["script:polylogue-import"]);
     let again = engine.import(std::slice::from_ref(&path)).unwrap();
     assert!(again.pass.errors.is_empty(), "{again:?}");
     assert_eq!((again.user_state.applied, again.user_state.present), (0, 1));
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.client_request"), 1);
+    assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 1);
 }
 
 /// Imports `bytes` as a fresh input and checks that exactly that file is
@@ -56,8 +53,8 @@ fn assert_refused_before_writes(bytes: Vec<u8>) {
     let report = engine.import(std::slice::from_ref(&path)).unwrap();
     assert_eq!(report.refused.len(), 1, "{report:?}");
     assert_eq!(report.refused[0].path, path);
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.input"), 0);
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.client_request"), 0);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.input"), 0);
+    assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 0);
 }
 
 #[test]
@@ -92,7 +89,10 @@ fn authored_crash_child() {
         machine: "test-machine".into(),
         host: "test".into(),
         chunk: 64,
-        live_every: std::time::Duration::from_secs(2),
+        // An import here answers once what it started is parsed, however
+        // slow the machine: these tests assert parse outcomes, not the
+        // reply deadline (`passes::import_reply` tests that).
+        live_every: std::time::Duration::from_secs(3600),
         reads_sources: true,
     };
     let mut engine = Engine::new(config, archive).unwrap();
@@ -113,17 +113,19 @@ fn authored_crash_child() {
 #[cfg(feature = "faults")]
 #[allow(unsafe_code)]
 fn interrupt_authored_import(w: &ClaudeHome, point: &str) {
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "import::exports::tests::polylogue_bundle::authored_crash_child",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env("POLYLOGUE_BUNDLE_CRASH_BASE", w.dir.path())
-        .env("POLYLOGUE_BUNDLE_CRASH_POINT", point)
-        .spawn()
-        .unwrap();
+    let mut child = polylogue_testkit::die_with_parent(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "import::exports::tests::polylogue_bundle::authored_crash_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("POLYLOGUE_BUNDLE_CRASH_BASE", w.dir.path())
+            .env("POLYLOGUE_BUNDLE_CRASH_POINT", point),
+    )
+    .spawn()
+    .unwrap();
     let mut status = 0;
     assert_eq!(
         unsafe { libc::waitpid(child.id() as libc::pid_t, &mut status, libc::WUNTRACED) },
@@ -152,10 +154,10 @@ fn open_replays_stored_authored_state_after_real_interruption() {
         let (mut engine, _lock) = engine(&w, 64);
         let pass = engine.run_pass().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");
-        assert_eq!(w.count("SELECT count(*) AS n FROM a.client_request"), 1);
+        assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 1);
         assert_eq!(
             w.count(
-                "SELECT count(*) AS n FROM a.annotation WHERE id='setting-request' AND kind='setting' AND author='operator' AND via='cli' AND machine='exported-machine' AND json_extract(value,'$.value.value')=1"
+                "SELECT count(*) AS n FROM authored.annotation WHERE id='setting-request' AND kind='setting' AND author='operator' AND via='cli' AND machine='exported-machine' AND json_extract(value,'$.value.value')=1"
             ),
             1
         );
@@ -186,22 +188,22 @@ fn explicit_receiver_after_interruption_does_not_rewrite_historical_authorship()
     assert!(report.refused.is_empty(), "{report:?}");
     assert!(report.pass.errors.is_empty(), "{report:?}");
     assert_eq!(report.user_state.present, 1);
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.client_request"), 1);
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.annotation WHERE id='setting-request' AND kind='setting' AND author='operator' AND via='cli' AND machine='exported-machine' AND json_extract(value,'$.value.value')=1"), 1);
+    assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 1);
+    assert_eq!(w.count("SELECT count(*) AS n FROM authored.annotation WHERE id='setting-request' AND kind='setting' AND author='operator' AND via='cli' AND machine='exported-machine' AND json_extract(value,'$.value.value')=1"), 1);
     assert_eq!(
         import_actors(&engine),
         ["script:polylogue-import", "script:receiver-b"]
     );
     assert!(engine.run_pass().unwrap().errors.is_empty());
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.client_request"), 1);
+    assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 1);
     assert_eq!(
-        w.count("SELECT count(*) AS n FROM a.annotation WHERE kind='setting'"),
+        w.count("SELECT count(*) AS n FROM authored.annotation WHERE kind='setting'"),
         1
     );
 }
 
 fn import_actors(engine: &Engine) -> Vec<String> {
     engine.reads.reader().unwrap().query(
-        "SELECT DISTINCT json_extract(details_json,'$.import.authorship.author') AS actor FROM a.observation WHERE class='imported' ORDER BY actor", &[]
+        "SELECT DISTINCT json_extract(details_json,'$.import.authorship.author') AS actor FROM inputs.observation WHERE kind='imported' ORDER BY actor", &[]
     ).unwrap().into_iter().map(|row| row["actor"].as_str().unwrap().to_owned()).collect()
 }

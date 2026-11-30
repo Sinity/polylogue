@@ -17,8 +17,6 @@ fn stored(bytes: &[u8]) -> Stored {
     let dir = tempfile::tempdir().unwrap();
     let (archive, lock) = Archive::open_or_create(&dir.path().join("archive")).unwrap();
     let writer = Writer::start(&archive).unwrap();
-    // A new archive's first index is its empty rebuild, installed.
-    crate::fixture::install_empty_rebuild(&archive, &writer.sender()).unwrap();
     let length = bytes.len() as u64;
     let mut batch = crate::fixture::writer::step(
         "state-input",
@@ -146,7 +144,7 @@ fn a_part_that_does_not_start_where_the_parse_ends_is_refused_and_leaves_the_cha
     assert_eq!(failure.cause, polylogue_model::Cause::Transient);
     assert!(!failure.cause.recurs());
     assert_eq!(state(&archive, chain), before);
-    // The chain stays due from its stored state.
+    // The chain stays pending from its stored state.
     let facts = polylogue_model::chain::ChainFacts {
         stored: 8,
         repeated_by: None,
@@ -155,8 +153,8 @@ fn a_part_that_does_not_start_where_the_parse_ends_is_refused_and_leaves_the_cha
         finished: false,
     };
     assert_eq!(
-        polylogue_model::chain::due(&before, &facts),
-        polylogue_model::chain::Due::Extend { from: 4 }
+        polylogue_model::chain::parse_need(&before, &facts),
+        polylogue_model::chain::ParseNeed::Extend { from: 4 }
     );
     assert_eq!(
         failure.message,

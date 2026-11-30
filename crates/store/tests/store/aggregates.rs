@@ -5,7 +5,7 @@
 //! computed yet.
 
 use crate::rows;
-use polylogue_testkit::{Morrow, Set};
+use polylogue_testkit::{Morrow, MorrowSet};
 use serde_json::json;
 
 const SUM: &str = "kind:* | agg sum(messages)";
@@ -18,7 +18,7 @@ const SUM: &str = "kind:* | agg sum(messages)";
 /// both sessions' rows and names them pending.
 #[test]
 fn pending_counts_the_sessions_stored_before_their_summary_and_none_after() {
-    let morrow = Morrow::lay_out(Set::Main);
+    let morrow = Morrow::lay_out(MorrowSet::Main);
     let (mut engine, _lock) = morrow.engine();
     let pass = engine.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
@@ -30,17 +30,30 @@ fn pending_counts_the_sessions_stored_before_their_summary_and_none_after() {
     );
 
     std::thread::scope(|scope| {
-        let pause = engine.writer().pause_requested_summary_for_test();
+        // The summary worker runs after every commit; it is held at its
+        // first wave after the import's first commit, and while it is held
+        // no summary is applied (nor answered to the import, which waits).
+        let pause = engine.writer().pause_derive_for_test();
         let import = scope.spawn(|| morrow.import_exports(&mut engine));
-        pause.wait().expect("the import's summaries are computed");
-        // #8's 4 messages and all 8 of #7's: which of them are on the
-        // active path is itself a summary, and a message whose path is not
-        // known yet counts (docs/query.md, defaults). Once computed, #7's
-        // abandoned branch of 2 leaves the count.
-        assert_eq!(
-            rows(&pool.reader().unwrap(), SUM, &[]),
-            [json!({"sum_messages": 82, "unknown_messages": 0, "pending_messages": 2})]
-        );
+        pause.wait().expect("the summary worker reached a wave");
+        // #8's 4 messages and all 8 of #7's, once both exports are in:
+        // which of them are on the active path is itself a summary, and a
+        // message whose path is not known yet counts (docs/query.md,
+        // defaults). Once computed, #7's abandoned branch of 2 leaves the
+        // count.
+        let expected = [json!({"sum_messages": 82, "unknown_messages": 0, "pending_messages": 2})];
+        let started = std::time::Instant::now();
+        loop {
+            let found = rows(&pool.reader().unwrap(), SUM, &[]);
+            if found == expected {
+                break;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(30),
+                "both exports did not commit while summaries were held: {found:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         pause.release();
         let report = import.join().unwrap().expect("the main set imports");
         assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
@@ -55,7 +68,7 @@ fn pending_counts_the_sessions_stored_before_their_summary_and_none_after() {
 /// messages (FACTS.md: 12 + 18 + 6 + 11 + 13 + 10 + 6 + 4), none pending.
 #[test]
 fn a_summarized_archive_has_nothing_pending() {
-    let morrow = Morrow::build(Set::Main);
+    let morrow = Morrow::build(MorrowSet::Main);
     let pool = morrow.reads();
     assert_eq!(
         rows(&pool.reader().unwrap(), SUM, &[]),

@@ -155,11 +155,11 @@ fn independent_usage_is_measured_once_without_fabricating_response_or_missing_us
 fn delayed_rate_only_snapshots_preserve_state_without_provider_time_or_window_spend() {
     let mut fixture = WriterArchive::new();
     let hour = 3_600_000;
-    let reading: QuotaReading =
-        serde_json::from_value(reading("codex", 300, false, Some(12.0), T0 + hour, None)).unwrap();
+    let sample: QuotaSample =
+        serde_json::from_value(sample("codex", 300, false, Some(12.0), T0 + hour, None)).unwrap();
     let q = QuotaReport {
         report_id: "quota-state".into(),
-        reading,
+        sample,
         measured_at: None,
     };
     fixture.write_output(
@@ -318,9 +318,7 @@ fn an_unrelated_provider_scope_does_not_taint_known_boundary_counts() {
 
 #[test]
 fn complete_request_usage_keeps_its_daily_values_and_baseline() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let s = session(&mut f, "claude-code:daily");
+    let mut w = WriterArchive::new();
     let usage = Usage {
         input: Some(10),
         cached_input: Some(0),
@@ -329,17 +327,19 @@ fn complete_request_usage_keeps_its_daily_values_and_baseline() {
         reasoning: Some(0),
         ..Usage::default()
     };
-    for n in 0..8 {
-        model_message(
-            &mut f,
-            s,
-            &format!("claude-code:m{n}"),
-            "gpt-6.1-sol",
-            T0 + n * DAY,
-            &usage,
-        );
-    }
-    let pool = f.reads().unwrap();
+    let messages = (0..8)
+        .map(|n| {
+            model_message(
+                "claude-code:daily",
+                &format!("claude-code:m{n}"),
+                "gpt-6.1-sol",
+                T0 + n * DAY,
+                &usage,
+            )
+        })
+        .collect();
+    w.write_session(session("claude-code:daily"), messages);
+    let pool = w.reads().unwrap();
     let reader = pool.reader().unwrap();
     let daily = crate::measure::daily::daily(
         &reader,

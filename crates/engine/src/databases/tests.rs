@@ -1,4 +1,5 @@
 use super::*;
+use polylogue_store::Batch;
 
 #[test]
 fn initial_database_capture_takes_one_snapshot_per_origin_before_the_next() {
@@ -38,7 +39,7 @@ fn initial_database_capture_takes_one_snapshot_per_origin_before_the_next() {
         jiff::Timestamp::from_millisecond(next).unwrap()
     });
     let machine = config.machine.clone();
-    let (archive, _lock) = Archive::open_for_serving(&dir.path().join("archive")).unwrap();
+    let (archive, _lock) = Archive::open_or_create(&dir.path().join("archive")).unwrap();
     fault::clear();
     fault::arm("database.after_row", "snapshot", Action::Record, 0, 3);
     let mut engine = Engine::new(config, archive.clone()).unwrap();
@@ -92,13 +93,13 @@ fn completed_records_wake_the_loop_and_unchanged_sources_need_no_archive_read() 
             format: "codex-database".into(),
             route: polylogue_model::Route::Live,
         },
-        source_read: crate::capture_read::SourceReadContext {
-            source: polylogue_store::capture_read::SourceSelector {
+        source_read: crate::source_read::SourceReadContext {
+            source: polylogue_store::source_read::SourceSelector {
                 origin: "codex-database".into(),
                 machine: "test-machine".into(),
                 path_bytes: db.as_os_str().as_encoded_bytes().to_vec(),
             },
-            route: polylogue_store::capture_read::ReadRoute::NativeCapture,
+            route: polylogue_store::source_read::ReadRoute::NativeCapture,
             facts: None,
             clock: polylogue_model::WallClock::fixed(jiff::Timestamp::from_millisecond(1).unwrap()),
         },
@@ -129,7 +130,7 @@ fn completed_records_wake_the_loop_and_unchanged_sources_need_no_archive_read() 
     let reader = reads.reader().unwrap();
     assert_eq!(
         reader
-            .query("SELECT count(*) AS n FROM tool_row", &[])
+            .query("SELECT count(*) AS n FROM tool_database_row", &[])
             .unwrap()[0]["n"],
         0
     );
@@ -241,7 +242,7 @@ fn capture_continues_the_input_at_the_observed_path() {
     let reader = reads.reader().unwrap();
     assert_eq!(
         reader
-            .query("SELECT count(*) AS n FROM a.input", &[])
+            .query("SELECT count(*) AS n FROM inputs.input", &[])
             .unwrap()[0]["n"],
         1
     );
@@ -287,7 +288,7 @@ fn capture_continues_the_input_at_the_observed_path() {
             .unwrap()[0]["n"],
         1
     );
-    let commit = reader.query("SELECT s.id,r.chain,r.committed FROM session_parse r JOIN session s ON s.id=r.session_id JOIN input_ref i ON i.pk=r.input_pk WHERE i.id='stored-database'", &[]).unwrap();
+    let commit = reader.query("SELECT s.id,r.chain,r.commit_number AS committed FROM session_parse r JOIN session s ON s.id=r.session_id JOIN input_key i ON i.pk=r.input_pk WHERE i.id='stored-database'", &[]).unwrap();
     assert_eq!(commit.len(), 1);
     assert_eq!(
         commit[0]["id"],
@@ -310,7 +311,7 @@ fn capture_continues_the_input_at_the_observed_path() {
             .stored,
         progress.stored
     );
-    assert_eq!(reader.query("SELECT s.id,r.chain,r.committed FROM session_parse r JOIN session s ON s.id=r.session_id JOIN input_ref i ON i.pk=r.input_pk WHERE i.id='stored-database'", &[]).unwrap(), commit);
+    assert_eq!(reader.query("SELECT s.id,r.chain,r.commit_number AS committed FROM session_parse r JOIN session s ON s.id=r.session_id JOIN input_key i ON i.pk=r.input_pk WHERE i.id='stored-database'", &[]).unwrap(), commit);
 }
 
 #[test]
@@ -352,7 +353,7 @@ fn a_database_pass_yields_when_its_waiting_parser_has_no_local_work() {
     let mut discovering = Pass::default();
     let (deferred, changed) = engine
         .capture_databases(
-            &[collect::Found {
+            &[collect::FoundFile {
                 path: db.clone(),
                 origin,
             }],
@@ -365,11 +366,11 @@ fn a_database_pass_yields_when_its_waiting_parser_has_no_local_work() {
     assert!(!discovering.capture_pending);
     assert!(
         !engine.captures.pending(),
-        "confirmed bytes need their first reading"
+        "confirmed bytes need their first parse"
     );
     let plan = engine.stored_plan(&db).unwrap().unwrap();
     let mut parsed = Pass::default();
-    engine.execute(vec![plan], &mut parsed).unwrap();
+    engine.execute_plans(vec![plan], &mut parsed).unwrap();
     assert!(parsed.errors.is_empty(), "{parsed:?}");
     let before = engine
         .reads

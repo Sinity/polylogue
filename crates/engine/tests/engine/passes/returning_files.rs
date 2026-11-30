@@ -7,8 +7,8 @@ fn observed(w: &ClaudeHome) -> Vec<(String, Option<i64>)> {
         .reader()
         .unwrap()
         .query(
-            "SELECT o.class, r.chain FROM a.observation o
-             LEFT JOIN a.revision r ON r.input = o.input AND r.number = o.revision
+            "SELECT o.kind, r.chain FROM inputs.observation o
+             LEFT JOIN inputs.revision r ON r.input = o.input AND r.number = o.revision
              ORDER BY o.id",
             &[],
         )
@@ -16,7 +16,7 @@ fn observed(w: &ClaudeHome) -> Vec<(String, Option<i64>)> {
         .into_iter()
         .map(|row| {
             (
-                row["class"].as_str().unwrap().to_owned(),
+                row["kind"].as_str().unwrap().to_owned(),
                 row["chain"].as_i64(),
             )
         })
@@ -24,7 +24,7 @@ fn observed(w: &ClaudeHome) -> Vec<(String, Option<i64>)> {
 }
 
 fn chains(w: &ClaudeHome) -> i64 {
-    w.count("SELECT count(DISTINCT chain) AS n FROM a.revision")
+    w.count("SELECT count(DISTINCT chain) AS n FROM inputs.revision")
 }
 
 /// A file that disappears and comes back, or is replaced by another inode
@@ -138,15 +138,15 @@ fn a_growing_capture_log_appends_to_one_chain() {
         .reads()
         .reader()
         .unwrap()
-        .query("SELECT produced FROM a.revision ORDER BY number", &[])
+        .query("SELECT kind FROM inputs.revision ORDER BY number", &[])
         .unwrap()
         .into_iter()
-        .map(|row| row["produced"].as_str().unwrap().to_owned())
+        .map(|row| row["kind"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(produced, ["first", "appended", "appended", "appended"]);
     assert_eq!(chains(&w), 1);
     assert_eq!(
-        w.count("SELECT sum(length) AS n FROM a.extent"),
+        w.count("SELECT sum(length) AS n FROM inputs.extent"),
         log.len() as i64
     );
     let reads = w.reads();
@@ -161,7 +161,7 @@ fn a_growing_capture_log_appends_to_one_chain() {
     );
 }
 
-/// A reading declares one wire shape per record kind and path (docs/archive.md,
+/// A parse declares one field shapes per record kind and path (docs/archive.md,
 /// the wire-shape tables). A capture log whose early range holds a capture
 /// read from the page's turns and whose later range holds one read from the
 /// provider's own conversation is read to its end: the two session
@@ -206,7 +206,7 @@ fn capture_log_with_mixed_captures_is_read_to_its_end() {
         .reads()
         .reader()
         .unwrap()
-        .query("SELECT CASE WHEN state='failed' AND failure_kind='refused' THEN 'refused' WHEN state='failed' THEN 'failed' WHEN waiting>0 THEN 'waiting' ELSE 'done' END AS status, parsed_to AS parsed_upto FROM parse_state", &[])
+        .query("SELECT CASE WHEN state='failed' AND failure_kind='refused' THEN 'refused' WHEN state='failed' THEN 'failed' WHEN waiting>0 THEN 'waiting' ELSE 'done' END AS status, parsed_length AS parsed_upto FROM parse_state", &[])
         .unwrap();
     assert_eq!(
         state,
@@ -214,25 +214,34 @@ fn capture_log_with_mixed_captures_is_read_to_its_end() {
     );
 }
 
-/// Chains of one input that hold the same bytes share their blobs: the
-/// segment log holds each content once, whatever number of chains cite it
-/// (docs/archive.md, stored inputs).
+/// A rewrite whose bytes are exactly those of an earlier chain of the same
+/// input continues that chain with a revision of its own and no new extent:
+/// the same bytes never make a second chain, and the segment log holds each
+/// content once (docs/archive.md, stored inputs).
 #[test]
-fn chains_with_the_same_bytes_store_them_once() {
+fn a_rewrite_equal_to_an_earlier_chain_continues_it() {
     let w = ClaudeHome::new();
     let one = user("u1", "same", "the same body every time");
     let other = user("u1", "same", "a different body");
     let path = w.file("same.jsonl");
     let (mut engine, _lock) = w.engine(64 << 20);
-    for bytes in [&one, &other, &one, &other, &one] {
+    for (bytes, text) in [
+        (&one, "the same body every time"),
+        (&other, "a different body"),
+        (&one, "the same body every time"),
+        (&other, "a different body"),
+        (&one, "the same body every time"),
+    ] {
         fs::write(&path, bytes).unwrap();
         assert!(engine.run_pass().unwrap().errors.is_empty());
+        assert_eq!(w.texts("same"), [text]);
     }
-    assert_eq!(chains(&w), 5);
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.extent"), 5);
-    assert_eq!(w.count("SELECT count(*) AS n FROM a.blob"), 2);
+    assert_eq!(chains(&w), 2);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), 5);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.extent"), 2);
+    assert_eq!(w.count("SELECT count(*) AS n FROM inputs.blob"), 2);
     assert_eq!(
-        w.count("SELECT sum(size) AS n FROM a.blob"),
+        w.count("SELECT sum(length) AS n FROM inputs.blob"),
         (one.len() + other.len()) as i64
     );
 }

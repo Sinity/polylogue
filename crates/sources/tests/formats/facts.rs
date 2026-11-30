@@ -1,9 +1,10 @@
 //! Hand-written `facts.json` beside each input records what a reader of
 //! the archive sees: sessions and links, ordered messages, roles, times,
-//! parents, text, and tool calls and results. The facts come from the
-//! input and the format docs. A refresh of `expected.json` leaves them
-//! intact. Content-addressed IDs are derived from the specified input
-//! bytes. See the Goldens section of `docs/testing.md` for the format.
+//! parents, text, tool calls and results, and the record accounting (how
+//! many records, and which were used, skipped or unreadable). The facts
+//! come from the input and the format docs and are never regenerated from
+//! parser output. Content-addressed IDs are derived from the specified
+//! input bytes. See the Goldens section of `docs/testing.md` for the format.
 
 use super::golden::{cases, parse_case, source_bytes};
 use polylogue_model::{Block, IdKind, Output, Session, Timestamp};
@@ -48,7 +49,15 @@ fn parser_outputs_match_the_hand_written_facts() {
                 continue;
             }
         };
-        let parsed = projection(&step.output, &origin, facts.get("events").is_some());
+        let mut parsed = projection(&step.output, &origin, facts.get("events").is_some());
+        if facts.get("counts").is_some() {
+            parsed["counts"] = json!({
+                "records": step.counts.records,
+                "used": step.counts.used,
+                "skipped": step.counts.skipped,
+                "unreadable": step.counts.unreadable,
+            });
+        }
         let mut differences = Vec::new();
         differ("", &facts, &parsed, &mut differences);
         if !differences.is_empty() {

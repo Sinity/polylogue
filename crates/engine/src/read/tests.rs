@@ -1,6 +1,25 @@
 use super::*;
 
-fn stats(source: &Imported) -> hashed_blobs::VerificationStats {
+impl ImportedBlobReader {
+    /// One stored blob read forward with its verification counted.
+    fn open(
+        store: &polylogue_store::blobs::Blobs,
+        hash: polylogue_model::BlobHash,
+        length: u64,
+    ) -> polylogue_store::Result<Self> {
+        Ok(Self {
+            reader: Decoder::Plain(Box::new(store.read_plain(
+                &hashed_blobs::Hash(hash.0),
+                length,
+                || Ok(()),
+            )?)),
+            start: 0,
+            pending: Vec::new(),
+        })
+    }
+}
+
+fn stats(source: &ImportedBlobReader) -> hashed_blobs::VerificationStats {
     match &source.reader {
         Decoder::Plain(reader) => reader.stats(),
         Decoder::Chain(_) | Decoder::Unopened(_) => panic!("the plain reader is the counted case"),
@@ -25,7 +44,7 @@ fn stored_bytes_are_opened_at_their_first_read() {
     assert!(engine.run_pass().unwrap().errors.is_empty());
     let blobs = std::sync::Arc::clone(&engine.blobs);
     let (input, chain, length): (String, i64, i64) =
-        rusqlite::Connection::open(home.root.join("archive.db"))
+        rusqlite::Connection::open(home.root.join("archive/inputs.db"))
             .unwrap()
             .query_row("SELECT input, chain, length FROM revision", [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -41,14 +60,14 @@ fn stored_bytes_are_opened_at_their_first_read() {
         .single_file_blob()
         .expect("one complete segment blob");
     let extent = blobs.extent(&hashed_blobs::Hash(hash.0)).unwrap();
-    let file = home.root.join(&extent.segment);
+    let file = home.root.join("archive").join(&extent.segment);
     let aside = home.root.join("aside.hb");
     std::fs::rename(&file, &aside).unwrap();
     // A plan holds no open file: making one succeeds, reading it fails.
-    let mut missing = Imported::from_chain(stored.clone(), std::sync::Arc::clone(&blobs));
+    let mut missing = ImportedBlobReader::from_chain(stored.clone(), std::sync::Arc::clone(&blobs));
     assert!(missing.read_range(0, 16).is_err());
     std::fs::rename(&aside, &file).unwrap();
-    let mut present = Imported::from_chain(stored, blobs);
+    let mut present = ImportedBlobReader::from_chain(stored, blobs);
     assert_eq!(present.read_range(0, 1).unwrap(), b"{");
 }
 
@@ -66,7 +85,7 @@ fn imported_ranges_decode_each_checked_frame_once_and_release_consumed_chunks() 
     let (engine, _lock) = crate::import::tests::engine(&home, 64 << 20);
     let size = 10 * 1024 * 1024;
     let hash = commit_blob(&engine, std::io::repeat(b'x').take(size as u64));
-    let mut source = Imported::open(&engine.blobs, hash, size as u64).unwrap();
+    let mut source = ImportedBlobReader::open(&engine.blobs, hash, size as u64).unwrap();
     let verified = stats(&source);
     assert_eq!(verified.decoded_bytes, 0);
     let chunk = 1024;
@@ -93,7 +112,7 @@ fn imported_ranges_keep_only_the_incomplete_record_overlap() {
     let home = polylogue_testkit::ClaudeHome::new();
     let (engine, _lock) = crate::import::tests::engine(&home, 64 << 20);
     let hash = commit_blob(&engine, b"complete\npartial\n".as_slice());
-    let mut source = Imported::open(&engine.blobs, hash, 17).unwrap();
+    let mut source = ImportedBlobReader::open(&engine.blobs, hash, 17).unwrap();
     assert_eq!(source.read_range(0, 12).unwrap(), b"complete\npar");
     source.consume(9);
     assert_eq!(source.pending, b"par");
@@ -108,7 +127,7 @@ fn a_smaller_parse_range_can_reuse_already_decoded_overlap() {
     let home = polylogue_testkit::ClaudeHome::new();
     let (engine, _lock) = crate::import::tests::engine(&home, 64 << 20);
     let hash = commit_blob(&engine, b"0123456789abcdef".as_slice());
-    let mut source = Imported::open(&engine.blobs, hash, 16).unwrap();
+    let mut source = ImportedBlobReader::open(&engine.blobs, hash, 16).unwrap();
     assert_eq!(source.read_range(0, 14).unwrap(), b"0123456789abcd");
     source.consume(0);
     assert_eq!(source.read_range(0, 14).unwrap(), b"0123456789abcd");
@@ -178,9 +197,6 @@ fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
     }
     polylogue_testkit::delete_index(&home.root);
     let (engine, _lock) = crate::import::tests::engine(&home, CHUNK as u64);
-    // The pool writes through upkeep: the index is installed empty first.
-    polylogue_store::fixture::install_empty_rebuild(&engine.archive, &engine.writer.sender())
-        .unwrap();
     let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
     let mut plans = Vec::new();
     for (path, ..) in &expected {
@@ -204,7 +220,7 @@ fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
             None,
             progress.stored,
             0,
-            Bytes::Import(Arc::new(Mutex::new(Imported::from_chain(
+            Bytes::Import(Arc::new(Mutex::new(ImportedBlobReader::from_chain(
                 stored,
                 Arc::clone(&engine.blobs),
             )))),
@@ -247,8 +263,10 @@ fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
     let completed: Vec<_> = received
         .into_iter()
         .map(|finished| match finished {
-            crate::pool::Finished::Range(done) => *done,
-            crate::pool::Finished::Chain(_) | crate::pool::Finished::Captured(_) => {
+            crate::pool::FinishedJob::Range(done) => *done,
+            crate::pool::FinishedJob::Chain(_)
+            | crate::pool::FinishedJob::Captured(_)
+            | crate::pool::FinishedJob::Export(_) => {
                 panic!("expected a range")
             }
         })
@@ -288,7 +306,7 @@ fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
     drop(pool);
     engine.writer.flush().unwrap();
     for result in received {
-        let crate::pool::Finished::Range(result) = result else {
+        let crate::pool::FinishedJob::Range(result) = result else {
             panic!("expected a range");
         };
         let result = *result;
@@ -378,7 +396,7 @@ fn a_submit_waiting_for_room_returns_when_a_stop_is_requested() {
             None,
             progress.stored,
             0,
-            Bytes::Import(Arc::new(Mutex::new(Imported::from_chain(
+            Bytes::Import(Arc::new(Mutex::new(ImportedBlobReader::from_chain(
                 stored,
                 Arc::clone(&engine.blobs),
             )))),
@@ -435,8 +453,10 @@ fn a_submit_waiting_for_room_returns_when_a_stop_is_requested() {
     let completed: Vec<_> = received
         .into_iter()
         .map(|finished| match finished {
-            crate::pool::Finished::Range(done) => *done,
-            crate::pool::Finished::Chain(_) | crate::pool::Finished::Captured(_) => {
+            crate::pool::FinishedJob::Range(done) => *done,
+            crate::pool::FinishedJob::Chain(_)
+            | crate::pool::FinishedJob::Captured(_)
+            | crate::pool::FinishedJob::Export(_) => {
                 panic!("expected a range")
             }
         })
@@ -486,7 +506,7 @@ fn source_range_binds_opened_file_and_rejects_swaps() {
     let (bytes, observed) = read_source_range(&path, 0, facts.size, Some(facts)).unwrap();
     assert_eq!(bytes, b"original body");
     {
-        use polylogue_store::capture_read::{FileSnapshot, FileTime};
+        use polylogue_store::source_read::{FileSnapshot, FileTime};
         use std::os::unix::fs::MetadataExt;
         assert_eq!(
             observed,
@@ -524,11 +544,20 @@ fn source_range_refuses_a_file_changed_since_planning() {
     ];
     for rewrite in rewrites {
         std::fs::write(&path, original).unwrap();
-        let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        let planned = std::fs::metadata(&path).unwrap();
+        let facts = FileFacts::of(&planned);
         std::fs::write(&path, rewrite).unwrap();
+        // A rewrite within the filesystem's time granularity keeps the old
+        // modification time; set a later one so only the change is tested.
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(planned.modified().unwrap() + std::time::Duration::from_secs(1))
+            .unwrap();
         let now = FileFacts::of(&std::fs::metadata(&path).unwrap());
         assert_eq!(now.inode, facts.inode);
+        assert_ne!(now.mtime_ns, facts.mtime_ns);
         let refused = read_source_range(&path, 12, facts.size, Some(facts))
             .expect_err("a changed source must be compared again");
         assert!(crate::EngineError::from(refused).source_changed());
@@ -571,7 +600,7 @@ fn new_empty_file_has_body_and_eof_without_progress() {
     let mut context = engine.source_read_context(
         &path,
         origin.name,
-        polylogue_store::capture_read::ReadRoute::NativeCapture,
+        polylogue_store::source_read::ReadRoute::NativeCapture,
     );
     context.facts = Some(facts);
     job.source_read = Some(context);
@@ -583,11 +612,11 @@ fn new_empty_file_has_body_and_eof_without_progress() {
     let source_read = prepared.batch.capture_read.as_ref().unwrap();
     assert_eq!(
         source_read.range,
-        polylogue_store::capture_read::RawRange { start: 0, end: 0 }
+        polylogue_store::source_read::RawRange { start: 0, end: 0 }
     );
     assert_eq!(source_read.raw_total, Some(0));
     assert!(
-        matches!(&source_read.generation, Some(polylogue_store::capture_read::ObservedState::File { observed, .. }) if observed.size == 0)
+        matches!(&source_read.file_state, Some(polylogue_store::source_read::SourceFileState::File { observed, .. }) if observed.size == 0)
     );
     let results = engine.writer.store_group(vec![prepared]).unwrap();
     assert!(results.into_iter().all(|result| result.is_ok()));
@@ -744,7 +773,7 @@ fn parser_error_keeps_checkpoint_and_eof_across_reopen() {
         assert_eq!(progress.state.parsed_to(), first.len() as u64);
         assert!(
             (progress.state != polylogue_model::chain::ChainState::Unparsed),
-            "the valid prefix keeps its reading"
+            "the valid prefix keeps its parse"
         );
         assert_eq!(
             reader
@@ -798,7 +827,7 @@ fn parser_error_keeps_checkpoint_and_eof_across_reopen() {
         // The parser failure is the chain's parse state (docs/archive.md).
         assert_eq!(
             wire.coverage[0].status(),
-            polylogue_store::wire_shapes::CoverageStatus::Failed
+            polylogue_store::wire_shapes::ParseStatus::Failed
         );
         drop(reader);
         assert_eq!(

@@ -21,9 +21,6 @@ pub(super) fn install(
         ));
     }
     let script = super::completion_script(shell, program).map_err(io::Error::other)?;
-    if arguments.dry_run && !arguments.remove {
-        return output.write_all(script.as_bytes());
-    }
     let paths = &startup.config.paths;
     let path = match shell {
         "zsh" => paths
@@ -37,6 +34,18 @@ pub(super) fn install(
             .join(format!("{program}.fish")),
         _ => unreachable!("only shell targets reach shell installation"),
     };
+    // A preview is the script the package installs; with `--json`, the
+    // script and where it would go.
+    if arguments.dry_run && !arguments.remove {
+        if json {
+            return writeln!(
+                output,
+                "{}",
+                serde_json::json!({"dry_run": true, "files": [path], "content": script})
+            );
+        }
+        return output.write_all(script.as_bytes());
+    }
     let read = |path: &std::path::Path| {
         File::read(path).map_err(|error| io::Error::new(error.kind(), format!("{error}; print the managed script with `polylogue install {shell} --dry-run --program {program}`")))
     };
@@ -65,11 +74,14 @@ pub(super) fn install(
     let startup_bytes = startup_file
         .as_ref()
         .map(|file| {
-            edit_startup_file(
+            let close = format!("{marker} end");
+            crate::installation::edit_marked_block(
                 file.current().unwrap_or_default(),
                 &marker,
-                &source,
+                &close,
+                &format!("{marker}\n{source}\n{close}\n"),
                 arguments.remove,
+                "shell startup",
             )
         })
         .transpose()?;
@@ -144,54 +156,6 @@ pub(super) fn install(
         }
     }
     Ok(())
-}
-
-fn edit_startup_file(
-    current: &[u8],
-    marker: &str,
-    source: &str,
-    remove: bool,
-) -> io::Result<Vec<u8>> {
-    let text = std::str::from_utf8(current)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    let start = format!("{marker}\n");
-    let end = format!("{marker} end\n");
-    let starts: Vec<_> = text
-        .match_indices(&start)
-        .filter(|(at, _)| *at == 0 || text.as_bytes()[at - 1] == b'\n')
-        .collect();
-    let ends: Vec<_> = text
-        .match_indices(&end)
-        .filter(|(at, _)| *at == 0 || text.as_bytes()[at - 1] == b'\n')
-        .collect();
-    let block = format!("{start}{source}\n{end}");
-    let result = match (starts.as_slice(), ends.as_slice()) {
-        ([], []) if remove => return Ok(current.to_vec()),
-        ([], []) => format!(
-            "{text}{}{block}",
-            if text.is_empty() || text.ends_with('\n') {
-                ""
-            } else {
-                "\n"
-            }
-        ),
-        ([(from, _)], [(until, _)]) if from < until => {
-            let after = until + end.len();
-            format!(
-                "{}{}{}",
-                &text[..*from],
-                if remove { "" } else { &block },
-                &text[after..]
-            )
-        }
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "the Polylogue shell startup block has incomplete or repeated markers",
-            ));
-        }
-    };
-    Ok(result.into_bytes())
 }
 
 pub(super) fn picker_script(shell: &str, program: &str) -> String {

@@ -26,7 +26,7 @@ fn extension_id_matches_the_manifest_key() {
 }
 
 fn host(w: &TestDaemon) -> Arc<BrowserHost> {
-    Arc::new(BrowserHost::at(&w.config, &w.daemon.archive).unwrap())
+    Arc::new(BrowserHost::at(&w.config, w.daemon.address().socket).unwrap())
 }
 
 struct Answer {
@@ -92,7 +92,7 @@ fn capture(provider_session: &str, text: &str) -> Vec<u8> {
     json!({
         "polylogue_capture_kind": "browser_llm_session",
         "schema_version": 1,
-        "provenance": {"captured_at": "2026-03-01T10:00:00Z", "source_url": "https://chatgpt.com/c/x"},
+        "provenance": {"captured_at": "2026-03-01T10:00:00Z", "source_url": format!("https://chatgpt.com/c/{provider_session}")},
         "session": {
             "provider": "chatgpt",
             "provider_session_id": provider_session,
@@ -182,9 +182,9 @@ fn config_at(dir: &std::path::Path) -> polylogue_engine::Config {
 }
 
 fn host_without_daemon(dir: &std::path::Path) -> Arc<BrowserHost> {
-    let archive = polylogue_store::Archive::at(&dir.join("archive"));
     let config = config_at(dir);
-    Arc::new(BrowserHost::at(&config, &archive).unwrap())
+    // No daemon answers on this socket.
+    Arc::new(BrowserHost::at(&config, dir.join("daemon.sock")).unwrap())
 }
 
 #[test]

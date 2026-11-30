@@ -10,7 +10,7 @@ fn catalog_refuses_unknown_blank_and_primary_owned_values() {
         Err(Error::Blank(_))
     ));
     assert!(matches!(
-        current("signal.interrupts_per_hour", None, SettingMode::Primary),
+        current("notice.interrupts_per_hour", None, SettingMode::Primary),
         Err(Error::SinexOwned(_))
     ));
     assert!(matches!(
@@ -59,7 +59,7 @@ fn typed_values_refuse_invalid_minutes_counts_and_plans() {
             "civil minutes from 0 through 1439",
         ),
         (
-            "signal.interrupts_per_hour",
+            "notice.interrupts_per_hour",
             "-1",
             "a nonnegative whole interrupt count",
         ),
@@ -132,22 +132,20 @@ fn setting_conflict_picks_no_default_and_spares_other_keys() {
         reference("annotation:setting@right"),
     ];
     let snapshot = Snapshot::new([
-        Current {
+        SettingValue {
             key: "browser.actions".into(),
             kind: Kind::Boolean,
             default: Some(Value::Boolean(false)),
             scope: Scope::Archive,
-            supplier: "polylogue".into(),
             value: Some(Value::Boolean(true)),
             authored: None,
             conflicts: conflict.clone(),
         },
-        Current {
+        SettingValue {
             key: "reading.alternates".into(),
             kind: Kind::Alternates,
             default: Some(Value::Alternates(vec![])),
             scope: Scope::Archive,
-            supplier: "polylogue".into(),
             value: Some(Value::Alternates(vec!["translation:pl".into()])),
             authored: None,
             conflicts: vec![],
@@ -161,25 +159,7 @@ fn setting_conflict_picks_no_default_and_spares_other_keys() {
 }
 
 #[test]
-fn old_drive_setting_replays_but_is_not_a_current_control() {
-    assert_eq!(
-        parse("drive.ai-studio", "on", SettingMode::Standalone).unwrap(),
-        Value::Boolean(true)
-    );
-    assert_eq!(
-        parse("drive.ai-studio", "off", SettingMode::Standalone).unwrap(),
-        Value::Boolean(false)
-    );
-    assert!(
-        CATALOG
-            .iter()
-            .all(|declaration| declaration.key != "drive.ai-studio")
-    );
-    let hint = historical_hint("drive.ai-studio").unwrap();
-    assert_eq!(
-        hint,
-        "This setting is historical. Use `polylogue install drive` to authorize collection or `polylogue install drive --remove` to revoke it."
-    );
+fn drive_client_id_is_text() {
     assert_eq!(
         parse(
             "drive.client_id",

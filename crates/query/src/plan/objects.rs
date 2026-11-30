@@ -13,14 +13,29 @@ fn built_in_catalog() -> Arc<Catalog> {
 }
 
 /// The version of the built-in declarations, independent of transport vocabulary.
-/// This belongs in execution bindings, never in question identity.
+/// This belongs in execution bindings, never in query identity.
 /// The built-in catalog is fixed for the life of the process, so it is hashed once.
 pub fn catalog_fingerprint() -> &'static str {
     static FINGERPRINT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         // Catalog has no arbitrary JSON maps; derived struct serialization has stable
         // field order even when serde_json's preserve_order feature is enabled.
-        let bytes =
-            serde_json::to_vec(&*built_in_catalog()).expect("built-in catalog is serializable");
+        // Help text does not change what a query means, so editing it must
+        // not stale stored runs.
+        let mut meaning = (*built_in_catalog()).clone();
+        for unit in &mut meaning.units {
+            unit.help.clear();
+            for field in &mut unit.fields {
+                field.help.clear();
+                field.read_as.clear();
+            }
+        }
+        for function in &mut meaning.functions {
+            function.help.clear();
+        }
+        for extension in &mut meaning.extensions {
+            extension.help.clear();
+        }
+        let bytes = serde_json::to_vec(&meaning).expect("built-in catalog is serializable");
         blake3::hash(&bytes).to_hex().to_string()
     });
     &FINGERPRINT
@@ -33,7 +48,7 @@ fn catalog(outputs: &[SourceOutput]) -> Arc<Catalog> {
     }
     catalog
 }
-fn parse_id(name: &str) -> Result<QuestionId, QueryError> {
+fn parse_id(name: &str) -> Result<QueryId, QueryError> {
     if name.len() != 64
         || !name
             .bytes()
@@ -44,14 +59,14 @@ fn parse_id(name: &str) -> Result<QuestionId, QueryError> {
         )));
     }
     polylogue_model::BlobHash::parse(name)
-        .map(|hash| QuestionId(hash.0))
+        .map(|hash| QueryId(hash.0))
         .map_err(|_| QueryError::invalid("invalid question identity"))
 }
 /// Parse the `query:<hash>` reference carried by saved figure denominators.
-pub fn question_id_from_reference(reference: &str) -> Result<QuestionId, QueryError> {
+pub fn query_id_from_reference(reference: &str) -> Result<QueryId, QueryError> {
     polylogue_model::Reference::parse(reference)
         .ok()
-        .and_then(|reference| reference.question_id())
+        .and_then(|reference| reference.query_id())
         .ok_or_else(|| QueryError::invalid("expected an exact lowercase query:<hash> reference"))
 }
 /// Saved names used by typed source and condition nodes, including nested
@@ -81,7 +96,7 @@ pub fn referenced_saved_names(query: &Query) -> Vec<String> {
 
 /// Kept results (`result:<id>`, by id) read as sources anywhere in the query,
 /// nested queries included. Syntax only, like [`referenced_saved_names`].
-pub fn referenced_kept_results(query: &Query) -> Vec<String> {
+pub fn referenced_saved_results(query: &Query) -> Vec<String> {
     let ids = std::cell::RefCell::new(BTreeSet::new());
     let mut query = query.clone();
     walk(
@@ -99,13 +114,13 @@ pub fn referenced_kept_results(query: &Query) -> Vec<String> {
         },
         &mut |_| Ok(()),
     )
-    .expect("collecting typed kept references is infallible");
+    .expect("collecting typed saved result references is infallible");
     ids.into_inner().into_iter().collect()
 }
 
 /// Saved query objects the parsed query names by hash. Other text, field
 /// values and saved names are not object lookups.
-pub fn referenced_question_ids(query: &Query) -> Vec<QuestionId> {
+pub fn referenced_query_ids(query: &Query) -> Vec<QueryId> {
     referenced_saved_names(query)
         .iter()
         .filter_map(|name| parse_id(name).ok())
@@ -181,8 +196,8 @@ fn edge_key(edge: &QueryEdge) -> String {
         QueryEdge::In { query } => format!("in:{query}"),
     }
 }
-fn inline_identity(query: &Query, catalog: &Catalog) -> Result<QuestionId, QueryError> {
-    identity::question_id(query, catalog, &BTreeMap::new()).map_err(language)
+fn inline_identity(query: &Query, catalog: &Catalog) -> Result<QueryId, QueryError> {
+    identity::query_id(query, catalog, &BTreeMap::new()).map_err(language)
 }
 fn edges(query: &Query, catalog: &Catalog) -> Result<Vec<QueryEdge>, QueryError> {
     let output = std::cell::RefCell::new(Vec::new());
@@ -229,7 +244,7 @@ fn edges(query: &Query, catalog: &Catalog) -> Result<Vec<QueryEdge>, QueryError>
     output.dedup();
     Ok(output)
 }
-fn dependencies(edges: &[QueryEdge]) -> Vec<QuestionId> {
+fn dependencies(edges: &[QueryEdge]) -> Vec<QueryId> {
     let mut ids = BTreeMap::new();
     for edge in edges {
         if let QueryEdge::Saved { query } | QueryEdge::Combine { query } | QueryEdge::In { query } =
@@ -239,6 +254,26 @@ fn dependencies(edges: &[QueryEdge]) -> Vec<QuestionId> {
         }
     }
     ids.into_values().collect()
+}
+/// An inline composition body saved as a definition, like a named input,
+/// unless one with its identity is already there.
+fn add_inline_definition(
+    query: &Query,
+    query_id: QueryId,
+    catalog: &Catalog,
+    definitions: &mut Vec<SavedQueryDefinition>,
+) -> Result<(), QueryError> {
+    if definitions.iter().any(|node| node.query_id == query_id) {
+        return Ok(());
+    }
+    definitions.push(SavedQueryDefinition {
+        query_id,
+        normal_form: identity::normal_form(query, catalog).map_err(language)?,
+        parameters: BTreeMap::new(),
+        query: query.clone(),
+        source_outputs: capture_outputs(query, catalog)?,
+    });
+    Ok(())
 }
 pub(super) fn from_plan(plan: &Plan) -> Result<QueryObject, QueryError> {
     if let Some(object) = &plan.saved_object {
@@ -257,21 +292,8 @@ pub(super) fn from_plan(plan: &Plan) -> Result<QueryObject, QueryError> {
                 first = false;
                 return Ok(());
             }
-            let question = inline_identity(query, &plan.identity_catalog)?;
-            if !saved_definitions
-                .iter()
-                .any(|node| node.query_id == question)
-            {
-                saved_definitions.push(SavedQueryDefinition {
-                    query_id: question,
-                    normal_form: identity::normal_form(query, &plan.identity_catalog)
-                        .map_err(language)?,
-                    parameters: BTreeMap::new(),
-                    query: query.clone(),
-                    source_outputs: capture_outputs(query, &plan.identity_catalog)?,
-                });
-            }
-            Ok(())
+            let query_id = inline_identity(query, catalog)?;
+            add_inline_definition(query, query_id, catalog, &mut saved_definitions)
         },
         &mut |_| Ok(()),
     )?;
@@ -279,7 +301,7 @@ pub(super) fn from_plan(plan: &Plan) -> Result<QueryObject, QueryError> {
     saved_definitions.dedup_by_key(|node| node.query_id);
     let edges = edges(&plan.identity, catalog)?;
     let object = QueryObject {
-        id: plan.question_id,
+        id: plan.query_id,
         normal_form: identity::normal_form(&plan.identity, catalog).map_err(language)?,
         parameters: BTreeMap::new(),
         query: plan.identity.clone(),
@@ -288,7 +310,6 @@ pub(super) fn from_plan(plan: &Plan) -> Result<QueryObject, QueryError> {
         dependencies: dependencies(&edges),
         edges,
     };
-    validate_object(&object)?;
     Ok(object)
 }
 fn all_outputs(object: &QueryObject) -> Result<Vec<SourceOutput>, QueryError> {
@@ -317,7 +338,7 @@ pub fn saved_query_bindings(
 ) -> Result<BTreeMap<String, Vec<crate::SavedQuery>>, QueryError> {
     validate_object(object)?;
     let catalog = runtime_catalog(object)?;
-    let mut saved = replay_bindings(object, &catalog)?.saved;
+    let mut saved = rerun_bindings(object, &catalog)?.saved;
     let id = object.id.to_string();
     let syntax = query_language::format::format_query(&object.query, &catalog).map_err(language)?;
     let (text, body) = (
@@ -345,7 +366,7 @@ pub fn saved_query_bindings(
 pub(super) fn root_definition(object: &QueryObject) -> SavedQueryDefinition {
     SavedQueryDefinition {
         query_id: object.id,
-        normal_form: object.normal_form.clone(),
+        normal_form: query_language::depth::json::clone(&object.normal_form),
         parameters: object.parameters.clone(),
         query: object.query.clone(),
         source_outputs: object.source_outputs.clone(),
@@ -355,16 +376,16 @@ pub(super) fn root_definition(object: &QueryObject) -> SavedQueryDefinition {
 /// Select a saved node and exactly its dependencies.
 pub(super) fn definition_with_dependencies(
     object: &QueryObject,
-    question: QuestionId,
+    query_id: QueryId,
 ) -> Result<(SavedQueryDefinition, Vec<SavedQueryDefinition>), QueryError> {
     validate_object(object)?;
-    let node = if question == object.id {
+    let node = if query_id == object.id {
         root_definition(object)
     } else {
         object
             .definitions
             .iter()
-            .find(|node| node.query_id == question)
+            .find(|node| node.query_id == query_id)
             .cloned()
             .ok_or_else(|| QueryError::invalid("saved query differs from its declared hash"))?
     };
@@ -391,7 +412,7 @@ pub(super) fn definition_with_dependencies(
 fn runtime_catalog(object: &QueryObject) -> Result<Arc<Catalog>, QueryError> {
     Ok(catalog(&all_outputs(object)?))
 }
-fn replay_bindings(object: &QueryObject, catalog: &Catalog) -> Result<Bindings, QueryError> {
+fn rerun_bindings(object: &QueryObject, catalog: &Catalog) -> Result<Bindings, QueryError> {
     let mut bindings = Bindings::default();
     let captured = std::sync::Arc::new(object.clone());
     for node in &object.definitions {
@@ -422,7 +443,7 @@ fn replay_bindings(object: &QueryObject, catalog: &Catalog) -> Result<Bindings, 
         if let OutputSource::Result { reference, part } = &output.source {
             let id = reference
                 .strip_prefix("result:")
-                .ok_or_else(|| QueryError::invalid("kept output has no stored result identity"))?;
+                .ok_or_else(|| QueryError::invalid("saved output has no stored result identity"))?;
             let unit = output.schema.unit.clone().unwrap_or_default();
             let columns = output
                 .schema
@@ -457,10 +478,10 @@ fn replay_bindings(object: &QueryObject, catalog: &Catalog) -> Result<Bindings, 
                     }
                 })
                 .collect();
-            let kept = bindings
-                .kept
+            let saved_result = bindings
+                .saved_results
                 .entry(id.to_owned())
-                .or_insert_with(|| crate::Kept {
+                .or_insert_with(|| crate::SavedResultSource {
                     output_metadata: Default::default(),
                     shape: None,
                     row_identity: false,
@@ -468,22 +489,22 @@ fn replay_bindings(object: &QueryObject, catalog: &Catalog) -> Result<Bindings, 
                     columns: vec![],
                     match_columns: vec![],
                 });
-            if !kept.unit.is_empty() && !unit.is_empty() && kept.unit != unit {
+            if !saved_result.unit.is_empty() && !unit.is_empty() && saved_result.unit != unit {
                 return Err(QueryError::invalid(
-                    "kept output parts disagree about their row domain",
+                    "saved output parts disagree about their row domain",
                 ));
             }
-            if kept.unit.is_empty() {
-                kept.unit = unit;
+            if saved_result.unit.is_empty() {
+                saved_result.unit = unit;
             }
             match part {
                 ResultPart::Rows => {
-                    kept.columns = columns;
-                    kept.output_metadata.rows = Some(output.schema.clone());
+                    saved_result.columns = columns;
+                    saved_result.output_metadata.rows = Some(output.schema.clone());
                 }
                 ResultPart::Matches => {
-                    kept.match_columns = columns;
-                    kept.output_metadata.matches = Some(output.schema.clone());
+                    saved_result.match_columns = columns;
+                    saved_result.output_metadata.matches = Some(output.schema.clone());
                 }
             }
         }
@@ -491,28 +512,36 @@ fn replay_bindings(object: &QueryObject, catalog: &Catalog) -> Result<Bindings, 
     Ok(bindings)
 }
 fn expand(query: &Query, catalog: &Catalog, bindings: &Bindings) -> Result<Query, QueryError> {
-    let text = query_language::format::format_query(query, catalog).map_err(language)?;
-    let (query, _) = crate::compile::source::expand_ast(query.clone(), &text, bindings)?;
+    let (query, _) = crate::compile::source::expand_ast(query.clone(), bindings)?;
     Ok(query_language::bind::bind(&query, catalog)
         .map_err(language)?
         .into_query())
 }
 fn check_node(
-    id: QuestionId,
+    id: QueryId,
     form: &serde_json::Value,
     parameters: &BTreeMap<String, String>,
     query: &Query,
     outputs: &[SourceOutput],
 ) -> Result<(), QueryError> {
     let catalog = catalog(outputs);
-    let actual = identity::question_id_from_normal_form(form, parameters).map_err(language)?;
-    if actual != id || identity::normal_form(query, &catalog).map_err(language)? != *form {
+    let actual = identity::query_id_from_normal_form(form, parameters).map_err(language)?;
+    // Normal forms are as deep as the query; the shared walkers compare and
+    // drop them without recursing on the stack.
+    use query_language::depth::json;
+    let written = identity::normal_form(query, &catalog).map_err(language)?;
+    let agrees = json::equal(&written, form);
+    json::drop(written);
+    if actual != id || !agrees {
         return Err(QueryError::invalid(
             "question identity, normal form and typed syntax disagree",
         ));
     }
     let bound = query_language::bind::bind(query, &catalog).map_err(language)?;
-    if identity::normal_form(bound.query(), &catalog).map_err(language)? != *form {
+    let rebound = identity::normal_form(bound.query(), &catalog).map_err(language)?;
+    let agrees = json::equal(&rebound, form);
+    json::drop(rebound);
+    if !agrees {
         return Err(QueryError::invalid(
             "saved question changes when bound to built-in declarations",
         ));
@@ -528,7 +557,7 @@ fn check_node(
 /// Check the object against the built-in declarations and the complete
 /// immutable set of definitions. This function performs no reads.
 pub fn validate_object(object: &QueryObject) -> Result<(), QueryError> {
-    let actual = identity::question_id_from_normal_form(&object.normal_form, &object.parameters)
+    let actual = identity::query_id_from_normal_form(&object.normal_form, &object.parameters)
         .map_err(language)?;
     if actual != object.id {
         return Err(QueryError::invalid(
@@ -536,7 +565,7 @@ pub fn validate_object(object: &QueryObject) -> Result<(), QueryError> {
         ));
     }
     for node in &object.definitions {
-        if identity::question_id_from_normal_form(&node.normal_form, &node.parameters)
+        if identity::query_id_from_normal_form(&node.normal_form, &node.parameters)
             .map_err(language)?
             != node.query_id
         {
@@ -589,9 +618,9 @@ pub fn validate_object(object: &QueryObject) -> Result<(), QueryError> {
             "question contains an unrelated saved definition",
         ));
     }
-    let bindings = replay_bindings(object, &catalog)?;
+    let bindings = rerun_bindings(object, &catalog)?;
     // A supplied schema cannot add a field outside the relation its saved
-    // definition declares. Kept outputs remain identified immutable inputs.
+    // definition declares. Saved outputs remain identified immutable inputs.
     for output in &catalog.source_outputs {
         if let OutputSource::Saved { name, arguments } = &output.source {
             let source = Query {
@@ -616,10 +645,10 @@ pub fn validate_object(object: &QueryObject) -> Result<(), QueryError> {
     let _ = expand(&object.query, &catalog, &bindings)?;
     Ok(())
 }
-/// Rebuild the same question from accepted execution inputs, without resolving
+/// Rebuild the same query from accepted execution inputs, without resolving
 /// saved names against a newer catalog snapshot.
-pub fn replay_binding(
-    binding: &polylogue_model::query_objects::ReplayBinding,
+pub fn rerun_binding(
+    binding: &polylogue_model::query_objects::RerunBinding,
 ) -> Result<Plan, QueryError> {
     let outputs: Vec<SourceOutput> = binding
         .source_outputs
@@ -642,28 +671,18 @@ pub fn replay_binding(
         walk(
             &mut query,
             &mut |query| {
-                let question = inline_identity(query, &catalog)?;
-                if question != binding.context.question
-                    && !definitions
-                        .iter()
-                        .any(|definition: &SavedQueryDefinition| definition.query_id == question)
-                {
-                    definitions.push(SavedQueryDefinition {
-                        query_id: question,
-                        normal_form: identity::normal_form(query, &catalog).map_err(language)?,
-                        parameters: BTreeMap::new(),
-                        query: query.clone(),
-                        source_outputs: capture_outputs(query, &catalog)?,
-                    });
+                let query_id = inline_identity(query, &catalog)?;
+                if query_id == binding.context.query {
+                    return Ok(());
                 }
-                Ok(())
+                add_inline_definition(query, query_id, &catalog, &mut definitions)
             },
             &mut |_| Ok(()),
         )?;
     }
     let edges = edges(&binding.bound_ast, &catalog)?;
     let object = QueryObject {
-        id: binding.context.question,
+        id: binding.context.query,
         normal_form: identity::normal_form(&binding.bound_ast, &catalog).map_err(language)?,
         parameters: BTreeMap::new(),
         query: binding.bound_ast.clone(),
@@ -678,7 +697,12 @@ pub fn replay_binding(
         .get("catalog")
         .map(String::as_str)
         .ok_or_else(|| QueryError::invalid("accepted execution has no catalog identity"))?;
-    let mut plan = replay(&object, expected)?;
+    if expected != catalog_fingerprint() {
+        return Err(QueryError::StaleCursor {
+            reason: "the query declarations changed since this run; run the query again".into(),
+        });
+    }
+    let mut plan = rerun(&object)?;
     plan.text = binding.original_text.clone();
     plan.definitions = binding
         .definitions
@@ -687,24 +711,20 @@ pub fn replay_binding(
             name: definition.name.clone(),
             revision: definition.revision.clone(),
             root: definition.root.clone(),
-            question_id: definition.query_id,
+            query_id: definition.query_id,
         })
         .collect();
     Ok(plan)
 }
 
 /// Reconstruct a pure plan without resolving current aliases or reading data.
-/// The caller obtains the expected version from its authenticated run context.
-pub fn replay(object: &QueryObject, expected_catalog: &str) -> Result<Plan, QueryError> {
-    if expected_catalog != catalog_fingerprint() {
-        return Err(QueryError::NotBuilt {
-            what: "the captured query catalog version".into(),
-        });
-    }
+/// The object is checked against the current declarations, which may have
+/// changed since it was stored.
+pub fn rerun(object: &QueryObject) -> Result<Plan, QueryError> {
     validate_object(object)?;
     let catalog = runtime_catalog(object)?;
     let original = query_language::bind::bind(&object.query, &catalog).map_err(language)?;
-    let bindings = replay_bindings(object, &catalog)?;
+    let bindings = rerun_bindings(object, &catalog)?;
     let expanded = expand(original.query(), &catalog, &bindings)?;
 
     let (expanded, expanded_text) = bind_spelled(&expanded, &catalog).map_err(language)?;
@@ -722,6 +742,6 @@ pub fn replay(object: &QueryObject, expected_catalog: &str) -> Result<Plan, Quer
         definitions: vec![],
         saved_definitions: object.definitions.clone(),
         identity_catalog: catalog,
-        question_id: object.id,
+        query_id: object.id,
     })
 }

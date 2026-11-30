@@ -4,12 +4,12 @@ use crate::archive::writer::agreement;
 use polylogue_model::{
     Reference, Route,
     bundle::fragments::seek::SourceTextPiece,
-    read::{ChainStep, Source, TraceCard},
+    read::{Source, TraceCard, TraceStep},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
 row! {
-    /// A reading of a message: its input and byte range, whether it is the
+    /// A parse of a message: its input and byte range, whether it is the
     /// shown one, and its chain's parse standing.
     struct TraceSource {
         input: String,
@@ -18,13 +18,11 @@ row! {
         source_end: u64,
         route: Route,
         shown: bool,
-        stored: u64,
     }
     statements {
         const OF_MESSAGE = "SELECT i.id AS input, s.chain, s.source_start, s.source_start + s.source_length AS source_end, s.route,
-            (s.input_pk=m.input_pk AND s.chain=m.source_chain) AS shown,
-            (SELECT max(r.length) FROM source_revision r WHERE r.input=i.id AND r.chain=s.chain) AS stored
-            FROM message m JOIN assembled_message_parse s ON s.message_pk=m.pk JOIN input_ref i ON i.pk=s.input_pk
+            (s.input_pk=m.input_pk AND s.chain=m.source_chain) AS shown
+            FROM message m JOIN composed_message_parse s ON s.message_pk=m.pk JOIN input_key i ON i.pk=s.input_pk
             WHERE m.id=?1 ORDER BY 6 DESC, i.id, s.chain";
     }
 }
@@ -39,11 +37,11 @@ row! {
         blob_offset: u64,
     }
     statements {
-        const COVERING = "SELECT e.blob, b.size, e.offset, e.length, e.blob_offset
-            FROM source_extent e JOIN source_blob b ON b.hash=e.blob
-            WHERE e.input=?1 AND e.chain=?2 AND e.offset<?3 AND e.offset+e.length>?4
-              AND e.offset>=coalesce((SELECT max(prior.offset) FROM source_extent prior WHERE prior.input=?1 AND prior.chain=?2 AND prior.offset<=?4),?4)
-            ORDER BY e.offset";
+        const COVERING = "SELECT e.blob, b.length AS size, e.chain_offset AS offset, e.length, e.blob_offset
+            FROM inputs.extent e JOIN inputs.blob b ON b.hash=e.blob
+            WHERE e.input=?1 AND e.chain=?2 AND e.chain_offset<?3 AND e.chain_offset+e.length>?4
+              AND e.chain_offset>=coalesce((SELECT max(prior.chain_offset) FROM inputs.extent prior WHERE prior.input=?1 AND prior.chain=?2 AND prior.chain_offset<=?4),?4)
+            ORDER BY e.chain_offset";
     }
 }
 
@@ -135,7 +133,7 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let mut card = TraceCard {
             item: reference.clone(),
-            chain: vec![ChainStep::Record {
+            chain: vec![TraceStep::Record {
                 reference: reference.clone(),
             }],
             missing: vec![
@@ -146,14 +144,14 @@ impl Reader<'_> {
         };
         let message_ref = Reference::Message(message.clone());
         if &message_ref != reference {
-            card.chain.push(ChainStep::Record {
+            card.chain.push(TraceStep::Record {
                 reference: message_ref,
             });
         }
         let message = crate::chain_names::resolved_message(conn, &message)?;
         let sources = conn.all(&TraceSource::OF_MESSAGE, [message.to_string()])?;
         if sources.is_empty() {
-            card.chain.push(ChainStep::Unavailable {
+            card.chain.push(TraceStep::Unavailable {
                 reason: "record source is unavailable".into(),
             });
         }
@@ -165,16 +163,16 @@ impl Reader<'_> {
             source_end: end,
             route,
             shown,
-            stored,
         } in sources
         {
             let state = crate::parse_state::state_of_input(conn, &input, chain)?;
+            let stored = crate::source::chain_length(conn, &input, chain)?.unwrap_or(0);
             if end < start {
                 return Err(StoreError::stored_data(
                     "record source byte end precedes its start",
                 ));
             }
-            card.chain.push(ChainStep::InputRecord {
+            card.chain.push(TraceStep::InputRecord {
                 input: input.clone(),
                 chain,
                 start,
@@ -183,13 +181,13 @@ impl Reader<'_> {
                 shown,
             });
             if end == start {
-                card.chain.push(ChainStep::Unavailable {
+                card.chain.push(TraceStep::Unavailable {
                     reason: format!("record byte end is not recorded for {input} chain {chain}"),
                 });
             } else {
                 self.check_bytes_present(&input, chain, start..end)?;
                 for extent in conn.all(&TraceExtent::COVERING, params![input, chain, end, start])? {
-                    card.chain.push(ChainStep::StoredBytes {
+                    card.chain.push(TraceStep::StoredBytes {
                         blob: polylogue_model::BlobHash(extent.blob),
                         size: extent.size,
                         offset: extent.offset,
@@ -216,15 +214,15 @@ impl Reader<'_> {
                 .as_str()
                 .to_owned();
                 if end > start && parsed_upto < end {
-                    card.chain.push(ChainStep::Unavailable{reason:"the current reader checkpoint does not cover this record; its original reader version is unavailable".into()});
+                    card.chain.push(TraceStep::Unavailable{reason:"the current reader checkpoint does not cover this record; its original reader version is unavailable".into()});
                 }
-                card.chain.push(ChainStep::ReaderVersion {
+                card.chain.push(TraceStep::ReaderVersion {
                     parse_version,
                     status,
                     parsed_upto,
                 });
             } else {
-                card.chain.push(ChainStep::Unavailable {
+                card.chain.push(TraceStep::Unavailable {
                     reason: format!("reader version is unavailable for {input} chain {chain}"),
                 });
             }
@@ -234,11 +232,11 @@ impl Reader<'_> {
     }
 }
 
-fn matching_input_bytes(conn: &Connection, sources: &[TraceSource]) -> Result<Vec<ChainStep>> {
-    let mut readings = BTreeMap::<(&str, u64, u64), BTreeSet<i64>>::new();
+fn matching_input_bytes(conn: &Connection, sources: &[TraceSource]) -> Result<Vec<TraceStep>> {
+    let mut parse_ranges = BTreeMap::<(&str, u64, u64), BTreeSet<i64>>::new();
     for source in sources {
         if source.source_end > source.source_start {
-            readings
+            parse_ranges
                 .entry((&source.input, source.source_start, source.source_end))
                 .or_default()
                 .insert(source.chain);
@@ -246,7 +244,7 @@ fn matching_input_bytes(conn: &Connection, sources: &[TraceSource]) -> Result<Ve
     }
     let mut by_input = BTreeMap::new();
     let mut steps = Vec::new();
-    for ((input, start, end), read_chains) in readings {
+    for ((input, start, end), read_chains) in parse_ranges {
         let agreements = match by_input.entry(input) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -261,7 +259,7 @@ fn matching_input_bytes(conn: &Connection, sources: &[TraceSource]) -> Result<Ve
         }
         chains.retain(|chain| !read_chains.contains(chain));
         if !chains.is_empty() {
-            steps.push(ChainStep::MatchingInputBytes {
+            steps.push(TraceStep::MatchingInputBytes {
                 input: input.to_owned(),
                 chains: chains.into_iter().collect(),
                 start,

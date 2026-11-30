@@ -1,6 +1,6 @@
 //! One SSE batch of change references, prepared before delivery.
 use super::Failure;
-use polylogue_model::ChangePosition;
+use polylogue_model::ReadPosition;
 use polylogue_query::Options;
 use polylogue_store::Reader;
 use serde::{Deserialize, Serialize};
@@ -50,7 +50,7 @@ fn write(file: &mut File, line: Line) -> Result<(), Failure> {
 fn check_change(
     change: &Value,
     component: Component,
-    target: &ChangePosition,
+    target: &ReadPosition,
 ) -> Result<(), Failure> {
     let kind = change["kind"].as_str();
     let allowed = match component {
@@ -58,7 +58,8 @@ fn check_change(
         Component::Index => matches!(kind, Some("session" | "removed")),
     };
     let bound = match component {
-        Component::Archive => target.archive,
+        // Annotations are counted by authored.db's commits.
+        Component::Archive => target.authored,
         Component::Index => target.index,
     };
     if !allowed
@@ -82,20 +83,25 @@ pub(crate) fn prepare_with(
 ) -> Result<File, Failure> {
     let previous = after
         .map(|s| {
-            ChangePosition::parse(s).ok_or_else(|| {
-                Failure::bad_value("after takes a position INDEX_INSTANCE:INDEX:ARCHIVE")
+            ReadPosition::parse(s).ok_or_else(|| {
+                Failure::bad_value(
+                    "after takes a position INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES",
+                )
             })
         })
         .transpose()?;
-    let target = reader.change_position()?;
+    let target = reader.read_position()?;
     let index_instance_changed = previous
         .as_ref()
         .is_some_and(|p| p.index_instance != target.index_instance);
     let replacement = previous.is_none() || index_instance_changed;
     if !replacement
-        && previous
-            .as_ref()
-            .is_some_and(|p| p.index > target.index || p.archive > target.archive)
+        && previous.as_ref().is_some_and(|p| {
+            p.index > target.index
+                || p.inputs > target.inputs
+                || p.authored > target.authored
+                || p.queries > target.queries
+        })
     {
         return Err(Failure::bad_request(
             "the change position is ahead of the archive",
@@ -111,7 +117,7 @@ pub(crate) fn prepare_with(
             index_instance_changed,
         },
     )?;
-    // Archive local order is meaningful only within archive.db. Index-side
+    // Archive local order is meaningful only within authored.db. Index-side
     // references follow as a separate component, never a combined chronology.
     let components = [
         (Component::Archive, "kind:annotation"),
@@ -148,7 +154,7 @@ pub(crate) fn prepare_with(
             seen_marks_of: None,
             saved: Default::default(),
             fields: Vec::new(),
-            kept: Default::default(),
+            saved_results: Default::default(),
             provider_catalog: None,
         };
         let program = polylogue_store::query::compile(&text, &opts)?;

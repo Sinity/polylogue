@@ -1,9 +1,8 @@
 //! Golden cases: `examples/sources/<origin>/<case>/` holds an input file
-//! (`input.jsonl`, `input.json`),
-//! the path it would have under the home directory (`path`), and the
-//! expected rows and accounting (`expected.json`). A parser bug is fixed by
-//! adding its input as a case. Expectations are edited from format knowledge;
-//! this harness only reads them.
+//! (`input.jsonl`, `input.json`), the path it would have under the home
+//! directory (`path`), and the hand-written facts the parse must give
+//! (`facts.json`, checked in `facts.rs`). A parser bug is fixed by adding
+//! its input as a case.
 
 use polylogue_sources::origin::by_name;
 use std::fs;
@@ -26,7 +25,7 @@ pub(super) fn cases() -> Vec<(String, PathBuf)> {
     cases
 }
 
-pub(super) fn parse_case(origin: &str, dir: &Path) -> Result<polylogue_sources::Step, String> {
+pub(super) fn parse_case(origin: &str, dir: &Path) -> Result<polylogue_sources::ParseStep, String> {
     let spec = by_name(origin).ok_or_else(|| format!("unknown origin {origin}"))?;
     let path = fs::read_to_string(dir.join("path")).map_err(|e| format!("path: {e}"))?;
     let path = Path::new(path.trim());
@@ -55,78 +54,6 @@ pub(super) fn source_bytes(dir: &Path) -> Result<Vec<u8>, String> {
         .find(|path| path.file_stem().is_some_and(|stem| stem == "input"))
         .ok_or("no input.* file")?;
     fs::read(input_file).map_err(|error| format!("input: {error}"))
-}
-
-fn run_case(origin: &str, dir: &Path) -> Result<(), String> {
-    let step = parse_case(origin, dir)?;
-    // Wire observations have their own independent shape/count tests. Historical
-    // conversation goldens keep their public record-accounting view.
-    let mut counts = serde_json::to_value(step.counts).map_err(|error| error.to_string())?;
-    counts
-        .as_object_mut()
-        .expect("counts object")
-        .remove("wire_shapes");
-    let value = sorted(serde_json::json!({"output": step.output, "counts": counts}));
-    let got = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())? + "\n";
-    let expected_path = dir.join("expected.json");
-    compare_expected(&expected_path, &value, &got)
-}
-
-fn compare_expected(
-    expected_path: &Path,
-    value: &serde_json::Value,
-    got: &str,
-) -> Result<(), String> {
-    match fs::read_to_string(expected_path) {
-        Ok(expected) => {
-            // Compared as values: a workspace build can turn on serde_json's
-            // preserve_order (through the Sinex crates), which changes key
-            // order but not content.
-            let expected: serde_json::Value =
-                serde_json::from_str(&expected).map_err(|e| e.to_string())?;
-            if &expected == value {
-                Ok(())
-            } else {
-                Err(format!(
-                    "output differs from {}; review the input and hand-written expectation\n{got}",
-                    expected_path.display()
-                ))
-            }
-        }
-        Err(error) => Err(format!("read {}: {error}", expected_path.display())),
-    }
-}
-
-#[test]
-fn missing_expectation_fails_without_creating_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let expected = dir.path().join("expected.json");
-    let value = serde_json::json!({"output": []});
-    assert!(compare_expected(&expected, &value, "{}\n").is_err());
-    assert!(!expected.exists());
-}
-
-#[test]
-fn goldens_hand_written_invalid_expectation_is_preserved() {
-    let dir = tempfile::tempdir().unwrap();
-    let expected = dir.path().join("expected.json");
-    fs::write(&expected, "invalid JSON").unwrap();
-    let value = serde_json::json!({});
-    assert!(compare_expected(&expected, &value, "{}\n").is_err());
-    assert_eq!(fs::read_to_string(&expected).unwrap(), "invalid JSON");
-}
-
-#[test]
-fn golden_cases() {
-    let mut failures = Vec::new();
-    let cases = cases();
-    assert!(!cases.is_empty(), "no golden cases found");
-    for (origin, case) in cases {
-        if let Err(e) = run_case(&origin, &case) {
-            failures.push(format!("{}: {e}", case.display()));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
 #[test]

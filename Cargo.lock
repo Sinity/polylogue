@@ -131,6 +131,45 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
+name = "asn1-rs"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7f43a50ac4fdca5df8e885c21b835997f0a1cdee65494a6847694a98652d9d8"
+dependencies = [
+ "asn1-rs-derive",
+ "asn1-rs-impl",
+ "displaydoc",
+ "nom",
+ "num-traits",
+ "rusticata-macros",
+ "thiserror",
+ "time",
+]
+
+[[package]]
+name = "asn1-rs-derive"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3109e49b1e4909e9db6515a30c633684d68cdeaa252f215214cb4fa1a5bfee2c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "synstructure 0.13.2",
+]
+
+[[package]]
+name = "asn1-rs-impl"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b18050c2cd6fe86c3a76584ef5e0baf286d038cda203eb6223df2cc413565f7"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "async-broadcast"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -173,7 +212,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 [[package]]
 name = "authored"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#44a4644f02a2818f972d18240ef4a23f0a5aec55"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#e769366245ffbeb80eb0069ef16b12ccf980be46"
 dependencies = [
  "blake3",
  "serde",
@@ -184,7 +223,7 @@ dependencies = [
 [[package]]
 name = "authored-generator"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#44a4644f02a2818f972d18240ef4a23f0a5aec55"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#e769366245ffbeb80eb0069ef16b12ccf980be46"
 dependencies = [
  "authored",
  "proptest",
@@ -284,6 +323,15 @@ checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
 
 [[package]]
 name = "bit-vec"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b71798fca2c1fe1086445a7258a4bc81e6e49dcd24c8d0dd9a1e57395b603f51"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "bit-vec"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5727b15fa97d4f4fee0a3b7c3d550ed0269f54329207b86388de918604e31269"
@@ -377,7 +425,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 [[package]]
 name = "canonical-json"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#44a4644f02a2818f972d18240ef4a23f0a5aec55"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#e769366245ffbeb80eb0069ef16b12ccf980be46"
 dependencies = [
  "blake3",
  "serde",
@@ -536,7 +584,7 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 [[package]]
 name = "command-surface"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#44a4644f02a2818f972d18240ef4a23f0a5aec55"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#e769366245ffbeb80eb0069ef16b12ccf980be46"
 dependencies = [
  "canonical-json",
  "http",
@@ -702,6 +750,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "der-parser"
+version = "10.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07da5016415d5a3c4dd39b11ed26f915f52fc4e0dc197d87908bc916e51bc1a6"
+dependencies = [
+ "asn1-rs",
+ "displaydoc",
+ "nom",
+ "num-bigint",
+ "num-traits",
+ "rusticata-macros",
+]
+
+[[package]]
 name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -724,7 +786,7 @@ dependencies = [
 [[package]]
 name = "devkit"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#44a4644f02a2818f972d18240ef4a23f0a5aec55"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#e769366245ffbeb80eb0069ef16b12ccf980be46"
 dependencies = [
  "blake3",
  "clap",
@@ -742,7 +804,7 @@ dependencies = [
 [[package]]
 name = "devkit-macros"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#44a4644f02a2818f972d18240ef4a23f0a5aec55"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#e769366245ffbeb80eb0069ef16b12ccf980be46"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1127,7 +1189,7 @@ dependencies = [
 [[package]]
 name = "git-identity"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#44a4644f02a2818f972d18240ef4a23f0a5aec55"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#e769366245ffbeb80eb0069ef16b12ccf980be46"
 dependencies = [
  "serde",
  "tempfile",
@@ -1156,7 +1218,7 @@ dependencies = [
 [[package]]
 name = "hashed-blobs"
 version = "0.1.1"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#44a4644f02a2818f972d18240ef4a23f0a5aec55"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#e769366245ffbeb80eb0069ef16b12ccf980be46"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -1760,6 +1822,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6877bb514081ee2a7ff5ef9de3281f14a4dd4bceac4c09388074a6b5df8a139a"
 
 [[package]]
+name = "minimal-lexical"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
+
+[[package]]
 name = "miniz_oxide"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1779,6 +1847,16 @@ dependencies = [
  "log",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "nom"
+version = "7.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
+dependencies = [
+ "memchr",
+ "minimal-lexical",
 ]
 
 [[package]]
@@ -1902,6 +1980,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oid-registry"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12f40cff3dde1b6087cc5d5f5d4d65712f34016a03ed60e9c08dcc392736b5b7"
+dependencies = [
+ "asn1-rs",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1971,6 +2058,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
+name = "pem"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d354a98a3d1251555de99e8fdd8afda05573c31b82f59063a7b0a29b5527f120"
+dependencies = [
+ "base64 0.23.1",
+ "serde_core",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2024,16 +2121,17 @@ dependencies = [
  "polylogue-query",
  "polylogue-reading",
  "polylogue-render",
- "polylogue-sinex",
  "polylogue-sources",
  "polylogue-store",
  "polylogue-testkit",
  "proptest",
  "query-language",
+ "rcgen",
  "reqwest",
  "rmcp",
  "rusqlite",
  "rustix",
+ "rustls-webpki",
  "schemars",
  "serde",
  "serde_json",
@@ -2043,6 +2141,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "toml",
  "tower",
@@ -2098,7 +2197,9 @@ dependencies = [
  "blake3",
  "canonical-json",
  "command-surface",
+ "hex",
  "jiff",
+ "proptest",
  "pulldown-cmark",
  "query-language",
  "references",
@@ -2106,7 +2207,6 @@ dependencies = [
  "serde",
  "serde_json",
  "signals",
- "tempfile",
  "thiserror",
  "unicode-normalization",
  "workspace-hack",
@@ -2230,6 +2330,7 @@ dependencies = [
  "proptest",
  "query-language",
  "rusqlite",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",
@@ -2377,10 +2478,11 @@ checksum = "007d8adb5ddab6f8e3f491ac63566a7d5002cc7ed73901f72057943fa71ae1ae"
 [[package]]
 name = "query-language"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#44a4644f02a2818f972d18240ef4a23f0a5aec55"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#e769366245ffbeb80eb0069ef16b12ccf980be46"
 dependencies = [
  "blake3",
  "canonical-json",
+ "hex",
  "jiff",
  "schemars",
  "serde",
@@ -2543,6 +2645,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcgen"
+version = "0.14.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8774e05a7d0de114588e6a28fe7e71694b82614ed569d86d8b389dfbc98b8ad8"
+dependencies = [
+ "pem",
+ "ring",
+ "rustls-pki-types",
+ "time",
+ "x509-parser",
+ "yasna",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2574,7 +2690,7 @@ dependencies = [
 [[package]]
 name = "references"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#44a4644f02a2818f972d18240ef4a23f0a5aec55"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#e769366245ffbeb80eb0069ef16b12ccf980be46"
 dependencies = [
  "serde",
  "thiserror",
@@ -2728,6 +2844,15 @@ name = "rustc-hash"
 version = "2.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
+
+[[package]]
+name = "rusticata-macros"
+version = "4.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "faf0c4a6ece9950b9abdb62b1cfcf2a68b3b67a10ba445b3bb85be2a293d0632"
+dependencies = [
+ "nom",
+]
 
 [[package]]
 name = "rustix"
@@ -2963,7 +3088,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 [[package]]
 name = "signal-delivery"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#44a4644f02a2818f972d18240ef4a23f0a5aec55"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#e769366245ffbeb80eb0069ef16b12ccf980be46"
 dependencies = [
  "futures-util",
  "serde_json",
@@ -3006,7 +3131,7 @@ dependencies = [
 [[package]]
 name = "signals"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#44a4644f02a2818f972d18240ef4a23f0a5aec55"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#e769366245ffbeb80eb0069ef16b12ccf980be46"
 dependencies = [
  "blake3",
  "jiff",
@@ -3025,7 +3150,7 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 [[package]]
 name = "sinex-macros"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/sinex?rev=4e8ed23ae549f963ba5944a8c8ad46e9bc572340#4e8ed23ae549f963ba5944a8c8ad46e9bc572340"
+source = "git+https://github.com/Sinity/sinex?rev=40dc6ffb560ea1b394bc7c7f7d770f21c86e1f8f#40dc6ffb560ea1b394bc7c7f7d770f21c86e1f8f"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3035,7 +3160,7 @@ dependencies = [
 [[package]]
 name = "sinex-model"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/sinex?rev=4e8ed23ae549f963ba5944a8c8ad46e9bc572340#4e8ed23ae549f963ba5944a8c8ad46e9bc572340"
+source = "git+https://github.com/Sinity/sinex?rev=40dc6ffb560ea1b394bc7c7f7d770f21c86e1f8f#40dc6ffb560ea1b394bc7c7f7d770f21c86e1f8f"
 dependencies = [
  "authored",
  "blake3",
@@ -3059,7 +3184,7 @@ dependencies = [
 [[package]]
 name = "sinex-protocol"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/sinex?rev=4e8ed23ae549f963ba5944a8c8ad46e9bc572340#4e8ed23ae549f963ba5944a8c8ad46e9bc572340"
+source = "git+https://github.com/Sinity/sinex?rev=40dc6ffb560ea1b394bc7c7f7d770f21c86e1f8f#40dc6ffb560ea1b394bc7c7f7d770f21c86e1f8f"
 dependencies = [
  "blake3",
  "canonical-json",
@@ -3075,7 +3200,7 @@ dependencies = [
 [[package]]
 name = "sinex-query"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/sinex?rev=4e8ed23ae549f963ba5944a8c8ad46e9bc572340#4e8ed23ae549f963ba5944a8c8ad46e9bc572340"
+source = "git+https://github.com/Sinity/sinex?rev=40dc6ffb560ea1b394bc7c7f7d770f21c86e1f8f#40dc6ffb560ea1b394bc7c7f7d770f21c86e1f8f"
 dependencies = [
  "command-surface",
  "jiff",
@@ -3183,6 +3308,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bf256ce5efdfa370213c1dabab5935a12e49f2c58d15e9eac2870d3b4f27263"
 dependencies = [
  "futures-core",
+]
+
+[[package]]
+name = "synstructure"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "728a70f3dbaf5bab7f0c4b1ac8d7ae5ea60a4b5549c8a5914361c99147a709d2"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -3757,7 +3893,7 @@ dependencies = [
 [[package]]
 name = "web-shell"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#44a4644f02a2818f972d18240ef4a23f0a5aec55"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#e769366245ffbeb80eb0069ef16b12ccf980be46"
 dependencies = [
  "command-surface",
  "http",
@@ -4045,6 +4181,7 @@ dependencies = [
  "clap_builder",
  "command-surface",
  "crc32fast",
+ "deranged",
  "form_urlencoded",
  "futures-channel",
  "futures-io",
@@ -4075,13 +4212,13 @@ dependencies = [
  "smallvec",
  "syn 2.0.119",
  "syn 3.0.9",
+ "time",
  "tokio",
  "tokio-util",
  "toml_datetime",
  "toml_parser",
  "uuid",
  "winnow",
- "zeroize",
 ]
 
 [[package]]
@@ -4089,6 +4226,24 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+
+[[package]]
+name = "x509-parser"
+version = "0.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202"
+dependencies = [
+ "asn1-rs",
+ "data-encoding",
+ "der-parser",
+ "lazy_static",
+ "nom",
+ "oid-registry",
+ "ring",
+ "rusticata-macros",
+ "thiserror",
+ "time",
+]
 
 [[package]]
 name = "xattr"
@@ -4116,6 +4271,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "yasna"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5f6765e852b9b4dc8e2a76843e4d64d1cea8e79bcde0b6901aea8e7c7f08282"
+dependencies = [
+ "bit-vec 0.9.1",
+ "time",
+]
+
+[[package]]
 name = "yoke"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4135,7 +4300,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
- "synstructure",
+ "synstructure 0.14.0",
 ]
 
 [[package]]
@@ -4241,7 +4406,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
- "synstructure",
+ "synstructure 0.14.0",
 ]
 
 [[package]]

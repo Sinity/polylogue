@@ -3,14 +3,14 @@
 
 use polylogue_engine::Config;
 use polylogue_store::{Archive, SqlValue};
-use polylogue_testkit::{Morrow, Set, session};
+use polylogue_testkit::{Morrow, MorrowSet, session};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
 #[test]
 fn morrow_has_one_delivered_session_brief() {
-    let morrow = Morrow::build(Set::Main);
+    let morrow = Morrow::build(MorrowSet::Main);
     let reads = morrow.reads();
     let reader = reads.reader().unwrap();
     let midnight = jiff::civil::Time::constant(0, 0, 0, 0);
@@ -39,7 +39,7 @@ fn morrow_has_one_delivered_session_brief() {
         "sender": "hook",
         "event": "session_brief",
         "outcome": "delivered",
-        "at": "2026-10-03T12:42:00.17Z",
+        "at": "2026-10-03T12:42:00.181Z",
     })];
     assert_eq!(rows("deliveries where outcome:delivered"), expected);
     assert_eq!(
@@ -100,7 +100,7 @@ fn count(w: &Morrow, sql: &str) -> i64 {
 /// back exactly from the store.
 #[test]
 fn original_bytes_survive_the_source() {
-    let probe = Morrow::build(Set::Main);
+    let probe = Morrow::build(MorrowSet::Main);
     let home = probe.home.clone();
     // Every provider file stored as an input of its own; the rest are side
     // files read with another (a subagent's .meta.json) or databases kept
@@ -117,7 +117,7 @@ fn original_bytes_survive_the_source() {
         "provider files that were never stored: {side:?}"
     );
     for rel in inputs.iter().map(|f| f.strip_prefix(&home).unwrap()) {
-        let w = Morrow::build(Set::Main);
+        let w = Morrow::build(MorrowSet::Main);
         let file = w.home.join(rel);
         let bytes = w.stored_bytes(&file).unwrap();
         if !polylogue_sources::ORIGINS
@@ -156,7 +156,7 @@ fn original_bytes_survive_the_source() {
 /// the appended message arrives.
 #[test]
 fn message_ids_survive_unrelated_changes() {
-    let w = Morrow::build(Set::Main);
+    let w = Morrow::build(MorrowSet::Main);
     let before = w.view();
     let project = w.file(".claude/projects/-home-op-morrow");
     // An unrelated session.
@@ -231,18 +231,18 @@ fn message_ids_survive_unrelated_changes() {
 /// the read, naming the blob; nothing is returned silently.
 #[test]
 fn a_corrupt_blob_fails_its_read() {
-    let w = Morrow::build(Set::Main);
+    let w = Morrow::build(MorrowSet::Main);
     let file =
         w.file(".claude/projects/-home-op-morrow/7f3a2c10-0002-4000-8000-000000000002.jsonl");
     let bytes = fs::read(&file).unwrap();
     assert_eq!(w.stored_bytes(&file).unwrap(), bytes);
-    let archive = rusqlite::Connection::open(Archive::at(&w.root).archive_db()).unwrap();
+    let archive = rusqlite::Connection::open(Archive::at(&w.root).paths().inputs_db()).unwrap();
     let descriptors: Vec<Vec<u8>> = archive
         .prepare(
-            "SELECT DISTINCT b.storage FROM extent e JOIN blob b ON b.hash=e.blob
+            "SELECT DISTINCT b.location FROM extent e JOIN blob b ON b.hash=e.blob
          JOIN observation o ON o.input=e.input WHERE CAST(o.path_bytes AS TEXT)=?1
          AND e.chain=(SELECT chain FROM revision WHERE input=e.input ORDER BY number DESC LIMIT 1)
-         ORDER BY e.offset LIMIT 1",
+         ORDER BY e.chain_offset LIMIT 1",
         )
         .unwrap()
         .query_map([file.to_string_lossy()], |r| r.get(0))
@@ -251,7 +251,10 @@ fn a_corrupt_blob_fails_its_read() {
         .unwrap();
     let extent =
         hashed_blobs::Extent::decode(descriptors.first().expect("stored blob extent")).unwrap();
-    let path = w.root.join(&extent.segment);
+    let path = Archive::at(&w.root)
+        .paths()
+        .archive_dir()
+        .join(&extent.segment);
     use std::os::unix::fs::FileExt;
     let stored = fs::OpenOptions::new()
         .read(true)
@@ -281,7 +284,7 @@ fn a_corrupt_blob_fails_its_read() {
 /// `subagents/` folder.
 #[test]
 fn a_subagent_has_one_parent() {
-    let w = Morrow::lay_out(Set::Main);
+    let w = Morrow::lay_out(MorrowSet::Main);
     let project = w.file(".claude/projects/-home-op-morrow");
     let sub = project
         .join("7f3a2c10-0002-4000-8000-000000000002/subagents/agent-a7f3a2c1000000003.jsonl");
@@ -313,7 +316,7 @@ fn a_subagent_has_one_parent() {
 /// that reaches a root inside the session's read with its parents.
 #[test]
 fn compaction_keeps_the_tree_connected() {
-    let w = Morrow::build(Set::Main);
+    let w = Morrow::build(MorrowSet::Main);
     let pool = w.reads();
     let msgs = pool.reader().unwrap().messages(&session(4), true).unwrap();
     let ids: BTreeSet<String> = msgs.iter().map(|m| m.id.to_string()).collect();
@@ -344,8 +347,8 @@ fn compaction_keeps_the_tree_connected() {
 /// back identical to the file, and the view equals storing each whole.
 #[test]
 fn appended_steps_reassemble_exactly() {
-    let whole = Morrow::build(Set::Main);
-    let mut new_blobs = Morrow::lay_out(Set::Main);
+    let whole = Morrow::build(MorrowSet::Main);
+    let mut new_blobs = Morrow::lay_out(MorrowSet::Main);
     // Source IDs include paths, so both archives read the same home.
     new_blobs.home = whole.home.clone();
     let files = jsonl_files(&new_blobs);
@@ -378,7 +381,7 @@ fn appended_steps_reassemble_exactly() {
 /// again, and idle passes after it change nothing.
 #[test]
 fn a_rebuild_leaves_one_index() {
-    let w = Morrow::build(Set::Main);
+    let w = Morrow::build(MorrowSet::Main);
     let before = w.view();
     let index = Archive::at(&w.root).index_db();
     fs::remove_file(&index).unwrap();
@@ -402,7 +405,7 @@ fn a_rebuild_leaves_one_index() {
     w.run_pass();
     assert_eq!(counts(&w), after_rebuild, "idle passes changed the index");
     assert_eq!(w.view(), before);
-    let dbs: Vec<String> = fs::read_dir(&w.root)
+    let dbs: Vec<String> = fs::read_dir(w.root.join("index"))
         .unwrap()
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
         .filter(|n| n.starts_with("index") && n.ends_with(".db"))
@@ -414,9 +417,9 @@ fn a_rebuild_leaves_one_index() {
 /// nothing and classes every file unchanged.
 #[test]
 fn a_host_rename_restores_nothing() {
-    let w = Morrow::build(Set::Main);
-    let revisions = count(&w, "SELECT count(*) AS n FROM a.revision");
-    let blobs = count(&w, "SELECT count(*) AS n FROM a.blob");
+    let w = Morrow::build(MorrowSet::Main);
+    let revisions = count(&w, "SELECT count(*) AS n FROM inputs.revision");
+    let blobs = count(&w, "SELECT count(*) AS n FROM inputs.blob");
     let config = Config {
         clock: polylogue_model::WallClock::fixed("2026-10-07T10:00:00Z".parse().unwrap()),
         host: "morrow-renamed".into(),
@@ -429,6 +432,9 @@ fn a_host_rename_restores_nothing() {
     assert_eq!(pass.inputs_changed, 0, "{pass:?}");
     assert_eq!(pass.bytes_stored, 0, "{pass:?}");
     drop(engine);
-    assert_eq!(count(&w, "SELECT count(*) AS n FROM a.revision"), revisions);
-    assert_eq!(count(&w, "SELECT count(*) AS n FROM a.blob"), blobs);
+    assert_eq!(
+        count(&w, "SELECT count(*) AS n FROM inputs.revision"),
+        revisions
+    );
+    assert_eq!(count(&w, "SELECT count(*) AS n FROM inputs.blob"), blobs);
 }

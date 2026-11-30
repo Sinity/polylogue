@@ -10,7 +10,7 @@ impl<'a> Compiler<'a> {
         rows: &ChildRows,
         scope: &RowContext,
         span: Span,
-        cx: Cx<'_>,
+        cx: LoweringContext<'_>,
     ) -> Result<String, QueryError> {
         let defaults = rows.defaults.get(cx.measured);
         let (from, related, child) = self.related_rows(rows.unit, defaults, scope, span)?;
@@ -47,7 +47,7 @@ impl<'a> Compiler<'a> {
         (op, n): (Op, u64),
         scope: &RowContext,
         span: Span,
-        cx: Cx<'_>,
+        cx: LoweringContext<'_>,
     ) -> Result<String, QueryError> {
         let defaults = rows.defaults.get(cx.measured);
         let (from, mut related, child) = self.related_rows(rows.unit, defaults, scope, span)?;
@@ -94,7 +94,7 @@ impl<'a> Compiler<'a> {
         gaps: &[Gap],
         scope: &RowContext,
         span: Span,
-        cx: Cx<'_>,
+        cx: LoweringContext<'_>,
     ) -> Result<String, QueryError> {
         let s = self.session_alias(scope, span)?;
         let ord_cte = "tc_order";
@@ -161,7 +161,7 @@ impl<'a> Compiler<'a> {
         rows: &ChildRows,
         (parent, parent_rows, parent_order): (&RowContext, &str, Vec<String>),
         span: Span,
-        cx: Cx<'_>,
+        cx: LoweringContext<'_>,
     ) -> Result<MatchRel, QueryError> {
         let unit = rows.unit;
         let defaults = rows.defaults.get(cx.measured);
@@ -239,7 +239,7 @@ impl<'a> Compiler<'a> {
         parent: &RowContext,
         parent_rows: &str,
         span: Span,
-        cx: Cx<'_>,
+        cx: LoweringContext<'_>,
     ) -> Result<MatchRel, QueryError> {
         let s = self.session_alias(parent, span)?;
         let ord = "tc_order";
@@ -425,12 +425,12 @@ fn row_reference(scope: &RowContext) -> Result<String, QueryError> {
     let a = &scope.a;
     Ok(match scope.unit {
         Unit::Sessions => format!("'session:' || {}.id", a.s),
-        Unit::Messages => format!("'message:' || {}.id", a.m),
+        Unit::Messages => format!("pl_reference('message', {}.id)", a.m),
         Unit::Blocks => format!("'block:' || {}.id || '#' || {}.position", a.m, a.b),
         Unit::ToolCalls => format!("'block:' || {}.id || '#' || {}.position", a.m, a.cb),
         Unit::Documents => format!("'document:' || {}.id", a.row),
         Unit::Events => format!("'event:' || {}.id", a.row),
-        Unit::Annotations => format!("'annotation:' || {}.id", a.row),
+        Unit::Annotations => format!("pl_reference('annotation', {}.id)", a.row),
         Unit::Deliveries => format!("'delivery:' || {}.id", a.row),
         _ => return Err(not_built("match references at this row grain")),
     })

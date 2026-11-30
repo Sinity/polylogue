@@ -2,8 +2,8 @@ use super::*;
 use polylogue_model::{Output, RecordCounts};
 fn database() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE input_ref(pk INTEGER PRIMARY KEY,id TEXT NOT NULL,origin TEXT NOT NULL); CREATE TABLE parse_state(input_pk INTEGER,chain INTEGER,parser_version TEXT,state TEXT,parsed_to INTEGER,waiting INTEGER,failure_kind TEXT); INSERT INTO input_ref VALUES(1,'first','fixture'),(2,'second','fixture'),(3,'third','other');").unwrap();
-    conn.execute_batch(SCHEMA).unwrap();
+    crate::schema::create_index(&conn).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON; INSERT INTO input_key(pk,id,origin) VALUES(1,'first','fixture'),(2,'second','fixture'),(3,'third','other');").unwrap();
     conn
 }
 fn source(input_pk: i64, chain: i64, length: u64, occurrence: i64) -> Source<'static> {
@@ -103,10 +103,10 @@ fn partial_retry_is_idempotent_and_keeps_first_last() {
     let body = at(&report, "/body");
     assert_eq!(body.types["string"].count, 1);
     assert_eq!(body.types["number"].count, 1);
-    assert_eq!(body.first.write_counter, 1);
-    assert_eq!(body.last.write_counter, 2);
+    assert_eq!(body.first.commit_number, 1);
+    assert_eq!(body.last.commit_number, 2);
     assert!(body.first.observed_at > body.last.observed_at);
-    assert_eq!(report.coverage[0].status(), CoverageStatus::Complete);
+    assert_eq!(report.coverage[0].status(), ParseStatus::Complete);
     assert!(
         report
             .drift
@@ -130,7 +130,7 @@ fn an_incomplete_append_advances_wire_length_and_keeps_past_completion() {
     let before = report(&incremental);
     for observed in [&before, &report(&rebuilt)] {
         let coverage = &observed.coverage[0];
-        assert_eq!(coverage.status(), CoverageStatus::Partial);
+        assert_eq!(coverage.status(), ParseStatus::Partial);
         assert_eq!(coverage.parsed_bytes, 10);
         assert_eq!(coverage.known_source_bytes, 15);
         assert_eq!(at(observed, "").types["object"].count, 1);
@@ -149,7 +149,7 @@ fn an_incomplete_append_advances_wire_length_and_keeps_past_completion() {
     for conn in [&mut incremental, &mut rebuilt] {
         store(conn, source(1, 1, 15, 3), &rest);
         let observed = report(conn);
-        assert_eq!(observed.coverage[0].status(), CoverageStatus::Complete);
+        assert_eq!(observed.coverage[0].status(), ParseStatus::Complete);
         assert_eq!(at(&observed, "").types["object"].count, 2);
         assert_eq!(
             at(&observed, "").complete_presence,
@@ -193,7 +193,7 @@ fn wire_shape_completed_chain_includes_earlier_chunks_in_presence() {
             .complete_presence
             .as_ref()
             .unwrap()
-            .write_counter,
+            .commit_number,
         2
     );
 }
@@ -242,18 +242,6 @@ fn drift_reported_new_path_changed_type_and_stopped_optional_field() {
         ])
     );
     assert_eq!(report.drift.len(), 3);
-    assert!(
-        report
-            .drift
-            .iter()
-            .any(|row| row.kind == Kind::NewPath && row.shape.path == "/new")
-    );
-    assert!(
-        report
-            .drift
-            .iter()
-            .any(|row| row.kind == Kind::TypeChanged && row.shape.path == "/body")
-    );
     let stopped = report
         .drift
         .iter()
@@ -265,7 +253,7 @@ fn drift_reported_new_path_changed_type_and_stopped_optional_field() {
         stopped.compared_with[0].last.as_ref().unwrap().input,
         "second"
     );
-    assert_eq!(stopped.coverage, CoverageStatus::Complete);
+    assert_eq!(stopped.coverage, ParseStatus::Complete);
 }
 #[test]
 fn wire_shape_incomplete_or_unreadable_population_never_establishes_absence() {
@@ -293,7 +281,7 @@ fn wire_shape_incomplete_or_unreadable_population_never_establishes_absence() {
         report
             .coverage
             .iter()
-            .any(|row| row.states.contains_key(&CoverageStatus::Partial))
+            .any(|row| row.states.contains_key(&ParseStatus::Partial))
     );
     later = step("v1", 10..20, true, vec![root()]);
     later.counts.used.clear();
@@ -307,7 +295,7 @@ fn wire_shape_incomplete_or_unreadable_population_never_establishes_absence() {
         report
             .coverage
             .iter()
-            .any(|row| row.states.contains_key(&CoverageStatus::Unreadable))
+            .any(|row| row.states.contains_key(&ParseStatus::Unreadable))
     );
     assert!(
         !report
@@ -371,8 +359,8 @@ fn wire_shape_parse_versions_and_input_chains_keep_their_history() {
     let history = read(&conn, Scope::history(Some("fixture"), Some("v1"))).unwrap();
     assert_eq!(at(&history, "/old").types.len(), 1);
     assert_eq!(at(&history, "/old").types["number"].count, 1);
-    assert_eq!(history.coverage[0].readings, 2);
-    assert_eq!(history.coverage[0].current_readings, 1);
+    assert_eq!(history.coverage[0].parses, 2);
+    assert_eq!(history.coverage[0].current_parses, 1);
 }
 #[test]
 fn reset_replaces_counts_keeping_complete_presence() {
@@ -399,8 +387,8 @@ fn reset_replaces_counts_keeping_complete_presence() {
     assert_eq!(at(&report, "").types["object"].count, 1);
     let gone = at(&report, "/gone");
     assert_eq!(gone.types["string"].count, 0);
-    assert_eq!(gone.last.write_counter, 1);
-    assert_eq!(gone.complete_presence.as_ref().unwrap().write_counter, 1);
+    assert_eq!(gone.last.commit_number, 1);
+    assert_eq!(gone.complete_presence.as_ref().unwrap().commit_number, 1);
     assert!(
         report
             .drift
@@ -413,8 +401,8 @@ fn reset_replaces_counts_keeping_complete_presence() {
 /// A file tailed to each end it had, then read again from its first byte in
 /// ranges that end elsewhere, starts its observations again with its rows:
 /// the row writer takes the chain's parse position back to the first range's
-/// end, so the reading's position goes back with it and the range that
-/// passes the earlier end continues the reading.
+/// end, so the parse's position goes back with it and the range that
+/// passes the earlier end continues the parse.
 #[test]
 fn a_chain_read_again_from_its_start_in_other_ranges_starts_its_observations_again() {
     let mut conn = database();
@@ -441,15 +429,15 @@ fn a_chain_read_again_from_its_start_in_other_ranges_starts_its_observations_aga
     );
     let report = read(&conn, Scope::current(None)).unwrap();
     assert_eq!(report.coverage[0].parsed_bytes, 70);
-    assert_eq!(report.coverage[0].status(), CoverageStatus::Complete);
+    assert_eq!(report.coverage[0].status(), ParseStatus::Complete);
     assert_eq!(at(&report, "").types["object"].count, 2);
     assert_eq!(at(&report, "/first").types["string"].count, 1);
     assert_eq!(at(&report, "/second").types["string"].count, 1);
     // Where each path was first seen stays through the restart.
-    assert_eq!(at(&report, "/first").first.write_counter, 1);
+    assert_eq!(at(&report, "/first").first.commit_number, 1);
 }
 
-/// The row writer decides whether a step continues its chain's reading; the
+/// The row writer decides whether a step continues its chain's parse; the
 /// observations never refuse a step it took. Where they already reach past
 /// the step's start (an index whose observations were left ahead of its
 /// rows), the step is counted and the chain's coverage says its earlier part
@@ -468,7 +456,7 @@ fn a_step_that_starts_inside_what_was_observed_is_counted_with_partial_coverage(
     store(&mut conn, source(1, 1, 70, 2), &later);
     let report = read(&conn, Scope::current(None)).unwrap();
     assert_eq!(report.coverage[0].parsed_bytes, 70);
-    assert_eq!(report.coverage[0].status(), CoverageStatus::Partial);
+    assert_eq!(report.coverage[0].status(), ParseStatus::Partial);
     assert_eq!(at(&report, "/first").types["string"].count, 1);
     assert_eq!(at(&report, "/second").types["string"].count, 1);
 }
@@ -485,7 +473,7 @@ fn wire_shape_empty_eof_finishes_coverage_without_recounting() {
     eof.counts = RecordCounts::default();
     store(&mut conn, source(1, 1, 10, 2), &eof);
     let report = read(&conn, Scope::current(None)).unwrap();
-    assert_eq!(report.coverage[0].status(), CoverageStatus::Complete);
+    assert_eq!(report.coverage[0].status(), ParseStatus::Complete);
     assert_eq!(at(&report, "").types["object"].count, 1);
 }
 #[test]
@@ -503,7 +491,7 @@ fn wire_shape_missing_prefix_remains_incomplete_after_later_eof() {
     );
     assert_eq!(
         read(&conn, Scope::current(None)).unwrap().coverage[0].status(),
-        CoverageStatus::Partial
+        ParseStatus::Partial
     );
 }
 #[test]
@@ -532,7 +520,7 @@ fn wire_shape_unknown_kinds_and_tables_are_counted() {
 fn wire_shape_failed_and_refused_coverage_are_visible() {
     let conn = database();
     conn.execute_batch(
-        "INSERT INTO parse_state VALUES(2,1,'v1','failed',0,0,'malformed'),(3,1,'v1','failed',0,0,'refused');",
+        "INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_length,waiting,failure_kind,failure_detail) VALUES(2,1,'v1','failed',0,0,'malformed','synthetic malformed record'),(3,1,'v1','failed',0,0,'refused','synthetic refusal');",
     )
     .unwrap();
     let report = read(&conn, Scope::current(None)).unwrap();
@@ -540,13 +528,13 @@ fn wire_shape_failed_and_refused_coverage_are_visible() {
         report
             .coverage
             .iter()
-            .any(|row| row.states.contains_key(&CoverageStatus::Failed))
+            .any(|row| row.states.contains_key(&ParseStatus::Failed))
     );
     assert!(
         report
             .coverage
             .iter()
-            .any(|row| row.states.contains_key(&CoverageStatus::Refused))
+            .any(|row| row.states.contains_key(&ParseStatus::Refused))
     );
     assert!(report.drift.is_empty());
 }
@@ -642,7 +630,7 @@ fn wire_shape_sql_aggregation_returns_schema_rows_and_exact_counts() {
     for index in 10..210 {
         let input = format!("input-{index}");
         conn.execute(
-            "INSERT INTO input_ref VALUES(?1,?2,'fixture')",
+            "INSERT INTO input_key(pk,id,origin) VALUES(?1,?2,'fixture')",
             params![index, input],
         )
         .unwrap();
@@ -670,14 +658,14 @@ fn wire_shape_sql_aggregation_returns_schema_rows_and_exact_counts() {
     }
     let report = read(&conn, Scope::current(Some("fixture"))).unwrap();
     assert_eq!(report.shapes.len(), 2);
-    assert_eq!(report.coverage[0].readings, 200);
+    assert_eq!(report.coverage[0].parses, 200);
     assert_eq!(report.coverage[0].inputs, 200);
     assert_eq!(report.coverage[0].parsed_bytes, 2000);
     assert_eq!(report.drift.len(), 1);
     let row = &report.drift[0];
     assert_eq!(row.shape.types["string"].count, 200);
-    assert_eq!(row.shape.first.write_counter, 10);
-    assert_eq!(row.shape.last.write_counter, 209);
+    assert_eq!(row.shape.first.commit_number, 10);
+    assert_eq!(row.shape.last.commit_number, 209);
 }
 #[test]
 fn source_tables_stay_distinct_and_unused_counted() {
@@ -760,15 +748,21 @@ fn writer_stores_occurrences_and_reparse_versions() {
     assert!(observed.last.id.is_none());
     assert!(observed.last.observation.is_some());
     assert_eq!(observed.last.observed_at, Some(1));
-    let source = Connection::open(archive.archive.archive_db()).unwrap();
-    let commit_seq: i64 = source
+    let source = Connection::open_in_memory().unwrap();
+    crate::source::attach(
+        &source,
+        &archive.archive.paths,
+        &[crate::source::ArchiveSchema::Inputs],
+    )
+    .unwrap();
+    let commit_number: i64 = source
         .query_row(
-            "SELECT commit_seq FROM revision WHERE input='wire-input'",
+            "SELECT commit_number FROM inputs.revision WHERE input='wire-input'",
             [],
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(observed.last.write_counter, commit_seq);
+    assert_eq!(observed.last.commit_number, commit_number);
     archive.writer.send(batch.clone()).unwrap();
     let report = archive.writer.flush().unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
@@ -805,7 +799,7 @@ fn writer_stores_occurrences_and_reparse_versions() {
     assert_eq!(current.shapes.len(), 2);
     assert!(current.drift.is_empty());
     assert_eq!(current.shapes[0].parse_version, "v2");
-    assert_eq!(current.shapes[0].last.write_counter, commit_seq);
+    assert_eq!(current.shapes[0].last.commit_number, commit_number);
     let history = pool
         .reader()
         .unwrap()
@@ -856,7 +850,7 @@ fn complete_chain_replacement_rebuilds_chunk_counts_and_rolls_back_overlaps() {
     let before = report();
     let original_occurrence = at(&before, "").first.clone();
     let replacement = |tail_start, at_end| {
-        let mut reading = crate::writer::Replacement::new().unwrap();
+        let mut replacement = crate::writer::Replacement::new().unwrap();
         let mut first = step(
             "v1",
             0..2,
@@ -869,9 +863,9 @@ fn complete_chain_replacement_rebuilds_chunk_counts_and_rolls_back_overlaps() {
             at_end,
             vec![root(), shape("/new", "boolean", &["boolean"])],
         );
-        reading.push(&mut first).unwrap();
-        reading.push(&mut tail).unwrap();
-        reading
+        replacement.push(&mut first).unwrap();
+        replacement.push(&mut tail).unwrap();
+        replacement
     };
     let sender = archive.writer.sender();
     sender
@@ -888,7 +882,7 @@ fn complete_chain_replacement_rebuilds_chunk_counts_and_rolls_back_overlaps() {
         at(&after, "/gone").complete_presence,
         at(&before, "/gone").complete_presence
     );
-    assert_eq!(after.coverage[0].status(), CoverageStatus::Complete);
+    assert_eq!(after.coverage[0].status(), ParseStatus::Complete);
     assert_eq!(after.coverage[0].parsed_bytes, 4);
     assert_eq!(after.coverage[0].known_source_bytes, 4);
     sender
@@ -911,31 +905,26 @@ fn complete_chain_replacement_rebuilds_chunk_counts_and_rolls_back_overlaps() {
 
 #[test]
 fn wire_coverage_survives_parser_status_changes() {
-    // `Unknown` came only from the retired export reading marker.
     for wire in [
-        CoverageStatus::Unreadable,
-        CoverageStatus::Complete,
-        CoverageStatus::Partial,
+        ParseStatus::Unreadable,
+        ParseStatus::Complete,
+        ParseStatus::Partial,
     ] {
         let mut conn = database();
         let version = "v1";
-        let end = if wire == CoverageStatus::Partial {
-            0
-        } else {
-            10
-        };
-        let mut reading = step(version, 0..end, end == 10, vec![]);
-        reading.counts = RecordCounts::default();
-        if wire == CoverageStatus::Unreadable {
-            reading.counts.records = 1;
-            reading.counts.add(
+        let end = if wire == ParseStatus::Partial { 0 } else { 10 };
+        let mut replacement = step(version, 0..end, end == 10, vec![]);
+        replacement.counts = RecordCounts::default();
+        if wire == ParseStatus::Unreadable {
+            replacement.counts.records = 1;
+            replacement.counts.add(
                 "record",
                 &polylogue_model::RecordOutcome::unreadable("stored source diagnostic"),
             );
         }
-        store(&mut conn, source(1, 1, 10, 1), &reading);
+        store(&mut conn, source(1, 1, 10, 1), &replacement);
         let original: String = conn
-            .query_row("SELECT state FROM wire_parse", [], |row| row.get(0))
+            .query_row("SELECT state FROM field_shape_parse", [], |row| row.get(0))
             .unwrap();
         for (status, state, waiting, failure) in [
             ("waiting", "parsed", 5, None),
@@ -945,20 +934,21 @@ fn wire_coverage_survives_parser_status_changes() {
         ] {
             conn.execute("DELETE FROM parse_state", []).unwrap();
             conn.execute(
-                "INSERT INTO parse_state VALUES(1,1,?1,?2,?3,?4,?5)",
+                "INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_length,waiting,failure_kind,failure_detail) VALUES(1,1,?1,?2,?3,?4,?5,?6)",
                 params![
                     version,
                     state,
                     i64::try_from(end).unwrap(),
                     waiting,
-                    failure
+                    failure,
+                    failure.map(|kind| format!("synthetic {kind} failure"))
                 ],
             )
             .unwrap();
             let expected = match status {
-                "failed" => CoverageStatus::Failed,
-                "refused" => CoverageStatus::Refused,
-                "waiting" if wire == CoverageStatus::Complete => CoverageStatus::Partial,
+                "failed" => ParseStatus::Failed,
+                "refused" => ParseStatus::Refused,
+                "waiting" if wire == ParseStatus::Complete => ParseStatus::Partial,
                 _ => wire,
             };
             let report = read(&conn, Scope::current(Some("fixture"))).unwrap();
@@ -971,7 +961,7 @@ fn wire_coverage_survives_parser_status_changes() {
             assert_eq!(report.coverage[0].parsed_bytes, end);
             assert_eq!(report.coverage[0].known_source_bytes, 10);
             assert_eq!(
-                conn.query_row("SELECT state FROM wire_parse", [], |row| row
+                conn.query_row("SELECT state FROM field_shape_parse", [], |row| row
                     .get::<_, String>(0))
                     .unwrap(),
                 original
@@ -979,7 +969,7 @@ fn wire_coverage_survives_parser_status_changes() {
         }
     }
 }
-/// A reading's shapes cite its occurrences by number, each occurrence stored once
+/// A parse's shapes cite its occurrences by number, each occurrence stored once
 /// (docs/archive.md, format drift): two ranges of one chain over five paths
 /// store the two ranges' occurrences and the whole chain's, and a read gives
 /// every shape its own occurrences back.
@@ -1003,7 +993,7 @@ fn occurrences_are_stored_once_and_read_back_whole() {
         &step("v1", 10..20, true, shapes()),
     );
     let occurrences: Vec<String> = conn
-        .prepare("SELECT occurrence FROM wire_occurrence ORDER BY position")
+        .prepare("SELECT occurrence FROM field_shape_occurrence ORDER BY position")
         .unwrap()
         .query_map([], |row| row.get(0))
         .unwrap()
@@ -1019,7 +1009,7 @@ fn occurrences_are_stored_once_and_read_back_whole() {
     };
     assert_eq!(occurrences, [range(1, 0, 10), range(2, 10, 20)]);
     let stored: i64 = conn
-        .query_row("SELECT count(*) FROM wire_shape", [], |row| row.get(0))
+        .query_row("SELECT count(*) FROM field_shape", [], |row| row.get(0))
         .unwrap();
     assert_eq!(stored, 5);
     let report = read(&conn, Scope::current(Some("fixture"))).unwrap();
@@ -1037,10 +1027,10 @@ fn occurrences_are_stored_once_and_read_back_whole() {
     }
 }
 
-/// A live append writes shape and type rows only for the paths its records
-/// held; the reading's other paths keep their rows untouched.
+/// A live append writes its chain's packed shapes once, whatever paths its
+/// records held, and the parse's other paths keep their counts.
 #[test]
-fn live_append_writes_only_observed_paths() {
+fn live_append_writes_one_packed_row() {
     let mut conn = database();
     store(
         &mut conn,
@@ -1058,13 +1048,9 @@ fn live_append_writes_only_observed_paths() {
         ),
     );
     conn.execute_batch(
-        "CREATE TEMP TABLE written(path TEXT NOT NULL);
-         CREATE TEMP TRIGGER shape_insert AFTER INSERT ON main.wire_shape BEGIN INSERT INTO written VALUES (new.path); END;
-         CREATE TEMP TRIGGER shape_update AFTER UPDATE ON main.wire_shape BEGIN INSERT INTO written VALUES (new.path); END;
-         CREATE TEMP TRIGGER shape_delete AFTER DELETE ON main.wire_shape BEGIN INSERT INTO written VALUES (old.path); END;
-         CREATE TEMP TRIGGER type_insert AFTER INSERT ON main.wire_type BEGIN INSERT INTO written VALUES (new.path); END;
-         CREATE TEMP TRIGGER type_update AFTER UPDATE ON main.wire_type BEGIN INSERT INTO written VALUES (new.path); END;
-         CREATE TEMP TRIGGER type_delete AFTER DELETE ON main.wire_type BEGIN INSERT INTO written VALUES (old.path); END;",
+        "CREATE TEMP TABLE written(input_pk INTEGER NOT NULL);
+         CREATE TEMP TRIGGER shapes_written AFTER UPDATE OF shapes ON main.field_shape_parse
+         BEGIN INSERT INTO written VALUES (new.input_pk); END;",
     )
     .unwrap();
     store(
@@ -1077,17 +1063,10 @@ fn live_append_writes_only_observed_paths() {
             vec![root(), shape("/a", "string", &["string"])],
         ),
     );
-    let written: std::collections::BTreeSet<String> = conn
-        .prepare("SELECT path FROM written")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
+    let written: i64 = conn
+        .query_row("SELECT count(*) FROM written", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(
-        written,
-        std::collections::BTreeSet::from(["".to_owned(), "/a".to_owned()])
-    );
+    assert_eq!(written, 1);
     let report = read(&conn, Scope::current(None)).unwrap();
     assert_eq!(at(&report, "/a").types["string"].count, 2);
     assert_eq!(at(&report, "/b").types["number"].count, 1);

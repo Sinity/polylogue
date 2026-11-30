@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
-pub struct Found {
+pub struct FoundFile {
     pub path: PathBuf,
     pub origin: &'static OriginSpec,
 }
@@ -60,31 +60,85 @@ fn collected() -> impl Iterator<Item = &'static OriginSpec> {
 }
 
 pub use polylogue_model::capture::Classification as Class;
-use polylogue_model::capture::{Accessibility, Entry, RootCoverage};
-
-/// Aggregated during the discovery walk, without reopening source trees.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct Coverage {
-    pub root: PathBuf,
-    pub class: Class,
-    pub pattern: String,
-    pub reason: Option<String>,
-    pub files: u64,
-    pub bytes: u64,
-    pub newest_mtime_ms: Option<u64>,
-}
+use polylogue_model::capture::{Accessibility, PatternFileCount, RootFileCounts};
 
 pub struct Scan {
-    pub found: Vec<Found>,
+    pub found: Vec<FoundFile>,
     pub unreadable: Vec<PathBuf>,
-    pub coverage: Vec<Coverage>,
-    pub roots: Vec<RootCoverage>,
+    /// Each root's coverage, its entries aggregated during the walk
+    /// without reopening source trees.
+    pub roots: Vec<RootFileCounts>,
     pub errors: Vec<polylogue_model::Failure>,
 }
 
-pub fn scan(config: &Config) -> (Vec<Found>, Vec<PathBuf>) {
-    let scan = scan_with_coverage(config);
-    (scan.found, scan.unreadable)
+/// What a discovered file is to the loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileKind {
+    /// A file its origin's parser reads as it grows or is rewritten.
+    Watched,
+    /// A tool's database, read as one consistent snapshot.
+    ToolDatabase,
+    /// An export, parsed item by item.
+    Export,
+    /// A file under a collected location that no origin reads on its own.
+    Side,
+}
+
+/// One file the product's discovery finds, as `polylogue dev discover`
+/// prints it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DiscoveredFile {
+    pub path: PathBuf,
+    pub origin: &'static str,
+    pub bytes: u64,
+    /// Modification time in milliseconds since the Unix epoch.
+    pub modified_ms: Option<u64>,
+    pub kind: FileKind,
+}
+
+/// Every file the loop's discovery walk finds under `config`'s locations,
+/// newest first, without opening an archive.
+pub fn discover(config: &Config) -> Vec<DiscoveredFile> {
+    let mut files: Vec<_> = scan_with_file_counts(config)
+        .found
+        .into_iter()
+        .filter_map(|found| {
+            let meta = fs::metadata(&found.path).ok()?;
+            let modified_ms = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|duration| u64::try_from(duration.as_millis()).ok());
+            let kind = if database_path(config, &found.path).is_some()
+                || found.origin.is_row_dump(&found.path)
+            {
+                FileKind::ToolDatabase
+            } else if matches!(
+                (found.origin.open)(&found.path),
+                Some(polylogue_sources::Parse::Export(_))
+            ) {
+                FileKind::Export
+            } else if found.origin.support == polylogue_sources::Support::Parsed {
+                FileKind::Watched
+            } else {
+                FileKind::Side
+            };
+            Some(DiscoveredFile {
+                origin: found.origin.name,
+                bytes: meta.len(),
+                modified_ms,
+                kind,
+                path: found.path,
+            })
+        })
+        .collect();
+    files.sort_by(|a, b| {
+        b.modified_ms
+            .cmp(&a.modified_ms)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    files
 }
 
 /// Changed files and the contents of newly created or moved directories.
@@ -92,7 +146,7 @@ pub fn scan(config: &Config) -> (Vec<Found>, Vec<PathBuf>) {
 pub fn scan_paths(
     config: &Config,
     paths: &std::collections::BTreeSet<PathBuf>,
-) -> (Vec<Found>, Vec<PathBuf>) {
+) -> (Vec<FoundFile>, Vec<PathBuf>) {
     if paths.is_empty() {
         return (Vec::new(), Vec::new());
     }
@@ -116,7 +170,7 @@ pub fn scan_paths(
     }
     for tool in polylogue_sources::locations::TOOLS {
         for root in tool_roots(config, tool, &mut unreadable) {
-            for pattern in tool.locations {
+            for pattern in tool.locations.iter().map(|location| location.pattern) {
                 let mut matched = Vec::new();
                 let segs: Vec<_> = pattern.split('/').collect();
                 walk_paths(&root, &segs, paths, &mut matched, &mut unreadable);
@@ -142,7 +196,7 @@ pub fn scan_paths(
     }
     let found = found
         .into_iter()
-        .map(|(path, origin)| Found { path, origin })
+        .map(|(path, origin)| FoundFile { path, origin })
         .collect();
     (found, unreadable)
 }
@@ -259,8 +313,9 @@ pub(crate) fn database_path(config: &Config, path: &Path) -> Option<PathBuf> {
         })
 }
 
-/// The directories a tool's locations are matched under: its root and, for
-/// Hermes, each profile directory. A symlinked profile is not followed, as
+/// The directories a tool's locations are matched under: its root, for
+/// Hermes each profile directory, and the other directories its own
+/// configuration names (Codex's SQLite home). A symlinked profile is not followed, as
 /// nowhere in discovery.
 fn tool_roots(
     config: &Config,
@@ -277,10 +332,16 @@ fn tool_roots(
         );
     }
     roots.insert(0, base);
+    for other in tool.other_roots {
+        let other = config.root(*other);
+        if !roots.contains(&other) {
+            roots.push(other);
+        }
+    }
     roots
 }
 
-pub fn scan_with_coverage(config: &Config) -> Scan {
+pub fn scan_with_file_counts(config: &Config) -> Scan {
     use std::collections::{BTreeMap, BTreeSet};
     let mut areas = BTreeMap::new();
     for tool in polylogue_sources::locations::TOOLS {
@@ -311,7 +372,6 @@ pub fn scan_with_coverage(config: &Config) -> Scan {
     let mut scan = Scan {
         found: Vec::new(),
         unreadable: Vec::new(),
-        coverage: Vec::new(),
         roots: Vec::new(),
         errors: Vec::new(),
     };
@@ -367,8 +427,8 @@ pub fn scan_with_coverage(config: &Config) -> Scan {
                         tool.and_then(|tool| {
                             tool.locations
                                 .iter()
-                                .find(|p| matches_location(relative, p))
-                                .map(|pattern| (context_origin(tool, &path), *pattern))
+                                .find(|l| matches_location(relative, l.pattern))
+                                .map(|l| (context_origin(tool, &path), l.pattern))
                         })
                     })
             } else {
@@ -386,23 +446,48 @@ pub fn scan_with_coverage(config: &Config) -> Scan {
             let (class, pattern, reason) = if let Some((pattern, reason)) = ignored {
                 (Class::Ignored, pattern.to_owned(), Some(reason.to_owned()))
             } else if let Some((origin, pattern)) = matched {
-                scan.found.push(Found {
-                    path: path.clone(),
-                    origin,
-                });
-                (Class::Collected, pattern.to_owned(), None)
+                // One decision per file: what capture tracks is what the
+                // walk counts as collected.
+                match origin.claims(&path) {
+                    Ok(true) => {
+                        scan.found.push(FoundFile {
+                            path: path.clone(),
+                            origin,
+                        });
+                        (Class::Collected, pattern.to_owned(), None)
+                    }
+                    Ok(false) => (
+                        Class::Declined,
+                        pattern.to_owned(),
+                        Some(format!("not a {} file by its first bytes", origin.name)),
+                    ),
+                    Err(error) => {
+                        scan.unreadable.push(path.clone());
+                        scan.errors.push(
+                            polylogue_model::Failure::new(
+                                path.display(),
+                                &crate::EngineError::from(error),
+                            )
+                            .doing("reading its first bytes"),
+                        );
+                        (
+                            Class::Declined,
+                            pattern.to_owned(),
+                            Some("its first bytes could not be read".to_owned()),
+                        )
+                    }
+                }
             } else {
                 (
                     Class::Unrecognized,
-                    "**".into(),
+                    polylogue_sources::locations::unrecognized_pattern(relative),
                     Some("no declared collection or ignore pattern matched".into()),
                 )
             };
             {
                 let row = rows
                     .entry((root.clone(), class, pattern.clone(), reason.clone()))
-                    .or_insert(Coverage {
-                        root: root.clone(),
+                    .or_insert(PatternFileCount {
                         class,
                         pattern,
                         reason,
@@ -424,7 +509,7 @@ pub fn scan_with_coverage(config: &Config) -> Scan {
         if status == Accessibility::Accessible && scan.unreadable.len() > before {
             status = Accessibility::Incomplete;
         }
-        scan.roots.push(RootCoverage {
+        scan.roots.push(RootFileCounts {
             path_bytes: root.as_os_str().as_encoded_bytes().to_vec(),
             status,
             entries: Vec::new(),
@@ -438,21 +523,13 @@ pub fn scan_with_coverage(config: &Config) -> Scan {
     scan.found.dedup_by(|a, b| a.path == b.path);
     scan.unreadable.sort();
     scan.unreadable.dedup();
-    scan.coverage = rows.into_values().collect();
-    for row in &scan.coverage {
+    for ((root, ..), entry) in rows {
         if let Some(root) = scan
             .roots
             .iter_mut()
-            .find(|root| root.path_bytes == row.root.as_os_str().as_encoded_bytes())
+            .find(|covered| covered.path_bytes == root.as_os_str().as_encoded_bytes())
         {
-            root.entries.push(Entry {
-                class: row.class,
-                pattern: row.pattern.clone(),
-                reason: row.reason.clone(),
-                files: row.files,
-                bytes: row.bytes,
-                newest_mtime_ms: row.newest_mtime_ms,
-            });
+            root.entries.push(entry);
         }
     }
     scan
@@ -471,9 +548,9 @@ fn git_metadata(relative: &Path, tool: Option<&polylogue_sources::locations::Too
     relative.components().any(|p| p.as_os_str() == ".git")
         // A location that names git data makes that data the tool's.
         && !tool.is_some_and(|tool| {
-            tool.locations
-                .iter()
-                .any(|pattern| pattern.contains(".git/") && matches_path(relative, pattern))
+            tool.locations.iter().any(|location| {
+                location.pattern.contains(".git/") && matches_path(relative, location.pattern)
+            })
         })
 }
 
@@ -484,7 +561,9 @@ fn context_origin(tool: &polylogue_sources::locations::Tool, path: &Path) -> &'s
     let parsed = tool
         .parsed_by
         .and_then(polylogue_sources::origin::by_name)
-        .filter(|origin| (origin.open)(path).is_some());
+        // A file the parser does not claim is still the tool's: kept as
+        // its context.
+        .filter(|origin| (origin.open)(path).is_some() && origin.claims(path).unwrap_or(false));
     let compressed = tool
         .compressed
         .filter(|_| path.extension().is_some_and(|e| e == "zst"));
@@ -609,11 +688,8 @@ fn match_path(path: &Path, pattern: &str, explicit_hidden: bool) -> bool {
 }
 
 /// Whether `found.origin` claims the file, from its path and first bytes.
-pub fn recognize(found: &Found) -> bool {
-    let head = fs::File::open(&found.path)
-        .and_then(|mut f| polylogue_sources::document::read_head(&mut f))
-        .unwrap_or_default();
-    (found.origin.recognize)(&found.path, &polylogue_sources::document::Head::new(&head))
+pub fn recognize(found: &FoundFile) -> bool {
+    found.origin.claims(&found.path).unwrap_or(false)
 }
 
 /// An existing input directory is watched recursively. Until it exists,

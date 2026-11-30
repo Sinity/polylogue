@@ -8,7 +8,7 @@
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 1;
 
 parser_modules! {
     mod tool_output;
@@ -54,7 +54,7 @@ pub fn open(path: &Path) -> Option<Parse> {
 }
 
 #[derive(Default)]
-pub struct GeminiCli {
+pub(crate) struct GeminiCli {
     state: SessionState,
 }
 
@@ -156,7 +156,7 @@ impl ExportParser for GeminiCli {
         &mut self,
         length: u64,
         _first: Option<&[u8]>,
-    ) -> Result<Option<crate::parse::Step>, String> {
+    ) -> Result<Option<crate::parse::ParseStep>, String> {
         let doc = self
             .state
             .metadata
@@ -168,7 +168,7 @@ impl ExportParser for GeminiCli {
         for event in &mut output.events {
             event.range = Some((0, length));
         }
-        Ok(Some(crate::parse::Step {
+        Ok(Some(crate::parse::ParseStep {
             output,
             counts: records.finish().map_err(|e| e.to_string())?,
             start: 0,
@@ -366,20 +366,6 @@ fn action(tool: &str) -> ToolAction {
     }
 }
 
-fn content_text(content: &Json) -> Option<String> {
-    let text = match content {
-        Json::String(text) => text.clone(),
-        Json::Array(parts) => parts
-            .iter()
-            .filter_map(|part| part.as_str().or_else(|| part.str("text")))
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => return None,
-    };
-    (!text.is_empty()).then_some(text)
-}
-
 fn blocks(m: &Json) -> Vec<Block> {
     let mut out = Vec::new();
     for t in m.array("thoughts").into_iter().flatten() {
@@ -396,7 +382,7 @@ fn blocks(m: &Json) -> Vec<Block> {
             redacted: false,
         });
     }
-    if let Some(text) = m.get("content").and_then(content_text) {
+    if let Some(text) = crate::document::text_of(m.get("content")) {
         out.push(Block::Text { text });
     }
     for call in m.array("toolCalls").into_iter().flatten() {

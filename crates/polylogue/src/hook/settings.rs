@@ -2,7 +2,8 @@
 //! `settings.json` or Codex's `hooks.json` (the same layout). Hermes reads
 //! its hooks from `config.yaml`; `settings_path` returns the entry to add.
 
-use super::{EVENTS, Harness};
+use super::Harness;
+use polylogue_model::live::channel::{self, HARNESSES};
 use serde_json::{Value, json};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,26 +11,11 @@ use std::path::{Path, PathBuf};
 mod parse;
 mod spans;
 
-/// The events Gemini CLI calls hooks on.
-const GEMINI_EVENTS: &[&str] = &[
-    "SessionStart",
-    "BeforeAgent",
-    "BeforeTool",
-    "AfterTool",
-    "AfterAgent",
-    "Notification",
-    "PreCompress",
-    "SessionEnd",
-];
-
-/// The events Codex calls hooks on.
-const CODEX_EVENTS: &[&str] = &[
-    "SessionStart",
-    "UserPromptSubmit",
-    "PreToolUse",
-    "PostToolUse",
-    "Stop",
-];
+/// The harness's declaration: its hook events with the rest of what it
+/// offers (`polylogue_model::live::channel`).
+fn declared(harness: Harness) -> &'static channel::Harness {
+    channel::harness(harness.origin()).expect("every hook harness is declared")
+}
 
 /// The harness's hook settings file in its configured directory.
 pub fn settings_path(
@@ -48,18 +34,6 @@ pub fn settings_path(
         ),
     }
 }
-
-/// Claude Code events registered only from the version a probe confirmed
-/// them in: a harness older than that may not know them, and they carry
-/// the waits and stalls the live-state update reads (permission requests, failed
-/// stops, subagent starts, questions).
-pub const CONFIRMED_FROM: &[(&str, &str)] = &[
-    ("PermissionRequest", "2.1.316"),
-    ("PermissionDenied", "2.1.316"),
-    ("StopFailure", "2.1.316"),
-    ("SubagentStart", "2.1.316"),
-    ("Elicitation", "2.1.316"),
-];
 
 /// An installed harness's version, as `--version` prints it: dotted
 /// numbers compared part by part.
@@ -90,35 +64,37 @@ pub fn probe_version(harness: Harness) -> Option<HarnessVersion> {
     HarnessVersion::parse(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// The events to register for `harness` at `version`: an event of
-/// [`CONFIRMED_FROM`] only when the version is known and not older.
+/// The events to register for `harness` at `version`: an event of its
+/// `hook_events_from` only when the version is known and not older.
 fn harness_events(harness: Harness, version: Option<&HarnessVersion>) -> Vec<&'static str> {
-    match harness {
-        Harness::Codex => CODEX_EVENTS.to_vec(),
-        Harness::GeminiCli => GEMINI_EVENTS.to_vec(),
-        _ => EVENTS
-            .iter()
-            .copied()
-            .chain(CONFIRMED_FROM.iter().filter_map(|(event, from)| {
-                version
-                    .zip(HarnessVersion::parse(from))
-                    .is_some_and(|(v, from)| *v >= from)
-                    .then_some(*event)
-            }))
-            .collect(),
-    }
+    let declared = declared(harness);
+    declared
+        .hook_events
+        .iter()
+        .copied()
+        .chain(
+            declared
+                .hook_events_from
+                .iter()
+                .filter_map(|(event, from)| {
+                    version
+                        .zip(HarnessVersion::parse(from))
+                        .is_some_and(|(v, from)| *v >= from)
+                        .then_some(*event)
+                }),
+        )
+        .collect()
 }
 
 /// Every event an install may have registered for `harness`, for removal.
 fn every_event(harness: Harness) -> Vec<&'static str> {
-    match harness {
-        Harness::Codex | Harness::GeminiCli => harness_events(harness, None),
-        _ => EVENTS
-            .iter()
-            .chain(CONFIRMED_FROM.iter().map(|(event, _)| event))
-            .copied()
-            .collect(),
-    }
+    let declared = declared(harness);
+    declared
+        .hook_events
+        .iter()
+        .chain(declared.hook_events_from.iter().map(|(event, _)| event))
+        .copied()
+        .collect()
 }
 
 fn command(harness: Harness, event: &str) -> String {
@@ -131,66 +107,49 @@ fn command(harness: Harness, event: &str) -> String {
     }
 }
 
+/// A settings value at `path` that is not the `expected` shape.
+fn invalid(path: &str, expected: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("{path}: expected {expected}"),
+    )
+}
+
 fn validate(settings: &Value) -> io::Result<()> {
-    let settings = settings.as_object().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{}: expected {}", "settings", "an object"),
-        )
-    })?;
+    let settings = settings
+        .as_object()
+        .ok_or_else(|| invalid("settings", "an object"))?;
     let Some(hooks) = settings.get("hooks") else {
         return Ok(());
     };
-    let events = hooks.as_object().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{}: expected {}", "hooks", "an object"),
-        )
-    })?;
+    let events = hooks
+        .as_object()
+        .ok_or_else(|| invalid("hooks", "an object"))?;
     for (event, entries) in events {
         let path = format!("hooks.{event}");
-        let entries = entries.as_array().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{path}: expected an array"),
-            )
-        })?;
+        let entries = entries
+            .as_array()
+            .ok_or_else(|| invalid(&path, "an array"))?;
         for (index, entry) in entries.iter().enumerate() {
             let path = format!("{path}[{index}]");
-            let entry = entry.as_object().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{path}: expected an object"),
-                )
-            })?;
+            let entry = entry
+                .as_object()
+                .ok_or_else(|| invalid(&path, "an object"))?;
             let hooks = entry
                 .get("hooks")
-                .and_then(serde_json::Value::as_array)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("{path}.hooks: expected an array"),
-                    )
-                })?;
+                .and_then(Value::as_array)
+                .ok_or_else(|| invalid(&format!("{path}.hooks"), "an array"))?;
             for (index, hook) in hooks.iter().enumerate() {
                 let path = format!("{path}.hooks[{index}]");
-                let hook = hook.as_object().ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("{path}: expected an object"),
-                    )
-                })?;
-                let kind = hook.get("type").and_then(Value::as_str).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("{path}.type: expected a string"),
-                    )
-                })?;
+                let hook = hook
+                    .as_object()
+                    .ok_or_else(|| invalid(&path, "an object"))?;
+                let kind = hook
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid(&format!("{path}.type"), "a string"))?;
                 if kind == "command" && !hook.get("command").is_some_and(Value::is_string) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("{path}.command: expected a string"),
-                    ));
+                    return Err(invalid(&format!("{path}.command"), "a string"));
                 }
             }
         }
@@ -215,9 +174,13 @@ fn ours(hook: &Value) -> bool {
         _ => false,
     };
     hook["type"] == "command"
-        && (EVENTS.contains(&event)
-            || GEMINI_EVENTS.contains(&event)
-            || CONFIRMED_FROM.iter().any(|(known, _)| *known == event))
+        && HARNESSES.iter().any(|declared| {
+            declared.hook_events.contains(&event)
+                || declared
+                    .hook_events_from
+                    .iter()
+                    .any(|(known, _)| *known == event)
+        })
         && harness_ok
 }
 
@@ -254,9 +217,9 @@ fn entry(harness: Harness, event: &str) -> Value {
 /// and formatting stay as written. An entry, event or `hooks` object that
 /// removing Polylogue's commands leaves empty goes too; one that was empty
 /// before stays. Invalid containers are refused instead of replaced.
-/// `version` is the installed harness's, which decides the events of
-/// [`CONFIRMED_FROM`]; removal covers every event an install may have added.
-fn edit(
+/// `version` is the installed harness's, which decides the events of its
+/// `hook_events_from`; removal covers every event an install may have added.
+pub(super) fn edit(
     text: &str,
     harness: Harness,
     version: Option<&HarnessVersion>,
@@ -266,10 +229,7 @@ fn edit(
     validate(&parse::settings(text)?)?;
     let root = spans::read(text)?;
     let Kind::Object(members) = &root.kind else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{}: expected {}", "settings", "an object"),
-        ));
+        return Err(invalid("settings", "an object"));
     };
     let wanted = harness_events(harness, version);
     let mut edits = Vec::new();
@@ -295,12 +255,9 @@ fn edit(
         return Ok(spans::apply(text, edits));
     };
     let Kind::Object(events) = &hooks.kind else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{}: expected {}", "hooks", "an object"),
-        ));
+        return Err(invalid("hooks", "an object"));
     };
-    let is_ours = |hook: &spans::Spanned| {
+    let is_ours = |hook: &spans::SpannedValue| {
         serde_json::from_str::<Value>(&text[hook.start..hook.end]).is_ok_and(|hook| ours(&hook))
     };
     let mut removed_events = vec![false; events.len()];
@@ -364,18 +321,6 @@ fn edit(
     Ok(spans::apply(text, edits))
 }
 
-/// [`edit`] over a settings value, for callers that hold one.
-#[cfg(test)]
-pub(super) fn merge_hooks(
-    settings: Value,
-    harness: Harness,
-    version: Option<&HarnessVersion>,
-    install: bool,
-) -> io::Result<Value> {
-    let text = edit(&settings.to_string(), harness, version, install)?;
-    serde_json::from_str(&text).map_err(io::Error::other)
-}
-
 /// Installs or removes the hooks in a settings file, atomically, editing only
 /// Polylogue's entries. Before the first edit of an existing file its bytes
 /// are kept in [`crate::installation::backup_path`]; a removal restores them exactly when the file
@@ -425,12 +370,13 @@ pub fn install(
 }
 
 /// Whether `current` is what an install into `saved` produces. The harness
-/// version decides only which [`CONFIRMED_FROM`] events are added, so each
+/// version decides only which `hook_events_from` events are added, so each
 /// version that changes them is tried.
 fn installed_from(saved: &str, harness: Harness, current: &str) -> bool {
     std::iter::once(None)
         .chain(
-            CONFIRMED_FROM
+            declared(harness)
+                .hook_events_from
                 .iter()
                 .map(|(_, from)| HarnessVersion::parse(from)),
         )

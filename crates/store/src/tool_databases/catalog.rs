@@ -82,10 +82,10 @@ impl RowComparison {
         }
         for (table, key, hash) in &self.rows {
             if let Some(hash) = hash {
-                conn.prepare_cached("INSERT INTO tool_row(input_pk,table_name,key,hash) VALUES(?1,?2,?3,?4) ON CONFLICT(input_pk,table_name,key) DO UPDATE SET hash=excluded.hash")?.execute(params![input_pk,table,key,hash])?;
+                conn.prepare_cached("INSERT INTO tool_database_row(input_pk,table_name,key,hash) VALUES(?1,?2,?3,?4) ON CONFLICT(input_pk,table_name,key) DO UPDATE SET hash=excluded.hash")?.execute(params![input_pk,table,key,hash])?;
             } else {
                 conn.prepare_cached(
-                    "DELETE FROM tool_row WHERE input_pk=?1 AND table_name=?2 AND key=?3",
+                    "DELETE FROM tool_database_row WHERE input_pk=?1 AND table_name=?2 AND key=?3",
                 )?
                 .execute(params![input_pk, table, key])?;
             }
@@ -113,10 +113,7 @@ pub(super) struct Catalog {
 }
 impl Catalog {
     pub fn open(archive: &Archive, input: &str) -> crate::Result<Self> {
-        let conn = archive.open_index_connection(
-            &archive.index_db(),
-            crate::archive::index_build::Reads::Pipeline,
-        )?;
+        let conn = archive.open_index_connection(&archive.index_db())?;
         conn.pragma_update(None, "temp_store", "file")?;
         conn.pragma_update(Some("temp"), "cache_size", -1024)?;
         conn.execute_batch(
@@ -126,7 +123,7 @@ impl Catalog {
         )?;
         let schema = recorded_schema(&conn, input)?;
         conn.execute(
-            "INSERT INTO temp.known(table_name,key,hash) SELECT r.table_name,r.key,r.hash FROM tool_row r JOIN input_ref i ON i.pk=r.input_pk WHERE i.id=?1",
+            "INSERT INTO temp.known(table_name,key,hash) SELECT r.table_name,r.key,r.hash FROM tool_database_row r JOIN input_key i ON i.pk=r.input_pk WHERE i.id=?1",
             [input],
         )?;
         conn.execute_batch("COMMIT")?;
@@ -182,7 +179,7 @@ impl Catalog {
 /// The header the archive's comparison state holds for `input`, if any.
 pub(super) fn recorded_schema(index: &Connection, input: &str) -> crate::Result<Option<Value>> {
     let schema: Option<String> = index.scalar_optional(
-        "SELECT t.schema FROM tool_database t JOIN input_ref i ON i.pk=t.input_pk WHERE i.id=?1",
+        "SELECT t.schema FROM tool_database t JOIN input_key i ON i.pk=t.input_pk WHERE i.id=?1",
         [input],
     )?;
     Ok(schema.map(|s| serde_json::from_str(&s)).transpose()?)

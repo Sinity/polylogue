@@ -183,7 +183,8 @@ fn a_directory_outside_any_repository_leaves_git_identity_unknown() {
 
 #[test]
 fn captured_stated_facts_survive_spooling_and_parsing() {
-    use polylogue_sources::hook_spool::{HookSpool, ParserState};
+    use polylogue_sources::hook_spool::HookSpool;
+    use polylogue_sources::lines::NoState;
     let dir = tempfile::tempdir().unwrap();
     let payload = json!({"session_id":"synthetic", "objectives":[{"kind":"task","reference":"task-1","repository":"https://example.test/project.git"}]});
     let captured = snapshot(
@@ -209,13 +210,9 @@ fn captured_stated_facts_survive_spooling_and_parsing() {
     .unwrap();
     let path = super::super::tests::one_spool_file(dir.path());
     let bytes = std::fs::read(path).unwrap();
-    let parsed = polylogue_sources::parse::run(
-        &HookSpool::default(),
-        &mut ParserState::default(),
-        &bytes,
-        0,
-    )
-    .unwrap();
+    let parsed =
+        polylogue_sources::parse::run(&HookSpool::default(), &mut NoState::default(), &bytes, 0)
+            .unwrap();
     let event = &parsed.output.events[0];
     assert_eq!(event.range, Some((0, bytes.len() as u64 - 1)));
     assert_eq!(
@@ -393,4 +390,176 @@ fn an_unwritable_derived_cache_keeps_the_observed_identity() {
         if identity["branch"] == "main" && identity["root_commits"] == json!([identity["head"]])),
         "{observed:?}"
     );
+}
+
+/// A scratch repository on branch `work` with one commit of `tracked.txt`,
+/// that file then modified, and `new file.txt` untracked. Returns HEAD.
+fn repo_with_changes(dir: &Path) -> String {
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00+00:00")
+            .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00+00:00")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "fixture command failed");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--initial-branch=work"]);
+    std::fs::write(dir.join("tracked.txt"), "one\n").unwrap();
+    git(&["add", "tracked.txt"]);
+    git(&[
+        "-c",
+        "user.name=Synthetic",
+        "-c",
+        "user.email=synthetic@example.test",
+        "commit",
+        "-m",
+        "first",
+    ]);
+    std::fs::write(dir.join("tracked.txt"), "two\n").unwrap();
+    std::fs::write(dir.join("new file.txt"), "untracked\n").unwrap();
+    git(&["rev-parse", "HEAD"])
+}
+
+fn plain_environment() -> Environment {
+    Environment {
+        host: "synthetic".into(),
+        boot: None,
+        kitty_pid: None,
+        kitty_window: None,
+    }
+}
+
+#[test]
+fn prompt_and_stop_lines_carry_repo_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let head = repo_with_changes(&repo);
+    for event in ["UserPromptSubmit", "Stop", "BeforeAgent", "AfterAgent"] {
+        let captured = snapshot(
+            event,
+            &json!({"cwd": repo}),
+            &plain_environment(),
+            &paths(dir.path()),
+            Instant::now() + Duration::from_secs(10),
+        );
+        let state = &captured["repo_state"];
+        assert_eq!(state["head"], head, "{event}: {captured}");
+        assert_eq!(state["branch"], "work");
+        assert_eq!(
+            state["changed_paths"],
+            json!(["tracked.txt", "new file.txt"])
+        );
+        let digest = state["status_digest"].as_str().unwrap();
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(captured.get("unstated").is_none(), "{captured}");
+    }
+    // Tool events carry no repository state.
+    let captured = snapshot(
+        "PreToolUse",
+        &json!({"cwd": repo}),
+        &plain_environment(),
+        &paths(dir.path()),
+        Instant::now() + Duration::from_secs(10),
+    );
+    assert!(captured.get("repo_state").is_none());
+}
+
+#[test]
+fn repo_state_read_writes_nothing_to_the_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    repo_with_changes(&repo);
+    // Make the index older than the modified file, so a status that may
+    // refresh the index would rewrite it.
+    let index = repo.join(".git/index");
+    let past = std::time::SystemTime::now() - Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&index)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    let listing = |root: &Path| {
+        let mut found = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                let metadata = entry.metadata().unwrap();
+                if metadata.is_dir() {
+                    pending.push(entry.path());
+                }
+                found.push((entry.path(), metadata.modified().unwrap(), metadata.len()));
+            }
+        }
+        found.sort();
+        found
+    };
+    let before = listing(&repo.join(".git"));
+    let captured = snapshot(
+        "UserPromptSubmit",
+        &json!({"cwd": repo}),
+        &plain_environment(),
+        &paths(dir.path()),
+        Instant::now() + Duration::from_secs(10),
+    );
+    assert!(captured.get("repo_state").is_some(), "{captured}");
+    assert_eq!(listing(&repo.join(".git")), before);
+}
+
+#[test]
+fn repo_state_deadline_records_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    repo_with_changes(&repo);
+    let captured = snapshot(
+        "Stop",
+        &json!({"cwd": repo}),
+        &plain_environment(),
+        &paths(dir.path()),
+        Instant::now(),
+    );
+    assert!(captured.get("repo_state").is_none());
+    assert_eq!(
+        captured["unstated"],
+        json!(["repository state: git did not answer before the deadline"])
+    );
+}
+
+/// Status entries of every kind: the path is the last field and may hold
+/// spaces; a rename's original path follows it; headers set HEAD and branch.
+#[test]
+fn status_output_parses_into_head_branch_and_paths() {
+    let output =
+        b"# branch.oid 1111111111111111111111111111111111111111\0# branch.head (detached)\0\
+1 .M N... 100644 100644 100644 aaaa aaaa src/a b.rs\0\
+2 R. N... 100644 100644 100644 bbbb bbbb R100 src/new.rs\0src/old.rs\0\
+u UU N... 100644 100644 100644 100644 cccc dddd eeee conflict.rs\0\
+? untracked dir/\0";
+    let state = parse_status(output);
+    assert_eq!(state["head"], "1111111111111111111111111111111111111111");
+    assert_eq!(state["branch"], Value::Null);
+    assert_eq!(
+        state["changed_paths"],
+        json!(["src/a b.rs", "src/new.rs", "conflict.rs", "untracked dir/"])
+    );
+    // The digest covers the entries, not the headers.
+    let entries_only = parse_status(
+        b"# branch.oid (initial)\0# branch.head main\0\
+1 .M N... 100644 100644 100644 aaaa aaaa src/a b.rs\0\
+2 R. N... 100644 100644 100644 bbbb bbbb R100 src/new.rs\0src/old.rs\0\
+u UU N... 100644 100644 100644 100644 cccc dddd eeee conflict.rs\0\
+? untracked dir/\0",
+    );
+    assert_eq!(entries_only["head"], Value::Null);
+    assert_eq!(entries_only["branch"], "main");
+    assert_eq!(state["status_digest"], entries_only["status_digest"]);
 }

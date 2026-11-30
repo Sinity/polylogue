@@ -1,0 +1,643 @@
+//! `bench sample --size 1G|5G|20G --seed N`: a deterministic draw from an
+//! inventory, copied into a directory with the population's layout and
+//! written down in a manifest with its hash.
+//!
+//! A sample has four parts, each entry marked with its part:
+//! - **body**: groups under 64 MiB, stratified by origin and format era.
+//!   Each stratum gets its share of bytes; inside it, groups are split by
+//!   size into ten bands of equal count, each band gets its share of the
+//!   stratum's bytes, and takes the shortest prefix of its groups in seeded
+//!   order that reaches that share. Larger sizes take longer prefixes of the
+//!   same order, so with one seed the 1G body lies inside the 5G body, which
+//!   lies inside the 20G body.
+//! - **tail**: groups of 64 MiB and over, as large a share of the size as
+//!   such groups have in the population: round by round each origin's next
+//!   largest group that fits an eighth of the size, at most three per
+//!   origin, and at most a quarter of the size. Where an index counted
+//!   messages, the longest sessions come first and the body's strata are
+//!   origin, session-length band and year. The largest and longest inputs
+//!   are where memory, the longest single job and head-of-line waiting
+//!   show; the stratified share alone never takes them.
+//! - **export**: per provider, its exports and import items oldest first
+//!   while they fit in 15% of the size, and all of them in 30%, providers
+//!   with the smallest items first; overlapping snapshots of one provider
+//!   appear together and a folder of many small inputs gets in.
+//! - **traced**: groups holding a file named in an append trace (`--trace`),
+//!   so `bench appends` can replay it.
+use super::inventory::{self, Group, Row};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+pub const SCHEMA: &str = "polylogue-bench-sample/1";
+/// Groups at least this large are the tail, never the body.
+pub const TAIL_MIN: u64 = 64 << 20;
+/// A tail group is at most this fraction of the sample's size.
+const TAIL_DIVISOR: u64 = 8;
+const TAIL_PER_ORIGIN: usize = 3;
+/// Each provider's exports take at most this share of the sample's size.
+const EXPORT_SHARE: f64 = 0.15;
+/// All exports and import items together take at most this share.
+const EXPORTS_MAX: f64 = 0.30;
+/// The tail takes at most this share, whatever share large or long groups
+/// have in the population.
+const TAIL_MAX: f64 = 0.25;
+const BANDS: usize = 10;
+
+/// `1G`, `5G`, `20G`, `500M` (decimal units) as bytes.
+pub fn parse_size(text: &str) -> Result<u64, String> {
+    let (number, unit) = text.split_at(
+        text.find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(text.len()),
+    );
+    let number: u64 = number
+        .parse()
+        .map_err(|_| format!("{text:?} is not a size such as 5G"))?;
+    let factor = match unit {
+        "G" | "GB" => 1_000_000_000,
+        "M" | "MB" => 1_000_000,
+        _ => return Err(format!("{text:?} is not a size such as 5G or 500M")),
+    };
+    number
+        .checked_mul(factor)
+        .filter(|n| *n > 0)
+        .ok_or_else(|| format!("{text:?} is not a usable size"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Part {
+    Body,
+    Tail,
+    Export,
+    Traced,
+}
+
+impl Part {
+    pub fn name(self) -> &'static str {
+        match self {
+            Part::Body => "body",
+            Part::Tail => "tail",
+            Part::Export => "export",
+            Part::Traced => "traced",
+        }
+    }
+}
+
+fn rank(seed: u64, key: &str) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&seed.to_le_bytes());
+    hasher.update(key.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+/// A tail candidate: a session over 10,000 messages, or a group of
+/// 64 MiB and over.
+fn long_or_large(group: &Group) -> bool {
+    group.messages.is_some_and(|m| m > 10_000) || group.bytes >= TAIL_MIN
+}
+
+/// The body's group keys for `target` bytes.
+pub fn body(groups: &[&Group], target: u64, seed: u64) -> Vec<String> {
+    let total: u64 = groups.iter().map(|g| g.bytes).sum();
+    if total == 0 || target == 0 {
+        return Vec::new();
+    }
+    let mut strata: BTreeMap<String, Vec<&Group>> = BTreeMap::new();
+    for group in groups {
+        strata.entry(group.stratum()).or_default().push(group);
+    }
+    let mut chosen = Vec::new();
+    for members in strata.values_mut() {
+        members.sort_by(|a, b| a.bytes.cmp(&b.bytes).then_with(|| a.key.cmp(&b.key)));
+        let stratum_bytes: u64 = members.iter().map(|g| g.bytes).sum();
+        let share = (u128::from(target) * u128::from(stratum_bytes) / u128::from(total)) as u64;
+        let per_band = members.len().div_ceil(BANDS.min(members.len()));
+        let mut taken = Vec::new();
+        let mut first_of_smallest = None;
+        // What a band leaves of its share carries to the next (bands run
+        // from small groups to large), so skipping keeps the total.
+        let mut carried = 0u64;
+        for band in members.chunks(per_band) {
+            let band_bytes: u64 = band.iter().map(|g| g.bytes).sum();
+            let quota = (u128::from(share) * u128::from(band_bytes)
+                / u128::from(stratum_bytes.max(1))) as u64
+                + carried;
+            let mut order: Vec<&&Group> = band.iter().collect();
+            order.sort_by_key(|g| rank(seed, &g.key));
+            first_of_smallest.get_or_insert_with(|| order[0].key.clone());
+            // A band whose share is under half its smallest group takes
+            // nothing yet and passes the share on, which keeps the
+            // overshoot within half a group per band.
+            let smallest = band.iter().map(|g| g.bytes).min().unwrap_or(0);
+            if quota.saturating_mul(2) < smallest {
+                carried = quota;
+                continue;
+            }
+            let mut got = 0u64;
+            for group in order {
+                if got >= quota {
+                    break;
+                }
+                got += group.bytes;
+                taken.push(group.key.clone());
+            }
+            carried = quota.saturating_sub(got);
+        }
+        if taken.is_empty() {
+            // Every stratum is exercised, by the same group at every size.
+            taken.extend(first_of_smallest);
+        }
+        chosen.extend(taken);
+    }
+    chosen
+}
+
+/// What a draw chose: each group key or export path with its part, and
+/// the large groups left out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Draw {
+    pub chosen: Vec<(Part, String)>,
+    pub tail_left_out: Vec<(String, u64)>,
+}
+
+pub fn draw(rows: &[Row], target: u64, seed: u64, traced: &BTreeSet<String>) -> Draw {
+    let groups = inventory::groups(rows);
+    let mut chosen: Vec<(Part, String)> = Vec::new();
+    let mut used = 0u64;
+    for group in groups.iter().filter(|g| traced.contains(&g.key)) {
+        chosen.push((Part::Traced, group.key.clone()));
+        used += group.bytes;
+    }
+    let mut large: BTreeMap<&str, Vec<&Group>> = BTreeMap::new();
+    for group in groups
+        .iter()
+        .filter(|g| long_or_large(g) && !traced.contains(&g.key))
+    {
+        large.entry(&group.origin).or_default().push(group);
+    }
+    // The tail takes the share of the size that large groups have in the
+    // population, filled round by round: each origin's next largest group
+    // that fits an eighth of the size, at most three per origin.
+    let watched: u64 = groups.iter().map(|g| g.bytes).sum();
+    let large_bytes: u64 = large.values().flatten().map(|g| g.bytes).sum();
+    let mut budget = ((u128::from(target) * u128::from(large_bytes) / u128::from(watched.max(1)))
+        as u64)
+        .min((target as f64 * TAIL_MAX) as u64);
+    let mut queues: Vec<Vec<&Group>> = large
+        .into_values()
+        .map(|mut members| {
+            // Longest sessions first where messages are counted, then
+            // largest.
+            members.sort_by(|a, b| {
+                (b.messages, b.bytes)
+                    .cmp(&(a.messages, a.bytes))
+                    .then_with(|| a.key.cmp(&b.key))
+            });
+            members
+        })
+        .collect();
+    queues.sort_by(|a, b| {
+        (b[0].messages, b[0].bytes)
+            .cmp(&(a[0].messages, a[0].bytes))
+            .then_with(|| a[0].key.cmp(&b[0].key))
+    });
+    let mut taken_tail: BTreeSet<&str> = BTreeSet::new();
+    for _ in 0..TAIL_PER_ORIGIN {
+        for queue in &queues {
+            if let Some(group) = queue.iter().find(|g| {
+                !taken_tail.contains(g.key.as_str())
+                    && g.bytes <= target / TAIL_DIVISOR
+                    && g.bytes <= budget
+            }) {
+                taken_tail.insert(&group.key);
+                chosen.push((Part::Tail, group.key.clone()));
+                used += group.bytes;
+                budget -= group.bytes;
+            }
+        }
+    }
+    let tail_left_out: Vec<(String, u64)> = queues
+        .iter()
+        .flatten()
+        .filter(|g| !taken_tail.contains(g.key.as_str()))
+        .map(|g| (g.key.clone(), g.bytes))
+        .collect();
+    let mut exports: Vec<&Row> = rows.iter().filter(|r| r.export).collect();
+    // Providers whose smallest item is smallest come first, so a provider
+    // of many small items (a day of hook files) is not crowded out; inside
+    // a provider, oldest first.
+    let mut smallest: BTreeMap<&Option<String>, u64> = BTreeMap::new();
+    for export in &exports {
+        let entry = smallest.entry(&export.provider).or_insert(u64::MAX);
+        *entry = (*entry).min(export.bytes);
+    }
+    exports.sort_by(|a, b| {
+        (smallest[&a.provider], &a.provider, a.modified_unix, &a.rel).cmp(&(
+            smallest[&b.provider],
+            &b.provider,
+            b.modified_unix,
+            &b.rel,
+        ))
+    });
+    let budget = (target as f64 * EXPORT_SHARE) as u64;
+    let mut all_left = (target as f64 * EXPORTS_MAX) as u64;
+    let mut spent: BTreeMap<&Option<String>, u64> = BTreeMap::new();
+    for export in exports {
+        let spent = spent.entry(&export.provider).or_default();
+        if *spent + export.bytes <= budget && export.bytes <= all_left {
+            *spent += export.bytes;
+            all_left -= export.bytes;
+            used += export.bytes;
+            chosen.push((Part::Export, export.rel.clone()));
+        }
+    }
+    // The body draws from everything not taken otherwise that fits an
+    // eighth of the size; with messages counted, its strata include the
+    // session-length bands, the longest band too.
+    let counted = groups.iter().any(|g| g.messages.is_some());
+    let body_groups: Vec<&Group> = groups
+        .iter()
+        .filter(|g| !traced.contains(&g.key) && !taken_tail.contains(g.key.as_str()))
+        .filter(|g| {
+            if counted {
+                g.bytes <= target / TAIL_DIVISOR
+            } else {
+                g.bytes < TAIL_MIN
+            }
+        })
+        .collect();
+    chosen.extend(
+        body(&body_groups, target.saturating_sub(used), seed)
+            .into_iter()
+            .map(|key| (Part::Body, key)),
+    );
+    Draw {
+        chosen,
+        tail_left_out,
+    }
+}
+
+/// The groups holding the files an append trace names (paths under home).
+pub fn traced_groups(trace: &Path) -> Result<BTreeSet<String>, String> {
+    Ok(super::appends::read_trace(trace)?
+        .iter()
+        .map(|event| inventory::group_of(&format!("home/{}", event.path)))
+        .collect())
+}
+
+/// Copies one input: a database through SQLite's online backup, so a copy
+/// holds committed rows in their own pages; any other file as a reflink
+/// where the filesystem allows, with its times.
+fn copy_input(source: &Path, destination: &Path, database: bool) -> Result<(), String> {
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    // Only a file that is SQLite is copied through its backup (a listing
+    // may mark an origin's JSON files as databases too).
+    let sqlite = database && {
+        let mut magic = [0u8; 16];
+        fs::File::open(source)
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
+            .is_ok_and(|_| &magic == b"SQLite format 3\0")
+    };
+    let output = if sqlite {
+        let target = destination.to_string_lossy().replace('\'', "''");
+        Command::new("sqlite3")
+            .arg("-readonly")
+            .arg(source)
+            .arg(format!(".backup '{target}'"))
+            .output()
+    } else {
+        Command::new("cp")
+            .args(["-R", "--reflink=auto", "--preserve=timestamps"])
+            .arg(source)
+            .arg(destination)
+            .output()
+    }
+    .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "copy {}: {}",
+            source.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Where a population entry lies in a sample: at its own path, or for an
+/// import item named by absolute path, under `imports/` by a name that
+/// keeps its file name and tells apart items with the same one.
+pub fn copy_path(rel: &str) -> String {
+    match rel.strip_prefix('/') {
+        None => rel.to_owned(),
+        Some(_) => {
+            let name = Path::new(rel)
+                .file_name()
+                .map_or_else(|| "item".into(), |n| n.to_string_lossy().into_owned());
+            format!(
+                "imports/{}-{name}",
+                &blake3::hash(rel.as_bytes()).to_hex()[..12]
+            )
+        }
+    }
+}
+
+/// A copy's size and BLAKE3; for a directory, the total size of its files
+/// and the hash of their paths, sizes and hashes in path order.
+pub fn size_and_hash(path: &Path) -> Result<(u64, String), String> {
+    if !path.is_dir() {
+        let bytes = fs::metadata(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .len();
+        return Ok((
+            bytes,
+            devkit::bench::hash_file(path).map_err(|e| e.to_string())?,
+        ));
+    }
+    fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, u64, String)>) -> Result<(), String> {
+        for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.is_dir() {
+                walk(&path, base, out)?;
+            } else {
+                let rel = path
+                    .strip_prefix(base)
+                    .expect("under the base")
+                    .to_string_lossy()
+                    .into_owned();
+                let bytes = fs::metadata(&path).map_err(|e| e.to_string())?.len();
+                out.push((
+                    rel,
+                    bytes,
+                    devkit::bench::hash_file(&path).map_err(|e| e.to_string())?,
+                ));
+            }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    walk(path, path, &mut files)?;
+    files.sort();
+    let mut hasher = blake3::Hasher::new();
+    for (rel, bytes, hash) in &files {
+        hasher.update(format!("{rel}\t{bytes}\t{hash}\n").as_bytes());
+    }
+    Ok((
+        files.iter().map(|f| f.1).sum(),
+        hasher.finalize().to_hex().to_string(),
+    ))
+}
+
+/// The manifest's hash: over each entry's path, part, size and BLAKE3.
+pub fn manifest_hash(entries: &[Value]) -> String {
+    let mut lines: Vec<String> = entries
+        .iter()
+        .map(|e| {
+            format!(
+                "{}\t{}\t{}\t{}\n",
+                e["rel"].as_str().unwrap_or_default(),
+                e["part"].as_str().unwrap_or_default(),
+                e["bytes"],
+                e["blake3"].as_str().unwrap_or_default()
+            )
+        })
+        .collect();
+    lines.sort();
+    blake3::hash(lines.concat().as_bytes()).to_hex().to_string()
+}
+
+/// Draws and copies a sample into `out/name`, which must not exist.
+pub fn create(
+    inventory_dir: &Path,
+    target: u64,
+    seed: u64,
+    out: &Path,
+    name: &str,
+    trace: Option<&Path>,
+) -> Result<Value, String> {
+    let inventory = inventory::read(inventory_dir)?;
+    let dir = out.join(name);
+    if dir.exists() {
+        return Err(format!(
+            "{} exists; a sample is drawn once into a new directory",
+            dir.display()
+        ));
+    }
+    let traced = match trace {
+        Some(trace) => traced_groups(trace)?,
+        None => BTreeSet::new(),
+    };
+    let drawn = draw(&inventory.rows, target, seed, &traced);
+    let part_of: BTreeMap<&str, Part> = drawn
+        .chosen
+        .iter()
+        .map(|(part, key)| (key.as_str(), *part))
+        .collect();
+    let mut vanished = Vec::new();
+    let mut entries = Vec::new();
+    for row in &inventory.rows {
+        let Some(part) = part_of.get(row.group.as_str()) else {
+            continue;
+        };
+        let rel = copy_path(&row.rel);
+        let destination = dir.join(&rel);
+        let source = inventory.root.join(&row.rel);
+        // A live population changes: a file gone since the inventory is
+        // left out and counted.
+        if !source.exists() {
+            vanished.push(row.rel.clone());
+            continue;
+        }
+        copy_input(&source, &destination, row.database)?;
+        let (bytes, blake3) = size_and_hash(&destination)?;
+        entries.push(json!({
+            "rel": rel, "source": row.rel, "part": part.name(), "import_origin": row.import_origin, "group": row.group, "origin": row.origin,
+            "era": row.era, "bytes": bytes, "population_bytes": row.bytes,
+            "blake3": blake3, "database": row.database,
+        }));
+    }
+    let hash = manifest_hash(&entries);
+    let report = report(&inventory.rows, &entries, &drawn);
+    let manifest = json!({
+        "schema": SCHEMA, "name": name, "target_bytes": target, "seed": seed,
+        "inventory_blake3": inventory.blake3, "population_root": inventory.root,
+        "manifest_hash": hash, "report": report, "vanished_since_inventory": vanished, "entries": entries,
+    });
+    let path = dir.join("manifest.json");
+    fs::write(
+        &path,
+        serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(json!({"sample": dir, "manifest_hash": hash, "report": manifest["report"]}))
+}
+
+/// Per part and per stratum, the sample against the population.
+fn report(rows: &[Row], entries: &[Value], drawn: &Draw) -> Value {
+    let mut parts: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+    for entry in entries {
+        let totals = parts
+            .entry(entry["part"].as_str().unwrap_or_default())
+            .or_default();
+        totals.0 += 1;
+        totals.1 += entry["bytes"].as_u64().unwrap_or(0);
+    }
+    let body_population: Vec<&Row> = rows.iter().filter(|r| !r.export).collect();
+    let mut strata: BTreeMap<String, [u64; 2]> = BTreeMap::new();
+    for row in &body_population {
+        strata
+            .entry(format!("{}@{}", row.origin, row.era))
+            .or_default()[0] += row.bytes;
+    }
+    for entry in entries.iter().filter(|e| e["part"] != "export") {
+        let key = format!(
+            "{}@{}",
+            entry["origin"].as_str().unwrap_or_default(),
+            entry["era"].as_str().unwrap_or_default()
+        );
+        strata.entry(key).or_default()[1] += entry["bytes"].as_u64().unwrap_or(0);
+    }
+    let population_total: u64 = strata.values().map(|v| v[0]).sum::<u64>().max(1);
+    let sample_total: u64 = strata.values().map(|v| v[1]).sum::<u64>().max(1);
+    let mut bands: BTreeMap<&str, [u64; 4]> = BTreeMap::new();
+    for row in &body_population {
+        let band = bands.entry(inventory::size_band(row.bytes)).or_default();
+        band[0] += 1;
+        band[1] += row.bytes;
+    }
+    for entry in entries.iter().filter(|e| e["part"] != "export") {
+        let bytes = entry["bytes"].as_u64().unwrap_or(0);
+        let band = bands.entry(inventory::size_band(bytes)).or_default();
+        band[2] += 1;
+        band[3] += bytes;
+    }
+    json!({
+        "parts": parts.into_iter().map(|(k, (files, bytes))| (k.to_owned(), json!({"files": files, "bytes": bytes}))).collect::<serde_json::Map<_, _>>(),
+        "strata": strata.into_iter().map(|(k, [population, sample])| json!({
+            "stratum": k, "population_bytes": population, "sample_bytes": sample,
+            "population_share": population as f64 / population_total as f64,
+            "sample_share": sample as f64 / sample_total as f64,
+        })).collect::<Vec<_>>(),
+        "size_bands": bands.into_iter().map(|(k, [pf, pb, sf, sb])| (k.to_owned(), json!({
+            "population": {"files": pf, "bytes": pb}, "sample": {"files": sf, "bytes": sb},
+        }))).collect::<serde_json::Map<_, _>>(),
+        "session_length": session_length(rows, entries),
+        "large_groups_left_out": drawn.tail_left_out.iter().map(|(k, b)| json!({"group": k, "bytes": b})).collect::<Vec<_>>(),
+    })
+}
+
+/// Per origin and session-length band, the share of messages in the
+/// population and in the sample (groups whose messages an index counted).
+fn session_length(rows: &[Row], entries: &[Value]) -> Value {
+    let chosen: BTreeSet<&str> = entries.iter().filter_map(|e| e["group"].as_str()).collect();
+    let mut table: BTreeMap<(String, &'static str), [u64; 2]> = BTreeMap::new();
+    for group in inventory::groups(rows) {
+        let Some(messages) = group.messages.filter(|m| *m > 0) else {
+            continue;
+        };
+        let cell = table
+            .entry((group.origin.clone(), inventory::length_band(messages)))
+            .or_default();
+        cell[0] += messages;
+        if chosen.contains(group.key.as_str()) {
+            cell[1] += messages;
+        }
+    }
+    let totals = table
+        .values()
+        .fold([0u64; 2], |a, c| [a[0] + c[0], a[1] + c[1]]);
+    table
+        .into_iter()
+        .map(|((origin, band), [population, sample])| {
+            json!({"origin": origin, "band": band,
+                   "population_messages": population, "sample_messages": sample,
+                   "population_share": population as f64 / totals[0].max(1) as f64,
+                   "sample_share": sample as f64 / totals[1].max(1) as f64})
+        })
+        .collect()
+}
+
+/// A drawn sample as a workload reads it.
+#[derive(Debug, Clone)]
+pub struct Sample {
+    pub dir: PathBuf,
+    pub name: String,
+    pub manifest_hash: String,
+    pub files: usize,
+    pub bytes: u64,
+    /// Paths of the exports, under the sample directory.
+    pub exports: Vec<String>,
+    /// The origin an export is imported as, where its import names one.
+    pub export_origins: BTreeMap<String, String>,
+    /// Every entry's path and size.
+    pub sizes: BTreeMap<String, u64>,
+}
+
+impl Sample {
+    /// Reads the manifest and checks every copy is there at its size.
+    pub fn load(dir: &Path) -> Result<Sample, String> {
+        let path = dir.join("manifest.json");
+        let manifest: Value = serde_json::from_slice(
+            &fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?,
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+        if manifest["schema"] != SCHEMA {
+            return Err(format!("{} is not a {SCHEMA} manifest", path.display()));
+        }
+        let entries = manifest["entries"]
+            .as_array()
+            .ok_or("a manifest without entries")?;
+        let mut sizes = BTreeMap::new();
+        let mut exports = Vec::new();
+        let mut export_origins = BTreeMap::new();
+        for entry in entries {
+            let rel = entry["rel"]
+                .as_str()
+                .ok_or("an entry without rel")?
+                .to_owned();
+            let bytes = entry["bytes"].as_u64().ok_or("an entry without bytes")?;
+            let copy = dir.join(&rel);
+            let actual = if copy.is_dir() {
+                Some(super::cold::dir_size(&copy))
+            } else {
+                fs::metadata(&copy).map(|m| m.len()).ok()
+            };
+            if actual != Some(bytes) {
+                return Err(format!(
+                    "{} is not the copy the manifest names; draw the sample again",
+                    dir.join(&rel).display()
+                ));
+            }
+            if entry["part"] == "export" {
+                exports.push(rel.clone());
+                if let Some(origin) = entry["import_origin"].as_str() {
+                    export_origins.insert(rel.clone(), origin.to_owned());
+                }
+            }
+            sizes.insert(rel, bytes);
+        }
+        Ok(Sample {
+            dir: dir.to_owned(),
+            name: manifest["name"].as_str().unwrap_or_default().to_owned(),
+            manifest_hash: manifest["manifest_hash"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            files: sizes.len(),
+            bytes: sizes.values().sum(),
+            exports,
+            export_origins,
+            sizes,
+        })
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({"name": self.name, "manifest_hash": self.manifest_hash,
+               "files": self.files, "bytes": self.bytes, "exports": self.exports.len()})
+    }
+}

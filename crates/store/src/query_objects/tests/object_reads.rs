@@ -5,14 +5,14 @@ use polylogue_model::Reference;
 #[test]
 fn run_objects_distinguish_missing_pending_and_complete_records() {
     let archive = WriterArchive::new();
-    let object = question("sessions");
+    let object = sample_object("sessions");
     archive
         .writer
         .archive()
         .query_object(object.clone(), None)
         .unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let position = pool.reader().unwrap().change_position().unwrap();
+    let position = pool.reader().unwrap().read_position().unwrap();
     let beginning = run(&object, "object-run", 1, position);
     let target = Reference::Run(beginning.id.clone());
     assert!(matches!(
@@ -56,9 +56,9 @@ fn run_objects_distinguish_missing_pending_and_complete_records() {
 #[test]
 fn run_completion_without_its_beginning_is_incomplete() {
     let archive = WriterArchive::new();
-    let object = question("sessions");
+    let object = sample_object("sessions");
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let position = pool.reader().unwrap().change_position().unwrap();
+    let position = pool.reader().unwrap().read_position().unwrap();
     let beginning = run(&object, "completion-before-begin", 1, position);
     archive
         .writer
@@ -77,14 +77,14 @@ fn run_completion_without_its_beginning_is_incomplete() {
 #[test]
 fn run_object_read_checks_the_completion_identity() {
     let archive = WriterArchive::new();
-    let object = question("sessions");
+    let object = sample_object("sessions");
     archive
         .writer
         .archive()
         .query_object(object.clone(), None)
         .unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let position = pool.reader().unwrap().change_position().unwrap();
+    let position = pool.reader().unwrap().read_position().unwrap();
     let beginning = run(&object, "checked-object", 1, position);
     archive
         .writer
@@ -101,9 +101,9 @@ fn run_object_read_checks_the_completion_identity() {
         .unwrap()
         .unwrap();
     completion.run = run_id("another-object");
-    let conn = crate::archive::open_write(&archive.archive.archive_db(), 1).unwrap();
+    let conn = crate::archive::open_write(&archive.archive.paths.queries_db(), 1).unwrap();
     conn.execute(
-        "UPDATE query_run SET completion=?1 WHERE id=?2",
+        "UPDATE query_run SET outcome_record=?1 WHERE id=?2",
         rusqlite::params![
             crate::encoding::pack_json(&completion).unwrap(),
             beginning.id.as_str()

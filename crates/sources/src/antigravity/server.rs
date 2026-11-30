@@ -116,7 +116,6 @@ fn discover(root: &Path, processes: &Path) -> Vec<Server> {
 }
 
 pub const COLLECTOR: crate::origin::Collector = crate::origin::Collector {
-    setting: None,
     background: true,
     advance: None,
     sync: |paths, stop| sync(paths.home, paths.spool, stop),
@@ -412,7 +411,7 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
     }
     fs::create_dir_all(path.parent().ok_or("missing spool directory")?)
         .map_err(|e| e.to_string())?;
-    polylogue_model::atomic_write::write_atomic(path, &bytes, None).map_err(|e| e.to_string())
+    crate::atomic_write::write_atomic(path, &bytes, None).map_err(|e| e.to_string())
 }
 
 fn write_conversion_state(

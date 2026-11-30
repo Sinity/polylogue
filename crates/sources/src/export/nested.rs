@@ -47,7 +47,7 @@ fn scan_metadata(
     let scan_state = Rc::new(RefCell::new(ScanState::default()));
     let input = PositionReader::new(reader, &scan_state);
     let mut de = serde_json::Deserializer::from_reader(input);
-    let result = Nested {
+    let result = NestedExport {
         path,
         root_array,
         unique_fields,
@@ -60,7 +60,7 @@ fn scan_metadata(
     Ok((metadata, stats))
 }
 
-struct Nested<'a, F> {
+struct NestedExport<'a, F> {
     path: &'a [&'a str],
     root_array: bool,
     unique_fields: bool,
@@ -68,14 +68,16 @@ struct Nested<'a, F> {
     item: &'a mut F,
 }
 impl<'de, F: FnMut(Range<u64>, &RawValue) -> Result<(), String>> DeserializeSeed<'de>
-    for Nested<'_, F>
+    for NestedExport<'_, F>
 {
     type Value = Json;
     fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<Json, D::Error> {
         de.deserialize_any(self)
     }
 }
-impl<'de, F: FnMut(Range<u64>, &RawValue) -> Result<(), String>> Visitor<'de> for Nested<'_, F> {
+impl<'de, F: FnMut(Range<u64>, &RawValue) -> Result<(), String>> Visitor<'de>
+    for NestedExport<'_, F>
+{
     type Value = Json;
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("JSON metadata or the selected array")
@@ -92,7 +94,7 @@ impl<'de, F: FnMut(Range<u64>, &RawValue) -> Result<(), String>> Visitor<'de> fo
                     return Err(A::Error::custom("duplicate streamed-array field"));
                 }
                 selected = true;
-                map.next_value_seed(Nested {
+                map.next_value_seed(NestedExport {
                     path: &self.path[1..],
                     root_array: false,
                     unique_fields: self.unique_fields,
