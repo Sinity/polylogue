@@ -5,7 +5,8 @@ use std::io::Write;
 fn archive(w: &ClaudeHome) -> (PathBuf, Vec<u8>) {
     let path = w.dir.path().join("export.zip");
     let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
-    zip.set_comment("synthetic original container metadata");
+    zip.set_comment("synthetic original container metadata")
+        .unwrap();
     for (name, body) in [
         ("file-one.dat", b"first member".as_slice()),
         ("file-two.dat", b"second member".as_slice()),
@@ -176,6 +177,70 @@ fn raw_name_bytes_stay_apart_from_the_decoded_name() {
     assert_eq!(rows[0]["raw"], lower);
     let shown: String = raw.iter().map(|byte| format!("%{byte:02X}")).collect();
     assert_eq!(rows[0]["name"], shown);
+}
+
+#[test]
+fn duplicate_zip_names_keep_every_attachment_at_its_original_position() {
+    let w = ClaudeHome::new();
+    let (path, mut bytes) = archive(&w);
+    // The ZIP writer requires distinct names. Both name fields have the same
+    // width, so change the second entry's name in its local and central headers.
+    let original = b"file-two.dat";
+    let copies: Vec<_> = bytes
+        .windows(original.len())
+        .enumerate()
+        .filter_map(|(at, name)| (name == original).then_some(at))
+        .collect();
+    assert_eq!(copies.len(), 2);
+    for at in copies {
+        bytes[at..at + original.len()].copy_from_slice(b"file-one.dat");
+    }
+    std::fs::write(&path, &bytes).unwrap();
+    let archive_hash = polylogue_model::BlobHash::of(&bytes);
+    let (mut e, _lock) = engine(&w, 1024);
+    let report = e.import(&[path]).unwrap();
+    assert!(report.refused.is_empty(), "{:?}", report.refused);
+    assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+    assert_eq!(report.imported.len(), 3);
+    let positions: Vec<_> = report
+        .members
+        .iter()
+        .filter(|member| member.path.ends_with("file-one.dat"))
+        .map(|member| {
+            let entry = member.container_member.as_ref().unwrap();
+            assert_eq!(entry.container, archive_hash);
+            entry.position
+        })
+        .collect();
+    assert_eq!(positions, [0, 1]);
+    let reader = e.reads.reader().unwrap();
+    let rows = reader
+        .query(
+            &format!(
+                "SELECT position, CAST(path_bytes AS TEXT) AS name, input
+                 FROM inputs.container_member WHERE container = x'{archive_hash}' AND position < 2
+                 ORDER BY position"
+            ),
+            &[],
+        )
+        .unwrap();
+    for (position, bytes) in [b"first member".as_slice(), b"second member"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = polylogue_model::BlobHash::of(bytes).to_string();
+        assert_eq!(
+            rows[position],
+            serde_json::json!({"position": position, "name": "file-one.dat", "input": id})
+        );
+        let chain = reader.latest_chain(&id).unwrap().unwrap();
+        assert_eq!(
+            reader
+                .stored_range(&id, chain.chain, 0, chain.stored, &e.blobs)
+                .unwrap(),
+            bytes
+        );
+    }
 }
 
 #[test]

@@ -605,6 +605,7 @@ pub struct ImportOptions {
 #[derive(Debug, Clone, Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct ImportRefusal {
     pub path: PathBuf,
+    pub code: polylogue_model::Code,
     pub reason: String,
     pub structures_tried: Vec<String>,
 }
@@ -612,9 +613,18 @@ pub struct ImportRefusal {
 #[derive(Debug, Clone, Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct ImportClassification {
     pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_member: Option<ImportContainerMember>,
     pub origin: Option<String>,
     pub class: String,
     pub reason: Option<String>,
+}
+
+/// The entry's original position in its container, including when names repeat.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct ImportContainerMember {
+    pub container: polylogue_model::BlobHash,
+    pub position: u64,
 }
 
 #[derive(Debug, Default, Clone, Serialize, serde::Deserialize, schemars::JsonSchema)]

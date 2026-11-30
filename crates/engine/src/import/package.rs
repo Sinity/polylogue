@@ -12,6 +12,7 @@
 use super::*;
 use polylogue_store::{ContainerDirectory, InContainer};
 use std::io::{Read, Seek};
+use zip::{ZipReadOptions, read::OwnedZipFileEntry, unstable::read::ZipIterable};
 
 pub(super) struct Member {
     pub path: PathBuf,
@@ -59,16 +60,15 @@ struct PendingMember {
 
 /// An attachment read in a ZIP archive's second pass: its place in the
 /// archive, and the package and recognition its level settled.
-#[derive(Clone, Copy)]
 struct Deferred {
-    position: u64,
+    entry: OwnedZipFileEntry,
     package: Option<polylogue_sources::origin::Package>,
     recognized: bool,
 }
 
 impl PendingMember {
     /// An attachment of a ZIP archive, checked and not yet prepared.
-    fn deferred(path: PathBuf, position: u64) -> Self {
+    fn deferred(path: PathBuf, entry: OwnedZipFileEntry) -> Self {
         Self {
             path,
             bytes: None,
@@ -78,7 +78,7 @@ impl PendingMember {
             format: Ok(None),
             known_hash: None,
             deferred: Some(Deferred {
-                position,
+                entry,
                 package: None,
                 recognized: false,
             }),
@@ -100,7 +100,10 @@ impl PendingMember {
                 std::io::copy(&mut magic.as_slice().chain(source), output)?;
                 Ok(Container::of(&path, &magic))
             })
-            .map_err(std::io::Error::other)?;
+            .map_err(|error| match error {
+                polylogue_store::StoreError::Io(error) => error,
+                error => std::io::Error::other(error),
+            })?;
         Ok(Self {
             path,
             bytes: Some(bytes),
@@ -150,7 +153,7 @@ pub(super) fn walk(
     archive: &Archive,
     origin: Option<&str>,
     sink: &mut dyn FnMut(Walked) -> std::io::Result<()>,
-) -> std::io::Result<Vec<(PathBuf, String)>> {
+) -> std::io::Result<Vec<(PathBuf, std::io::Error)>> {
     let mut paths = Vec::new();
     let directory = path.is_dir();
     let root = if directory {
@@ -172,7 +175,7 @@ pub(super) fn walk(
         });
         match read {
             Ok(file) => pending.push(file),
-            Err(error) if directory => refused.push((path, error.to_string())),
+            Err(error) if directory => refused.push((path, error)),
             Err(error) => return Err(error),
         }
     }
@@ -196,7 +199,7 @@ pub(super) fn walk(
         let path = container.path.clone();
         match expand(container, archive, origin, &mut seen, sink) {
             Ok(()) => {}
-            Err(error) if directory => refused.push((path, error.to_string())),
+            Err(error) if directory => refused.push((path, error)),
             Err(error) => return Err(error),
         }
     }
@@ -208,7 +211,7 @@ pub(super) fn walk(
 /// once (the census); an import takes them as they come ([`walk`]).
 pub(super) struct Staged {
     pub members: Vec<Member>,
-    pub refused: Vec<(PathBuf, String)>,
+    pub refused: Vec<(PathBuf, std::io::Error)>,
 }
 
 /// Walks `path` and collects every member.
@@ -443,8 +446,10 @@ fn expand(
             .unwrap_or_else(|_| name.iter().map(|byte| format!("%{byte:02X}")).collect())
     };
     if let Container::Zip = container {
-        let mut zip = match zip::ZipArchive::new(&mut file) {
-            Ok(zip) => zip,
+        let entries = ZipIterable::try_new(&mut file, Default::default())
+            .and_then(|mut zip| zip.files()?.collect::<zip::result::ZipResult<Vec<_>>>());
+        let entries = match entries {
+            Ok(entries) => entries,
             // A member that starts like a ZIP archive and cannot be read as
             // one (a damaged download kept in a Drive folder) is kept as its
             // bytes: its container was read without fault.
@@ -459,13 +464,12 @@ fn expand(
                     not_expanded: Some(format!("not a readable ZIP archive: {error}")),
                 })));
             }
-            Err(error) => return Err(std::io::Error::other(error)),
+            Err(error) => return Err(zip_error(error)),
         };
-        member_count = zip.len() as u64;
+        member_count = entries.len() as u64;
         let mut listed = Vec::new();
         let mut declared = 0u64;
-        for i in 0..zip.len() {
-            let member = zip.by_index_raw(i).map_err(std::io::Error::other)?;
+        for (i, member) in entries.into_iter().enumerate() {
             if member.is_dir() {
                 directories.push(ContainerDirectory {
                     position: i as u64,
@@ -477,19 +481,22 @@ fn expand(
                 continue;
             }
             declared = declared.saturating_add(member.size());
-            listed.push(ListedMember {
-                name: member.name_raw().to_vec(),
-                position: i as u64,
-                length: member.size(),
-                stored_length: Some(member.compressed_size()),
-                checksum: Some(format!("crc32:{:08x}", member.crc32())),
-                modified_at: member.last_modified().and_then(zip_time),
-            });
+            listed.push((
+                ListedMember {
+                    name: member.name_raw().to_vec(),
+                    position: i as u64,
+                    length: member.size(),
+                    stored_length: Some(member.compressed_size()),
+                    checksum: Some(format!("crc32:{:08x}", member.crc32())),
+                    modified_at: member.last_modified().and_then(zip_time),
+                },
+                OwnedZipFileEntry::from(member),
+            ));
         }
         fits_in_staging(archive, declared)?;
         // Conversations first, newest first where the container states
         // times; members a provider export names as attachments after.
-        listed.sort_by_key(|member| {
+        listed.sort_by_cached_key(|(member, _)| {
             (
                 is_attachment(&display(&member.name)),
                 std::cmp::Reverse(member.modified_at),
@@ -498,12 +505,22 @@ fn expand(
         });
         // The first pass: non-attachments prepared (their content decides
         // the package), attachments read through to check them.
-        for listed in listed {
-            let mut member = zip
-                .by_index(listed.position as usize)
-                .map_err(std::io::Error::other)?;
+        for (listed, entry) in listed {
             let shown = display(&listed.name);
             let expected = listed.length;
+            let read_failed = |error: std::io::Error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "member {shown} of {} declares {expected} decoded bytes: {error}",
+                        path.display()
+                    ),
+                )
+            };
+            let mut member = entry
+                .as_ref()
+                .with_reader(&mut file, ZipReadOptions::default())
+                .map_err(|error| read_failed(zip_error(error)))?;
             let wrong_length = || {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -520,20 +537,25 @@ fn expand(
             // A container is prepared whatever its name: whether it is kept
             // whole or expanded is its level's to decide.
             let mut magic = Vec::with_capacity(4);
-            (&mut limited).take(4).read_to_end(&mut magic)?;
+            (&mut limited)
+                .take(4)
+                .read_to_end(&mut magic)
+                .map_err(read_failed)?;
             let container = !matches!(Container::of(&child_path, &magic), Ok(None));
             if is_attachment(&shown) && !container {
                 // Read through so a damaged member refuses the container now.
-                let rest = std::io::copy(&mut limited, &mut std::io::sink())?;
+                let rest =
+                    std::io::copy(&mut limited, &mut std::io::sink()).map_err(read_failed)?;
                 if magic.len() as u64 + rest != expected {
                     return Err(wrong_length());
                 }
-                let position = listed.position;
-                children.push((listed, PendingMember::deferred(child_path, position)));
+                drop(member);
+                children.push((listed, PendingMember::deferred(child_path, entry)));
                 continue;
             }
             let child =
-                PendingMember::prepare(child_path, archive, magic.as_slice().chain(limited), None)?;
+                PendingMember::prepare(child_path, archive, magic.as_slice().chain(limited), None)
+                    .map_err(read_failed)?;
             let prepared = child.bytes.as_ref().map_or(0, |bytes| bytes.len());
             if prepared != expected {
                 return Err(wrong_length());
@@ -650,17 +672,17 @@ fn hand_on_zip(
     for container in containers {
         expand(container, archive, origin, seen, sink)?;
     }
-    file.rewind()?;
-    let mut zip = zip::ZipArchive::new(file).map_err(std::io::Error::other)?;
     for stub in deferred {
         let Some(place) = stub.deferred else {
             continue;
         };
         polylogue_store::fault::check("import.member", &stub.path.to_string_lossy())
             .map_err(std::io::Error::other)?;
-        let member = zip
-            .by_index(place.position as usize)
-            .map_err(std::io::Error::other)?;
+        let member = place
+            .entry
+            .as_ref()
+            .with_reader(file, ZipReadOptions::default())
+            .map_err(zip_error)?;
         let mut child = PendingMember::prepare(stub.path, archive, member, stub.in_container)?;
         let bytes = child.bytes.as_ref().expect("prepared");
         let alone = super::recognition::declared(
@@ -675,7 +697,8 @@ fn hand_on_zip(
                 "origin {name} is not an importable origin or does not recognize this file"
             ));
         }
-        child.origin = member_role(&child.path, alone, place.package, place.recognized);
+        child.origin = alone;
+        classify_member(&mut child, place.package, place.recognized);
         sink(Walked::Member(Box::new(child.into_member()?)))?;
     }
     Ok(())
@@ -684,6 +707,13 @@ fn hand_on_zip(
 /// A source the container readers can seek in: its file, or prepared bytes.
 trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}
+
+fn zip_error(error: zip::result::ZipError) -> std::io::Error {
+    match error {
+        zip::result::ZipError::Io(error) => error,
+        error => std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+    }
+}
 
 /// Whether a provider export names a member path as one of its attachments.
 fn is_attachment(relative: &str) -> bool {
@@ -858,30 +888,28 @@ fn classify(
             place.recognized = recognized;
             continue;
         }
-        member.origin = member_role(&member.path, member.origin, package, recognized);
+        classify_member(member, package, recognized);
     }
     Ok(())
 }
 
-/// What a member of a level is imported as: what its package makes it,
-/// from what it is on its own (`alone`) and whether a member of its package
-/// was recognized as holding the package.
-fn member_role(
-    path: &Path,
-    alone: Option<&'static OriginSpec>,
+/// Classify a member using the package and the origin it declares on its own.
+fn classify_member(
+    member: &mut PendingMember,
     package: Option<polylogue_sources::origin::Package>,
     recognized: bool,
-) -> Option<&'static OriginSpec> {
-    use polylogue_sources::origin::UnclaimedMemberRule;
+) {
+    use polylogue_sources::origin::{Package, UnclaimedMemberRule};
     let kept = polylogue_sources::origin::by_name(KEPT);
-    let name = file_name(path);
-    let path = path.to_string_lossy();
+    let alone = member.origin;
+    let name = file_name(&member.path);
+    let path = member.path.to_string_lossy();
     let generic = if alone.is_none() && recognized {
         kept
     } else {
         alone
     };
-    match package {
+    member.origin = match package {
         Some(package) => ORIGINS
             .iter()
             .find(|origin| {
@@ -896,6 +924,9 @@ fn member_role(
                 UnclaimedMemberRule::Alone => generic,
             }),
         None => generic,
+    };
+    if member.origin.is_none() && package == Some(Package::Takeout) {
+        member.refusal = Some("Google Takeout product outside Polylogue's capture scope".into());
     }
 }
 
