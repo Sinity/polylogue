@@ -6,3 +6,5 @@
 # everyone who runs the test benefits from these saved cases.
 cc 73e7a24c88273324e4980fb9f96c8ee810e8f52e533f03a2194adafa095e8154 # a first line stored in pieces before its newline
 cc f232b7a1235cb152825c0248ee2d1c68b261b0b29d8f06dff0271a58af642fba # a file whose own records are all sidechain records
+cc 25090bb48564812a17c26f7d90246cd827b7572e23c640f26157550d883746a9 # a chain read again from its start while its earlier rows are still shown
+cc c77fb54bc64db974348adaa6fbea63be1239d060a16cf451912c5b005344dc9e # a resumed file copying a call, written in one transaction with the file holding its result
