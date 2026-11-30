@@ -1,28 +1,23 @@
 use crate::{
     ReadPool, StoreError,
-    fixture::{Fixture, SessionFacts},
+    fixture::writer::{WriterArchive, event, prose},
 };
 use polylogue_model::Code;
 use std::ops::ControlFlow;
 
 #[test]
 fn an_event_kind_can_be_read_in_reverse_time_without_other_events() {
-    let root = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(root.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "test:events",
-            ..Default::default()
-        })
-        .unwrap();
-    for (kind, at) in [
+    let mut fixture = WriterArchive::new();
+    fixture.events = [
         ("chosen", 1000),
         ("other", 4000),
         ("chosen", 3000),
         ("chosen", 2000),
-    ] {
-        fixture.event(session, kind, Some(at)).unwrap();
-    }
+    ]
+    .into_iter()
+    .map(|(kind, at)| event("claude-code:events", kind, at, None))
+    .collect();
+    fixture.write("events", prose("events", 1, 500, "start"));
     let pool = ReadPool::open(&fixture.archive).unwrap();
     let mut times = Vec::new();
     pool.reader()
@@ -54,43 +49,25 @@ fn unreadable_event_coordinates_are_stored_value_failures() {
             None,
         ),
     ] {
-        let root = tempfile::tempdir().unwrap();
-        let mut fixture = Fixture::new(root.path()).unwrap();
-        let session = fixture
-            .session(SessionFacts {
-                id: "test:events",
-                ..Default::default()
-            })
-            .unwrap();
-        fixture.event(session, "marker", None).unwrap();
-        // The event's byte range, and the archive extent its commit is read from.
-        let inputs = rusqlite::Connection::open_in_memory().unwrap();
-        crate::source::attach_writable(
-            &inputs,
-            &fixture.archive.paths,
-            crate::source::ArchiveSchema::Inputs,
-        )
-        .unwrap();
-        inputs
-            .execute_batch(
-                "PRAGMA foreign_keys=OFF;
-                 INSERT INTO inputs.input VALUES('fixture','fixture');
-                 INSERT INTO inputs.revision(input,number,kind,chain,length,commit_number) VALUES('fixture',1,'first',1,1,1);
-                 INSERT INTO inputs.extent(input,chain,chain_offset,length,blob,blob_offset,commit_number) VALUES('fixture',1,0,1,x'00',0,1);",
-            )
-            .unwrap();
+        // An event the writer stored with its byte range and the archive
+        // extent its commit is read from; the change below corrupts it.
+        let mut fixture = WriterArchive::new();
+        fixture.events = vec![event("claude-code:events", "marker", 1000, None)];
+        fixture.write("events", prose("events", 1, 500, "start"));
+        let id = fixture.rows("SELECT id FROM event")[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let conn = crate::archive::open_write(&fixture.archive.paths.index_db(), 1).unwrap();
-        conn.execute("UPDATE event SET source_start=0,source_length=1", [])
-            .unwrap();
         let pool = ReadPool::open(&fixture.archive).unwrap();
         {
             let reader = pool.reader().unwrap();
-            assert!(reader.event_record("e1").unwrap().is_some());
+            assert!(reader.event_record(&id).unwrap().is_some());
         }
         conn.execute_batch("PRAGMA ignore_check_constraints=ON")
             .unwrap();
         conn.execute(change, []).unwrap();
-        let error = pool.reader().unwrap().event_record("e1").unwrap_err();
+        let error = pool.reader().unwrap().event_record(&id).unwrap_err();
         match &error {
             StoreError::StoredValue {
                 column: found,

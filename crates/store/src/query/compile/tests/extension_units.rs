@@ -2,7 +2,7 @@
 //! extension was asked to do, each row standing where its events leave it at
 //! the query's instant (docs/query.md, units and fields).
 use super::*;
-use crate::fixture::Fixture;
+use crate::fixture::writer::WriterArchive;
 use polylogue_model::BlobHash;
 use polylogue_model::user::{
     ImportJobCounts, ImportJobReport, NewChatAction, NewImportJob, UserWrite,
@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 /// The instant `opts` resolves queries at.
 const NOW: i64 = 1_790_000_000_000;
 
-fn rows(fixture: &Fixture, text: &str) -> Vec<Value> {
+fn rows(fixture: &WriterArchive, text: &str) -> Vec<Value> {
     let program = compile(text, &opts(&[])).unwrap_or_else(|error| panic!("{text}: {error}"));
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
@@ -30,7 +30,7 @@ fn table(rows: &[Value], columns: &[&str]) -> Vec<Vec<Value>> {
         .collect()
 }
 
-fn at(fixture: &mut Fixture, before_now: i64, write: UserWrite) {
+fn at(fixture: &mut WriterArchive, before_now: i64, write: UserWrite) {
     fixture
         .user_at(
             write,
@@ -71,8 +71,7 @@ fn report_job(job: &str, by: &str, kind: &str, position: &str, captured: u64) ->
 
 #[test]
 fn import_jobs_unit_lists_provider_imports() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(directory.path()).unwrap();
+    let mut f = WriterArchive::new();
     // Finished.
     at(&mut f, 950_000, job("job-finished", "chatgpt"));
     at(&mut f, 940_000, claim_job("ext-1"));
@@ -190,8 +189,7 @@ fn report_action(id: &str, by: &str, outcome: &str, phase: &str) -> UserWrite {
 
 #[test]
 fn chat_actions_unit_lists_turns() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(directory.path()).unwrap();
+    let mut f = WriterArchive::new();
     at(&mut f, 950_000, action("drafted", None, false));
     at(&mut f, 940_000, claim_action("tab-a"));
     at(
@@ -277,8 +275,7 @@ fn chat_actions_unit_lists_turns() {
 
 #[test]
 fn a_renewed_chat_action_claim_names_its_holder() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(directory.path()).unwrap();
+    let mut f = WriterArchive::new();
     at(&mut f, 650_000, action("claimed", None, false));
     at(&mut f, 640_000, claim_action("tab-c"));
     // Each renewal falls within the lifetime of the claim before it.

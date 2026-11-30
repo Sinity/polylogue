@@ -1,42 +1,32 @@
 use super::*;
-use crate::fixture::{Fixture, MessageFacts, SessionFacts};
+
 use serde_json::{Value, json};
 
-fn fixture() -> (tempfile::TempDir, Fixture) {
-    let directory = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(directory.path()).unwrap();
-    for (id, repo, tokens) in [("a", "east", 1), ("b", "east", 3), ("c", "west", 5)] {
-        let session = fixture
-            .session(SessionFacts {
-                id: &format!("claude-code:{id}"),
-                repo: Some(repo),
-                ..Default::default()
-            })
-            .unwrap();
-        let message = fixture
-            .message(
-                session,
-                MessageFacts {
-                    id: &format!("claude-code:m-{id}"),
-                    role: "assistant",
-                    written_by: "model",
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        fixture
-            .usage(
-                message,
-                &polylogue_model::Usage {
+fn fixture() -> WriterArchive {
+    written(
+        [("a", "east", 1), ("b", "east", 3), ("c", "west", 5)]
+            .into_iter()
+            .map(|(id, repo, tokens)| {
+                let session = format!("claude-code:{id}");
+                let mut response = message_in(
+                    &session,
+                    &format!("claude-code:m-{id}"),
+                    Role::Assistant,
+                    1_000,
+                    vec![],
+                );
+                response.usage = polylogue_model::Usage {
                     input: Some(tokens),
                     ..Default::default()
-                },
-                None,
-            )
-            .unwrap();
-    }
-    fixture.derive().unwrap();
-    (directory, fixture)
+                };
+                let placed = Session {
+                    repo: Some(repo.into()),
+                    ..session_of(&session)
+                };
+                (placed, vec![response])
+            })
+            .collect(),
+    )
 }
 
 fn read(reader: &crate::Reader<'_>, text: &str) -> Vec<Value> {
@@ -52,7 +42,7 @@ fn read(reader: &crate::Reader<'_>, text: &str) -> Vec<Value> {
 
 #[test]
 fn fusion_keeps_projected_values_order_and_full_right_operand_ranks() {
-    let (_directory, fixture) = fixture();
+    let fixture = fixture();
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
     for (left, right, labels) in [
@@ -107,7 +97,7 @@ fn fusion_keeps_projected_values_order_and_full_right_operand_ranks() {
 
 #[test]
 fn a_union_fuse_chain_scores_each_original_operand_once() {
-    let (_directory, fixture) = fixture();
+    let fixture = fixture();
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
     let rows = read(
@@ -138,7 +128,7 @@ fn volatile_operand_selection_is_shared_by_membership_values_and_ranking() {
         Arc,
         atomic::{AtomicI64, Ordering},
     };
-    let (_directory, fixture) = fixture();
+    let fixture = fixture();
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
     let calls = Arc::new(AtomicI64::new(0));
@@ -207,7 +197,7 @@ fn volatile_operand_selection_is_shared_by_membership_values_and_ranking() {
 
 #[test]
 fn measurements_share_the_scoped_combination_selection() {
-    let (_directory, fixture) = fixture();
+    let fixture = fixture();
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
     let program = compile("sessions where repo:east | fields id as label,input_tokens as n | sort by n | fuse (sessions | sort by input_tokens desc) | measure time", &opts(&[])).unwrap();
@@ -297,7 +287,7 @@ fn projected_set_operands_refuse_reference_text_and_reference_target_mismatches(
 
 #[test]
 fn compatible_projected_sets_keep_plain_text_and_matching_reference_metadata() {
-    let (_directory, fixture) = fixture();
+    let fixture = fixture();
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
     let options = opts(&[]);
@@ -533,7 +523,7 @@ fn diff_moved_rows_keep_after_values_and_unknowns_over_before_values() {
 
 #[test]
 fn fused_count_and_membership_keep_rank_dependent_operand_selections() {
-    let (_directory, fixture) = fixture();
+    let fixture = fixture();
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
     let text = "sessions | sort by input_tokens desc | limit 1 | union (sessions | sort by input_tokens | limit 1) | fuse (sessions | sort by input_tokens desc)";

@@ -1,48 +1,45 @@
 //! A `| where` stage straight after the source joins its selection, except
 //! where the conjunction would mean something else (docs/query.md, Stages).
 use super::*;
-use crate::fixture::{Fixture, MessageFacts, SessionFacts};
+use crate::fixture::writer::{WriterArchive, message_in};
+use polylogue_model::{Block, Role, Session, SessionId, SessionKind};
 use serde_json::Value;
 
 /// Two sessions: `older` in east with a user prompt answered 2 s later, and
 /// `newer` in west with a user prompt answered 20 s later.
-fn fixture() -> (tempfile::TempDir, Fixture) {
-    let directory = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(directory.path()).unwrap();
+fn fixture() -> WriterArchive {
+    let mut fixture = WriterArchive::new();
     for (id, repo, start, answer) in [
         ("older", "east", 1_000, 3_000),
         ("newer", "west", 50_000, 70_000),
     ] {
-        let session = fixture
-            .session(SessionFacts {
-                id: &format!("claude-code:{id}"),
-                repo: Some(repo),
-                ..Default::default()
-            })
-            .unwrap();
-        for (suffix, role, written_by, at) in [
-            ("prompt", "user", "human", start),
-            ("answer", "assistant", "model", answer),
-        ] {
-            fixture
-                .message(
-                    session,
-                    MessageFacts {
-                        id: &format!("claude-code:{id}-{suffix}"),
-                        role,
-                        written_by,
-                        at: Some(at),
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-        }
+        let session = format!("claude-code:{id}");
+        let said = |suffix: &str, role, at| {
+            message_in(
+                &session,
+                &format!("claude-code:{id}-{suffix}"),
+                role,
+                at,
+                vec![Block::Text {
+                    text: suffix.into(),
+                }],
+            )
+        };
+        fixture.write_session(
+            Session {
+                repo: Some(repo.into()),
+                ..Session::new(SessionId::parse(&session).unwrap(), SessionKind::Main)
+            },
+            vec![
+                said("prompt", Role::User, start),
+                said("answer", Role::Assistant, answer),
+            ],
+        );
     }
-    fixture.derive().unwrap();
-    (directory, fixture)
+    fixture
 }
 
-fn ids(fixture: &Fixture, text: &str) -> Vec<String> {
+fn ids(fixture: &WriterArchive, text: &str) -> Vec<String> {
     let program = compile(text, &opts(&[])).unwrap_or_else(|error| panic!("{text}: {error}"));
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
@@ -65,7 +62,7 @@ fn ids(fixture: &Fixture, text: &str) -> Vec<String> {
 /// stage narrows the newest session instead of choosing among its own rows.
 #[test]
 fn a_stage_after_last_narrows_the_newest_session() {
-    let (_directory, fixture) = fixture();
+    let fixture = fixture();
     assert_eq!(
         ids(&fixture, "sessions where latest repo:east"),
         ["claude-code:older"]
@@ -81,7 +78,7 @@ fn a_stage_after_last_narrows_the_newest_session() {
 /// within 5 s is kept, never every user message.
 #[test]
 fn an_order_condition_in_a_stage_still_selects() {
-    let (_directory, fixture) = fixture();
+    let fixture = fixture();
     assert_eq!(
         ids(
             &fixture,
@@ -94,7 +91,7 @@ fn an_order_condition_in_a_stage_still_selects() {
 /// `| matches` reads its pattern from the stage that names it.
 #[test]
 fn matches_read_the_pattern_of_a_where_stage() {
-    let (_directory, fixture) = fixture();
+    let fixture = fixture();
     let program = compile(
         "sessions where repo:east | where exists messages(role:assistant) | matches",
         &opts(&[]),

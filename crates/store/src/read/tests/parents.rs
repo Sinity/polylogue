@@ -1,42 +1,46 @@
 use super::*;
-use crate::fixture::{MessageFacts, SessionFacts};
+use crate::fixture::writer::{WriterArchive, link, message};
+use polylogue_model::{Block, Link, LinkKind, Message, Role};
 use std::ops::ControlFlow;
 
-fn session(f: &mut Fixture, name: &str, texts: &[&str]) {
-    let id = format!("claude-code:{name}");
-    let pk = f
-        .session(SessionFacts {
-            id: &id,
-            kind: "main",
-            ..Default::default()
+/// The user messages `texts` of the session `name`, IDs `claude-code:{name}-{i}`.
+fn messages(name: &str, texts: &[&str]) -> Vec<Message> {
+    texts
+        .iter()
+        .enumerate()
+        .map(|(i, text)| {
+            message(
+                &i.to_string(),
+                name,
+                Role::User,
+                0,
+                vec![Block::Text {
+                    text: (*text).into(),
+                }],
+            )
         })
-        .unwrap();
-    for (i, text) in texts.iter().enumerate() {
-        f.message(
-            pk,
-            MessageFacts {
-                id: &format!("claude-code:{name}-{i}"),
-                role: "user",
-                written_by: "human",
-                text: Some(text),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    }
+        .collect()
 }
 
-fn fork(f: &mut Fixture, parent: &str, child: &str, branch_point: Option<&str>) {
-    let parent = format!("claude-code:{parent}");
-    let child = format!("claude-code:{child}");
-    f.link(&parent, &child, "fork", None).unwrap();
-    crate::archive::open_write(&f.archive.index_db(), crate::archive::cache::SETUP)
-        .unwrap()
-        .execute(
-            "UPDATE session_link SET branch_point=?3 WHERE parent_id=?1 AND child_id=?2",
-            params![parent, child, branch_point],
-        )
-        .unwrap();
+/// A `kind` link from `parent` to `child` (names) at `branch_point`.
+fn linked(kind: LinkKind, parent: &str, child: &str, branch_point: Option<&str>) -> Link {
+    let mut l = link(
+        kind,
+        &format!("claude-code:{parent}"),
+        &format!("claude-code:{child}"),
+    );
+    l.branch_point = branch_point.map(|point| MessageId::parse(point).unwrap());
+    l
+}
+
+/// Writes the session `name` with `texts`, stating the source's `links`.
+fn session(f: &mut WriterArchive, name: &str, texts: &[&str], links: Vec<Link>) {
+    f.links.extend(links);
+    f.write(name, messages(name, texts));
+}
+
+fn fork(parent: &str, child: &str, branch_point: Option<&str>) -> Link {
+    linked(LinkKind::Fork, parent, child, branch_point)
 }
 
 fn recorded_messages(
@@ -115,19 +119,31 @@ fn texts(selected: &MessageSelection<'_, '_>) -> Vec<String> {
 
 #[test]
 fn a_1030_session_chain_has_no_depth_or_call_stack_cutoff() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(&dir.path().join("archive")).unwrap();
-    for i in 0..1030 {
-        session(&mut f, &format!("s{i}"), &[&format!("message {i}")]);
-        if i > 0 {
-            fork(
-                &mut f,
-                &format!("s{}", i - 1),
-                &format!("s{i}"),
-                Some(&format!("claude-code:s{}-0", i - 1)),
-            );
-        }
-    }
+    let mut f = WriterArchive::new();
+    f.write_many_linked(
+        (0..1030)
+            .map(|i| {
+                let name = format!("s{i}");
+                let links = if i > 0 {
+                    vec![fork(
+                        &format!("s{}", i - 1),
+                        &name,
+                        Some(&format!("claude-code:s{}-0", i - 1)),
+                    )]
+                } else {
+                    vec![]
+                };
+                (
+                    polylogue_model::Session::new(
+                        crate::fixture::writer::sid(&name),
+                        polylogue_model::SessionKind::Main,
+                    ),
+                    messages(&name, &[&format!("message {i}")]),
+                    links,
+                )
+            })
+            .collect(),
+    );
     let pool = f.reads().unwrap();
     let r = pool.reader().unwrap();
     let id = SessionId::parse("claude-code:s1029").unwrap();
@@ -144,13 +160,25 @@ fn a_1030_session_chain_has_no_depth_or_call_stack_cutoff() {
 
 #[test]
 fn branch_point_in_inherited_prefix_excludes_its_tail() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(&dir.path().join("archive")).unwrap();
-    session(&mut f, "a", &["grandparent first", "grandparent later"]);
-    session(&mut f, "b", &["parent tail"]);
-    session(&mut f, "c", &["child tail"]);
-    fork(&mut f, "a", "b", Some("claude-code:a-1"));
-    fork(&mut f, "b", "c", Some("claude-code:a-0"));
+    let mut f = WriterArchive::new();
+    session(
+        &mut f,
+        "a",
+        &["grandparent first", "grandparent later"],
+        vec![],
+    );
+    session(
+        &mut f,
+        "b",
+        &["parent tail"],
+        vec![fork("a", "b", Some("claude-code:a-1"))],
+    );
+    session(
+        &mut f,
+        "c",
+        &["child tail"],
+        vec![fork("b", "c", Some("claude-code:a-0"))],
+    );
     let pool = f.reads().unwrap();
     let r = pool.reader().unwrap();
     let selected = r
@@ -163,11 +191,14 @@ fn branch_point_in_inherited_prefix_excludes_its_tail() {
 #[test]
 fn unknown_branch_points_never_substitute_the_full_parent() {
     for branch_point in [None, Some("claude-code:absent")] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut f = Fixture::new(&dir.path().join("archive")).unwrap();
-        session(&mut f, "a", &["unproven parent content"]);
-        session(&mut f, "b", &["available child"]);
-        fork(&mut f, "a", "b", branch_point);
+        let mut f = WriterArchive::new();
+        session(&mut f, "a", &["unproven parent content"], vec![]);
+        session(
+            &mut f,
+            "b",
+            &["available child"],
+            vec![fork("a", "b", branch_point)],
+        );
         let pool = f.reads().unwrap();
         let r = pool.reader().unwrap();
         let id = SessionId::parse("claude-code:b").unwrap();
@@ -191,14 +222,25 @@ fn unknown_branch_points_never_substitute_the_full_parent() {
 
 #[test]
 fn missing_parents_and_session_cycles_report_their_boundary() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(&dir.path().join("archive")).unwrap();
-    session(&mut f, "a", &["a"]);
-    session(&mut f, "b", &["b"]);
-    session(&mut f, "orphan", &["orphan"]);
-    fork(&mut f, "a", "b", Some("claude-code:a-0"));
-    fork(&mut f, "b", "a", Some("claude-code:b-0"));
-    fork(&mut f, "missing", "orphan", Some("claude-code:missing-0"));
+    let mut f = WriterArchive::new();
+    session(
+        &mut f,
+        "a",
+        &["a"],
+        vec![fork("b", "a", Some("claude-code:b-0"))],
+    );
+    session(
+        &mut f,
+        "b",
+        &["b"],
+        vec![fork("a", "b", Some("claude-code:a-0"))],
+    );
+    session(
+        &mut f,
+        "orphan",
+        &["orphan"],
+        vec![fork("missing", "orphan", Some("claude-code:missing-0"))],
+    );
     let pool = f.reads().unwrap();
     let r = pool.reader().unwrap();
     let cycle = r
@@ -220,11 +262,10 @@ fn missing_parents_and_session_cycles_report_their_boundary() {
 
 #[test]
 fn a_copied_prefix_from_an_unstored_session_is_no_parent_issue() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(&dir.path().join("archive")).unwrap();
-    session(&mut f, "copy", &["copy"]);
-    f.copying_link("claude-code:missing", "claude-code:copy", "fork")
-        .unwrap();
+    let mut f = WriterArchive::new();
+    let mut copying = fork("missing", "copy", None);
+    copying.copies_prefix = true;
+    session(&mut f, "copy", &["copy"], vec![copying]);
     let pool = f.reads().unwrap();
     let r = pool.reader().unwrap();
     let copy = r
@@ -282,11 +323,19 @@ fn a_shared_ancestor_is_deduplicated_without_becoming_a_session_cycle() {
 
 #[test]
 fn source_checkpoint_skips_prefix_hydration_in_physical_and_logical_order() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    session(&mut fixture, "prefix", &["prefix one", "prefix two"]);
-    session(&mut fixture, "tail", &["tail visible"]);
-    fork(&mut fixture, "prefix", "tail", Some("claude-code:prefix-1"));
+    let mut fixture = WriterArchive::new();
+    session(
+        &mut fixture,
+        "prefix",
+        &["prefix one", "prefix two"],
+        vec![],
+    );
+    session(
+        &mut fixture,
+        "tail",
+        &["tail visible"],
+        vec![fork("prefix", "tail", Some("claude-code:prefix-1"))],
+    );
     let conn =
         crate::archive::open_write(&fixture.archive.index_db(), crate::archive::cache::SETUP)
             .unwrap();
@@ -337,18 +386,18 @@ fn source_checkpoint_skips_prefix_hydration_in_physical_and_logical_order() {
 
 #[test]
 fn previous_indices_include_hidden_messages_in_own_and_parent_selections() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(&dir.path().join("archive")).unwrap();
-    session(&mut f, "a", &["first", "hidden", "last"]);
-    session(&mut f, "b", &["child"]);
-    fork(&mut f, "a", "b", Some("claude-code:a-2"));
-    let conn =
-        crate::archive::open_write(&f.archive.index_db(), crate::archive::cache::SETUP).unwrap();
-    conn.execute(
-        "UPDATE message SET role='system',written_by='unknown' WHERE id='claude-code:a-1'",
-        [],
-    )
-    .unwrap();
+    // The middle message is a system message, hidden from reading.
+    let mut f = WriterArchive::new();
+    let mut written = messages("a", &["first", "hidden", "last"]);
+    written[1].role = Role::System;
+    written[1].prompt_kind = None;
+    f.write("a", written);
+    session(
+        &mut f,
+        "b",
+        &["child"],
+        vec![fork("a", "b", Some("claude-code:a-2"))],
+    );
     let pool = f.reads().unwrap();
     let r = pool.reader().unwrap();
     for (id, parents) in [("claude-code:a", false), ("claude-code:b", true)] {
@@ -379,13 +428,18 @@ fn previous_indices_include_hidden_messages_in_own_and_parent_selections() {
 
 #[test]
 fn incompatible_recorded_forks_report_both_references_without_choosing_a_prefix() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(&dir.path().join("archive")).unwrap();
-    session(&mut f, "a", &["left parent"]);
-    session(&mut f, "b", &["right parent"]);
-    session(&mut f, "child", &["own child"]);
-    fork(&mut f, "a", "child", Some("claude-code:a-0"));
-    fork(&mut f, "b", "child", Some("claude-code:b-0"));
+    let mut f = WriterArchive::new();
+    session(&mut f, "a", &["left parent"], vec![]);
+    session(&mut f, "b", &["right parent"], vec![]);
+    session(
+        &mut f,
+        "child",
+        &["own child"],
+        vec![
+            fork("a", "child", Some("claude-code:a-0")),
+            fork("b", "child", Some("claude-code:b-0")),
+        ],
+    );
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let selected = reader
@@ -401,51 +455,40 @@ fn incompatible_recorded_forks_report_both_references_without_choosing_a_prefix(
 
 #[test]
 fn continuation_and_resume_use_the_recorded_branch_point() {
-    for kind in ["continuation", "resume"] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut fixture = Fixture::new(dir.path()).unwrap();
-        session(
-            &mut fixture,
-            "p",
-            &["first", "branch_point", "uncopied tail"],
-        );
-        session(&mut fixture, "c", &["own"]);
-        fixture
-            .link("claude-code:p", "claude-code:c", kind, None)
-            .unwrap();
-        let conn =
-            crate::archive::open_write(&fixture.archive.index_db(), crate::archive::cache::SETUP)
-                .unwrap();
-        conn.execute(
-            "UPDATE session_link SET branch_point='claude-code:p-1' WHERE child_id='claude-code:c'",
-            [],
-        )
-        .unwrap();
-        let pool = fixture.reads().unwrap();
-        {
+    for kind in [LinkKind::Continuation, LinkKind::Resume] {
+        // The same relation stated with its branch point, and without one.
+        for branch_point in [Some("claude-code:p-1"), None] {
+            let mut fixture = WriterArchive::new();
+            session(
+                &mut fixture,
+                "p",
+                &["first", "branch_point", "uncopied tail"],
+                vec![],
+            );
+            session(
+                &mut fixture,
+                "c",
+                &["own"],
+                vec![linked(kind, "p", "c", branch_point)],
+            );
+            let pool = fixture.reads().unwrap();
             let reader = pool.reader().unwrap();
             let selected = reader
                 .select_messages(&crate::fixture::writer::sid("c"), true)
                 .unwrap();
-            selected.require_complete().unwrap();
-            assert_eq!(texts(&selected), ["first", "branch_point", "own"]);
+            if branch_point.is_some() {
+                selected.require_complete().unwrap();
+                assert_eq!(texts(&selected), ["first", "branch_point", "own"]);
+            } else {
+                assert!(matches!(
+                    selected.parents().issues.as_slice(),
+                    [ParentIssue::MissingBranchPoint {
+                        branch_point: None,
+                        ..
+                    }]
+                ));
+                assert_eq!(texts(&selected), ["own"]);
+            }
         }
-        conn.execute(
-            "UPDATE session_link SET branch_point=NULL WHERE child_id='claude-code:c'",
-            [],
-        )
-        .unwrap();
-        let reader = pool.reader().unwrap();
-        let selected = reader
-            .select_messages(&crate::fixture::writer::sid("c"), true)
-            .unwrap();
-        assert!(matches!(
-            selected.parents().issues.as_slice(),
-            [ParentIssue::MissingBranchPoint {
-                branch_point: None,
-                ..
-            }]
-        ));
-        assert_eq!(texts(&selected), ["own"]);
     }
 }

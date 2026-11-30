@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 
-fn answer(f: &Fixture, text: &str) -> Vec<Value> {
+fn answer(f: &WriterArchive, text: &str) -> Vec<Value> {
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let prepared = reader.prepare_selection(text, &options()).unwrap();
@@ -13,7 +13,7 @@ fn answer(f: &Fixture, text: &str) -> Vec<Value> {
 
 #[test]
 fn kept_stages_use_captured_values_after_rows_change() {
-    let (_dir, mut f) = fixture();
+    let mut f = fixture();
     let body = {
         let pool = f.reads().unwrap();
         let reader = pool.reader().unwrap();
@@ -38,25 +38,21 @@ fn kept_stages_use_captured_values_after_rows_change() {
         json!({"unit":"sessions", "shape":"rows", "columns":program.columns, "rows":rows, "identities":identities})
     };
     let captured = body["rows"].as_array().unwrap().clone();
-    f.saved_result(
+    f.keep_result(
         "snapshot",
         "sessions | fields id, last_active",
         &body.to_string(),
-    )
-    .unwrap();
-    f.message(
-        1,
-        MessageFacts {
-            id: "test:one:new",
-            at: Some(900),
-            role: "assistant",
-            written_by: "model",
-            text: Some("new content"),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    f.derive().unwrap();
+    );
+    f.write_session(
+        session_of("test:one"),
+        vec![said(
+            "test:one",
+            "test:one:new",
+            Role::Assistant,
+            Some(900),
+            Some("new content"),
+        )],
+    );
     assert_eq!(answer(&f, "result:snapshot"), captured);
     assert_ne!(answer(&f, "sessions | fields id, last_active"), captured);
     assert_eq!(
@@ -106,8 +102,8 @@ fn kept_stages_use_captured_values_after_rows_change() {
 
 #[test]
 fn duplicate_kept_items_get_distinct_stable_cursors() {
-    let (_dir, mut f) = fixture();
-    f.saved_result(
+    let f = fixture();
+    f.keep_result(
         "duplicates",
         "synthetic capture",
         &json!({
@@ -115,8 +111,7 @@ fn duplicate_kept_items_get_distinct_stable_cursors() {
             "rows":[{"label":"same"},{"label":"same"}]
         })
         .to_string(),
-    )
-    .unwrap();
+    );
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let prepared = reader
@@ -160,11 +155,11 @@ fn duplicate_kept_items_get_distinct_stable_cursors() {
 
 #[test]
 fn kept_group_shape_and_private_aliases_are_installed_before_stages() {
-    let (_dir, mut f) = fixture();
-    f.saved_result("groups", "synthetic capture", &json!({
+    let f = fixture();
+    f.keep_result("groups", "synthetic capture", &json!({
         "unit":"sessions", "shape":"groups", "columns":[{"name":"_pk","kind":"text"},{"name":"count","kind":"number"}],
         "rows":[{"_pk":"west","count":2},{"_pk":"east","count":5}]
-    }).to_string()).unwrap();
+    }).to_string());
     assert_eq!(
         answer(&f, "result:groups | sort by count desc | fields _pk, count"),
         [
@@ -186,11 +181,11 @@ fn kept_group_shape_and_private_aliases_are_installed_before_stages() {
 
 #[test]
 fn kept_join_and_aggregate_use_captured_numeric_slots() {
-    let (_dir, mut f) = fixture();
-    f.saved_result("numbers", "synthetic capture", &json!({
+    let f = fixture();
+    f.keep_result("numbers", "synthetic capture", &json!({
         "unit":"sessions", "shape":"rows", "columns":[{"name":"id","kind":"text"},{"name":"input_tokens","kind":"number"}],
         "rows":[{"id":"test:one","input_tokens":2},{"id":"test:two","input_tokens":7}]
-    }).to_string()).unwrap();
+    }).to_string());
     assert_eq!(
         answer(&f, "result:numbers | agg sum(input_tokens) as total"),
         [json!({"total":9,"unknown_input_tokens":0})]
@@ -207,19 +202,13 @@ fn kept_join_and_aggregate_use_captured_numeric_slots() {
 #[test]
 fn same_name_text_casts_keep_their_matching_policy() {
     use query_language::catalog::FieldKind;
-    let directory = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(directory.path()).unwrap();
+    let mut fixture = WriterArchive::new();
     for (id, cwd) in [
         ("test:one", "/work/module/src"),
         ("test:two", "/work/module-other"),
     ] {
-        fixture
-            .session(SessionFacts {
-                id,
-                cwd: Some(cwd),
-                ..Default::default()
-            })
-            .unwrap();
+        let (session, messages) = in_directory(id, cwd, 1);
+        fixture.write_session(session, messages);
     }
     let mut physical_paths = vec![];
     for (id, text, id_kind, path_kind) in [
@@ -252,7 +241,7 @@ fn same_name_text_casts_keep_their_matching_policy() {
             json!({"unit":"sessions", "shape":"rows", "columns":program.columns, "rows":rows,
                 "output_metadata":polylogue_model::saved_result::OutputMetadata::captured(schema, None)})
         };
-        fixture.saved_result(id, text, &body.to_string()).unwrap();
+        fixture.keep_result(id, text, &body.to_string());
     }
     // These physically identical columns need the producer's logical declaration.
     assert_eq!(physical_paths[0], physical_paths[1]);
@@ -316,7 +305,7 @@ fn captured_logical_declarations_must_agree_with_physical_columns_and_reference_
 /// ordinal and costs what the first page costs.
 #[test]
 fn a_late_page_of_a_saved_result_costs_as_much_as_the_first() {
-    let (_dir, mut f) = fixture();
+    let f = fixture();
     let rows: Vec<Value> = (0..3000)
         .map(|n| json!({"id": format!("test:row-{n:05}")}))
         .collect();
@@ -326,8 +315,7 @@ fn a_late_page_of_a_saved_result_costs_as_much_as_the_first() {
         "columns": [{"name": "id", "kind": "text"}],
         "rows": rows,
     });
-    f.saved_result("large", "sessions | fields id", &body.to_string())
-        .unwrap();
+    f.keep_result("large", "sessions | fields id", &body.to_string());
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let prepared = reader
@@ -386,7 +374,7 @@ fn a_late_page_of_a_saved_result_costs_as_much_as_the_first() {
 /// identity beside it, and the header counts them.
 #[test]
 fn a_saved_result_is_stored_as_a_header_and_one_row_per_reply_row() {
-    let (_dir, mut f) = fixture();
+    let f = fixture();
     let body = json!({
         "unit": "sessions",
         "shape": "rows",
@@ -397,8 +385,7 @@ fn a_saved_result_is_stored_as_a_header_and_one_row_per_reply_row() {
         "match_columns": [{"name": "id", "kind": "text"}],
         "incomplete": [{"kind": "search_text"}],
     });
-    f.saved_result("parts", "sessions | fields id", &body.to_string())
-        .unwrap();
+    f.keep_result("parts", "sessions | fields id", &body.to_string());
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let conn = reader.conn().unwrap();
@@ -452,7 +439,20 @@ fn a_saved_result_is_stored_as_a_header_and_one_row_per_reply_row() {
     let mut uneven = body.clone();
     uneven["identities"] = json!([["test:one"]]);
     assert!(
-        f.saved_result("uneven", "sessions", &uneven.to_string())
+        f.writer
+            .archive()
+            .user(crate::fixture::authored::operator_request(
+                "uneven".into(),
+                polylogue_model::user::UserWrite::Save(Box::new(polylogue_model::user::Save {
+                    name: None,
+                    query: "sessions".into(),
+                    denominator: None,
+                    rows_json: uneven.to_string(),
+                    read_position: "{}".into(),
+                    watch: None,
+                    outcomes: None,
+                })),
+            ))
             .is_err()
     );
 }

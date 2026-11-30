@@ -435,41 +435,40 @@ fn every_sort_key_holding_bytes_is_declared_as_bytes() {
 
 #[test]
 fn shared_prefix_text_mode_selects_prefixes_while_a_word_stays_exact() {
-    use polylogue_store::fixture::{Fixture, MessageFacts, SessionFacts};
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "claude-code:prefix",
-            ..Default::default()
-        })
-        .unwrap();
-    for (id, text) in [
+    use polylogue_model::{Block, Role, Session, SessionId, SessionKind};
+    use polylogue_store::fixture::writer::{WriterArchive, message_in};
+    let mut fixture = WriterArchive::new();
+    let session = "claude-code:prefix";
+    let messages = [
         ("exact", "parse"),
         ("prefix", "parser"),
         ("other", "paring"),
-    ] {
-        fixture
-            .message(
-                session,
-                MessageFacts {
-                    id,
-                    text: Some(text),
-                    role: "user",
-                    written_by: "human",
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-    }
-    fixture.commit_search().unwrap();
+    ]
+    .into_iter()
+    .map(|(id, text)| {
+        message_in(
+            session,
+            &format!("claude-code:{id}"),
+            Role::User,
+            1_000,
+            vec![Block::Text { text: text.into() }],
+        )
+    })
+    .collect();
+    fixture.write_session(
+        Session::new(SessionId::parse(session).unwrap(), SessionKind::Main),
+        messages,
+    );
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     for (text, expected) in [
-        ("messages where parse | sort by id", vec!["exact"]),
+        (
+            "messages where parse | sort by id",
+            vec!["claude-code:exact"],
+        ),
         (
             "messages where parse* | sort by id",
-            vec!["exact", "prefix"],
+            vec!["claude-code:exact", "claude-code:prefix"],
         ),
     ] {
         let answer = q(&reader, text);

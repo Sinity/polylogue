@@ -1,90 +1,41 @@
 use super::*;
-use crate::fixture::{CallFacts, Fixture, MessageFacts, SessionFacts};
+use crate::fixture::writer::{WriterArchive, event, message, message_in, result_block};
+use polylogue_model::{
+    Block, ErrorReason, Message, MessageId, MessageRow, PromptKind, Role, Session, SessionId,
+    SessionKind, ToolAction, ToolOutcome,
+};
 
-#[test]
-fn stored_counts_match_the_shown_path_and_action_population() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let pk = f
-        .session(SessionFacts {
-            id: "codex:counts",
-            ..Default::default()
-        })
-        .unwrap();
-    for (id, by, kind, text, path) in [
-        ("human", "human", Some("prose"), "one two", None),
-        ("command", "human", Some("command"), "/help", None),
-        ("model", "model", None, "three four five", None),
-        ("harness", "harness", None, "not authored prose", None),
-        ("off-path", "model", None, "off path", Some(false)),
-        ("duplicate", "model", None, "another copy", None),
-    ] {
-        let m = f
-            .message(
-                pk,
-                MessageFacts {
-                    id,
-                    role: if by == "model" { "assistant" } else { "user" },
-                    written_by: by,
-                    prompt_kind: kind,
-                    text: Some(text),
-                    on_active_path: path,
-                    thinking: (id == "model").then_some("thinking"),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        if id == "model" {
-            for (tool, action) in [("exec", "code"), ("shell", "shell"), ("unknown", "")] {
-                f.tool_call(
-                    pk,
-                    m,
-                    CallFacts {
-                        tool,
-                        action,
-                        outcome: "error",
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-            }
-        }
+/// A call of `tool` with `action`, as a parser states it.
+fn call_block(call_id: &str, tool: &str, action: ToolAction, run_by_script: bool) -> Block {
+    Block::ToolCall {
+        written_text: None,
+        run_by_script,
+        call_id: Some(call_id.into()),
+        tool: Some(tool.into()),
+        action,
+        input: Json::Null,
+        command: None,
+        path: None,
     }
-    let conn = crate::archive::open_write(&f.archive.index_db(), 64).unwrap();
-    conn.execute(
-        "UPDATE message SET duplicate_of='model' WHERE id='duplicate'",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "UPDATE tool_call SET run_by_script=1 WHERE tool='shell'",
-        [],
-    )
-    .unwrap();
-    let c = compute(&conn, pk).unwrap();
-    assert_eq!(
-        (
-            c.messages,
-            c.human_prompts,
-            c.human_commands,
-            c.words,
-            c.human_words,
-            c.model_words,
-            c.thinking_messages,
-            c.tool_calls,
-            c.errors
-        ),
-        (4, 1, 1, 6, 3, 3, 1, 2, 2)
-    );
+}
+
+fn text(text: &str) -> Block {
+    Block::Text { text: text.into() }
+}
+
+/// The counts of the session `pk` recomputed from its rows, stored again and
+/// checked against every stored count column.
+fn check_stored(conn: &rusqlite::Connection, pk: i64) -> Value {
+    let c = compute(conn, pk).unwrap();
     let tx = conn.unchecked_transaction().unwrap();
     apply(&tx, pk, &compute(&tx, pk).unwrap()).unwrap();
     tx.commit().unwrap();
-    let stored = read(&conn, pk, true).unwrap();
+    let stored = read(conn, pk, true).unwrap();
     assert_eq!(
-        serde_json::to_value(c).unwrap(),
+        serde_json::to_value(&c).unwrap(),
         serde_json::to_value(stored).unwrap()
     );
-    crate::sql_functions::register(&conn).unwrap();
+    crate::sql_functions::register(conn).unwrap();
     for (_, column) in crate::session_sql::COUNT_FIELDS {
         let computed: Option<i64> = conn
             .query_row(
@@ -105,6 +56,177 @@ fn stored_counts_match_the_shown_path_and_action_population() {
             .unwrap();
         assert_eq!(stored, computed, "{column}");
     }
+    c
+}
+
+#[test]
+fn stored_counts_match_the_shown_path_and_action_population() {
+    let mut f = WriterArchive::new();
+    // human -> command -> model -> harness is the active path, its leaf
+    // marked; `off-path` branches from the model's message.
+    let parented = |mut m: Message, parent: Option<&str>| {
+        m.parent = parent.map(|p| MessageId::parse(&format!("claude-code:counts-{p}")).unwrap());
+        m
+    };
+    let mut command = message("command", "counts", Role::User, 2, vec![text("/help")]);
+    command.prompt_kind = Some(PromptKind::Command);
+    let model = message(
+        "model",
+        "counts",
+        Role::Assistant,
+        3,
+        vec![
+            Block::Thinking {
+                text: Some("thinking".into()),
+                signature: None,
+                redacted: false,
+            },
+            text("three four five"),
+            call_block("exec", "exec", ToolAction::Code, false),
+            // A call a script ran: the session's code calls are not counted.
+            call_block("shell", "shell", ToolAction::Shell, true),
+            call_block("unknown", "unknown", ToolAction::Other, false),
+        ],
+    );
+    let failed = ToolOutcome::Error {
+        reason: Some(ErrorReason::ExitCode(1)),
+    };
+    let mut harness = message(
+        "harness",
+        "counts",
+        Role::User,
+        4,
+        vec![
+            text("not authored prose"),
+            result_block("exec", failed.clone(), "failed"),
+            result_block("shell", failed.clone(), "failed"),
+            result_block("unknown", failed, "failed"),
+        ],
+    );
+    harness.prompt_kind = Some(PromptKind::Harness);
+    let off = message(
+        "off-path",
+        "counts",
+        Role::Assistant,
+        5,
+        vec![text("off path")],
+    );
+    f.events = vec![event(
+        "claude-code:counts",
+        "active_leaf",
+        6,
+        Some("claude-code:counts-harness"),
+    )];
+    f.write(
+        "counts",
+        vec![
+            parented(
+                message("human", "counts", Role::User, 1, vec![text("one two")]),
+                None,
+            ),
+            parented(command, Some("human")),
+            parented(model, Some("command")),
+            parented(harness, Some("model")),
+            parented(off, Some("model")),
+        ],
+    );
+    let conn = crate::archive::open_write(&f.archive.index_db(), 64).unwrap();
+    let c = check_stored(&conn, f.session_pk("claude-code:counts"));
+    assert_eq!(
+        (
+            c.messages,
+            c.human_prompts,
+            c.human_commands,
+            c.words,
+            c.human_words,
+            c.model_words,
+            c.thinking_messages,
+            c.tool_calls,
+            c.errors
+        ),
+        // The model's words include its thinking's one word.
+        (4, 1, 1, 7, 3, 4, 1, 2, 2)
+    );
+}
+
+#[test]
+fn stored_counts_leave_out_a_captured_turn_the_export_repeats() {
+    let mut f = WriterArchive::new();
+    let session = || {
+        Session::new(
+            SessionId::parse("gemini:counted").unwrap(),
+            SessionKind::Main,
+        )
+    };
+    let turn = |prompt: &str, reply: &str| {
+        vec![
+            message_in(
+                "gemini:counted",
+                prompt,
+                Role::User,
+                1,
+                vec![text("a question")],
+            ),
+            message_in(
+                "gemini:counted",
+                reply,
+                Role::Assistant,
+                2,
+                vec![text("an answer here")],
+            ),
+        ]
+    };
+    f.write_from(
+        "export",
+        session(),
+        turn("gemini:counted-prompt", "gemini:counted-reply"),
+    );
+    // The page capture holds the same turn under its own message IDs.
+    let captured = turn(
+        "gemini:counted-captured-prompt",
+        "gemini:counted-captured-reply",
+    );
+    f.write_output(
+        "capture",
+        "browser-capture",
+        "/p/capture",
+        polylogue_model::Output {
+            sessions: vec![session()],
+            messages: captured
+                .into_iter()
+                .enumerate()
+                .map(|(n, message)| MessageRow {
+                    response: None,
+                    page_text: false,
+                    id_kind: polylogue_model::IdKind::Native,
+                    offset: n as u64,
+                    end: n as u64 + 1,
+                    message,
+                })
+                .collect(),
+            ..Default::default()
+        },
+        2,
+    );
+    assert_eq!(
+        f.rows("SELECT id, duplicate_of FROM message WHERE duplicate_of IS NOT NULL ORDER BY id"),
+        [
+            serde_json::json!({"id": "gemini:counted-captured-prompt", "duplicate_of": "gemini:counted-prompt"}),
+            serde_json::json!({"id": "gemini:counted-captured-reply", "duplicate_of": "gemini:counted-reply"}),
+        ]
+    );
+    let conn = crate::archive::open_write(&f.archive.index_db(), 64).unwrap();
+    let c = check_stored(&conn, f.session_pk("gemini:counted"));
+    assert_eq!(
+        (
+            c.messages,
+            c.human_prompts,
+            c.words,
+            c.human_words,
+            c.model_words
+        ),
+        (2, 1, 5, 2, 3)
+    );
 }
 
 /// The stored counts of `session` and the full recompute over its rows.
@@ -228,59 +350,60 @@ fn recomputing_counts_reuses_queries_and_binds_each_session() {
         Arc,
         atomic::{AtomicU64, Ordering},
     };
-    let directory = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(directory.path()).unwrap();
-    let first = fixture
-        .session(SessionFacts {
-            id: "codex:first",
-            ..Default::default()
-        })
-        .unwrap();
-    let second = fixture
-        .session(SessionFacts {
-            id: "codex:second",
-            ..Default::default()
-        })
-        .unwrap();
-    for (session, id, author, text) in [
-        (first, "first-human", "human", "one two"),
-        (second, "second-human", "human", "one two three"),
-        (second, "second-model", "model", "four five six seven"),
-    ] {
-        let message = fixture
-            .message(
-                session,
-                MessageFacts {
-                    id,
-                    role: if author == "human" {
-                        "user"
-                    } else {
-                        "assistant"
+    let mut fixture = WriterArchive::new();
+    fixture.write_session(
+        Session::new(SessionId::parse("codex:first").unwrap(), SessionKind::Main),
+        vec![message_in(
+            "codex:first",
+            "codex:first-human",
+            Role::User,
+            1,
+            vec![text("one two")],
+        )],
+    );
+    let mut compaction = event("codex:second", "compaction", 4, None);
+    // A compaction states its boundary, here with nothing known of it.
+    compaction.data = serde_json::to_value(polylogue_model::CompactionBoundary::default()).unwrap();
+    fixture.events = vec![compaction];
+    fixture.write_session(
+        Session::new(SessionId::parse("codex:second").unwrap(), SessionKind::Main),
+        vec![
+            message_in(
+                "codex:second",
+                "codex:second-human",
+                Role::User,
+                1,
+                vec![text("one two three")],
+            ),
+            message_in(
+                "codex:second",
+                "codex:second-model",
+                Role::Assistant,
+                2,
+                vec![
+                    text("four five six seven"),
+                    crate::fixture::writer::shell_block("call", "false"),
+                ],
+            ),
+            message_in(
+                "codex:second",
+                "codex:second-result",
+                Role::User,
+                3,
+                vec![result_block(
+                    "call",
+                    ToolOutcome::Error {
+                        reason: Some(ErrorReason::ExitCode(1)),
                     },
-                    written_by: author,
-                    prompt_kind: (author == "human").then_some("prose"),
-                    text: Some(text),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        if author == "model" {
-            fixture
-                .tool_call(
-                    session,
-                    message,
-                    CallFacts {
-                        tool: "Bash",
-                        action: "shell",
-                        command: Some("false"),
-                        outcome: "error",
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-        }
-    }
-    fixture.event(second, "compaction", None).unwrap();
+                    "",
+                )],
+            ),
+        ],
+    );
+    let (first, second) = (
+        fixture.session_pk("codex:first"),
+        fixture.session_pk("codex:second"),
+    );
     let connection = crate::archive::open_write(&fixture.archive.index_db(), 64).unwrap();
     connection.flush_prepared_statement_cache();
     let preparations = Arc::new(AtomicU64::new(0));
@@ -308,8 +431,9 @@ fn recomputing_counts_reuses_queries_and_binds_each_session() {
     assert!(cold > 0, "the authorizer must observe a cold query");
     assert_eq!(
         compute(&connection, second).unwrap(),
+        // The prompt, the model's call and the tool's result.
         Value {
-            messages: 2,
+            messages: 3,
             human_prompts: 1,
             words: 7,
             human_words: 3,

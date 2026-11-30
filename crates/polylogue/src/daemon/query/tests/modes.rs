@@ -18,7 +18,7 @@ fn identities(v: &Value) -> Vec<Value> {
 
 #[test]
 fn every_way_of_reading_gives_the_same_answer() {
-    let mut w = morrow();
+    let w = morrow();
     for (n, text) in [
         "kind:*",
         "messages where parser | union (messages where chrono)",
@@ -56,7 +56,7 @@ fn every_way_of_reading_gives_the_same_answer() {
             save_rows(&reader, ask(text)).unwrap()
         };
         let id = format!("kept-{n}");
-        w.fx.saved_result(&id, text, &kept.to_string()).unwrap();
+        w.fx.keep_result(&id, text, &kept.to_string());
         let read_back = q(&w, &format!("result:{id}"));
         assert_eq!(read_back["count"], whole["count"], "{text}");
         assert_eq!(identities(&read_back), expected, "{text}, kept");

@@ -58,32 +58,37 @@ fn a_scoped_query_keeps_the_session_selection_and_discards_its_ranking() {
 
 #[test]
 fn negated_empty_time_windows_preserve_missing_times() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fx = Fixture::new(&dir.path().join("archive")).unwrap();
-    let session = fx
-        .session(SessionFacts {
-            id: "claude-code:time",
-            ..SessionFacts::default()
-        })
-        .unwrap();
-    for message in [
-        msg("dated", "user", "human", "example", at(1, 0)),
-        msg("undated-user", "user", "human", "example", None),
-        msg("undated-assistant", "assistant", "model", "example", None),
-    ] {
-        fx.message(session, message).unwrap();
-    }
-    let w = TestArchive { _dir: dir, fx };
+    let t = "claude-code:time";
+    let w = written(vec![(
+        session(t),
+        vec![
+            msg(t, "claude-code:dated", Role::User, "example", at(1, 0)),
+            msg(t, "claude-code:undated-user", Role::User, "example", None),
+            msg(
+                t,
+                "claude-code:undated-assistant",
+                Role::Assistant,
+                "example",
+                None,
+            ),
+        ],
+    )]);
 
     for since in ["2026-10-01T00:00:00.000Z", "2026-10-02T00:00:00.000Z"] {
         let window = format!("since:{since} AND until:2026-10-01T00:00:00.000Z");
         assert_eq!(q(&w, &format!("messages where {window}"))["count"], 0);
         let negated = format!("messages where NOT ({window})");
-        assert_eq!(row_ids(&q(&w, &negated)), BTreeSet::from(["dated".into()]));
+        assert_eq!(
+            row_ids(&q(&w, &negated)),
+            BTreeSet::from(["claude-code:dated".into()])
+        );
         let alternative = format!("{negated} OR role:assistant");
         assert_eq!(
             row_ids(&q(&w, &alternative)),
-            BTreeSet::from(["dated".into(), "undated-assistant".into()]),
+            BTreeSet::from([
+                "claude-code:dated".into(),
+                "claude-code:undated-assistant".into()
+            ]),
         );
     }
 }
@@ -109,15 +114,16 @@ proptest! {
     fn equivalent_timestamp_offsets_select_the_same_instant(
         (millis, minute, utc, local, offset) in offset_cases(),
     ) {
-        let dir = tempfile::tempdir().unwrap();
-        let mut fx = Fixture::new(&dir.path().join("archive")).unwrap();
-        let session = fx.session(SessionFacts { id: "claude-code:time", ..SessionFacts::default() }).unwrap();
+        let t = "claude-code:time";
         let midnight = OCT1 - DAY / 2;
         let instant = midnight + minute * 60_000 + 45_000 + millis;
-        for (name, time) in [("before", Some(instant - 1)), ("equal", Some(instant)), ("after", Some(instant + 1)), ("unknown", None)] {
-            fx.message(session, msg(name, "user", "human", "synthetic", time)).unwrap();
-        }
-        let w = TestArchive { _dir: dir, fx };
+        let w = written(vec![(
+            session(t),
+            [("before", Some(instant - 1)), ("equal", Some(instant)), ("after", Some(instant + 1)), ("unknown", None)]
+                .into_iter()
+                .map(|(name, time)| msg(t, &format!("claude-code:{name}"), Role::User, "synthetic", time))
+                .collect(),
+        )]);
         let utc = format!("{utc}.{millis:03}Z");
         let local = format!("{local}.{millis:03}{offset}");
         for (operator, expected) in [
@@ -132,7 +138,7 @@ proptest! {
                 let query = format!("messages where at {operator} {time} | sort by at");
                 let answer = q(&w, &query);
                 let ids: Vec<_> = answer["rows"].as_array().unwrap().iter()
-                    .map(|row| row["id"].as_str().unwrap()).collect();
+                    .map(|row| row["id"].as_str().unwrap().trim_start_matches("claude-code:")).collect();
                 prop_assert_eq!(ids, expected, "{}", query);
             }
         }
@@ -190,8 +196,7 @@ fn parameterized_saved_references_agree_with_direct_references() {
         None,
         None,
         "session:claude-code:7f3a2c10-0002-4000-8000-000000000002",
-    )
-    .unwrap();
+    );
     save(&mut w, "pick", "$id");
     save(&mut w, "forward", "query:pick(id=$id)");
     save(&mut w, "nested", "query:forward(id=$id)");
@@ -282,7 +287,8 @@ fn saved_relation_errors_reach_the_query_error_path() {
     save(&mut w, "pick", "$id");
     save(&mut w, "forward", "query:pick(id=$id)");
     save(&mut w, "twice", "origin:codex");
-    save(&mut w, "twice", "origin:claude-code");
+    // Written apart and restored: a second current definition.
+    save_restored_definition(&w, "twice", "origin:claude-code");
     for (call, kind, message) in [
         ("absent", "not_found", "no saved query"),
         ("pick", "invalid_query", "needs a value"),

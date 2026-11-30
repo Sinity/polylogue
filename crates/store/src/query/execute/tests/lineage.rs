@@ -1,24 +1,39 @@
 use super::*;
+use crate::fixture::writer::link;
+use polylogue_model::{LinkKind, ReferenceReason};
+
+/// The session `id` (a full ID) of `kind`, holding one prompt.
+fn write(f: &mut WriterArchive, id: &str, kind: SessionKind, derive: bool) {
+    let session = Session::new(SessionId::parse(id).unwrap(), kind);
+    let messages = vec![prompt(id, &format!("{id}-prompt"), 1_000)];
+    if derive {
+        f.write_session(session, messages);
+    } else {
+        f.write_from_underived(&format!("input-{id}"), session, messages);
+    }
+}
+
+fn mention(parent: &str, child: &str) -> polylogue_model::Link {
+    let mut mention = link(LinkKind::Reference, parent, child);
+    mention.reason = Some(ReferenceReason::Mention);
+    mention
+}
 
 #[test]
 fn root_and_depth_queries_use_current_explicit_lineage_before_and_after_derivation() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
+    let mut f = WriterArchive::new();
+    f.links.push(link(LinkKind::Fork, "test:root", "test:fork"));
+    f.links
+        .push(link(LinkKind::Resume, "test:fork", "test:resume"));
+    f.links.push(mention("test:root", "test:reference"));
+    // The sessions are written with their derive step held back: the first
+    // reads see explicit lineage that no derive pass has folded yet.
     for id in ["test:root", "test:fork", "test:resume", "test:reference"] {
-        f.session(SessionFacts {
-            id,
-            kind: "main",
-            ..Default::default()
-        })
-        .unwrap();
+        write(&mut f, id, SessionKind::Main, false);
     }
-    f.link("test:root", "test:fork", "fork", None).unwrap();
-    f.link("test:fork", "test:resume", "resume", None).unwrap();
-    f.link("test:root", "test:reference", "reference", Some("mention"))
-        .unwrap();
     for derived in [false, true] {
         if derived {
-            f.derive().unwrap();
+            f.writer.derive().unwrap();
         }
         let pool = f.reads().unwrap();
         let reader = pool.reader().unwrap();
@@ -59,9 +74,18 @@ fn root_and_depth_queries_use_current_explicit_lineage_before_and_after_derivati
             );
         }
     }
-    // A known cached root cannot leak through a newly conflicting parent.
-    f.link("test:reference", "test:fork", "spawn", None)
-        .unwrap();
+    // A known cached root cannot leak through a newly conflicting parent,
+    // stated by a later step of the parent's input before any derive.
+    f.links
+        .push(link(LinkKind::Spawn, "test:reference", "test:fork"));
+    f.write_from_underived(
+        "input-test:reference",
+        Session::new(
+            SessionId::parse("test:reference").unwrap(),
+            SessionKind::Main,
+        ),
+        vec![],
+    );
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut opts = options();
@@ -99,31 +123,24 @@ fn root_and_depth_queries_use_current_explicit_lineage_before_and_after_derivati
 /// subagent itself, never another parent's children, never a mention.
 #[test]
 fn family_lists_a_subagents_parent_and_siblings() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    for (id, kind) in [
-        ("test:main", "main"),
-        ("test:a1", "subagent"),
-        ("test:a2", "subagent"),
-        ("test:a3", "subagent"),
-        ("test:other", "main"),
-        ("test:b1", "subagent"),
-        ("test:mentioned", "main"),
-    ] {
-        f.session(SessionFacts {
-            id,
-            kind,
-            ..Default::default()
-        })
-        .unwrap();
-    }
+    let mut f = WriterArchive::new();
     for child in ["test:a1", "test:a2", "test:a3"] {
-        f.link("test:main", child, "spawn", None).unwrap();
+        f.links.push(link(LinkKind::Spawn, "test:main", child));
     }
-    f.link("test:other", "test:b1", "spawn", None).unwrap();
+    f.links.push(link(LinkKind::Spawn, "test:other", "test:b1"));
     // A mention from the parent is not a child of it.
-    f.link("test:main", "test:mentioned", "reference", Some("mention"))
-        .unwrap();
+    f.links.push(mention("test:main", "test:mentioned"));
+    for (id, kind) in [
+        ("test:main", SessionKind::Main),
+        ("test:a1", SessionKind::Subagent),
+        ("test:a2", SessionKind::Subagent),
+        ("test:a3", SessionKind::Subagent),
+        ("test:other", SessionKind::Main),
+        ("test:b1", SessionKind::Subagent),
+        ("test:mentioned", SessionKind::Main),
+    ] {
+        write(&mut f, id, kind, true);
+    }
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let ids = |query: &str, me: Option<&str>| {

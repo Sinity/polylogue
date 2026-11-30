@@ -2,7 +2,7 @@
 //! for it stays the same as sessions and messages are added.
 
 use super::*;
-use crate::fixture::ManySessions;
+use crate::fixture::writer::many_sessions;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -21,16 +21,14 @@ fn first_page_steps(text: &str, sessions: usize) -> u64 {
 /// with a text when `embeddings` (so `similar:` has texts to score), and
 /// the page size.
 fn page_steps(text: &str, sessions: usize, embeddings: bool) -> (u64, u64, u64) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    f.many_sessions(ManySessions {
-        prefix: "/home/op/work",
+    let mut f = WriterArchive::new();
+    f.write_many(many_sessions(
+        "/home/op/work",
         sessions,
-        messages: 3,
-        answered: if embeddings { sessions } else { 0 },
-        last: 1_800_000_000_000,
-    })
-    .unwrap();
+        3,
+        if embeddings { sessions } else { 0 },
+        1_800_000_000_000,
+    ));
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut opts = options();
@@ -117,18 +115,10 @@ const PAGED: &[&str] = &[
     "messages where role:user | sort by role",
 ];
 
-fn archive() -> (tempfile::TempDir, Fixture) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    f.many_sessions(ManySessions {
-        prefix: "/home/op/work",
-        sessions: 12,
-        messages: 3,
-        answered: 5,
-        last: 1_800_000_000_000,
-    })
-    .unwrap();
-    (dir, f)
+fn archive() -> WriterArchive {
+    let mut f = WriterArchive::new();
+    f.write_many(many_sessions("/home/op/work", 12, 3, 5, 1_800_000_000_000));
+    f
 }
 
 fn program(text: &str, page_size: u64) -> Program {
@@ -144,9 +134,9 @@ fn keys(rows: &[Value]) -> Vec<Value> {
 /// Every page of `program`, each continuing after the last row's order
 /// values; `between` runs after the first page.
 fn pages_after(
-    f: &mut Fixture,
+    f: &mut WriterArchive,
     program: &Program,
-    mut between: impl FnMut(&mut Fixture),
+    mut between: impl FnMut(&mut WriterArchive),
 ) -> Vec<Value> {
     let mut after: Option<Vec<Value>> = None;
     let mut rows = vec![];
@@ -180,7 +170,7 @@ fn pages_after(
 /// whole relation.
 #[test]
 fn pages_concatenate_to_the_unpaged_answer() {
-    let (_dir, mut f) = archive();
+    let mut f = archive();
     for text in PAGED {
         let whole = {
             let pool = f.reads().unwrap();
@@ -200,7 +190,7 @@ fn pages_concatenate_to_the_unpaged_answer() {
 #[test]
 fn a_row_written_between_pages_skips_and_repeats_nothing() {
     for text in PAGED {
-        let (_dir, mut f) = archive();
+        let mut f = archive();
         let whole = {
             let pool = f.reads().unwrap();
             let reader = pool.reader().unwrap();
@@ -209,30 +199,33 @@ fn a_row_written_between_pages_skips_and_repeats_nothing() {
         let paged = keys(&pages_after(&mut f, &program(text, 2), |f| {
             // A session and a message the defaults leave out, at times
             // after the first page's last row in both orders.
-            let session = f
-                .session(SessionFacts {
-                    id: "test:spawned",
-                    kind: "subagent",
-                    last: Some(1_800_000_000_000 - 90_000),
-                    ..Default::default()
-                })
-                .unwrap();
+            let mut spawned = session_of("test:spawned");
+            spawned.kind = SessionKind::Subagent;
             // Recorded ownership folds this newly written child into a root
             // already present in the answer. An unlinked child is a new root.
-            f.link("test:many-0", "test:spawned", "spawn", None)
-                .unwrap();
-            f.message(
-                session,
-                MessageFacts {
-                    id: "test:spawned:m",
-                    role: "user",
-                    written_by: "human",
-                    at: Some(1_800_000_000_000 - 300_000),
-                    on_active_path: Some(false),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+            f.links = vec![crate::fixture::writer::link(
+                polylogue_model::LinkKind::Spawn,
+                "test:many-0",
+                "test:spawned",
+            )];
+            // An empty-path marker puts its message off the active path,
+            // which the defaults leave out.
+            f.events = vec![crate::fixture::writer::event(
+                "test:spawned",
+                "active_path_empty",
+                1_800_000_000_000 - 300_000,
+                None,
+            )];
+            f.write_session(
+                spawned,
+                vec![said(
+                    "test:spawned",
+                    "test:spawned:m",
+                    Role::User,
+                    Some(1_800_000_000_000 - 300_000),
+                    None,
+                )],
+            );
         }));
         assert_eq!(paged, whole, "{text}");
     }

@@ -1,28 +1,39 @@
 use super::*;
-use crate::fixture::{Fixture, MessageFacts, SessionFacts};
+use crate::fixture::writer::{WriterArchive, message_in};
+use polylogue_model::{Block, Role, Session, SessionKind};
+
+/// A session (full ID) of assistant messages `ids`, each saying "body".
+fn written(fixture: &mut WriterArchive, session: &str, ids: &[&str]) {
+    fixture.write_session(
+        Session::new(SessionId::parse(session).unwrap(), SessionKind::Main),
+        ids.iter()
+            .map(|id| {
+                message_in(
+                    session,
+                    id,
+                    Role::Assistant,
+                    0,
+                    vec![Block::Text {
+                        text: "body".into(),
+                    }],
+                )
+            })
+            .collect(),
+    );
+}
 
 #[test]
 fn message_session_lookup_never_hydrates_the_endpoint_body() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(&directory.path().join("archive")).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "codex:opaque:session",
-            ..Default::default()
-        })
-        .unwrap();
-    let message = fixture
-        .message(
-            session,
-            MessageFacts {
-                id: "codex:unrelated:message",
-                role: "assistant",
-                written_by: "model",
-                text: Some("body"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let mut fixture = WriterArchive::new();
+    written(
+        &mut fixture,
+        "codex:opaque:session",
+        &["codex:unrelated:message"],
+    );
+    let message =
+        fixture.rows("SELECT pk FROM message WHERE id='codex:unrelated:message'")[0]["pk"]
+            .as_i64()
+            .unwrap();
     let connection =
         crate::archive::open_write(&fixture.archive.index_db(), crate::archive::cache::SETUP)
             .unwrap();
@@ -45,28 +56,13 @@ fn message_session_lookup_never_hydrates_the_endpoint_body() {
 
 #[test]
 fn message_ordinal_seek_uses_stored_physical_order() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(&directory.path().join("archive")).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "codex:ordinal",
-            ..Default::default()
-        })
-        .unwrap();
-    for id in ["codex:z", "codex:a", "codex:m"] {
-        fixture
-            .message(
-                session,
-                MessageFacts {
-                    id,
-                    role: "assistant",
-                    written_by: "model",
-                    text: Some("body"),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-    }
+    let mut fixture = WriterArchive::new();
+    written(
+        &mut fixture,
+        "codex:ordinal",
+        &["codex:z", "codex:a", "codex:m"],
+    );
+    let session = fixture.session_pk("codex:ordinal");
     let connection =
         crate::archive::open_write(&fixture.archive.index_db(), crate::archive::cache::SETUP)
             .unwrap();

@@ -1,10 +1,9 @@
 //! A `tool:<session>#<call id>` reference selects that one call in the
 //! `tool_calls` unit (docs/references.md).
 use super::*;
-use crate::fixture::{CallFacts, Fixture, MessageFacts, SessionFacts};
 use serde_json::{Value, json};
 
-fn rows(fixture: &Fixture, text: &str) -> Vec<Value> {
+fn rows(fixture: &WriterArchive, text: &str) -> Vec<Value> {
     let program = compile(text, &opts(&[])).unwrap_or_else(|error| panic!("{text}: {error}"));
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
@@ -17,49 +16,17 @@ fn rows(fixture: &Fixture, text: &str) -> Vec<Value> {
 
 #[test]
 fn a_tool_call_reference_selects_its_call() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(directory.path()).unwrap();
     let mut call_ids = vec![];
+    let mut sessions = vec![];
     for (id, commands) in [
         ("claude-code:a", ["first", "second"]),
         ("claude-code:b", ["third", "fourth"]),
     ] {
-        let session = fixture
-            .session(SessionFacts {
-                id,
-                ..Default::default()
-            })
-            .unwrap();
-        let message = fixture
-            .message(
-                session,
-                MessageFacts {
-                    id: &format!("{id}-m"),
-                    role: "assistant",
-                    written_by: "model",
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        for (index, command) in commands.into_iter().enumerate() {
-            fixture
-                .tool_call(
-                    session,
-                    message,
-                    CallFacts {
-                        tool: "Bash",
-                        action: "shell",
-                        command: Some(command),
-                        outcome: "ok",
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-            // The fixture names a call after its message key and block position.
-            call_ids.push(format!("c{message}-{index}"));
-        }
+        let message = format!("{id}-m");
+        call_ids.extend((0..commands.len()).map(|n| format!("{message}-{n}")));
+        sessions.push((session_of(id), shell_turn(id, &message, &commands)));
     }
-    fixture.derive().unwrap();
+    let fixture = written(sessions);
     assert_eq!(
         rows(
             &fixture,

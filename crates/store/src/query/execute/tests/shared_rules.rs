@@ -1,37 +1,37 @@
 use super::*;
-use polylogue_model::live::{self, LiveFacts, ProcessIdentity};
+use crate::fixture::writer::event;
+use polylogue_model::{MessageId, Usage, live};
+
+/// A hook event of `session` (a full ID) at `at` ms from the harness
+/// process `test-boot`/1, with the hook's `data` besides.
+fn hook(session: &str, kind: &str, at: i64, mut data: serde_json::Value) -> polylogue_model::Event {
+    let object = data.as_object_mut().unwrap();
+    object.insert("boot_id".into(), "test-boot".into());
+    object.insert("harness_pid".into(), 1.into());
+    object.insert("harness_start".into(), 1.into());
+    let mut line = event(session, &format!("{}{kind}", live::HOOK_PREFIX), at, None);
+    line.data = data;
+    line
+}
 
 #[test]
 fn an_idle_live_root_is_running_in_every_live_read() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
+    let mut f = WriterArchive::new();
     let now = options().clock.now.as_millisecond();
-    let pk = f
-        .session(SessionFacts {
-            id: "test:idle",
-            cwd: Some("/a/b"),
-            last: Some(now - 2 * live::STALE_FOR_MS),
-            ..Default::default()
-        })
-        .unwrap();
-    f.live(pk, "hook_stop", now - 2 * live::STALE_FOR_MS, None, None)
-        .unwrap();
-    let mut facts: LiveFacts = f
-        .reads()
-        .unwrap()
-        .reader()
-        .unwrap()
-        .live_state("test:idle", now)
-        .unwrap()
-        .unwrap()
-        .facts;
-    facts.root = Some(ProcessIdentity {
-        boot: "test-boot".into(),
-        pid: 1,
-        start: 1,
-    });
-    facts.edited_files.insert("src/main.rs".into());
-    f.live_facts(pk, &facts).unwrap();
+    let at = now - 2 * live::STALE_FOR_MS;
+    // A structured edit, then the turn's stop, both from a live harness
+    // process: the root is alive and idle long after its last event.
+    f.events.push(hook(
+        "test:idle",
+        "post_tool_use",
+        at - 1,
+        serde_json::json!({"tool_name": "Edit", "tool_input": {"file_path": "src/main.rs"}}),
+    ));
+    f.events
+        .push(hook("test:idle", "stop", at, serde_json::json!({})));
+    let mut session = Session::new(SessionId::parse("test:idle").unwrap(), SessionKind::Main);
+    session.offer_cwd("/a/b");
+    f.write_session(session, vec![prompt("test:idle", "test:idle-prompt", at)]);
     let pool = f.reads().unwrap();
     let r = pool.reader().unwrap();
     assert_eq!(
@@ -47,39 +47,44 @@ fn an_idle_live_root_is_running_in_every_live_read() {
     );
 }
 
+/// A response of `codex:cost` after `parent`, by `model`, with `input` and
+/// `output` tokens.
+fn response(id: &str, parent: &str, model: &str, input: u64, output: u64) -> Message {
+    let mut m = message_in("codex:cost", id, Role::Assistant, 1_000, vec![]);
+    m.parent = Some(MessageId::parse(parent).unwrap());
+    m.model = Some(model.into());
+    m.usage = Usage {
+        input: Some(input),
+        output: Some(output),
+        ..Usage::default()
+    };
+    m
+}
+
 #[test]
 fn a_one_turn_session_costs_what_its_turn_costs() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let pk = f
-        .session(SessionFacts {
-            id: "codex:cost",
-            ..Default::default()
-        })
-        .unwrap();
-    for (id, role, by, cost, active) in [
-        ("codex:prompt", "user", "human", None, true),
-        ("codex:priced", "assistant", "model", Some(7), true),
-        ("codex:unpriced", "assistant", "model", None, true),
-        ("codex:other-branch", "assistant", "model", Some(11), false),
-    ] {
-        f.message(
-            pk,
-            MessageFacts {
-                id,
-                role,
-                written_by: by,
-                cost_nusd: cost,
-                on_active_path: Some(active),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    }
-    rusqlite::Connection::open(f.archive.index_db())
-        .unwrap()
-        .execute("UPDATE message SET input_tokens=3,output_tokens=5", [])
-        .unwrap();
+    // The built-in price of this model: 250 nano-USD an input token, 1 250
+    // an output token.
+    const PRICED: &str = "claude-3-haiku-20240307";
+    let session = || Session::new(SessionId::parse("codex:cost").unwrap(), SessionKind::Main);
+    let mut f = WriterArchive::new();
+    // One turn: a priced answer, an answer of a model no price is known for,
+    // and a priced answer on a branch the active leaf does not reach.
+    f.events.push(event(
+        "codex:cost",
+        "active_leaf",
+        1_000,
+        Some("codex:unpriced"),
+    ));
+    f.write_session(
+        session(),
+        vec![
+            prompt("codex:cost", "codex:prompt", 1_000),
+            response("codex:priced", "codex:prompt", PRICED, 3, 5),
+            response("codex:other-branch", "codex:prompt", PRICED, 5, 1),
+            response("codex:unpriced", "codex:priced", "synthetic-unpriced", 1, 9),
+        ],
+    );
     {
         let pool = f.reads().unwrap();
         let r = pool.reader().unwrap();
@@ -95,7 +100,8 @@ fn a_one_turn_session_costs_what_its_turn_costs() {
         };
         let session = rows("sessions");
         let turn = rows("turns");
-        assert_eq!(turn[0]["cost"], 18);
+        // 7 000 for the priced answer and 2 500 for the branch's.
+        assert_eq!(turn[0]["cost"], 9_500);
         assert_eq!(turn[0]["cost_complete"], 0);
         assert_eq!(turn[0]["cost"], session[0]["cost"]);
         assert_eq!(turn[0]["cost_complete"], session[0]["cost_complete"]);
@@ -118,22 +124,18 @@ fn a_one_turn_session_costs_what_its_turn_costs() {
             assert_eq!(turn[0][column], session[0][column]);
         }
     }
-    for (id, role, by, cost) in [
-        ("codex:prompt-two", "user", "human", None),
-        ("codex:priced-two", "assistant", "model", Some(13)),
-    ] {
-        f.message(
-            pk,
-            MessageFacts {
-                id,
-                role,
-                written_by: by,
-                cost_nusd: cost,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    }
+    // A second turn on the active path, answered at a known price.
+    f.events.push(event(
+        "codex:cost",
+        "active_leaf",
+        2_000,
+        Some("codex:priced-two"),
+    ));
+    let mut prompt_two = prompt("codex:cost", "codex:prompt-two", 2_000);
+    prompt_two.parent = Some(MessageId::parse("codex:unpriced").unwrap());
+    let mut priced_two = response("codex:priced-two", "codex:prompt-two", PRICED, 4, 0);
+    priced_two.at = polylogue_model::Timestamp::from_unix_ms(2_000);
+    f.write_session(session(), vec![prompt_two, priced_two]);
     let pool = f.reads().unwrap();
     let r = pool.reader().unwrap();
     let mut opts = options();
@@ -148,34 +150,20 @@ fn a_one_turn_session_costs_what_its_turn_costs() {
         .unwrap()
         .rows;
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0]["cost"], 18);
+    assert_eq!(rows[0]["cost"], 9_500);
     assert_eq!(rows[0]["cost_complete"], 0);
-    assert_eq!(rows[1]["cost"], 13);
+    assert_eq!(rows[1]["cost"], 1_000);
     assert_eq!(rows[1]["cost_complete"], 1);
 }
 
 #[test]
 fn a_resume_row_always_names_its_reason() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let pk = f
-        .session(SessionFacts {
-            id: "test:slash",
-            ..Default::default()
-        })
-        .unwrap();
-    f.message(
-        pk,
-        MessageFacts {
-            id: "test:command",
-            role: "user",
-            written_by: "human",
-            prompt_kind: Some("command"),
-            text: Some("/clear"),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut command = prompt("test:slash", "test:command", 1_000);
+    command.prompt_kind = Some(polylogue_model::PromptKind::Command);
+    command.blocks = vec![Block::Text {
+        text: "/clear".into(),
+    }];
+    let f = archive_of(vec![("test:slash", vec![command])]);
     let pool = f.reads().unwrap();
     let r = pool.reader().unwrap();
     assert!(
@@ -184,7 +172,12 @@ fn a_resume_row_always_names_its_reason() {
             .unwrap()
             .unanswered_prompt
     );
-    assert!(!r.session_summary(pk).unwrap().unwrap().unanswered_prompt);
+    assert!(
+        !r.session_summary(f.session_pk("test:slash"))
+            .unwrap()
+            .unwrap()
+            .unanswered_prompt
+    );
     assert_eq!(
         group_rows(&r, "sessions where ends_open:true | count")[0]["count"],
         0

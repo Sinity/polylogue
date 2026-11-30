@@ -268,56 +268,30 @@ fn temporal_order_keeps_unknown_separate_from_a_known_nonmatch() {
 
 #[test]
 fn session_last_activity_reads_real_message_times() {
-    use crate::fixture::{Fixture, MessageFacts, SessionFacts};
+    use crate::fixture::writer::{WriterArchive, message_in};
     use crate::query::fields::{self, Aliases};
     use crate::query::units::Unit;
-    let directory = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(directory.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "claude-code:clock",
-            last: Some(5000),
-            ..Default::default()
-        })
-        .unwrap();
-    let coarse = fixture
-        .message(
-            session,
-            MessageFacts {
-                id: "claude-code:coarse",
-                at: Some(0),
-                role: "assistant",
-                written_by: "model",
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    fixture
-        .message(
-            session,
-            MessageFacts {
-                id: "claude-code:point",
-                at: Some(5000),
-                role: "assistant",
-                written_by: "model",
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let mut fixture = WriterArchive::new();
+    // A message known only to within its first ten seconds, and one at 5 s.
+    let mut coarse = message_in(
+        "claude-code:clock",
+        "claude-code:coarse",
+        polylogue_model::Role::Assistant,
+        0,
+        vec![],
+    );
+    coarse.at_precision = Some(Precision::Bounded);
+    coarse.at_until = Some(Timestamp::parse_rfc3339("1970-01-01T00:00:10Z").unwrap());
+    let point = message_in(
+        "claude-code:clock",
+        "claude-code:point",
+        polylogue_model::Role::Assistant,
+        5000,
+        vec![],
+    );
+    fixture.write("clock", vec![coarse, point]);
     let conn = Connection::open(fixture.archive.index_db()).unwrap();
     crate::sql_functions::register(&conn).unwrap();
-    conn.execute(
-        "UPDATE message SET at_time=?2 WHERE pk=?1",
-        params![
-            coarse,
-            stored_time(
-                "1970-01-01T00:00:00Z",
-                TimeQuality::Intrinsic,
-                Some("1970-01-01T00:00:10Z")
-            )
-        ],
-    )
-    .unwrap();
     let field = fields::stored_time(Unit::Sessions, "last_active", &Aliases::plain()).unwrap();
     let sql = format!(
         "SELECT pl_time_attribute({}, '{}', 'precision'), pl_time_order({}, '{}', ?1, 'tuple', 'before', NULL, 'when') FROM session s WHERE s.id='claude-code:clock'",

@@ -31,7 +31,7 @@ pub(crate) fn resolve(
 }
 
 /// The text row for `body`, stored once per distinct content.
-#[cfg(any(test, feature = "fixture"))]
+#[cfg(test)]
 pub(crate) fn intern(conn: &Connection, body: &str) -> Result<i64> {
     let hash = blake3::hash(body.as_bytes());
     let prepared = PreparedTexts::pack([body])?;
@@ -40,7 +40,7 @@ pub(crate) fn intern(conn: &Connection, body: &str) -> Result<i64> {
 
 /// Makes text `id` a member of the search index `bit` names and queues its
 /// entry, as a block of that kind holding it would.
-#[cfg(any(test, feature = "fixture"))]
+#[cfg(test)]
 pub(crate) fn mark_searched(conn: &Connection, id: i64, bit: i64) -> Result<()> {
     let changed = conn.execute(
         "UPDATE text SET indexed = indexed | ?2 WHERE id = ?1 AND indexed & ?2 = 0",
@@ -282,7 +282,7 @@ pub(crate) fn settle_entries(conn: &Connection, written: &WrittenEntries) -> Res
 /// attached, as a fixture without a running writer does: the current ones
 /// are written into their files, then their queue rows leave. Returns how
 /// many.
-#[cfg(any(test, feature = "fixture"))]
+#[cfg(test)]
 pub(crate) fn apply_entries(conn: &Connection, computed: &SearchEntries) -> Result<u64> {
     if computed.is_empty() || !crate::search::files::attached(conn)? {
         return Ok(0);
@@ -305,8 +305,8 @@ pub(crate) fn apply_entries(conn: &Connection, computed: &SearchEntries) -> Resu
     settle_entries(conn, &WrittenEntries { entries: applied })
 }
 
-/// Drains a fixture's committed search work without a running writer.
-#[cfg(any(test, feature = "fixture"))]
+/// Drains a test archive's committed search work without a running writer.
+#[cfg(test)]
 pub(crate) fn index_pending(conn: &Connection) -> Result<u64> {
     let mut written = 0;
     loop {
@@ -318,7 +318,7 @@ pub(crate) fn index_pending(conn: &Connection) -> Result<u64> {
     }
 }
 
-#[cfg(any(test, feature = "fixture"))]
+#[cfg(test)]
 fn pending_batch(conn: &Connection, byte_limit: usize) -> Result<u64> {
     let entries = pending_entries(conn, byte_limit, FIRST_SEARCH_KEY, LAST_SEARCH_KEY, None)?;
     apply_entries(conn, &entries)
@@ -338,7 +338,7 @@ fn folded_text(text: String) -> (String, usize) {
 /// Makes text `id`'s entry in the index `bit` names hold `folded`, or
 /// removes it, in the file that holds the text's entries. Writing the same
 /// entry twice leaves one.
-#[cfg(any(test, feature = "fixture"))]
+#[cfg(test)]
 fn set_entry(conn: &Connection, id: i64, bit: i64, folded: Option<&str>) -> Result<()> {
     let file = crate::search::files::schema(crate::search::files::file_of(id));
     let table = crate::search::table_of_bit(bit);

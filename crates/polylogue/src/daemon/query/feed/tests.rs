@@ -1,5 +1,5 @@
 use super::*;
-use polylogue_store::fixture::{Fixture, SessionFacts};
+use polylogue_store::fixture::writer::{WriterArchive, message_in};
 
 fn lines(mut file: File) -> Vec<Value> {
     use std::io::Read;
@@ -13,17 +13,26 @@ fn lines(mut file: File) -> Vec<Value> {
         .collect()
 }
 
-/// Sets the index's and authored.db's commit numbers.
-fn fixture_counters(fixture: &Fixture, index: i64, authored: i64) {
-    for (path, counter) in [
-        (fixture.archive.paths.index_db(), index),
-        (fixture.archive.paths.authored_db(), authored),
-    ] {
-        rusqlite::Connection::open(path).unwrap().execute("INSERT INTO meta VALUES ('commit_number',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[counter.to_string()]).unwrap();
-    }
+/// Session `id` (a full ID) with one prompt.
+fn prompted(id: &str) -> (polylogue_model::Session, Vec<polylogue_model::Message>) {
+    (
+        polylogue_model::Session::new(
+            polylogue_model::SessionId::parse(id).unwrap(),
+            polylogue_model::SessionKind::Main,
+        ),
+        vec![message_in(
+            id,
+            &format!("{id}-prompt"),
+            polylogue_model::Role::User,
+            1_000,
+            vec![polylogue_model::Block::Text {
+                text: "a prompt".into(),
+            }],
+        )],
+    )
 }
 
-fn batch(fixture: &Fixture, since: Option<&str>) -> Vec<Value> {
+fn batch(fixture: &WriterArchive, since: Option<&str>) -> Vec<Value> {
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     lines(prepare(&reader, since, 0, tempfile::tempfile().unwrap()).unwrap())
@@ -31,20 +40,16 @@ fn batch(fixture: &Fixture, since: Option<&str>) -> Vec<Value> {
 
 #[test]
 fn replacement_delivers_every_reference_and_policy_before_its_only_new_checkpoint() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    for n in 0..300 {
-        fixture
-            .session(SessionFacts {
-                id: &format!("test:{n:03}"),
-                ..Default::default()
-            })
-            .unwrap();
-    }
-    fixture
-        .note("note", None, Some("synthetic note"), "session:test:000")
-        .unwrap();
-    fixture_counters(&fixture, 1, 3);
+    let mut fixture = WriterArchive::new();
+    fixture.write_many(
+        (0..300)
+            .map(|n| prompted(&format!("test:{n:03}")))
+            .collect(),
+    );
+    fixture.note("note", None, Some("synthetic note"), "session:test:000");
+    // The note's summaries and search work commit after it; the target
+    // position is read once they have.
+    fixture.writer.derive().unwrap();
     let result = batch(&fixture, Some("old-generation:8:9:9:9"));
     assert_eq!(result[0]["type"], "begin");
     assert_eq!(result[0]["index_instance_changed"], true);
@@ -59,7 +64,6 @@ fn replacement_delivers_every_reference_and_policy_before_its_only_new_checkpoin
         .unwrap()
         .read_position()
         .unwrap();
-    assert_eq!((target.index, target.authored), (1, 3), "{target}");
     assert_eq!(result.last().unwrap()["position"], target.to_string());
     let events = &result[1..result.len() - 1];
     assert!(
@@ -90,7 +94,7 @@ fn replacement_delivers_every_reference_and_policy_before_its_only_new_checkpoin
 #[test]
 fn an_output_failure_never_returns_a_deliverable_file() {
     let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+    let fixture = WriterArchive::new();
     let pool = fixture.reads().unwrap();
     // A read-only file fails the first write (the begin line), never delivery.
     let path = dir.path().join("read-only");
@@ -174,24 +178,29 @@ fn delta_uses_both_counters_keeps_peers_and_repeats_a_completed_checkpoint_idemp
 
 #[test]
 fn archive_counter_peers_arrive_in_local_order_without_cross_component_clock_claims() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+    let mut fixture = WriterArchive::new();
+    let (session, messages) = prompted("test:noted");
+    fixture.write_session(session, messages);
     let initial = batch(&fixture, None).last().unwrap()["position"]
         .as_str()
         .unwrap()
         .to_owned();
-    // A synthetic archive transaction with two annotations sharing one counter.
-    let mut db = rusqlite::Connection::open(fixture.archive.paths.authored_db()).unwrap();
-    let tx = db.transaction().unwrap();
-    for id in ["a", "b"] {
-        tx.execute("INSERT INTO annotation(id,root,kind,value,author,via,machine,created_at,commit_number) VALUES (?1,?1,'note',json_quote('synthetic'),'operator','cli','test',0,1)",[id]).unwrap();
-    }
-    tx.execute(
-        "INSERT INTO meta VALUES ('commit_number','1') ON CONFLICT(key) DO UPDATE SET value='1'",
-        [],
-    )
-    .unwrap();
-    tx.commit().unwrap();
+    // One authored transaction with two annotations sharing one counter.
+    let note = |text: &str| polylogue_model::annotation::NewAnnotation {
+        kind: polylogue_model::annotation::AnnotationKind::Note,
+        key: None,
+        value: Some(Value::String(text.into())),
+        valid_until: None,
+        links: vec![polylogue_model::annotation::NewAnnotationLink {
+            role: polylogue_model::annotation::LinkRole::About,
+            reference: polylogue_model::Reference::parse("session:test:noted").unwrap(),
+        }],
+    };
+    fixture
+        .user(polylogue_model::user::UserWrite::Assert {
+            annotations: vec![note("synthetic a"), note("synthetic b")],
+        })
+        .unwrap();
     let result = batch(&fixture, Some(&initial));
     assert_eq!(result.last().unwrap()["count"], 2);
     // Equal counters, so the fixed query's `sort by seq, kind, ref` orders

@@ -20,13 +20,17 @@ fn selected_money_field_keeps_the_declared_dollar_unit() {
 #[test]
 fn empty_exists_and_scoped_matches_use_real_child_fields() {
     let mut archive = morrow();
-    archive
-        .fx
-        .session(SessionFacts {
-            id: "codex:empty-exists",
-            ..Default::default()
-        })
-        .unwrap();
+    // A session whose one message calls no tool.
+    archive.fx.write_session(
+        super::session("codex:empty-exists"),
+        vec![msg(
+            "codex:empty-exists",
+            "codex:empty-exists-prompt",
+            Role::User,
+            "a prompt",
+            at(1, 1),
+        )],
+    );
     let session = "sessions where id:claude-code:7f3a2c10-0001-4000-8000-000000000001";
     for (target, present) in [
         (session, true),
@@ -75,53 +79,41 @@ fn empty_exists_and_scoped_matches_use_real_child_fields() {
 
 #[test]
 fn grouped_aggregate_keeps_partial_count_and_nullable_key_order() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut fx = Fixture::new(&directory.path().join("archive")).unwrap();
+    let mut fx = WriterArchive::new();
     for (id, repo, cost) in [
         ("a", Some("east"), Some(1_000_000_000)),
         ("b", Some("east"), None),
         ("c", Some("west"), Some(5_000_000_000)),
         ("d", None, Some(2_000_000_000)),
     ] {
-        let session = fx
-            .session(SessionFacts {
-                id: &format!("claude-code:{id}"),
-                repo,
-                ..Default::default()
-            })
-            .unwrap();
-        fx.message(
-            session,
-            MessageFacts {
-                cost_nusd: cost,
-                ..msg(
-                    &format!("{id}-priced"),
-                    "assistant",
-                    "model",
-                    "synthetic",
-                    at(1, 1),
-                )
-            },
-        )
-        .unwrap();
+        let s = format!("claude-code:{id}");
+        let response = msg(
+            &s,
+            &format!("claude-code:{id}-priced"),
+            Role::Assistant,
+            "synthetic",
+            at(1, 1),
+        );
+        // A response naming no model is unpriced.
+        let mut messages = vec![match cost {
+            Some(nusd) => priced(response, HAIKU, nusd),
+            None => response,
+        }];
         if id == "a" {
-            fx.message(
-                session,
-                msg(
-                    "a-unpriced",
-                    "assistant",
-                    "model",
-                    "synthetic unpriced",
-                    at(1, 2),
-                ),
-            )
-            .unwrap();
+            messages.push(msg(
+                &s,
+                "claude-code:a-unpriced",
+                Role::Assistant,
+                "synthetic unpriced",
+                at(1, 2),
+            ));
         }
+        fx.write_session(
+            session_with(&s, SessionKind::Main, None, repo, None),
+            messages,
+        );
     }
-    let archive = TestArchive {
-        _dir: directory,
-        fx,
-    };
+    let archive = TestArchive { fx };
     let implicit = q(
         &archive,
         "sessions | group by repo | where count > 1 | sort by count",

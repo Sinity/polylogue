@@ -2088,7 +2088,11 @@ fn message_columns(m: &Message, main: MainRouteParse<'_>) -> Result<Vec<Value>> 
         int(reported_nusd(m.reported_cost_usd.as_ref())),
         // The cost derivation's value, written with the row so a first
         // build's derive does not rewrite every priced message.
-        int(polylogue_model::Catalog::builtin().cost_nusd(m.model.as_deref(), u)),
+        int(polylogue_model::Catalog::active().cost_nusd(
+            m.model.as_deref(),
+            m.at.map(polylogue_model::Timestamp::unix_ms),
+            u,
+        )),
         text(m.stop_reason.clone()),
         int(n(m.duration_ms)),
         Value::Integer(main.words),

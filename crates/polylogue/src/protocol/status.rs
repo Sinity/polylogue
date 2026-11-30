@@ -75,6 +75,8 @@ pub struct Answer {
     pub uptime_seconds: u64,
     /// This binary's version and the parser version of every origin.
     pub version: Version,
+    /// The price catalog this daemon's costs are computed with.
+    pub prices: Prices,
     /// What the archive's figures in this reply come from.
     pub figures_from: FiguresFrom,
     /// Changes to what status reports since the daemon started: the loop's
@@ -158,6 +160,30 @@ pub struct Answer {
     pub threads: Vec<polylogue_store::activity::Thread>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slow_statements: Vec<polylogue_store::activity::SlowStatement>,
+}
+
+/// The price catalog in force (`docs/measures.md`, The price catalog).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Prices {
+    /// The catalog's content hash, which decides when costs are recomputed.
+    pub hash: String,
+    /// The human label shown beside the hash.
+    pub label: String,
+    /// Why `prices.toml` was refused, with its line and field; the built-in
+    /// prices are in force.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl Prices {
+    pub fn in_force(error: Option<String>) -> Self {
+        let catalog = polylogue_model::Catalog::active();
+        Self {
+            hash: catalog.hash(),
+            label: catalog.version.clone(),
+            error,
+        }
+    }
 }
 
 /// This binary and the readers it carries.

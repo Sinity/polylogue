@@ -343,6 +343,13 @@ fn compose(
             .map(|path| format!("{}: cannot be read", path.display())),
     );
     problems.extend(notice_rules_error);
+    let prices = crate::protocol::status::Prices::in_force(d.config.prices_error.clone());
+    problems.extend(
+        prices
+            .error
+            .as_ref()
+            .map(|error| format!("price overrides refused, built-in prices in force: {error}")),
+    );
     problems.extend(figures_from.words().map(str::to_owned));
     for stage in &work {
         if let Some(seconds) = stage.seconds_without_progress(now)
@@ -380,6 +387,7 @@ fn compose(
             }
             version
         },
+        prices,
         figures_from,
         changes,
         caught_up: false,

@@ -90,29 +90,30 @@ fn fractional_query_bounds_select_exact_integer_index_instants() {
 
 #[test]
 fn fractional_compiled_since_until_and_comparisons_keep_index_boundaries_exclusive() {
-    use crate::fixture::{Fixture, MessageFacts, SessionFacts};
-    let temp = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(temp.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "test:fractional",
-            ..Default::default()
-        })
-        .unwrap();
-    for (id, at) in [("before", -1), ("zero", 0), ("one", 1), ("two", 2)] {
-        fixture
-            .message(
-                session,
-                MessageFacts {
-                    id,
-                    role: "user",
-                    written_by: "human",
-                    at: Some(at),
-                    ..Default::default()
-                },
+    use crate::fixture::writer::{WriterArchive, message_in};
+    use polylogue_model::{Block, Role, Session, SessionId, SessionKind};
+    let mut fixture = WriterArchive::new();
+    let prompts = [("before", -1), ("zero", 0), ("one", 1), ("two", 2)]
+        .into_iter()
+        .map(|(id, at)| {
+            message_in(
+                "test:fractional",
+                &format!("test:{id}"),
+                Role::User,
+                at,
+                vec![Block::Text {
+                    text: "a prompt".into(),
+                }],
             )
-            .unwrap();
-    }
+        })
+        .collect();
+    fixture.write_session(
+        Session::new(
+            SessionId::parse("test:fractional").unwrap(),
+            SessionKind::Main,
+        ),
+        prompts,
+    );
     let options = polylogue_query::Options {
         random_seed: Some(1),
         fields: vec!["id".into()],
@@ -123,19 +124,19 @@ fn fractional_compiled_since_until_and_comparisons_keep_index_boundaries_exclusi
     for (text, expected) in [
         (
             "messages where since:1970-01-01T00:00:00.0005Z | sort by at",
-            vec!["one", "two"],
+            vec!["test:one", "test:two"],
         ),
         (
             "messages where until:1970-01-01T00:00:00.0005Z | sort by at",
-            vec!["before", "zero"],
+            vec!["test:before", "test:zero"],
         ),
         (
             "messages where at >= 1970-01-01T00:00:00.0005Z | sort by at",
-            vec!["one", "two"],
+            vec!["test:one", "test:two"],
         ),
         (
             "messages where at < 1970-01-01T00:00:00.0012Z | sort by at",
-            vec!["before", "zero", "one"],
+            vec!["test:before", "test:zero", "test:one"],
         ),
         ("messages where at = 1970-01-01T00:00:00.0005Z", vec![]),
     ] {
@@ -153,20 +154,32 @@ fn fractional_compiled_since_until_and_comparisons_keep_index_boundaries_exclusi
 
 #[test]
 fn started_minute_matches_minute() {
-    use crate::fixture::{Fixture, SessionFacts};
-    let temp = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(temp.path()).unwrap();
+    use crate::fixture::writer::{WriterArchive, message_in};
+    use polylogue_model::{Block, Role, Session, SessionId, SessionKind};
+    let mut fixture = WriterArchive::new();
+    // Each session's source states when it started.
     for (id, started) in [
         ("test:first", "2026-10-07T10:00:30Z"),
         ("test:second", "2026-10-07T10:01:05Z"),
     ] {
-        fixture
-            .session(SessionFacts {
+        let stated = polylogue_model::Timestamp::from_unix_ms(ms(started)).unwrap();
+        fixture.write_session(
+            Session {
+                started: Some(stated),
+                started_quality: polylogue_model::TimeQuality::Intrinsic,
+                started_precision: Some(polylogue_model::Precision::Instant),
+                ..Session::new(SessionId::parse(id).unwrap(), SessionKind::Main)
+            },
+            vec![message_in(
                 id,
-                started: Some(ms(started)),
-                ..Default::default()
-            })
-            .unwrap();
+                &format!("{id}-prompt"),
+                Role::User,
+                ms(started),
+                vec![Block::Text {
+                    text: "a prompt".into(),
+                }],
+            )],
+        );
     }
     let options = polylogue_query::Options {
         random_seed: Some(1),

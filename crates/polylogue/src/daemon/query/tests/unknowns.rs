@@ -8,27 +8,16 @@ use super::*;
 #[test]
 fn a_negated_condition_never_matches_an_unknown_value() {
     let mut w = morrow();
-    let s =
-        w.fx.session(SessionFacts {
-            id: "claude-code:unknowns",
-            ..SessionFacts::default()
-        })
-        .unwrap();
-    let m =
-        w.fx.message(s, msg("u0", "assistant", "unknown", "", None))
-            .unwrap();
-    w.fx.tool_call(
-        s,
-        m,
-        CallFacts {
-            tool: "Bash",
-            action: "shell",
-            command: Some("cargo test"),
-            outcome: "unknown",
-            ..CallFacts::default()
-        },
-    )
-    .unwrap();
+    // A message whose source states neither a role's prompt kind nor any
+    // author, and a response naming no model whose shell call has no
+    // result: neither outcome nor exit code is known.
+    let s = "claude-code:unknowns";
+    let mut unattributed = msg(s, "claude-code:u0", Role::User, "a note", None);
+    unattributed.prompt_kind = None;
+    let mut call = msg(s, "claude-code:u1", Role::Assistant, "running", None);
+    call.blocks
+        .push(call_block("u1-c", "Bash", Some("cargo test"), None));
+    w.fx.write_session(session(s), vec![unattributed, call]);
     let has = |text: &str| ids(&q(&w, text)).contains(&"claude-code:unknowns".to_owned());
     for (negated, unknown) in [
         ("NOT model:claude-opus-5-5", "model:unknown"),
@@ -72,13 +61,20 @@ fn a_negated_condition_never_matches_an_unknown_value() {
 #[test]
 fn a_missing_child_makes_the_tree_cost_partial() {
     let mut w = morrow();
-    w.fx.link(
-        "claude-code:7f3a2c10-0001-4000-8000-000000000001",
-        "claude-code:not-stored",
-        "spawn",
-        None,
-    )
-    .unwrap();
+    // #1's transcript later names a spawned child the archive lacks.
+    let one = "claude-code:7f3a2c10-0001-4000-8000-000000000001";
+    w.fx.links
+        .push(link(LinkKind::Spawn, one, "claude-code:not-stored"));
+    w.fx.write_session(
+        session_with(
+            one,
+            SessionKind::Main,
+            Some("/home/op/morrow"),
+            None,
+            at(1, 9),
+        ),
+        vec![],
+    );
     let total = |text: &str| q(&w, text)["rows"][0].clone();
     let one = total(
         "sessions where id:claude-code:7f3a2c10-0001-4000-8000-000000000001 | agg sum(tree_cost)",
@@ -230,38 +226,32 @@ fn near_selects_sessions_before_a_measurement() {
 
 #[test]
 fn session_has_calls_and_errors_reads_only_its_own_messages() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fx = Fixture::new(&dir.path().join("archive")).unwrap();
-    let session = fx
-        .session(SessionFacts {
-            id: "claude-code:branches",
-            ..SessionFacts::default()
-        })
-        .unwrap();
-    let abandoned = fx
-        .message(
-            session,
-            MessageFacts {
-                on_active_path: Some(false),
-                ..msg("abandoned", "assistant", "model", "discarded", None)
-            },
-        )
-        .unwrap();
-    fx.tool_call(
-        session,
-        abandoned,
-        CallFacts {
-            outcome: "error",
-            ..CallFacts::default()
-        },
-    )
-    .unwrap();
-    fx.message(
-        session,
-        msg("active", "user", "human", "keep this path", None),
-    )
-    .unwrap();
-    let mut w = TestArchive { _dir: dir, fx };
+    // An abandoned response with a failed call, and the person's prompt
+    // that the active leaf follows; nothing on the active path calls a tool.
+    let s = "claude-code:branches";
+    let mut w = TestArchive {
+        fx: WriterArchive::new(),
+    };
+    let failed_call = |id: &str, text: &str, parent: Option<&str>| {
+        let mut call = msg(s, id, Role::Assistant, text, None);
+        call.parent = parent.map(|p| polylogue_model::MessageId::parse(p).unwrap());
+        call.blocks
+            .push(call_block(&format!("{id}-c"), "Bash", Some("false"), None));
+        let mut result = results(s, id, None, vec![(format!("{id}-c"), outcome(Some(1)), "")]);
+        result.parent = Some(polylogue_model::MessageId::parse(id).unwrap());
+        vec![call, result]
+    };
+    let mut first = failed_call("claude-code:abandoned", "discarded", None);
+    first.push(msg(
+        s,
+        "claude-code:active",
+        Role::User,
+        "keep this path",
+        None,
+    ));
+    w.fx.events
+        .push(event(s, "active_leaf", 1, Some("claude-code:active")));
+    w.fx.write_session(session(s), first);
     for condition in ["has:errors", "has:tool_calls"] {
         assert_eq!(q(&w, condition)["count"], 0, "{condition}");
         assert_eq!(
@@ -270,21 +260,21 @@ fn session_has_calls_and_errors_reads_only_its_own_messages() {
             "{condition}"
         );
     }
-    let active =
-        w.fx.message(
-            session,
-            msg("active-call", "assistant", "model", "continue", None),
-        )
-        .unwrap();
-    w.fx.tool_call(
-        session,
-        active,
-        CallFacts {
-            outcome: "error",
-            ..CallFacts::default()
-        },
-    )
-    .unwrap();
+    // A failed call on the active path, which now ends at its result.
+    w.fx.events.push(event(
+        s,
+        "active_leaf",
+        2,
+        Some("claude-code:active-call-r"),
+    ));
+    w.fx.write_session(
+        session(s),
+        failed_call(
+            "claude-code:active-call",
+            "continue",
+            Some("claude-code:active"),
+        ),
+    );
     for condition in ["has:errors", "has:tool_calls"] {
         assert_eq!(q(&w, condition)["count"], 1, "{condition}");
     }
@@ -352,36 +342,33 @@ fn usage_and_kept_rows_share_the_ranked_selection() {
 #[test]
 fn explicit_unknown_is_not_a_quoted_command_value() {
     let mut archive = morrow();
-    let session = archive
-        .fx
-        .session(SessionFacts {
-            id: "claude-code:unknown-keyword",
-            ..SessionFacts::default()
-        })
-        .unwrap();
-    let message = archive
-        .fx
-        .message(
-            session,
-            msg("unknown-keyword-message", "assistant", "model", "", None),
-        )
-        .unwrap();
-    for command in [None, Some("unknown"), Some("echo synthetic")] {
-        archive
-            .fx
-            .tool_call(
-                session,
-                message,
-                CallFacts {
-                    tool: "Bash",
-                    action: "shell",
-                    command,
-                    outcome: "ok",
-                    ..CallFacts::default()
-                },
-            )
-            .unwrap();
+    // One response naming no model, with three shell calls: one with no
+    // command, one whose command is the word `unknown`, one other.
+    let s = "claude-code:unknown-keyword";
+    let id = "claude-code:unknown-keyword-message";
+    let mut message = msg(s, id, Role::Assistant, "running", None);
+    let commands = [None, Some("unknown"), Some("echo synthetic")];
+    for (n, command) in commands.into_iter().enumerate() {
+        message.blocks.push(Block::ToolCall {
+            written_text: None,
+            run_by_script: false,
+            call_id: Some(format!("{id}-{n}")),
+            tool: Some("Bash".into()),
+            action: ToolAction::Shell,
+            input: Value::Null,
+            command: command.map(Into::into),
+            path: None,
+        });
     }
+    let done = results(
+        s,
+        id,
+        None,
+        (0..commands.len())
+            .map(|n| (format!("{id}-{n}"), ToolOutcome::Ok, ""))
+            .collect(),
+    );
+    archive.fx.write_session(session(s), vec![message, done]);
     let count = |condition: &str| {
         q(
             &archive,

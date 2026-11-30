@@ -14,7 +14,7 @@ fn usage(input: u64, cached: Option<u64>, write: Option<u64>, output: u64) -> Us
 fn names_resolve_through_prefixes_dates_and_tags() {
     let c = Catalog::builtin();
     let rates = |model| {
-        c.price(model).map(|price| {
+        c.price(model, None).map(|price| {
             (
                 price.input.pico_usd_per_token(),
                 price.output.pico_usd_per_token(),
@@ -23,13 +23,13 @@ fn names_resolve_through_prefixes_dates_and_tags() {
     };
     assert_eq!(rates("claude-opus-4-1"), Some((15_000_000, 75_000_000)));
     assert_eq!(
-        c.price("anthropic/claude-opus-4-1-20250805"),
-        c.price("claude-opus-4-1")
+        c.price("anthropic/claude-opus-4-1-20250805", None),
+        c.price("claude-opus-4-1", None)
     );
     assert_eq!(rates("claude-sonnet-4-5"), Some((3_000_000, 15_000_000)));
     assert_eq!(
-        c.price("claude-sonnet-4-5[1m]"),
-        c.price("claude-sonnet-4-5")
+        c.price("claude-sonnet-4-5[1m]", None),
+        c.price("claude-sonnet-4-5", None)
     );
     assert_eq!(rates("gpt-5"), Some((1_250_000, 10_000_000)));
     assert_eq!(strip_date("gpt-5-2025-08-07"), "gpt-5");
@@ -42,7 +42,7 @@ fn cost_sums_each_token_kind_at_its_rate() {
     // claude-opus-4-1: 15 in, 1.5 cache read, 18.75 cache write, 75 out.
     let u = usage(1_000_000, Some(1_000_000), Some(1_000_000), 1_000_000);
     assert_eq!(
-        c.cost_nusd(Some("claude-opus-4-1"), &u),
+        c.cost_nusd(Some("claude-opus-4-1"), None, &u),
         Some(110_250_000_000)
     );
 }
@@ -51,15 +51,15 @@ fn cost_sums_each_token_kind_at_its_rate() {
 fn unknown_is_never_zero() {
     let c = Catalog::builtin();
     let u = usage(10, None, None, 10);
-    assert_eq!(c.cost_nusd(Some("no-such-model"), &u), None);
-    assert_eq!(c.cost_nusd(None, &u), None);
+    assert_eq!(c.cost_nusd(Some("no-such-model"), None, &u), None);
+    assert_eq!(c.cost_nusd(None, None, &u), None);
     assert_eq!(
-        c.cost_nusd(Some("claude-opus-4-1"), &Usage::default()),
+        c.cost_nusd(Some("claude-opus-4-1"), None, &Usage::default()),
         None
     );
     // A response that really used no tokens costs exactly zero.
     assert_eq!(
-        c.cost_nusd(Some("claude-opus-4-1"), &usage(0, None, None, 0)),
+        c.cost_nusd(Some("claude-opus-4-1"), None, &usage(0, None, None, 0)),
         Some(0)
     );
 }
@@ -70,7 +70,7 @@ fn reasoning_is_billed_at_the_output_rate() {
     let mut u = usage(0, None, None, 0);
     u.reasoning = Some(1_000_000);
     // gpt-5 output is $10 per million tokens.
-    assert_eq!(c.cost_nusd(Some("gpt-5"), &u), Some(10_000_000_000));
+    assert_eq!(c.cost_nusd(Some("gpt-5"), None, &u), Some(10_000_000_000));
 }
 
 #[test]
@@ -82,7 +82,7 @@ fn claude_thinking_is_priced_once() {
     u.reasoning = Some(400_000);
     // claude-opus-4-1 output is $75 per million tokens.
     assert_eq!(
-        c.cost_nusd(Some("claude-opus-4-1"), &u),
+        c.cost_nusd(Some("claude-opus-4-1"), None, &u),
         Some(75_000_000_000)
     );
 }
@@ -100,7 +100,7 @@ fn the_models_in_use_are_priced() {
         ("gpt-6-luna", 100_000, 500_000),
     ] {
         assert_eq!(
-            c.price(model).map(|price| (
+            c.price(model, None).map(|price| (
                 price.input.pico_usd_per_token(),
                 price.output.pico_usd_per_token()
             )),
@@ -109,7 +109,7 @@ fn the_models_in_use_are_priced() {
         );
     }
     // An alias names no version, so no price.
-    assert_eq!(c.price("opus"), None);
+    assert_eq!(c.price("opus", None), None);
 }
 
 #[test]
@@ -120,7 +120,7 @@ fn one_hour_cache_writes_cost_more_than_short_ones() {
     u.cache_write_1h = Some(1_000_000);
     // 2M short writes at $5 and 1M one-hour writes at $8.
     assert_eq!(
-        c.cost_nusd(Some("claude-opus-5-5"), &u),
+        c.cost_nusd(Some("claude-opus-5-5"), None, &u),
         Some(18_000_000_000)
     );
 }
@@ -130,7 +130,7 @@ fn long_prompts_switch_to_the_long_context_rates() {
     let c = Catalog::builtin();
     let short = usage(272_000, None, None, 1_000_000);
     let long = usage(272_001, None, None, 1_000_000);
-    let at = |u: &Usage| c.cost_nusd(Some("gpt-6.1-sol"), u);
+    let at = |u: &Usage| c.cost_nusd(Some("gpt-6.1-sol"), None, u);
     // 272k at $2 plus 1M out at $10; then 272 001 at $4 plus 1M out at $15.
     assert_eq!(at(&short), Some(10_544_000_000));
     assert_eq!(at(&long), Some(16_088_004_000));
@@ -148,7 +148,7 @@ fn tiers_multiply_and_an_unknown_tier_is_unknown() {
         let mut u = base.clone();
         u.service_tier = tier.map(str::to_owned);
         u.speed = speed.map(str::to_owned);
-        c.cost_nusd(Some(model), &u)
+        c.cost_nusd(Some(model), None, &u)
     };
     let std = cost(None, None, "gpt-6.1-sol").unwrap();
     assert_eq!(cost(Some("default"), None, "gpt-6.1-sol"), Some(std));
@@ -173,16 +173,16 @@ fn money_round_trips_exactly() {
     // $0.01875 and $1.23457 per million tokens are not whole nano-USD per
     // token; pico-USD holds them exactly, and the cost rounds once.
     let c = catalog(r#"{"m":{"input":0.01875,"output":1.23457,"tiers":{"half":0.5}}}"#);
-    let price = c.price("m").unwrap();
+    let price = c.price("m", None).unwrap();
     assert_eq!(price.input.pico_usd_per_token(), 18_750);
     assert_eq!(price.output.pico_usd_per_token(), 1_234_570);
     // 1 000 003 input tokens are 18 750 056.25 nano-USD and 7 output tokens
     // 8 641.99; their sum, 18 758 698.24, rounds to 18 758 698.
     let mut u = usage(1_000_003, None, None, 7);
-    assert_eq!(c.cost_nusd(Some("m"), &u), Some(18_758_698));
+    assert_eq!(c.cost_nusd(Some("m"), None, &u), Some(18_758_698));
     u.service_tier = Some("half".into());
     // Half of 18 758 698 240 pico-USD is 9 379 349.12 nano-USD.
-    assert_eq!(c.cost_nusd(Some("m"), &u), Some(9_379_349));
+    assert_eq!(c.cost_nusd(Some("m"), None, &u), Some(9_379_349));
     // The rates serialize back to the spelling they were read from.
     let text = serde_json::to_string(price).unwrap();
     assert_eq!(
@@ -195,7 +195,7 @@ fn money_round_trips_exactly() {
 fn rates_finer_than_pico_usd_or_negative_are_refused() {
     let mut model = serde_json::json!({"version":"test","models":{"m":{"input":0.000001,"output":1,"tiers":{"x":0.000001}}}});
     let accepted = serde_json::from_value::<Catalog>(model.clone()).unwrap();
-    let price = accepted.price("m").unwrap();
+    let price = accepted.price("m", None).unwrap();
     assert_eq!(price.input.pico_usd_per_token(), 1);
     assert_eq!(price.output.pico_usd_per_token(), 1_000_000);
     assert_eq!(price.tiers["x"], Multiplier { millionths: 1 });
@@ -229,7 +229,7 @@ fn more_one_hour_writes_than_writes_is_unknown() {
     let c = Catalog::builtin();
     let mut u = usage(0, None, Some(1), 0);
     u.cache_write_1h = Some(2);
-    assert_eq!(c.cost_nusd(Some("claude-opus-5-5"), &u), None);
+    assert_eq!(c.cost_nusd(Some("claude-opus-5-5"), None, &u), None);
 }
 
 #[test]
@@ -237,15 +237,97 @@ fn one_hour_writes_without_the_write_total_are_unknown() {
     let c = Catalog::builtin();
     let mut u = usage(1_000_000, None, None, 0);
     assert_eq!(
-        c.cost_nusd(Some("claude-opus-5-5"), &u),
+        c.cost_nusd(Some("claude-opus-5-5"), None, &u),
         Some(4_000_000_000)
     );
     // No one-hour writes reported as zero changes nothing.
     u.cache_write_1h = Some(0);
     assert_eq!(
-        c.cost_nusd(Some("claude-opus-5-5"), &u),
+        c.cost_nusd(Some("claude-opus-5-5"), None, &u),
         Some(4_000_000_000)
     );
     u.cache_write_1h = Some(2);
-    assert_eq!(c.cost_nusd(Some("claude-opus-5-5"), &u), None);
+    assert_eq!(c.cost_nusd(Some("claude-opus-5-5"), None, &u), None);
+}
+
+#[test]
+fn an_override_replaces_its_models_row_and_adds_new_models() {
+    let rows: BTreeMap<String, Rows> = serde_json::from_value(serde_json::json!({
+        "claude-opus-4-1": {"input": 1, "output": 2},
+        "local-model": {"input": 0.5, "output": 0}
+    }))
+    .unwrap();
+    let c = Catalog::builtin().with_overrides(rows);
+    // 1 USD per million tokens is 1 000 nano-USD a token.
+    assert_eq!(
+        c.cost_nusd(
+            Some("claude-opus-4-1"),
+            None,
+            &usage(1_000, None, None, 1_000)
+        ),
+        Some(3_000_000)
+    );
+    assert_eq!(
+        c.cost_nusd(Some("local-model"), None, &usage(2_000, None, None, 7)),
+        Some(1_000_000)
+    );
+    // Rows the overrides do not name keep their built-in prices.
+    assert_eq!(
+        c.price("claude-sonnet-4-5", None),
+        Catalog::builtin().price("claude-sonnet-4-5", None)
+    );
+    assert_ne!(c, *Catalog::builtin());
+    assert_eq!(
+        Catalog::builtin().with_overrides(BTreeMap::new()),
+        *Catalog::builtin()
+    );
+}
+
+/// A row applies from its effective day: a response is priced by the latest
+/// row on or before its time, an earlier or untimed one only by a row
+/// without a day, and an override replaces the row of its own day.
+#[test]
+fn rows_apply_from_their_effective_day() {
+    let rows: BTreeMap<String, Rows> = serde_json::from_value(serde_json::json!({
+        "dated": [
+            {"effective": "2026-01-01", "input": 1, "output": 0},
+            {"effective": "2026-07-01", "input": 2, "output": 0}
+        ]
+    }))
+    .unwrap();
+    let c = Catalog::builtin().with_overrides(rows);
+    let u = usage(1_000, None, None, 0);
+    let day = |text: &str| Some(text.parse::<jiff::Timestamp>().unwrap().as_millisecond());
+    assert_eq!(
+        c.cost_nusd(Some("dated"), day("2025-12-31T23:59:59Z"), &u),
+        None
+    );
+    assert_eq!(c.cost_nusd(Some("dated"), None, &u), None);
+    assert_eq!(
+        c.cost_nusd(Some("dated"), day("2026-01-01T00:00:00Z"), &u),
+        Some(1_000_000)
+    );
+    assert_eq!(
+        c.cost_nusd(Some("dated"), day("2026-07-02T00:00:00Z"), &u),
+        Some(2_000_000)
+    );
+    assert!(c.knows("dated"));
+    let replaced: BTreeMap<String, Rows> = serde_json::from_value(serde_json::json!({
+        "dated": {"effective": "2026-07-01", "input": 3, "output": 0}
+    }))
+    .unwrap();
+    let c = c.with_overrides(replaced);
+    assert_eq!(
+        c.cost_nusd(Some("dated"), day("2026-08-01T00:00:00Z"), &u),
+        Some(3_000_000)
+    );
+    assert_eq!(
+        c.cost_nusd(Some("dated"), day("2026-02-01T00:00:00Z"), &u),
+        Some(1_000_000)
+    );
+    // A row without a day prices an untimed response.
+    assert_eq!(
+        Catalog::builtin().cost_nusd(Some("claude-opus-4-1"), None, &u),
+        Some(15_000_000)
+    );
 }

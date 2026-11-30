@@ -1,6 +1,76 @@
 //! Compiler tests: the SQL a query produces, checked by its shape here and by running it in the daemon tests.
 
 use super::*;
+use crate::fixture::writer::{WriterArchive, message_in, result_block, shell_block};
+use polylogue_model::{Block, Message, Role, Session, SessionId, SessionKind, ToolOutcome};
+
+/// A session (full ID) with its own facts left empty.
+fn session_of(id: &str) -> Session {
+    Session::new(SessionId::parse(id).unwrap(), SessionKind::Main)
+}
+
+/// The assistant message `id` making one successful shell call per
+/// command, with call IDs `<id>-<n>`, and the message answering them.
+fn shell_turn(session: &str, id: &str, commands: &[&str]) -> Vec<Message> {
+    let call = message_in(
+        session,
+        id,
+        Role::Assistant,
+        1_000,
+        commands
+            .iter()
+            .enumerate()
+            .map(|(n, command)| shell_block(&format!("{id}-{n}"), command))
+            .collect(),
+    );
+    let results = message_in(
+        session,
+        &format!("{id}-results"),
+        Role::User,
+        1_001,
+        (0..commands.len())
+            .map(|n| result_block(&format!("{id}-{n}"), ToolOutcome::Ok, "ok"))
+            .collect(),
+    );
+    vec![call, results]
+}
+
+/// A person's prompt in `session` at `at`.
+fn prompt_in(session: &str, id: &str, at: i64) -> Message {
+    message_in(
+        session,
+        id,
+        Role::User,
+        at,
+        vec![Block::Text {
+            text: "a prompt".into(),
+        }],
+    )
+}
+
+/// An archive of `sessions`, each written through the real writer.
+fn written(sessions: Vec<(Session, Vec<Message>)>) -> WriterArchive {
+    let mut archive = WriterArchive::new();
+    for (session, messages) in sessions {
+        archive.write_session(session, messages);
+    }
+    archive
+}
+
+/// A hook event of `session` (full ID): `kind` without its `hook_` prefix.
+fn hook_event(session: &str, kind: &str, at: i64) -> polylogue_model::Event {
+    polylogue_model::Event {
+        session: Some(SessionId::parse(session).unwrap()),
+        kind: format!("{}{kind}", polylogue_model::live::HOOK_PREFIX),
+        at: polylogue_model::Timestamp::from_unix_ms(at),
+        at_quality: polylogue_model::TimeQuality::Intrinsic,
+        at_precision: Some(polylogue_model::Precision::Instant),
+        at_until: None,
+        after: None,
+        range: None,
+        data: serde_json::json!({}),
+    }
+}
 
 fn opts(saved: &[(&str, &str)]) -> Options {
     Options {
@@ -136,25 +206,31 @@ fn a_saved_query_that_cannot_stand_there_is_refused() {
 
 #[test]
 fn sort_takes_tie_breaking_keys() {
-    use crate::fixture::{Fixture, SessionFacts};
-    let directory = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(directory.path()).unwrap();
     let now = opts(&[]).clock.now.as_millisecond();
+    let mut fixture = WriterArchive::new();
     for (id, elapsed, wait) in [
         ("claude-code:d", 3000, None),
-        ("claude-code:c", 2000, Some("permission")),
+        ("claude-code:c", 2000, Some("permission_request")),
         ("claude-code:b", 1000, None),
         ("claude-code:a", 1000, None),
     ] {
-        let session = fixture
-            .session(SessionFacts {
-                id,
+        fixture.write_session(
+            session_of(id),
+            vec![prompt_in(id, &format!("{id}-prompt"), now - elapsed - 1)],
+        );
+        // The session's hooks: its turn stopped, and it may then wait.
+        let mut events = vec![hook_event(id, "stop", now - elapsed)];
+        events.extend(wait.map(|kind| hook_event(id, kind, now - elapsed + 1)));
+        fixture.write_output(
+            &format!("hooks-{id}"),
+            "hook-spool",
+            &format!("/hooks/{id}"),
+            polylogue_model::Output {
+                events,
                 ..Default::default()
-            })
-            .unwrap();
-        fixture
-            .live(session, "hook_stop", now - elapsed, wait, None)
-            .unwrap();
+            },
+            1,
+        );
     }
     let program = c("sessions | sort by live_rank, last_event_at desc | fields id");
     let pool = fixture.reads().unwrap();

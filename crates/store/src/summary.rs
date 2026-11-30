@@ -117,8 +117,7 @@ impl Version {
         Ok(match self {
             Self::Rules(n) => n.to_string(),
             Self::Catalog(n) => {
-                let hash = blake3::hash(&serde_json::to_vec(catalog)?);
-                serde_json::to_string(&("catalog", n, &catalog.version, hash.to_hex().as_str()))?
+                serde_json::to_string(&("catalog", n, &catalog.version, catalog.hash()))?
             }
         })
     }
@@ -213,7 +212,7 @@ pub(crate) struct Output {
 pub(crate) fn current_versions() -> Result<BTreeMap<String, String>> {
     Ok(ALL
         .iter()
-        .zip(builtin_versions()?)
+        .zip(active_versions()?)
         .map(|(d, v)| (d.name.to_owned(), v.clone()))
         .collect())
 }
@@ -314,14 +313,13 @@ pub(crate) fn mark_every_session(conn: &Connection) -> Result<()> {
 /// Computes every due session's summaries on `index` alone, reading and
 /// writing through the one connection; returns the number of sessions
 /// done. The writer's summary worker runs the same pass with its own read
-/// connection and the writer's [`apply`]; this one serves tests and the
-/// fixture builder.
-#[cfg(any(test, feature = "fixture"))]
+/// connection and the writer's [`apply`]; this one serves tests.
+#[cfg(test)]
 pub(crate) fn run(index: &mut Connection) -> Result<u64> {
-    run_with_catalog(index, Catalog::builtin())
+    run_with_catalog(index, Catalog::active())
 }
 
-#[cfg(any(test, feature = "fixture"))]
+#[cfg(test)]
 pub(crate) fn run_with_catalog(index: &mut Connection, catalog: &Catalog) -> Result<u64> {
     let pass = Pass::start(index, catalog)?;
     let index: &Connection = index;
@@ -341,14 +339,15 @@ pub(crate) struct Pass<'a> {
     versions: Vec<String>,
 }
 
-/// The shipped summaries' versions, resolved once: the catalog's version
-/// hashes its whole content.
-fn builtin_versions() -> Result<&'static [String]> {
+/// The shipped summaries' versions under this process's catalog, resolved
+/// once: the catalog's version hashes its whole content, and the active
+/// catalog is fixed at its first use.
+fn active_versions() -> Result<&'static [String]> {
     static VERSIONS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     if let Some(versions) = VERSIONS.get() {
         return Ok(versions);
     }
-    let versions = versions(Catalog::builtin())?;
+    let versions = versions(Catalog::active())?;
     Ok(VERSIONS.get_or_init(|| versions))
 }
 
@@ -359,16 +358,16 @@ fn versions(catalog: &Catalog) -> Result<Vec<String>> {
 /// Marks every session pending for a shipped summary whose version moved since
 /// the last pass: the writer's part of starting a pass.
 pub(crate) fn mark_moved_versions(index: &mut Connection) -> Result<()> {
-    Pass::start(index, Catalog::builtin()).map(drop)
+    Pass::start(index, Catalog::active()).map(drop)
 }
 
 impl Pass<'static> {
-    /// The pass over the shipped summaries and catalog, whose moved
+    /// The pass over the shipped summaries and the active catalog, whose moved
     /// versions [`mark_moved_versions`] marked.
-    pub(crate) fn builtin() -> Result<Self> {
+    pub(crate) fn active() -> Result<Self> {
         Ok(Pass {
-            catalog: Catalog::builtin(),
-            versions: builtin_versions()?.to_vec(),
+            catalog: Catalog::active(),
+            versions: active_versions()?.to_vec(),
         })
     }
 }
@@ -377,8 +376,8 @@ impl<'a> Pass<'a> {
     /// Resolves every version before writing any rows, and marks every
     /// session pending for a summary whose version moved since the last pass.
     fn start(index: &mut Connection, catalog: &'a Catalog) -> Result<Self> {
-        let versions = if std::ptr::eq(catalog, Catalog::builtin()) {
-            builtin_versions()?.to_vec()
+        let versions = if std::ptr::eq(catalog, Catalog::active()) {
+            active_versions()?.to_vec()
         } else {
             self::versions(catalog)?
         };
@@ -943,7 +942,7 @@ pub(crate) fn apply(index: &Connection, write: &Write) -> Result<Vec<bool>> {
 
 fn apply_in(tx: &Transaction<'_>, write: &Write, counter: i64) -> Result<Vec<bool>> {
     let mut applied = Vec::with_capacity(write.sessions.len());
-    let versions = builtin_versions()?;
+    let versions = active_versions()?;
     let mut state = tx.prepare_cached(
         "INSERT INTO summary_state(name, session_pk, version) VALUES (?1, ?2, ?3)
          ON CONFLICT(name, session_pk) DO UPDATE SET version = excluded.version",
