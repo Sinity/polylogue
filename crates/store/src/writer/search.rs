@@ -172,8 +172,9 @@ struct Worker {
     queue: WriterQueue,
     stop: crate::cancellation::Cancellation,
     cache_mib: i64,
-    /// The index read connection, the file's write connection and its path.
-    opened: Option<(Connection, Connection, std::path::PathBuf)>,
+    /// The index read connection, the file's write connection and its
+    /// page size.
+    opened: Option<(Connection, Connection, u64)>,
 }
 
 impl Worker {
@@ -261,7 +262,9 @@ impl Worker {
         // This thread copies its file's log itself, between two of its
         // transactions ([`crate::archive::restart_log`]).
         file.pragma_update(None, "wal_autocheckpoint", 0)?;
-        self.opened = Some((index, file, path));
+        let page: u64 = file.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
+        crate::archive::count_log_frames(&file);
+        self.opened = Some((index, file, page));
         Ok(())
     }
 
@@ -277,7 +280,7 @@ impl Worker {
 
     fn batch(&self, after: SearchKey, through: SearchKey) -> Result<Option<SearchKey>> {
         self.stop.check()?;
-        let (index, file, path) = self.opened.as_ref().expect("search index was opened");
+        let (index, file, page) = self.opened.as_ref().expect("search index was opened");
         let kind = if through == LAST_SEARCH_KEY {
             "background"
         } else {
@@ -297,13 +300,10 @@ impl Worker {
         crate::fault::check("search.before_apply", kind)?;
         self.stop.check()?;
         let written = crate::text_rows::write_file_entries(file, index, entries)?;
-        if let Err(error) = crate::archive::restart_log(
-            file,
-            "main",
-            path,
-            crate::archive::LOG_RESTART_BYTES,
-            crate::archive::LOG_RESTART_WAIT,
-        ) {
+        if crate::archive::log_bytes(*page) >= crate::archive::LOG_RESTART_BYTES
+            && let Err(error) =
+                crate::archive::restart_log(file, "main", crate::archive::LOG_RESTART_WAIT)
+        {
             // A failed copy loses nothing: the log stays for the next one.
             crate::log!(
                 warning,

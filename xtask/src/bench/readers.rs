@@ -1,0 +1,787 @@
+//! What readers get from two builds over the same inputs, and what it
+//! costs them. Each side is a `polylogue` executable and the archive it
+//! converged from one sample (`bench cold --keep-archive`). The two archives
+//! may be laid out differently; what is compared is what the command line
+//! answers: status counts, session listings with their summary columns,
+//! sessions read in full page by page, the stable SQL views, queries and
+//! measurements, and searches with their snippets.
+//!
+//! Each timed call is made once right after its daemon starts on an archive
+//! whose files were dropped from the file cache (cold), then
+//! [`WARM_RUNS`] times more (warm). Beside the time, the SQLite steps the
+//! daemon spent on the call are read from its performance log
+//! (`POLYLOGUE_LOG_PERFORMANCE=1`). The budget of each call's latency class
+//! (docs/operations.md, latency classes) is printed beside the times.
+
+use super::*;
+use std::process::{Child, Stdio};
+use std::time::Instant;
+
+/// Tokens per page while reading a whole session for comparison.
+const WALK_BUDGET: &str = "200000";
+/// Tokens in a timed page: the page a model reads.
+const PAGE_BUDGET: &str = "4000";
+const WARM_RUNS: usize = 3;
+/// How long a daemon may take to answer after it starts.
+const START_SECONDS: u64 = 600;
+
+/// One build and the archive it converged.
+#[derive(Debug, Clone)]
+pub struct Side {
+    pub label: String,
+    pub binary: PathBuf,
+    pub archive: PathBuf,
+}
+
+/// Parses `LABEL=BINARY=ARCHIVE`.
+pub fn side(text: &str) -> Result<Side, String> {
+    let mut parts = text.splitn(3, '=');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(label), Some(binary), Some(archive)) if !label.is_empty() => Ok(Side {
+            label: label.to_owned(),
+            binary: PathBuf::from(binary),
+            archive: PathBuf::from(archive),
+        }),
+        _ => Err("a side is LABEL=BINARY=ARCHIVE".into()),
+    }
+}
+
+/// A side's archive copy and the daemon serving it.
+struct Served {
+    client: daemon::Client,
+    log: PathBuf,
+    daemon: Option<Child>,
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// One call's answer and cost.
+struct Call {
+    /// The reply's value with what differs between any two runs left out.
+    content: Option<Value>,
+    seconds: f64,
+    steps: u64,
+    failure: Option<String>,
+}
+
+impl Served {
+    /// Copies the side's archive under `out` and prepares its environment.
+    fn prepare(side: &Side, out: &Path) -> Result<Self, String> {
+        let run = out.join(&side.label);
+        if run.exists() {
+            return Err(format!("{} already exists", run.display()));
+        }
+        fs::create_dir_all(&run).map_err(|e| format!("{}: {e}", run.display()))?;
+        // An archive's database files are kept without copy-on-write, and a
+        // reflink needs the same of the directory it copies into; where
+        // that cannot be set the copy is a full one.
+        let _ = Command::new("chattr").arg("+C").arg(&run).status();
+        let archive = run.join("archive");
+        let copied = Command::new("cp")
+            .args(["-a", "--reflink=auto"])
+            .arg(&side.archive)
+            .arg(&archive)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !copied.status.success() {
+            return Err(format!(
+                "copying {}: {}",
+                side.archive.display(),
+                String::from_utf8_lossy(&copied.stderr).trim()
+            ));
+        }
+        let home = run.join("home");
+        fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+        let mut environment = daemon::environment(&run, &home)?;
+        environment.push(("POLYLOGUE_LOG_PERFORMANCE".into(), "1".into()));
+        daemon::check_socket_path(&archive)?;
+        Ok(Self {
+            client: daemon::Client {
+                binary: side.binary.clone(),
+                archive,
+                environment,
+            },
+            log: run.join("daemon.log"),
+            daemon: None,
+        })
+    }
+
+    /// Starts the daemon without its sources and waits until it answers
+    /// and has nothing left to do.
+    fn start(&mut self) -> Result<(), String> {
+        let log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log)
+            .map_err(|e| format!("{}: {e}", self.log.display()))?;
+        let child = self
+            .client
+            .command()
+            .args(["daemon", "--no-sources"])
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .map_err(|e| format!("{}: {e}", self.client.binary.display()))?;
+        self.daemon = Some(child);
+        let started = Instant::now();
+        loop {
+            let reply = self.client.request(&["status"]);
+            if reply.answered()
+                && reply
+                    .value
+                    .as_ref()
+                    .is_some_and(|status| status["value"]["caught_up"] == true)
+            {
+                return Ok(());
+            }
+            if started.elapsed().as_secs() > START_SECONDS {
+                return Err(format!(
+                    "the daemon of {} did not settle: {}",
+                    self.client.archive.display(),
+                    reply.error
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut daemon) = self.daemon.take() {
+            let _ = Command::new("kill")
+                .arg("-TERM")
+                .arg(daemon.id().to_string())
+                .status();
+            let _ = daemon.wait();
+        }
+    }
+
+    /// Stops the daemon, drops the archive's files from the file cache and
+    /// starts it again, so the next call reads from the disk.
+    fn restart_cold(&mut self) -> Result<(), String> {
+        self.stop();
+        let mut pending = vec![self.client.archive.clone()];
+        while let Some(directory) = pending.pop() {
+            let Ok(entries) = fs::read_dir(&directory) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    // Reading nothing with `nocache` advises the kernel to
+                    // drop the file's cached pages.
+                    let _ = Command::new("dd")
+                        .arg(format!("if={}", path.display()))
+                        .args(["iflag=nocache", "count=0", "status=none"])
+                        .status();
+                }
+            }
+        }
+        self.start()
+    }
+
+    /// One call without a deadline: a comparison needs the whole answer,
+    /// and the time is judged against the class budget afterwards.
+    fn call(&self, args: &[String]) -> Call {
+        let before = daemon::log_length(&self.log);
+        let mut line: Vec<&str> = args.iter().map(String::as_str).collect();
+        line.extend(["--deadline", "none"]);
+        let reply = self.client.request(&line);
+        let steps = sqlite_steps(&daemon::log_after(&self.log, before));
+        let envelope = reply.value.unwrap_or(Value::Null);
+        let failure =
+            (envelope["outcome"] != "ok" && envelope["outcome"] != "degraded").then(|| {
+                envelope["error"]["message"]
+                    .as_str()
+                    .map_or_else(|| reply.error.clone(), str::to_owned)
+            });
+        Call {
+            content: envelope.get("value").map(content),
+            seconds: reply.seconds,
+            steps,
+            failure,
+        }
+    }
+}
+
+/// The SQLite steps of the reads a stretch of a daemon's log records
+/// (`read OPERATION (REQUEST) answered in 1.2 ms, 345 SQLite steps`).
+fn sqlite_steps(log: &str) -> u64 {
+    log.lines()
+        .filter(|line| line.contains("read ") && line.contains(" ms, "))
+        .filter_map(|line| {
+            line.split_once(" SQLite steps")?
+                .0
+                .rsplit(' ')
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
+        .sum()
+}
+
+/// Keys whose values differ between any two runs of one call: request and
+/// run identities, clocks, cursors (sealed with each index's own key) and
+/// the positions of the stores.
+const VARYING: &[&str] = &[
+    "request_id",
+    "ran_at",
+    "read_position",
+    "resolved",
+    "next",
+    "cursor",
+    "snapshot",
+];
+
+/// A reply's value without what varies from run to run.
+fn content(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| !VARYING.contains(&key.as_str()))
+                .map(|(key, value)| (key.clone(), content(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(content).collect()),
+        other => other.clone(),
+    }
+}
+
+/// What of a status reply describes the archive, not the process serving it.
+fn status_content(status: &Value) -> Value {
+    let mut store = status["store"].clone();
+    if let Some(store) = store.as_object_mut() {
+        for process in ["file_walks", "index_start"] {
+            store.remove(process);
+        }
+    }
+    json!({
+        "caught_up": status["caught_up"],
+        "store": store,
+        "origins": status["origins"],
+        "files": status["files"],
+        "side_files": status["side_files"],
+    })
+}
+
+fn digest(value: &Value) -> String {
+    blake3::hash(value.to_string().as_bytes()).to_hex()[..16].to_owned()
+}
+
+/// Where two values first differ, as a path and both values, shortened.
+fn first_difference(a: &Value, b: &Value, path: &str) -> Option<String> {
+    let short = |value: &Value| {
+        let text = value.to_string();
+        match text.char_indices().nth(160) {
+            Some((end, _)) => format!("{}…", &text[..end]),
+            None => text,
+        }
+    };
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => {
+            for key in x.keys().chain(y.keys().filter(|key| !x.contains_key(*key))) {
+                let (left, right) = (x.get(key), y.get(key));
+                match (left, right) {
+                    (Some(left), Some(right)) => {
+                        if let Some(found) = first_difference(left, right, &format!("{path}/{key}"))
+                        {
+                            return Some(found);
+                        }
+                    }
+                    _ => {
+                        return Some(format!(
+                            "{path}/{key}: {} against {}",
+                            left.map_or("nothing".to_owned(), short),
+                            right.map_or("nothing".to_owned(), short)
+                        ));
+                    }
+                }
+            }
+            None
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            if x.len() != y.len() {
+                return Some(format!("{path}: {} items against {}", x.len(), y.len()));
+            }
+            x.iter().zip(y).enumerate().find_map(|(n, (left, right))| {
+                first_difference(left, right, &format!("{path}/{n}"))
+            })
+        }
+        _ if a == b => None,
+        _ => Some(format!("{path}: {} against {}", short(a), short(b))),
+    }
+}
+
+/// One call both sides are asked, with its latency class.
+struct Probe {
+    name: String,
+    class: &'static str,
+    /// The command line of each side: the same, except where it carries a
+    /// cursor, which only the side that issued it can read.
+    args: [Vec<String>; 2],
+}
+
+fn same(name: &str, class: &'static str, args: &[&str]) -> Probe {
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    Probe {
+        name: name.to_owned(),
+        class,
+        args: [args.clone(), args],
+    }
+}
+
+/// The class budgets of docs/operations.md, in milliseconds at p95.
+fn budget(class: &str) -> Option<f64> {
+    match class {
+        "status" | "read" => Some(100.0),
+        "search" => Some(250.0),
+        "aggregate" => Some(400.0),
+        _ => None,
+    }
+}
+
+/// The calls that need nothing found in the archive first.
+fn fixed_probes() -> Vec<Probe> {
+    let mut probes = vec![
+        same("status", "status", &["status"]),
+        same(
+            "the 50 sessions last active",
+            "read",
+            &["sessions | sort by last_active desc | limit 50"],
+        ),
+        same("sessions of one origin", "read", &["origin:codex"]),
+        same("sessions since a date", "read", &["since:2026-08-01"]),
+        same(
+            "messages in a time range, by model",
+            "aggregate",
+            &["messages where role:assistant since:2026-08-01 | group by model | count"],
+        ),
+        same(
+            "sessions by origin",
+            "aggregate",
+            &["sessions | group by origin | count"],
+        ),
+        same(
+            "messages by role",
+            "aggregate",
+            &["messages | group by role | count"],
+        ),
+        same(
+            "failed tool calls by tool",
+            "aggregate",
+            &["tool_calls where outcome:error | group by tool | count"],
+        ),
+        same(
+            "tool calls by tool",
+            "aggregate",
+            &["tool_calls | group by tool | count"],
+        ),
+        same(
+            "calls whose command holds a word",
+            "search",
+            &["tool_calls where command:git | limit 20"],
+        ),
+        same(
+            "calls whose command holds a phrase, counted",
+            "aggregate",
+            &["tool_calls where command:\"git status\" | count"],
+        ),
+        same(
+            "calls whose path holds a word",
+            "search",
+            &["tool_calls where path:src | limit 20"],
+        ),
+    ];
+    for words in ["error", "rate limit", "\"cargo test\"", "deadline exceeded"] {
+        probes.push(same(&format!("search for {words}"), "search", &[words]));
+    }
+    for measure in ["daily", "outcomes", "facets"] {
+        probes.push(same(
+            &format!("measure {measure}"),
+            "aggregate",
+            &[&format!("sessions since:2026-06-01 | measure {measure}")],
+        ));
+    }
+    probes
+}
+
+/// The rows of a `dev sql` statement, sorted, so two answers compare
+/// whatever order each index returns them in.
+fn sql_rows(served: &Served, statement: &str) -> Result<Vec<String>, String> {
+    let call = served.call(&["dev".into(), "sql".into(), statement.to_owned()]);
+    if let Some(failure) = call.failure {
+        return Err(format!("{statement}: {failure}"));
+    }
+    let mut rows: Vec<String> = call
+        .content
+        .as_ref()
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{statement}: no rows"))?
+        .iter()
+        .map(Value::to_string)
+        .collect();
+    rows.sort();
+    Ok(rows)
+}
+
+fn rows_digest(rows: &[String]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for row in rows {
+        hasher.update(row.as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher.finalize().to_hex()[..16].to_owned()
+}
+
+/// A session read to its end in large pages: each page's content digest,
+/// and the cursor each page was asked with.
+struct Walk {
+    pages: Vec<String>,
+    cursors: Vec<Option<String>>,
+    lines: u64,
+}
+
+fn walk(served: &Served, session: &str) -> Result<Walk, String> {
+    let mut walk = Walk {
+        pages: Vec::new(),
+        cursors: Vec::new(),
+        lines: 0,
+    };
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut args = vec![
+            format!("session:{session}"),
+            "read".to_owned(),
+            "--budget".to_owned(),
+            WALK_BUDGET.to_owned(),
+        ];
+        if let Some(cursor) = &cursor {
+            args.extend(["--cursor".to_owned(), cursor.clone()]);
+        }
+        let mut line: Vec<&str> = args.iter().map(String::as_str).collect();
+        line.extend(["--deadline", "none"]);
+        let reply = served.client.request(&line);
+        let envelope = reply
+            .value
+            .ok_or_else(|| format!("reading {session}: {}", reply.error))?;
+        let page = envelope
+            .pointer("/value/reply/steps/0/outcome/reply/reply/document")
+            .ok_or_else(|| format!("reading {session} returned no page: {envelope}"))?;
+        walk.lines += page["footer"]["shown"].as_u64().unwrap_or(0);
+        walk.pages.push(digest(&content(page)));
+        walk.cursors.push(cursor.clone());
+        cursor = match &page["footer"]["next"] {
+            Value::Null => None,
+            next => Some(
+                next.pointer("/arguments/steps/0/cursor")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("a page of {session} continues without a cursor"))?
+                    .to_owned(),
+            ),
+        };
+        if cursor.is_none() {
+            return Ok(walk);
+        }
+    }
+}
+
+fn page_probe(name: String, session: &str, cursors: [&Option<String>; 2]) -> Probe {
+    let args = cursors.map(|cursor| {
+        let mut args = vec![
+            format!("session:{session}"),
+            "read".to_owned(),
+            "--budget".to_owned(),
+            PAGE_BUDGET.to_owned(),
+        ];
+        if let Some(cursor) = cursor {
+            args.extend(["--cursor".to_owned(), cursor.clone()]);
+        }
+        args
+    });
+    Probe {
+        name,
+        class: "read",
+        args,
+    }
+}
+
+fn median(mut values: Vec<f64>) -> f64 {
+    values.sort_by(f64::total_cmp);
+    values[values.len() / 2]
+}
+
+pub(super) fn run(
+    sides: &[Side],
+    out: &Path,
+    sessions: usize,
+    every_session: bool,
+) -> Result<(), String> {
+    let [a, b] = sides else {
+        return Err(
+            "give --side twice: the build compared against, then the build compared".into(),
+        );
+    };
+    fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let out = std::path::absolute(out).map_err(|e| e.to_string())?;
+    let mut served = [Served::prepare(a, &out)?, Served::prepare(b, &out)?];
+    for side in &mut served {
+        side.start()?;
+    }
+    let labels = [a.label.as_str(), b.label.as_str()];
+    let mut differences: Vec<Value> = Vec::new();
+    let mut compared = 0_u64;
+    let mut differs = |what: String, difference: Option<String>| {
+        compared += 1;
+        if let Some(difference) = difference {
+            eprintln!("differs: {what}: {difference}");
+            differences.push(json!({"what": what, "difference": difference}));
+        }
+    };
+
+    // The sessions read whole: the largest and those in the middle by size.
+    let listed = |served: &Served, query: String| -> Result<Vec<String>, String> {
+        let call = served.call(std::slice::from_ref(&query));
+        Ok(call
+            .content
+            .as_ref()
+            .and_then(|value| value.pointer("/reply/rows"))
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("{query}: {}", call.failure.unwrap_or_default()))?
+            .iter()
+            .filter_map(|row| row["id"].as_str().map(str::to_owned))
+            .collect())
+    };
+    let total = served[0]
+        .call(&["sessions | count".into()])
+        .content
+        .as_ref()
+        .and_then(|value| value.pointer("/reply/rows/0/count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let mut chosen = listed(
+        &served[0],
+        format!("sessions | sort by messages desc | limit {sessions}"),
+    )?;
+    chosen.extend(listed(
+        &served[0],
+        format!(
+            "sessions | sort by messages desc | limit {sessions} offset {}",
+            total / 2
+        ),
+    )?);
+
+    // Whole sessions, page by page, and their rows in the stable views.
+    let mut probes = fixed_probes();
+    for session in &chosen {
+        let walks = [walk(&served[0], session)?, walk(&served[1], session)?];
+        differs(
+            format!("{session} read in full"),
+            (walks[0].pages != walks[1].pages).then(|| {
+                format!(
+                    "{} pages and {} lines against {} and {}; first differing page {}",
+                    walks[0].pages.len(),
+                    walks[0].lines,
+                    walks[1].pages.len(),
+                    walks[1].lines,
+                    walks[0]
+                        .pages
+                        .iter()
+                        .zip(&walks[1].pages)
+                        .position(|(x, y)| x != y)
+                        .map_or("none in common".to_owned(), |n| n.to_string())
+                )
+            }),
+        );
+        let lines = walks[0].lines;
+        let at = |n: usize| [&walks[0].cursors[n], &walks[1].cursors[n]];
+        let pages = walks[0].pages.len().min(walks[1].pages.len());
+        probes.push(page_probe(
+            format!("first page of a session of {lines} lines"),
+            session,
+            at(0),
+        ));
+        probes.push(page_probe(
+            format!("a page from the middle of a session of {lines} lines"),
+            session,
+            at(pages / 2),
+        ));
+        probes.push(page_probe(
+            format!("a page near the end of a session of {lines} lines"),
+            session,
+            at(pages - 1),
+        ));
+    }
+    let views = |served: &Served, statement: &str| sql_rows(served, statement);
+    let sessions_view = [
+        views(&served[0], "SELECT * FROM v1_sessions")?,
+        views(&served[1], "SELECT * FROM v1_sessions")?,
+    ];
+    let whole =
+        |differs: &mut dyn FnMut(String, Option<String>), what: String, rows: &[Vec<String>; 2]| {
+            differs(
+                what,
+                (rows[0] != rows[1]).then(|| {
+                    let at = rows[0]
+                        .iter()
+                        .zip(&rows[1])
+                        .position(|(x, y)| x != y)
+                        .unwrap_or(rows[0].len().min(rows[1].len()));
+                    let row = |rows: &Vec<String>| {
+                        rows.get(at).map_or("nothing".to_owned(), |row| {
+                            row.chars().take(300).collect::<String>()
+                        })
+                    };
+                    format!(
+                        "{} rows against {}; first differing row: {} against {}",
+                        rows[0].len(),
+                        rows[1].len(),
+                        row(&rows[0]),
+                        row(&rows[1])
+                    )
+                }),
+            );
+        };
+    whole(&mut differs, "v1_sessions".into(), &sessions_view);
+    let links = [
+        views(&served[0], "SELECT * FROM v1_links")?,
+        views(&served[1], "SELECT * FROM v1_links")?,
+    ];
+    whole(&mut differs, "v1_links".into(), &links);
+    let every: Vec<String> = if every_session {
+        sessions_view[0]
+            .iter()
+            .filter_map(|row| serde_json::from_str::<Value>(row).ok())
+            .filter_map(|row| row["id"].as_str().map(str::to_owned))
+            .collect()
+    } else {
+        chosen.clone()
+    };
+    let mut rows_compared = [0_u64; 2];
+    for session in &every {
+        let quoted = session.replace('\'', "''");
+        for (view, column) in [("v1_messages", "session"), ("v1_tool_calls", "session")] {
+            let statement = format!("SELECT * FROM {view} WHERE {column} = '{quoted}'");
+            let rows = [
+                views(&served[0], &statement)?,
+                views(&served[1], &statement)?,
+            ];
+            rows_compared[0] += rows[0].len() as u64;
+            rows_compared[1] += rows[1].len() as u64;
+            let digests = [rows_digest(&rows[0]), rows_digest(&rows[1])];
+            if digests[0] == digests[1] {
+                differs(format!("{view} of {session}"), None);
+            } else {
+                whole(&mut differs, format!("{view} of {session}"), &rows);
+            }
+        }
+    }
+
+    // Every call: its content compared, then timed cold and warm.
+    let mut timings = Vec::new();
+    for probe in &probes {
+        let mut cold = Vec::new();
+        let mut warm = Vec::new();
+        let mut contents = Vec::new();
+        for (side, args) in served.iter_mut().zip(&probe.args) {
+            side.restart_cold()?;
+            let first = side.call(args);
+            let mut later = Vec::new();
+            for _ in 0..WARM_RUNS {
+                later.push(side.call(args));
+            }
+            let content = match (&first.failure, probe.class) {
+                (Some(failure), _) => json!({"failure": failure}),
+                (None, "status") => first.content.as_ref().map_or(Value::Null, status_content),
+                (None, _) => first.content.clone().unwrap_or(Value::Null),
+            };
+            contents.push(content);
+            cold.push((first.seconds * 1000.0, first.steps));
+            warm.push((
+                median(later.iter().map(|call| call.seconds * 1000.0).collect()),
+                later.iter().map(|call| call.steps).min().unwrap_or(0),
+            ));
+        }
+        let difference = first_difference(&contents[0], &contents[1], "");
+        let equal = difference.is_none();
+        differs(probe.name.clone(), difference);
+        timings.push(json!({
+            "call": probe.name,
+            "class": probe.class,
+            "budget_ms": budget(probe.class),
+            "equal": equal,
+            "sides": labels.iter().enumerate().map(|(n, label)| json!({
+                "side": label,
+                "cold_ms": cold[n].0, "cold_sqlite_steps": cold[n].1,
+                "warm_ms": warm[n].0, "warm_sqlite_steps": warm[n].1,
+            })).collect::<Vec<_>>(),
+        }));
+    }
+    for side in &mut served {
+        side.stop();
+    }
+
+    println!(
+        "{:<58} {:>9} | {:>24} | {:>24} | same",
+        "call (cold / warm ms; warm SQLite steps)", "budget", labels[0], labels[1]
+    );
+    for timing in &timings {
+        let side = |n: usize| {
+            let side = &timing["sides"][n];
+            format!(
+                "{:>7.1} /{:>7.1};{:>8}",
+                side["cold_ms"].as_f64().unwrap_or(0.0),
+                side["warm_ms"].as_f64().unwrap_or(0.0),
+                side["warm_sqlite_steps"].as_u64().unwrap_or(0)
+            )
+        };
+        println!(
+            "{:<58} {:>9} | {} | {} | {}",
+            timing["call"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .take(58)
+                .collect::<String>(),
+            timing["budget_ms"]
+                .as_f64()
+                .map_or("-".to_owned(), |ms| format!("{ms:.0} ms")),
+            side(0),
+            side(1),
+            if timing["equal"] == true { "yes" } else { "NO" }
+        );
+    }
+    let different = differences.len();
+    println!(
+        "{compared} comparisons, {different} different; {} sessions' rows in the stable views ({} and {} rows)",
+        every.len(),
+        rows_compared[0],
+        rows_compared[1]
+    );
+    let report = json!({
+        "schema": "polylogue-bench-readers/1",
+        "sides": sides.iter().map(|side| json!({
+            "label": side.label, "binary": side.binary, "archive": side.archive,
+        })).collect::<Vec<_>>(),
+        "sessions_read_whole": chosen,
+        "comparisons": compared,
+        "differences": differences,
+        "calls": timings,
+    });
+    let path = out.join("readers.json");
+    fs::write(
+        &path,
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("{}: {e}", path.display()))?;
+    println!("report: {}", path.display());
+    if different == 0 {
+        Ok(())
+    } else {
+        Err(format!("{different} reader answers differ"))
+    }
+}

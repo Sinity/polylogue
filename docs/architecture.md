@@ -501,14 +501,20 @@ computed from committed rows, so they follow a batch by one commit.
 holds: a live capture, a write a caller waits on, a flush, a read that waits
 for the index to follow the archive or for a session's summary, a stop. As
 soon as the writer has taken everything that was waiting, when a sender
-waits for the commit before sending more: an input's next part is parsed
-from the state its previous part committed, and an export hands over a
-delivery after the one before it committed. Otherwise, during catch-up,
-when the parse pool has nothing more in flight, when no group has come for
-250 ms, or when the batch covers 200,000 rows, 512 MB of input or 20
-seconds. A live change arriving while a catch-up batch is open is written
-into it and commits it, so it is readable as fast as with no catch-up
-running.
+waits for the commit before sending more (an export hands over a delivery
+after the one before it committed, a database capture its next batch), or
+when a group brought no rows and is answered once the index has followed the
+archive commit that stored it. Otherwise, during catch-up, when the parse
+pool has nothing more in flight, when no group has come for 250 ms, or when
+the batch covers 200,000 rows, 512 MB of input or 20 seconds. A live change
+arriving while a catch-up batch is open is written into it and commits it,
+so it is readable as fast as with no catch-up running.
+
+**What catch-up is told.** A group of catch-up rows is answered once its
+rows are in the open batch, not at the commit: the parse pool goes on to an
+input's next range at once, with the parser state and the chain's names it
+carries in memory from the range before, and reads the index again only
+after a flush, which commits the batch.
 
 **The log.** A page that many groups of a batch write goes to the index's
 write-ahead log once, when the batch commits. After a commit that leaves the
@@ -530,7 +536,8 @@ archive between two batches.
 
 **After a crash or a failed commit.** A crash leaves the index at its last
 committed batch; a batch that fails to commit is rolled back whole, its
-waiting callers are told, and nothing it wrote is remembered. Either way the
+waiting callers are told, the next flush reports it, and nothing it wrote
+is remembered. Either way the
 inputs it covered are still pending by their chains' parse positions, which
 committed with the rows they describe, and catch-up reads them again from
 their stored bytes; what earlier batches committed is not read again.

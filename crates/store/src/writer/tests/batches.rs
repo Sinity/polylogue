@@ -88,7 +88,6 @@ fn a_live_group_commits_the_catch_up_batch_it_arrives_in() {
         BTreeMap::new(),
         "a reader sees nothing of the open batch"
     );
-    assert!(first.try_recv().is_err(), "and its sender is not answered");
     // A live group arrives behind them while catch-up groups keep coming,
     // which would hold the batch open for more. Its answer means its rows
     // are readable, and it brings the catch-up groups written before it
@@ -123,7 +122,7 @@ fn a_live_group_commits_the_catch_up_batch_it_arrives_in() {
         );
     }
     for answer in [first, second] {
-        for result in answer.try_recv().expect("answered with the same commit") {
+        for result in answer.try_recv().expect("answered by then") {
             result.unwrap();
         }
     }
@@ -152,10 +151,9 @@ fn a_batch_that_does_not_commit_leaves_the_index_at_the_commit_before_it() {
         .unwrap();
     let report = w.writer.flush_rows().unwrap();
     fault::clear();
-    assert!(
-        answer.recv().unwrap().iter().all(Result::is_err),
-        "the senders are told"
-    );
+    // The group was answered when its rows were written; the flush, which
+    // waits for the commit, reports that it did not happen.
+    drop(answer);
     assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
     assert_eq!(
         (read(&w), positions(&w)),

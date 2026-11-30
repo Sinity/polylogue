@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 pub struct WriterRecord {
     /// Index transactions the writer committed.
     pub transactions: u64,
+    /// Those of them that were batches holding parsed rows.
+    pub batches: u64,
     /// Groups of parsed rows written, each a unit inside a transaction.
     pub units: u64,
     /// Messages the transactions stated.
@@ -78,6 +80,7 @@ pub struct WriterRecord {
 
 static RECORD: Mutex<WriterRecord> = Mutex::new(WriterRecord {
     transactions: 0,
+    batches: 0,
     units: 0,
     messages: 0,
     composed_messages: 0,
@@ -116,7 +119,7 @@ impl WriterRecord {
     pub fn line(&self) -> String {
         let per = |n: u64| n as f64 / self.messages.max(1) as f64;
         format!(
-            "{} transactions, {} groups of parsed rows, {} messages ({} inserted as planned, {} composed on the writer; \
+            "{} transactions, {} batches, {} groups of parsed rows, {} messages ({} inserted as planned, {} composed on the writer; \
              {} events inserted as planned; {} plans taken, {} made again on the writer), {} rows, \
              {} statements ({:.1} per message, {:.1} writing parse rows), \
              {} VM steps ({:.0} per message, {:.0} writing parse rows), \
@@ -125,6 +128,7 @@ impl WriterRecord {
              on the summary thread {}; {} folds read {} session rows; \
              {} checkpoints copied {} pages in {:.3} s",
             self.transactions,
+            self.batches,
             self.units,
             self.messages,
             self.planned_messages,
@@ -225,10 +229,11 @@ impl TransactionMeter {
 /// An index transaction of the writer committed after `commit` of commit
 /// time: the pages it wrote to the log since the commit before it, whatever
 /// wrote them (parsed rows, summaries, search settles), are counted here.
-pub(super) fn committed(conn: &Connection, commit: Duration) {
+pub(super) fn committed(conn: &Connection, commit: Duration, batch: bool) {
     let pages = cache_writes(conn, true).unwrap_or(0);
     let mut record = RECORD.locked();
     record.transactions += 1;
+    record.batches += u64::from(batch);
     record.pages_written += pages;
     record.commit += commit;
 }

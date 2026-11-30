@@ -59,6 +59,8 @@ pub struct Job {
     /// The input's stored length once this job is written.
     pub length: u64,
     pub parser_state: Option<Json>,
+    /// The names of the input's earlier ranges of this pass.
+    pub(crate) names: Option<crate::chain_names::CarriedNames>,
     pub parser_chain: Option<i64>,
     /// The bytes are stored and not parsed: parsing waits ([`Plan`]'s
     /// `storing_only`).
@@ -108,6 +110,8 @@ pub struct JobResult {
     /// input starts here.
     pub parsed_upto: u64,
     pub parser_state: Option<Json>,
+    /// The names of the input's ranges through this one, for its next range.
+    pub(crate) names: Option<crate::chain_names::CarriedNames>,
     pub(crate) frozen_file: Option<read::FrozenFile>,
     pub(crate) extra_source_read: u64,
     pub(crate) capture: FileCaptureWork,
@@ -1184,6 +1188,7 @@ pub(crate) fn run(
         end: job.end,
         parsed_upto: job.start,
         parser_state: job.parser_state.take(),
+        names: None,
         frozen_file: None,
         extra_source_read: 0,
         capture: FileCaptureWork::default(),
@@ -1303,10 +1308,11 @@ pub(crate) fn run(
         });
     out.cancelled = stop.is_cancelled();
     let parsed = job.origin.support == polylogue_sources::Support::Parsed;
-    let mut own_names;
+    let mut own_names = job.names.take().map(|carried| carried.0);
     let names = match names {
         Some(names) => Some(names),
         None if out.cancelled || job.store_only || !parsed => None,
+        None if own_names.is_some() => own_names.as_mut(),
         None => match crate::chain_names::open(
             archive,
             &job.input.id,
@@ -1532,6 +1538,10 @@ pub(crate) fn run(
         if new_blob.is_none() && extra.is_empty() {
             return (None, out);
         }
+    }
+    // The input's next range of this pass settles its names against these.
+    if out.error.is_none() && !out.restart && !job.store_only {
+        out.names = own_names.map(crate::chain_names::CarriedNames);
     }
     let batch = Batch {
         input: job.input,

@@ -497,27 +497,51 @@ pub(crate) fn restart_full_log(
     Ok(busy? == 0)
 }
 
-/// Copies the write-ahead log of `conn`'s database `schema` (at `path`)
-/// into the database and makes the next write start the log from its
-/// beginning, once the log file holds `at_least` bytes; returns the frames
-/// copied. The connection that writes the database calls it between two of
-/// its transactions: nothing is being written then, so each page in the log
-/// is copied once, and a page many commits wrote is copied once for all of
-/// them. Readers still on an earlier state of the log are waited for at
+thread_local! {
+    /// The frames in the main write-ahead log of the database this thread
+    /// writes, after its last commit ([`count_log_frames`]).
+    static LOG_FRAMES: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// Makes `conn`'s commits report the frames in its main log to the thread
+/// that commits. A log file keeps its size once it has grown and is written
+/// again from its start after it was copied whole, so its size does not say
+/// how much it holds. Each thread that writes a database writes one, so one
+/// count per thread is enough. Call it after setting `wal_autocheckpoint`,
+/// which replaces the hook.
+pub(crate) fn count_log_frames(conn: &Connection) {
+    conn.wal_hook(Some(
+        |wal: &rusqlite::hooks::Wal, frames: std::ffi::c_int| {
+            if wal.name() == c"main" {
+                LOG_FRAMES.with(|held| held.set(i64::from(frames)));
+            }
+            Ok(())
+        },
+    ));
+}
+
+/// The bytes the log of the database this thread writes held after its
+/// last commit, at `page` bytes a page.
+pub(crate) fn log_bytes(page: u64) -> u64 {
+    u64::try_from(LOG_FRAMES.with(std::cell::Cell::get))
+        .unwrap_or(0)
+        .saturating_mul(page)
+}
+
+/// Copies the write-ahead log of `conn`'s database `schema` into the
+/// database and makes the next write start the log from its beginning;
+/// returns the frames copied. The connection that writes the database calls
+/// it between two of its transactions, once the log holds
+/// [`LOG_RESTART_BYTES`]: nothing is being written then, so each page in the
+/// log is copied once, and a page many commits wrote is copied once for all
+/// of them. Readers still on an earlier state of the log are waited for at
 /// most `wait`; with one still there the log is copied as far as it can be
 /// and started over after a later commit.
 pub(crate) fn restart_log(
     conn: &Connection,
     schema: &str,
-    path: &Path,
-    at_least: u64,
     wait: std::time::Duration,
-) -> Result<Option<i64>> {
-    let mut log = path.as_os_str().to_owned();
-    log.push("-wal");
-    if std::fs::metadata(&log).map_or(0, |log| log.len()) < at_least {
-        return Ok(None);
-    }
+) -> Result<i64> {
     let _doing = crate::activity::doing("copying a SQLite log into its database");
     conn.busy_timeout(wait)?;
     let copied = conn.query_row(
@@ -526,7 +550,7 @@ pub(crate) fn restart_log(
         |row| row.get::<_, i64>(2),
     );
     conn.busy_timeout(BUSY_TIMEOUT)?;
-    Ok(Some(copied?))
+    Ok(copied?)
 }
 
 /// The log size at which a writer of an index file copies its log into the

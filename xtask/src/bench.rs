@@ -15,6 +15,7 @@ mod cold;
 mod compare;
 mod daemon;
 mod inventory;
+mod readers;
 mod reads;
 mod results;
 mod sample;
@@ -252,6 +253,29 @@ pub enum BenchCommand {
         #[command(subcommand)]
         workload: Workload,
     },
+    /// What readers get from two builds over the same inputs, and what it
+    /// costs them: every reader surface of each build's own archive
+    /// compared, and each call timed cold and warm against its latency
+    /// class, with the SQLite steps the daemon spent on it.
+    Readers {
+        /// A build and the archive it converged from the sample, as
+        /// `LABEL=BINARY=ARCHIVE`: first the build compared against, then
+        /// the build compared.
+        #[arg(long = "side", value_parser = readers::side)]
+        sides: Vec<readers::Side>,
+        /// Where the archive copies, daemon logs and the report go; on the
+        /// archives' filesystem, so the copies share their blocks.
+        #[arg(long)]
+        out: PathBuf,
+        /// Sessions read whole, taken from the largest and from the middle
+        /// by size.
+        #[arg(long, default_value_t = 3)]
+        sessions: usize,
+        /// Compare every session's rows in the stable views, not only the
+        /// chosen sessions'.
+        #[arg(long)]
+        every_session: bool,
+    },
     /// Cold and warm times of the last pages of an archive's largest
     /// sessions and of any named ones, through the daemon and CLI.
     Tails {
@@ -474,6 +498,12 @@ pub fn execute(options: Bench) -> ExitCode {
                 .run(None, Some(wrapper), None)
                 .and_then(|p| report(&p))
         }
+        BenchCommand::Readers {
+            sides,
+            out,
+            sessions,
+            every_session,
+        } => readers::run(&sides, &out, sessions, every_session),
         BenchCommand::Tails {
             archive,
             largest,

@@ -267,7 +267,9 @@ pub enum Waits {
     /// commits (an export's deliveries, a database capture's batches): the
     /// batch commits once the writer has taken everything that was waiting.
     Sender,
-    /// Nobody (catch-up): they commit with the batch.
+    /// Nobody (catch-up): they commit with the batch, and the group is
+    /// answered once its rows are written into it. A flush waits for the
+    /// commit and reports a batch that did not commit.
     Nobody,
 }
 

@@ -278,9 +278,10 @@ pub(crate) const WRITER_THREAD: &str = "polylogue-writer";
 fn open_index_writer(archive: &Archive) -> Result<Connection> {
     let cache_mib = archive.memory_budget().writer_cache_mib();
     let index = open_runtime_writer(&archive.paths.index_db(), cache_mib)?;
-    // The writer copies the log itself, between two batches
-    // ([`IndexWriterThread::restart_index_log`]).
+    // The log is copied between two batches
+    // ([`IndexWriterThread::copy_index_log`]).
     index.pragma_update(None, "wal_autocheckpoint", 0)?;
+    crate::archive::count_log_frames(&index);
     attach_archive(&index, archive)?;
     Ok(index)
 }
@@ -315,6 +316,7 @@ impl Writer {
     /// `bytes` as its byte store.
     pub fn start_with(archive: &Archive, bytes: Arc<dyn crate::bytes::Bytes>) -> Result<Self> {
         let mut index = open_index_writer(archive)?;
+        let page_bytes: u64 = index.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
         // A summary whose rules changed in this build marks every session
         // before the worker's first pass.
         crate::summary::mark_moved_versions(&mut index)?;
@@ -361,6 +363,7 @@ impl Writer {
             batch: None,
             settles_open: Arc::clone(&queue.settles_open),
             log_copier: log_copy::LogCopier::start(installed.clone(), queue.clone())?,
+            page_bytes,
             copying: None,
             lost: (0, None),
             follow,
@@ -705,6 +708,8 @@ struct IndexWriterThread {
     settles_open: Arc<std::sync::atomic::AtomicBool>,
     /// Copies the index log into the index between batches.
     log_copier: log_copy::LogCopier,
+    /// The index's page size.
+    page_bytes: u64,
     /// When the copy in progress was asked for. Until it ends, work nobody
     /// waits for is held back, so the log is not written while it is copied.
     copying: Option<std::time::Instant>,
@@ -756,10 +761,9 @@ struct OpenBatch {
     held: bool,
     waited_for: bool,
     /// A group in it has a sender that waits for this commit before its
-    /// next group ([`capture::Waits::Sender`]), or stops before the end of
-    /// its input, whose next part is parsed from the state this commit
-    /// stores: the batch commits once the writer has taken everything that
-    /// was waiting.
+    /// next group ([`capture::Waits::Sender`]), or brought no rows and is
+    /// answered once the archive is followed after this commit: the batch
+    /// commits once the writer has taken everything that was waiting.
     continues: bool,
     after: AfterCommit,
     owed: Vec<Owed>,
@@ -830,7 +834,7 @@ impl IndexWriterThread {
         });
         match committed {
             Ok(()) => {
-                record::committed(&self.index, started.elapsed());
+                record::committed(&self.index, started.elapsed(), batch.rows > 0);
                 // The archive is followed between batches, in a transaction
                 // of its own: inside a batch nothing reads the attached
                 // archive files, whose state the batch would then keep for
@@ -891,7 +895,7 @@ impl IndexWriterThread {
         match &mut self.batch {
             Some(batch) => batch.after.merge(after),
             None => {
-                record::committed(&self.index, std::time::Duration::ZERO);
+                record::committed(&self.index, std::time::Duration::ZERO, false);
                 self.committed(after);
             }
         }
@@ -932,9 +936,7 @@ impl IndexWriterThread {
         if self.stop.is_cancelled() || self.copying.is_some() {
             return;
         }
-        let mut log = self.location.paths.index_db().into_os_string();
-        log.push("-wal");
-        if std::fs::metadata(&log).map_or(0, |log| log.len()) >= crate::archive::LOG_RESTART_BYTES
+        if crate::archive::log_bytes(self.page_bytes) >= crate::archive::LOG_RESTART_BYTES
             && self.log_copier.copy()
         {
             self.copying = Some(std::time::Instant::now());
@@ -1695,11 +1697,8 @@ impl IndexWriterThread {
             // A part that stops before the end of its input's stored
             // bytes: the input's next part is parsed from the state this
             // one commits.
-            let continues = parsed.sender_waits
-                || batches.is_empty()
-                || batches
-                    .iter()
-                    .any(|b| b.parse.iter().any(|part| !part.at_end));
+            let brought_rows = !batches.is_empty();
+            let continues = parsed.sender_waits || !brought_rows;
             let (rows, bytes) = batches.iter().fold((0, 0), |(rows, bytes), b| {
                 (rows + weight(b), bytes + input_bytes(b))
             });
@@ -1732,6 +1731,14 @@ impl IndexWriterThread {
                             reply.send(capture::stored_answer(stored, &positions, answer, atomic));
                     });
                     match &mut self.batch {
+                        // Rows nobody waits for are answered once they are
+                        // in the open batch: the parse pool goes on to the
+                        // input's next part from the state it holds in
+                        // memory, and reads the index only after a flush,
+                        // which commits the batch. Should the batch not
+                        // commit, the flush reports it and the inputs stay
+                        // pending by their stored parse positions.
+                        Some(_) if held && !continues => owed(None),
                         Some(open) => open.owed.push(owed),
                         // The batch was lost with this group's own failure.
                         None => owed(None),

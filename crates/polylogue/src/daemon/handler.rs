@@ -690,7 +690,7 @@ fn respond<O: Operation>(
     answer.envelope.mark_lower_bounds(degraded);
     if let Some(started) = started
         && answer.value().is_some()
-        && let Some(message) = super::execution::slow_read(
+        && let Some(message) = super::execution::read_record(
             started.elapsed(),
             row.name,
             &request.request_id,

@@ -10,6 +10,18 @@ pub(crate) struct CommittedChainRows(Option<ChainRows>);
 
 pub(crate) type Names = ChainNames<CommittedChainRows>;
 
+/// The names of an input's ranges read so far in a pass, handed from each
+/// range to the next. The next range settles its names against them, so it
+/// does not need the range before it committed in the index: the index
+/// writer commits ranges in batches.
+pub(crate) struct CarriedNames(pub(crate) Names);
+
+impl std::fmt::Debug for CarriedNames {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CarriedNames")
+    }
+}
+
 /// The names for a run over `chain` of `input` that starts at `start`.
 /// `None` when the run starts past the first byte but the chain's committed
 /// reading does not stand there: it must be read from its start.
