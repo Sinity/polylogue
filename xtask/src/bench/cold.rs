@@ -493,6 +493,7 @@ pub struct Run {
     pub archive: PathBuf,
     pub log: PathBuf,
     pub client: Client,
+    pub(super) _runtime: tempfile::TempDir,
     pub limits: Limits,
     pub wrapper: Wrapper,
     pub segments: usize,
@@ -570,8 +571,8 @@ impl Run {
             reflink(&sample.dir.join(rel), &destination)?;
         }
         let archive = dir.join("archive");
-        daemon::check_socket_path(&archive)?;
-        let environment = daemon::environment(&dir, &home)?;
+        let mut environment = daemon::environment(&dir, &home)?;
+        let runtime = daemon::short_runtime(&mut environment)?;
         Ok(Run {
             log: dir.join("daemon.log"),
             client: Client {
@@ -579,6 +580,7 @@ impl Run {
                 archive: archive.clone(),
                 environment,
             },
+            _runtime: runtime,
             id,
             dir,
             out,
@@ -916,11 +918,55 @@ fn store_number(status: &Value, field: &str) -> Option<u64> {
     status["store"][field].as_u64()
 }
 
+fn stored_work(status: &Value) -> Option<(u64, u64)> {
+    Some((
+        store_number(status, "stored_bytes")?,
+        store_number(status, "messages")?,
+    ))
+}
+
+fn covers(observed: (u64, u64), previous: (u64, u64)) -> bool {
+    observed.0 >= previous.0 && observed.1 >= previous.1
+}
+
+pub fn first_answer_kept_work(before: &Value, after: &Value) -> Option<bool> {
+    Some(covers(stored_work(after)?, stored_work(before)?))
+}
+
 struct Regain {
     index: usize,
-    stored_bytes: u64,
-    messages: u64,
+    previous: Option<(u64, u64)>,
     launched: f64,
+}
+
+impl Regain {
+    fn observe(&self, receipt: &mut Value, status: &Value, seconds: f64, unit: &Unit) -> bool {
+        let Some(work) = stored_work(status) else {
+            return false;
+        };
+        let elapsed = seconds - self.launched;
+        if receipt["first_measured_after_restart"].is_null() {
+            receipt["first_measured_after_restart"] = json!({
+                "seconds_after_restart": elapsed,
+                "stored_bytes": work.0,
+                "messages": work.1,
+                "sessions": store_number(status, "sessions"),
+            });
+        }
+        let Some(previous) = self.previous else {
+            return true;
+        };
+        if !covers(work, previous) {
+            return false;
+        }
+        let spent = unit.accounting();
+        receipt["back_where_it_was_seconds"] = json!(elapsed);
+        receipt["spent_getting_back"] = json!({
+            "cpu_seconds": spent.cpu_seconds, "read_bytes": spent.read_bytes,
+            "written_bytes": spent.written_bytes,
+        });
+        true
+    }
 }
 
 pub fn run(
@@ -1025,15 +1071,8 @@ pub fn run(
         let status = observation.status.clone().unwrap_or(Value::Null);
         observations.push(observation);
         if let Some(back) = &regain
-            && store_number(&status, "stored_bytes").is_some_and(|b| b >= back.stored_bytes)
-            && store_number(&status, "messages").is_some_and(|m| m >= back.messages)
+            && back.observe(&mut restarts[back.index], &status, seconds, &unit)
         {
-            let spent = unit.accounting();
-            restarts[back.index]["back_where_it_was_seconds"] = json!(seconds - back.launched);
-            restarts[back.index]["spent_getting_back"] = json!({
-                "cpu_seconds": spent.cpu_seconds, "read_bytes": spent.read_bytes,
-                "written_bytes": spent.written_bytes,
-            });
             regain = None;
         }
         if let Some(at) = pending.pop_front_if(|at| at.reached(seconds, &status, sample.bytes)) {
@@ -1045,26 +1084,25 @@ pub fn run(
             unit = run.launch(&[])?;
             let (after, ready) = run.wait_ready(&unit, started, Duration::from_secs(600))?;
             pid = pid_of(&after);
-            let before_bytes = store_number(&status, "stored_bytes").unwrap_or(0);
-            let before_messages = store_number(&status, "messages").unwrap_or(0);
-            let kept = store_number(&after, "stored_bytes").is_some_and(|b| b >= before_bytes)
-                && store_number(&after, "messages").is_some_and(|m| m >= before_messages);
-            restarts.push(json!({
+            let mut restart = json!({
                 "at": at.to_string(), "killed_seconds": seconds,
-                "before": {"stored_bytes": before_bytes, "messages": before_messages,
+                "before": {"stored_bytes": store_number(&status, "stored_bytes"),
+                           "messages": store_number(&status, "messages"),
                            "sessions": store_number(&status, "sessions")},
                 "after_restart": {"stored_bytes": store_number(&after, "stored_bytes"),
                                   "messages": store_number(&after, "messages"),
                                   "sessions": store_number(&after, "sessions")},
                 "answered_seconds_after_restart": ready - launched,
-                "committed_work_kept": kept,
-            }));
-            regain = Some(Regain {
-                index: restarts.len() - 1,
-                stored_bytes: before_bytes,
-                messages: before_messages,
-                launched,
+                "committed_work_kept": first_answer_kept_work(&status, &after),
+                "first_measured_after_restart": null,
             });
+            let recovery = Regain {
+                index: restarts.len(),
+                previous: stored_work(&status),
+                launched,
+            };
+            regain = (!recovery.observe(&mut restart, &after, ready, &unit)).then_some(recovery);
+            restarts.push(restart);
             continue;
         }
         let imported = imports_done.lock().expect("import end").is_some();

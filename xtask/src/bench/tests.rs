@@ -885,6 +885,17 @@ fn stop_points_parse_and_read_status() {
 }
 
 #[test]
+fn restart_liveness_without_store_counts_does_not_report_lost_work() {
+    let before = json!({"pid": 1, "store": {"stored_bytes": 500, "messages":25}});
+    let starting = json!({"pid": 2, "store": null});
+    assert_eq!(cold::first_answer_kept_work(&before, &starting), None);
+    assert_eq!(cold::first_answer_kept_work(&starting, &before), None);
+    let behind = json!({"pid": 2, "store": {"stored_bytes": 500, "messages":24}});
+    assert_eq!(cold::first_answer_kept_work(&before, &behind), Some(false));
+    assert_eq!(cold::first_answer_kept_work(&before, &before), Some(true));
+}
+
+#[test]
 fn grouped_counts_name_their_origin_and_count() {
     let reply = json!({"value": {"reply": {"rows": [{"origin": "codex", "count": 4}, {"origin": "chatgpt", "sessions": 2}]}}});
     assert_eq!(
@@ -946,6 +957,25 @@ fn accounting_adds_costs_and_keeps_the_highest_peak() {
 fn a_long_socket_path_is_refused_before_the_daemon_starts() {
     assert!(daemon::check_socket_path(Path::new("/r/archive")).is_ok());
     assert!(daemon::check_socket_path(&Path::new("/r").join("x".repeat(100))).is_err());
+}
+
+#[test]
+fn nested_reports_get_a_short_private_socket_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let run = temp.path().join("deep".repeat(30));
+    let mut environment = daemon::environment(&run, &run.join("home")).unwrap();
+    let runtime = daemon::short_runtime(&mut environment).unwrap();
+    let configured = &environment
+        .iter()
+        .find(|(key, _)| key == "XDG_RUNTIME_DIR")
+        .unwrap()
+        .1;
+    assert_eq!(Path::new(configured), runtime.path());
+    assert!(!runtime.path().starts_with(&run));
+    assert!(daemon::check_socket_path(runtime.path()).is_ok());
+    let path = runtime.path().to_owned();
+    drop(runtime);
+    assert!(!path.exists());
 }
 
 #[test]
