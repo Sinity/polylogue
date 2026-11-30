@@ -198,7 +198,7 @@ pub struct Draw {
 
 /// Exports and import items: per provider oldest first within 15% of the
 /// size and all within 30%, providers with the smallest items first.
-fn pick_exports<'a>(rows: &'a [Row], target: u64) -> Vec<&'a Row> {
+fn pick_exports(rows: &[Row], target: u64) -> Vec<&Row> {
     let mut exports: Vec<&Row> = rows.iter().filter(|r| r.export).collect();
     let mut smallest: BTreeMap<&Option<String>, u64> = BTreeMap::new();
     for export in &exports {
