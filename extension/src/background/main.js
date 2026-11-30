@@ -297,6 +297,11 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
     if (alarm.name === TICK) void tick();
     if (alarm.name === SWEEP) void sweep("sweep");
   });
+  // A loaded chat tab can lack its scripts after an extension reload.
+  // The normal capture request installs them if its page port is missing.
+  chrome.tabs.onUpdated.addListener((tabId, update, tab) => {
+    if (update.status === "complete" && providerOf(tab.url)) void changed(tabId, "opened");
+  });
   chrome.tabs.onRemoved?.addListener((tabId) => running.delete(tabId));
   chrome.runtime.onInstalled.addListener(() => void wake("installed"));
   chrome.runtime.onStartup.addListener(() => void wake("started"));
