@@ -44,6 +44,7 @@ These properties are required for every input; named tests identify existing cov
 
 - Appending to an input in steps gives the same rows as reading it whole (`append_equivalence`).
 - The order in which inputs arrive, newest first or any other, does not change the result (`order_independence`, `session_facts_do_not_depend_on_arrival_order`).
+- Two builds of the same files hold the same index rows, whatever the workers, the division into parts and the order of arrival, and whether a message's rows were planned before the writer or composed from its parses; `polylogue_store::index_rows` compares two indexes table by table and lists each value it leaves out with the reason (`the_example_archive_built_twice_holds_the_same_rows`, `generated_sessions_built_twice_hold_the_same_rows`, `planned_rows_equal_rows_composed_from_the_parses_present`).
 - A crash after each of append, sync and commit leaves only a state the open path resumes (it truncates an uncommitted segment tail), with no repair step (`crash_leaves_only_a_tail_at_each_product_commit_boundary`).
 - Rebuilding the index (catch-up from an empty index) gives the same replies, and keeps authored records and paid vectors (`a_deliberate_index_rebuild_keeps_authored_rows_and_vectors`).
 - An export imported into a fresh archive gives the same sessions, IDs and user state (`an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_state`, `read_to_bundle_import_round_trip_preserves_structured_values_and_unknown_tool_fields`).
