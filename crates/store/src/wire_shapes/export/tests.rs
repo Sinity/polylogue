@@ -111,7 +111,7 @@ fn callback_prefix_retries_are_read_only_and_completion_waits_for_every_prior_ca
         .unwrap();
     assert_rejected(
         apply_step(&mut conn, 2, &conflict),
-        "replayed export prefix differs from the committed callback body",
+        "export returned different data for a part already stored",
     );
     let wrong = callback(
         2,
@@ -169,7 +169,7 @@ fn callback_prefix_retries_are_read_only_and_completion_waits_for_every_prior_ca
     );
     assert_rejected(
         apply_step(&mut conn, 2, &forked_completion),
-        "replayed export prefix differs from the committed callback body",
+        "export returned different data for a part already stored",
     );
     let after_complete = callback(
         3,

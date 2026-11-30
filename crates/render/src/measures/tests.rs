@@ -45,12 +45,14 @@ fn outlook_escapes_controls_in_plan_names_units_and_reasons() {
 }
 
 #[test]
-fn measure_times_print_in_answer_zone() {
+fn quota_uses_the_answer_zone_and_names_stale_samples() {
     let mut answer = json!({
         "zone": "Europe/Warsaw",
-        "tools": [{"tool": "sample", "windows": [{"resets_at": 0}]}]
+        "tools": [{"tool": "sample", "stale_samples": 1, "windows": [{"resets_at": 0}]}]
     });
-    assert!(quota(&answer).contains("1970-01-01 01:00 +01:00"));
+    let text = quota(&answer);
+    assert!(text.contains("1970-01-01 01:00 +01:00"));
+    assert!(text.contains("ignored quota samples: 1 (reported reset predates the sample)"));
     answer.as_object_mut().unwrap().remove("zone");
     assert!(quota(&answer).contains("1970-01-01 00:00 +00:00"));
     answer["zone"] = json!("not/a/timezone");
