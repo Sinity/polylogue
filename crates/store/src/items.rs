@@ -389,14 +389,6 @@ pub enum RecordTable {
     Message,
     Event,
 }
-impl RecordTable {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Message => "message",
-            Self::Event => "event",
-        }
-    }
-}
 
 /// A record's stored bytes, as the source wrote them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -442,19 +434,27 @@ impl Reader<'_> {
     /// parser recorded no end, the record runs to the next record of the
     /// same input chain, or to how far that chain was parsed.
     pub fn stored_record(&self, table: RecordTable, id: &str) -> Result<Option<StoredRecord>> {
-        let table = table.name();
         let conn = self.conn()?;
+        let (table, filter, key) = match table {
+            RecordTable::Message => ("message", "x.id = ?1", std::borrow::Cow::Borrowed(id)),
+            RecordTable::Event => (
+                "event",
+                "x.pk IN (SELECT value FROM json_each(?1))",
+                std::borrow::Cow::Owned(crate::row_keys::read_rows(
+                    conn,
+                    crate::row_keys::Keyed::Event,
+                    id,
+                )?),
+            ),
+        };
         // input pk, input ID, then the record's chain, start and end.
         type LocatedRow = (i64, String, Option<i64>, Option<i64>, Option<i64>);
         let found: Option<LocatedRow> = conn
-            .query_row(
-                &format!(
-                    "SELECT x.input_pk, i.id, x.source_chain, x.source_start, x.source_start + x.source_length
-                     FROM {table} x JOIN input_key i ON i.pk = x.input_pk WHERE x.id = ?1"
-                ),
-                [id],
-                |row| <(_, _, _, _, _)>::try_from(row),
-            )
+            .prepare_cached(&format!(
+                "SELECT x.input_pk, i.id, x.source_chain, x.source_start, x.source_start + x.source_length
+                 FROM {table} x JOIN input_key i ON i.pk = x.input_pk WHERE {filter}"
+            ))?
+            .query_row([key.as_ref()], |row| <(_, _, _, _, _)>::try_from(row))
             .optional()?;
         let Some((input_pk, input, Some(chain), Some(start), end)) = found else {
             return Ok(None);
