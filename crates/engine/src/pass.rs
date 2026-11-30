@@ -191,7 +191,12 @@ impl Requests {
     }
 
     fn queued(&mut self) -> Option<LoopMsg> {
-        self.pending.take()
+        let pending = self.pending.take();
+        if pending.is_some() {
+            self.yielding
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        pending
     }
 }
 
@@ -552,11 +557,23 @@ impl Engine {
         let with_retries = (!retries.is_empty()).then(|| paths.union(&retries).cloned().collect());
         let result = (|| {
             let scope = self.cached_scope()?;
-            let result = self.read_turn(
+            let mut result = self.read_turn(
                 discover || (self.config.reads_sources && !self.watched_loaded),
                 with_retries.as_ref().unwrap_or(paths),
                 progress,
             )?;
+            if self.yielding() {
+                // A plan can also queue an observation without any byte
+                // jobs. Confirm it before retaining the watched state.
+                let writes = self
+                    .flush_writes()
+                    .inspect_err(|_| self.discard_confirmed_progress())?;
+                result.0.record_writes(writes);
+                result.1.extend(retries.iter().cloned());
+                if !result.0.errors.is_empty() {
+                    self.discard_confirmed_progress();
+                }
+            }
             // A completed reset can race the last SQL read. Its cached progress
             // cannot establish completion in the new scope.
             if let Err(error) = scope.check() {
@@ -737,7 +754,7 @@ impl Engine {
                 self.execute_plans(pending, &mut pass)?;
             }
         }
-        if self.yielding() {
+        if self.poll_request() {
             seen.extend(fresh.into_iter().chain(found).map(|file| file.path));
             pass.inputs_changed = changed_inputs;
             pass.capture_pending = true;
@@ -760,7 +777,7 @@ impl Engine {
             progress.enter("storing and reading new files");
             self.execute_plans(fresh, &mut pass)?;
         }
-        if self.yielding() {
+        if self.poll_request() {
             // The files found and not yet planned go to the next pass.
             seen.extend(found.into_iter().map(|f| f.path));
             pass.inputs_changed = changed_inputs;
@@ -980,7 +997,8 @@ impl Engine {
         Ok(plans)
     }
 
-    /// Reads the path's committed progress again, after a write of it failed.
+    /// Reads the path's committed progress again after a write failed or
+    /// an unfinished plan dropped its checkpoint.
     pub(crate) fn refresh_confirmed_input(&mut self, path: &Path) -> Result<(), EngineError> {
         let known = self
             .reads
@@ -2027,7 +2045,9 @@ impl Engine {
                 }
                 if !yielding && self.poll_request() {
                     yielding = true;
-                    waiting.clear();
+                    // Retain the paths whose earlier ranges were stored.
+                    // Reload only their acknowledged state after draining.
+                    waiting.retain(|plan| plan.tracked && plan.storing_started);
                     chains.clear();
                     exports.clear();
                     self.rollout_captures.clear();
@@ -2445,6 +2465,13 @@ impl Engine {
                     .store(false, std::sync::atomic::Ordering::Release);
             }
             pass.record_writes(self.flush_writes()?);
+            if self.yielding() {
+                for plan in waiting.into_iter().chain(running.into_values()) {
+                    if plan.tracked && plan.storing_started {
+                        self.refresh_confirmed_input(&plan.path)?;
+                    }
+                }
+            }
             for (mut plan, failure) in refused {
                 self.record_failure(&mut plan, failure, pass);
                 self.finish_plan(plan, pass);
@@ -2721,9 +2748,19 @@ impl Engine {
                             .as_ref()
                             .is_some_and(watch::Roots::has_deferred);
                     if yielded {
-                        // Reload committed cursors after answering the request,
-                        // retaining this scope's unfinished planning page.
-                        self.discard_confirmed_progress();
+                        self.pass_open = true;
+                        if pass.full_scans > 0 {
+                            // A completed walk can yield before reconciling
+                            // paths it did not find, including a missed unlink.
+                            changed.extend(
+                                self.inputs
+                                    .iter()
+                                    .filter(|(path, state)| {
+                                        state.facts.is_some() && !seen.contains(*path)
+                                    })
+                                    .map(|(path, _)| path.clone()),
+                            );
+                        }
                     }
                     completed = true;
                     if pass.capture_pending || yielded {
@@ -2731,7 +2768,8 @@ impl Engine {
                     } else {
                         changed.clear();
                     }
-                    discover = false;
+                    // A request can arrive before a requested walk starts.
+                    discover &= yielded && pass.full_scans == 0;
                     failed_with = None;
                     repeated = false;
                     waits_for_change = false;
@@ -3059,9 +3097,6 @@ impl Engine {
         };
         if let Some(requests) = &mut self.requests {
             requests.serving = true;
-            requests
-                .yielding
-                .store(false, std::sync::atomic::Ordering::Release);
         }
         // Queue waits belong to the producing transport. Once the import
         // is taken, the engine owns completion and its ACK.
@@ -3106,6 +3141,10 @@ impl Engine {
         summary
     }
 }
+
+#[cfg(all(test, feature = "faults"))]
+#[path = "pass/yield_tests.rs"]
+mod yield_tests;
 
 /// Whether the file at `path` differs from the facts its input was last
 /// read or refused at. A file that is gone is left to discovery.
