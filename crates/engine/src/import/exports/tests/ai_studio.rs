@@ -827,11 +827,18 @@ fn takeout_attachment_evidence_uses_only_original_member_bytes_after_rebuild() {
     let hash = BlobHash::of(body);
     let elsewhere_hash = BlobHash::of(elsewhere);
     let container = BlobHash::of(&fs::read(&original).unwrap());
-    let member_with_sidecar_name = format!(
+    let original_evidence = format!(
+        "{}\n{}\n{}\n",
+        json!({"ai_studio_drive_assets":{"container":container}}),
+        json!({"id":"file-exact","blob":hash,"size":body.len()}),
+        json!({"id":"file-missing","blob":elsewhere_hash,"size":elsewhere.len()})
+    );
+    let wrong_evidence = format!(
         "{}\n{}\n",
         json!({"ai_studio_drive_assets":{"container":container}}),
         json!({"id":"file-missing","blob":hash,"size":body.len()})
     );
+    let evidence_copy = format!("copy/{}", polylogue_sources::ai_studio::assets::FILE);
     write_takeout(
         &unrelated,
         "Unrelated prompt",
@@ -840,21 +847,12 @@ fn takeout_attachment_evidence_uses_only_original_member_bytes_after_rebuild() {
             ("other.bin", elsewhere),
             (
                 polylogue_sources::ai_studio::assets::FILE,
-                member_with_sidecar_name.as_bytes(),
+                wrong_evidence.as_bytes(),
             ),
+            (&evidence_copy, original_evidence.as_bytes()),
         ],
     );
-    fs::write(
-        &evidence,
-        format!(
-            "{}\n{}\n{}\n",
-            json!({"ai_studio_drive_assets":{"container":container}}),
-            json!({"id":"file-exact","blob":hash,"size":body.len()}),
-            json!({"id":"file-missing","blob":elsewhere_hash,"size":elsewhere.len()})
-        ),
-    )
-    .unwrap();
-
+    fs::write(&evidence, original_evidence).unwrap();
     let second_container = BlobHash::of(&fs::read(&unrelated).unwrap());
     fs::write(
         &second_evidence,

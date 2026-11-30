@@ -22,7 +22,7 @@ impl Engine {
                 .filter(|rules| {
                     rules
                         .sidecar_origin
-                        .is_none_or(|origin| source.origin == origin)
+                        .is_none_or(|origin| source.membership.format.as_deref() == Some(origin))
                 })
                 .find_map(|rules| (rules.sidecar_kind)(member))
                 .map(str::to_owned);

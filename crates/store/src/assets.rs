@@ -375,7 +375,11 @@ fn visit_import_members(
         } = row;
         let details: serde_json::Value = serde_json::from_str(&details)?;
         if let Some(member) = details.get("import") {
-            let membership: ImportMember = serde_json::from_value(member.clone())?;
+            let mut membership: ImportMember = serde_json::from_value(member.clone())?;
+            membership.format = details
+                .get("import_format")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
             if !membership.is_valid() {
                 return Err(StoreError::internal(
                     "unsupported or invalid import membership",
