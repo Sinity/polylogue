@@ -8,9 +8,10 @@
 //! [`KEPT_FOR`]. The rate is measured over the last [`WINDOW`], in three
 //! equal parts: the time left runs from the remaining work at the fastest
 //! part's rate to the remaining work at the slowest, so the range is as
-//! wide as the rate's recent spread. Less than [`ENOUGH`] of samples, or
-//! fewer than [`ENOUGH_SAMPLES`], gives no number ("not enough yet"); a
-//! rate of zero over the last part gives "no progress".
+//! wide as the rate's recent spread. A range requires observed progress
+//! in each part and shrinking file queues for parsing. Hook estimates use
+//! net file drain. Less than [`ENOUGH`] of samples, or fewer than
+//! [`ENOUGH_SAMPLES`], gives no number ("not enough yet").
 //!
 //! For conversation files not read yet only their stored bytes are known. Their messages
 //! are estimated from this run's messages per stored byte read (or from the
@@ -79,6 +80,7 @@ impl WorkKind {
 pub(crate) struct Sample {
     pub at: Instant,
     pub done: f64,
+    pub pending_files: Option<u64>,
 }
 
 /// What a snapshot measured of one kind: the pending work, whether it is
@@ -94,9 +96,8 @@ pub(crate) struct Measured {
     pub estimated: bool,
     /// The pending count stopped at its bound: there is at least this much.
     pub at_least: bool,
-    /// What the pending work is in the units status counts it in, for the
-    /// words: `34,800 files`.
-    pub counted: Option<String>,
+    /// Reading only: the counted file queue, independent of estimated messages.
+    pub pending_files: Option<u64>,
     /// Reading only: the stored bytes of files read so far.
     pub read_bytes: u64,
 }
@@ -129,7 +130,11 @@ impl Samples {
                     .back()
                     .is_none_or(|newest| at.saturating_duration_since(newest.at) >= SAMPLE_EVERY)
                 {
-                    samples.push_back(Sample { at, done: m.done });
+                    samples.push_back(Sample {
+                        at,
+                        done: m.done,
+                        pending_files: m.pending_files,
+                    });
                     while samples
                         .front()
                         .is_some_and(|oldest| at.saturating_duration_since(oldest.at) > KEPT_FOR)
@@ -187,8 +192,7 @@ pub struct KindLeft {
     /// The seconds the rate was measured over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_seconds: Option<f64>,
-    /// Seconds left, soonest and latest; absent when there is not enough
-    /// history or no progress.
+    /// Seconds left, soonest and latest; absent without sustained drain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_seconds: Option<[u64; 2]>,
     /// The estimate in words, as the view prints it.
@@ -263,10 +267,16 @@ fn kind_left(m: &Measured, samples: &[Sample], now: Instant) -> KindLeft {
     } else {
         format!("{more}{} {}", thousands(left.pending), left.unit)
     };
-    let counted = match &m.counted {
-        Some(counted) if !unknown => format!("{amount} in {counted}"),
-        Some(counted) => counted.clone(),
-        None => amount,
+    let counted = if let (WorkKind::Parsing, Some(files)) = (m.kind, m.pending_files) {
+        let unit = if files == 1 { "file" } else { "files" };
+        let files = format!("{} {unit}", thousands(files));
+        if unknown {
+            files
+        } else {
+            format!("{amount} in {files}")
+        }
+    } else {
+        amount
     };
     if unknown {
         left.words = format!(
@@ -279,7 +289,7 @@ fn kind_left(m: &Measured, samples: &[Sample], now: Instant) -> KindLeft {
         left.words = format!("no rate measured for {what} ({counted})");
         return left;
     }
-    left.words = match rates(samples, now) {
+    left.words = match rates(samples, now, m.kind == WorkKind::ParsingHooks) {
         Rates::NotEnough => format!("not enough yet to say how long {what} will take ({counted})"),
         Rates::Stalled(seconds) => {
             let span = minutes(seconds.max(60.) as u64);
@@ -298,19 +308,25 @@ fn kind_left(m: &Measured, samples: &[Sample], now: Instant) -> KindLeft {
         }
         Rates::Measured {
             overall,
-            fastest,
-            slowest,
+            bounds,
             seconds,
         } => {
             left.per_second = Some(overall);
             left.rate_seconds = Some(seconds);
-            let range = [
-                (pending / fastest).ceil() as u64,
-                (pending / slowest).ceil() as u64,
-            ];
-            left.left_seconds = Some(range);
-            let words = range_words(range);
-            format!("{words} for {what} ({counted}, {}/s)", rate_number(overall))
+            let rate = rate_number(overall);
+            if let Some([fastest, slowest]) = bounds {
+                let range = [
+                    (pending / fastest).ceil() as u64,
+                    (pending / slowest).ceil() as u64,
+                ];
+                left.left_seconds = Some(range);
+                let words = range_words(range);
+                format!("{words} for {what} ({counted}, {rate}/s)")
+            } else {
+                format!(
+                    "waiting for sustained drain to estimate {what} ({counted}, {rate}/s observed)"
+                )
+            }
         }
     };
     left
@@ -318,88 +334,85 @@ fn kind_left(m: &Measured, samples: &[Sample], now: Instant) -> KindLeft {
 
 /// The rates over the window.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum Rates {
+enum Rates {
     NotEnough,
-    /// Nothing done over the last part of the window, for this many seconds.
+    /// No net progress over the window, for this many seconds.
     Stalled(f64),
     Measured {
         overall: f64,
-        fastest: f64,
-        slowest: f64,
+        bounds: Option<[f64; 2]>,
         seconds: f64,
     },
 }
 
-/// Units done per second over the last [`WINDOW`] of `samples` and over
-/// each third of it. The newest sample's work is carried to `now`: status
-/// samples after each commit, so a stretch without samples is a stretch
-/// without work.
-pub(crate) fn rates(samples: &[Sample], now: Instant) -> Rates {
-    let Some(newest) = samples.last() else {
-        return Rates::NotEnough;
-    };
-    let mut points: Vec<(f64, f64)> = samples
+/// Work done per second and, when each third supports it, drain-rate bounds.
+/// Carry the last sample to `now` for the rate calculation. Only actual
+/// samples can establish progress in a third.
+fn rates(samples: &[Sample], now: Instant, hook_files: bool) -> Rates {
+    let points: Vec<_> = samples
         .iter()
         .filter(|s| now.saturating_duration_since(s.at) <= WINDOW)
-        .map(|s| (-now.saturating_duration_since(s.at).as_secs_f64(), s.done))
+        .map(|s| (-now.saturating_duration_since(s.at).as_secs_f64(), s))
         .collect();
-    if now > newest.at {
-        points.push((0., newest.done));
-    }
-    let Some(&(first, _)) = points.first() else {
+    let (Some(&(first, oldest)), Some(&(_, newest))) = (points.first(), points.last()) else {
         return Rates::NotEnough;
     };
     let seconds = -first;
-    let measured_samples = points.len() - usize::from(now > newest.at);
-    if seconds < ENOUGH.as_secs_f64() || measured_samples < ENOUGH_SAMPLES {
+    if seconds < ENOUGH.as_secs_f64() || points.len() < ENOUGH_SAMPLES {
         return Rates::NotEnough;
     }
-    // Work done at a time, by straight lines between the points.
+    let overall = (newest.done - oldest.done) / seconds;
+    if overall <= 0. {
+        return Rates::Stalled(seconds);
+    }
+    let drained = |start: &Sample, end: &Sample| match (start.pending_files, end.pending_files) {
+        (Some(start), Some(end)) => end < start,
+        _ => true,
+    };
+    let work = |s: &Sample| {
+        if hook_files {
+            -(s.pending_files
+                .expect("hook measurements count pending files") as f64)
+        } else {
+            s.done
+        }
+    };
+    // Work at a third boundary, by straight lines between samples.
     let at = |t: f64| -> f64 {
         let mut before = points[0];
         for &point in &points {
             if point.0 >= t {
                 if point.0 == before.0 {
-                    return point.1;
+                    return work(point.1);
                 }
                 let share = (t - before.0) / (point.0 - before.0);
-                return before.1 + share * (point.1 - before.1);
+                return work(before.1) + share * (work(point.1) - work(before.1));
             }
             before = point;
         }
-        before.1
+        work(before.1)
     };
     let third = seconds / 3.;
-    let parts: Vec<f64> = (0..3)
-        .map(|n| {
-            let from = first + third * n as f64;
-            ((at(from + third) - at(from)) / third).max(0.)
+    let bounds = drained(oldest, newest)
+        .then(|| {
+            (0..3).try_fold([0_f64, f64::INFINITY], |[fastest, slowest], n| {
+                let from = first + third * f64::from(n);
+                let through = if n == 2 {
+                    0.
+                } else {
+                    first + third * f64::from(n + 1)
+                };
+                let mut within = points.iter().filter(|(t, _)| (from..=through).contains(t));
+                let ((_, start), (_, end)) = within.next().zip(within.next_back())?;
+                let rate = (at(through) - at(from)) / third;
+                (end.done > start.done && drained(start, end) && rate > 0.)
+                    .then_some([fastest.max(rate), slowest.min(rate)])
+            })
         })
-        .collect();
-    let overall = ((at(0.) - at(first)) / seconds).max(0.);
-    if overall <= 0. {
-        return Rates::Stalled(seconds);
-    }
-    if parts[2] <= 0. {
-        // The early rate does not describe the last part of the window.
-        let still = points
-            .windows(2)
-            .rev()
-            .take_while(|pair| pair[1].1 <= pair[0].1)
-            .last()
-            .map_or(seconds, |pair| -pair[0].0);
-        return Rates::Stalled(still);
-    }
-    let fastest = parts.iter().copied().fold(overall, f64::max);
-    let slowest = parts
-        .iter()
-        .copied()
-        .filter(|rate| *rate > 0.)
-        .fold(overall, f64::min);
+        .flatten();
     Rates::Measured {
         overall,
-        fastest,
-        slowest,
+        bounds,
         seconds,
     }
 }
@@ -482,11 +495,7 @@ pub(crate) fn measure(
                     .map_or(f64::NAN, |ratio| ratio * bytes_pending as f64),
                 estimated: true,
                 at_least: false,
-                counted: Some(format!(
-                    "{} {}",
-                    thousands(files_pending),
-                    if files_pending == 1 { "file" } else { "files" }
-                )),
+                pending_files: Some(files_pending),
                 read_bytes,
             });
         }
@@ -497,7 +506,7 @@ pub(crate) fn measure(
                 pending: hooks_pending as f64,
                 estimated: false,
                 at_least: false,
-                counted: None,
+                pending_files: Some(hooks_pending),
                 read_bytes: 0,
             });
         }
@@ -510,7 +519,7 @@ pub(crate) fn measure(
             pending: sessions as f64,
             estimated: false,
             at_least: false,
-            counted: None,
+            pending_files: None,
             read_bytes: 0,
         });
     }
@@ -521,7 +530,7 @@ pub(crate) fn measure(
             pending: texts as f64,
             estimated: false,
             at_least,
-            counted: None,
+            pending_files: None,
             read_bytes: 0,
         });
     }
@@ -543,7 +552,7 @@ pub(crate) fn measure(
             pending: (total - stage.done) as f64,
             estimated: false,
             at_least: false,
-            counted: None,
+            pending_files: None,
             read_bytes: 0,
         });
     }
