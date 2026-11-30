@@ -268,12 +268,14 @@ fn identical_lower_priority_messages_leave_items_unchanged() {
          BEGIN UPDATE test_message_updates SET n=n+1; END;",
     )
     .unwrap();
-    w.store_reading(
-        batch("z-extra", Route::Capture, 0, messages, &[]),
-        Some(&SOURCE_RECORD),
-    )
-    .unwrap();
-    let (report, counted) = lines_counted(|| w.writer.flush().unwrap());
+    let (report, counted) = lines_counted(|| {
+        w.store_reading(
+            batch("z-extra", Route::Capture, 0, messages, &[]),
+            Some(&SOURCE_RECORD),
+        )
+        .unwrap();
+        w.writer.flush().unwrap()
+    });
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     let claims: i64 = conn
         .query_row("SELECT count(*) FROM message_parse", [], |r| r.get(0))
@@ -310,8 +312,10 @@ fn a_new_citation_chain_does_not_reread_unchanged_message_items() {
     let before = stored(&w, "s").entries;
     let mut rewrite = batch("main", Route::Live, 0, messages, &[]);
     rewrite.change = Change::Rewritten;
-    w.store_reading(rewrite, Some(&[b'x'; 100])).unwrap();
-    let (report, counted) = lines_counted(|| w.writer.flush().unwrap());
+    let (report, counted) = lines_counted(|| {
+        w.store_reading(rewrite, Some(&[b'x'; 100])).unwrap();
+        w.writer.flush().unwrap()
+    });
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
     assert_eq!(
@@ -850,8 +854,10 @@ fn long_session_append_visits_only_suffix() {
         .output
         .events
         .push(hook_event(5_005, (115, 116)));
-    w.store_reading(append, Some(&SOURCE_RECORD)).unwrap();
-    let (report, counted) = lines_counted(|| w.writer.flush().unwrap());
+    let (report, counted) = lines_counted(|| {
+        w.store_reading(append, Some(&SOURCE_RECORD)).unwrap();
+        w.writer.flush().unwrap()
+    });
     assert!(report.errors.is_empty(), "{report:?}");
     // The last earlier message and its hook line, then the two new units;
     // only the new message is read from its blocks.
@@ -951,8 +957,10 @@ fn settling_an_old_call_rewrites_none_of_its_session_lines() {
         });
         let mut edit = batch("i1", Route::Live, 200, vec![row(0, call)], &["s"]);
         edit.parse[0].output.background.push(settled);
-        w.store_reading(edit, Some(&SOURCE_RECORD)).unwrap();
-        let (report, counted) = lines_counted(|| w.writer.flush().unwrap());
+        let (report, counted) = lines_counted(|| {
+            w.store_reading(edit, Some(&SOURCE_RECORD)).unwrap();
+            w.writer.flush().unwrap()
+        });
         assert!(report.errors.is_empty(), "{report:?}");
         assert_eq!(counted[1..3], [history + 2, 1], "{counted:?}");
         assert!(stored(&w, "s").rewrite_version > after.rewrite_version);
@@ -979,8 +987,10 @@ fn a_late_hook_line_is_placed_by_its_time_from_the_suffix() {
     // A hook line from another input, timed between the 15th and 16th messages.
     let mut late = batch("i2", Route::Live, 0, Vec::new(), &["s"]);
     late.parse[0].output.events.push(hook_event(1_155, (1, 2)));
-    w.store_reading(late, Some(&SOURCE_RECORD)).unwrap();
-    let (report, counted) = lines_counted(|| w.writer.flush().unwrap());
+    let (report, counted) = lines_counted(|| {
+        w.store_reading(late, Some(&SOURCE_RECORD)).unwrap();
+        w.writer.flush().unwrap()
+    });
     assert!(report.errors.is_empty(), "{report:?}");
     assert!(counted[1] < 10, "{counted:?}");
     assert_matches_rows(&w, "s");
