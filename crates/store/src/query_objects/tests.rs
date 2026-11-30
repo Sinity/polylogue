@@ -169,32 +169,28 @@ fn query_objects_keep_one_body_and_reject_forged_identity() {
 fn run_begin_is_visible_before_completion_and_both_facts_are_immutable() {
     let archive = WriterArchive::new();
     let object = sample_object("sessions where since:7d");
-    archive
-        .writer
-        .archive()
-        .query_object(object.clone(), None)
-        .unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let expected = run(
-        &object,
-        "run:opaque:one",
-        123_456,
-        pool.reader().unwrap().read_position().unwrap(),
-    );
+    let before = pool.reader().unwrap().read_position().unwrap();
+    let expected = run(&object, "run:opaque:one", 123_456, before.clone());
     archive
         .writer
         .archive()
-        .begin_query_run(expected.clone(), None)
+        .begin_query_run(Some(object.clone()), expected.clone(), None)
         .unwrap();
     let reader = pool.reader().unwrap();
+    assert_eq!(
+        reader.query_object(&object.id.to_string()).unwrap(),
+        Some(object.clone())
+    );
     assert_eq!(reader.query_run(&expected.id).unwrap().unwrap(), expected);
     assert!(reader.query_run_outcome(&expected.id).unwrap().is_none());
     let position = reader.read_position().unwrap();
+    assert_eq!(position.queries, before.queries + 1);
     drop(reader);
     archive
         .writer
         .archive()
-        .begin_query_run(expected.clone(), None)
+        .begin_query_run(Some(object.clone()), expected.clone(), None)
         .unwrap();
     assert_eq!(pool.reader().unwrap().read_position().unwrap(), position);
     let mut reordered = expected.binding.original().unwrap().clone();
@@ -224,6 +220,23 @@ fn run_begin_is_visible_before_completion_and_both_facts_are_immutable() {
         completed
     );
     assert_eq!(reader.query_run(&expected.id).unwrap().unwrap(), expected);
+    let position = reader.read_position().unwrap();
+    drop(reader);
+    let other = sample_object("sessions where since:8d");
+    let conflicting = run(&other, expected.id.as_str(), 123_456, position.clone());
+    let rejected = archive
+        .writer
+        .archive()
+        .begin_query_run(Some(other.clone()), conflicting, None);
+    assert!(matches!(rejected, Err(StoreError::Conflict(_))));
+    let reader = pool.reader().unwrap();
+    assert_eq!(reader.read_position().unwrap(), position);
+    assert!(
+        reader
+            .query_object(&other.id.to_string())
+            .unwrap()
+            .is_none()
+    );
     drop(reader);
     let mut contradictory = expected.clone();
     contradictory.id = run_id("contradictory-context");
@@ -239,7 +252,7 @@ fn run_begin_is_visible_before_completion_and_both_facts_are_immutable() {
         archive
             .writer
             .archive()
-            .begin_query_run(contradictory, None)
+            .begin_query_run(None, contradictory, None)
             .is_err()
     );
     let mut conflicting = expected.clone();
@@ -254,7 +267,7 @@ fn run_begin_is_visible_before_completion_and_both_facts_are_immutable() {
         archive
             .writer
             .archive()
-            .begin_query_run(conflicting, None)
+            .begin_query_run(None, conflicting, None)
             .is_err()
     );
     let mut conflicting = completed.clone();
@@ -325,7 +338,7 @@ fn a_large_question_and_replay_body_survive_writer_restart_whole() {
         );
         writer
             .archive()
-            .begin_query_run(binding.clone(), None)
+            .begin_query_run(None, binding.clone(), None)
             .unwrap();
         expected = binding;
     }
@@ -499,7 +512,7 @@ fn executed_selection_records_its_clock_resolution_and_read_context() {
         archive
             .writer
             .archive()
-            .begin_query_run(execution.clone(), None)
+            .begin_query_run(None, execution.clone(), None)
             .unwrap();
         archive
             .writer
@@ -593,7 +606,7 @@ fn writer_keeps_normalized_span_metadata_bound_to_the_accepted_direct_target() {
     archive
         .writer
         .archive()
-        .begin_query_run(execution.clone(), None)
+        .begin_query_run(None, execution.clone(), None)
         .unwrap();
     let stored = pool
         .reader()
@@ -620,7 +633,7 @@ fn writer_keeps_normalized_span_metadata_bound_to_the_accepted_direct_target() {
         archive
             .writer
             .archive()
-            .begin_query_run(conflicting, None)
+            .begin_query_run(None, conflicting, None)
             .is_err()
     );
     let mut detached = execution;
@@ -635,7 +648,7 @@ fn writer_keeps_normalized_span_metadata_bound_to_the_accepted_direct_target() {
         archive
             .writer
             .archive()
-            .begin_query_run(detached.clone(), None)
+            .begin_query_run(None, detached.clone(), None)
             .is_err()
     );
     assert!(

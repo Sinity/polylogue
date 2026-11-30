@@ -97,6 +97,7 @@ fn execute<T>(
     crate::execution::record(
         writer,
         operation.parent_lifetime(),
+        None,
         begin,
         hash,
         || services.requests().now(),

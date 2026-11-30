@@ -251,7 +251,7 @@ fn run_cards_keep_pending_missing_and_incomplete_states_distinct() {
     d.daemon
         .writes
         .archive()
-        .begin_query_run(run.clone(), None)
+        .begin_query_run(None, run.clone(), None)
         .unwrap();
     let pending = crate::test_answers::read(call(&run, "transcript", 100_000).answer(&d.daemon));
     assert!(matches!(
@@ -302,7 +302,7 @@ fn run_card_suppresses_an_unresolved_question_until_its_object_arrives() {
     d.daemon
         .writes
         .archive()
-        .begin_query_run(run.clone(), None)
+        .begin_query_run(None, run.clone(), None)
         .unwrap();
     let unavailable =
         crate::test_answers::read(call(&run, "transcript", 100_000).answer(&d.daemon));
@@ -338,7 +338,7 @@ fn raw_run_pages_replay_after_restart_and_reject_changed_completion() {
     d.daemon
         .writes
         .archive()
-        .begin_query_run(run.clone(), None)
+        .begin_query_run(None, run.clone(), None)
         .unwrap();
     let first = crate::test_answers::read(call(&run, "raw", 512).answer(&d.daemon));
     let next = first

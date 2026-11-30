@@ -123,12 +123,11 @@ impl<'a> RecordedQuery<'a> {
         let context = self.context;
         let hash = self.run.binding_hash().map_err(Failure::internal)?;
         context.check_parent_lifetime()?;
-        writer
-            .archive()
-            .query_object(self.object, context.parent_lifetime())?;
-        writer
-            .archive()
-            .begin_query_run(self.run.clone(), context.parent_lifetime())?;
+        writer.archive().begin_query_run(
+            Some(self.object),
+            self.run.clone(),
+            context.parent_lifetime(),
+        )?;
         Ok(StartedQuery {
             daemon: self.daemon,
             run: self.run,

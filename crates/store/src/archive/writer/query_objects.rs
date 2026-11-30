@@ -96,9 +96,10 @@ impl ArchiveSender {
         })
     }
 
-    /// Acknowledges immutable inputs before a continuation exposes its run reference.
+    /// Commits the execution's question, when supplied, with the beginning.
     pub fn begin_query_run(
         &self,
+        object: Option<QueryObject>,
         run: QueryRun,
         parent: Option<Arc<ParentLifetime>>,
     ) -> Result<()> {
@@ -106,7 +107,7 @@ impl ArchiveSender {
             let (reply, wait) = sync_channel(1);
             self.send_user(
                 super::Queue::Queries,
-                UserMsg::QueryRun(Box::new(run), parent, reply),
+                UserMsg::QueryRun(object.map(Box::new), Box::new(run), parent, reply),
             )?;
             wait.recv().map_err(|_| StoreError::WriterGone)?
         })
@@ -136,33 +137,43 @@ impl WriterThread {
         Ok(prepared.scope)
     }
 
-    /// The reusable question has its own name in the producer spool;
-    /// one completed run and outcome form one immutable event group.
-    pub(super) fn write_history(&mut self, history: &History) -> Result<()> {
-        let History {
-            object,
-            run,
-            outcome,
-        } = history;
-        crate::query_objects::validate_object(object)?;
-        crate::query_objects::validate_run(run)?;
-        crate::query_objects::validate_run_outcome(outcome)?;
-        if run.query_id != Some(object.id)
-            || outcome.run != run.id
-            || outcome.binding_hash != run.binding_hash().map_err(crate::StoreError::invalid)?
-            || outcome.run_hash != run.record_hash().map_err(crate::StoreError::invalid)?
-        {
-            return Err(StoreError::Invalid(
-                "query history has inconsistent execution identities".into(),
-            ));
+    /// A run and any question or outcome supplied with it are one commit.
+    pub(super) fn write_query_run(
+        &mut self,
+        object: Option<&QueryObject>,
+        run: &QueryRun,
+        outcome: Option<&QueryRunOutcome>,
+    ) -> Result<()> {
+        if let Some(object) = object {
+            if run.query_id != Some(object.id) {
+                return Err(StoreError::Invalid(
+                    "query run names another question".into(),
+                ));
+            }
+            crate::query_objects::validate_object(object)?;
+            crate::query_objects::validate_result_bindings(&self.conn, object)?;
         }
-        crate::query_objects::validate_result_bindings(&self.conn, object)?;
+        if let Some(outcome) = outcome {
+            crate::query_objects::validate_run_outcome(outcome)?;
+            if outcome.run != run.id
+                || outcome.binding_hash != run.binding_hash().map_err(crate::StoreError::invalid)?
+                || outcome.run_hash != run.record_hash().map_err(crate::StoreError::invalid)?
+            {
+                return Err(StoreError::Invalid(
+                    "query history has inconsistent execution identities".into(),
+                ));
+            }
+        }
         let tx = self.begin()?;
         let commit_number = self.bump(&tx)?;
         let before = tx.total_changes();
-        crate::query_objects::apply_object(&tx, object, commit_number)?;
+        if let Some(object) = object {
+            crate::query_objects::apply_object(&tx, object, commit_number)?;
+        }
         crate::query_objects::apply_run(&tx, run, commit_number)?;
-        crate::query_objects::apply_run_outcome(&tx, outcome)?;
+        if let Some(outcome) = outcome {
+            crate::query_objects::apply_run_outcome(&tx, outcome)?;
+        }
         if tx.total_changes() != before {
             self.commit(tx, commit_number, Changed::QUERY_RECORDS)?;
         } else {
@@ -199,19 +210,6 @@ impl WriterThread {
         Ok(())
     }
 
-    pub(super) fn write_query_run(&mut self, run: &QueryRun) -> Result<()> {
-        crate::query_objects::validate_run(run)?;
-        let tx = self.begin()?;
-        let commit_number = self.bump(&tx)?;
-        let before = tx.total_changes();
-        crate::query_objects::apply_run(&tx, run, commit_number)?;
-        if tx.total_changes() != before {
-            self.commit(tx, commit_number, Changed::QUERY_RECORDS)?;
-        } else {
-            tx.rollback()?;
-        }
-        Ok(())
-    }
     pub(super) fn write_query_run_outcome(&mut self, outcome: &QueryRunOutcome) -> Result<()> {
         crate::query_objects::validate_run_outcome(outcome)?;
         let tx = self.begin()?;

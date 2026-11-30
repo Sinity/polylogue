@@ -1219,7 +1219,7 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
     archive
         .writer
         .archive()
-        .begin_query_run(expected.clone(), None)
+        .begin_query_run(None, expected.clone(), None)
         .unwrap();
     let begun = read(&archive, "runs");
     assert_eq!(begun.len(), 1);
@@ -1262,7 +1262,7 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
     archive
         .writer
         .archive()
-        .begin_query_run(expected.clone(), None)
+        .begin_query_run(None, expected.clone(), None)
         .unwrap();
     drop(
         archive
@@ -1360,7 +1360,7 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
     archive
         .writer
         .archive()
-        .begin_query_run(object_run.clone(), None)
+        .begin_query_run(None, object_run.clone(), None)
         .unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let reader = pool.reader().unwrap();
