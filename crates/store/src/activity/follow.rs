@@ -55,7 +55,12 @@ pub fn follow(
                     if stop.load(Ordering::Acquire) || matches!(error, StoreError::Stopped) {
                         return true;
                     }
-                    if !matches!(error, StoreError::IndexBuilding(_)) {
+                    // A replacement ends the old read. Its next commit
+                    // gives the follower new work, as when the index builds.
+                    if !matches!(
+                        error,
+                        StoreError::ScopeChanged | StoreError::IndexBuilding(_)
+                    ) {
                         let error = Failure::of(&error);
                         let since = match &state {
                             Worker::Failing { since, .. } => *since,

@@ -87,7 +87,12 @@ fn a_failing_worker_waits_for_a_commit() {
             || {},
             || {
                 sent.send(()).unwrap();
-                Err(StoreError::ScopeChanged)
+                Err(StoreError::Failed(Failure::stated(
+                    "",
+                    Cause::Transient,
+                    polylogue_model::Code::Busy,
+                    "database busy",
+                )))
             },
         )
     });
