@@ -549,6 +549,7 @@ impl Drive {
         let revisions = api.revisions(id)?;
         let start = state.next_revision(id, &revisions);
         let mut confirmed_head = None;
+        let mut recorded_gap = false;
         let mut head_is_after = |index| -> Result<bool, DriveError> {
             if index + 1 == revisions.len() {
                 return Ok(false);
@@ -586,10 +587,17 @@ impl Drive {
                         .entry(id.to_owned())
                         .or_default()
                         .insert(next.id.clone(), next.modified.clone());
+                    recorded_gap = true;
                     continue;
                 }
                 Err(error) => return Err(error),
             };
+            if recorded_gap {
+                // A restart can acknowledge the pending body without walking
+                // the earlier revisions again. Save their gaps first, while
+                // this cursor still holds the previously saved change token.
+                self.save_state(state)?;
+            }
             let revision = self.keep_revision(
                 id,
                 Some(DriveRevision {
