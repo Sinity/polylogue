@@ -335,9 +335,8 @@ impl Worker {
                     .archive
                     .dispatch()
                     .reach(DERIVE_COMPUTED, DispatchStage::Owned)?;
-                // A pass nobody waits for writes into the writer's open
-                // batch: its sessions read as pending here until that
-                // commits, and a pass takes each session once.
+                // Background folds can share the open batch. Any earlier
+                // wave that the folds read is answered after it commits.
                 queue.ask(|reply| IndexWriterMessage::DeriveWrite(Box::new(write), every, reply))
             },
             &|| stopping.is_cancelled(),

@@ -941,6 +941,11 @@ pub(crate) struct Write {
 }
 
 impl Write {
+    /// The fold reads this wave's marks from a separate connection.
+    pub(crate) fn precedes_folds(&self) -> bool {
+        !self.finish
+    }
+
     /// The session row of each session written, in the order [`apply`]
     /// answers for them.
     pub(crate) fn session_rows(&self) -> impl Iterator<Item = i64> + '_ {

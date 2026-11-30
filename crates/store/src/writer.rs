@@ -1200,8 +1200,8 @@ impl IndexWriterThread {
             if !group.is_empty() {
                 crate::timing::time(crate::timing::PassStage::Rows, || self.write_group(group));
             }
-            // Summary writes a caller waits to read, answered after their commit.
-            let mut waited_summaries = Vec::new();
+            // A fold reads the first wave's marks on another connection.
+            // Its acknowledgement, like a reader's, needs the outer commit.
             for (write, waited_for, reply) in derive_writes.drain(..) {
                 let _doing = crate::activity::doing("writing session summaries");
                 let result = crate::summary::apply(&self.index, &write);
@@ -1223,8 +1223,18 @@ impl IndexWriterThread {
                     }
                     Err(error) => self.after_failed_unit(error),
                 }
-                if waited_for && self.batch.is_some() {
-                    waited_summaries.push((reply, result));
+                if (waited_for || write.precedes_folds())
+                    && result.is_ok()
+                    && let Some(batch) = &mut self.batch
+                {
+                    batch.waited_for = true;
+                    batch.owed.push(Box::new(move |lost| {
+                        let result = match lost {
+                            Some(error) => Err(error.for_group_member()),
+                            None => result,
+                        };
+                        let _ = reply.send(result);
+                    }));
                 } else {
                     let _ = reply.send(result);
                 }
@@ -1258,7 +1268,6 @@ impl IndexWriterThread {
             let waits = stopping
                 || follow_now
                 || nothing_coming
-                || !waited_summaries.is_empty()
                 || !(replacements.is_empty()
                     && agains.is_empty()
                     && recomputes.is_empty()
@@ -1290,9 +1299,6 @@ impl IndexWriterThread {
             });
             if let Some(ended) = ended {
                 self.commit_batch(ended);
-            }
-            for (reply, result) in waited_summaries {
-                let _ = reply.send(result);
             }
             if follow_now {
                 following = false;
