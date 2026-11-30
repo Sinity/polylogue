@@ -850,3 +850,42 @@ fn status_keeps_a_root_error_until_a_scan_finds_the_root_readable() {
     let result = crate::test_daemon::Call::new("status", serde_json::json!({})).answer(d);
     assert_eq!(result.exit_code(), 0, "{result:?}");
 }
+
+#[test]
+fn drive_revision_gaps_are_reported_without_degrading_caught_up_status() {
+    let daemon = crate::test_daemon::start("synthetic source");
+    daemon.wait_for(|status| status["caught_up"] == true);
+    let d = &daemon.daemon;
+    let spool = d.state_dir.join("drive/ai-studio");
+    std::fs::create_dir_all(&spool).unwrap();
+    std::fs::write(
+        spool.join(".revisions.json"),
+        br#"{"version":1,"accepted":{"synthetic-prompt":"head"},"undownloadable_revisions":{"synthetic-prompt":{"old":"2026-05-17T12:01:00Z","older":"2026-05-17T12:00:00Z"}}}"#,
+    ).unwrap();
+    let snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), d.writes.commits_made());
+    let reply = compose(
+        d,
+        crate::protocol::status::FiguresFrom::Snapshot {
+            read_at: snapshot.read_at,
+        },
+        Some(&snapshot),
+        StatusParts {
+            vectors: None,
+            whole_log: false,
+            details: false,
+            changes: 0,
+        },
+    );
+    assert_eq!(reply.exit_code(), 0, "{reply:?}");
+    assert!(reply.value().unwrap().caught_up);
+    assert_eq!(
+        reply
+            .envelope
+            .notes
+            .iter()
+            .map(|note| note.as_str())
+            .filter(|note| note.contains("declined"))
+            .collect::<Vec<_>>(),
+        ["Drive declined to serve 2 AI Studio prompt revisions"]
+    );
+}

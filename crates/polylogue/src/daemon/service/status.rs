@@ -29,6 +29,7 @@ struct Snapshot {
     /// collected until the operator authorizes it. Read with the snapshot,
     /// not on each status request.
     drive_unauthorized: bool,
+    drive_undownloadable_revisions: Option<usize>,
 }
 
 impl Snapshot {
@@ -61,6 +62,8 @@ impl Snapshot {
             drive_unauthorized: polylogue_sources::ai_studio::drive::needs_authorization(
                 &d.state_dir,
             ),
+            drive_undownloadable_revisions:
+                polylogue_sources::ai_studio::drive::undownloadable_revision_count(&d.state_dir),
             missing,
         }
     }
@@ -441,6 +444,17 @@ fn compose(
         answer.envelope.notes.push(
             "AI Studio through Drive is not authorized; run `polylogue install drive` to collect it"
                 .into(),
+        );
+    }
+    if let Some(count) = snapshot.and_then(|snapshot| snapshot.drive_undownloadable_revisions)
+        && count > 0
+    {
+        answer.envelope.notes.push(
+            format!(
+                "Drive declined to serve {count} AI Studio prompt {}",
+                if count == 1 { "revision" } else { "revisions" }
+            )
+            .into(),
         );
     }
     answer

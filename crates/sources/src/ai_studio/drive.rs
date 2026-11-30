@@ -656,27 +656,7 @@ impl Drive {
     }
 
     fn load_state(&self) -> Result<Cursor, DriveError> {
-        let bytes = match std::fs::read(self.spool.join(STATE)) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Cursor::default());
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let invalid = |error: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
-        let state =
-            serde_json::from_slice::<RevisionState>(&bytes).map_err(|e| invalid(&e.to_string()))?;
-        if state.version != 1 {
-            return Err(invalid("unsupported Drive revision state version").into());
-        }
-        Ok(Cursor {
-            accepted: state.accepted,
-            modified: state.modified,
-            attachments: state.attachments,
-            undownloadable_revisions: state.undownloadable_revisions,
-            change_token: state.change_token,
-            folder: state.folder,
-        })
+        load_cursor(&self.spool)
     }
 
     fn keep_revision(
@@ -863,6 +843,42 @@ impl Drive {
         .expect("map serializes");
         write_if_changed(&self.spool.join(STATE), &bytes)
     }
+}
+
+/// Number of prompt revisions whose bodies Drive declined to serve.
+pub fn undownloadable_revision_count(state: &Path) -> Option<usize> {
+    let cursor = load_cursor(&state.join("drive/ai-studio")).ok()?;
+    Some(
+        cursor
+            .undownloadable_revisions
+            .values()
+            .map(BTreeMap::len)
+            .sum(),
+    )
+}
+
+fn load_cursor(spool: &Path) -> Result<Cursor, DriveError> {
+    let bytes = match std::fs::read(spool.join(STATE)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Cursor::default());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let invalid = |error: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
+    let state =
+        serde_json::from_slice::<RevisionState>(&bytes).map_err(|e| invalid(&e.to_string()))?;
+    if state.version != 1 {
+        return Err(invalid("unsupported Drive revision state version").into());
+    }
+    Ok(Cursor {
+        accepted: state.accepted,
+        modified: state.modified,
+        attachments: state.attachments,
+        undownloadable_revisions: state.undownloadable_revisions,
+        change_token: state.change_token,
+        folder: state.folder,
+    })
 }
 
 /// The collector's saved cursor (`.revisions.json`).
