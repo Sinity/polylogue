@@ -542,3 +542,141 @@ fn next_and_previous_pages_tile_a_text_of_any_length_under_any_limits() {
         }
     }
 }
+
+#[test]
+fn raw_pages_with_large_session_instructions_match_the_stream() {
+    use polylogue_model::bundle::Record;
+
+    let thread = "019a0000-0000-7000-8000-000000000001";
+    let home = polylogue_testkit::ClaudeHome::new();
+    let rollouts = home.home.join(".codex/sessions/2026/03/01");
+    std::fs::create_dir_all(&rollouts).unwrap();
+    let instructions = "Synthetic instructions for the archived harness. ".repeat(620);
+    let result = "Synthetic tool output with a multibyte character — and a newline.\n".repeat(290);
+    let line =
+        |at, ty, payload: Value| json!({"timestamp":at,"type":ty,"payload":payload}).to_string();
+    let raw_answer = line(
+        "2026-03-01T10:00:02Z",
+        "response_item",
+        json!({"type":"function_call_output", "id":"synthetic-output", "call_id":"synthetic-call", "output":result}),
+    );
+    let lines = [
+        line(
+            "2026-03-01T10:00:00Z",
+            "session_meta",
+            json!({"id":thread,"cwd":"/synthetic", "instructions":instructions}),
+        ),
+        line(
+            "2026-03-01T10:00:01Z",
+            "response_item",
+            json!({"type":"function_call","name":"synthetic-tool","arguments":"{}","call_id":"synthetic-call"}),
+        ),
+        raw_answer.clone(),
+        String::new(),
+    ];
+    std::fs::write(
+        rollouts.join(format!("rollout-2026-03-01T10-00-00-{thread}.jsonl")),
+        lines.join("\n"),
+    )
+    .unwrap();
+    {
+        let (mut engine, _lock) = home.engine(64 << 20);
+        engine.run_pass().unwrap();
+    }
+    let pool = home.reads();
+    let reader = pool.reader().unwrap();
+    let clock = polylogue_model::WallClock::fixed("2026-03-01T11:00:00Z".parse().unwrap());
+    let services = Services {
+        requests: polylogue_model::user::RequestMetadata::new("test-machine".into(), clock),
+    };
+    let invocation = Invocation::capture(&services.requests, &Context::worker_authorship("test"));
+    let day = query_language::time::DaySetting::new(
+        jiff::tz::TimeZone::UTC,
+        jiff::civil::Time::constant(4, 0, 0, 0),
+    )
+    .unwrap();
+    let operation = Arc::new(Context::standalone(invocation, day));
+    let mut request = ReadRequest::new(
+        "message:codex:synthetic-output",
+        ReadOptions {
+            view: View::Raw,
+            ..ReadOptions::default()
+        },
+    );
+    request.budget = ReadBudget::Unlimited;
+    let mut stream_request = request.clone();
+    stream_request.delivery = ReadDelivery::Stream;
+    let mut stream = Vec::new();
+    crate::stream(&reader, &services, &stream_request, &operation, &mut stream).unwrap();
+    let records: Vec<ReadRecord> = std::str::from_utf8(&stream)
+        .unwrap()
+        .split("\n\n")
+        .filter_map(|event| event.strip_prefix("event: record\ndata: "))
+        .map(|record| serde_json::from_str(record).unwrap())
+        .collect();
+    assert!(records.iter().any(|record| matches!(
+        record.record(),
+        Some(Record::Session(record))
+            if record.session.instructions.as_deref() == Some(instructions.as_str())
+    )));
+    let streamed: Vec<_> = records
+        .iter()
+        .flat_map(|record| record.parts())
+        .filter_map(|part| match part {
+            ReadPart::Item(item) => Some(item.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(streamed.iter().any(|item| matches!(
+        &item.kind,
+        ItemKind::Raw { record } if record.bytes == raw_answer.as_bytes()
+    )));
+
+    let mut joined = Vec::new();
+    let mut fragment = String::new();
+    for _ in 0..20 {
+        let (page, _) = crate::page(&reader, &services, &request, &operation, None).unwrap();
+        let size = serde_json::to_vec(&page).unwrap().len();
+        assert!(
+            size <= PageBudget::default().bytes.get(),
+            "raw page is {size} bytes"
+        );
+        assert!(
+            matches!(&page.document.header.kind, HeaderKind::Session { session }
+            if session.id.to_string() == format!("codex:{thread}") && session.cwd == ["/synthetic"])
+        );
+        for item in page.document.items {
+            if let ItemKind::Fragment {
+                text,
+                position,
+                until,
+                total,
+            } = &item.kind
+            {
+                assert_eq!(fragment.chars().count() as u64, position.character);
+                assert!(*until > position.character);
+                if until < total {
+                    assert!(
+                        until - position.character > 1_000,
+                        "each full page advances the raw record"
+                    );
+                }
+                fragment.push_str(text);
+                if until == total {
+                    joined.push(serde_json::from_str(&fragment).unwrap());
+                    fragment.clear();
+                }
+            } else {
+                assert!(fragment.is_empty());
+                joined.push(item);
+            }
+        }
+        let Some(next) = page.document.footer.next else {
+            assert!(fragment.is_empty());
+            assert_eq!(joined, streamed);
+            return;
+        };
+        request.cursor = next.request.cursor;
+    }
+    panic!("a raw record should finish in a bounded number of pages");
+}
