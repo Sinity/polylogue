@@ -98,6 +98,17 @@ impl Roots {
         {
             self.deferred.record(Err(error));
         }
+        self.defer(changes)
+    }
+
+    /// Leaves watch registration and directory reconciliation to the
+    /// ordinary pass. The turn between imports reads only notified files.
+    pub fn take_notices(&mut self) -> BTreeSet<PathBuf> {
+        let changes = self.read_changes();
+        self.defer(changes)
+    }
+
+    fn defer(&mut self, changes: Changes) -> BTreeSet<PathBuf> {
         self.deferred.full |= changes.full;
         self.deferred.paths.extend(changes.paths.iter().cloned());
         self.deferred.errors.extend(changes.errors);
