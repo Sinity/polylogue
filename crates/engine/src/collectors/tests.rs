@@ -3,10 +3,18 @@ use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 
 static WAITING: Collector = Collector {
-    background: true,
-    advance: None,
+    advance: Some(|paths, _| {
+        use std::fs::OpenOptions;
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(paths.state.join("advanced"))
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }),
     sync: |paths, _stop| {
         let mut socket = UnixStream::connect(paths.spool).unwrap();
+        assert!(paths.state.join("advanced").is_file());
         let mut reply = [0];
         socket.read_exact(&mut reply).unwrap();
         vec!["finished request".into()]
@@ -19,17 +27,27 @@ fn a_waiting_collector_runs_off_the_loop_thread_and_does_not_start_twice() {
     let socket = temp.path().join("collector.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
+    let home = polylogue_testkit::ClaudeHome::new();
+    let (engine, _lock) = crate::import::tests::engine(&home, 64 << 10);
     let mut collectors = Collectors::default();
     let paths = CollectorPaths {
         home: temp.path(),
         state: temp.path(),
         spool: &socket,
     };
-    assert!(collectors.run("waiting", &WAITING, &paths).is_empty());
+    assert!(
+        collectors
+            .run("waiting", &WAITING, &paths, engine.collector_archive())
+            .is_empty()
+    );
     // A blocking accept waits for the worker while the calling thread is free.
     listener.set_nonblocking(false).unwrap();
     let (mut request, _) = listener.accept().unwrap();
-    assert!(collectors.run("waiting", &WAITING, &paths).is_empty());
+    assert!(
+        collectors
+            .run("waiting", &WAITING, &paths, engine.collector_archive())
+            .is_empty()
+    );
     assert_eq!(collectors.tasks.len(), 1);
     listener.set_nonblocking(true).unwrap();
     assert_eq!(
@@ -38,11 +56,12 @@ fn a_waiting_collector_runs_off_the_loop_thread_and_does_not_start_twice() {
     );
     request.write_all(&[1]).unwrap();
     let task = collectors.tasks.remove("waiting").unwrap();
-    assert_eq!(task.join().unwrap(), ["finished request"]);
+    let errors = task.join().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].to_string().contains("finished request"));
 }
 
 static STOPPING: Collector = Collector {
-    background: true,
     advance: None,
     sync: |paths, stop| {
         let mut socket = UnixStream::connect(paths.spool).unwrap();
@@ -59,6 +78,8 @@ fn dropping_collectors_signals_stop_before_joining_the_workers() {
     let temp = tempfile::tempdir().unwrap();
     let socket = temp.path().join("collector.sock");
     let listener = UnixListener::bind(&socket).unwrap();
+    let home = polylogue_testkit::ClaudeHome::new();
+    let (engine, _lock) = crate::import::tests::engine(&home, 64 << 10);
     let mut collectors = Collectors::default();
     assert!(
         collectors
@@ -69,7 +90,8 @@ fn dropping_collectors_signals_stop_before_joining_the_workers() {
                     home: temp.path(),
                     state: temp.path(),
                     spool: &socket,
-                }
+                },
+                engine.collector_archive(),
             )
             .is_empty()
     );
@@ -81,7 +103,6 @@ fn dropping_collectors_signals_stop_before_joining_the_workers() {
 }
 
 static ARCHIVE_ACCEPTANCE: Collector = Collector {
-    background: false,
     sync: |_, _| Vec::new(),
     advance: Some(|paths, accepted| {
         let requested =
@@ -115,7 +136,8 @@ fn collector_acceptance_requires_the_complete_archived_body() {
     std::fs::write(paths.state.join("expected.json"), complete).unwrap();
     assert_eq!(
         engine
-            .advance_collector("ai-studio", &ARCHIVE_ACCEPTANCE, &paths)
+            .collector_archive()
+            .advance("ai-studio", &ARCHIVE_ACCEPTANCE, &paths)
             .unwrap_err()
             .to_string(),
         "revision is not archived"
@@ -125,7 +147,8 @@ fn collector_acceptance_requires_the_complete_archived_body() {
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(
         engine
-            .advance_collector("ai-studio", &ARCHIVE_ACCEPTANCE, &paths)
+            .collector_archive()
+            .advance("ai-studio", &ARCHIVE_ACCEPTANCE, &paths)
             .unwrap_err()
             .to_string(),
         "revision is not archived"
@@ -133,7 +156,8 @@ fn collector_acceptance_requires_the_complete_archived_body() {
     std::fs::write(&path, complete).unwrap();
     assert_eq!(
         engine
-            .advance_collector("ai-studio", &ARCHIVE_ACCEPTANCE, &paths)
+            .collector_archive()
+            .advance("ai-studio", &ARCHIVE_ACCEPTANCE, &paths)
             .unwrap_err()
             .to_string(),
         "revision is not archived"
@@ -141,11 +165,13 @@ fn collector_acceptance_requires_the_complete_archived_body() {
     let pass = engine.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     engine
-        .advance_collector("ai-studio", &ARCHIVE_ACCEPTANCE, &paths)
+        .collector_archive()
+        .advance("ai-studio", &ARCHIVE_ACCEPTANCE, &paths)
         .unwrap();
     assert_eq!(
         engine
-            .advance_collector("codex", &ARCHIVE_ACCEPTANCE, &paths)
+            .collector_archive()
+            .advance("codex", &ARCHIVE_ACCEPTANCE, &paths)
             .unwrap_err()
             .to_string(),
         "revision is not archived"
@@ -156,7 +182,8 @@ fn collector_acceptance_requires_the_complete_archived_body() {
     std::fs::write(paths.state.join("expected.json"), &wrong).unwrap();
     assert_eq!(
         engine
-            .advance_collector("ai-studio", &ARCHIVE_ACCEPTANCE, &paths)
+            .collector_archive()
+            .advance("ai-studio", &ARCHIVE_ACCEPTANCE, &paths)
             .unwrap_err()
             .to_string(),
         "revision is not archived"
@@ -165,7 +192,8 @@ fn collector_acceptance_requires_the_complete_archived_body() {
     std::fs::remove_file(&path).unwrap();
     assert_eq!(
         engine
-            .advance_collector("ai-studio", &ARCHIVE_ACCEPTANCE, &paths)
+            .collector_archive()
+            .advance("ai-studio", &ARCHIVE_ACCEPTANCE, &paths)
             .unwrap_err()
             .to_string(),
         "revision is not archived"

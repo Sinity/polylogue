@@ -22,6 +22,8 @@ use serde_json::Value as Json;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// One credential location shared by authorization and collection, in
 /// Polylogue's state directory `state` (`$XDG_STATE_HOME/polylogue`), beside
@@ -37,6 +39,7 @@ pub fn needs_authorization(state: &Path) -> bool {
 }
 pub const SCOPE: &str = "https://www.googleapis.com/auth/drive.readonly";
 const FOLDER: &str = "Google AI Studio";
+const PROMPT_MIME: &str = "application/vnd.google-makersuite.prompt";
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const STATE: &str = ".revisions.json";
 const PENDING: &str = ".pending";
@@ -56,6 +59,8 @@ pub enum DriveError {
     Unreadable(String, String),
     #[error("no Drive folder named {FOLDER:?}")]
     NoFolder,
+    #[error("Drive collector stopped")]
+    Stopped,
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -129,19 +134,28 @@ struct Revision {
 /// The prompts folder's files by ID, as the listing keeps them.
 type Listing = BTreeMap<String, Json>;
 
+fn check_stop(stop: &AtomicBool) -> Result<(), DriveError> {
+    if stop.load(Ordering::Relaxed) {
+        return Err(DriveError::Stopped);
+    }
+    Ok(())
+}
+
 /// Drive's API with one access token.
-struct Api {
+struct Api<'a> {
+    stop: &'a AtomicBool,
     agent: ureq::Agent,
     token: String,
     base: String,
 }
 
-impl Api {
+impl Api<'_> {
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base)
     }
 
     fn bytes(&self, path: &str, query: &[(&str, &str)]) -> Result<Vec<u8>, DriveError> {
+        check_stop(self.stop)?;
         let url = self.url(path);
         let mut request = self
             .agent
@@ -348,19 +362,44 @@ fn is_removed(entry: &Json) -> bool {
     entry.bool("removed") == Some(true)
 }
 
+/// Drive keeps uploaded assets in the same folder as the prompt documents.
+fn is_prompt(entry: &Json) -> bool {
+    matches!(
+        entry.str("mimeType"),
+        Some(PROMPT_MIME | "application/json")
+    ) || entry.str("name").is_some_and(|name| {
+        let name = name.to_ascii_lowercase();
+        [".json", ".jsonl", ".jsonl.txt", ".ndjson"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+    })
+}
+
 impl Drive {
-    pub fn sync(&self) -> Result<SyncReport, DriveError> {
+    pub fn sync(&self, stop: &AtomicBool) -> Result<SyncReport, DriveError> {
+        check_stop(stop)?;
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(30)))
+            .build()
+            .into();
+        let token = self.access_token(&agent)?;
         let api = Api {
-            agent: ureq::Agent::new_with_defaults(),
-            token: self.access_token()?,
+            stop,
+            agent,
+            token,
             base: self.endpoints.api.clone(),
         };
         let mut state = self.load_state()?;
         let pending = self.pending_revisions()?;
-        for revision in pending.values() {
-            self.publish(revision)?;
-        }
         let mut listing = self.load_listing()?;
+        let mut pending_prompts = 0;
+        for (id, revision) in &pending {
+            check_stop(stop)?;
+            if listing.get(id).is_none_or(is_prompt) {
+                self.publish(revision)?;
+                pending_prompts += 1;
+            }
+        }
         let followed = match (&state.change_token, &state.folder) {
             (Some(token), Some(folder)) => api
                 .follow(token, folder, &mut listing)?
@@ -397,47 +436,71 @@ impl Drive {
             .expect("JSON value serializes");
         write_if_changed(&self.spool.join(super::LISTING), &bytes)?;
 
-        let removed = listing.values().filter(|f| is_removed(f)).count();
         let mut report = SyncReport {
-            prompts: listing.len() - removed,
-            removed,
-            pending: pending.len(),
+            prompts: listing
+                .values()
+                .filter(|f| is_prompt(f) && !is_removed(f))
+                .count(),
+            removed: listing
+                .values()
+                .filter(|f| is_prompt(f) && is_removed(f))
+                .count(),
+            pending: pending_prompts,
             ..SyncReport::default()
         };
+        let mut first_error = None;
         for (id, file) in &listing {
-            if is_removed(file) || pending.contains_key(id) {
+            check_stop(stop)?;
+            if !is_prompt(file) || is_removed(file) || pending.contains_key(id) {
                 continue;
             }
             let head = file.str("headRevisionId");
             if head.is_some() && state.revision(id) == head {
                 continue;
             }
-            let revisions = api.revisions(id)?;
-            let start = state.next_revision(id, &revisions);
-            let Some(next) = revisions.get(start) else {
-                continue;
-            };
-            let bytes = api.bytes(
-                &format!("/files/{id}/revisions/{}", next.id),
-                &[("alt", "media")],
-            )?;
-            let revision = self.keep_revision(
-                id,
-                Some(DriveRevision {
-                    revision: next.id.clone(),
-                    modified: Some(next.modified.clone()),
-                }),
-                &bytes,
-            )?;
-            self.publish(&revision)?;
-            report.revisions_written += 1;
-            report.pending += revisions.len() - start;
+            match self.fetch_next(&api, &state, id) {
+                Ok(0) => {}
+                Ok(pending) => {
+                    report.revisions_written += 1;
+                    report.pending += pending;
+                }
+                Err(DriveError::Stopped) => return Err(DriveError::Stopped),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
         // Saved last: a sync that fails reads the same changes again.
         state.folder = Some(folder);
         state.change_token = Some(next_token);
         self.save_state(&state)?;
         Ok(report)
+    }
+
+    /// Fetches one prompt's next revision and returns how many are still owed.
+    fn fetch_next(&self, api: &Api<'_>, state: &Cursor, id: &str) -> Result<usize, DriveError> {
+        let revisions = api.revisions(id)?;
+        let start = state.next_revision(id, &revisions);
+        let Some(next) = revisions.get(start) else {
+            return Ok(0);
+        };
+        let bytes = api.bytes(
+            &format!("/files/{id}/revisions/{}", next.id),
+            &[("alt", "media")],
+        )?;
+        let revision = self.keep_revision(
+            id,
+            Some(DriveRevision {
+                revision: next.id.clone(),
+                modified: Some(next.modified.clone()),
+            }),
+            &bytes,
+        )?;
+        self.publish(&revision)?;
+        Ok(revisions.len() - start)
     }
 
     /// The listing the last sync wrote; empty before the first.
@@ -460,7 +523,7 @@ impl Drive {
             .collect())
     }
 
-    fn access_token(&self) -> Result<String, DriveError> {
+    fn access_token(&self, agent: &ureq::Agent) -> Result<String, DriveError> {
         let err = |m: String| DriveError::Token(self.token_path.clone(), m);
         let raw = std::fs::read(&self.token_path).map_err(|error| {
             err(if error.kind() == std::io::ErrorKind::NotFound {
@@ -478,7 +541,8 @@ impl Drive {
         if let Some(secret) = user.client_secret.as_deref() {
             form.push(("client_secret", secret));
         }
-        let mut resp = ureq::post(&self.endpoints.token)
+        let mut resp = agent
+            .post(&self.endpoints.token)
             .send_form(form)
             .map_err(|e| err(format!("refresh failed: {e}")))?;
         let v: serde_json::Value = resp
@@ -803,7 +867,6 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), DriveError> {
 /// The origin's collector: Google's Drive, the token the operator
 /// explicitly authorized, and the origin's spool.
 pub const COLLECTOR: crate::origin::Collector = crate::origin::Collector {
-    background: false,
     advance: Some(|paths, accepted| {
         let state = paths.state;
         if !token_path(state).is_file() {
@@ -817,7 +880,7 @@ pub const COLLECTOR: crate::origin::Collector = crate::origin::Collector {
         .advance(accepted)
         .map_err(|e| e.to_string())
     }),
-    sync: |paths, _stop| {
+    sync: |paths, stop| {
         let state = paths.state;
         if needs_authorization(state) {
             return Vec::new();
@@ -827,8 +890,9 @@ pub const COLLECTOR: crate::origin::Collector = crate::origin::Collector {
             token_path: token_path(state),
             spool: paths.spool.to_path_buf(),
         }
-        .sync()
+        .sync(stop)
         .err()
+        .filter(|error| !matches!(error, DriveError::Stopped))
         .map(|e| e.to_string())
         .into_iter()
         .collect()

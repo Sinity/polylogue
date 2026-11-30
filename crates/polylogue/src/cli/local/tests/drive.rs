@@ -284,7 +284,13 @@ fn install_drive_authorizes_reopens_collects_and_removes_through_one_token() {
         token_path: path.clone(),
         spool: fixture.archive.root.join("spool"),
     };
-    assert_eq!(collector.sync().unwrap().prompts, 0);
+    assert_eq!(
+        collector
+            .sync(&std::sync::atomic::AtomicBool::default())
+            .unwrap()
+            .prompts,
+        0
+    );
     assert_eq!(
         install(&restarted, &driver, &["--remove", "--dry-run"]).0,
         ExitCode::SUCCESS
@@ -462,7 +468,13 @@ fn collector_keeps_legacy_client_secret_refresh_semantics() {
         token_path: path.clone(),
         spool: fixture.archive.root.join("spool"),
     };
-    assert_eq!(collector.sync().unwrap().prompts, 0);
+    assert_eq!(
+        collector
+            .sync(&std::sync::atomic::AtomicBool::default())
+            .unwrap()
+            .prompts,
+        0
+    );
     assert_eq!(std::fs::read(path).unwrap(), original);
     let seen = server.finish();
     let refresh = seen
@@ -525,7 +537,13 @@ fn install_drive_sends_a_set_client_secret_with_the_exchange_and_the_refresh() {
         token_path: path,
         spool: fixture.archive.root.join("spool"),
     };
-    assert_eq!(collector.sync().unwrap().prompts, 0);
+    assert_eq!(
+        collector
+            .sync(&std::sync::atomic::AtomicBool::default())
+            .unwrap()
+            .prompts,
+        0
+    );
     let exchanges: Vec<_> = server
         .finish()
         .into_iter()

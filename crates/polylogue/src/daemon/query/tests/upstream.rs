@@ -122,7 +122,9 @@ fn a_prompt_deleted_in_drive_is_gone_and_keeps_its_revisions() {
     // Each sync publishes the next revision of each prompt; the archive
     // stores it before the collector moves on.
     let mut sync = || {
-        let report = collector.sync().unwrap();
+        let report = collector
+            .sync(&std::sync::atomic::AtomicBool::default())
+            .unwrap();
         let pass = engine.run_pass().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");
         collector.advance(&|_, _, _| Ok(true)).unwrap();
