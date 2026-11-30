@@ -817,3 +817,62 @@ fn a_denied_head_or_unconfirmed_later_head_remains_due() {
         );
     }
 }
+
+#[test]
+fn a_denied_revision_is_saved_before_a_later_pending_revision_can_be_acknowledged() {
+    let temp = tempfile::tempdir().unwrap();
+    let provider = drive(&[
+        ("old", "2026-05-17T12:01:00Z"),
+        ("head", "2026-05-17T12:02:00Z"),
+    ]);
+    provider.answer_status_when(
+        |target| target.starts_with("/drive/files/1AbC/revisions/old?"),
+        "403 Forbidden",
+        REVISION_DENIED,
+    );
+    let drive = collector(&provider, temp.path());
+    std::fs::create_dir_all(&drive.spool).unwrap();
+    let mut cursor = Cursor {
+        change_token: Some("last-saved-token".into()),
+        ..Cursor::default()
+    };
+    drive.save_state(&cursor).unwrap();
+    let stop = AtomicBool::new(false);
+    let api = Api {
+        stop: &stop,
+        agent: ureq::Agent::new_with_defaults(),
+        token: "synthetic".into(),
+        base: provider.endpoints().api,
+    };
+    assert_eq!(drive.fetch_next(&api, &mut cursor, "1AbC").unwrap(), 1);
+    assert_eq!(published(&drive, "1AbC"), "head");
+
+    // Stop before the rest of sync can write its final cursor. Startup
+    // acknowledges the durable pending body before listing revisions again.
+    drop(cursor);
+    let restarted = collector(&provider, temp.path());
+    let before = restarted.load_state().unwrap();
+    assert_eq!(before.revision("1AbC"), None);
+    assert_eq!(before.change_token.as_deref(), Some("last-saved-token"));
+    assert_eq!(
+        before.undownloadable_revisions,
+        BTreeMap::from([(
+            "1AbC".into(),
+            BTreeMap::from([("old".into(), "2026-05-17T12:01:00Z".into())])
+        )])
+    );
+    assert!(restarted.pending_revisions().unwrap().contains_key("1AbC"));
+    restarted
+        .advance(&|_, hash, size| {
+            let expected = body("head");
+            Ok(hash == polylogue_model::BlobHash::of(&expected) && size == expected.len() as u64)
+        })
+        .unwrap();
+    let after = restarted.load_state().unwrap();
+    assert_eq!(after.revision("1AbC"), Some("head"));
+    assert_eq!(after.change_token, before.change_token);
+    assert_eq!(
+        after.undownloadable_revisions,
+        before.undownloadable_revisions
+    );
+}
