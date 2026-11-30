@@ -297,13 +297,16 @@ fn hermes_verification_restart_and_rebuild_agree() {
                 "--json",
                 "dev",
                 "sql",
-                "SELECT SUM(skipped) AS n FROM parse_state",
+                "SELECT SUM(unreadable) AS n FROM parse_state",
             ],
         );
         assert!(out.status.success(), "{out:?}");
+        // Rows of a schema version the reader does not read are counted
+        // unreadable with that reason, so status shows them
+        // (docs/capture.md, Every file in one class).
         assert!(
             json(&out)[0]["n"].as_u64().is_some_and(|n| n >= 2),
-            "future-schema row was not skipped: {out:?}"
+            "future-schema rows were not counted unreadable: {out:?}"
         );
         assert_eq!(
             count_kind(&hermes_event_rows(&env), "hermes_verification_event"),
