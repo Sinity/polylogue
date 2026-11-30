@@ -99,6 +99,22 @@ pub(crate) fn run_to<P: Parser>(
     base: u64,
     finished: bool,
 ) -> Result<ParseStep, ParseError> {
+    if base == 0 && bytes.starts_with(crate::document::SQLITE_MAGIC) {
+        // A database file is binary; its lines are no records. One record
+        // says what it is, and the whole file is consumed.
+        let mut sink = Records::lines(1);
+        sink.record(
+            "?",
+            &RecordOutcome::unreadable(crate::document::RAW_DATABASE),
+        );
+        return Ok(ParseStep {
+            output: Output::default(),
+            counts: sink.finish()?,
+            consumed: bytes.len() as u64,
+            start: 0,
+            repeats_whole_conversations: false,
+        });
+    }
     let (records, consumed) = lines::lines(bytes, base, finished);
     let mut output = Output::default();
     let mut sink = Records::lines(records.len() as u64);

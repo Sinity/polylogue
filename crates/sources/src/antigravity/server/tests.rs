@@ -542,3 +542,134 @@ fn shutdown_between_files_leaves_the_rest_unattempted() {
     ));
     assert!(conversion_state(&paths[1], &spool).is_none());
 }
+
+/// The IDE's language server tied to its window writes no discovery file;
+/// it is found by its command line and the loopback ports it listens on.
+#[test]
+fn a_window_bound_language_server_is_found_by_its_process() {
+    let temp = tempfile::tempdir().unwrap();
+    let proc = temp.path();
+    let write_process = |pid: &str, cmdline: &[u8], sockets: &[&str]| {
+        let dir = proc.join(pid);
+        fs::create_dir_all(dir.join("fd")).unwrap();
+        fs::create_dir_all(dir.join("net")).unwrap();
+        fs::write(dir.join("cmdline"), cmdline).unwrap();
+        for (n, inode) in sockets.iter().enumerate() {
+            std::os::unix::fs::symlink(
+                format!("socket:[{inode}]"),
+                dir.join("fd").join(n.to_string()),
+            )
+            .unwrap();
+        }
+        // 127.0.0.1:40001 and :40002 listening, :40003 an outgoing connection.
+        fs::write(
+            dir.join("net/tcp"),
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+             0: 0100007F:9C41 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 111 1\n\
+             1: 0100007F:9C42 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 222 1\n\
+             2: 0100007F:9C43 0100007F:1F90 01 00000000:00000000 00:00000000 00000000 1000 0 333 1\n",
+        )
+        .unwrap();
+    };
+    write_process(
+        "42",
+        b"/opt/ide/language_server_linux_x64\0--enable_lsp\0--csrf_token\0synthetic-token\0--app_data_dir\0antigravity\0",
+        &["111", "222", "333"],
+    );
+    // The CLI's own server, another data directory.
+    write_process(
+        "43",
+        b"/opt/cli/language_server_linux_x64\0--csrf_token\0other\0--app_data_dir\0antigravity-cli\0",
+        &["111"],
+    );
+    write_process(
+        "44",
+        b"/usr/bin/editor\0--csrf_token\0x\0--app_data_dir\0antigravity\0",
+        &["111"],
+    );
+    assert_eq!(
+        running(proc, &[], "antigravity"),
+        [(42, "synthetic-token".to_owned(), vec![0x9C41, 0x9C42])]
+    );
+    assert!(running(proc, &[42], "antigravity").is_empty());
+}
+
+#[test]
+fn command_line_flags_take_either_spelling() {
+    let args = [
+        "/x/language_server",
+        "-csrf_token=a",
+        "--app_data_dir",
+        "antigravity",
+    ];
+    assert_eq!(csrf_token(&args), Some("a"));
+    assert_eq!(flag(&args, "app_data_dir"), Some("antigravity"));
+    let args = [
+        "/x/language_server",
+        "--extension_server_csrf_token",
+        "b",
+        "--csrf_token",
+        "c",
+    ];
+    assert_eq!(csrf_token(&args), Some("c"));
+    assert_eq!(csrf_token(&["/x/language_server", "--csrf_token="]), None);
+}
+
+/// Of a running server's ports, the one answering the conversation listing
+/// over HTTP is used; a port that refuses or speaks something else is not.
+#[test]
+fn the_answering_port_of_a_running_server_is_used() {
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let refused = closed.local_addr().unwrap().port();
+    drop(closed);
+    let (good, task) = server(vec![search(1)]);
+    let found = answering(vec![(
+        42,
+        "synthetic-token".into(),
+        vec![refused, good.port],
+    )]);
+    task.join().unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].port, good.port);
+}
+
+/// The installed IDE's server reads only its own data folder
+/// (`--app_data_dir antigravity-ide`), and its listing of no conversations
+/// is `{}`: it is still the server that answers, and conversations of the
+/// earlier app's folder are not sent to it.
+#[test]
+fn a_server_is_matched_to_its_own_data_folder_and_an_empty_listing_answers() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("7");
+    fs::create_dir_all(dir.join("fd")).unwrap();
+    fs::create_dir_all(dir.join("net")).unwrap();
+    fs::write(
+        dir.join("cmdline"),
+        b"/opt/ide/language_server_linux_x64\0--csrf_token\0synthetic-token\0--extension_server_port\x001\0--app_data_dir\0antigravity-ide\0--subclient_type\0ide\0",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("socket:[555]", dir.join("fd/0")).unwrap();
+    fs::write(
+        dir.join("net/tcp"),
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+         0: 0100007F:851F 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 555 1\n",
+    )
+    .unwrap();
+    assert_eq!(running(temp.path(), &[], "antigravity-ide").len(), 1);
+    assert!(running(temp.path(), &[], "antigravity").is_empty());
+    let (empty, task) = server(vec![(
+        "SearchConversations".into(),
+        json!({"query":"","limit":1}),
+        200,
+        json!({}),
+    )]);
+    let found = answering(vec![(7, "synthetic-token".into(), vec![empty.port])]);
+    task.join().unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        data_dir(Path::new(
+            "/home/op/.gemini/antigravity-ide/conversations/one.pb"
+        )),
+        Some("antigravity-ide")
+    );
+}

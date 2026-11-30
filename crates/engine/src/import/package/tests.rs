@@ -470,7 +470,10 @@ fn sibling_packages_route_only_their_declared_origin() {
 }
 
 #[test]
-fn aider_requires_its_declared_pair_and_codex_cloud_keeps_its_namespace() {
+/// Either Aider file is recognized on its own by its name and first line,
+/// as well as the pair together (docs/capture.md, Import); a file of that
+/// name with other content is not.
+fn aider_files_are_recognized_alone_or_paired_and_codex_cloud_keeps_its_namespace() {
     let scratch = tempfile::tempdir().unwrap();
     let source = scratch.path().join("pair.zip");
     zip(
@@ -480,6 +483,9 @@ fn aider_requires_its_declared_pair_and_codex_cloud_keeps_its_namespace() {
             b"# aider chat started at 2026-01-01 10:00:00\n",
         )],
     );
+    let alone = staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
+    assert_eq!(origin_of(&alone, ".aider.chat.history.md"), Some("aider"));
+    zip(&source, &[(".aider.chat.history.md", b"# my own notes\n")]);
     assert!(
         staged(&source, &Archive::at(&scratch.path().join("encoded")), None)
             .unwrap()

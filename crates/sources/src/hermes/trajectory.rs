@@ -218,9 +218,7 @@ impl ExportParser for Trajectory {
             } else {
                 records.record(
                     "atif_trajectory",
-                    &RecordOutcome::skipped(
-                        facts.diagnostic.unwrap_or("unreadable ATIF trajectory"),
-                    ),
+                    &RecordOutcome::unreadable(unread_trajectory(facts.diagnostic)),
                 );
             }
         }
@@ -251,7 +249,7 @@ impl ExportParser for Trajectory {
         if !facts.valid {
             sink.records.record(
                 "atif_step",
-                &RecordOutcome::skipped(facts.diagnostic.unwrap_or("unreadable ATIF trajectory")),
+                &RecordOutcome::unreadable(unread_trajectory(facts.diagnostic)),
             );
             return Ok(());
         }
@@ -399,4 +397,13 @@ impl ExportParser for Trajectory {
         sink.records.record("atif_step", &outcome);
         Ok(())
     }
+}
+
+/// Why a trajectory file is not read, with what becomes of it: its bytes
+/// stay stored and are read again when the reader learns its form.
+fn unread_trajectory(diagnostic: Option<&str>) -> String {
+    format!(
+        "an ATIF trajectory this reader cannot read ({}); the file is kept and read again when the reader learns its form",
+        diagnostic.unwrap_or("not a trajectory it knows")
+    )
 }

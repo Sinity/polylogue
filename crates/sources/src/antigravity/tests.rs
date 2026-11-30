@@ -171,3 +171,61 @@ fn large_multiline_commands_and_unclosed_markers_keep_all_their_content() {
         }
     }
 }
+
+/// A conversation waiting for conversion is counted with the reason a
+/// person can act on; a converted one is used; the encrypted file itself is
+/// set aside with its reason, not shown as read.
+#[test]
+fn conversion_records_say_why_a_conversation_has_no_transcript_yet() {
+    let record = |status: &str, error: Option<&str>| {
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "source": "antigravity_conversion", "cascadeId": "one",
+            "conversationFile": {"size": 6, "modified_seconds": 1, "modified_nanoseconds": 2},
+            "server_pid": null, "status": status, "error": error,
+        }))
+        .unwrap();
+        crate::parse::run_document(&Antigravity, &bytes).unwrap()
+    };
+    let waiting = record("server_unavailable", None);
+    assert_eq!(waiting.counts.records, 1);
+    let reasons: Vec<_> = waiting.counts.unreadable.keys().cloned().collect();
+    assert_eq!(reasons.len(), 1);
+    assert!(
+        reasons[0].contains(
+            "waits for the language server of the Antigravity app that keeps ~/.gemini/antigravity,"
+        ),
+        "{reasons:?}"
+    );
+    assert!(
+        waiting.counts.unread_fields.is_empty(),
+        "{:?}",
+        waiting.counts.unread_fields
+    );
+    let refused = record(
+        "not_converted",
+        Some("ConvertTrajectoryToMarkdown: missing Markdown"),
+    );
+    assert!(
+        refused
+            .counts
+            .unreadable
+            .keys()
+            .any(|r| r.contains("missing Markdown")),
+        "{:?}",
+        refused.counts.unreadable
+    );
+    let converted = record("converted", None);
+    assert!(converted.counts.unreadable.is_empty());
+    let file = crate::parse::run_document(
+        &ConversationFile {
+            session: polylogue_model::SessionId::parse("antigravity:one").unwrap(),
+        },
+        b"\x92\xa1opaque",
+    )
+    .unwrap();
+    assert!(
+        file.counts.skipped.keys().any(|r| r.contains("encrypted")),
+        "{:?}",
+        file.counts.skipped
+    );
+}

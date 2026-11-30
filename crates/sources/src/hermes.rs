@@ -181,6 +181,13 @@ fn lines(
     let mut bytes = Vec::new();
     let mut offset = 0;
     let mut stats = ScanStats::default();
+    if reader
+        .fill_buf()
+        .map_err(|error| ScanError::Input(serde_json::Error::io(error)))?
+        .starts_with(crate::document::SQLITE_MAGIC)
+    {
+        return Err(ScanError::Callback(crate::document::RAW_DATABASE.into()));
+    }
     loop {
         bytes.clear();
         let size = reader

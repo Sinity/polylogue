@@ -94,23 +94,136 @@ fn discover(root: &Path, processes: &Path) -> Vec<Server> {
             {
                 return None;
             }
-            let token = args
-                .iter()
-                .enumerate()
-                .find_map(|(i, arg)| {
-                    arg.strip_prefix("-csrf_token=")
-                        .or_else(|| arg.strip_prefix("--csrf_token="))
-                        .or_else(|| {
-                            matches!(*arg, "-csrf_token" | "--csrf_token")
-                                .then(|| args.get(i + 1).copied())
-                                .flatten()
-                        })
-                })?
-                .to_owned();
-            if token.is_empty() {
+            let token = csrf_token(&args)?.to_owned();
+            Some(Server::new(pid, port, token))
+        })
+        .collect()
+}
+
+/// The token after `-csrf_token` (or `--csrf_token`) on a command line.
+fn csrf_token<'a>(args: &[&'a str]) -> Option<&'a str> {
+    flag(args, "csrf_token").filter(|token| !token.is_empty())
+}
+
+/// The value of `-name value`, `--name value`, `-name=value` or
+/// `--name=value`.
+fn flag<'a>(args: &[&'a str], name: &str) -> Option<&'a str> {
+    args.iter().enumerate().find_map(|(i, arg)| {
+        let bare = arg.trim_start_matches('-');
+        if arg.starts_with('-') && bare == name {
+            args.get(i + 1).copied()
+        } else if arg.starts_with('-') {
+            bare.strip_prefix(name)?.strip_prefix('=')
+        } else {
+            None
+        }
+    })
+}
+
+/// Language servers the IDE runs without a `daemon/ls_*.json` file: by
+/// default the IDE starts its server tied to its own window (not
+/// `--persistent_mode`), which writes no discovery file. Each is the
+/// process whose command line runs `language_server*` for the data folder
+/// `data_dir` (`--app_data_dir antigravity-ide` for the installed IDE; a
+/// server reads only its own folder's conversations), with its token and
+/// the TCP ports it listens on at the loopback address; which of them
+/// answers HTTP is found by asking ([`answering`]).
+fn running(processes: &Path, known: &[u64], data_dir: &str) -> Vec<(u64, String, Vec<u16>)> {
+    let Ok(entries) = fs::read_dir(processes) else {
+        return Vec::new();
+    };
+    let mut found: Vec<_> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let pid: u64 = entry.file_name().to_str()?.parse().ok()?;
+            if known.contains(&pid) {
                 return None;
             }
-            Some(Server::new(pid, port, token))
+            let bytes = fs::read(entry.path().join("cmdline")).ok()?;
+            let args: Vec<_> = bytes
+                .split(|b| *b == 0)
+                .filter_map(|b| std::str::from_utf8(b).ok())
+                .collect();
+            let program = Path::new(args.first()?).file_name()?.to_str()?;
+            if !program.starts_with("language_server")
+                || flag(&args, "app_data_dir") != Some(data_dir)
+            {
+                return None;
+            }
+            let token = csrf_token(&args)?.to_owned();
+            let ports = listening_ports(&entry.path());
+            (!ports.is_empty()).then_some((pid, token, ports))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// The loopback TCP ports a process listens on: its socket descriptors
+/// matched against its network namespace's listening sockets.
+fn listening_ports(process: &Path) -> Vec<u16> {
+    let sockets: std::collections::HashSet<String> = fs::read_dir(process.join("fd"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|fd| {
+            let target = fs::read_link(fd.path()).ok()?;
+            let inode = target
+                .to_str()?
+                .strip_prefix("socket:[")?
+                .strip_suffix(']')?;
+            Some(inode.to_owned())
+        })
+        .collect();
+    let mut ports = Vec::new();
+    for (table, loopback) in [
+        ("tcp", "0100007F"),
+        ("tcp6", "00000000000000000000000001000000"),
+    ] {
+        let Ok(text) = fs::read_to_string(process.join("net").join(table)) else {
+            continue;
+        };
+        for line in text.lines().skip(1) {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let (Some(local), Some(state), Some(inode)) =
+                (fields.get(1), fields.get(3), fields.get(9))
+            else {
+                continue;
+            };
+            let Some((address, port)) = local.split_once(':') else {
+                continue;
+            };
+            if *state == "0A"
+                && address == loopback
+                && sockets.contains(*inode)
+                && let Ok(port) = u16::from_str_radix(port, 16)
+            {
+                ports.push(port);
+            }
+        }
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+/// The port of each running server that answers the conversation listing
+/// over HTTP; its other ports (TLS, the editor protocol) do not.
+fn answering(candidates: Vec<(u64, String, Vec<u16>)>) -> Vec<Server> {
+    candidates
+        .into_iter()
+        .filter_map(|(pid, token, ports)| {
+            ports.into_iter().find_map(|port| {
+                let probe = Server::with_timeout(pid, port, token.clone(), Duration::from_secs(5));
+                probe
+                    .post(
+                        "SearchConversations",
+                        serde_json::json!({"query":"","limit":1}),
+                    )
+                    .ok()
+                    .filter(listing)
+                    .map(|_| Server::new(pid, port, token.clone()))
+            })
         })
         .collect()
 }
@@ -121,17 +234,51 @@ pub const COLLECTOR: crate::origin::Collector = crate::origin::Collector {
     sync: |paths, stop| sync(paths.home, paths.spool, stop),
 };
 
+/// Each data folder's conversations go to a server of that folder: a
+/// server reads only the conversations of its own `--app_data_dir`.
 fn sync(home: &Path, spool: &Path, stop: &AtomicBool) -> Vec<String> {
-    let root = home.join(".gemini/antigravity");
-    let mut paths = Vec::new();
-    if let Err(e) = conversation_files(&root.join("conversations"), &mut paths) {
-        return vec![format!("Antigravity conversation files not converted: {e}")];
+    let processes = Path::new("/proc");
+    let mut errors = Vec::new();
+    for data_dir in super::DATA_DIRS {
+        let root = home.join(".gemini").join(data_dir);
+        let mut paths = Vec::new();
+        if let Err(e) = conversation_files(&root.join("conversations"), &mut paths) {
+            errors.push(format!("Antigravity conversation files not converted: {e}"));
+            continue;
+        }
+        if paths.is_empty() {
+            continue;
+        }
+        let mut servers = discover(&root, processes);
+        // A server the IDE ties to its window writes no discovery file; it
+        // is looked for only while some conversation still waits.
+        let waiting = paths
+            .iter()
+            .any(|path| FileState::read(path).is_ok_and(|state| !converted(path, spool, state)));
+        if waiting {
+            let known: Vec<u64> = servers.iter().map(|server| server.pid).collect();
+            servers.extend(answering(running(processes, &known, data_dir)));
+        }
+        errors.extend(sync_paths(&paths, spool, &servers, stop));
     }
-    if paths.is_empty() {
-        return Vec::new();
-    }
-    let servers = discover(&root, Path::new("/proc"));
-    sync_paths(&paths, spool, &servers, stop)
+    errors
+}
+
+/// Whether a reply is the conversation listing: an object whose `results`
+/// is a list, or absent when there are none (the server leaves an empty
+/// `results` out).
+fn listing(value: &Json) -> bool {
+    value.is_object() && (value.get("results").is_none() || value["results"].is_array())
+}
+
+/// The data folder a conversation file lies in (`antigravity-ide` for
+/// `~/.gemini/antigravity-ide/conversations/<id>.pb`).
+fn data_dir(path: &Path) -> Option<&str> {
+    path.ancestors()
+        .find(|dir| dir.file_name().is_some_and(|name| name == "conversations"))?
+        .parent()?
+        .file_name()?
+        .to_str()
 }
 
 fn conversation_files(dir: &Path, paths: &mut Vec<PathBuf>) -> std::io::Result<()> {
@@ -283,7 +430,7 @@ fn sync_paths(
             "SearchConversations",
             serde_json::json!({"query":"","limit":paths.len()}),
         ) {
-            Ok(value) if value["results"].is_array() => {
+            Ok(value) if listing(&value) => {
                 selected = Some((server, value));
                 break;
             }
@@ -429,6 +576,7 @@ fn write_conversion_state(
     let value = serde_json::json!({
         "source":"antigravity_conversion", "cascadeId":id,
         "conversationFile":state, "server_pid":pid, "status":status, "error":error,
+        "dataDir": data_dir(path),
     });
     write_json(
         &destination(path, spool).with_extension("conversion-state.json"),

@@ -95,7 +95,7 @@ impl<R: Read> Read for PositionReader<R> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScanError {
-    #[error("malformed export: {0}")]
+    #[error("{}", malformed(.0))]
     Malformed(serde_json::Error),
     #[error("reading export: {0}")]
     Input(serde_json::Error),
@@ -103,6 +103,16 @@ pub enum ScanError {
     Callback(String),
     #[error("Serde element bytes differ from observed source bytes")]
     Span,
+}
+
+/// A malformed export, said so a person can act on it: a file that ends
+/// inside its JSON was cut short or is still being written.
+fn malformed(error: &serde_json::Error) -> String {
+    if error.is_eof() {
+        format!("the file ends inside its JSON (cut short, or still being written): {error}")
+    } else {
+        format!("malformed export: {error}")
+    }
 }
 
 #[derive(Default, Debug, Clone, Copy)]
