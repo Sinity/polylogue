@@ -162,3 +162,48 @@ fn a_price_override_file_prices_the_daemons_costs() {
         "{data}"
     );
 }
+
+/// A malformed `prices.toml` is refused with its line and field: status
+/// shows the refusal as a problem and the built-in catalog's hash stays in
+/// force.
+#[test]
+fn status_shows_the_price_catalog_and_a_refused_override_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let archive = dir.path().join("archive");
+    let config = dir.path().join("config");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(config.join("polylogue")).unwrap();
+    std::fs::write(
+        config.join("polylogue/prices.toml"),
+        "[models.\"gpt-6.1-sol\"]\ninput = 1\noutput = 2\nsurcharge = 3\n",
+    )
+    .unwrap();
+    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let _daemon = start_daemon(&env);
+    let status = wait_caught_up(&env);
+    let prices = &status["prices"];
+    assert_eq!(prices["hash"].as_str().unwrap().len(), 64, "{prices}");
+    assert!(
+        !prices["label"]
+            .as_str()
+            .unwrap()
+            .ends_with("with overrides"),
+        "{prices}"
+    );
+    let error = prices["error"].as_str().unwrap();
+    assert!(
+        error.contains("line 4") && error.contains("surcharge"),
+        "{error}"
+    );
+    let out = cli(&env, &["status"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("price overrides refused"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "prices {}",
+            &prices["hash"].as_str().unwrap()[..12]
+        )),
+        "{text}"
+    );
+}

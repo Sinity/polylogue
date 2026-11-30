@@ -295,6 +295,10 @@ fn header(status: &Answer, problems: &[&String], view: &View<'_>) -> Vec<String>
             short_duration(i64::try_from(status.uptime_seconds).unwrap_or(i64::MAX) * 1000)
         ),
         version,
+        format!(
+            "prices {}",
+            &status.prices.hash[..12.min(status.prices.hash.len())]
+        ),
     ];
     if let Some(archive) = &status.archive {
         parts.push(clean(&archive.display().to_string()));

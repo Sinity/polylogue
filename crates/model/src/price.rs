@@ -112,10 +112,56 @@ impl schemars::JsonSchema for Multiplier {
     }
 }
 
+/// The UTC day a catalog row applies from (`2026-10-06`), held as the Unix
+/// milliseconds of that day's start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Effective {
+    from_ms: i64,
+}
+
+impl TryFrom<String> for Effective {
+    type Error = String;
+    fn try_from(text: String) -> Result<Self, String> {
+        let date: jiff::civil::Date = text
+            .parse()
+            .map_err(|_| format!("effective date {text:?} is not a YYYY-MM-DD day"))?;
+        let start = date
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .map_err(|error| format!("effective date {text:?}: {error}"))?;
+        Ok(Self {
+            from_ms: start.timestamp().as_millisecond(),
+        })
+    }
+}
+
+impl From<Effective> for String {
+    fn from(effective: Effective) -> Self {
+        jiff::Timestamp::from_millisecond(effective.from_ms)
+            .expect("an effective day is a valid time")
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .date()
+            .to_string()
+    }
+}
+
+impl schemars::JsonSchema for Effective {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Effective".into()
+    }
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({"type":"string","format":"date"})
+    }
+}
+
 /// List prices in USD per million tokens.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Price {
+    /// The day the row applies from; a row without one applies at every
+    /// time, an untimed response included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective: Option<Effective>,
     pub input: Rate,
     #[serde(default)]
     pub cached_input: Option<Rate>,
@@ -167,12 +213,72 @@ impl Price {
     }
 }
 
+/// A model's catalog rows: one row, or several with different effective
+/// days, written as one table or a list of them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rows(Vec<Price>);
+
+impl Serialize for Rows {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0.as_slice() {
+            [one] => one.serialize(serializer),
+            rows => rows.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Rows {
+    /// One table or a list of them, keeping the row's own error (its field
+    /// and, from a file, its line) rather than a failed guess at the shape.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Shape;
+        impl<'de> serde::de::Visitor<'de> for Shape {
+            type Value = Rows;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a price row or a list of price rows")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Rows, A::Error> {
+                Price::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(|row| Rows(vec![row]))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Rows, A::Error> {
+                Vec::<Price>::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))
+                    .map(Rows)
+            }
+        }
+        deserializer.deserialize_any(Shape)
+    }
+}
+
+impl Rows {
+    /// The row in force at `at` (Unix ms): the latest one effective on or
+    /// before it. An untimed response takes only a row without a day.
+    fn at(&self, at: Option<i64>) -> Option<&Price> {
+        self.0
+            .iter()
+            .filter(|row| match (row.effective, at) {
+                (None, _) => true,
+                (Some(effective), Some(at)) => effective.from_ms <= at,
+                (Some(_), None) => false,
+            })
+            .max_by_key(|row| row.effective)
+    }
+
+    /// Replaces the row with `row`'s effective day, or adds it.
+    fn set(&mut self, row: Price) {
+        self.0
+            .retain(|existing| existing.effective != row.effective);
+        self.0.push(row);
+        self.0.sort_by_key(|row| row.effective);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Catalog {
     /// A label shown beside the catalog's content hash. The hash, not this
     /// label, decides when stored costs are recomputed.
     pub version: String,
-    models: BTreeMap<String, Price>,
+    models: BTreeMap<String, Rows>,
 }
 
 impl Catalog {
@@ -207,23 +313,49 @@ impl Catalog {
         }
     }
 
+    /// The catalog's version: the BLAKE3 hash of its whole content, in hex.
+    /// A changed row moves it; the label beside it never decides anything.
+    pub fn hash(&self) -> String {
+        let bytes = serde_json::to_vec(self).expect("a catalog serializes");
+        blake3::hash(&bytes).to_hex().to_string()
+    }
+
     /// This catalog with the user's override rows: each replaces the row of
-    /// the same model name or adds one. The result's content hash, and so
-    /// its summaries' versions, differ from this catalog's whenever a row
-    /// changes.
-    pub fn with_overrides(&self, rows: BTreeMap<String, Price>) -> Catalog {
+    /// the same model and effective day or adds one. The result's content
+    /// hash, and so its summaries' versions, differ from this catalog's
+    /// whenever a row changes.
+    pub fn with_overrides(&self, overrides: BTreeMap<String, Rows>) -> Catalog {
         let mut catalog = self.clone();
-        if !rows.is_empty() {
+        if !overrides.is_empty() {
             catalog.version = format!("{} with overrides", self.version);
         }
-        catalog.models.extend(rows);
+        for (model, rows) in overrides {
+            let existing = catalog
+                .models
+                .entry(model)
+                .or_insert_with(|| Rows(Vec::new()));
+            for row in rows.0 {
+                existing.set(row);
+            }
+        }
         catalog
     }
 
     /// The price for a model as a tool names it. Tools add vendor prefixes,
     /// release dates and context-size tags to the catalog's names; those are
     /// removed in turn until a name matches.
-    pub fn price(&self, model: &str) -> Option<&Price> {
+    /// The row in force at `at` (Unix ms) is the latest one effective on or
+    /// before it.
+    pub fn price(&self, model: &str, at: Option<i64>) -> Option<&Price> {
+        self.rows(model)?.at(at)
+    }
+
+    /// Whether the catalog has any row for the model, at any time.
+    pub fn knows(&self, model: &str) -> bool {
+        self.rows(model).is_some()
+    }
+
+    fn rows(&self, model: &str) -> Option<&Rows> {
         let mut name = model.trim();
         if let Some(p) = self.models.get(name) {
             return Some(p);
@@ -238,11 +370,11 @@ impl Catalog {
         self.models.get(strip_date(name))
     }
 
-    /// API-equivalent cost of one response in nano-USD, or `None` when the
-    /// model is unpriced or a kind of token it carries has no price or was
-    /// not reported.
-    pub fn cost_nusd(&self, model: Option<&str>, usage: &Usage) -> Option<i64> {
-        let price = self.price(model?)?;
+    /// API-equivalent cost of one response at `at` (Unix ms) in nano-USD,
+    /// or `None` when the model has no row in force then, or a kind of token
+    /// it carries has no price or was not reported.
+    pub fn cost_nusd(&self, model: Option<&str>, at: Option<i64>, usage: &Usage) -> Option<i64> {
+        let price = self.price(model?, at)?;
         let tier = price.tier_multiplier(usage.service_tier.as_deref())?;
         let speed = price.tier_multiplier(usage.speed.as_deref())?;
         // Input and output are reported for every response; without them

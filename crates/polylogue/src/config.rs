@@ -283,6 +283,9 @@ pub struct Config {
     pub identity: Identity,
     pub requests: polylogue_model::user::RequestMetadata,
     pub notices: NoticeDeployment,
+    /// Why `prices.toml` was refused, when it was: costs use the built-in
+    /// prices and status shows this.
+    pub prices_error: Option<String>,
     pub notification_bus_address: Option<String>,
     pub embedding_credentials: crate::embeddings::Credentials,
     standalone_day: Option<DaySetting>,
@@ -631,7 +634,7 @@ impl Startup {
             tool_dirs.insert(variable.to_string(), dir);
         }
         let notices = NoticeDeployment::read(&base.join("notices.toml"))?;
-        install_prices(&base.join("prices.toml"));
+        let prices_error = install_prices(&base.join("prices.toml"));
         let notification_bus_address = process
             .environment
             .text("DBUS_SESSION_BUS_ADDRESS")?
@@ -656,6 +659,7 @@ impl Startup {
             ),
             identity,
             notices,
+            prices_error,
             notification_bus_address,
             embedding_credentials: crate::embeddings::Credentials::new(
                 process
@@ -731,6 +735,7 @@ impl Config {
                 engine.clock.clone(),
             ),
             notices: NoticeDeployment::default(),
+            prices_error: None,
             notification_bus_address: None,
             embedding_credentials: crate::embeddings::Credentials::new(None),
             standalone_day: Some(
@@ -818,14 +823,15 @@ pub(crate) fn mode_refusal(path: &Path) -> Option<crate::daemon::service::ModeRe
 }
 
 /// The user's price overrides in `prices.toml` (`docs/measures.md`, The
-/// price catalog): `[models.NAME]` tables with a catalog row's rates, each
-/// replacing the built-in row of that model or adding one. No file is no
+/// price catalog): a `[models.NAME]` table, or `[[models.NAME]]` tables
+/// with `effective` days, holding a catalog row's rates; each replaces the
+/// built-in row of that model and effective day or adds one. No file is no
 /// override.
 pub(crate) fn price_overrides(path: &Path) -> Result<Option<polylogue_model::Catalog>, String> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Overrides {
-        models: BTreeMap<String, polylogue_model::price::Price>,
+        models: BTreeMap<String, polylogue_model::price::Rows>,
     }
     let text = optional_file(path).map_err(|error| error.to_string())?;
     let Some(text) = text else {
@@ -840,18 +846,18 @@ pub(crate) fn price_overrides(path: &Path) -> Result<Option<polylogue_model::Cat
 
 /// Prices this process's costs with the built-in table and the overrides in
 /// `path`. A malformed file is refused with its line and field, and the
-/// built-in table stays in force.
-fn install_prices(path: &Path) {
+/// built-in table stays in force; the refusal is returned for status.
+fn install_prices(path: &Path) -> Option<String> {
     let installed = price_overrides(path).and_then(|catalog| match catalog {
         Some(catalog) => polylogue_model::Catalog::install(catalog),
         None => Ok(()),
     });
-    if let Err(error) = installed {
-        polylogue_store::log!(
-            warning,
-            "price overrides refused, built-in prices stay in force: {error}"
-        );
-    }
+    let error = installed.err()?;
+    polylogue_store::log!(
+        warning,
+        "price overrides refused, built-in prices stay in force: {error}"
+    );
+    Some(error)
 }
 
 #[cfg(test)]

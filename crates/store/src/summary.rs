@@ -117,8 +117,7 @@ impl Version {
         Ok(match self {
             Self::Rules(n) => n.to_string(),
             Self::Catalog(n) => {
-                let hash = blake3::hash(&serde_json::to_vec(catalog)?);
-                serde_json::to_string(&("catalog", n, &catalog.version, hash.to_hex().as_str()))?
+                serde_json::to_string(&("catalog", n, &catalog.version, catalog.hash()))?
             }
         })
     }

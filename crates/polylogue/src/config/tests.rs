@@ -605,7 +605,7 @@ fn price_overrides_replace_rows_and_a_malformed_file_names_its_line_and_field() 
         ..Default::default()
     };
     assert_eq!(
-        catalog.cost_nusd(Some("claude-opus-4-1"), &usage),
+        catalog.cost_nusd(Some("claude-opus-4-1"), None, &usage),
         Some(3_500_000)
     );
     std::fs::write(
