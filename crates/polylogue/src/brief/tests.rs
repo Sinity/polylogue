@@ -1506,10 +1506,16 @@ fn a_morrow_brief_names_an_unloaded_scope_and_an_unrecorded_directory() {
         assert!(!prepared.empty);
     }
     let mut runtime = crate::test_daemon::start_runtime(&archive.root, archive.config()).unwrap();
-    // A brief never waits for the map of sessions by directory; until the daemon's first
-    // read of it finishes the brief says it has not loaded (checked above),
-    // so wait for that read before asking.
-    runtime.daemon.scope.read(None, |_| ());
+    // The daemon can load the map before startup recomputation invalidates
+    // it. Wait until status confirms the current map after that work.
+    let mut wait = crate::test_daemon::Call::new("status", serde_json::json!({"wait":"60s"}));
+    wait.deadline = command_surface::Deadline::None;
+    let status = crate::protocol::into_value(wait.answer(&runtime.daemon)).unwrap();
+    assert_eq!(status["caught_up"], true, "{status}");
+    assert_eq!(
+        status["cache"]["sessions_by_directory_loaded"], true,
+        "{status}"
+    );
     let reply = crate::test_answers::step(crate::test_daemon::call(
         &runtime.daemon,
         "rows",
@@ -1524,7 +1530,9 @@ fn a_morrow_brief_names_an_unloaded_scope_and_an_unrecorded_directory() {
             .text
             .lines()
             .find(|line| line.starts_with("No session is recorded")),
-        Some("No session is recorded for this directory: /an/unrecorded/dir.")
+        Some("No session is recorded for this directory: /an/unrecorded/dir."),
+        "{}",
+        reply.prepared.text
     );
     runtime.shutdown().unwrap();
 }
