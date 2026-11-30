@@ -39,6 +39,12 @@ impl InputState {
         }
     }
 
+    /// Planned but never read: no facts observed, no failed read, nothing
+    /// stored.
+    pub(crate) fn never_read(&self) -> bool {
+        self.facts.is_none() && self.unread.is_none() && self.stored == 0 && self.chain.is_none()
+    }
+
     /// Take a chain's stored length.
     pub(crate) fn take_progress(&mut self, progress: &LatestChain) {
         self.chain = Some(progress.chain);
