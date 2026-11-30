@@ -449,13 +449,10 @@ fn compose(
     if let Some(count) = snapshot.and_then(|snapshot| snapshot.drive_undownloadable_revisions)
         && count > 0
     {
-        answer.envelope.notes.push(
-            format!(
-                "Drive declined to serve {count} AI Studio prompt {}",
-                if count == 1 { "revision" } else { "revisions" }
-            )
-            .into(),
-        );
+        answer.envelope.notes.push(format!(
+            "Drive declined to serve {count} AI Studio prompt {}",
+            if count == 1 { "revision" } else { "revisions" }
+        ));
     }
     answer
 }
