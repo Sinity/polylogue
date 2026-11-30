@@ -106,3 +106,28 @@ fn a_stored_group_is_one_row_per_body_and_leaves_once_nothing_names_it() {
         .unwrap();
     assert!(second.group > first.group);
 }
+
+/// A group the writer stores is read back from the bytes it was compressed
+/// from, without decoding the stored body: composition and the summaries
+/// after the commit read what the transaction wrote.
+#[test]
+fn a_stored_group_is_read_without_decoding_its_body() {
+    let conn = index();
+    let mut keys = KeysByHash::default();
+    let mut packer = Packer::default();
+    let placed = packer.add(b"{\"handed\":\"on\"}").unwrap();
+    let groups = packer.finish().unwrap();
+    let range = StoredGroupRows::new(&groups)
+        .place(&conn, &mut keys, placed)
+        .unwrap();
+    // A body that does not decode: only the handed-on bytes can answer.
+    conn.execute(
+        "UPDATE content_group SET body = x'00' WHERE id = ?1",
+        [range.group],
+    )
+    .unwrap();
+    assert_eq!(
+        Reader::default().bytes(&conn, range).unwrap(),
+        b"{\"handed\":\"on\"}"
+    );
+}
