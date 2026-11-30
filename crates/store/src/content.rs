@@ -192,6 +192,7 @@ struct Appended {
     /// new file under the same name.
     inode: u64,
     unsynced: bool,
+    directory_unsynced: bool,
 }
 
 thread_local! {
@@ -225,6 +226,7 @@ fn append(conn: &Connection, body: &[u8]) -> Result<Option<i64>> {
                     file,
                     inode,
                     unsynced: false,
+                    directory_unsynced: true,
                 },
             );
         }
@@ -239,12 +241,20 @@ fn append(conn: &Connection, body: &[u8]) -> Result<Option<i64>> {
 /// Syncs what this thread appended to the content file of the index at
 /// `index_db` and has not synced yet. A connection that writes an index
 /// calls it before each commit ([`sync_before_commits`]).
-fn sync_appended(index_db: &std::path::Path) -> std::io::Result<()> {
+fn sync_appended(path: &std::path::Path) -> std::io::Result<()> {
     APPENDED.with(|held| {
-        if let Some(appended) = held.borrow_mut().get_mut(&file_path(index_db))
+        if let Some(appended) = held.borrow_mut().get_mut(path)
             && appended.unsynced
         {
             appended.file.sync_data()?;
+            // A commit must survive losing power even when it names the
+            // first group in a newly created content file.
+            if appended.directory_unsynced
+                && let Some(dir) = path.parent()
+            {
+                std::fs::File::open(dir)?.sync_all()?;
+                appended.directory_unsynced = false;
+            }
             appended.unsynced = false;
         }
         Ok(())
@@ -254,12 +264,11 @@ fn sync_appended(index_db: &std::path::Path) -> std::io::Result<()> {
 /// Makes every commit of `conn`, a connection that writes the index at
 /// `index_db`, sync the content file first. A sync that fails turns the
 /// commit into a rollback.
-pub(crate) fn sync_before_commits(
-    conn: &Connection,
-    index_db: &std::path::Path,
-) -> rusqlite::Result<()> {
-    let index_db = index_db.to_owned();
-    conn.commit_hook(Some(move || match sync_appended(&index_db) {
+pub(crate) fn sync_before_commits(conn: &Connection) -> rusqlite::Result<()> {
+    let Some(path) = file_of(conn) else {
+        return Ok(());
+    };
+    conn.commit_hook(Some(move || match sync_appended(&path) {
         Ok(()) => false,
         Err(error) => {
             crate::log!(error, "syncing the index's content file: {error}");
