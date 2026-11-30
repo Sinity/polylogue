@@ -113,6 +113,53 @@ fn hook_carrier_batches_keep_bytes_duplicate_paths_members_and_repeat() {
     );
 }
 
+#[test]
+fn individually_named_hook_files_share_a_commit_and_keep_path_receipts() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let mut paths = Vec::new();
+    let mut hashes = Vec::new();
+    for ordinal in 0..128 {
+        let path = home.dir.path().join(format!("{ordinal:032x}.json"));
+        let bytes = format!(
+            r#"{{"event_id":"{ordinal:032x}","event_type":"PreToolUse","provider":"claude-code","session_id":"synthetic-hooks","observed_at_ms":{}}}"#,
+            1_789_815_097_000_u64 + ordinal
+        );
+        std::fs::write(&path, &bytes).unwrap();
+        paths.push(path);
+        hashes.push(polylogue_model::BlobHash::of(bytes.as_bytes()));
+    }
+    let missing = home.dir.path().join("missing.json");
+    paths.insert(17, missing.clone());
+    let (mut engine, _lock) = engine(&home, 64);
+    let options = ImportOptions {
+        origin: Some("hook-spool".into()),
+        ..Default::default()
+    };
+    let first = engine.import_with_options(&paths, &options).unwrap();
+    let expected_paths: Vec<_> = paths
+        .iter()
+        .filter(|path| **path != missing)
+        .cloned()
+        .collect();
+    assert_eq!(first.imported, expected_paths);
+    assert_eq!(first.refused.len(), 1);
+    assert_eq!(first.refused[0].path, missing);
+    assert!(first.pass.errors.is_empty(), "{:?}", first.pass.errors);
+    assert_eq!(first.pass.segment_syncs, 1);
+    assert_eq!(first.packages.len(), expected_paths.len());
+    for ((package, path), hash) in first.packages.iter().zip(&expected_paths).zip(&hashes) {
+        assert_eq!(package.path, *path);
+        assert_eq!(package.original, Some(*hash));
+    }
+    let repeat = engine.import_with_options(&paths, &options).unwrap();
+    assert_eq!(repeat.already_stored, expected_paths);
+    assert_eq!(repeat.pass.segment_syncs, 0);
+    assert_eq!(
+        home.count("SELECT count(*) AS n FROM event WHERE kind='hook_pre_tool_use'"),
+        128
+    );
+}
+
 fn spool_tree(root: &Path) {
     let write = |path: &str, text: &str| {
         let path = root.join(path);
