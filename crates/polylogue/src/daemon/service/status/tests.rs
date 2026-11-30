@@ -145,7 +145,13 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
     let deep = ReadLimit::without_deadline(Default::default());
     let mut plain_wait = Call::new("status", json!({"wait":"1m"})).within(&plain);
     plain_wait.deadline = command_surface::Deadline::None;
-    let mut deep_wait = Call::new("status", json!({"wait":"1m", "vectors":true})).within(&deep);
+    // The vector request must remain pending even if the scope worker
+    // publishes a fresh snapshot before the index changes.
+    let mut deep_wait = Call::new(
+        "status",
+        json!({"wait":"1m", "vectors":true, "after_changes":u64::MAX}),
+    )
+    .within(&deep);
     deep_wait.deadline = command_surface::Deadline::None;
 
     std::thread::scope(|scope| {
@@ -184,10 +190,10 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
         assert_eq!(value["figures_from"]["kind"], "snapshot");
         assert_eq!(value["store"]["messages"], 1, "{value}");
         assert_eq!(value["caught_up"], true);
-        assert_eq!(
-            crate::test_answers::refusal(vector_reply).code.as_deref(),
-            Some("scope_changed")
-        );
+        let command_surface::Outcome::Error(error) = vector_reply.outcome else {
+            panic!("expected the vector wait to refuse the new index: {vector_reply:?}");
+        };
+        assert_eq!(error.code.as_deref(), Some("scope_changed"));
     });
 }
 
