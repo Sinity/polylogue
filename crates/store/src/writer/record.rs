@@ -116,7 +116,7 @@ impl WriterRecord {
     pub fn line(&self) -> String {
         let per = |n: u64| n as f64 / self.messages.max(1) as f64;
         format!(
-            "{} transactions of {} groups, {} messages ({} inserted as planned, {} composed on the writer; \
+            "{} transactions, {} groups of parsed rows, {} messages ({} inserted as planned, {} composed on the writer; \
              {} events inserted as planned; {} plans taken, {} made again on the writer), {} rows, \
              {} statements ({:.1} per message, {:.1} writing parse rows), \
              {} VM steps ({:.0} per message, {:.0} writing parse rows), \
