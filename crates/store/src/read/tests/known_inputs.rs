@@ -1,32 +1,122 @@
-use super::*;
-use rusqlite::{Connection, params};
+use crate::Change;
+use crate::fixture::writer::{SourceStep, WriterArchive, seen, step};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+const SESSION: &str = "/home/op/session.jsonl";
+
+/// An observation by `machine` at `path` at `seen_at`, of the file with
+/// these facts (`None`: a file gone).
+fn observed(
+    machine: &str,
+    path: &str,
+    seen_at: i64,
+    facts: Option<(u64, u64, u64, i128, i128)>,
+) -> Option<crate::Observation> {
+    let mut observation = seen(machine, path, seen_at);
+    observation.facts = facts.map(
+        |(device, inode, size, mtime_ns, ctime_ns)| crate::FileFacts {
+            device,
+            inode,
+            size,
+            mtime_ns,
+            ctime_ns,
+        },
+    );
+    Some(observation)
+}
+
+/// A step of `input` (a Codex rollout).
+fn rollout<'a>(
+    input: &'a str,
+    change: Change,
+    observation: Option<crate::Observation>,
+    bytes: &'a [u8],
+    length: u64,
+) -> SourceStep<'a> {
+    SourceStep {
+        input,
+        format: "codex-rollout",
+        change,
+        observation,
+        bytes,
+        length,
+    }
+}
+
 #[test]
 fn known_inputs_choose_the_latest_usable_observation() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let archive = Connection::open(fixture.archive.paths.inputs_db()).unwrap();
-    archive.execute_batch(
-        "INSERT INTO input VALUES ('watched','codex-rollout'),('manual','codex-rollout'),('other','codex-rollout');
-         INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES ('watched',1,'first',1,10,1),('watched',2,'appended',1,20,2),('manual',1,'imported',1,5,3),('manual',2,'appended',1,7,4),('other',1,'first',1,99,4);
-         INSERT INTO observation(id,input,machine,path_bytes,kind,file_device,file_inode,file_length,file_mtime_ns,file_ctime_ns,polylogue_version,seen_at,commit_number) VALUES
-           ('01-first','watched','m', CAST('/home/op/session.jsonl' AS BLOB),'first',1,2,10,3,4,'test',100,10),
-           ('02-gone','watched','m', CAST('/home/op/session.jsonl' AS BLOB),'deleted',NULL,NULL,NULL,NULL,NULL,'test',50,11),
-           ('03-manual','manual','m', CAST('/home/op/session.jsonl' AS BLOB),'imported',5,6,5,7,8,'test',300,12),
-           ('04-manual-tail','manual','m', CAST('/home/op/session.jsonl' AS BLOB),'appended',5,6,7,7,8,'test',200,13),
-           ('05-facts','watched','m', CAST('/home/op/renamed.jsonl' AS BLOB),'back',9,10,20,11,12,'test',40,14),
-           ('06-other','other','other-machine', CAST('/home/op/session.jsonl' AS BLOB),'first',13,14,99,15,16,'test',500,15);"
-    ).unwrap();
-    let index = Connection::open(fixture.archive.index_db()).unwrap();
-    index
-        .execute_batch(
-            "INSERT INTO input_key(id) VALUES ('watched');
-         INSERT INTO parse_state(input_pk,chain,state,parser_version,parsed_length,waiting)
-         SELECT pk,1,'parsed','v',17,3 FROM input_key WHERE id='watched';",
-        )
-        .unwrap();
+    let fixture = WriterArchive::new();
+    // `watched`: 10 bytes, 10 more at the same file, the file gone, then
+    // seen back holding them at another path.
+    fixture.store_step(rollout(
+        "watched",
+        Change::First,
+        observed("m", SESSION, 100, Some((1, 2, 10, 3, 4))),
+        &[b'r'; 10],
+        10,
+    ));
+    fixture.store_step(rollout(
+        "watched",
+        Change::Appended { from: 10 },
+        None,
+        &[b'r'; 10],
+        20,
+    ));
+    fixture.store_step(rollout(
+        "watched",
+        Change::Disappeared,
+        observed("m", SESSION, 50, None),
+        b"",
+        20,
+    ));
+    // An import of the same path, named by its bytes.
+    let manual = polylogue_model::BlobHash::of(&[b'r'; 5]).to_string();
+    let mut import = observed("m", SESSION, 300, Some((5, 6, 5, 7, 8)));
+    if let Some(observation) = &mut import {
+        observation.import = Some(crate::ImportMember {
+            version: 1,
+            import_id: "import-manual".into(),
+            member: "session.jsonl".into(),
+            format: None,
+            authorship: None,
+        });
+    }
+    fixture.store_step(rollout(&manual, Change::First, import, &[b'r'; 5], 5));
+    fixture.store_step(rollout(
+        "watched",
+        Change::Unchanged,
+        observed("m", "/home/op/renamed.jsonl", 40, Some((9, 10, 20, 11, 12))),
+        b"",
+        20,
+    ));
+    fixture.store_step(rollout(
+        "other",
+        Change::First,
+        observed("other-machine", SESSION, 500, Some((13, 14, 99, 15, 16))),
+        &[b'r'; 99],
+        99,
+    ));
+    // `watched` parsed to 17 of its 20 bytes, reading to their end.
+    let mut parse = step(
+        "watched",
+        "codex-rollout",
+        SESSION,
+        Default::default(),
+        0,
+        19,
+    );
+    parse.change = Change::Reparse { chain: 1 };
+    parse.observation = None;
+    parse.parse = vec![crate::writer::ParsePart::new(
+        Default::default(),
+        Default::default(),
+        0..17,
+        true,
+    )];
+    parse.parse[0].parse_version = "v".into();
+    fixture.writer.send(parse).unwrap();
+    assert!(fixture.writer.flush().unwrap().errors.is_empty());
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let watched = reader.known_watched_inputs("m").unwrap();
@@ -54,8 +144,8 @@ fn known_inputs_choose_the_latest_usable_observation() {
         .iter()
         .find(|k| k.path == "/home/op/session.jsonl")
         .unwrap();
-    assert_eq!(imported.input_id, "manual");
-    assert_eq!(imported.stored, 7);
+    assert_eq!(imported.input_id, manual);
+    assert_eq!(imported.stored, 5);
     assert_eq!(imported.state, polylogue_model::chain::ChainState::Unparsed);
     assert_eq!(
         reader.known_inputs("other-machine").unwrap()[0].input_id,
@@ -70,37 +160,49 @@ fn known_inputs_choose_the_latest_usable_observation() {
 }
 
 fn lookup_work(history: usize, point: bool, unrelated: usize) -> usize {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let mut archive = Connection::open(fixture.archive.paths.inputs_db()).unwrap();
-    let tx = archive.transaction().unwrap();
-    tx.execute("INSERT INTO input VALUES ('watched','codex-rollout')", [])
-        .unwrap();
-    for number in 1..=history {
-        tx.execute(
-            "INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES ('watched',?1,'appended',1,?1,?1)",
-            [number as i64],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO observation(id,input,machine,path_bytes,kind,file_length,polylogue_version,seen_at,commit_number)
-             VALUES (?1,'watched','m', CAST('/home/op/session.jsonl' AS BLOB),'appended',?2,'test',?2,?2)",
-            params![number.to_string(), number as i64],
-        )
-        .unwrap();
+    // Each append is seen as another file (inode) at the one path, so each
+    // records an observation.
+    let fixture = WriterArchive::new();
+    let mut steps = vec![rollout(
+        "watched",
+        Change::First,
+        observed("m", SESSION, 1, Some((1, 1, 1, 1, 1))),
+        b"r",
+        1,
+    )];
+    for number in 2..=history as u64 {
+        steps.push(rollout(
+            "watched",
+            Change::Appended { from: number - 1 },
+            observed(
+                "m",
+                SESSION,
+                number as i64,
+                Some((1, number, number, number.into(), number.into())),
+            ),
+            b"r",
+            number,
+        ));
+    }
+    // One commit per step of `watched`, as each was seen apart; the
+    // unrelated history in one.
+    for watched in steps.drain(..) {
+        fixture.store_step(watched);
     }
     if unrelated > 0 {
-        tx.execute("INSERT INTO input VALUES ('unrelated','codex-rollout')", [])
-            .unwrap();
-        for number in 1..=unrelated {
-            tx.execute(
-                "INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES ('unrelated',?1,'appended',1,?1,?1)",
-                [number as i64],
-            )
-            .unwrap();
+        // Revisions of another input, never observed.
+        steps.push(rollout("unrelated", Change::First, None, b"r", 1));
+        for number in 2..=unrelated as u64 {
+            steps.push(rollout(
+                "unrelated",
+                Change::Appended { from: number - 1 },
+                None,
+                b"r",
+                number,
+            ));
         }
+        fixture.store_steps(steps);
     }
-    tx.commit().unwrap();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let steps = Arc::new(AtomicUsize::new(0));

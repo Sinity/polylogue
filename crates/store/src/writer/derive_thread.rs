@@ -268,7 +268,7 @@ impl Worker {
         }
         let end_states = Arc::clone(&self.end_states);
         let pass = match self.open().and_then(|_| {
-            crate::summary::Pass::builtin()?
+            crate::summary::Pass::active()?
                 .keeping_end_states(self.conn.as_ref().expect("opened"), end_states)
         }) {
             Ok(pass) => pass,
@@ -323,7 +323,7 @@ impl Worker {
     ) -> Result<u64> {
         self.open()?;
         let conn = self.conn.as_ref().expect("opened above");
-        let pass = crate::summary::Pass::builtin()?
+        let pass = crate::summary::Pass::active()?
             .keeping_end_states(conn, Arc::clone(&self.end_states))?;
         let queue = &self.queue;
         let stopping = &self.stopping;

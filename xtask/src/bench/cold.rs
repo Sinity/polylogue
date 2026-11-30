@@ -243,27 +243,53 @@ impl Judged<'_> {
         if self.walked { &UNREAD[1..] } else { UNREAD }
     }
 
-    /// Every discovered input is read: nothing unread missing, and caught
-    /// up unless the only thing in the way is a later check of the folders.
-    /// Status judges this against what it has found so far; the caller
-    /// adds that the imports have returned.
+    /// A status from before `missing` existed (the reference build
+    /// `4f598f425` reports `freshness` instead), judged by that.
+    fn legacy(&self) -> bool {
+        self.status.get("missing").is_none() && self.status.get("freshness").is_some()
+    }
+
+    fn fresh(&self, dimension: &str) -> bool {
+        self.status["freshness"]["local"][dimension]["state"] == "complete"
+    }
+
+    /// Session summaries still to compute, under either name the status
+    /// has used (`summaries_due`, then `summaries_pending`).
+    fn summaries_left(&self) -> bool {
+        ["summaries_pending", "summaries_due"]
+            .iter()
+            .any(|name| self.status["store"][name].as_u64().is_some_and(|n| n > 0))
+    }
+
+    /// Parsing settles independently of search and session details.
     pub fn parsed(&self) -> bool {
-        (self.status["caught_up"] == true || (self.walked && checking(self.status)))
+        let initial_scan_ended = self.walked || self.status["caught_up"] == true;
+        if self.legacy() {
+            return initial_scan_ended && self.fresh("parsing");
+        }
+        initial_scan_ended
+            && self.status["store"].is_object()
             && !missing_any(self.status, self.unread())
     }
 
     pub fn searched(&self) -> bool {
         self.parsed()
-            && !missing_any(self.status, &["search_text"])
+            && (if self.legacy() {
+                self.fresh("search")
+            } else {
+                !missing_any(self.status, &["search_text"])
+            })
             && self.status["store"]["search_pending"] == 0
     }
 
     pub fn summarized(&self) -> bool {
         self.parsed()
-            && !missing_any(self.status, &["session_details"])
-            && self.status["store"]["summaries_pending"]
-                .as_u64()
-                .is_none_or(|n| n == 0)
+            && (if self.legacy() {
+                self.fresh("derivation")
+            } else {
+                !missing_any(self.status, &["session_details"])
+            })
+            && !self.summaries_left()
     }
 
     /// Everything read, searchable and summarized, with nothing else
@@ -271,6 +297,7 @@ impl Judged<'_> {
     pub fn converged(&self) -> bool {
         self.searched()
             && self.summarized()
+            && (self.status["caught_up"] == true || (self.walked && checking(self.status)))
             && self.status["missing"].as_array().is_none_or(|missing| {
                 missing.iter().all(|m| {
                     m["kind"] == "count_from_previous_run"
@@ -282,9 +309,11 @@ impl Judged<'_> {
 
 /// Whether a run of polls has seen the first check of the folders end.
 pub fn walked<'a>(statuses: impl IntoIterator<Item = &'a Value>) -> bool {
-    statuses
-        .into_iter()
-        .any(|status| status.is_object() && !checking(status))
+    statuses.into_iter().any(|status| {
+        !checking(status)
+            && (status["caught_up"] == true
+                || status["full_scans"].as_u64().is_some_and(|count| count > 0))
+    })
 }
 
 /// One poll of a running daemon.
@@ -610,7 +639,7 @@ impl Run {
         if keep_archive {
             return;
         }
-        for name in ["archive", "home", "exports", "env"] {
+        for name in ["archive", "home", "exports", "imports", "env"] {
             let _ = fs::remove_dir_all(self.dir.join(name));
         }
     }
@@ -691,6 +720,28 @@ pub fn dir_size(dir: &Path) -> u64 {
         .sum()
 }
 
+/// Checks what the import stored. Accepted inputs that are still being
+/// parsed are covered by the later convergence polls.
+pub fn import_incomplete(code: Option<i32>, reply: &Value) -> bool {
+    let report = &reply["value"];
+    !matches!(code, Some(0 | 5))
+        || !report.is_object()
+        || [
+            &report["refused"],
+            &report["pass"]["errors"],
+            &report["readable"]["failed"],
+        ]
+        .iter()
+        .any(|field| field.as_array().is_some_and(|items| !items.is_empty()))
+        || report["record_outcomes"]
+            .as_array()
+            .is_some_and(|outcomes| {
+                outcomes
+                    .iter()
+                    .any(|item| item["unreadable"].as_u64().is_some_and(|n| n > 0))
+            })
+}
+
 /// Offers each export in turn, again after a failure (the daemon may be
 /// restarting), until it returns or the run stops.
 fn import_all(
@@ -724,18 +775,19 @@ fn import_all(
             }
             thread::sleep(Duration::from_secs(2));
         };
-        let packages = reply
-            .value
-            .as_ref()
-            .and_then(|v| v["value"]["packages"].as_array().cloned())
-            .unwrap_or_default();
+        let answer = reply.value.as_ref().unwrap_or(&Value::Null);
+        let report = &answer["value"];
         log.lock().expect("import log").push(json!({
             "export": rel, "offered_seconds": offered,
             "returned_seconds": started.elapsed().as_secs_f64(),
-            "exit_code": reply.code, "outcome": reply.value.as_ref().map(|v| v["outcome"].clone()),
+            "exit_code": reply.code, "outcome": answer["outcome"],
             "attempts": attempts,
-            "sessions": packages.iter().filter_map(|p| p["sessions"].as_u64()).sum::<u64>(),
-            "refused": reply.value.as_ref().and_then(|v| v["value"]["refused"].as_array().map(Vec::len)),
+            "sessions": report["packages"].as_array().into_iter().flatten()
+                .filter_map(|p| p["sessions"].as_u64()).sum::<u64>(),
+            "refused": report["refused"].as_array().map(Vec::len),
+            "incomplete": import_incomplete(reply.code, answer),
+            "error": answer["error"],
+            "missing": answer["missing"],
         }));
         if stop.load(Ordering::Relaxed) {
             return;
@@ -1037,17 +1089,30 @@ pub fn run(
     let log_mark = daemon::log_length(&run.log);
     stop.store(true, Ordering::Relaxed);
     unit_pressure = unit_pressure.add(unit.pressure().unwrap_or_default());
-    let (host_after, host_pressure_after) = (daemon::Host::now(), daemon::Pressure::host());
     accounting = accounting.add(unit.finish(pid, Duration::from_secs(600)));
     // What else ran over the run, from the host's totals less the unit's.
-    let others = host_after.others(host_before, accounting, end_seconds);
+    let (host_after, host_pressure_after) = (daemon::Host::now(), daemon::Pressure::host());
+    let accounted_seconds = started.elapsed().as_secs_f64();
+    let others = host_after.others(host_before, accounting, accounted_seconds);
     let quiet = daemon::quiet(&others);
     for worker in [importer, reader].into_iter().flatten() {
         let _ = worker.join();
     }
     let load = load.finish()?;
     let imports_done = *imports_done.lock().expect("import end");
+    let imports = imports.lock().expect("import log").clone();
+    let incomplete_imports = imports
+        .iter()
+        .filter(|item| item["incomplete"] == true)
+        .count();
+    let outcome = if outcome == "completed" && incomplete_imports > 0 {
+        "imports_incomplete"
+    } else {
+        outcome
+    };
     let found = milestones(&observations, imports_done);
+    let complete_imports = incomplete_imports == 0;
+    let converged = found.converged.filter(|_| complete_imports);
     let instructions = run.wrapper.instructions(&run.dir, run.segments);
     let last_status = observations
         .iter()
@@ -1061,6 +1126,41 @@ pub fn run(
             figures.work(
                 format!("files.{name}_per_input_byte"),
                 Some(*bytes as f64 / sample.bytes.max(1) as f64),
+            );
+        }
+    }
+    // The writer's own record, with the per-message and per-byte figures
+    // that compare runs of any size.
+    let shutdown_log = daemon::log_after(&run.log, log_mark);
+    let writer = daemon::writer_record(&shutdown_log);
+    for (name, value) in &writer {
+        if name.starts_with("time.") {
+            figures.time(format!("writer.{name}_seconds"), Some(*value));
+        } else {
+            figures.work(format!("writer.{name}"), Some(*value));
+        }
+    }
+    if let Some(messages) = writer.get("messages").filter(|m| **m > 0.0) {
+        for (name, per) in [
+            ("statements", "statements_per_message"),
+            ("vm_steps", "vm_steps_per_message"),
+            ("pages_written", "pages_written_per_message"),
+            ("rows", "rows_per_message"),
+            (
+                "content_groups_decoded_on_the_writer",
+                "writer_decodes_per_message",
+            ),
+            ("on_the_summary_thread", "summary_decodes_per_message"),
+        ] {
+            figures.work(
+                format!("writer.{per}"),
+                writer.get(name).map(|v| v / messages),
+            );
+        }
+        if let Some(files) = observations.last().map(|o| &o.archive_files) {
+            figures.work(
+                "index_bytes_per_message",
+                files.get("index").map(|b| *b as f64 / messages),
             );
         }
     }
@@ -1080,18 +1180,35 @@ pub fn run(
         "messages",
         store_number(&last_status, "messages").map(|n| n as f64),
     );
+    if let Some(messages) = store_number(&last_status, "messages").filter(|n| *n > 0) {
+        figures.work(
+            "bytes_written_per_stored_message",
+            accounting
+                .written_bytes
+                .map(|bytes| bytes as f64 / messages as f64),
+        );
+        figures.time(
+            "messages_per_second",
+            converged.map(|seconds| messages as f64 / seconds),
+        );
+    }
     figures.time("first_status_seconds", Some(first_status_seconds));
-    figures.time("parsed_seconds", found.parsed);
-    figures.time("search_complete_seconds", found.search_complete);
-    figures.time("summaries_complete_seconds", found.summaries_complete);
-    figures.time("converged_seconds", found.converged);
+    figures.time("parsed_seconds", found.parsed.filter(|_| complete_imports));
+    figures.time(
+        "search_complete_seconds",
+        found.search_complete.filter(|_| complete_imports),
+    );
+    figures.time(
+        "summaries_complete_seconds",
+        found.summaries_complete.filter(|_| complete_imports),
+    );
+    figures.time("converged_seconds", converged);
     for (origin, seconds) in &found.first_session {
         figures.time(format!("first_session.{origin}"), Some(*seconds));
     }
     for (origin, seconds) in &found.newest_session_complete {
         figures.time(format!("newest_session_complete.{origin}"), Some(*seconds));
     }
-    let imports = imports.lock().expect("import log").clone();
     for (index, import) in imports.iter().enumerate() {
         let took = import["returned_seconds"]
             .as_f64()
@@ -1114,14 +1231,14 @@ pub fn run(
         );
     }
     let reads = read_figures(&mut figures, &reads.lock().expect("read timings"));
-    let time_left = time_left_check(&observations, found.converged);
+    let time_left = time_left_check(&observations, converged);
     for (point, check) in time_left["at"].as_object().into_iter().flatten() {
         figures.time(
             format!("time_left.at_{point}.actual_over_midpoint"),
             check["actual_over_midpoint"].as_f64(),
         );
     }
-    figures.time("wall_seconds", Some(found.converged.unwrap_or(end_seconds)));
+    figures.time("wall_seconds", Some(converged.unwrap_or(end_seconds)));
     let results = Results {
         workload,
         run: run.id.clone(),
@@ -1139,20 +1256,22 @@ pub fn run(
             "index_removed": removed_index,
             "imports": imports,
             "imports_returned_seconds": imports_done,
+            "incomplete_imports": incomplete_imports,
+            "accepted_inputs_settled_seconds": found.converged.filter(|_| !complete_imports),
             "restarts": restarts,
             "reads": reads,
             "probes": probes,
             "sessions_by_origin": observations.last().map(|o| o.origins.clone()),
             "final_status": last_status,
             "opening_steps": daemon::opening_stages(&daemon::log_after(&run.log, 0)),
-            "log_after_stop": daemon::log_after(&run.log, log_mark).lines().collect::<Vec<_>>(),
+            "log_after_stop": shutdown_log.lines().collect::<Vec<_>>(),
             "time_left": time_left,
             "host_load": load.to_json(),
             "beside": {
                 "others": others,
                 "quiet": quiet,
                 "rule": format!("others below {} cores and {} MB/s of disk", daemon::QUIET_CPU_CORES, daemon::QUIET_DISK_MB_PER_S),
-                "host_pressure": host_pressure_after.shares(host_pressure_before, end_seconds),
+                "host_pressure": host_pressure_after.shares(host_pressure_before, accounted_seconds),
                 "unit_pressure": unit_pressure.shares(daemon::Pressure::default(), end_seconds),
             },
         }),

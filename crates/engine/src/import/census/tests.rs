@@ -330,3 +330,31 @@ fn an_import_item_can_be_read_as_a_named_origin() {
     assert!(census.refused.is_empty(), "{:?}", census.refused);
     assert_eq!(census.origins["claude-code"].rows.messages, 3);
 }
+
+/// A session that starts from another's history counts as a session, as
+/// the product counts it, though it adds no message of its own; the
+/// sessions that add messages are counted apart.
+#[test]
+fn a_session_that_repeats_another_s_history_counts_as_a_session() {
+    use polylogue_testkit::claude_user;
+    let home = polylogue_testkit::ClaudeHome::new();
+    std::fs::write(
+        home.file("a.jsonl"),
+        claude_user("u1", "a", "first") + &claude_user("u2", "a", "second"),
+    )
+    .unwrap();
+    std::fs::write(
+        home.file("b.jsonl"),
+        claude_user("u1", "b", "first")
+            + &claude_user("u2", "b", "second")
+            + &claude_user("u3", "b", "third"),
+    )
+    .unwrap();
+    std::fs::write(home.file("c.jsonl"), claude_user("u1", "c", "first")).unwrap();
+    let census = census(std::slice::from_ref(&home.home), &[], &config(&home), 1).unwrap();
+    let claude = &census.origins["claude-code"];
+    assert_eq!(claude.rows.messages, 3);
+    assert_eq!(claude.copies, 3);
+    assert_eq!(claude.sessions.count, 3);
+    assert!(claude.sessions.adding_messages < 3, "{:?}", claude.sessions);
+}

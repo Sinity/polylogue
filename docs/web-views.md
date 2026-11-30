@@ -12,7 +12,7 @@ These views use the [web UI frame](web.md#frame). Session and document reading i
 | [Session reader](#session-reader-ssession) | `/s/SESSION` | `polylogue SESSION read` with every view and show/hide word; `note`, `tag`, `edit`, `withdraw`, `send`, `resume` (with `--in`), `brief` |
 | [Notes, claims, triage](#notes-claims-and-triage-notes-claims-triage) | `/notes`, `/claims`, `/triage` | `polylogue annotations`, `polylogue 'annotations where kind:claim'`, `polylogue triage` |
 | [Review and compare](#review-and-compare-review-compare) | `/review`, `/compare` | `polylogue review`; `judge`; `polylogue result:01JD7Q4M read --view compare --blind` on a saved result; `read --view compare --align prompt\|lineage\|time\|file` |
-| [Judging passes](#judging-passes-judge) | `/judge` | `\| sample`, `\| measure agreement`, forecasts' calibration, passes ([judging.md](judging.md)) |
+| [Rubric runs](#rubric-runs-judge) | `/judge` | `\| sample`, `\| measure agreement`, forecasts' calibration, rubric runs ([judging.md](judging.md)) |
 | [Pages](#pages) | `/pages`, `/page/NAME` | `polylogue pages`; `polylogue page:NAME read` with its views and `--at`; `save page:NAME`, `note --section`, `edit`, `judge`, `withdraw`, `import` of a working copy; `polylogue 'links where target:REF'` for backlinks |
 | [Project story](#project-story) | `/page/NAME` | a page from the `project-story` template |
 | [Workspaces](web.md#workspaces) | `/w/MODE`, `/page/NAME` | a page from the `workspace` template |
@@ -91,18 +91,18 @@ Lines: `polylogue annotations`, `polylogue 'annotations where kind:claim'`, `pol
 
 Lines: `polylogue review`, `polylogue annotation:01JB7Q2M@2 judge accept`, `polylogue 'session:codex:019d0f2a OR session:claude-code:7f3a2c10' read --view compare --align file`, `polylogue 'session:codex:019d0f2a OR session:claude-code:7f3a2c10' save`, `polylogue result:01JD7Q4M read --view compare --blind`, `polylogue result:01JD7Q4M judge A --on correctness --seed 7`.
 
-### Judging passes `/judge`
+### Rubric runs `/judge`
 
-A pass is a rubric applied by an agent over a kept population; this view is where the operator checks one ([judging.md](judging.md#rubrics-and-passes)). The rows behind it are annotations, so every panel is a line.
+This view shows how an agent applied a rubric to a saved result. Its rows are annotations. See [Rubrics and rubric runs](judging.md#rubrics-and-rubric-runs).
 
-- **Passes:** each pass with its rubric and exact revision, author, population (`result:<id>`), coverage (rows with a value or an abstention against the kept rows), abstentions with their reasons, and refused values; **Withdraw the pass** withdraws its whole set in one step.
-- **Sample to judge:** **Draw a sample** keeps a seeded, reproducible sample of the pass's values (`polylogue 'annotations where pass:outcomes-r2 | sample 20 seed 7' save`), and the view prints the seed so the same sample can be drawn again. The sample is then judged one card at a time: the card shows the value, its target with its last messages, and the rubric's field and allowed values, with the annotator's identity hidden until the verdict; **Accept**, **Reject** and **Defer** (`a`, `r`, `d`) judge the exact revision shown, as on [Review](#review-and-compare-review-compare). Pairs of rows from a sample go to [Compare blind](#review-and-compare-review-compare).
-- **Agreement:** the pass against the operator's judgments (`| measure agreement`), with its denominator and the excluded, incompatible and conflicting counts; a selector chooses whose judgments it is measured against (`judged_by:`). A pass with no judged sample shows `not measured`, never a figure.
+- **Rubric runs:** each run with its rubric and exact revision, author, population (`result:<id>`), coverage (rows with a value or an abstention against the saved rows), abstentions with their reasons, and refused values; **Withdraw the rubric run** withdraws its whole set in one step.
+- **Sample to judge:** **Draw a sample** keeps a seeded, reproducible sample of the rubric run's values (`polylogue 'annotations where rubric_run:outcomes-r2 | sample 20 seed 7' save`), and the view prints the seed so the same sample can be drawn again. The sample is then judged one card at a time: the card shows the value, its target with its last messages, and the rubric's field and allowed values, with the annotator's identity hidden until the verdict; **Accept**, **Reject** and **Defer** (`a`, `r`, `d`) judge the exact revision shown, as on [Review](#review-and-compare-review-compare). Pairs of rows from a sample go to [Compare blind](#review-and-compare-review-compare).
+- **Agreement:** the rubric run against the operator's judgments (`| measure agreement`), with its denominator and the excluded, incompatible and conflicting counts; a selector chooses whose judgments it is measured against (`judged_by:`). A rubric run with no judged sample shows `not measured`, never a figure.
 - **Rankings:** over comparisons on one dimension, `| measure ranking` gives win rates and a fitted order, each rank with its number of comparisons; the uncertain pairs are listed as **Compare these** buttons, each the ready `judge` line.
 - **Forecasts' calibration:** forecasts grouped by stated probability against how often they came true, counting only forecasts written before their event resolved, with the count beside every bucket ([judging.md](judging.md#forecasts)).
-- **Run the rubric again:** after the rubric is revised, the same kept population is offered for a new pass, with the line that starts an agent on it; the new pass's values derive from the new revision, and agreement is shown per revision side by side.
+- **Run the rubric again:** after the rubric is revised, the same saved result is offered for a new run, with the line that starts an agent on it; the new run's values derive from the new revision, and agreement is shown per revision side by side.
 
-Lines: `polylogue 'annotations where pass:outcomes-r2 | sample 20 seed 7' save`, `polylogue 'annotations where pass:outcomes-r2 | measure agreement'`, `polylogue 'annotations where kind:comparison on:correctness | measure ranking'`, `polylogue annotation:01JB7Q2M judge accept`.
+Lines: `polylogue 'annotations where rubric_run:outcomes-r2 | sample 20 seed 7' save`, `polylogue 'annotations where rubric_run:outcomes-r2 | measure agreement'`, `polylogue 'annotations where kind:comparison on:correctness | measure ranking'`, `polylogue annotation:01JB7Q2M judge accept`.
 
 ### Pages
 

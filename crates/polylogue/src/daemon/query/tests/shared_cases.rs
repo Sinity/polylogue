@@ -2,7 +2,7 @@
 use super::super::*;
 use super::{fixture_clock, fixture_context, run};
 use polylogue_model::{Precision, SessionId, TimeAccuracy, TimeQuality, Timestamp, Usage};
-use polylogue_store::fixture::{CallFacts, Fixture, MessageFacts, SessionFacts};
+use polylogue_store::fixture::writer::{WriterArchive, message_in, result_block};
 use query_language::cursor::{PageRequest, SealedCursor};
 use query_language::{
     Error, ErrorKind,
@@ -235,11 +235,10 @@ struct Metadata {
 }
 struct Loaded {
     reads: polylogue_store::ReadPool,
-    _fixture: Fixture,
+    _fixture: WriterArchive,
     dataset: Dataset,
     metadata: BTreeMap<(String, String), Metadata>,
     parents: BTreeSet<String>,
-    _directory: tempfile::TempDir,
 }
 /// The installations made so far, newest last. Cases share fixtures and
 /// each case runs every rotation and reversal of its fixture, so a case
@@ -345,84 +344,75 @@ fn extent(at: Option<Timestamp>, accuracy: TimeAccuracy) -> Option<Extent> {
         coarse: accuracy.precision != Some(Precision::Instant),
     })
 }
+/// A message of `session` with no blocks yet, at `at` with `accuracy`.
+fn timed_message(
+    session: &str,
+    id: &str,
+    at: Option<Timestamp>,
+    accuracy: TimeAccuracy,
+) -> polylogue_model::Message {
+    let mut message = message_in(session, id, polylogue_model::Role::Assistant, 0, vec![]);
+    message.at = at;
+    message.at_quality = accuracy.quality;
+    message.at_precision = accuracy.precision;
+    message.at_until = accuracy.until;
+    message
+}
 impl Execution {
     fn load(&mut self, dataset: &Dataset) -> Result<(), Error> {
-        let directory = tempfile::tempdir().map_err(error)?;
-        let mut fixture = Fixture::new(&directory.path().join("archive")).map_err(error)?;
-        let mut sessions = BTreeMap::new();
-        let mut message_keys = BTreeMap::new();
+        let mut fixture = WriterArchive::new();
+        // Each session's facts and messages, written once each: its usage
+        // response first, then its tool calls in the dataset's order.
+        let mut written: BTreeMap<String, (polylogue_model::Session, Vec<_>)> = BTreeMap::new();
         for row in &dataset["sessions"] {
             let name = format!("claude-code:{}", row.id);
             let (at, accuracy) = time(row.time)?;
-            let session = fixture
-                .session(SessionFacts {
-                    id: &name,
-                    repo: string(row.fields.get("repo")),
-                    title: string(row.fields.get("title")),
-                    started: at.map(Timestamp::unix_ms),
-                    last: at.map(Timestamp::unix_ms),
-                    ..Default::default()
-                })
-                .map_err(error)?;
-            fixture.session_time(session, at, accuracy).map_err(error)?;
-            sessions.insert(row.id.clone(), session);
-            let message = fixture
-                .message(
-                    session,
-                    MessageFacts {
-                        id: &format!("claude-code:usage-{}", row.id),
-                        role: "assistant",
-                        written_by: "model",
-                        at: at.map(Timestamp::unix_ms),
-                        // Usage is a parent fact, before the abstract child rows.
-                        seq: Some(-1),
-                        ..Default::default()
-                    },
-                )
-                .map_err(error)?;
-            fixture.message_time(message, at, accuracy).map_err(error)?;
-            fixture
-                .usage(
-                    message,
-                    &Usage {
-                        input: tokens(row.fields.get("input_tokens"))?,
-                        output: tokens(row.fields.get("output_tokens"))?,
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .map_err(error)?;
+            let mut session = polylogue_model::Session::new(
+                SessionId::parse(&name).map_err(error)?,
+                polylogue_model::SessionKind::Main,
+            );
+            session.repo = string(row.fields.get("repo")).map(str::to_owned);
+            session.title = string(row.fields.get("title")).map(|text| polylogue_model::Title {
+                text: text.into(),
+                source: polylogue_model::TitleSource::Generated,
+            });
+            session.started = at;
+            session.started_quality = accuracy.quality;
+            session.started_precision = accuracy.precision;
+            session.started_until = accuracy.until;
+            let mut usage = timed_message(
+                &name,
+                &format!("claude-code:usage-{}", row.id),
+                at,
+                accuracy,
+            );
+            usage.usage = Usage {
+                input: tokens(row.fields.get("input_tokens"))?,
+                output: tokens(row.fields.get("output_tokens"))?,
+                ..Default::default()
+            };
+            written.insert(row.id.clone(), (session, vec![(i64::MIN, usage)]));
         }
         for row in dataset.get("tool_calls").into_iter().flatten() {
-            let session = if let Some(parent) = &row.parent {
-                sessions[parent]
-            } else {
-                // Tool calls still belong to a session when the abstract relation
-                // has no parent. Separate subagents cannot become order neighbours
-                // or extra rows of the outer main-session relation.
-                fixture
-                    .session(SessionFacts {
-                        id: &format!("claude-code:carrier-{}", row.id),
-                        kind: "subagent",
-                        ..Default::default()
-                    })
-                    .map_err(error)?
-            };
             let (at, accuracy) = time(row.time)?;
-            let message = fixture
-                .message(
-                    session,
-                    MessageFacts {
-                        id: &format!("claude-code:{}", row.id),
-                        role: "assistant",
-                        written_by: "model",
-                        at: at.map(Timestamp::unix_ms),
-                        seq: Some(row.order),
-                        ..Default::default()
-                    },
-                )
-                .map_err(error)?;
-            fixture.message_time(message, at, accuracy).map_err(error)?;
+            let key = match &row.parent {
+                Some(parent) => parent.clone(),
+                None => {
+                    // Tool calls still belong to a session when the abstract relation
+                    // has no parent. Separate subagents cannot become order neighbours
+                    // or extra rows of the outer main-session relation.
+                    let carrier = format!("carrier-{}", row.id);
+                    let session = polylogue_model::Session::new(
+                        SessionId::parse(&format!("claude-code:{carrier}")).map_err(error)?,
+                        polylogue_model::SessionKind::Subagent,
+                    );
+                    written.insert(carrier.clone(), (session, vec![]));
+                    carrier
+                }
+            };
+            let session_id = format!("claude-code:{key}");
+            let id = format!("claude-code:{}", row.id);
+            let mut message = timed_message(&session_id, &id, at, accuracy);
             if let Some(parent) = row
                 .parent
                 .as_ref()
@@ -430,34 +420,47 @@ impl Execution {
             {
                 // Known zero child usage leaves an explicitly known parent total
                 // exact; a wholly unknown parent total remains wholly unknown.
-                fixture
-                    .usage(
-                        message,
-                        &Usage {
-                            input: tokens(parent.fields.get("input_tokens"))?.map(|_| 0),
-                            output: tokens(parent.fields.get("output_tokens"))?.map(|_| 0),
-                            ..Default::default()
-                        },
-                        None,
-                    )
-                    .map_err(error)?;
+                message.usage = Usage {
+                    input: tokens(parent.fields.get("input_tokens"))?.map(|_| 0),
+                    output: tokens(parent.fields.get("output_tokens"))?.map(|_| 0),
+                    ..Default::default()
+                };
             }
-            fixture
-                .tool_call(
-                    session,
-                    message,
-                    CallFacts {
-                        tool: "Bash",
-                        action: "shell",
-                        command: Some(&row.id),
-                        outcome: "error",
-                        exit_code: exit_code(row.fields.get("exit_code"))?,
-                        at: at.map(Timestamp::unix_ms),
-                        ..Default::default()
+            // A failed shell call and its result, in the one message.
+            let call_id = format!("{id}-call");
+            message.blocks = vec![
+                polylogue_model::Block::ToolCall {
+                    written_text: None,
+                    run_by_script: false,
+                    call_id: Some(call_id.clone()),
+                    tool: Some("Bash".into()),
+                    action: polylogue_model::ToolAction::Shell,
+                    input: Value::Null,
+                    command: Some(row.id.clone()),
+                    path: None,
+                },
+                result_block(
+                    &call_id,
+                    polylogue_model::ToolOutcome::Error {
+                        reason: exit_code(row.fields.get("exit_code"))?
+                            .map(polylogue_model::ErrorReason::ExitCode),
                     },
-                )
-                .map_err(error)?;
-            message_keys.insert(row.id.clone(), message);
+                    "",
+                ),
+            ];
+            written
+                .get_mut(&key)
+                .ok_or_else(|| error("a tool call names an uninstalled session"))?
+                .1
+                .push((row.order, message));
+        }
+        let mut sessions = BTreeSet::new();
+        for (key, (session, mut messages)) in written {
+            if !key.starts_with("carrier-") {
+                sessions.insert(key);
+            }
+            messages.sort_by_key(|(order, _)| *order);
+            fixture.write_session(session, messages.into_iter().map(|(_, m)| m).collect());
         }
         let mut metadata = BTreeMap::new();
         {
@@ -488,12 +491,8 @@ impl Execution {
                                 message.id.to_string() == format!("claude-code:{}", row.id)
                             })
                             .ok_or_else(|| error("fixture message missing"))?;
-                        (
-                            fixture
-                                .message_order(message_keys[&row.id])
-                                .map_err(error)?,
-                            extent(message.at, message.time_accuracy()),
-                        )
+                        // The message holds the place the dataset's order gave it.
+                        (row.order, extent(message.at, message.time_accuracy()))
                     };
                     metadata.insert(
                         (unit.clone(), row.id.clone()),
@@ -516,8 +515,7 @@ impl Execution {
             _fixture: fixture,
             dataset: dataset.clone(),
             metadata,
-            parents: sessions.into_keys().collect(),
-            _directory: directory,
+            parents: sessions,
         });
         Ok(())
     }

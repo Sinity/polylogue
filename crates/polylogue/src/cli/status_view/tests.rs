@@ -1,7 +1,9 @@
 //! The status view for each situation the daemon can be in
 //! (layout of docs/operations.md#status), written from the expected text.
 use super::*;
-use crate::protocol::status::{CacheSummary, FiguresFrom, NotReadSince, PendingWrites, Version};
+use crate::protocol::status::{
+    CacheSummary, FiguresFrom, NotReadSince, PendingWrites, Prices, Version,
+};
 use polylogue_model::Timestamp;
 use polylogue_store::activity::{EstimateFrom, Stage, Unit};
 use polylogue_store::log::Record;
@@ -44,6 +46,11 @@ fn answer() -> Answer {
                 .into_iter()
                 .map(|(origin, version)| (origin.to_owned(), version.to_owned()))
                 .collect(),
+        },
+        prices: Prices {
+            hash: "4f1c2a9be07d55e3a1".into(),
+            label: "synthetic prices".into(),
+            error: None,
         },
         figures_from: FiguresFrom::Snapshot {
             read_at: at(NOW - MINUTE),
@@ -228,7 +235,7 @@ fn caught_up_and_idle() {
         plain(&status, &[]),
         "\
 polylogue  ✓ up to date · checked 13:58, nothing new
-           daemon 4479 · up 17h35m · polylogue 0.41.0 · /home/op/archive
+           daemon 4479 · up 17h35m · polylogue 0.41.0 · prices 4f1c2a9be07d · /home/op/archive
 
 ARCHIVE    18,204 sessions · 1.92M messages · 412,330 tool calls · 3,110 documents
 
@@ -297,7 +304,7 @@ fn catching_up_after_a_start() {
         plain(&status, &[]),
         "\
 polylogue  ◐ catching up · about 25 min left
-           daemon 4479 · up 6m · polylogue 0.41.0 · /home/op/archive
+           daemon 4479 · up 6m · polylogue 0.41.0 · prices 4f1c2a9be07d · /home/op/archive
 
 NOW        parsing stored files, newest first
            ######################........  76%  112,592 of 147,392 files · 61 files/s · about 10 min left
@@ -339,7 +346,7 @@ fn a_group_recomputed_after_an_upgrade() {
         plain(&status, &[]),
         "\
 polylogue  ◐ computing titles, counts and transcript lines after the upgrade · about 12 min left
-           daemon 4479 · up 17h35m · polylogue 0.41.0 · /home/op/archive
+           daemon 4479 · up 17h35m · polylogue 0.41.0 · prices 4f1c2a9be07d · /home/op/archive
 
 NOW        computing titles, counts and transcript lines: their rules changed in this version
            #########.....................  30%  5,640 of 18,204 sessions · 18 sessions/s · about 12 min left
@@ -368,7 +375,7 @@ fn search_still_filling() {
         plain(&status, &[]),
         "\
 polylogue  ◐ search is filling: 210,000 texts not searchable yet · about 25 min left
-           daemon 4479 · up 17h35m · polylogue 0.41.0 · /home/op/archive
+           daemon 4479 · up 17h35m · polylogue 0.41.0 · prices 4f1c2a9be07d · /home/op/archive
 
 NOW        filling search, newest first
            ##########################....  89%  1.84M of 2.05M texts · 1,400 texts/s · about 25 min left
@@ -386,7 +393,7 @@ fn a_failing_source() {
         plain(&status, &[problem]),
         "\
 polylogue  ⚠ /home/op/.codex/sessions: cannot be read
-           daemon 4479 · up 17h35m · polylogue 0.41.0 · /home/op/archive
+           daemon 4479 · up 17h35m · polylogue 0.41.0 · prices 4f1c2a9be07d · /home/op/archive
 
 PROBLEMS   ⚠ /home/op/.codex/sessions: cannot be read
 "
@@ -417,7 +424,7 @@ fn a_stalled_stage() {
         plain(&status, &["parsing stored files: no progress for 14 min"]),
         "\
 polylogue  ⚠ parsing stored files: no progress for 14 min
-           daemon 4479 · up 17h35m · polylogue 0.41.0 · /home/op/archive
+           daemon 4479 · up 17h35m · polylogue 0.41.0 · prices 4f1c2a9be07d · /home/op/archive
 
 NOW        parsing stored files
            ############..................  40%  60,400 of 147,392 files · no progress for 14m
@@ -458,7 +465,7 @@ fn a_reply_without_figures_and_stages_to_come() {
         plain(&status, &["figures not read yet since the daemon started"]),
         "\
 polylogue  ◐ figures not read yet since the daemon started
-           daemon 4479 · up 17h35m · polylogue 0.41.0 · /home/op/archive
+           daemon 4479 · up 17h35m · polylogue 0.41.0 · prices 4f1c2a9be07d · /home/op/archive
 
 NOW        opening
            ✓ opening the index    in 2s

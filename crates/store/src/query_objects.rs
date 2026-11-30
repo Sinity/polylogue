@@ -149,7 +149,7 @@ pub(crate) fn validate_run(run: &QueryRun) -> Result<()> {
 fn validate_execution(run: &QueryRun, execution: &ExecutionBinding) -> Result<()> {
     if Some(execution.replay.context.query) != run.query_id {
         return Err(crate::StoreError::internal(
-            "a query run's replay context names another question",
+            "a recorded run refers to a different query",
         ));
     }
     for (key, expected) in [
@@ -167,7 +167,7 @@ fn validate_execution(run: &QueryRun, execution: &ExecutionBinding) -> Result<()
             .is_some_and(|recorded| recorded != &expected)
         {
             return Err(crate::StoreError::internal(
-                "a query run's replay context contradicts its read position",
+                "a recorded run carries conflicting archive positions",
             ));
         }
     }

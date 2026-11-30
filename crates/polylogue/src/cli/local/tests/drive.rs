@@ -204,13 +204,13 @@ fn setup(
     id: Option<&str>,
 ) -> (
     tempfile::TempDir,
-    polylogue_store::fixture::Fixture,
+    polylogue_store::fixture::writer::WriterArchive,
     Startup,
 ) {
     let dir = tempfile::tempdir().unwrap();
-    let mut fixture = polylogue_store::fixture::Fixture::new(&dir.path().join("archive")).unwrap();
+    let fixture = polylogue_store::fixture::writer::WriterArchive::new();
     if let Some(id) = id {
-        fixture.setting("drive.client_id", id).unwrap();
+        fixture.setting("drive.client_id", id);
     }
     let startup = Startup::for_test(
         crate::test_daemon::engine_config(dir.path().join("home")),
@@ -509,10 +509,8 @@ fn install_drive_keeps_token_published_during_consent() {
 /// (docs/installing.md, Drive).
 #[test]
 fn install_drive_sends_a_set_client_secret_with_the_exchange_and_the_refresh() {
-    let (_dir, mut fixture, startup) = setup(Some("synthetic-client"));
-    fixture
-        .setting("drive.client_secret", "synthetic-secret")
-        .unwrap();
+    let (_dir, fixture, startup) = setup(Some("synthetic-client"));
+    fixture.setting("drive.client_secret", "synthetic-secret");
     let server = Provider::good();
     let driver = server.driver();
     assert_eq!(install(&startup, &driver, &[]).0, ExitCode::SUCCESS);

@@ -369,7 +369,7 @@ fn daemon_reopen_preserves_cursor_key_and_continues_the_page() {
 }
 
 fn fixture_query(
-    fixture: &Fixture,
+    fixture: &WriterArchive,
     text: &str,
     cursor: Option<&str>,
     size: u64,
@@ -381,41 +381,45 @@ fn fixture_query(
     run(&pool.reader().unwrap(), request)
 }
 
-fn derived_fixture() -> (tempfile::TempDir, Fixture) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    for name in ["a", "b", "c"] {
-        let session = fixture
-            .session(SessionFacts {
-                id: &format!("claude-code:{name}"),
-                ..Default::default()
-            })
-            .unwrap();
-        fixture
-            .message(
-                session,
-                MessageFacts {
-                    id: &format!("claude-code:{name}1"),
-                    role: "user",
-                    written_by: "human",
-                    text: Some(&format!("derived {name}")),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-    }
-    (dir, fixture)
+/// Sessions `a`, `b` and `c`, one prompt each.
+fn three_sessions() -> Vec<(Session, Vec<Message>)> {
+    ["a", "b", "c"]
+        .into_iter()
+        .map(|name| {
+            let id = format!("claude-code:{name}");
+            let prompt = msg(
+                &id,
+                &format!("claude-code:{name}1"),
+                Role::User,
+                &format!("derived {name}"),
+                None,
+            );
+            (session(&id), vec![prompt])
+        })
+        .collect()
 }
 
 #[test]
 fn derived_rows_between_pages_continue_the_pages_and_report_each_session_once() {
-    let (_dir, mut fixture) = derived_fixture();
+    // The sessions' rows are written while the summary worker is held, so
+    // their summaries are derived between the two pages.
+    let mut fixture = WriterArchive::new();
+    let pause = fixture.writer.sender().pause_derive_for_test();
+    for (session, messages) in three_sessions() {
+        let input = format!("input-{}", session.id.native().as_str());
+        fixture.write_from_underived(&input, session, messages);
+    }
+    pause.wait().unwrap();
     let first = fixture_query(&fixture, "sessions | sort by id", None, 1).unwrap();
-    let page_cursor = first["next"].as_str().unwrap();
-    let change_cursor = first["read_position"]["cursor"].as_str().unwrap();
-    assert!(fixture.derive().unwrap() > 0);
+    let page_cursor = first["next"].as_str().unwrap().to_owned();
+    let change_cursor = first["read_position"]["cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    pause.release();
+    fixture.writer.derive().unwrap();
     assert_eq!(
-        fixture_query(&fixture, "sessions | sort by id", Some(page_cursor), 1).unwrap()["rows"][0]
+        fixture_query(&fixture, "sessions | sort by id", Some(&page_cursor), 1).unwrap()["rows"][0]
             ["id"],
         "claude-code:b"
     );
@@ -437,7 +441,7 @@ fn derived_rows_between_pages_continue_the_pages_and_report_each_session_once() 
     let current = fixture_query(&fixture, "sessions | sort by id", None, 100).unwrap();
     assert_eq!(current["rows"][0]["title"], "derived a");
     let finished = changes["read_position"].clone();
-    assert_eq!(fixture.derive().unwrap(), 0);
+    assert_eq!(fixture.writer.derive().unwrap(), 0);
     let after = fixture_query(
         &fixture,
         &format!("feed where after:{}", finished["cursor"].as_str().unwrap()),
@@ -451,12 +455,26 @@ fn derived_rows_between_pages_continue_the_pages_and_report_each_session_once() 
 
 #[test]
 fn search_text_committed_between_pages_continues_without_reporting_a_session_edit() {
-    let (_dir, fixture) = derived_fixture();
-    fixture
-        .queue_search_text("queued independent search text")
-        .unwrap();
+    let mut fixture = WriterArchive::new();
+    for (session, messages) in three_sessions() {
+        fixture.write_session(session, messages);
+    }
+    // Search work queued for text already stored, as a re-parse queues it,
+    // with no change to any session's records. The writer's search threads
+    // settle the queue on their own schedule, so the queued state between
+    // the pages is made directly in the index's queue; the writer settles it.
+    polylogue_store::archive::open_write(
+        &fixture.archive.index_db(),
+        polylogue_store::archive::cache::SETUP,
+    )
+    .unwrap()
+    .execute_batch(
+        "INSERT INTO search_pending(text_id, fts_table)
+         SELECT id, 1 FROM text WHERE indexed & 1 <> 0 LIMIT 1",
+    )
+    .unwrap();
     let first = fixture_query(&fixture, "sessions | sort by id", None, 1).unwrap();
-    assert_eq!(fixture.commit_search().unwrap(), 1);
+    fixture.writer.finish_search().unwrap();
     assert_eq!(
         fixture_query(&fixture, "sessions | sort by id", first["next"].as_str(), 1).unwrap()["rows"]
             [0]["id"],
@@ -480,7 +498,7 @@ fn search_text_committed_between_pages_continues_without_reporting_a_session_edi
         changes["read_position"]["index"].as_i64().unwrap()
             > first["read_position"]["index"].as_i64().unwrap()
     );
-    assert_eq!(fixture.commit_search().unwrap(), 0);
+    fixture.writer.finish_search().unwrap();
     assert_eq!(
         fixture_query(&fixture, "sessions", None, 100).unwrap()["read_position"],
         changes["read_position"]
@@ -601,45 +619,26 @@ fn page_cursor_carries_no_query_or_caller_text_and_rejects_other_shapes() {
 
 #[test]
 fn blocks_of_one_message_page_in_position_order() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fx = Fixture::new(&dir.path().join("archive")).unwrap();
-    let session = fx
-        .session(SessionFacts {
-            id: "claude-code:positions",
-            started: at(1, 9),
-            ..SessionFacts::default()
+    // Twelve blocks of one response: a sentence and a shell call, six
+    // times. The calls have no results here, so every block is this
+    // message's.
+    let s = "claude-code:positions";
+    let id = "claude-code:positions-answer";
+    let mut answer = msg(s, id, Role::Assistant, "", at(1, 9));
+    answer.blocks = (0..6)
+        .flat_map(|n| {
+            [
+                Block::Text {
+                    text: format!("running {n}"),
+                },
+                call_block(&format!("{id}-{n}"), "Bash", Some("true"), None),
+            ]
         })
-        .unwrap();
-    let message = fx
-        .message(
-            session,
-            MessageFacts {
-                id: "claude-code:positions-answer",
-                role: "assistant",
-                written_by: "model",
-                at: at(1, 9),
-                ..MessageFacts::default()
-            },
-        )
-        .unwrap();
-    // Twelve blocks: a call and its result six times.
-    for _ in 0..6 {
-        fx.tool_call(
-            session,
-            message,
-            CallFacts {
-                tool: "Bash",
-                action: "shell",
-                command: Some("true"),
-                outcome: "ok",
-                at: at(1, 9),
-                output: Some("done"),
-                ..CallFacts::default()
-            },
-        )
-        .unwrap();
-    }
-    let w = TestArchive { _dir: dir, fx };
+        .collect();
+    let w = written(vec![(
+        session_with(s, SessionKind::Main, None, None, at(1, 9)),
+        vec![answer],
+    )]);
     let mut positions = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
@@ -702,21 +701,22 @@ fn rows_written_between_pages_continue_after_the_last_row_shown() {
             assert!(first["next"].is_string(), "{text} by {size}: {first}");
             let mut cursor = first["next"].as_str().unwrap().to_owned();
             for (name, day, messages) in [("new-early", -5, 9), ("new-late", 20, 1)] {
-                let s =
-                    w.fx.session(SessionFacts {
-                        id: &format!("claude-code:{name}"),
-                        started: at(day, 9),
-                        last: at(day, 10),
-                        ..SessionFacts::default()
+                let id = format!("claude-code:{name}");
+                let new = (0..messages)
+                    .map(|n| {
+                        msg(
+                            &id,
+                            &format!("claude-code:{name}-{n}"),
+                            Role::User,
+                            "new",
+                            at(day, 9),
+                        )
                     })
-                    .unwrap();
-                for n in 0..messages {
-                    w.fx.message(
-                        s,
-                        msg(&format!("{name}-{n}"), "user", "human", "new", at(day, 9)),
-                    )
-                    .unwrap();
-                }
+                    .collect();
+                w.fx.write_session(
+                    session_with(&id, SessionKind::Main, None, None, at(day, 9)),
+                    new,
+                );
             }
             let now = row_ids(&q(&w, text));
             let last_shown = now.iter().position(|id| Some(id) == shown.last()).unwrap();

@@ -672,3 +672,35 @@ fn codex_s_sqlite_home_setting_moves_its_database_root() {
     .unwrap();
     assert_eq!(database_root(&process), PathBuf::from("/data/codex-sqlite"));
 }
+
+#[test]
+fn price_overrides_replace_rows_and_a_malformed_file_names_its_line_and_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prices.toml");
+    assert_eq!(price_overrides(&path), Ok(None));
+    std::fs::write(
+        &path,
+        "[models.\"claude-opus-4-1\"]\ninput = 1\noutput = 2.5\n",
+    )
+    .unwrap();
+    let catalog = price_overrides(&path).unwrap().unwrap();
+    let usage = polylogue_model::Usage {
+        input: Some(1_000),
+        output: Some(1_000),
+        ..Default::default()
+    };
+    assert_eq!(
+        catalog.cost_nusd(Some("claude-opus-4-1"), None, &usage),
+        Some(3_500_000)
+    );
+    std::fs::write(
+        &path,
+        "[models.\"claude-opus-4-1\"]\ninput = 1\noutput = 2\nsurcharge = 3\n",
+    )
+    .unwrap();
+    let error = price_overrides(&path).unwrap_err();
+    assert!(
+        error.contains("line 4") && error.contains("surcharge"),
+        "{error}"
+    );
+}

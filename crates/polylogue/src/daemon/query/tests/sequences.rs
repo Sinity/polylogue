@@ -6,54 +6,38 @@ use super::*;
 /// succeeding `cargo test` pairs written in that order, each call stamped
 /// earlier than the one before it.
 fn backwards() -> TestArchive {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fx = Fixture::new(&dir.path().join("archive")).unwrap();
-    let s = fx
-        .session(SessionFacts {
-            id: "claude-code:backwards",
-            started: at(1, 9),
-            last: at(1, 18),
-            ..SessionFacts::default()
-        })
-        .unwrap();
+    let s = "claude-code:backwards";
     let calls = [
-        ("cargo test", "error", 101, 18),
-        ("src/date.rs", "ok", 0, 17),
-        ("cargo test", "ok", 0, 16),
-        ("cargo test", "error", 101, 15),
-        ("cargo test", "ok", 0, 14),
+        ("cargo test", 101, 18),
+        ("src/date.rs", 0, 17),
+        ("cargo test", 0, 16),
+        ("cargo test", 101, 15),
+        ("cargo test", 0, 14),
     ];
-    for (n, (what, outcome, exit_code, hour)) in calls.into_iter().enumerate() {
-        let m = fx
-            .message(
-                s,
-                msg(
-                    &scoped("claude-code:backwards", &format!("b{n}")),
-                    "assistant",
-                    "model",
-                    "",
-                    at(1, hour),
-                ),
-            )
-            .unwrap();
+    let mut messages = vec![];
+    for (n, (what, exit_code, hour)) in calls.into_iter().enumerate() {
+        // The call is the message's second block, after its text.
+        let id = scoped(s, &format!("b{n}"));
         let edit = what.starts_with("src/");
-        fx.tool_call(
+        let mut call = msg(s, &id, Role::Assistant, "on it", at(1, hour));
+        call.blocks.push(call_block(
+            &format!("{id}-c"),
+            if edit { "Edit" } else { "Bash" },
+            (!edit).then_some(what),
+            edit.then_some(what),
+        ));
+        messages.push(call);
+        messages.push(results(
             s,
-            m,
-            CallFacts {
-                tool: if edit { "Edit" } else { "Bash" },
-                action: if edit { "file_edit" } else { "shell" },
-                command: (!edit).then_some(what),
-                path: edit.then_some(what),
-                outcome,
-                exit_code: Some(exit_code),
-                at: at(1, hour),
-                output: Some("done"),
-            },
-        )
-        .unwrap();
+            &id,
+            at(1, hour),
+            vec![(format!("{id}-c"), outcome(Some(exit_code)), "done")],
+        ));
     }
-    TestArchive { _dir: dir, fx }
+    written(vec![(
+        session_with(s, SessionKind::Main, None, None, at(1, 9)),
+        messages,
+    )])
 }
 
 /// `seq(...)` and "a later success of the same command" match by order in

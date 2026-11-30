@@ -92,21 +92,6 @@ fn an_unreadable_stored_value_is_a_store_failure_not_a_bad_request() {
     assert_eq!(error.code(), polylogue_model::Code::Store);
 }
 
-/// No stored schema lists a closed set's names, so text a writer holds is
-/// checked against the set before it is written.
-#[test]
-fn text_for_a_closed_set_is_checked_before_it_is_written() {
-    assert_eq!(known_name::<Role>("assistant").unwrap(), "assistant");
-    let error = known_name::<Role>("robot").unwrap_err();
-    assert_eq!(error.code(), polylogue_model::Code::Internal);
-    assert!(
-        error
-            .to_string()
-            .contains("\"robot\" is not a stored name of"),
-        "{error}"
-    );
-}
-
 /// A typed value binds its own stored name and reads back as itself.
 #[test]
 fn a_closed_set_value_binds_its_name_and_reads_back() {

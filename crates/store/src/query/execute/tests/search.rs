@@ -1,5 +1,6 @@
 use super::*;
-use crate::fixture::ManySessions;
+use crate::fixture::writer::{event, link, shell_block};
+use polylogue_model::{LinkKind, PromptKind};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -27,106 +28,165 @@ const DOWNWARD: &str = "SELECT id,rank FROM (
     FROM session s WHERE s.origin='test' AND s.kind='main'
 ) WHERE rank IS NOT NULL ORDER BY rank,last_active_at DESC,id";
 
-fn archive(unrelated: usize, cycle: bool) -> (tempfile::TempDir, Fixture) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    let mut sessions = std::collections::BTreeMap::new();
-    for (id, kind) in [
-        ("root-a", "main"),
-        ("root-b", "main"),
-        ("leaf", "subagent"),
-        ("deep", "subagent"),
-        ("inactive-only", "main"),
-        ("duplicate-only", "main"),
-        ("harness-only", "main"),
-    ] {
-        let pk = fixture
-            .session(SessionFacts {
-                id: &format!("test:{id}"),
-                kind,
-                last: Some(1000),
-                ..Default::default()
-            })
-            .unwrap();
-        sessions.insert(id, pk);
+fn session_of(id: &str, kind: SessionKind) -> Session {
+    Session::new(SessionId::parse(id).unwrap(), kind)
+}
+
+/// A message `id` of `session` (full IDs) by `role` holding `text`, at
+/// `at` ms or untimed.
+fn said(session: &str, id: &str, role: Role, at: Option<i64>, text: &str) -> Message {
+    let mut m = message_in(
+        session,
+        id,
+        role,
+        at.unwrap_or(0),
+        vec![Block::Text { text: text.into() }],
+    );
+    if at.is_none() {
+        m.at = None;
+        m.at_quality = polylogue_model::TimeQuality::Unknown;
+        m.at_precision = None;
     }
-    fixture
-        .message(
-            sessions["deep"],
-            MessageFacts {
-                id: "deep-hit",
-                role: "user",
-                written_by: "human",
-                text: Some("needle needle"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    fixture
-        .message(
-            sessions["root-b"],
-            MessageFacts {
-                id: "own-hit",
-                role: "assistant",
-                written_by: "model",
-                text: Some("a longer plain report with one needle"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    for (id, active, written_by) in [
-        ("inactive-only", Some(false), "human"),
-        ("duplicate-only", Some(true), "human"),
-        ("harness-only", Some(true), "harness"),
-    ] {
-        fixture
-            .message(
-                sessions[id],
-                MessageFacts {
-                    id,
-                    role: "user",
-                    written_by,
-                    prompt_kind: (written_by == "harness").then_some("harness"),
-                    text: Some("needle"),
-                    on_active_path: active,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-    }
-    fixture
-        .link("test:root-a", "test:leaf", "spawn", None)
-        .unwrap();
-    fixture
-        .link("test:leaf", "test:deep", "spawn", None)
-        .unwrap();
-    fixture
-        .many_sessions(ManySessions {
-            prefix: "/home/op/unrelated",
-            sessions: unrelated,
-            messages: 1,
-            answered: 0,
-            last: 1000,
+    m
+}
+
+/// Sessions `test:many-<n>` (n from 0) working in
+/// `<prefix>/d<n mod 97>/w<n mod 13>`, the highest numbers the newest: the
+/// last at `last` ms, each earlier one a minute before the next. Session
+/// `n` holds what `messages(session, n, at)` gives. All are written as new
+/// inputs in one commit.
+fn many_sessions(
+    fixture: &mut WriterArchive,
+    prefix: &str,
+    count: usize,
+    last: i64,
+    messages: impl Fn(&str, usize, i64) -> Vec<Message>,
+) {
+    let sessions = (0..count)
+        .map(|n| {
+            let id = format!("test:many-{n}");
+            let mut session = session_of(&id, SessionKind::Main);
+            session.offer_cwd(&format!("{prefix}/d{}/w{}", n % 97, n % 13));
+            let at = last - 60_000 * i64::try_from(count - 1 - n).unwrap();
+            let messages = messages(&id, n, at);
+            (session, messages)
         })
-        .unwrap();
-    let conn = crate::archive::open_write(&fixture.archive.index_db(), 1024).unwrap();
-    conn.execute(
-        "UPDATE message SET duplicate_of='deep-hit' WHERE id='duplicate-only'",
-        [],
-    )
-    .unwrap();
-    if cycle {
-        // Search reachability is bounded even when stored source links cycle.
-        // This test reads query rows, independently of transcript layout indexes.
-        conn.execute("INSERT INTO session_link(parent_id,child_id,kind,reason,evidence,input_pk)
-          VALUES('test:deep','test:leaf','spawn',NULL,'fixture',(SELECT pk FROM input_key LIMIT 1))", []).unwrap();
+        .collect();
+    fixture.write_many(sessions);
+}
+
+/// One model answer with no text, as unrelated history.
+fn silent_answer(session: &str, _: usize, at: i64) -> Vec<Message> {
+    vec![message_in(
+        session,
+        &format!("{session}-0"),
+        Role::Assistant,
+        at,
+        vec![],
+    )]
+}
+
+fn archive(unrelated: usize, cycle: bool) -> WriterArchive {
+    let mut fixture = WriterArchive::new();
+    let mut harness = said(
+        "test:harness-only",
+        "test:harness-only-hit",
+        Role::User,
+        Some(1000),
+        "needle",
+    );
+    harness.prompt_kind = Some(PromptKind::Harness);
+    for (id, kind, messages) in [
+        ("root-a", SessionKind::Main, vec![]),
+        (
+            "root-b",
+            SessionKind::Main,
+            vec![said(
+                "test:root-b",
+                "test:own-hit",
+                Role::Assistant,
+                Some(1000),
+                "a longer plain report with one needle",
+            )],
+        ),
+        ("leaf", SessionKind::Subagent, vec![]),
+        (
+            "deep",
+            SessionKind::Subagent,
+            vec![said(
+                "test:deep",
+                "test:deep-hit",
+                Role::User,
+                Some(1000),
+                "needle needle",
+            )],
+        ),
+        (
+            "inactive-only",
+            SessionKind::Main,
+            vec![
+                said(
+                    "test:inactive-only",
+                    "test:inactive-only-hit",
+                    Role::User,
+                    Some(1000),
+                    "needle",
+                ),
+                said(
+                    "test:inactive-only",
+                    "test:inactive-only-leaf",
+                    Role::User,
+                    Some(1000),
+                    "elsewhere",
+                ),
+            ],
+        ),
+        ("harness-only", SessionKind::Main, vec![harness]),
+    ] {
+        let session = format!("test:{id}");
+        match id {
+            "root-a" => fixture
+                .links
+                .push(link(LinkKind::Spawn, "test:root-a", "test:leaf")),
+            "leaf" => fixture
+                .links
+                .push(link(LinkKind::Spawn, "test:leaf", "test:deep")),
+            // Search reachability is bounded even when stated source links
+            // cycle. This test reads query rows, independently of
+            // transcript layout indexes.
+            "deep" if cycle => fixture
+                .links
+                .push(link(LinkKind::Spawn, "test:deep", "test:leaf")),
+            // The only needle of `inactive-only` lies on a branch its active
+            // leaf does not reach.
+            "inactive-only" => fixture.events.push(event(
+                &session,
+                "active_leaf",
+                1000,
+                Some("test:inactive-only-leaf"),
+            )),
+            _ => {}
+        }
+        // Every session holds a message, so each has a transcript.
+        let messages = if messages.is_empty() {
+            silent_answer(&session, 0, 1000)
+        } else {
+            messages
+        };
+        fixture.write_session(session_of(&session, kind), messages);
     }
-    drop(conn);
-    (dir, fixture)
+    many_sessions(
+        &mut fixture,
+        "/home/op/unrelated",
+        unrelated,
+        1000,
+        silent_answer,
+    );
+    fixture
 }
 
 /// Gathers the planner's statistics, as the daemon's catch-up does.
-fn analyze(fixture: &Fixture) {
+fn analyze(fixture: &WriterArchive) {
     crate::archive::open_write(&fixture.archive.index_db(), 1024)
         .unwrap()
         .execute_batch("ANALYZE")
@@ -186,7 +246,7 @@ fn counted(reader: &Reader<'_>, run: impl FnOnce() -> Vec<Value>) -> (Vec<Value>
     (rows, steps.load(Ordering::Relaxed))
 }
 
-fn read(fixture: &Fixture, analyzed: bool) -> (u64, u64) {
+fn read(fixture: &WriterArchive, analyzed: bool) -> (u64, u64) {
     if analyzed {
         analyze(fixture);
     }
@@ -217,7 +277,7 @@ fn read(fixture: &Fixture, analyzed: bool) -> (u64, u64) {
 #[test]
 fn session_hits_and_ranks_follow_subagent_ancestors_including_cycles() {
     for cycle in [false, true] {
-        let (_dir, fixture) = archive(20, cycle);
+        let fixture = archive(20, cycle);
         read(&fixture, false);
         read(&fixture, true);
     }
@@ -225,8 +285,8 @@ fn session_hits_and_ranks_follow_subagent_ancestors_including_cycles() {
 
 #[test]
 fn rare_word_steps_stay_flat_as_unrelated_history_grows_with_or_without_statistics() {
-    let (_small_dir, small) = archive(100, false);
-    let (_large_dir, large) = archive(2000, false);
+    let small = archive(100, false);
+    let large = archive(2000, false);
     let runs = [false, true].map(|analyze| (read(&small, analyze), read(&large, analyze)));
     // The reference keeps the per-row traversal, so its growth shows the
     // comparison discriminates.
@@ -249,7 +309,7 @@ fn rare_word_steps_stay_flat_as_unrelated_history_grows_with_or_without_statisti
 fn rare_ranked_pages_skip_a_catalog_sized_scope_probe() {
     let mut work = Vec::new();
     for unrelated in [100, 2000] {
-        let (_dir, fixture) = archive(unrelated, false);
+        let fixture = archive(unrelated, false);
         let mut program =
             crate::query::compile("sessions where kind:main needle", &options_for_search())
                 .unwrap();
@@ -284,73 +344,54 @@ fn rare_ranked_pages_skip_a_catalog_sized_scope_probe() {
     }
 }
 
-fn many_hits(blocks: usize, output: bool) -> (tempfile::TempDir, Fixture) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    let mut sessions = Vec::new();
-    for (id, kind, last) in [
-        ("old", "main", 1000),
-        ("new", "main", 2000),
-        ("leaf", "subagent", 1000),
-    ] {
-        sessions.push(
-            fixture
-                .session(SessionFacts {
-                    id: &format!("test:{id}"),
-                    kind,
-                    last: Some(last),
-                    ..Default::default()
-                })
-                .unwrap(),
-        );
+/// A model message `id` of `session` at `at` ms (or untimed) holding
+/// `text`, or, with `output`, a shell call whose result's output is `text`.
+fn search_message(session: &str, id: &str, at: Option<i64>, text: &str, output: bool) -> Message {
+    let mut m = said(session, id, Role::Assistant, at, text);
+    if output {
+        m.blocks = vec![
+            shell_block(&format!("{id}-call"), "true"),
+            result_block(&format!("{id}-call"), ToolOutcome::Ok, text),
+        ];
     }
+    m
+}
+
+fn many_hits(blocks: usize, output: bool) -> WriterArchive {
+    let mut fixture = WriterArchive::new();
     fixture
-        .link("test:old", "test:leaf", "spawn", None)
-        .unwrap();
+        .links
+        .push(link(LinkKind::Spawn, "test:old", "test:leaf"));
     // A kept cycle must not change the best-score choice per session.
     fixture
-        .link("test:leaf", "test:old", "spawn", None)
-        .unwrap();
+        .links
+        .push(link(LinkKind::Spawn, "test:leaf", "test:old"));
+    let mut messages: std::collections::BTreeMap<&str, Vec<Message>> = Default::default();
     for n in 0..=blocks {
         let session = if n == blocks {
-            sessions[1]
+            "test:new"
         } else if n % 2 == 0 {
-            sessions[0]
+            "test:old"
         } else {
-            sessions[2]
+            "test:leaf"
         };
-        let text = format!("needle token{n:06}");
-        let pk = fixture
-            .message(
-                session,
-                MessageFacts {
-                    id: &format!("test:hit-{n:06}"),
-                    role: "assistant",
-                    written_by: "model",
-                    text: (!output).then_some(text.as_str()),
-                    at: Some(if n == blocks { 2000 } else { 1000 }),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        if output {
-            fixture
-                .tool_call(
-                    session,
-                    pk,
-                    crate::fixture::CallFacts {
-                        tool: "Bash",
-                        action: "shell",
-                        outcome: "ok",
-                        output: Some(&text),
-                        at: Some(if n == blocks { 2000 } else { 1000 }),
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-        }
+        messages.entry(session).or_default().push(search_message(
+            session,
+            &format!("test:hit-{n:06}"),
+            Some(if n == blocks { 2000 } else { 1000 }),
+            &format!("needle token{n:06}"),
+            output,
+        ));
     }
-    (dir, fixture)
+    for (id, kind) in [
+        ("test:old", SessionKind::Main),
+        ("test:new", SessionKind::Main),
+        ("test:leaf", SessionKind::Subagent),
+    ] {
+        let held = messages.remove(id).unwrap_or_default();
+        fixture.write_session(session_of(id, kind), held);
+    }
+    fixture
 }
 
 fn pages(reader: &Reader<'_>, program: &Program) -> Vec<Value> {
@@ -384,146 +425,93 @@ fn pages(reader: &Reader<'_>, program: &Program) -> Vec<Value> {
     rows
 }
 
-fn shared_body_outside_scope(fixture: &mut Fixture, message: &str, count: usize) {
-    fixture
-        .many_sessions(ManySessions {
-            prefix: "/synthetic/outside-search-scope",
-            sessions: count,
-            messages: 1,
-            answered: 0,
-            last: 1000,
-        })
-        .unwrap();
-    let write = crate::archive::open_write(&fixture.archive.index_db(), 1024).unwrap();
-    write
-        .execute(
-            "INSERT INTO block(message_pk,session_pk,position,kind,text_id,content_group,content_start,content_length,data_length) \
-         SELECT m.pk,m.session_pk,0,source.kind,source.text_id,source.content_group,source.content_start,source.content_length,source.data_length \
-         FROM message m JOIN session s ON s.pk=m.session_pk \
-         CROSS JOIN block source JOIN message source_message ON source_message.pk=source.message_pk \
-         WHERE s.id LIKE 'test:many-%' AND source_message.id=?1 \
-         AND source.kind IN ('text','tool_result')",
-            [message],
-        )
-        .unwrap();
-}
-
-fn search_message(
-    fixture: &mut Fixture,
-    session: i64,
-    id: &str,
-    at: Option<i64>,
-    text: &str,
-    output: bool,
-) {
-    let message = fixture
-        .message(
-            session,
-            MessageFacts {
-                id,
-                at,
-                role: "assistant",
-                written_by: "model",
-                text: (!output).then_some(text),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    if output {
-        fixture
-            .tool_call(
+/// `count` sessions outside the search scope, each holding a model message
+/// with the same `text` (or, with `output`, the same tool output), whose
+/// stored body is therefore one shared text.
+fn shared_body_outside_scope(fixture: &mut WriterArchive, text: &str, output: bool, count: usize) {
+    many_sessions(
+        fixture,
+        "/synthetic/outside-search-scope",
+        count,
+        1000,
+        |session, _, at| {
+            vec![search_message(
                 session,
-                message,
-                crate::fixture::CallFacts {
-                    tool: "Bash",
-                    action: "shell",
-                    outcome: "ok",
-                    at,
-                    output: Some(text),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-    }
+                &format!("{session}-0"),
+                Some(at),
+                text,
+                output,
+            )]
+        },
+    );
 }
 
 #[test]
 fn recency_scope_and_index_agree_across_batches_shared_children_and_unknown_times() {
     use crate::query::compile::Statements;
     for output in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut fixture = Fixture::new(dir.path()).unwrap();
-        let mut sessions = std::collections::BTreeMap::new();
-        for (id, kind, last) in [
-            ("a", "main", Some(5000)),
-            ("b", "main", Some(4000)),
-            ("c", "main", Some(3000)),
-            ("d", "main", Some(2000)),
-            ("e", "main", Some(2000)),
-            ("f", "main", Some(500)),
-            ("g", "main", None),
-            ("child", "subagent", Some(1000)),
-        ] {
-            sessions.insert(
-                id,
-                fixture
-                    .session(SessionFacts {
-                        id: &format!("test:{id}"),
-                        kind,
-                        last,
-                        ..Default::default()
-                    })
-                    .unwrap(),
-            );
-        }
+        let mut fixture = WriterArchive::new();
         for parent in ["a", "d", "e"] {
-            fixture
-                .link(&format!("test:{parent}"), "test:child", "spawn", None)
-                .unwrap();
+            fixture.links.push(link(
+                LinkKind::Spawn,
+                &format!("test:{parent}"),
+                "test:child",
+            ));
         }
         // Kept cycles do not change best-source membership or batches.
-        fixture.link("test:child", "test:a", "spawn", None).unwrap();
-        search_message(
-            &mut fixture,
-            sessions["child"],
-            "shared-hit",
-            Some(1000),
-            "needle",
-            output,
-        );
-        search_message(
-            &mut fixture,
-            sessions["b"],
-            "miss-b",
-            Some(4000),
-            "other",
-            output,
-        );
-        search_message(
-            &mut fixture,
-            sessions["c"],
-            "miss-c",
-            Some(3000),
-            "other",
-            output,
-        );
-        search_message(
-            &mut fixture,
-            sessions["f"],
-            "own-f",
-            Some(500),
-            "needle own",
-            output,
-        );
-        search_message(
-            &mut fixture,
-            sessions["g"],
-            "own-g",
-            None,
-            "needle own",
-            output,
-        );
-        shared_body_outside_scope(&mut fixture, "shared-hit", 512);
+        fixture
+            .links
+            .push(link(LinkKind::Spawn, "test:child", "test:a"));
+        for (id, kind, last, hit) in [
+            ("a", SessionKind::Main, Some(5000), None),
+            (
+                "b",
+                SessionKind::Main,
+                Some(4000),
+                Some(("test:miss-b", "other")),
+            ),
+            (
+                "c",
+                SessionKind::Main,
+                Some(3000),
+                Some(("test:miss-c", "other")),
+            ),
+            ("d", SessionKind::Main, Some(2000), None),
+            ("e", SessionKind::Main, Some(2000), None),
+            (
+                "f",
+                SessionKind::Main,
+                Some(500),
+                Some(("test:own-f", "needle own")),
+            ),
+            (
+                "g",
+                SessionKind::Main,
+                None,
+                Some(("test:own-g", "needle own")),
+            ),
+            (
+                "child",
+                SessionKind::Subagent,
+                Some(1000),
+                Some(("test:shared-hit", "needle")),
+            ),
+        ] {
+            let session = format!("test:{id}");
+            let message = match hit {
+                Some((message, text)) => search_message(&session, message, last, text, output),
+                // The session's activity, without the searched word.
+                None => said(
+                    &session,
+                    &format!("{session}-activity"),
+                    Role::Assistant,
+                    last,
+                    "activity",
+                ),
+            };
+            fixture.write_session(session_of(&session, kind), vec![message]);
+        }
+        shared_body_outside_scope(&mut fixture, "needle", output, 512);
         let identities = ["a", "b", "c", "d", "e", "f", "g"]
             .map(|id| format!("id:test:{id}"))
             .join(" OR ");
@@ -540,10 +528,10 @@ fn recency_scope_and_index_agree_across_batches_shared_children_and_unknown_time
             ),
             (
                 format!(
-                    "messages where (id:shared-hit OR id:miss-b OR id:miss-c OR id:own-f OR id:own-g) {term} | sort by at desc"
+                    "messages where (id:test:shared-hit OR id:test:miss-b OR id:test:miss-c OR id:test:own-f OR id:test:own-g) {term} | sort by at desc"
                 ),
                 2,
-                vec!["shared-hit", "own-f", "own-g"],
+                vec!["test:shared-hit", "test:own-f", "test:own-g"],
             ),
         ] {
             let mut program = crate::query::compile(&query, &options_for_search()).unwrap();
@@ -626,30 +614,24 @@ fn recent_page_skips_older_matching_sessions() {
     use crate::query::compile::Statements;
     let mut work = Vec::new();
     for outside in [512, 4096] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut fixture = Fixture::new(dir.path()).unwrap();
+        let mut fixture = WriterArchive::new();
         for (id, at, text) in [
             ("newest", 5000, "needle"),
             ("runner-up", 4000, "needle second"),
         ] {
-            let session = fixture
-                .session(SessionFacts {
-                    id: &format!("test:{id}"),
-                    kind: "main",
-                    last: Some(at),
-                    ..Default::default()
-                })
-                .unwrap();
-            search_message(
-                &mut fixture,
-                session,
-                &format!("test:{id}-message"),
-                Some(at),
-                text,
-                false,
+            let session = format!("test:{id}");
+            fixture.write_session(
+                session_of(&session, SessionKind::Main),
+                vec![search_message(
+                    &session,
+                    &format!("{session}-message"),
+                    Some(at),
+                    text,
+                    false,
+                )],
             );
         }
-        shared_body_outside_scope(&mut fixture, "test:newest-message", outside);
+        shared_body_outside_scope(&mut fixture, "needle", false, outside);
         for unit in ["sessions", "messages"] {
             let time = if unit == "sessions" {
                 "last_active"
@@ -699,8 +681,8 @@ fn recent_page_skips_older_matching_sessions() {
 #[test]
 fn scope_and_index_plans_agree_on_rows_sources_counts_and_continuations() {
     for output in [false, true] {
-        let (_dir, mut fixture) = many_hits(32, output);
-        shared_body_outside_scope(&mut fixture, "test:hit-000032", 512);
+        let mut fixture = many_hits(32, output);
+        shared_body_outside_scope(&mut fixture, "needle token000032", output, 512);
         for analyzed in [false, true] {
             if analyzed {
                 analyze(&fixture);
@@ -796,9 +778,9 @@ fn a_search_runs_each_plan_as_its_own_statement() {
             SearchDriver::Scope,
         ),
     ] {
-        let (_dir, mut fixture) = many_hits(32, false);
+        let mut fixture = many_hits(32, false);
         if shared > 0 {
-            shared_body_outside_scope(&mut fixture, "test:hit-000032", shared);
+            shared_body_outside_scope(&mut fixture, "needle token000032", false, shared);
         }
         let mut program = crate::query::compile(query, &options_for_search()).unwrap();
         program.page_size = 1;
@@ -856,8 +838,8 @@ fn a_search_runs_each_plan_as_its_own_statement() {
 fn a_narrow_search_scope_does_not_expand_shared_bodies_outside_it() {
     let mut work = Vec::new();
     for outside in [512, 4096] {
-        let (_dir, mut fixture) = many_hits(32, false);
-        shared_body_outside_scope(&mut fixture, "test:hit-000032", outside);
+        let mut fixture = many_hits(32, false);
+        shared_body_outside_scope(&mut fixture, "needle token000032", false, outside);
         let program = crate::query::compile("id:test:new needle", &options_for_search()).unwrap();
         let mut unlimited = program.clone();
         if let crate::query::compile::Statements::Keyed(rows) = &mut unlimited.statements {
@@ -889,7 +871,7 @@ fn a_narrow_search_scope_does_not_expand_shared_bodies_outside_it() {
 #[test]
 fn ranked_pages_do_not_repeat_many_hit_sessions() {
     for output in [false, true] {
-        let (_dir, fixture) = many_hits(384, output);
+        let fixture = many_hits(384, output);
         for statistics in [false, true] {
             if statistics {
                 analyze(&fixture);
@@ -927,7 +909,7 @@ fn ranked_pages_do_not_repeat_many_hit_sessions() {
 fn many_hit_page_and_continuation_work_grows_with_input_not_its_square() {
     let mut work = Vec::new();
     for blocks in [128, 512] {
-        let (_dir, fixture) = many_hits(blocks, false);
+        let fixture = many_hits(blocks, false);
         let pool = fixture.reads().unwrap();
         let reader = pool.reader().unwrap();
         let mut program =
@@ -953,53 +935,37 @@ fn many_hit_page_and_continuation_work_grows_with_input_not_its_square() {
 fn first_ranked_page_skips_worse_shared_body_sessions() {
     let mut work = Vec::new();
     for outside in [64, 512] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut fixture = Fixture::new(dir.path()).unwrap();
-        let sessions = fixture
-            .many_sessions(ManySessions {
-                prefix: "/home/op/shared-body",
-                sessions: outside,
-                messages: 1,
-                answered: 0,
-                last: 1000,
-            })
-            .unwrap();
+        let mut fixture = WriterArchive::new();
         let body = format!("needle {}", "ordinary ".repeat(80));
-        for (n, session) in sessions.into_iter().enumerate() {
-            fixture
-                .message(
+        many_sessions(
+            &mut fixture,
+            "/home/op/shared-body",
+            outside,
+            1000,
+            |session, n, at| {
+                let mut messages = silent_answer(session, n, at);
+                messages.push(said(
                     session,
-                    MessageFacts {
-                        id: &format!("test:weak-{n}"),
-                        role: "assistant",
-                        written_by: "model",
-                        text: Some(&body),
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-        }
+                    &format!("test:weak-{n}"),
+                    Role::Assistant,
+                    Some(at),
+                    &body,
+                ));
+                messages
+            },
+        );
         for (id, text) in [("strong", "needle"), ("runner-up", "needle second")] {
-            let session = fixture
-                .session(SessionFacts {
-                    id: &format!("test:{id}"),
-                    kind: "main",
-                    last: Some(2000),
-                    ..Default::default()
-                })
-                .unwrap();
-            fixture
-                .message(
-                    session,
-                    MessageFacts {
-                        id: &format!("test:{id}-message"),
-                        role: "user",
-                        written_by: "human",
-                        text: Some(text),
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
+            let session = format!("test:{id}");
+            fixture.write_session(
+                session_of(&session, SessionKind::Main),
+                vec![said(
+                    &session,
+                    &format!("{session}-message"),
+                    Role::User,
+                    Some(2000),
+                    text,
+                )],
+            );
         }
         let mut program = crate::query::compile("needle", &options_for_search()).unwrap();
         program.page_size = 1;
@@ -1032,7 +998,7 @@ fn first_ranked_page_skips_worse_shared_body_sessions() {
     }
 }
 
-fn assert_hit_sources(fixture: &Fixture, expected: &[(&str, &str)]) {
+fn assert_hit_sources(fixture: &WriterArchive, expected: &[(&str, &str)]) {
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut program = crate::query::compile("needle", &options_for_search()).unwrap();
@@ -1053,77 +1019,61 @@ fn assert_hit_sources(fixture: &Fixture, expected: &[(&str, &str)]) {
 
 #[test]
 fn relevance_ties_use_the_chosen_message_and_snippets_keep_its_source() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    let active = fixture
-        .session(SessionFacts {
-            id: "test:activity",
-            kind: "main",
-            last: Some(9000),
-            ..Default::default()
-        })
-        .unwrap();
-    let matching = fixture
-        .session(SessionFacts {
-            id: "test:matching",
-            kind: "main",
-            last: Some(2000),
-            ..Default::default()
-        })
-        .unwrap();
-    for (session, id, text, at, author, prompt) in [
-        (
-            active,
-            "test:old-hit",
-            "needle",
-            1000,
-            "human",
-            Some("prose"),
-        ),
-        (
-            active,
-            "test:activity-tail",
-            "unrelated activity",
-            9000,
-            "model",
-            None,
-        ),
-        (
-            matching,
+    let mut fixture = WriterArchive::new();
+    let message = |session: &str, id: &str, text: &str, at: i64, kind: Option<PromptKind>| {
+        let mut m = said(
+            session,
+            id,
+            if kind.is_some() {
+                Role::User
+            } else {
+                Role::Assistant
+            },
+            Some(at),
+            text,
+        );
+        m.prompt_kind = kind;
+        m
+    };
+    fixture.write_session(
+        session_of("test:activity", SessionKind::Main),
+        vec![
+            message(
+                "test:activity",
+                "test:old-hit",
+                "needle",
+                1000,
+                Some(PromptKind::Prose),
+            ),
+            message(
+                "test:activity",
+                "test:activity-tail",
+                "unrelated activity",
+                9000,
+                None,
+            ),
+        ],
+    );
+    fixture.write_session(
+        session_of("test:matching", SessionKind::Main),
+        vec![message(
+            "test:matching",
             "test:recent-hit",
             "needle",
             2000,
-            "human",
-            Some("prose"),
-        ),
-        (
-            active,
+            Some(PromptKind::Prose),
+        )],
+    );
+    fixture.write_session(
+        session_of("test:activity", SessionKind::Main),
+        vec![message(
+            "test:activity",
             "test:harness-copy",
             "needle",
             10000,
-            "harness",
-            Some("harness"),
-        ),
-    ] {
-        fixture
-            .message(
-                session,
-                MessageFacts {
-                    id,
-                    role: if author == "model" {
-                        "assistant"
-                    } else {
-                        "user"
-                    },
-                    written_by: author,
-                    prompt_kind: prompt,
-                    text: Some(text),
-                    at: Some(at),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-    }
+            Some(PromptKind::Harness),
+        )],
+    );
     assert_hit_sources(
         &fixture,
         &[
@@ -1131,30 +1081,19 @@ fn relevance_ties_use_the_chosen_message_and_snippets_keep_its_source() {
             ("test:activity", "test:old-hit"),
         ],
     );
-    let child = fixture
-        .session(SessionFacts {
-            id: "test:child",
-            kind: "subagent",
-            last: Some(3000),
-            ..Default::default()
-        })
-        .unwrap();
     fixture
-        .message(
-            child,
-            MessageFacts {
-                id: "test:child-hit",
-                role: "assistant",
-                written_by: "model",
-                text: Some("needle"),
-                at: Some(3000),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    fixture
-        .link("test:activity", "test:child", "spawn", None)
-        .unwrap();
+        .links
+        .push(link(LinkKind::Spawn, "test:activity", "test:child"));
+    fixture.write_session(
+        session_of("test:child", SessionKind::Subagent),
+        vec![message(
+            "test:child",
+            "test:child-hit",
+            "needle",
+            3000,
+            None,
+        )],
+    );
     assert_hit_sources(
         &fixture,
         &[
@@ -1162,20 +1101,16 @@ fn relevance_ties_use_the_chosen_message_and_snippets_keep_its_source() {
             ("test:matching", "test:recent-hit"),
         ],
     );
-    fixture
-        .message(
-            active,
-            MessageFacts {
-                id: "test:summary-hit",
-                role: "user",
-                written_by: "harness",
-                prompt_kind: Some("compaction_summary"),
-                text: Some("needle"),
-                at: Some(11000),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    fixture.write_session(
+        session_of("test:activity", SessionKind::Main),
+        vec![message(
+            "test:activity",
+            "test:summary-hit",
+            "needle",
+            11000,
+            Some(PromptKind::CompactionSummary),
+        )],
+    );
     assert_hit_sources(
         &fixture,
         &[
@@ -1190,7 +1125,7 @@ fn snippet_reuse_does_not_rescan_many_hit_sessions() {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     let mut work = Vec::new();
     for blocks in [128, 512] {
-        let (_dir, fixture) = many_hits(blocks, false);
+        let fixture = many_hits(blocks, false);
         let pool = fixture.reads().unwrap();
         let reader = pool.reader().unwrap();
         let program = crate::query::compile("needle", &options_for_search()).unwrap();
@@ -1238,7 +1173,7 @@ fn snippet_reuse_does_not_rescan_many_hit_sessions() {
 
 #[test]
 fn ranking_reuses_one_score_for_the_rank_field() {
-    let (_dir, fixture) = many_hits(32, false);
+    let fixture = many_hits(32, false);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let program = crate::query::compile("needle", &options_for_search()).unwrap();
@@ -1284,7 +1219,7 @@ fn ranking_reuses_one_score_for_the_rank_field() {
 
 #[test]
 fn recency_sort_keeps_a_source_order_condition() {
-    let (_dir, fixture) = many_hits(32, false);
+    let fixture = many_hits(32, false);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let condition = "messages where before(messages where id:test:hit-000032) within 2s";

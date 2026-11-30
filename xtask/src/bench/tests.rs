@@ -668,12 +668,15 @@ fn a_sample_is_copied_with_its_layout_and_refused_once_a_copy_changes() {
     assert!(sample::create(&inventory_dir, 1_000_000_000, 3, &samples, "tiny", None).is_err());
     let again = sample::create(&inventory_dir, 1_000_000_000, 3, &samples, "same", None).unwrap();
     assert_eq!(again["manifest_hash"], created["manifest_hash"]);
-    fs::write(
-        dir.join("home/.codex/sessions/2026/01/03/rollout-2026-01-03T00-00-00-u.jsonl"),
-        "x",
-    )
-    .unwrap();
-    assert!(sample::Sample::load(&dir).is_err());
+    let rollout = dir.join("home/.codex/sessions/2026/01/03/rollout-2026-01-03T00-00-00-u.jsonl");
+    let mut changed = fs::read(&rollout).unwrap();
+    changed[0] ^= 1;
+    fs::write(rollout, changed).unwrap();
+    let error = sample::Sample::load(&dir).unwrap_err();
+    assert!(
+        error.contains("is not the copy the manifest names"),
+        "{error}"
+    );
 }
 
 // Comparison.
@@ -756,7 +759,7 @@ fn status(caught_up: bool, parsing: &str, search: &str, derivation: &str, pendin
     }
     missing.push(json!({"kind": "count_from_previous_run"}));
     json!({
-        "pid": 9, "caught_up": caught_up, "changes": 3,
+        "pid": 9, "caught_up": caught_up, "changes": 3, "full_scans": 1,
         "index": {"installed": {"position": {"inputs": 5, "authored": 0, "queries": 0}}},
         "missing": missing,
         "store": {"search_pending": pending, "summaries_pending": 0, "stored_bytes": 600, "messages": 40},
@@ -801,18 +804,24 @@ fn milestones_wait_for_the_imports_and_two_settled_polls() {
         ),
         observation(
             30.0,
-            status(true, "complete", "complete", "complete", 4),
+            status(false, "complete", "incomplete", "incomplete", 4),
             &[("codex", 3), ("chatgpt", 2)],
             &[("codex", "2026-01-02"), ("chatgpt", "2025-05-05")],
         ),
         observation(
             40.0,
-            complete.clone(),
+            status(false, "complete", "complete", "incomplete", 0),
             &[("codex", 3), ("chatgpt", 2)],
             &[("codex", "2026-01-02"), ("chatgpt", "2025-05-05")],
         ),
         observation(
             50.0,
+            complete.clone(),
+            &[("codex", 3), ("chatgpt", 2)],
+            &[("codex", "2026-01-02"), ("chatgpt", "2025-05-05")],
+        ),
+        observation(
+            60.0,
             complete,
             &[("codex", 3), ("chatgpt", 2)],
             &[("codex", "2026-01-02"), ("chatgpt", "2025-05-05")],
@@ -821,8 +830,8 @@ fn milestones_wait_for_the_imports_and_two_settled_polls() {
     let found = cold::milestones(&observations, Some(25.0));
     assert_eq!(found.parsed, Some(30.0));
     assert_eq!(found.search_complete, Some(40.0));
-    assert_eq!(found.summaries_complete, Some(30.0));
-    assert_eq!(found.converged, Some(40.0));
+    assert_eq!(found.summaries_complete, Some(50.0));
+    assert_eq!(found.converged, Some(50.0));
     assert_eq!(
         found.first_session,
         [("chatgpt".to_owned(), 30.0), ("codex".to_owned(), 10.0)].into()
@@ -1134,7 +1143,17 @@ fn import_items_and_a_recorded_listing_make_a_population_without_a_lister() {
         .filter(|rel| rel.starts_with("imports/"))
         .collect();
     assert_eq!(copied.len(), 2, "{:?}", loaded.exports);
-    assert!(copied.iter().any(|rel| rel.ends_with("-elsewhere")));
+    assert!(copied.iter().any(|rel| rel.ends_with("/elsewhere")));
+    let original_name = "rollout-2026-01-03T00-00-00-u.jsonl";
+    let first = sample::copy_path(&format!("/from/a/{original_name}"));
+    let second = sample::copy_path(&format!("/from/b/{original_name}"));
+    assert_ne!(first, second);
+    for path in [&first, &second] {
+        assert_eq!(
+            std::path::Path::new(path).file_name().unwrap(),
+            original_name
+        );
+    }
     assert_eq!(sample::copy_path("home/a"), "home/a");
 }
 
@@ -1519,5 +1538,148 @@ fn a_file_marked_as_a_database_that_is_not_sqlite_is_copied_as_it_is() {
     assert_eq!(
         fs::read(temp.path().join("s/x/home/.claude/projects/-w/s1.jsonl")).unwrap(),
         fs::read(root.join("home/.claude/projects/-w/s1.jsonl")).unwrap()
+    );
+}
+
+#[test]
+fn the_tail_counts_against_its_band_and_a_session_over_its_share_is_reported() {
+    let mut rows: Vec<Row> = (0..2000)
+        .map(|i| Row {
+            messages: Some(50),
+            ..row(
+                &format!("home/.claude/projects/-w/s{i}.jsonl"),
+                "claude-code",
+                "2026H1",
+                1_000_000,
+            )
+        })
+        .collect();
+    rows.push(Row {
+        messages: Some(40_000),
+        ..row(
+            "home/.codex/sessions/long.jsonl",
+            "codex",
+            "2026H1",
+            100_000_000,
+        )
+    });
+    rows.push(Row {
+        messages: Some(20_000),
+        ..row(
+            "home/.claude/projects/-w/long.jsonl",
+            "claude-code",
+            "2026H1",
+            30_000_000,
+        )
+    });
+    // At 1.6 GB the long Claude Code session's band has 1.6 G × 30 / 2,130
+    // ≈ 22.5 MB, within half the session: taken as a share, not reported.
+    let drawn = sample::draw(&rows, 1_600_000_000, 1, &BTreeSet::new());
+    let part = |key: &str| drawn.chosen.iter().find(|(_, k)| k == key).map(|(p, _)| *p);
+    assert_eq!(part("home/.claude/projects/-w/long"), Some(Part::Tail));
+    assert!(drawn.over_share.is_empty(), "{:?}", drawn.over_share);
+    // At 300 MB its band has about 4 MB: the session is still the origin's
+    // only one over 10,000 messages that fits, so it is taken alone and
+    // named. The 100 MB Codex session fits no eighth of 300 MB.
+    let small = sample::draw(&rows, 300_000_000, 1, &BTreeSet::new());
+    assert!(
+        small.over_share.iter().any(|(stratum, group, ..)| stratum
+            == "claude-code@over-10000@2026"
+            && group == "home/.claude/projects/-w/long"),
+        "{:?}",
+        small.over_share
+    );
+    assert!(
+        small
+            .chosen
+            .iter()
+            .all(|(_, k)| k != "home/.codex/sessions/long.jsonl")
+    );
+}
+
+#[test]
+fn the_writer_s_record_becomes_named_figures() {
+    let log = "<6>polylogue: stopping: started\n<6>polylogue: writer: 810 transactions, 391467 messages (363204 composed on the writer), 6103288 rows, 15265239 statements (39.0 per message), 633232716 VM steps (1618 per message), 1758893 pages written (4.49 per message); parse rows 62.959 s, compose 152.364 s, commit 193.243 s; 7085 folds read 618502 session rows; 449 checkpoints copied 1804410 pages in 371.702 s\n";
+    let record = daemon::writer_record(log);
+    assert_eq!(record["transactions"], 810.0);
+    assert_eq!(record["messages"], 391_467.0);
+    assert_eq!(record["composed_on_the_writer"], 363_204.0);
+    assert_eq!(record["statements"], 15_265_239.0);
+    assert_eq!(record["vm_steps"], 633_232_716.0);
+    assert_eq!(record["pages_written"], 1_758_893.0);
+    assert_eq!(record["time.parse_rows"], 62.959);
+    assert_eq!(record["time.commit"], 193.243);
+    assert_eq!(record["folds_read"], 7_085.0);
+    assert_eq!(record["session_rows"], 618_502.0);
+    assert_eq!(record["checkpoints_copied"], 449.0);
+    assert_eq!(record["checkpoint_pages"], 1_804_410.0);
+    assert_eq!(record["time.checkpoint"], 371.702);
+    assert!(!record.contains_key("per_message"));
+    assert!(daemon::writer_record("no record").is_empty());
+    let newer = daemon::writer_record(
+        "<6>polylogue: writer: 3953 transactions, 5 batches, 7 groups of parsed rows, 383377 messages (353099 composed on the writer), 4729592 rows, 11312770 statements (29.5 per message, 4.7 writing parse rows), 597124120 VM steps (1558 per message, 745 writing parse rows), 1997627 pages written (5.21 per message); parse rows 56.396 s; content groups decoded on the writer 897256 (2.34 per message), on the summary thread 898200; 6134 folds read 3463746 session rows; pages by transaction: 998 in 5 batches, 45 in 4 others\n",
+    );
+    assert_eq!(newer["batches"], 5.0);
+    assert_eq!(newer["rows"], 4_729_592.0);
+    assert_eq!(newer["statements"], 11_312_770.0);
+    assert!(!newer.contains_key("writing_parse_rows"));
+    assert_eq!(newer["content_groups_decoded_on_the_writer"], 897_256.0);
+    assert_eq!(newer["on_the_summary_thread"], 898_200.0);
+}
+
+#[test]
+fn an_import_without_all_its_entries_cannot_certify_a_completed_run() {
+    let pending = json!({"outcome":"degraded","value":{
+        "refused":[], "pass":{"errors":[]}, "readable":{"pending":["input"],"failed":[]}
+    }});
+    assert!(!cold::import_incomplete(Some(5), &pending));
+    let mut partial = pending.clone();
+    partial["value"]["refused"] = json!([{"reason":"unknown format"}]);
+    assert!(cold::import_incomplete(Some(5), &partial));
+    let mut unreadable = pending;
+    unreadable["value"]["record_outcomes"] = json!([{"unreadable":1}]);
+    assert!(cold::import_incomplete(Some(5), &unreadable));
+    assert!(cold::import_incomplete(
+        Some(2),
+        &json!({"outcome":"error"})
+    ));
+    assert!(cold::import_incomplete(None, &Value::Null));
+}
+
+#[test]
+fn a_reference_build_s_status_without_a_missing_list_is_judged_by_its_freshness() {
+    let legacy = |parsing: &str, due: u64| {
+        json!({"caught_up": true, "freshness": {"local": {"parsing": {"state": parsing}, "search": {"state": "complete"}, "derivation": {"state": "complete"}}},
+               "store": {"search_pending": 0, "summaries_due": due}})
+    };
+    assert!(
+        cold::Judged {
+            status: &legacy("complete", 0),
+            walked: false
+        }
+        .converged()
+    );
+    assert!(
+        !cold::Judged {
+            status: &legacy("incomplete", 0),
+            walked: true
+        }
+        .converged()
+    );
+    assert!(
+        !cold::Judged {
+            status: &legacy("complete", 4),
+            walked: true
+        }
+        .converged()
+    );
+    let mut current = status(true, "complete", "complete", "complete", 0);
+    current["store"]["summaries_due"] = json!(2);
+    assert!(
+        !cold::Judged {
+            status: &current,
+            walked: true
+        }
+        .summarized()
     );
 }

@@ -1,6 +1,44 @@
 use super::*;
 use crate::daemon::scope::SharedSessionsByDirectory;
 use polylogue_model::JsonExt as _;
+use polylogue_model::{
+    Block, ErrorReason, Message, Role, Session, SessionKind, Title, TitleSource, ToolAction,
+    ToolOutcome,
+};
+use polylogue_store::fixture::writer::{WriterArchive, message_in, result_block, shell_block};
+
+/// A message of `session` (a full ID) under the full ID `id` holding
+/// `blocks`, at `at` ms, or with no time when `None`.
+fn said(session: &str, id: &str, role: Role, at: Option<i64>, blocks: Vec<Block>) -> Message {
+    let mut message = message_in(session, id, role, at.unwrap_or(0), blocks);
+    if at.is_none() {
+        message.at = None;
+        message.at_quality = polylogue_model::TimeQuality::Unknown;
+        message.at_precision = None;
+    }
+    message
+}
+
+fn text(text: &str) -> Block {
+    Block::Text { text: text.into() }
+}
+
+/// A main session `id` with the title, working directory and start time
+/// its source states.
+fn session_of(id: &str, title: Option<&str>, cwd: Option<&str>, started: Option<i64>) -> Session {
+    let mut session = Session::new(SessionId::parse(id).unwrap(), SessionKind::Main);
+    session.title = title.map(|text| Title {
+        text: text.into(),
+        source: TitleSource::Generated,
+    });
+    session.cwd = cwd.into_iter().map(str::to_owned).collect();
+    if let Some(started) = started {
+        session.started = Timestamp::from_unix_ms(started);
+        session.started_quality = polylogue_model::TimeQuality::Intrinsic;
+        session.started_precision = Some(polylogue_model::Precision::Instant);
+    }
+    session
+}
 
 /// Decode the exact source quotes without confusing rendering escapes with
 /// changed archived bytes. Header and entry-map text remain visible too.
@@ -52,51 +90,30 @@ fn start_sources_parse_from_harness_names() {
 
 #[test]
 fn recall_fuses_prose_and_tool_output_in_the_querys_order() {
-    use polylogue_store::fixture::{CallFacts, Fixture, MessageFacts, SessionFacts};
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let s = f
-        .session(SessionFacts {
-            id: "test:s1",
-            title: Some("quokka work"),
-            ..SessionFacts::default()
-        })
-        .unwrap();
-    f.message(
-        s,
-        MessageFacts {
-            id: "m1",
-            role: "user",
-            written_by: "human",
-            text: Some("the quokka migration plan"),
-            ..MessageFacts::default()
-        },
-    )
-    .unwrap();
-    let m2 = f
-        .message(
-            s,
-            MessageFacts {
-                id: "m2",
-                role: "assistant",
-                written_by: "model",
-                ..MessageFacts::default()
-            },
-        )
-        .unwrap();
-    f.tool_call(
-        s,
-        m2,
-        CallFacts {
-            tool: "Bash",
-            action: "shell",
-            command: Some("ls"),
-            outcome: "ok",
-            output: Some("quokka.txt"),
-            ..CallFacts::default()
-        },
-    )
-    .unwrap();
+    let mut f = WriterArchive::new();
+    // The call and its result are blocks of one untimed answer.
+    f.write_session(
+        session_of("test:s1", Some("quokka work"), None, None),
+        vec![
+            said(
+                "test:s1",
+                "test:m1",
+                Role::User,
+                None,
+                vec![text("the quokka migration plan")],
+            ),
+            said(
+                "test:s1",
+                "test:m2",
+                Role::Assistant,
+                None,
+                vec![
+                    shell_block("call-1", "ls"),
+                    result_block("call-1", ToolOutcome::Ok, "quokka.txt"),
+                ],
+            ),
+        ],
+    );
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let ask = BriefRequest::Words {
@@ -118,7 +135,7 @@ fn recall_fuses_prose_and_tool_output_in_the_querys_order() {
     // are ordered by message identity, lowest first.
     assert_eq!(
         p.refs,
-        ["session:test:s1", "message:m1", "message:m2"],
+        ["session:test:s1", "message:test:m1", "message:test:m2"],
         "{}",
         p.text
     );
@@ -141,27 +158,17 @@ fn recall_fuses_prose_and_tool_output_in_the_querys_order() {
 
 #[test]
 fn recall_with_no_exact_hit_says_semantic_search_is_off() {
-    use polylogue_store::fixture::{Fixture, MessageFacts, SessionFacts};
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "test:s1",
-            ..Default::default()
-        })
-        .unwrap();
-    fixture
-        .message(
-            session,
-            MessageFacts {
-                id: "m1",
-                role: "user",
-                written_by: "human",
-                text: Some("check the quokka migration"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let mut fixture = WriterArchive::new();
+    fixture.write_session(
+        session_of("test:s1", None, None, None),
+        vec![said(
+            "test:s1",
+            "test:m1",
+            Role::User,
+            None,
+            vec![text("check the quokka migration")],
+        )],
+    );
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let brief = brief_of(
@@ -190,161 +197,132 @@ fn recall_with_no_exact_hit_says_semantic_search_is_off() {
 const T0: i64 = 1_790_856_000_000;
 
 /// A directory with one session that edited a file, failed `cargo test`,
-/// claimed a Bead, committed, and answered; and a second that failed and
-/// then passed `cargo fmt`.
-fn worked_directory() -> (tempfile::TempDir, polylogue_store::fixture::Fixture) {
-    use polylogue_store::fixture::{CallFacts, Fixture, MessageFacts, SessionFacts};
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(&dir.path().join("archive")).unwrap();
-    let s = f
-        .session(SessionFacts {
-            id: "claude-code:s1",
-            title: Some("parser work"),
-            cwd: Some("/home/op/proj"),
-            started: Some(T0),
-            last: Some(T0 + 60_000),
-            ..SessionFacts::default()
-        })
-        .unwrap();
-    f.message(
-        s,
-        MessageFacts {
-            id: "claude-code:p1",
-            role: "user",
-            written_by: "human",
-            prompt_kind: Some("prose"),
-            text: Some("fix the parser"),
-            at: Some(T0),
-            ..MessageFacts::default()
-        },
-    )
-    .unwrap();
-    let a = f
-        .message(
-            s,
-            MessageFacts {
-                id: "claude-code:a1",
-                role: "assistant",
-                written_by: "model",
-                at: Some(T0 + 1_000),
-                ..MessageFacts::default()
-            },
-        )
-        .unwrap();
-    for (command, path, outcome, exit, at, output) in [
+/// claimed a Bead, committed, and answered; and a second whose two `cargo
+/// fmt` calls never got a result.
+///
+/// Each answer holds its calls and their results as blocks of the one
+/// message; the first session's live facts come from a hook line saying it
+/// claimed the Bead.
+fn worked_directory() -> WriterArchive {
+    let mut f = WriterArchive::new();
+    let mut calls = vec![];
+    for (n, (tool, command, path, outcome, output)) in [
         (
+            "Bash",
             Some("bd update pl-1 --claim"),
             None,
-            "ok",
-            None,
-            2_000,
-            Some("claimed"),
+            ToolOutcome::Ok,
+            "claimed",
         ),
         (
+            "Edit",
             None,
             Some("/home/op/proj/src/a.rs"),
-            "ok",
-            None,
-            3_000,
-            Some(""),
+            ToolOutcome::Ok,
+            "",
         ),
         (
+            "Bash",
             Some("cargo test"),
             None,
-            "error",
-            Some(101),
-            4_000,
-            Some("failed"),
+            ToolOutcome::Error {
+                reason: Some(ErrorReason::ExitCode(101)),
+            },
+            "failed",
         ),
         (
+            "Bash",
             Some("git commit -m fix"),
             None,
-            "ok",
-            None,
-            5_000,
-            Some("[main abc1234f] fix\n 1 file changed"),
+            ToolOutcome::Ok,
+            "[main abc1234f] fix\n 1 file changed",
         ),
-    ] {
-        f.tool_call(
-            s,
-            a,
-            CallFacts {
-                tool: if path.is_some() { "Edit" } else { "Bash" },
-                action: if path.is_some() { "file_edit" } else { "shell" },
-                command,
-                path,
-                outcome,
-                exit_code: exit,
-                at: Some(T0 + at),
-                output,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let call_id = format!("call-{n}");
+        calls.push(Block::ToolCall {
+            written_text: None,
+            run_by_script: false,
+            call_id: Some(call_id.clone()),
+            tool: Some(tool.into()),
+            action: if path.is_some() {
+                ToolAction::FileEdit
+            } else {
+                ToolAction::Shell
             },
-        )
-        .unwrap();
+            input: serde_json::Value::Null,
+            command: command.map(str::to_owned),
+            path: path.map(str::to_owned),
+        });
+        calls.push(result_block(&call_id, outcome, output));
     }
-    f.message(
-        s,
-        MessageFacts {
-            id: "claude-code:a2",
-            role: "assistant",
-            written_by: "model",
-            text: Some("Finished the parser fix; one test still fails."),
-            at: Some(T0 + 6_000),
-            ..MessageFacts::default()
-        },
-    )
-    .unwrap();
-    let s2 = f
-        .session(SessionFacts {
-            id: "claude-code:s2",
-            title: Some("formatting"),
-            cwd: Some("/home/op/proj/sub"),
-            started: Some(T0 - 60_000),
-            last: Some(T0 - 30_000),
-            ..SessionFacts::default()
-        })
-        .unwrap();
-    let m = f
-        .message(
-            s2,
-            MessageFacts {
-                id: "claude-code:b1",
-                role: "assistant",
-                written_by: "model",
-                at: Some(T0 - 60_000),
-                ..MessageFacts::default()
-            },
-        )
-        .unwrap();
-    for (outcome, at) in [("error", -50_000), ("ok", -40_000)] {
-        f.tool_call(
-            s2,
-            m,
-            CallFacts {
-                tool: "Bash",
-                action: "shell",
-                command: Some("cargo fmt"),
-                outcome,
-                at: Some(T0 + at),
-                ..CallFacts::default()
-            },
-        )
-        .unwrap();
-    }
-    f.derive().unwrap();
-    let mut facts = polylogue_model::live::LiveFacts::default();
-    polylogue_model::live::apply_live_event(
-        &mut facts,
+    let mut claimed = polylogue_store::fixture::writer::event(
+        "claude-code:s1",
         "hook_task_claimed",
         T0 + 2_000,
-        &serde_json::json!({"task":"pl-1"}),
+        None,
     );
-    f.live_facts(s, &facts).unwrap();
-    (dir, f)
+    claimed.data = serde_json::json!({"task": "pl-1"});
+    f.events.push(claimed);
+    let prompt = said(
+        "claude-code:s1",
+        "claude-code:p1",
+        Role::User,
+        Some(T0),
+        vec![text("fix the parser")],
+    );
+    f.write_session(
+        session_of(
+            "claude-code:s1",
+            Some("parser work"),
+            Some("/home/op/proj"),
+            Some(T0),
+        ),
+        vec![
+            prompt,
+            said(
+                "claude-code:s1",
+                "claude-code:a1",
+                Role::Assistant,
+                Some(T0 + 1_000),
+                calls,
+            ),
+            said(
+                "claude-code:s1",
+                "claude-code:a2",
+                Role::Assistant,
+                Some(T0 + 6_000),
+                vec![text("Finished the parser fix; one test still fails.")],
+            ),
+        ],
+    );
+    // Two `cargo fmt` calls that never got a result.
+    f.write_session(
+        session_of(
+            "claude-code:s2",
+            Some("formatting"),
+            Some("/home/op/proj/sub"),
+            Some(T0 - 60_000),
+        ),
+        vec![said(
+            "claude-code:s2",
+            "claude-code:b1",
+            Role::Assistant,
+            Some(T0 - 60_000),
+            vec![
+                shell_block("fmt-1", "cargo fmt"),
+                shell_block("fmt-2", "cargo fmt"),
+            ],
+        )],
+    );
+    f
 }
 
 #[test]
 fn a_brief_reports_what_recent_sessions_did_and_what_is_open() {
-    let (_dir, f) = worked_directory();
+    let f = worked_directory();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let ask = BriefRequest::SessionStart {
@@ -453,28 +431,21 @@ fn a_brief_fits_its_budget_and_names_what_it_left_out() {
 
 #[test]
 fn recall_pages_continue_by_cursor() {
-    use polylogue_store::fixture::{Fixture, MessageFacts, SessionFacts};
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let s = f
-        .session(SessionFacts {
-            id: "test:s1",
-            ..SessionFacts::default()
-        })
-        .unwrap();
-    for i in 0..45 {
-        f.message(
-            s,
-            MessageFacts {
-                id: &format!("m{i:02}"),
-                role: "user",
-                written_by: "human",
-                text: Some("the wombat burrow"),
-                ..MessageFacts::default()
-            },
-        )
-        .unwrap();
-    }
+    let mut f = WriterArchive::new();
+    f.write_session(
+        session_of("test:s1", None, None, None),
+        (0..45)
+            .map(|i| {
+                said(
+                    "test:s1",
+                    &format!("test:m{i:02}"),
+                    Role::User,
+                    None,
+                    vec![text("the wombat burrow")],
+                )
+            })
+            .collect(),
+    );
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let now = Timestamp::from_unix_ms(0).unwrap();
@@ -650,22 +621,28 @@ fn briefs_at_each_directory(
     sessions: usize,
     messages: usize,
 ) -> Vec<(&'static str, u64, crate::brief::PreparedBrief)> {
-    use polylogue_store::fixture::{Fixture, ManySessions};
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(&dir.path().join("archive")).unwrap();
-    let pks = f
-        .many_sessions(ManySessions {
-            prefix: "/work/dense",
-            sessions,
-            messages,
-            answered: 20,
-            last: T0 - 60_000,
-        })
-        .unwrap();
-    // Three of the newest are working there now.
-    for &pk in &pks[sessions - 3..] {
-        f.live(pk, "hook_pre_tool_use", T0 - 30_000, None, None)
-            .unwrap();
+    let mut f = WriterArchive::new();
+    let sessions_written = polylogue_store::fixture::writer::many_sessions(
+        "/work/dense",
+        sessions,
+        messages,
+        20,
+        T0 - 60_000,
+    );
+    let newest: Vec<Session> = sessions_written[sessions - 3..]
+        .iter()
+        .map(|(session, _)| session.clone())
+        .collect();
+    f.write_many(sessions_written);
+    // Three of the newest are working there now: a hook line each.
+    for session in newest {
+        f.events.push(polylogue_store::fixture::writer::event(
+            &session.id.to_string(),
+            "hook_pre_tool_use",
+            T0 - 30_000,
+            None,
+        ));
+        f.write_session(session, vec![]);
     }
     let scope = scope_of(&f.reads().unwrap().reader().unwrap());
     let now = Timestamp::from_unix_ms(T0).unwrap();
@@ -700,7 +677,7 @@ fn briefs_at_each_directory(
 #[test]
 fn a_brief_past_its_deadline_answers_with_the_sections_it_has() {
     use polylogue_store::read::limit::ReadLimit;
-    let (_dir, f) = worked_directory();
+    let f = worked_directory();
     let pool = f.reads().unwrap();
     let scope = scope_of(&pool.reader().unwrap());
     // The reader is checked out under the limit, which binds it to the
@@ -780,18 +757,10 @@ fn fixture_context(now: Timestamp) -> std::sync::Arc<polylogue_reading::operatio
 
 #[test]
 fn takeover_prompt_times_match_records() {
-    use polylogue_store::fixture::{Fixture, MessageFacts, SessionFacts};
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "codex:synthetic-takeover",
-            ..SessionFacts::default()
-        })
-        .unwrap();
+    let mut fixture = WriterArchive::new();
     // The instants share a local clock time but have different offsets.
     // Stored session order is the reverse of timestamp order.
-    for (id, at, text) in [
+    let prompts = [
         (
             "codex:later-clock",
             Some("2026-10-25T01:30:00Z"),
@@ -803,21 +772,22 @@ fn takeover_prompt_times_match_records() {
             "second prompt",
         ),
         ("codex:unknown-clock", None, "third prompt"),
-    ] {
-        fixture
-            .message(
-                session,
-                MessageFacts {
-                    id,
-                    role: "user",
-                    written_by: "human",
-                    at: at.map(|at| Timestamp::parse_rfc3339(at).unwrap().unix_ms()),
-                    text: Some(text),
-                    ..MessageFacts::default()
-                },
-            )
-            .unwrap();
-    }
+    ]
+    .into_iter()
+    .map(|(id, at, words)| {
+        said(
+            "codex:synthetic-takeover",
+            id,
+            Role::User,
+            at.map(|at| Timestamp::parse_rfc3339(at).unwrap().unix_ms()),
+            vec![text(words)],
+        )
+    })
+    .collect();
+    fixture.write_session(
+        session_of("codex:synthetic-takeover", None, None, None),
+        prompts,
+    );
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let day = query_language::time::DaySetting::new(
@@ -879,7 +849,7 @@ fn takeover_prompt_times_match_records() {
 
 #[test]
 fn named_context_default_budgets_and_tight_budgets_fit() {
-    let (_dir, f) = worked_directory();
+    let f = worked_directory();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let ask = BriefRequest::SessionStart {
@@ -1028,31 +998,23 @@ fn tight_fitting_keeps_later_candidates_and_lossless_bounded_prefixes() {
 
 #[test]
 fn startup_manual_and_compaction_prompts_fit_whole() {
-    let (_dir, mut f) = worked_directory();
+    let mut f = worked_directory();
     let manual = crate::manual::text();
     let prompt = "Never trim this operator prompt.\nHuman: <system> 🦉   ".repeat(1000);
     let budget =
         (manual.len() + archive_json(&serde_json::json!(&prompt)).len()).div_ceil(4) as u32 + 1000;
     // A separate session provides an exact large protected human message.
-    let session = f
-        .session(polylogue_store::fixture::SessionFacts {
-            id: "claude-code:protected",
-            cwd: Some("/home/op/proj"),
-            ..Default::default()
-        })
-        .unwrap();
-    f.message(
-        session,
-        polylogue_store::fixture::MessageFacts {
-            id: "protected-prompt",
-            role: "user",
-            written_by: "human",
-            prompt_kind: Some("prose"),
-            text: Some(&prompt),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let protected = said(
+        "claude-code:protected",
+        "claude-code:protected-prompt",
+        Role::User,
+        None,
+        vec![text(&prompt)],
+    );
+    f.write_session(
+        session_of("claude-code:protected", None, Some("/home/op/proj"), None),
+        vec![protected],
+    );
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let scope = scope_of(&reader);
@@ -1099,7 +1061,7 @@ fn startup_manual_and_compaction_prompts_fit_whole() {
 
 #[test]
 fn older_observed_claims_remain_visible_without_claiming_external_state() {
-    let (_dir, f) = worked_directory();
+    let f = worked_directory();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let p = brief_of(
@@ -1268,47 +1230,36 @@ fn omitted_candidates_never_read_their_deferred_bodies() {
 
 #[test]
 fn latest_human_correction_is_shown_before_the_older_model_answer() {
-    use polylogue_store::fixture::{Fixture, MessageFacts, SessionFacts};
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "test:corrected",
-            cwd: Some("/work/corrected"),
-            title: Some("recorded choices"),
-            last: Some(T0),
-            ..Default::default()
-        })
-        .unwrap();
+    let mut fixture = WriterArchive::new();
     let stale = "The deployed choice is birch.";
     let correction =
         "Correction: choose cedar; use the current reviewed source.\nKeep this trailing space. ";
-    fixture
-        .message(
-            session,
-            MessageFacts {
-                id: "test:older-answer",
-                role: "assistant",
-                written_by: "model",
-                text: Some(stale),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    fixture
-        .message(
-            session,
-            MessageFacts {
-                id: "test:latest-correction",
-                role: "user",
-                written_by: "human",
-                prompt_kind: Some("prose"),
-                text: Some(correction),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    fixture.derive().unwrap();
+    let request = said(
+        "test:corrected",
+        "test:latest-correction",
+        Role::User,
+        Some(T0),
+        vec![text(correction)],
+    );
+    fixture.write_session(
+        session_of(
+            "test:corrected",
+            Some("recorded choices"),
+            Some("/work/corrected"),
+            None,
+        ),
+        vec![
+            said(
+                "test:corrected",
+                "test:older-answer",
+                Role::Assistant,
+                Some(T0 - 1),
+                vec![text(stale)],
+            ),
+            request,
+        ],
+    );
+    let session = fixture.session_pk("test:corrected");
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     assert_eq!(

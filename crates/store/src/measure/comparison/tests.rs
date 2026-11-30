@@ -1,39 +1,38 @@
 use super::*;
-use crate::fixture::{Fixture, MessageFacts, SessionFacts};
+use crate::fixture::writer::{WriterArchive, message_in};
+use polylogue_model::{Block, Message, Role, Session, SessionId, SessionKind, Usage};
+
+/// One message of `session` (full ID) with `text`, `at` ms (None: untimed).
+fn said(session: &str, role: Role, text: &str, at: Option<i64>) -> Message {
+    let mut message = message_in(
+        session,
+        &format!("{session}-m"),
+        role,
+        at.unwrap_or(0),
+        vec![Block::Text { text: text.into() }],
+    );
+    if at.is_none() {
+        message.at = None;
+        message.at_quality = polylogue_model::TimeQuality::Unknown;
+        message.at_precision = None;
+    }
+    message
+}
+
+fn session(id: &str) -> Session {
+    Session::new(SessionId::parse(id).unwrap(), SessionKind::Main)
+}
 
 #[test]
 fn comparisons_use_recorded_fields_and_keep_missing_values() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    for (id, origin, text, at) in [
-        ("codex:a", "model", "one", Some(0)),
-        ("codex:b", "model", "one two", Some(60000)),
-        ("chatgpt:c", "human", "one two three", None),
+    let mut f = WriterArchive::new();
+    for (id, role, text, at) in [
+        ("codex:a", Role::Assistant, "one", Some(0)),
+        ("codex:b", Role::Assistant, "one two", Some(60000)),
+        ("chatgpt:c", Role::User, "one two three", None),
     ] {
-        let pk = f
-            .session(SessionFacts {
-                id,
-                ..Default::default()
-            })
-            .unwrap();
-        f.message(
-            pk,
-            MessageFacts {
-                id: &format!("{id}-m"),
-                role: if origin == "model" {
-                    "assistant"
-                } else {
-                    "user"
-                },
-                written_by: origin,
-                text: Some(text),
-                at,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        f.write_session(session(id), vec![said(id, role, text, at)]);
     }
-    f.derive().unwrap();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let compared = compare(&reader, &Selection::default(), "origin,words,wall_span").unwrap();
@@ -53,29 +52,10 @@ fn comparisons_use_recorded_fields_and_keep_missing_values() {
 #[test]
 fn structural_comparison_does_not_read_bodies_usage_or_parents() {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
+    let mut f = WriterArchive::new();
     for id in ["codex:a", "codex:b"] {
-        let s = f
-            .session(SessionFacts {
-                id,
-                ..Default::default()
-            })
-            .unwrap();
-        f.message(
-            s,
-            MessageFacts {
-                id: &format!("{id}-m"),
-                role: "assistant",
-                written_by: "model",
-                text: Some(id),
-                at: Some(0),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        f.write_session(session(id), vec![said(id, Role::Assistant, id, Some(0))]);
     }
-    f.derive().unwrap();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     reader
@@ -97,45 +77,27 @@ fn structural_comparison_does_not_read_bodies_usage_or_parents() {
 
 #[test]
 fn pending_populations_do_not_serve_stale_values_and_single_reads_compute() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let mut keys = vec![];
+    let mut f = WriterArchive::new();
     for id in ["codex:a", "codex:b"] {
-        let s = f
-            .session(SessionFacts {
-                id,
-                ..Default::default()
-            })
-            .unwrap();
-        keys.push(s);
-        f.message(
-            s,
-            MessageFacts {
-                id: &format!("{id}-m"),
-                role: "user",
-                written_by: "human",
-                text: Some("one"),
-                at: Some(0),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        f.write_session(session(id), vec![said(id, Role::User, "one", Some(0))]);
     }
-    f.derive().unwrap();
-    for (i, &s) in keys.iter().enumerate() {
-        f.message(
-            s,
-            MessageFacts {
-                id: &format!("new-{i}"),
-                role: "assistant",
-                written_by: "model",
-                text: Some("one two"),
-                at: Some(60000),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    // Answers appended while the summary worker is held: both sessions are
+    // pending until it folds them.
+    let pause = f.writer.sender().pause_derive_for_test();
+    for (i, id) in ["codex:a", "codex:b"].into_iter().enumerate() {
+        let mut answer = message_in(
+            id,
+            &format!("{id}-new-{i}"),
+            Role::Assistant,
+            60000,
+            vec![Block::Text {
+                text: "one two".into(),
+            }],
+        );
+        answer.model = None;
+        f.write_from_underived(&format!("input-{}", &id[6..]), session(id), vec![answer]);
     }
+    pause.wait().unwrap();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let population = compare(&reader, &Selection::default(), "words,wall_span").unwrap();
@@ -149,7 +111,7 @@ fn pending_populations_do_not_serve_stale_values_and_single_reads_compute() {
     let one = compare(
         &reader,
         &Selection {
-            sessions: Some(vec![keys[0]]),
+            sessions: Some(vec![f.session_pk("codex:a")]),
             ..Default::default()
         },
         "words,wall_span",
@@ -158,34 +120,34 @@ fn pending_populations_do_not_serve_stale_values_and_single_reads_compute() {
     assert_eq!(one.pending, 0);
     assert_eq!(one.sessions[0].values["words"], 3);
     assert_eq!(one.sessions[0].values["wall_span"], 60000);
+    drop(reader);
+    drop(pool);
+    pause.release();
 }
 
 #[test]
 fn cost_comparison_keeps_integer_nano_usd_and_unknown_totals() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    for (id, cost) in [
-        ("claude-code:known", Some(9_007_199_254_740_993_i64)),
-        ("claude-code:zero", Some(0)),
-        ("chatgpt:unknown", None),
+    // 250 nano-USD an input token; an odd count gives a cost above 2^54
+    // that is not a multiple of four, which a 64-bit float cannot hold.
+    const TOKENS: u64 = 72_057_594_037_929;
+    let mut f = WriterArchive::new();
+    for (id, model, tokens) in [
+        (
+            "claude-code:known",
+            Some("claude-3-haiku-20240307"),
+            Some(TOKENS),
+        ),
+        ("claude-code:zero", Some("claude-3-haiku-20240307"), Some(0)),
+        ("chatgpt:unknown", None, None),
     ] {
-        let s = f
-            .session(SessionFacts {
-                id,
-                ..Default::default()
-            })
-            .unwrap();
-        f.message(
-            s,
-            MessageFacts {
-                id: &format!("{id}-m"),
-                role: "assistant",
-                written_by: "model",
-                cost_nusd: cost,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let mut response = said(id, Role::Assistant, "priced", Some(1_000));
+        response.model = model.map(str::to_owned);
+        response.usage = Usage {
+            input: tokens,
+            output: tokens.map(|_| 0),
+            ..Usage::default()
+        };
+        f.write_session(session(id), vec![response]);
     }
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -199,7 +161,9 @@ fn cost_comparison_keeps_integer_nano_usd_and_unknown_totals() {
             .values["cost_nusd"]
             .clone()
     };
-    assert_eq!(cost("claude-code:known"), 9_007_199_254_740_993_i64);
+    let known = i64::try_from(TOKENS * 250).unwrap();
+    assert!(known > 1 << 54 && known % 4 != 0);
+    assert_eq!(cost("claude-code:known"), known);
     assert_eq!(cost("claude-code:zero"), 0);
     assert!(cost("chatgpt:unknown").is_null());
 }

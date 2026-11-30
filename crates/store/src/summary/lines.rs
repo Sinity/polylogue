@@ -1329,52 +1329,6 @@ pub(crate) fn computed_entries(conn: &Connection, session_pk: i64) -> Result<Vec
     Ok(out)
 }
 
-/// Writes the lines of every session changed since `written` records it
-/// (its `changed` then), from its first row, on a connection
-/// that holds rows written directly (the fixture builder) and no due
-/// marks. The fixture builder writes rows the writer would refuse (message
-/// IDs without an origin, partial block bodies) for tests that never read
-/// them as sessions; such a session is left without lines, so only a
-/// session read of it is refused.
-#[cfg(any(test, feature = "fixture"))]
-pub(crate) fn write_fixture_lines(
-    conn: &Connection,
-    written: &mut std::collections::HashMap<i64, i64>,
-) -> Result<()> {
-    let sessions: Vec<(i64, i64)> = conn
-        .prepare("SELECT pk, commit_number FROM session ORDER BY pk")?
-        .query_map([], |row| <(i64, i64)>::try_from(row))?
-        .filter(|row| !matches!(row, Ok((pk, changed)) if written.get(pk) == Some(changed)))
-        .collect::<rusqlite::Result<_>>()?;
-    // One transaction, as the writer applies a round.
-    conn.execute_batch("SAVEPOINT fixture_lines")?;
-    let result = (|| {
-        for &(pk, _) in &sessions {
-            match compute(conn, pk, &Key::start()) {
-                Ok(lines) => apply(conn, pk, &lines)?,
-                Err(
-                    StoreError::Invalid(_)
-                    | StoreError::Refused(_)
-                    | StoreError::Internal(_)
-                    | StoreError::StoredValue { .. }
-                    | StoreError::Json(_),
-                ) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
-    })();
-    match result {
-        Ok(()) => conn.execute_batch("RELEASE fixture_lines")?,
-        Err(error) => {
-            conn.execute_batch("ROLLBACK TO fixture_lines; RELEASE fixture_lines")?;
-            return Err(error);
-        }
-    }
-    written.extend(sessions);
-    Ok(())
-}
-
 /// What is stored beside each line: its class, call ID and, on a unit's
 /// first line, the counts before it; then the line count and the counts
 /// over every line.

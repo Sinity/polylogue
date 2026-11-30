@@ -466,7 +466,7 @@ pub(crate) fn release(conn: &Connection, group: i64) -> Result<()> {
 
 /// Stores a piece in a group of its own, for rows written without a parse
 /// (test archives).
-#[cfg(any(test, feature = "fixture"))]
+#[cfg(test)]
 pub(crate) fn store_piece(
     conn: &Connection,
     body: &[u8],

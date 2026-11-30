@@ -9,7 +9,9 @@ use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 pub const ORIGINS: [&str; 3] = ["claude-code", "codex", "chatgpt"];
 pub const REPOS: [&str; 3] = ["op/morrow", "https://github.com/op/morrow", "op/kestrel"];
 pub const REPO_NAMES: [&str; 2] = ["morrow", "kestrel"];
-pub const MODELS: [&str; 2] = ["model-a", "model-b"];
+/// Two models the built-in price catalog prices (250 and 4 000 nano-USD an
+/// input token), so a response's stated cost comes from its usage.
+pub const MODELS: [&str; 2] = ["claude-3-haiku-20240307", "claude-opus-5-5"];
 pub const WORDS: [&str; 9] = [
     "ParSER", "parse", "chrono", "walrus", "date", "fix", "Żółw", "Naïve", "你好",
 ];
@@ -74,8 +76,9 @@ pub fn session_id(rows: &Rows, i: usize) -> String {
     format!("{}:g{i:02}", rows.sessions[i].origin)
 }
 
-pub fn message_id(i: usize, j: usize) -> String {
-    format!("g{i:02}m{j:02}")
+/// A message ID in its session's origin, as every stored message has.
+pub fn message_id(rows: &Rows, i: usize, j: usize) -> String {
+    format!("{}:g{i:02}m{j:02}", rows.sessions[i].origin)
 }
 
 /// A tool call as its result row shows it: its message, tool, command,
@@ -583,7 +586,7 @@ fn source(rows: &Rows, unit: Unit, cond: Option<&Cond>) -> Vec<Row> {
                 let Row::Call(i, j, k) = row else {
                     unreachable!()
                 };
-                (at.is_none(), *at, message_id(*i, *j), *k)
+                (at.is_none(), *at, message_id(rows, *i, *j), *k)
             });
             out.into_iter().map(|(_, row)| row).collect()
         }
@@ -608,11 +611,11 @@ pub fn evaluate(rows: &Rows, cond: &Cond, row: Row) -> TriState {
 pub fn key(rows: &Rows, row: Row) -> String {
     match row {
         Row::Session(i) => session_id(rows, i),
-        Row::Message(i, j) => message_id(i, j),
+        Row::Message(i, j) => message_id(rows, i, j),
         Row::Call(i, j, k) => {
             let c = &rows.sessions[i].messages[j].calls[k];
             call_key(
-                &message_id(i, j),
+                &message_id(rows, i, j),
                 c.tool.0,
                 c.command,
                 c.outcome,

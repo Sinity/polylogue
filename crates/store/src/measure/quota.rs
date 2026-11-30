@@ -88,11 +88,11 @@ pub struct ToolQuota {
     pub plan: Option<String>,
     pub credits: Option<Credits>,
     pub windows: Vec<Window>,
-    /// QuotaSamples that cannot be placed in a provider window.
+    /// Samples that cannot be placed in a provider window.
     pub unplaced: Vec<Observation>,
-    /// QuotaSamples whose reset is earlier than the sample itself: ignored for
+    /// Samples whose reset is earlier than the sample itself: ignored for
     /// windows and burn.
-    pub stale_parses: usize,
+    pub stale_samples: usize,
     /// Recorded usage whose spend time cannot be assigned to a window.
     pub recorded_usage: usage::RecordedUsage,
 }
@@ -281,7 +281,7 @@ pub fn quota(reader: &Reader<'_>, now: i64, known: &[(&str, &[QuotaLimit])]) -> 
     for tool in &tools {
         let tool = tool.as_str();
         let mine: Vec<&Observation> = obs.iter().filter(|o| o.tool == tool).collect();
-        let stale_parses = stale.iter().filter(|o| o.tool == tool).count();
+        let stale_samples = stale.iter().filter(|o| o.tool == tool).count();
         let mut limits: Vec<(String, i64, bool)> = mine
             .iter()
             .map(|o| (o.limit.clone(), o.window_minutes, o.from_first_response))
@@ -354,7 +354,7 @@ pub fn quota(reader: &Reader<'_>, now: i64, known: &[(&str, &[QuotaLimit])]) -> 
                 .filter(|o| o.resets_at.is_none() && o.measured_at.is_none())
                 .map(|o| (*o).clone())
                 .collect(),
-            stale_parses,
+            stale_samples,
             recorded_usage: usage::recorded(reader, &Selection::default().for_origin(tool))?,
         });
     }

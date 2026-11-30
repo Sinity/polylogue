@@ -1,5 +1,4 @@
 use super::*;
-use crate::fixture::{Fixture, MessageFacts, SessionFacts};
 
 #[test]
 fn session_rows_keep_source_meaning_and_retained_identity() {
@@ -61,24 +60,24 @@ fn session_rows_keep_source_meaning_and_retained_identity() {
 
 #[test]
 fn mixed_session_coordinates_survive_projection_nesting_and_keyset_pages() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    for (id, cwd) in [("a", "/a"), ("a-tail", "/a"), ("b", "/b"), ("b-tail", "/b")] {
-        fixture
-            .session(SessionFacts {
-                id: &format!("claude-code:{id}"),
-                kind: "main",
-                cwd: Some(cwd),
-                ..Default::default()
-            })
-            .unwrap();
+    let mut fixture = WriterArchive::new();
+    for (parent, child) in [("a", "a-tail"), ("b", "b-tail")] {
+        fixture.links.push(crate::fixture::writer::link(
+            polylogue_model::LinkKind::Continuation,
+            &format!("claude-code:{parent}"),
+            &format!("claude-code:{child}"),
+        ));
     }
-    fixture
-        .link("claude-code:a", "claude-code:a-tail", "continuation", None)
-        .unwrap();
-    fixture
-        .link("claude-code:b", "claude-code:b-tail", "continuation", None)
-        .unwrap();
+    for (id, cwd) in [("a", "/a"), ("a-tail", "/a"), ("b", "/b"), ("b-tail", "/b")] {
+        let session = format!("claude-code:{id}");
+        fixture.write_session(
+            Session {
+                cwd: vec![cwd.into()],
+                ..session_of(&session)
+            },
+            vec![prompt_in(&session, &format!("{session}-prompt"), 1_000)],
+        );
+    }
     let options = Options {
         page_size: Some(1),
         ..opts(&[])
@@ -144,7 +143,7 @@ fn mixed_session_coordinates_survive_projection_nesting_and_keyset_pages() {
     assert_eq!(reader.query_rows(&grouped).unwrap().len(), 1);
 }
 
-fn ids(fixture: &Fixture, options: &Options, text: &str) -> Vec<String> {
+fn ids(fixture: &WriterArchive, options: &Options, text: &str) -> Vec<String> {
     let program = compile(text, options).unwrap_or_else(|error| panic!("{text}: {error}"));
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -160,32 +159,61 @@ fn ids(fixture: &Fixture, options: &Options, text: &str) -> Vec<String> {
 
 #[test]
 fn active_unknown_matches() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "claude-code:paths",
+    let mut fixture = WriterArchive::new();
+    // A session whose source marks `on` as the active leaf, which leaves
+    // `off` off the path; another session without a marker, whose message's
+    // place is unknown.
+    let answer = |session: &str, id: &str| {
+        message_in(
+            session,
+            id,
+            Role::Assistant,
+            1_000,
+            vec![Block::Text {
+                text: "an answer".into(),
+            }],
+        )
+    };
+    fixture.write_output(
+        "input-paths",
+        "claude-code",
+        "/p/paths",
+        polylogue_model::Output {
+            sessions: vec![session_of("claude-code:paths")],
+            messages: [
+                answer("claude-code:paths", "claude-code:on"),
+                answer("claude-code:paths", "claude-code:off"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(n, message)| polylogue_model::MessageRow {
+                response: None,
+                page_text: false,
+                id_kind: polylogue_model::IdKind::Native,
+                offset: n as u64,
+                end: n as u64 + 1,
+                message,
+            })
+            .collect(),
+            events: vec![polylogue_model::Event {
+                session: Some(SessionId::parse("claude-code:paths").unwrap()),
+                kind: "active_leaf".into(),
+                at: polylogue_model::Timestamp::from_unix_ms(2_000),
+                at_quality: polylogue_model::TimeQuality::Intrinsic,
+                at_precision: Some(polylogue_model::Precision::Instant),
+                at_until: None,
+                after: Some(polylogue_model::MessageId::parse("claude-code:on").unwrap()),
+                range: None,
+                data: serde_json::Value::Null,
+            }],
             ..Default::default()
-        })
-        .unwrap();
-    for (id, on_active_path) in [
-        ("claude-code:on", Some(true)),
-        ("claude-code:off", Some(false)),
-        ("claude-code:unknown", None),
-    ] {
-        fixture
-            .message(
-                session,
-                MessageFacts {
-                    id,
-                    role: "assistant",
-                    written_by: "model",
-                    on_active_path,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-    }
+        },
+        3,
+    );
+    fixture.write_session(
+        session_of("claude-code:other"),
+        vec![answer("claude-code:other", "claude-code:unknown")],
+    );
     let options = opts(&[]);
     let ids = |text| ids(&fixture, &options, text);
     // The default keeps the active path and the messages whose path is unknown.
@@ -209,20 +237,17 @@ fn active_unknown_matches() {
 
 #[test]
 fn saved_query_hidden_condition_cannot_widen() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
+    let mut fixture = WriterArchive::new();
     for id in ["claude-code:shown", "claude-code:hidden"] {
-        fixture
-            .session(SessionFacts {
-                id,
-                repo: Some("morrow"),
-                ..Default::default()
-            })
-            .unwrap();
+        fixture.write_session(
+            Session {
+                repo: Some("morrow".into()),
+                ..session_of(id)
+            },
+            vec![prompt_in(id, &format!("{id}-prompt"), 1_000)],
+        );
     }
-    fixture
-        .note("hidden", None, None, "session:claude-code:hidden")
-        .unwrap();
+    fixture.note("hidden", None, None, "session:claude-code:hidden");
     let options = opts(&[
         ("morrow", "sessions where repo:morrow"),
         ("hidden-morrow", "sessions where repo:morrow hidden:true"),

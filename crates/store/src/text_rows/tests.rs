@@ -1,6 +1,5 @@
 use super::*;
 use crate::archive::{cache, open_write};
-use crate::fixture::Fixture;
 
 fn count(conn: &Connection, sql: &str) -> i64 {
     conn.query_row(sql, [], |row| row.get(0)).unwrap()
@@ -94,10 +93,16 @@ fn matching(conn: &Connection, table: &str, expression: Option<&str>) -> Vec<i64
         .unwrap()
 }
 
+/// The index path of a new archive, whose open installs its index and the
+/// full-text files catch-up writes.
+fn installed(dir: &std::path::Path) -> std::path::PathBuf {
+    let (archive, _lock) = crate::Archive::open_or_create(&dir.join("archive")).unwrap();
+    archive.index_db()
+}
+
 /// A connection to an installed index, whose files catch-up writes.
 fn index(dir: &std::path::Path) -> Connection {
-    let fixture = Fixture::new(&dir.join("archive")).unwrap();
-    open_write(&fixture.archive.index_db(), cache::SETUP).unwrap()
+    open_write(&installed(dir), cache::SETUP).unwrap()
 }
 
 /// Stores `body` as a member of the search index `bit` names, as a block
@@ -122,8 +127,7 @@ fn text(conn: &Connection, body: &str, bit: i64, queued: bool) -> i64 {
 #[test]
 fn repeated_text_is_stored_once_and_indexed_in_both_searches() {
     let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let mut conn = open_write(&fixture.archive.index_db(), cache::SETUP).unwrap();
+    let mut conn = index(dir.path());
     let tx = conn.transaction().unwrap();
     let id = text(&tx, "walrus", 1, true);
     assert_eq!(text(&tx, "walrus", 1, true), id);
@@ -144,8 +148,7 @@ fn repeated_text_is_stored_once_and_indexed_in_both_searches() {
 #[test]
 fn removal_and_rollback_do_not_leave_search_work() {
     let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let mut conn = open_write(&fixture.archive.index_db(), cache::SETUP).unwrap();
+    let mut conn = index(dir.path());
     {
         let tx = conn.transaction().unwrap();
         text(&tx, "rolled back", 1, true);
@@ -166,8 +169,7 @@ fn removal_and_rollback_do_not_leave_search_work() {
 #[test]
 fn a_failed_decode_keeps_the_pending_entry() {
     let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let conn = open_write(&fixture.archive.index_db(), cache::SETUP).unwrap();
+    let conn = index(dir.path());
     let id = text(&conn, "walrus", 1, true);
     replace_group_body(&conn, id, b"damaged");
     assert!(index_pending(&conn).is_err());
@@ -178,8 +180,7 @@ fn a_failed_decode_keeps_the_pending_entry() {
 #[test]
 fn pending_byte_limit_commits_complete_entries_and_retry_keeps_the_rest() {
     let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let conn = open_write(&fixture.archive.index_db(), cache::SETUP).unwrap();
+    let conn = index(dir.path());
     let first = text(&conn, "walrus", 1, true);
     let second = text(&conn, "narwhal", 2, true);
     text(&conn, "dolphin", 1, true);
@@ -382,8 +383,7 @@ fn search_work_follows_the_queue_instead_of_text_history() {
     };
     const HISTORY: u64 = 8192;
     let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let mut conn = open_write(&fixture.archive.index_db(), cache::SETUP).unwrap();
+    let mut conn = index(dir.path());
     let tx = conn.transaction().unwrap();
     for number in 0..HISTORY {
         text(&tx, &format!("historical text {number}"), 0, true);
@@ -428,8 +428,7 @@ fn search_work_follows_the_queue_instead_of_text_history() {
 #[test]
 fn computed_entries_apply_only_to_the_queue_and_text_they_were_read_from() {
     let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let conn = open_write(&fixture.archive.index_db(), cache::SETUP).unwrap();
+    let conn = index(dir.path());
     let walrus = text(&conn, "walrus", 1, true);
     let narwhal = text(&conn, "narwhal", 2, true);
     // The writer indexed the queue itself after the search thread read it.

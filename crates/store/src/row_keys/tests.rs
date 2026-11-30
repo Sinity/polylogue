@@ -2,8 +2,8 @@ use super::*;
 
 /// An index on disk with its schema.
 fn index(dir: &std::path::Path) -> Connection {
-    let fixture = crate::fixture::Fixture::new(&dir.join("archive")).unwrap();
-    crate::archive::open_write(&fixture.archive.index_db(), crate::archive::cache::SETUP).unwrap()
+    let (archive, _lock) = crate::Archive::open_or_create(&dir.join("archive")).unwrap();
+    crate::archive::open_write(&archive.index_db(), crate::archive::cache::SETUP).unwrap()
 }
 
 fn hash(n: usize) -> [u8; 32] {

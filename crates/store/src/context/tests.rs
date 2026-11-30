@@ -1,6 +1,8 @@
 use super::*;
-use crate::fixture::{Fixture, MessageFacts, SessionFacts};
-use crate::fixture::{authored::operator_request, writer::WriterArchive};
+use crate::fixture::{
+    authored::operator_request,
+    writer::{WriterArchive, event, message_in},
+};
 use polylogue_model::user::{Delivery, UserWrite};
 
 #[test]
@@ -75,64 +77,67 @@ fn pending_notices_are_selected_by_directory_scope_and_acknowledgement() {
 
 #[test]
 fn latest_request_keeps_unknown_authorship_and_skips_injection_commands_and_old_branches() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "test:requests",
-            ..Default::default()
-        })
-        .unwrap();
-    for (id, by, kind, active, text) in [
-        ("test:human", "human", "prose", true, "original human text"),
+    use polylogue_model::{Block, MessageId, PromptKind, Role, Session, SessionId, SessionKind};
+    // human -> unknown-user -> injected -> command is the active path, its
+    // leaf marked; `branch` is an abandoned sibling of `command`.
+    let mut fixture = WriterArchive::new();
+    let session = "codex:requests";
+    let messages = [
         (
-            "test:unknown-user",
-            "unknown",
-            "prose",
-            true,
+            "codex:human",
+            None,
+            Some(PromptKind::Prose),
+            "original human text",
+        ),
+        (
+            "codex:unknown-user",
+            Some("codex:human"),
+            // A user message whose source says nothing of who wrote it.
+            None,
             "current observed user text\nPreserve these spaces.  ",
         ),
         (
-            "test:injected",
-            "harness",
-            "harness",
-            true,
+            "codex:injected",
+            Some("codex:unknown-user"),
+            Some(PromptKind::Harness),
             "injected context is not a request",
         ),
         (
-            "test:branch",
-            "human",
-            "prose",
-            false,
+            "codex:branch",
+            Some("codex:injected"),
+            Some(PromptKind::Prose),
             "off-branch request is not current",
         ),
         (
-            "test:command",
-            "human",
-            "command",
-            true,
+            "codex:command",
+            Some("codex:injected"),
+            Some(PromptKind::Command),
             "/an-observed-command",
         ),
-    ] {
-        fixture
-            .message(
-                session,
-                MessageFacts {
-                    id,
-                    role: "user",
-                    written_by: by,
-                    prompt_kind: Some(kind),
-                    on_active_path: Some(active),
-                    text: Some(text),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-    }
+    ]
+    .into_iter()
+    .map(|(id, parent, kind, text)| {
+        let mut m = message_in(
+            session,
+            id,
+            Role::User,
+            1_000,
+            vec![Block::Text { text: text.into() }],
+        );
+        m.prompt_kind = kind;
+        m.parent = parent.map(|p| MessageId::parse(p).unwrap());
+        m
+    })
+    .collect();
+    fixture.events = vec![event(session, "active_leaf", 2_000, Some("codex:command"))];
+    fixture.write_session(
+        Session::new(SessionId::parse(session).unwrap(), SessionKind::Main),
+        messages,
+    );
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let prompt = reader.latest_prompt("test:requests").unwrap().unwrap();
-    assert_eq!(prompt.message_id, "test:unknown-user");
+    let prompt = reader.latest_prompt("codex:requests").unwrap().unwrap();
+    assert_eq!(prompt.message_id, "codex:unknown-user");
     assert_eq!(prompt.written_by, "unknown");
     assert_eq!(
         prompt.text,

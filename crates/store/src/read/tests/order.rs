@@ -1,44 +1,56 @@
 use super::*;
-use crate::fixture::{MessageFacts, SessionFacts};
+use crate::fixture::writer::{WriterArchive, message_in};
 use std::ops::ControlFlow;
 
 #[test]
 fn tied_source_positions_use_ids_in_physical_logical_and_prompt_reads() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "claude-code:ties",
-            kind: "main",
-            ..Default::default()
-        })
-        .unwrap();
-    for id in [
+    // A parser's declared reading order places the two tied messages at one
+    // place: equal order, input and record position.
+    let mut fixture = WriterArchive::new();
+    let id = "claude-code:ties";
+    let messages = [
         "claude-code:z-tied",
         "claude-code:a-tied",
         "claude-code:zz-earlier",
-    ] {
-        fixture
-            .message(
-                session,
-                MessageFacts {
-                    id,
-                    role: "user",
-                    written_by: "human",
-                    text: Some(id),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-    }
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, message)| polylogue_model::MessageRow {
+        response: None,
+        page_text: false,
+        id_kind: polylogue_model::IdKind::Native,
+        offset: i as u64,
+        end: i as u64 + 1,
+        message: message_in(
+            id,
+            message,
+            polylogue_model::Role::User,
+            0,
+            vec![polylogue_model::Block::Text {
+                text: message.into(),
+            }],
+        ),
+    })
+    .collect();
+    fixture.write_output(
+        "input-ties",
+        "claude-code",
+        "/p/ties",
+        polylogue_model::Output {
+            sessions: vec![polylogue_model::Session::new(
+                SessionId::parse(id).unwrap(),
+                polylogue_model::SessionKind::Main,
+            )],
+            messages,
+            message_order: [(0, 7), (1, 7), (2, 0)].into_iter().collect(),
+            ..Default::default()
+        },
+        3,
+    );
+    let session = fixture.session_pk(id);
     let conn =
         crate::archive::open_write(&fixture.archive.index_db(), crate::archive::cache::SETUP)
             .unwrap();
-    conn.execute(
-        "UPDATE message SET session_order=CASE WHEN id='claude-code:zz-earlier' THEN X'00' ELSE X'07' END",
-        [],
-    )
-    .unwrap();
     let expected = [
         "claude-code:zz-earlier",
         "claude-code:a-tied",

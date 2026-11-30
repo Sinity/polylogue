@@ -857,8 +857,8 @@ macro_rules! name_columns {
 }
 // Every closed set a stored column holds. No stored schema lists the names
 // (no `CHECK ... IN (...)`), so a column of one of these types is checked here:
-// a typed value binds only its own names, a name read back must be one of
-// them, and a writer holding text checks it with [`known_name`].
+// a typed value binds only its own names, and a name read back must be one
+// of them.
 name_columns!(
     polylogue_model::Role,
     polylogue_model::PromptKind,
@@ -882,20 +882,6 @@ name_columns!(
     polylogue_model::LinkKind,
     polylogue_model::ReferenceReason
 );
-
-/// `name` when it is one of `T`'s stored names, for a writer that holds the
-/// name as text; any other text is refused before it is written.
-#[cfg(any(test, feature = "fixture"))]
-pub(crate) fn known_name<T: StoredName>(name: &str) -> Result<&str> {
-    if T::from_name(name).is_some() {
-        Ok(name)
-    } else {
-        Err(StoreError::internal(format!(
-            "{name:?} is not a stored name of {}",
-            std::any::type_name::<T>()
-        )))
-    }
-}
 
 /// Store keys: the integer primary key of a row, typed by its table, bound
 /// and read as an SQLite integer.

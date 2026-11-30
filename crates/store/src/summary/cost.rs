@@ -1,4 +1,5 @@
-//! API-equivalent message cost from recorded usage and the compiled price catalog.
+//! API-equivalent message cost from recorded usage and the price catalog row
+//! in force at the message's time.
 
 use super::{Kind, Summary, Version};
 use crate::Result;
@@ -7,7 +8,7 @@ use rusqlite::{Connection, params};
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "cost",
-    version: Version::Catalog(1),
+    version: Version::Catalog(2),
     kind: Kind::Row(|conn, pk, catalog, out| {
         out.cost = compute(conn, pk, catalog)?;
         Ok(())
@@ -23,7 +24,7 @@ fn compute(
     let mut read = conn.prepare_cached(
         "SELECT pk, model, input_tokens, output_tokens, cache_read_tokens,
                 cache_write_tokens, reasoning_tokens, cache_write_1h_tokens, service_tier,
-                speed, cost_nusd
+                speed, cost_nusd, at
          FROM message WHERE session_pk = ?1",
     )?;
     let rows = read.query_map([session_pk], |r| {
@@ -42,12 +43,13 @@ fn compute(
                 speed: r.get(9)?,
             },
             r.get::<_, Option<i64>>(10)?,
+            r.get::<_, Option<i64>>(11)?,
         ))
     })?;
     let mut changed = Vec::new();
     for row in rows {
-        let (pk, model, usage, stored) = row?;
-        let cost = catalog.cost_nusd(model.as_deref(), &usage);
+        let (pk, model, usage, stored, at) = row?;
+        let cost = catalog.cost_nusd(model.as_deref(), at, &usage);
         if cost != stored {
             changed.push((pk, cost));
         }

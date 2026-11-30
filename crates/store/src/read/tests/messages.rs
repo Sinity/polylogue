@@ -1,41 +1,31 @@
 use super::*;
-use crate::fixture::{MessageFacts, SessionFacts};
+use crate::fixture::writer::{WriterArchive, link, message_in, result_block, shell_block};
+use polylogue_model::{Block, LinkKind, Role, ToolOutcome};
 use std::ops::ControlFlow;
+
+/// The message `id` (full ID) of `session` (its name) saying `text`.
+fn said(session: &str, id: &str, role: Role, text: &str) -> polylogue_model::Message {
+    message_in(
+        &format!("claude-code:{session}"),
+        id,
+        role,
+        0,
+        vec![Block::Text { text: text.into() }],
+    )
+}
 
 #[test]
 fn breaking_message_visit_does_not_decode_later_bodies() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "claude-code:bounded",
-            kind: "main",
-            ..Default::default()
-        })
-        .unwrap();
-    fixture
-        .message(
-            session,
-            MessageFacts {
-                id: "claude-code:first",
-                role: "user",
-                written_by: "human",
-                text: Some("first"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let later = fixture
-        .message(
-            session,
-            MessageFacts {
-                id: "claude-code:later",
-                role: "user",
-                written_by: "human",
-                text: Some("later"),
-                ..Default::default()
-            },
-        )
+    let mut fixture = WriterArchive::new();
+    fixture.write(
+        "bounded",
+        vec![
+            said("bounded", "claude-code:first", Role::User, "first"),
+            said("bounded", "claude-code:later", Role::User, "later"),
+        ],
+    );
+    let later = fixture.rows("SELECT pk FROM message WHERE id='claude-code:later'")[0]["pk"]
+        .as_i64()
         .unwrap();
     let conn =
         crate::archive::open_write(&fixture.archive.index_db(), crate::archive::cache::SETUP)
@@ -61,53 +51,18 @@ fn breaking_message_visit_does_not_decode_later_bodies() {
 
 #[test]
 fn message_visits_include_the_same_logical_history() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let parent = fixture
-        .session(SessionFacts {
-            id: "claude-code:parent",
-            kind: "main",
-            ..Default::default()
-        })
-        .unwrap();
-    let child = fixture
-        .session(SessionFacts {
-            id: "claude-code:child",
-            kind: "main",
-            ..Default::default()
-        })
-        .unwrap();
-    fixture
-        .message(
-            parent,
-            MessageFacts {
-                id: "claude-code:p1",
-                role: "user",
-                written_by: "human",
-                text: Some("inherited"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    fixture
-        .message(
-            child,
-            MessageFacts {
-                id: "claude-code:c1",
-                role: "user",
-                written_by: "human",
-                text: Some("own"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    fixture
-        .link("claude-code:parent", "claude-code:child", "fork", None)
-        .unwrap();
-    crate::archive::open_write(&fixture.archive.index_db(), crate::archive::cache::SETUP)
-        .unwrap()
-        .execute("UPDATE session_link SET branch_point='claude-code:p1'", [])
-        .unwrap();
+    let mut fixture = WriterArchive::new();
+    fixture.write(
+        "parent",
+        vec![said("parent", "claude-code:p1", Role::User, "inherited")],
+    );
+    let mut fork = link(LinkKind::Fork, "claude-code:parent", "claude-code:child");
+    fork.branch_point = Some(MessageId::parse("claude-code:p1").unwrap());
+    fixture.links.push(fork);
+    fixture.write(
+        "child",
+        vec![said("child", "claude-code:c1", Role::User, "own")],
+    );
     let pool = fixture.reads().unwrap();
     let id = SessionId::parse("claude-code:child").unwrap();
     let reader = pool.reader().unwrap();
@@ -120,18 +75,15 @@ fn message_visits_include_the_same_logical_history() {
         .unwrap();
     assert_eq!(messages, ["inherited", "own"]);
     drop(reader);
-    fixture
-        .message(
-            parent,
-            MessageFacts {
-                id: "claude-code:p2",
-                role: "assistant",
-                written_by: "model",
-                text: Some("new inherited"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    fixture.write(
+        "parent",
+        vec![said(
+            "parent",
+            "claude-code:p2",
+            Role::Assistant,
+            "new inherited",
+        )],
+    );
     // A parent's message after the branch point is not inherited.
     let reader = pool.reader().unwrap();
     let mut messages = Vec::new();
@@ -146,46 +98,46 @@ fn message_visits_include_the_same_logical_history() {
 
 #[test]
 fn visible_tool_outcomes_use_original_source_block_indices() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "claude-code:outcome",
-            kind: "main",
-            ..Default::default()
-        })
-        .unwrap();
-    let message = fixture
-        .message(
-            session,
-            MessageFacts {
-                id: "claude-code:outcome-0",
-                role: "assistant",
-                text: Some("before tool"),
-                ..Default::default()
+    let mut fixture = WriterArchive::new();
+    let session = "claude-code:outcome";
+    let call = message_in(
+        session,
+        "claude-code:outcome-0",
+        Role::Assistant,
+        0,
+        vec![
+            Block::Text {
+                text: "before tool".into(),
             },
-        )
-        .unwrap();
-    fixture
-        .tool_call(
-            session,
-            message,
-            crate::fixture::CallFacts {
-                tool: "Bash",
-                command: Some("synthetic-check"),
-                outcome: "error",
-                output: Some("synthetic failure"),
-                ..Default::default()
+            shell_block("t1", "synthetic-check"),
+        ],
+    );
+    let result = message_in(
+        session,
+        "claude-code:outcome-1",
+        Role::User,
+        1,
+        vec![result_block(
+            "t1",
+            ToolOutcome::Error {
+                reason: Some(polylogue_model::ErrorReason::ExitCode(1)),
             },
-        )
-        .unwrap();
-    fixture.event(session, "compaction", None).unwrap();
-    let conn = rusqlite::Connection::open(fixture.archive.index_db()).unwrap();
-    conn.execute(
-        "UPDATE event SET after_message_id=(SELECT id FROM message WHERE pk=?1) WHERE session_pk=?2",
-        params![message, session],
-    )
-    .unwrap();
+            "synthetic failure",
+        )],
+    );
+    fixture.events.push(polylogue_model::Event {
+        session: Some(SessionId::parse(session).unwrap()),
+        kind: "compaction".into(),
+        at: None,
+        at_quality: polylogue_model::TimeQuality::Unknown,
+        at_precision: None,
+        at_until: None,
+        after: Some(MessageId::parse("claude-code:outcome-0").unwrap()),
+        range: None,
+        // A compaction's data is its boundary, here with nothing recorded.
+        data: serde_json::to_value(polylogue_model::CompactionBoundary::default()).unwrap(),
+    });
+    fixture.write("outcome", vec![call, result]);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let id = MessageId::parse("claude-code:outcome-0").unwrap();

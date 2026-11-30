@@ -93,7 +93,7 @@ fn restart_between_waves_keeps_the_earliest_changed_message_due() {
     crate::summary::mark(&conn, session, &Key::past_every_row(), None).unwrap();
     crate::summary::invalidate_marks(&conn, session, true, false).unwrap();
     let committed = Cell::new(false);
-    let pass = Pass::builtin().unwrap();
+    let pass = Pass::active().unwrap();
     let result = pass.run(
         &conn,
         &mut |write| {

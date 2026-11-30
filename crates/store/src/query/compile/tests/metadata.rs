@@ -101,44 +101,16 @@ fn matches_declarations_follow_the_producer_columns() {
         "{text}: {error}"
     );
 
-    use crate::fixture::{CallFacts, Fixture, MessageFacts, SessionFacts};
-    let directory = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(directory.path()).unwrap();
-    for (id, commands) in [("a", vec!["a-first", "a-second"]), ("b", vec!["b-only"])] {
-        let session = fixture
-            .session(SessionFacts {
-                id: &format!("claude-code:{id}"),
-                ..Default::default()
+    let fixture = written(
+        [("a", vec!["a-first", "a-second"]), ("b", vec!["b-only"])]
+            .into_iter()
+            .map(|(id, commands)| {
+                let session = format!("claude-code:{id}");
+                let turn = shell_turn(&session, &format!("claude-code:m-{id}"), &commands);
+                (session_of(&session), turn)
             })
-            .unwrap();
-        let message = fixture
-            .message(
-                session,
-                MessageFacts {
-                    id: &format!("claude-code:m-{id}"),
-                    role: "assistant",
-                    written_by: "model",
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        for command in commands {
-            fixture
-                .tool_call(
-                    session,
-                    message,
-                    CallFacts {
-                        tool: "Bash",
-                        action: "shell",
-                        command: Some(command),
-                        outcome: "ok",
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-        }
-    }
-    fixture.derive().unwrap();
+            .collect(),
+    );
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     for (selection, expected) in [

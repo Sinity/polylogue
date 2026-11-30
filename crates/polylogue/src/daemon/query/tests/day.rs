@@ -15,40 +15,33 @@ fn executions_keep_their_explicit_day_in_the_resolved_context() {
 
 #[test]
 fn until_date_uses_logical_day_end_and_until_instant_covers_its_precision_unit() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "claude-code:time-bounds",
-            ..Default::default()
-        })
-        .unwrap();
+    let mut fixture = WriterArchive::new();
+    let session = "claude-code:time-bounds";
     // This configured logical day crosses Warsaw's autumn clock change.
-    for (id, timestamp) in [
+    let messages = [
         ("before", "2026-10-24T01:59:59Z"),
         ("start", "2026-10-24T02:00:00Z"),
         ("inside", "2026-10-24T12:00:00Z"),
         ("last", "2026-10-25T02:59:59Z"),
         ("end", "2026-10-25T03:00:00Z"),
-    ] {
-        fixture
-            .message(
-                session,
-                MessageFacts {
-                    id,
-                    role: "user",
-                    written_by: "human",
-                    at: Some(
-                        timestamp
-                            .parse::<jiff::Timestamp>()
-                            .unwrap()
-                            .as_millisecond(),
-                    ),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-    }
+    ]
+    .into_iter()
+    .map(|(id, timestamp)| {
+        msg(
+            session,
+            &format!("claude-code:{id}"),
+            Role::User,
+            "a prompt",
+            Some(
+                timestamp
+                    .parse::<jiff::Timestamp>()
+                    .unwrap()
+                    .as_millisecond(),
+            ),
+        )
+    })
+    .collect();
+    fixture.write_session(super::session(session), messages);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     for (text, expected) in [
@@ -81,7 +74,12 @@ fn until_date_uses_logical_day_end_and_until_instant_covers_its_precision_unit()
             .as_array()
             .unwrap()
             .iter()
-            .map(|row| row["id"].as_str().unwrap())
+            .map(|row| {
+                row["id"]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches("claude-code:")
+            })
             .collect();
         assert_eq!(actual, expected, "{text}");
     }

@@ -1,4 +1,30 @@
-use crate::fixture::{Fixture, SessionFacts};
+use crate::fixture::writer::{WriterArchive, message_in};
+use polylogue_model::{Block, Role, Session, SessionId, SessionKind, Title, TitleSource};
+
+/// A session with one prompt at `at` (none when `None`: its activity time
+/// stays unknown) and its own facts.
+fn write(w: &mut WriterArchive, s: Session, at: Option<i64>) {
+    let id = s.id.to_string();
+    let mut prompt = message_in(
+        &id,
+        &format!("{id}-prompt"),
+        Role::User,
+        at.unwrap_or(0),
+        vec![Block::Text {
+            text: "prompt".into(),
+        }],
+    );
+    if at.is_none() {
+        prompt.at = None;
+        prompt.at_quality = polylogue_model::TimeQuality::Unknown;
+        prompt.at_precision = None;
+    }
+    w.write_session(s, vec![prompt]);
+}
+
+fn session(id: &str) -> Session {
+    Session::new(SessionId::parse(id).unwrap(), SessionKind::Main)
+}
 
 fn origins() -> Vec<String> {
     vec!["codex".into(), "claude-code".into()]
@@ -6,21 +32,14 @@ fn origins() -> Vec<String> {
 
 #[test]
 fn sessions_match_full_and_native_id_prefixes_with_their_shortest_unique_prefix() {
-    let root = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(root.path()).unwrap();
+    let mut fixture = WriterArchive::new();
     for (id, last) in [
         ("codex:abc123", Some(300)),
         ("codex:abd456", Some(200)),
         ("claude-code:abx", None),
         ("codex:zzz", Some(100)),
     ] {
-        fixture
-            .session(SessionFacts {
-                id,
-                last,
-                ..Default::default()
-            })
-            .unwrap();
+        write(&mut fixture, session(id), last);
     }
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
@@ -47,22 +66,17 @@ fn sessions_match_full_and_native_id_prefixes_with_their_shortest_unique_prefix(
 
 #[test]
 fn a_prefix_matching_no_id_matches_titles_in_order() {
-    let root = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(root.path()).unwrap();
-    fixture
-        .session(SessionFacts {
-            id: "codex:one",
-            title: Some("Back off on 429"),
-            ..Default::default()
-        })
-        .unwrap();
-    fixture
-        .session(SessionFacts {
-            id: "codex:two",
-            title: Some("Unrelated"),
-            ..Default::default()
-        })
-        .unwrap();
+    let mut fixture = WriterArchive::new();
+    for (id, title) in [("codex:one", "Back off on 429"), ("codex:two", "Unrelated")] {
+        let titled = Session {
+            title: Some(Title {
+                text: title.into(),
+                source: TitleSource::Custom,
+            }),
+            ..session(id)
+        };
+        write(&mut fixture, titled, Some(1_000));
+    }
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
     let titles: Vec<_> = reader
@@ -76,28 +90,21 @@ fn a_prefix_matching_no_id_matches_titles_in_order() {
 
 #[test]
 fn values_count_sessions_and_current_tags() {
-    let root = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(root.path()).unwrap();
+    let mut fixture = WriterArchive::new();
     for (id, repo, cwd) in [
         ("codex:a", "sinex", "/home/op/sinex"),
         ("codex:b", "sinex", "/home/op/sinex/crates"),
         ("codex:c", "polylogue", "/home/op/polylogue"),
     ] {
-        fixture
-            .session(SessionFacts {
-                id,
-                repo: Some(repo),
-                cwd: Some(cwd),
-                ..Default::default()
-            })
-            .unwrap();
+        let placed = Session {
+            repo: Some(repo.into()),
+            cwd: vec![cwd.into()],
+            ..session(id)
+        };
+        write(&mut fixture, placed, Some(1_000));
     }
-    fixture
-        .note("tag", Some("rate-limits"), None, "session:codex:a")
-        .unwrap();
-    fixture
-        .note("tag", Some("rate-limits"), None, "session:codex:b")
-        .unwrap();
+    fixture.note("tag", Some("rate-limits"), None, "session:codex:a");
+    fixture.note("tag", Some("rate-limits"), None, "session:codex:b");
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
     let values = |field: &str, prefix: &str| {
