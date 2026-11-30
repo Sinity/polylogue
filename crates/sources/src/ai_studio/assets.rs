@@ -6,11 +6,13 @@ use serde::Deserialize;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
+pub const ORIGIN: &str = "ai-studio-drive-assets";
 pub const FILE: &str = "ai-studio-drive-assets.jsonl";
 
 pub const RULES: ExportAssets = ExportAssets {
     member_id: |_| None,
     keep_container: |path| path.starts_with("Takeout/Drive/Google AI Studio/"),
+    sidecar_origin: Some(ORIGIN),
     sidecar_kind,
     metadata,
 };

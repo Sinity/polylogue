@@ -14,6 +14,7 @@ pub use crate::origin::AssetMetadata;
 pub const RULES: crate::origin::ExportAssets = crate::origin::ExportAssets {
     member_id,
     keep_container: |path| member_id(path).is_some(),
+    sidecar_origin: None,
     sidecar_kind,
     metadata: |member, reader, emit| metadata(member, reader, emit),
 };

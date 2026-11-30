@@ -19,6 +19,11 @@ impl Engine {
                 .find_map(|rules| (rules.member_id)(member))
                 .map(str::to_owned);
             let sidecar = export_assets()
+                .filter(|rules| {
+                    rules
+                        .sidecar_origin
+                        .is_none_or(|origin| source.origin == origin)
+                })
                 .find_map(|rules| (rules.sidecar_kind)(member))
                 .map(str::to_owned);
             // Attachments resolve through their import's rows: a

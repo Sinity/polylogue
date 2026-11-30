@@ -543,6 +543,8 @@ pub struct ExportAssets {
     pub member_id: fn(&str) -> Option<&str>,
     /// A packaged member whose whole body belongs to an attachment.
     pub keep_container: fn(&str) -> bool,
+    /// The origin a sidecar must declare, when its path alone is insufficient.
+    pub sidecar_origin: Option<&'static str>,
     /// The kind of sidecar a member is, from its path in the export.
     pub sidecar_kind: fn(&str) -> Option<&str>,
     /// Reads a sidecar, one asset's metadata at a time.
@@ -1150,7 +1152,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         ..LIVE
     },
     OriginSpec {
-        name: "ai-studio-drive-assets",
+        name: crate::ai_studio::assets::ORIGIN,
         support: Support::Kept,
         route: Route::Copy,
         recognize: crate::ai_studio::assets::recognize,
