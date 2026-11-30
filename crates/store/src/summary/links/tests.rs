@@ -415,8 +415,11 @@ fn links_derived_by_the_earlier_rules_are_derived_again() {
 
 /// The session's links folded from its first row, written in `tx`.
 fn from_start(tx: &rusqlite::Transaction<'_>, pk: i64) {
-    let folded = crate::summary::ordered::OrderedSummaryDriver { conn: tx }
-        .session(pk, &crate::summary::Key::start())
-        .unwrap();
+    let folded = crate::summary::ordered::OrderedSummaryDriver {
+        conn: tx,
+        end_states: None,
+    }
+    .session(pk, &crate::summary::Key::start())
+    .unwrap();
     super::apply(tx, pk, &folded.after, folded.output.links.as_ref().unwrap()).unwrap();
 }

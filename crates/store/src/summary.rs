@@ -339,6 +339,8 @@ pub(crate) fn run_with_catalog(index: &mut Connection, catalog: &Catalog) -> Res
 pub(crate) struct Pass<'a> {
     catalog: &'a Catalog,
     versions: Vec<String>,
+    /// The summary thread's in-memory end states, which folds resume from.
+    end_states: Option<std::sync::Arc<std::sync::Mutex<ordered::EndStates>>>,
 }
 
 /// The shipped summaries' versions, resolved once: the catalog's version
@@ -369,6 +371,7 @@ impl Pass<'static> {
         Ok(Pass {
             catalog: Catalog::builtin(),
             versions: builtin_versions()?.to_vec(),
+            end_states: None,
         })
     }
 }
@@ -428,7 +431,26 @@ impl<'a> Pass<'a> {
                 );
             }
         }
-        Ok(Self { catalog, versions })
+        Ok(Self {
+            catalog,
+            versions,
+            end_states: None,
+        })
+    }
+
+    /// Folds resume from, and leave, the end states `end_states` keeps for
+    /// the index `read` holds.
+    pub(crate) fn keeping_end_states(
+        mut self,
+        read: &Connection,
+        end_states: std::sync::Arc<std::sync::Mutex<ordered::EndStates>>,
+    ) -> Result<Self> {
+        end_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .for_index(crate::meta_get(read, "index_instance")?);
+        self.end_states = Some(end_states);
+        Ok(self)
     }
 
     /// Computes rounds of due sessions until none is left below the last
@@ -713,7 +735,11 @@ impl<'a> Pass<'a> {
             }
             let id = session_id(snapshot, *pk)?;
             let doing = crate::activity::doing_on("folding session summaries", id.clone());
-            let run = ordered::OrderedSummaryDriver { conn: snapshot }.session(*pk, from)?;
+            let run = ordered::OrderedSummaryDriver {
+                conn: snapshot,
+                end_states: self.end_states.as_deref(),
+            }
+            .session(*pk, from)?;
             crate::writer::folded(run.read);
             drop(doing);
             if run.after.is_start() && run.read > 0 {

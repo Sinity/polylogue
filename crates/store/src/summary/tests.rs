@@ -994,7 +994,10 @@ fn appending_one_message_to_a_long_session_reads_the_appended_row() {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    let run = super::ordered::OrderedSummaryDriver { conn: &index };
+    let run = super::ordered::OrderedSummaryDriver {
+        conn: &index,
+        end_states: None,
+    };
     let appended = run.session(pk, &super::Key(from.clone())).unwrap();
     assert_eq!(appended.read, 1);
     let whole = run.session(pk, &super::Key::start()).unwrap();
@@ -1118,9 +1121,12 @@ fn a_run_from_the_first_row_keeps_states_flat_in_the_rows() {
             |r| r.get(0),
         )
         .unwrap();
-    let run = super::ordered::OrderedSummaryDriver { conn: &index }
-        .session(pk, &super::Key::start())
-        .unwrap();
+    let run = super::ordered::OrderedSummaryDriver {
+        conn: &index,
+        end_states: None,
+    }
+    .session(pk, &super::Key::start())
+    .unwrap();
     assert!(run.read >= 2_000, "{}", run.read);
     let sizes: Vec<usize> = run.kept.iter().map(|k| k.state.len()).collect();
     let (early, late) = (sizes[0], sizes[sizes.len() - 2]);

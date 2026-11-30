@@ -65,6 +65,7 @@ impl DeriveThread {
             interrupt: Arc::clone(&interrupt),
             conn: None,
             unreported: BackgroundFailures::default(),
+            end_states: Arc::default(),
         };
         let handle = polylogue_model::spawn_named(THREAD, move || thread.run(&rx))?;
         Ok(Self {
@@ -131,6 +132,9 @@ struct Worker {
     conn: Option<Connection>,
     /// Failures of passes nobody waited for, reported with the next flush.
     unreported: BackgroundFailures,
+    /// Each session's latest fold end state, which the next fold resumes
+    /// from (`summary::ordered::EndStates`).
+    end_states: Arc<Mutex<crate::summary::ordered::EndStates>>,
 }
 
 /// Failures of background passes, kept as the latest message and a count so
@@ -161,7 +165,6 @@ impl BackgroundFailures {
 
 impl Worker {
     fn run(mut self, requests: &Receiver<DeriveWaiter>) {
-        let _worker = crate::timing::worker();
         let mut queued = Vec::new();
         // Sessions left waiting for a chain still being parsed: a pass
         // nobody asked for runs once they have waited long enough.
@@ -263,7 +266,11 @@ impl Worker {
         if asked.is_empty() {
             return;
         }
-        let pass = match self.open().and_then(|_| crate::summary::Pass::builtin()) {
+        let end_states = Arc::clone(&self.end_states);
+        let pass = match self.open().and_then(|_| {
+            crate::summary::Pass::builtin()?
+                .keeping_end_states(self.conn.as_ref().expect("opened"), end_states)
+        }) {
             Ok(pass) => pass,
             Err(e) => {
                 let failure = polylogue_model::Failure::new("derive", &e);
@@ -315,7 +322,8 @@ impl Worker {
     ) -> Result<u64> {
         self.open()?;
         let conn = self.conn.as_ref().expect("opened above");
-        let pass = crate::summary::Pass::builtin()?;
+        let pass = crate::summary::Pass::builtin()?
+            .keeping_end_states(conn, Arc::clone(&self.end_states))?;
         let queue = &self.queue;
         let stopping = &self.stopping;
         let result = pass.run(

@@ -1195,3 +1195,81 @@ fn an_untimed_event_is_placed_with_the_message_it_follows_in_either_arrival_orde
         "the event arriving before its message is placed the same"
     );
 }
+
+/// Appending to a long session folds each row once, whatever the session's
+/// length: a fold resumes from the end state of the one before it, however
+/// large that state (the span fold keeps a time per tool command, so it
+/// grows with the session past what is stored). Each batch here ends with
+/// a call the next batch's first message answers, and with an event that
+/// has no time of its own: the result reaches back only to its call, and
+/// the event joins the session at its end.
+#[test]
+fn appending_to_a_long_session_folds_each_row_once() {
+    const BATCHES: u64 = 40;
+    const PER_BATCH: u64 = 500;
+    let w = test_archive();
+    let before = crate::summary::rows_summarized();
+    for b in 0..BATCHES {
+        let rows = (0..PER_BATCH)
+            .map(|i| {
+                let n = b * PER_BATCH + i;
+                let mut m = message(&format!("m{n}"), Role::Assistant, "work");
+                m.at = Timestamp::from_unix_ms(1_000 + n as i64 * 10);
+                if n > 0 {
+                    m.blocks.push(Block::ToolResult {
+                        reported_duration_ms: None,
+                        call_id: Some(format!("call-{}", n - 1)),
+                        outcome: ToolOutcome::Ok,
+                        output: Some(format!("step-{} done", n - 1)),
+                        data: None,
+                        attachments: vec![],
+                    });
+                }
+                m.blocks.push(Block::ToolCall {
+                    call_id: Some(format!("call-{n}")),
+                    tool: Some("exec_command".into()),
+                    action: polylogue_model::ToolAction::Shell,
+                    input: Json::Null,
+                    written_text: None,
+                    command: Some(format!("run step-{n}")),
+                    path: None,
+                    run_by_script: false,
+                });
+                row(b * 100 + i / 5, m)
+            })
+            .collect();
+        let mut part = batch("i1", Route::Live, b * 100, rows, &["s"]);
+        let last = b * PER_BATCH + PER_BATCH - 1;
+        part.parse[0].output.events.push(polylogue_model::Event {
+            session: Some(sid("s")),
+            kind: "progress".into(),
+            at: None,
+            at_quality: polylogue_model::TimeQuality::Unknown,
+            at_precision: None,
+            at_until: None,
+            after: Some(MessageId::parse(&format!("claude-code:m{last}")).unwrap()),
+            range: Some((b * 100 + 99, b * 100 + 100)),
+            data: serde_json::json!({}),
+        });
+        w.store_reading(part, Some(&SOURCE_RECORD)).unwrap();
+        let report = w.writer.flush().unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+    }
+    let rows = BATCHES * (PER_BATCH + 1);
+    let read = crate::summary::rows_summarized() - before;
+    // Besides its own rows, a batch reads again the message whose call its
+    // first message answers and the event after it.
+    assert!(
+        read <= rows + 2 * BATCHES,
+        "{read} session rows folded for {rows} rows appended in {BATCHES} batches"
+    );
+    let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let unanswered: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM tool_call WHERE result_message_id IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(unanswered, 1, "every call but the last has its result");
+}
