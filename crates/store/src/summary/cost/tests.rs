@@ -1,6 +1,6 @@
 use crate::archive::{cache, open_write};
-use crate::fixture::{Fixture, MessageFacts, SessionFacts};
-use polylogue_model::{Catalog, Usage};
+use crate::fixture::writer::WriterArchive;
+use polylogue_model::{Catalog, Message, Role, Usage};
 use rusqlite::Connection;
 use serde_json::json;
 
@@ -14,27 +14,12 @@ fn catalog(version: &str, input: u32) -> Catalog {
     .unwrap()
 }
 
-fn message(f: &mut Fixture, id: &str, model: Option<&str>, usage: &Usage) -> (i64, i64) {
-    let session = f
-        .session(SessionFacts {
-            id,
-            ..SessionFacts::default()
-        })
-        .unwrap();
-    let pk = f
-        .message(
-            session,
-            MessageFacts {
-                id,
-                role: "assistant",
-                written_by: "model",
-                model,
-                ..MessageFacts::default()
-            },
-        )
-        .unwrap();
-    f.usage(pk, usage, None).unwrap();
-    (session, pk)
+/// The response `claude-code:<session>-m` of `model` with `usage`.
+fn response(session: &str, model: Option<&str>, usage: Usage) -> Message {
+    let mut m = crate::fixture::writer::message("m", session, Role::Assistant, 1_000, vec![]);
+    m.model = model.map(str::to_owned);
+    m.usage = usage;
+    m
 }
 
 fn costs(index: &Connection) -> Vec<(String, Option<i64>)> {
@@ -63,31 +48,32 @@ fn states(index: &Connection, session: Option<i64>) -> Vec<(String, i64, String)
 
 #[test]
 fn catalog_changes_reprice_cost_without_resetting_other_derivations() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
+    let mut f = WriterArchive::new();
     let measured = Usage {
         input: Some(1_000_000),
         output: Some(1_000_000),
         ..Usage::default()
     };
-    message(&mut f, "test:known", Some("meter"), &measured);
-    message(&mut f, "test:unknown", Some("not-in-catalog"), &measured);
-    message(&mut f, "test:missing", Some("meter"), &Usage::default());
-    message(
-        &mut f,
-        "test:zero",
-        Some("meter"),
-        &Usage {
-            input: Some(0),
-            output: Some(0),
-            ..Usage::default()
-        },
-    );
-    f.derive().unwrap();
+    for (session, model, usage) in [
+        ("known", "meter", measured.clone()),
+        ("unknown", "not-in-catalog", measured),
+        ("missing", "meter", Usage::default()),
+        (
+            "zero",
+            "meter",
+            Usage {
+                input: Some(0),
+                output: Some(0),
+                ..Usage::default()
+            },
+        ),
+    ] {
+        let mut m = response(session, Some(model), usage);
+        // A dollar the provider reported, kept apart from the catalog's cost.
+        m.reported_cost_usd = Some(1.into());
+        f.write(session, vec![m]);
+    }
     let mut index = open_write(&f.archive.index_db(), cache::SETUP).unwrap();
-    index
-        .execute("UPDATE message SET provider_cost_nusd = 17", [])
-        .unwrap();
     let before = states(&index, None);
     for (version, input, expected) in [
         ("first", 2, 5_000_000_000),
@@ -102,10 +88,10 @@ fn catalog_changes_reprice_cost_without_resetting_other_derivations() {
         assert_eq!(
             costs(&index),
             vec![
-                ("test:known".into(), Some(expected)),
-                ("test:missing".into(), None),
-                ("test:unknown".into(), None),
-                ("test:zero".into(), Some(0))
+                ("claude-code:known-m".into(), Some(expected)),
+                ("claude-code:missing-m".into(), None),
+                ("claude-code:unknown-m".into(), None),
+                ("claude-code:zero-m".into(), Some(0))
             ]
         );
         assert_eq!(states(&index, None), before);
@@ -117,7 +103,7 @@ fn catalog_changes_reprice_cost_without_resetting_other_derivations() {
     assert_eq!(
         index
             .query_row(
-                "SELECT count(*) FROM message WHERE provider_cost_nusd = 17",
+                "SELECT count(*) FROM message WHERE provider_cost_nusd = 1000000000",
                 [],
                 |r| r.get::<_, i64>(0)
             )
@@ -127,32 +113,41 @@ fn catalog_changes_reprice_cost_without_resetting_other_derivations() {
 }
 
 /// Cost is a row value: the writer writes it with its message, and the
-/// derive step prices rows again only when the catalog changes. Here the
-/// fixture writes the usage, and a new catalog prices it.
+/// derive step prices rows again only when the catalog changes. Here a new
+/// observation of the message brings its usage, and a new catalog prices it.
 #[test]
 fn changed_usage_derives_only_its_session_and_preserves_cache_and_tier_fields() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let (_, pk) = message(&mut f, "test:changed", Some("meter"), &Usage::default());
-    let (unrelated, _) = message(&mut f, "test:unrelated", None, &Usage::default());
+    let mut f = WriterArchive::new();
+    f.write_snapshot(
+        "changed",
+        vec![response("changed", Some("meter"), Usage::default())],
+    );
+    f.write_snapshot(
+        "unrelated",
+        vec![response("unrelated", None, Usage::default())],
+    );
+    let unrelated = f.session_pk("claude-code:unrelated");
     let mut index = open_write(&f.archive.index_db(), cache::SETUP).unwrap();
     super::super::run_with_catalog(&mut index, &catalog("first", 2)).unwrap();
     let before = states(&index, Some(unrelated));
-    f.usage(
-        pk,
-        &Usage {
-            input: Some(1_000_000),
-            output: Some(1_000_000),
-            reasoning: Some(500_000),
-            cache_write: Some(1_000_000),
-            cache_write_1h: Some(500_000),
-            service_tier: Some("priority".into()),
-            speed: Some("fast".into()),
-            ..Usage::default()
-        },
-        None,
-    )
-    .unwrap();
+    f.write_snapshot(
+        "changed",
+        vec![response(
+            "changed",
+            Some("meter"),
+            Usage {
+                input: Some(1_000_000),
+                output: Some(1_000_000),
+                reasoning: Some(500_000),
+                cache_write: Some(1_000_000),
+                cache_write_1h: Some(500_000),
+                service_tier: Some("priority".into()),
+                speed: Some("fast".into()),
+                ..Usage::default()
+            },
+        )],
+    );
+    let pk = f.message_pk("claude-code:changed-m");
     // Both sessions: the changed one for its rows, the unrelated one for
     // the catalog's moved version.
     assert_eq!(
@@ -162,8 +157,8 @@ fn changed_usage_derives_only_its_session_and_preserves_cache_and_tier_fields() 
     assert_eq!(
         costs(&index),
         vec![
-            ("test:changed".into(), Some(75_000_000_000)),
-            ("test:unrelated".into(), None)
+            ("claude-code:changed-m".into(), Some(75_000_000_000)),
+            ("claude-code:unrelated-m".into(), None)
         ]
     );
     assert_eq!(states(&index, Some(unrelated)), before);

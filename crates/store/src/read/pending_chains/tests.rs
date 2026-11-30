@@ -1,5 +1,7 @@
 use super::*;
-use crate::fixture::Fixture;
+use crate::Change;
+use crate::fixture::writer::{SourceStep, WriterArchive, seen, step};
+use crate::{Observation, ParsePart};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -49,17 +51,86 @@ fn versions(origins: &[&str]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Runs `sql` on inputs.db and `index` on index/index.db, each on its own
-/// connection, as the capture and index writers would have left them.
-fn stored(fixture: &Fixture, inputs: &str, index: &str) {
-    Connection::open(fixture.archive.paths.inputs_db())
+/// The observation by machine `m` of the file at `path` at `seen_at`;
+/// `import` makes it an import read as that format (`None`: an import
+/// stating no format).
+fn at(path: &[u8], seen_at: i64, import: Option<Option<&str>>) -> Option<Observation> {
+    let mut observation = seen("m", &String::from_utf8_lossy(path), seen_at);
+    observation.path_bytes = path.to_vec();
+    observation.import = import.map(|format| crate::ImportMember {
+        version: 1,
+        import_id: format!("import-{seen_at}"),
+        member: "member.json".into(),
+        format: format.map(str::to_owned),
+        authorship: None,
+    });
+    Some(observation)
+}
+
+/// Stores one unparsed step of `input` (whose own format is `format`).
+fn store(
+    fixture: &WriterArchive,
+    input: &str,
+    format: &str,
+    change: Change,
+    observation: Option<Observation>,
+    bytes: &[u8],
+    length: u64,
+) -> i64 {
+    fixture
+        .store_step(SourceStep {
+            input,
+            format,
+            change,
+            observation,
+            bytes,
+            length,
+        })
+        .chain
+}
+
+/// Sends the parser's step `part` over the `length` stored bytes of
+/// `input`'s chain `chain` (`input` in `format`), and waits for it.
+fn parsed(
+    fixture: &WriterArchive,
+    (input, format): (&str, &str),
+    chain: i64,
+    length: u64,
+    part: ParsePart,
+) {
+    let mut batch = step(input, format, "/p", Default::default(), 0, length - 1);
+    batch.change = Change::Reparse { chain };
+    batch.observation = None;
+    batch.parse = vec![part];
+    fixture.writer.send(batch).unwrap();
+    assert!(fixture.writer.flush().unwrap().errors.is_empty());
+}
+
+/// Parser version `version`'s parse of the first `upto` bytes: through the
+/// stored end when `at_end` (the rest a record still being written), else
+/// stopping there.
+fn read_to(version: &str, upto: u64, at_end: bool) -> ParsePart {
+    let mut part = ParsePart::new(Default::default(), Default::default(), 0..upto, at_end);
+    part.parse_version = version.into();
+    part
+}
+
+/// Parser version `version` failing the chain's first `length` bytes.
+fn failing(version: &str, length: u64, failure: polylogue_model::ChainFailure) -> ParsePart {
+    let mut part = ParsePart::failed(0..length, failure);
+    part.parse_version = version.into();
+    part
+}
+
+/// The inputs commit of the archive's latest stored step: its latest
+/// revision or observation (a step seeing stored bytes adds no revision).
+fn inputs_commit(fixture: &WriterArchive) -> u64 {
+    fixture.rows(
+        "SELECT max((SELECT max(commit_number) FROM inputs.revision),
+                    (SELECT max(commit_number) FROM inputs.observation)) AS n",
+    )[0]["n"]
+        .as_u64()
         .unwrap()
-        .execute_batch(inputs)
-        .unwrap();
-    Connection::open(fixture.archive.index_db())
-        .unwrap()
-        .execute_batch(index)
-        .unwrap();
 }
 
 /// Every page of the catch-up order, `per_page` inputs at a time, joined.
@@ -85,36 +156,104 @@ fn sweep(
 
 #[test]
 fn pending_chains_preserve_revision_import_and_parser_choices() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    stored(
+    let fixture = WriterArchive::new();
+    // `b`: a file rewritten, then rewritten back to its first bytes, which
+    // makes the first chain current again.
+    let b = |change, bytes: &[u8], seen_at| {
+        store(
+            &fixture,
+            "b",
+            "native",
+            change,
+            at(b"/home/op/b", seen_at, None),
+            bytes,
+            bytes.len() as u64,
+        )
+    };
+    b(Change::First, b"bbbbbbbbbb", 400);
+    b(Change::Rewritten, b"BBBBB", 1);
+    b(Change::Rewritten, b"bbbbbbbbbb", 1);
+    // `a`, an export file seen as a file five times and imported three
+    // times as it then stood: as the kept file first and last, as a Codex
+    // rollout between. Chain 2 is parsed part way under version `v`, chain
+    // 3 waits at its stored length and chain 4 is parsed to its end.
+    let a = |change, bytes: &[u8]| {
+        store(
+            &fixture,
+            "a",
+            "export-file",
+            change,
+            at(b"/home/op/a", 1, None),
+            bytes,
+            bytes.len() as u64,
+        )
+    };
+    let imported_a = |length, path: &[u8], seen_at, format| {
+        store(
+            &fixture,
+            "a",
+            "export-file",
+            Change::Unchanged,
+            at(path, seen_at, Some(Some(format))),
+            b"",
+            length,
+        )
+    };
+    a(Change::First, &[b'1'; 20]);
+    imported_a(20, b"/home/op/export", 10, "export-file");
+    for (fill, length) in [(b'2', 40), (b'3', 30), (b'4', 50)] {
+        a(Change::Rewritten, &vec![fill; length]);
+    }
+    imported_a(50, b"/home/op/format", 1, "codex-rollout");
+    a(Change::Rewritten, &[b'5'; 7]);
+    imported_a(7, b"/home/op/export", 300, "export-file");
+    parsed(
         &fixture,
-        "INSERT INTO input VALUES ('z','fallback'),('a','fallback'),('b','native'),('c','native');
-         INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES
-           ('a',1,'imported',1,20,1),('a',2,'rewritten',2,90,2),
-           ('a',3,'rewritten',3,30,3),('a',4,'appended',2,40,4),
-           ('a',5,'rewritten',5,50,5),('a',6,'rewritten',6,0,6),
-           ('a',7,'appended',1,15,7),
-           ('b',1,'first',1,10,1),('c',1,'imported',1,10,1),
-           ('z',1,'imported',1,10,1);
-         INSERT INTO observation(id,input,machine,path_bytes,kind,details_json,polylogue_version,seen_at,commit_number) VALUES
-           ('01-first','z','m', CAST('/home/op/first' AS BLOB),'first','{}','test',99,1),
-           ('02-later','z','m', CAST('/home/op/later' AS BLOB),'first','{}','test',1,1),
-           ('03-invalid','z','m', CAST('/home/op/invalid' AS BLOB),'imported','invalid','test',2,1),
-           ('04-nontext','z','m', CAST('/home/op/nontext' AS BLOB),'imported','{\"import_format\":7}','test',3,1),
-           ('05-old-format','a','m', CAST('/home/op/old' AS BLOB),'imported','{\"import_format\":\"old\"}','test',99,1),
-           ('06-format','a','m', CAST('/home/op/format' AS BLOB),'imported','{\"import_format\":\"codex-rollout\"}','test',1,1),
-           ('07-export','a','m', CAST('/home/op/export' AS BLOB),'imported','{\"import_format\":\"export-file\"}','test',100,1),
-           ('08-export-only','c','m', CAST('/home/op/export-only' AS BLOB),'imported','{\"import_format\":\"export-file\"}','test',1,1);",
-        "INSERT INTO input_key(id) VALUES ('a');
-         INSERT INTO parse_state(input_pk,chain,state,parser_version,parsed_length,waiting)
-         SELECT pk,2,'parsed','v',12,0 FROM input_key WHERE id='a';
-         INSERT INTO parse_state(input_pk,chain,state,parser_version,parsed_length,waiting)
-         SELECT pk,3,'parsed','v',2,28 FROM input_key WHERE id='a';
-         INSERT INTO parse_state(input_pk,chain,state,parser_version,parsed_length,waiting)
-         SELECT pk,5,'parsed','v',50,0 FROM input_key WHERE id='a';
-         INSERT INTO catch_up_order(input,format,chain,observed_at) VALUES
-           ('b','native',1,400),('a','codex-rollout',1,300),('z','fallback',1,200),('c','export-file',1,100);",
+        ("a", "export-file"),
+        2,
+        40,
+        read_to("v", 12, false),
+    );
+    parsed(&fixture, ("a", "export-file"), 3, 30, read_to("v", 2, true));
+    parsed(
+        &fixture,
+        ("a", "export-file"),
+        4,
+        50,
+        read_to("v", 50, true),
+    );
+    // `z`: an import stating no format is read as the input's own, from the
+    // first path it was seen at.
+    // An import is named by its bytes.
+    let z = polylogue_model::BlobHash::of(&[b'z'; 10]).to_string();
+    let c = polylogue_model::BlobHash::of(&[b'c'; 10]).to_string();
+    store(
+        &fixture,
+        &z,
+        "fallback",
+        Change::First,
+        at(b"/home/op/first", 200, Some(None)),
+        &[b'z'; 10],
+        10,
+    );
+    store(
+        &fixture,
+        &z,
+        "fallback",
+        Change::Unchanged,
+        at(b"/home/op/later", 1, None),
+        b"",
+        10,
+    );
+    // `c`: only ever imported as the kept file.
+    store(
+        &fixture,
+        &c,
+        "export-file",
+        Change::First,
+        at(b"/home/op/export-only", 100, Some(Some("export-file"))),
+        &[b'c'; 10],
+        10,
     );
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -140,19 +279,21 @@ fn pending_chains_preserve_revision_import_and_parser_choices() {
     assert_eq!(total("codex-rollout"), 5);
     assert_eq!(total("export-file"), 1);
     assert_eq!(total("fallback"), 1);
-    assert_eq!(total("native"), 1);
-    assert_eq!(census.chains.values().sum::<u64>(), 8);
+    assert_eq!(total("native"), 2);
+    assert_eq!(census.chains.values().sum::<u64>(), 9);
     let versions = versions(&["codex-rollout", "native", "fallback", "export-file"]);
     let format = ("codex-rollout", Some("/home/op/format"));
+    let native = ("native", Some("/home/op/b"));
     let all = vec![
-        // Newest activity first; each input's current chain before its older ones.
-        // A chain is as long as its latest revision, though `a`'s chains
-        // were inserted here with an earlier, longer one.
-        expected(("b", Some(400)), 1, 10, true, ("native", None), false, None),
-        expected(("a", Some(300)), 1, 15, true, format, true, None),
-        expected(("a", Some(300)), 2, 40, false, format, true, Some(12)),
+        // Newest activity first; each input's current chain before its
+        // older ones, whatever their numbers.
+        expected(("b", Some(400)), 1, 10, true, native, false, None),
+        expected(("b", Some(400)), 2, 5, false, native, false, None),
+        expected(("a", Some(300)), 5, 7, true, format, false, None),
+        expected(("a", Some(300)), 2, 40, false, format, false, Some(12)),
+        expected(("a", Some(300)), 1, 20, false, format, false, None),
         expected(
-            ("z", Some(200)),
+            (&z, Some(200)),
             1,
             10,
             true,
@@ -161,7 +302,7 @@ fn pending_chains_preserve_revision_import_and_parser_choices() {
             None,
         ),
         expected(
-            ("c", Some(100)),
+            (&c, Some(100)),
             1,
             10,
             true,
@@ -175,40 +316,53 @@ fn pending_chains_preserve_revision_import_and_parser_choices() {
     }
     assert_eq!(
         reader.pending_chain("a", 2, &versions).unwrap(),
-        Some(all[2].clone())
+        Some(all[3].clone())
     );
     // Waiting at its stored length, and parsed to its end: nothing pending.
     assert_eq!(reader.pending_chain("a", 3, &versions).unwrap(), None);
-    assert_eq!(reader.pending_chain("a", 5, &versions).unwrap(), None);
+    assert_eq!(reader.pending_chain("a", 4, &versions).unwrap(), None);
 }
 
 fn history_work(revisions: usize) -> usize {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let mut inputs = Connection::open(fixture.archive.paths.inputs_db()).unwrap();
-    let tx = inputs.transaction().unwrap();
-    tx.execute("INSERT INTO input VALUES ('synthetic','codex-rollout')", [])
-        .unwrap();
+    // Each chain a file rewritten in place and then grown three times, each
+    // step seen as another file at the one path.
+    let fixture = WriterArchive::new();
     let chains = revisions / 4;
-    for number in 1..=revisions {
-        tx.execute(
-            "INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES ('synthetic',?1,'appended',?2,?1,?1)",
-            params![number as i64, ((number - 1) % chains + 1) as i64],
-        )
-        .unwrap();
-        tx.execute(
-            "INSERT INTO observation(id,input,machine,path_bytes,kind,polylogue_version,seen_at,commit_number)
-             VALUES (?1,'synthetic','m', CAST('/home/op/session.jsonl' AS BLOB),'appended','test',?2,?3)",
-            params![number.to_string(), (revisions - number) as i64, number as i64],
-        )
-        .unwrap();
+    let path = b"/home/op/session.jsonl";
+    for number in 1..=revisions as u64 {
+        let within = (number - 1) % 4;
+        let change = match (number, within) {
+            (1, _) => Change::First,
+            (_, 0) => Change::Rewritten,
+            _ => Change::Appended { from: within },
+        };
+        let mut observation = at(path, 1, None);
+        if let Some(observation) = &mut observation {
+            observation.facts = Some(crate::FileFacts {
+                device: 1,
+                inode: number,
+                size: within + 1,
+                // Activity at 1 ms.
+                mtime_ns: 1_000_000,
+                ctime_ns: 1_000_000,
+            });
+        }
+        // A rewrite's first byte names its chain, unlike every earlier one.
+        let byte = if within == 0 {
+            [u8::try_from(number / 4 + 1).unwrap()]
+        } else {
+            *b"r"
+        };
+        store(
+            &fixture,
+            "synthetic",
+            "codex-rollout",
+            change,
+            observation,
+            &byte,
+            within + 1,
+        );
     }
-    tx.commit().unwrap();
-    stored(
-        &fixture,
-        "",
-        "INSERT INTO catch_up_order(input,format,chain,observed_at) VALUES ('synthetic','codex-rollout',1,1)",
-    );
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let steps = Arc::new(AtomicUsize::new(0));
@@ -235,12 +389,13 @@ fn history_work(revisions: usize) -> usize {
         .unwrap();
     let rows: Vec<_> = (1..=chains)
         .rev()
-        .map(|chain| {
+        .map(|k| {
+            // A rewrite's chain is numbered after the revision it starts.
             expected(
                 ("synthetic", Some(1)),
-                chain as i64,
-                (revisions - chains + chain) as u64,
-                chain == chains,
+                (4 * k - 3) as i64,
+                4,
+                k == chains,
                 ("codex-rollout", Some("/home/op/session.jsonl")),
                 false,
                 None,
@@ -264,17 +419,20 @@ fn pending_chain_work_scales_with_revision_and_observation_history() {
 #[test]
 fn a_chain_waiting_at_its_stored_length_is_due_once_the_length_changes() {
     use polylogue_model::chain::ChainStatus;
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    stored(
+    // 100 bytes parsed to 40, reading to their end: 60 are a record still
+    // being written.
+    let fixture = WriterArchive::new();
+    let metadata = ("metadata", "metadata-origin");
+    let chain = store(
         &fixture,
-        "INSERT INTO input VALUES ('metadata','metadata-origin');
-         INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES ('metadata',1,'first',1,100,1);",
-        "INSERT INTO input_key(id) VALUES ('metadata');
-         INSERT INTO parse_state(input_pk,chain,state,parser_version,parsed_length,waiting)
-         SELECT pk,1,'parsed','v',40,60 FROM input_key;
-         INSERT INTO catch_up_order(input,format,chain,observed_at) VALUES ('metadata','metadata-origin',1,1);",
+        metadata.0,
+        metadata.1,
+        Change::First,
+        at(b"/home/op/metadata", 1, None),
+        &[b'r'; 100],
+        100,
     );
+    parsed(&fixture, metadata, chain, 100, read_to("v", 40, true));
     let versions = versions(&["metadata-origin"]);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -293,13 +451,15 @@ fn a_chain_waiting_at_its_stored_length_is_due_once_the_length_changes() {
     };
     assert!(sweep(&reader, &versions, ALL, 10).is_empty());
     assert_eq!(shown(&reader), ChainStatus::Waiting { length: 100 });
-    Connection::open(fixture.archive.paths.inputs_db())
-        .unwrap()
-        .execute(
-            "INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES ('metadata',2,'appended',1,140,2)",
-            [],
-        )
-        .unwrap();
+    store(
+        &fixture,
+        metadata.0,
+        metadata.1,
+        Change::Appended { from: 100 },
+        None,
+        &[b'r'; 40],
+        140,
+    );
     // A read keeps its snapshot.
     assert!(sweep(&reader, &versions, ALL, 10).is_empty());
     let fresh = pool.reader().unwrap();
@@ -318,16 +478,36 @@ fn a_chain_waiting_at_its_stored_length_is_due_once_the_length_changes() {
 
 #[test]
 fn failed_and_refused_chains_wait_for_new_bytes_or_a_new_parser_version() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    stored(
-        &fixture,
-        "INSERT INTO input VALUES('failed','claude-code'),('refused','claude-code');
-         INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES('failed',1,'first',1,10,1),('refused',1,'first',1,10,1);",
-        "INSERT INTO input_key(pk,id,origin) VALUES(71,'failed','claude-code'),(72,'refused','claude-code');
-         INSERT INTO parse_state(input_pk,chain,state,parser_version,parsed_length,waiting,failure_kind,failure_detail) VALUES(71,1,'failed','v',0,10,'malformed','original failure'),(72,1,'failed','v',10,0,'refused','original refusal');
-         INSERT INTO catch_up_order(input,format,chain,observed_at) VALUES ('failed','claude-code',1,2),('refused','claude-code',1,1);",
-    );
+    let fixture = WriterArchive::new();
+    for (input, seen_at, failure) in [
+        (
+            "failed",
+            2,
+            polylogue_model::ChainFailure::malformed("original failure"),
+        ),
+        (
+            "refused",
+            1,
+            polylogue_model::ChainFailure::refused("original refusal"),
+        ),
+    ] {
+        let chain = store(
+            &fixture,
+            input,
+            "claude-code",
+            Change::First,
+            at(format!("/home/op/{input}").as_bytes(), seen_at, None),
+            &[b'r'; 10],
+            10,
+        );
+        parsed(
+            &fixture,
+            (input, "claude-code"),
+            chain,
+            10,
+            failing("v", 10, failure),
+        );
+    }
     let reads = fixture.reads().unwrap();
     let pending = |version: &str| {
         sweep(
@@ -348,31 +528,48 @@ fn failed_and_refused_chains_wait_for_new_bytes_or_a_new_parser_version() {
             ("refused".into(), ParseNeed::Whole)
         ]
     );
-    Connection::open(fixture.archive.paths.inputs_db())
-        .unwrap()
-        .execute("INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES('failed',2,'appended',1,20,2)", [])
-        .unwrap();
+    store(
+        &fixture,
+        "failed",
+        "claude-code",
+        Change::Appended { from: 10 },
+        None,
+        &[b'r'; 10],
+        20,
+    );
     assert_eq!(pending("v"), vec![("failed".into(), ParseNeed::Whole)]);
 }
 
 #[test]
 fn pages_follow_activity_then_input_and_go_on_past_inputs_with_nothing_pending() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(dir.path()).unwrap();
-    stored(
+    // Activity times come from when each file was seen; `d` and `e` were
+    // stored with no observation, so theirs is unknown.
+    let fixture = WriterArchive::new();
+    let native = |input: &str, change, seen_at: Option<i64>, bytes: &[u8]| {
+        store(
+            &fixture,
+            input,
+            "native",
+            change,
+            seen_at.and_then(|seen_at| at(format!("/home/op/{input}").as_bytes(), seen_at, None)),
+            bytes,
+            bytes.len() as u64,
+        )
+    };
+    native("a", Change::First, Some(1), &[b'a'; 10]);
+    let a = native("a", Change::Rewritten, Some(30), &[b'A'; 20]);
+    native("b", Change::First, Some(40), &[b'b'; 30]);
+    native("c", Change::First, Some(30), &[b'c'; 40]);
+    native("d", Change::First, None, &[b'd'; 5]);
+    native("e", Change::First, None, &[b'e'; 6]);
+    let done = native("done", Change::First, Some(35), &[b'o'; 7]);
+    parsed(&fixture, ("a", "native"), a, 20, read_to("old", 20, true));
+    parsed(
         &fixture,
-        "INSERT INTO input VALUES ('a','native'),('b','native'),('c','native'),('d','native'),('e','native'),('done','native');
-         INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES
-           ('a',1,'first',1,10,1),('a',2,'rewritten',2,20,2),('b',1,'first',1,30,3),
-           ('c',1,'first',1,40,4),('d',1,'first',1,5,5),('e',1,'first',1,6,6),('done',1,'first',1,7,7);",
-        "INSERT INTO input_key(id) VALUES ('a'),('done');
-         INSERT INTO parse_state(input_pk,chain,state,parser_version,parsed_length,waiting)
-         SELECT pk,2,'parsed','old',20,0 FROM input_key WHERE id='a';
-         INSERT INTO parse_state(input_pk,chain,state,parser_version,parsed_length,waiting)
-         SELECT pk,1,'parsed','new',7,0 FROM input_key WHERE id='done';
-         INSERT INTO catch_up_order(input,format,chain,observed_at) VALUES
-           ('a','native',2,30),('b','native',1,40),('c','native',1,30),
-           ('done','native',1,35),('d','native',1,NULL),('e','native',1,NULL);",
+        ("done", "native"),
+        done,
+        7,
+        read_to("new", 7, true),
     );
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -439,42 +636,38 @@ fn pages_follow_activity_then_input_and_go_on_past_inputs_with_nothing_pending()
 }
 
 fn page_work(unrelated: usize) -> usize {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(dir.path()).unwrap();
-    let mut inputs = Connection::open(fixture.archive.paths.inputs_db()).unwrap();
-    let mut index = Connection::open(fixture.archive.index_db()).unwrap();
-    let tx = inputs.transaction().unwrap();
-    let order = index.transaction().unwrap();
-    for n in 0..=unrelated {
-        let input = if n == 0 {
-            "newest".to_owned()
-        } else {
-            format!("other-{n}")
-        };
-        tx.execute("INSERT INTO input VALUES (?1,'native')", [&input])
-            .unwrap();
-        for revision in 1..=4 {
-            tx.execute(
-                "INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES (?1,?2,'appended',1,?2,?2)",
-                params![input, revision],
-            )
-            .unwrap();
-            tx.execute(
-                "INSERT INTO observation(id,input,machine,path_bytes,kind,polylogue_version,seen_at,commit_number)
-                VALUES (?1,?2,'m', CAST('/home/op/input' AS BLOB),'first','test',?3,?3)",
-                params![format!("{input}-{revision}"), input, revision],
-            )
-            .unwrap();
+    // Each input a file grown three times at one path, the newest input
+    // active after every other; all stored in one commit.
+    const NEWEST: i64 = 1_000_000;
+    let fixture = WriterArchive::new();
+    let inputs: Vec<String> = (0..=unrelated)
+        .map(|n| {
+            if n == 0 {
+                "newest".to_owned()
+            } else {
+                format!("other-{n}")
+            }
+        })
+        .collect();
+    let mut steps = Vec::new();
+    for (n, input) in inputs.iter().enumerate() {
+        let seen_at = if n == 0 { NEWEST } else { n as i64 };
+        for length in 1..=4 {
+            steps.push(SourceStep {
+                input: input.as_str(),
+                format: "native",
+                change: if length == 1 {
+                    Change::First
+                } else {
+                    Change::Appended { from: length - 1 }
+                },
+                observation: at(b"/home/op/input", seen_at, None),
+                bytes: b"r",
+                length,
+            });
         }
-        order
-            .execute(
-                "INSERT INTO catch_up_order(input,format,chain,observed_at) VALUES (?1,'native',1,?2)",
-                params![input, if n == 0 { i64::MAX } else { n as i64 }],
-            )
-            .unwrap();
     }
-    tx.commit().unwrap();
-    order.commit().unwrap();
+    fixture.store_steps(steps);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let steps = Arc::new(AtomicUsize::new(0));
@@ -501,7 +694,7 @@ fn page_work(unrelated: usize) -> usize {
     assert_eq!(
         found.chains,
         vec![expected(
-            ("newest", Some(i64::MAX)),
+            ("newest", Some(NEWEST)),
             1,
             4,
             true,
@@ -525,21 +718,51 @@ fn a_page_does_not_scan_the_inputs_after_it() {
 
 #[test]
 fn parser_paths_keep_raw_bytes_of_one_observation() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    stored(
+    // `manual` and `fallback` were seen as files, then the same bytes
+    // imported from another path as Claude exports.
+    let fixture = WriterArchive::new();
+    store(
         &fixture,
-        "INSERT INTO input VALUES ('native','claude-code'),('manual','export-file'),('fallback','export-file');
-         INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES ('native',1,'first',1,10,1),('manual',1,'imported',1,10,2),('fallback',1,'imported',1,10,3);
-         INSERT INTO observation(id,input,machine,path_bytes,kind,details_json,polylogue_version,seen_at,commit_number) VALUES
-           ('native','native','m',X'2f6e61746976652fff2e6a736f6e6c','first','{}','test',1,1),
-           ('first','manual','m',X'2f66697273742e6a736f6e','first','{}','test',1,2),
-           ('selected','manual','m',X'2f73656c65637465642e6a736f6e','imported','{\"import_format\":\"claude-export\"}','test',2,2),
-           ('first-fallback','fallback','m',X'2f66616c6c6261636b2e6a736f6e','first','{}','test',1,3),
-           ('no-native','fallback','m',CAST('/selected-without-bytes.json' AS BLOB),'imported','{\"import_format\":\"claude-export\"}','test',2,3);",
-        "INSERT INTO catch_up_order(input,format,chain,observed_at) VALUES
-           ('native','claude-code',1,3),('manual','claude-export',1,2),('fallback','claude-export',1,1);",
+        "native",
+        "claude-code",
+        Change::First,
+        at(b"/native/\xff.jsonl", 3, None),
+        &[b'n'; 10],
+        10,
     );
+    for (input, first, selected, seen_at) in [
+        (
+            "manual",
+            b"/first.json".as_slice(),
+            b"/selected.json".as_slice(),
+            2,
+        ),
+        (
+            "fallback",
+            b"/fallback.json".as_slice(),
+            b"/selected-without-bytes.json".as_slice(),
+            1,
+        ),
+    ] {
+        store(
+            &fixture,
+            input,
+            "export-file",
+            Change::First,
+            at(first, seen_at, None),
+            input.as_bytes(),
+            input.len() as u64,
+        );
+        store(
+            &fixture,
+            input,
+            "export-file",
+            Change::Unchanged,
+            at(selected, seen_at, Some(Some("claude-export"))),
+            b"",
+            input.len() as u64,
+        );
+    }
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let versions = versions(&["claude-code", "claude-export"]);
@@ -585,56 +808,85 @@ fn parser_paths_keep_raw_bytes_of_one_observation() {
 
 #[test]
 fn a_sweep_bound_excludes_later_bytes_and_observations() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    stored(
+    // `b` is an export file seen at one path, rewritten there, and its new
+    // bytes imported from another path as a Codex rollout; `c` comes after
+    // both bounds.
+    let fixture = WriterArchive::new();
+    store(
         &fixture,
-        "INSERT INTO input VALUES ('a','native'),('b','native'),('c','native');
-         INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES
-           ('a',1,'first',1,10,1),('a',2,'appended',1,20,2),
-           ('b',1,'first',1,30,1),('b',2,'rewritten',2,40,3),
-           ('c',1,'first',1,50,4);
-         INSERT INTO observation(id,input,machine,path_bytes,kind,details_json,
-                                 polylogue_version,seen_at,commit_number) VALUES
-           ('0-original','b','m',CAST('/home/op/original' AS BLOB),'first',NULL,'test',1,1),
-           ('1-import','b','m',CAST('/home/op/later' AS BLOB),'imported',
-             '{\"import_format\":\"codex-rollout\"}','test',3,3);",
-        "INSERT INTO catch_up_order(input,format,chain,observed_at) VALUES
-           ('a','native',1,3),('b','native',1,2),('c','native',1,1);",
+        "a",
+        "native",
+        Change::First,
+        at(b"/home/op/a", 3, None),
+        &[b'a'; 10],
+        10,
     );
-    let versions = versions(&["native", "codex-rollout"]);
+    store(
+        &fixture,
+        "b",
+        "export-file",
+        Change::First,
+        at(b"/home/op/original", 1, None),
+        &[b'b'; 30],
+        30,
+    );
+    let first = inputs_commit(&fixture);
+    store(
+        &fixture,
+        "a",
+        "native",
+        Change::Appended { from: 10 },
+        None,
+        &[b'a'; 10],
+        20,
+    );
+    store(
+        &fixture,
+        "b",
+        "export-file",
+        Change::Rewritten,
+        at(b"/home/op/original", 1, None),
+        &[b'B'; 40],
+        40,
+    );
+    store(
+        &fixture,
+        "b",
+        "export-file",
+        Change::Unchanged,
+        at(b"/home/op/later", 2, Some(Some("codex-rollout"))),
+        b"",
+        40,
+    );
+    let second = inputs_commit(&fixture);
+    store(
+        &fixture,
+        "c",
+        "native",
+        Change::First,
+        at(b"/home/op/c", 1, None),
+        &[b'c'; 50],
+        50,
+    );
+    let versions = versions(&["native", "codex-rollout", "export-file"]);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let original = ("native", Some("/home/op/original"));
+    let original = ("export-file", Some("/home/op/original"));
+    let a = ("native", Some("/home/op/a"));
     assert_eq!(
-        sweep(&reader, &versions, 1, 1),
+        sweep(&reader, &versions, first, 1),
         [
-            expected(("a", Some(3)), 1, 10, true, ("native", None), false, None),
+            expected(("a", Some(3)), 1, 10, true, a, false, None),
             expected(("b", Some(2)), 1, 30, true, original, false, None),
         ],
     );
+    let later = ("codex-rollout", Some("/home/op/later"));
     assert_eq!(
-        sweep(&reader, &versions, 3, 1),
+        sweep(&reader, &versions, second, 1),
         [
-            expected(("a", Some(3)), 1, 20, true, ("native", None), false, None),
-            expected(
-                ("b", Some(2)),
-                2,
-                40,
-                true,
-                ("codex-rollout", Some("/home/op/later")),
-                false,
-                None
-            ),
-            expected(
-                ("b", Some(2)),
-                1,
-                30,
-                false,
-                ("codex-rollout", Some("/home/op/later")),
-                false,
-                None
-            ),
+            expected(("a", Some(3)), 1, 20, true, a, false, None),
+            expected(("b", Some(2)), 2, 40, true, later, false, None),
+            expected(("b", Some(2)), 1, 30, false, later, false, None),
         ],
     );
 }

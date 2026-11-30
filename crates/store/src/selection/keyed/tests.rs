@@ -1,5 +1,59 @@
 use super::*;
-use crate::fixture::{Fixture, SessionFacts};
+use crate::fixture::writer::{WriterArchive, event, message_in};
+
+/// An archive whose session `session` (a full ID) holds a prompt and the
+/// events `events` (kind and time in ms, `None` untimed).
+fn with_events(session: &str, events: &[(&str, Option<i64>)]) -> WriterArchive {
+    let mut f = WriterArchive::new();
+    f.events = events
+        .iter()
+        .map(|&(kind, at)| {
+            let mut e = event(session, kind, at.unwrap_or(0), None);
+            if at.is_none() {
+                e.at = None;
+                e.at_quality = polylogue_model::TimeQuality::Unknown;
+                e.at_precision = None;
+            }
+            e
+        })
+        .collect();
+    f.write_session(
+        polylogue_model::Session::new(
+            polylogue_model::SessionId::parse(session).unwrap(),
+            polylogue_model::SessionKind::Main,
+        ),
+        vec![message_in(
+            session,
+            &format!("{session}:p"),
+            polylogue_model::Role::User,
+            1,
+            vec![polylogue_model::Block::Text {
+                text: "a prompt".into(),
+            }],
+        )],
+    );
+    f
+}
+
+/// The event kinds of `f` in the order of their IDs, which the writer
+/// derives from their content.
+fn kinds_by_id(f: &WriterArchive) -> Vec<String> {
+    f.rows("SELECT kind FROM event ORDER BY id")
+        .into_iter()
+        .map(|row| row["kind"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// `pair` in the order of their IDs, reversed when `!ascending`.
+fn tie(order: &[String], pair: [&'static str; 2], ascending: bool) -> [&'static str; 2] {
+    let at = |kind: &str| order.iter().position(|k| k == kind).unwrap();
+    let mut pair = pair;
+    pair.sort_by_key(|kind| at(kind));
+    if !ascending {
+        pair.reverse();
+    }
+    pair
+}
 
 fn kinds_from(
     reader: &Reader<'_>,
@@ -34,17 +88,15 @@ fn positions(reader: &Reader<'_>, selection: &PreparedSelection<'_>) -> Vec<Orde
 
 #[test]
 fn row_continuation_resumes_at_its_start_key() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "test:session",
-            ..Default::default()
-        })
-        .unwrap();
-    fixture.event(session, "synthetic-a", None).unwrap();
-    fixture.event(session, "synthetic-b", None).unwrap();
-    fixture.event(session, "synthetic-c", None).unwrap();
+    let fixture = with_events(
+        "test:session",
+        &[
+            ("synthetic-a", None),
+            ("synthetic-b", None),
+            ("synthetic-c", None),
+        ],
+    );
+    let order = kinds_by_id(&fixture);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let selection = reader
@@ -62,14 +114,8 @@ fn row_continuation_resumes_at_its_start_key() {
     let selection = reader
         .prepare_selection("events | sort by id", &options())
         .unwrap();
-    assert_eq!(
-        kinds_from(&reader, &selection, Some(&keys[1])),
-        ["synthetic-b", "synthetic-c"]
-    );
-    assert_eq!(
-        kinds_from(&reader, &selection, Some(&keys[2])),
-        ["synthetic-c"]
-    );
+    assert_eq!(kinds_from(&reader, &selection, Some(&keys[1])), order[1..]);
+    assert_eq!(kinds_from(&reader, &selection, Some(&keys[2])), order[2..]);
 }
 
 fn options() -> Options {
@@ -82,34 +128,34 @@ fn options() -> Options {
 
 #[test]
 fn reverse_selection_mirrors_nulls_ties_and_selection_stages() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "test:session",
-            ..Default::default()
-        })
-        .unwrap();
-    fixture.event(session, "unknown-a", None).unwrap();
-    fixture.event(session, "early", Some(1000)).unwrap();
-    fixture.event(session, "late-a", Some(2000)).unwrap();
-    fixture.event(session, "late-b", Some(2000)).unwrap();
-    fixture.event(session, "unknown-b", None).unwrap();
+    let fixture = with_events(
+        "test:session",
+        &[
+            ("unknown-a", None),
+            ("early", Some(1000)),
+            ("late-a", Some(2000)),
+            ("late-b", Some(2000)),
+            ("unknown-b", None),
+        ],
+    );
+    let order = kinds_by_id(&fixture);
+    let late = |ascending| tie(&order, ["late-a", "late-b"], ascending);
+    let unknown = |ascending| tie(&order, ["unknown-a", "unknown-b"], ascending);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let options = options();
     for (query, expected) in [
         (
             "events | sort by at desc, id asc",
-            vec!["late-a", "late-b", "early", "unknown-a", "unknown-b"],
+            [&late(true)[..], &["early"][..], &unknown(true)[..]].concat(),
         ),
         (
             "events | sort by at asc, id desc",
-            vec!["early", "late-b", "late-a", "unknown-b", "unknown-a"],
+            [&["early"][..], &late(false)[..], &unknown(false)[..]].concat(),
         ),
         (
             "events | sort by at desc, id asc | offset 1 | limit 3",
-            vec!["late-b", "early", "unknown-a"],
+            vec![late(true)[1], "early", unknown(true)[0]],
         ),
     ] {
         let selection = reader.prepare_selection(query, &options).unwrap();
@@ -149,17 +195,12 @@ fn reverse_selection_mirrors_nulls_ties_and_selection_stages() {
 
 #[test]
 fn reverse_callback_stops_before_poisoned_earlier_body() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "test:session",
-            ..Default::default()
-        })
-        .unwrap();
-    fixture.event(session, "poison", None).unwrap();
-    fixture.event(session, "previous", None).unwrap();
-    fixture.event(session, "start", None).unwrap();
+    let fixture = with_events(
+        "test:session",
+        &[("first", None), ("second", None), ("third", None)],
+    );
+    // In ID order: the poisoned body, the row before the start, the start.
+    let order = kinds_by_id(&fixture);
     let starts: Vec<(String, OrderPosition)> = {
         let pool = fixture.reads().unwrap();
         let reader = pool.reader().unwrap();
@@ -172,7 +213,7 @@ fn reverse_callback_stops_before_poisoned_earlier_body() {
             .collect()
     };
     let conn = crate::archive::open_write(&fixture.archive.index_db(), 1).unwrap();
-    crate::content::poison_data(&conn, "event", "id='e1'", []).unwrap();
+    crate::content::poison_data(&conn, "event", "id=(SELECT min(id) FROM event)", []).unwrap();
     drop(conn);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -190,7 +231,7 @@ fn reverse_callback_stops_before_poisoned_earlier_body() {
                 },
             )
             .unwrap();
-        assert_eq!(found, vec![Value::String("previous".into())]);
+        assert_eq!(found, vec![Value::String(order[1].clone())]);
         assert!(
             reader
                 .visit_selection::<SelectionError>(
@@ -206,32 +247,26 @@ fn reverse_callback_stops_before_poisoned_earlier_body() {
 
 #[test]
 fn last_selection_visit_reverses_the_complete_forward_order() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "test:reverse",
-            ..Default::default()
-        })
-        .unwrap();
-    for (kind, at) in [
-        ("unknown", None),
-        ("early", Some(1000)),
-        ("late-a", Some(2000)),
-        ("late-b", Some(2000)),
-    ] {
-        fixture.event(session, kind, at).unwrap();
-    }
+    let fixture = with_events(
+        "test:reverse",
+        &[
+            ("unknown", None),
+            ("early", Some(1000)),
+            ("late-a", Some(2000)),
+            ("late-b", Some(2000)),
+        ],
+    );
+    let late = tie(&kinds_by_id(&fixture), ["late-a", "late-b"], true);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     for (query, expected) in [
         (
             "events | sort by at desc, id asc",
-            vec!["late-a", "late-b", "early", "unknown"],
+            vec![late[0], late[1], "early", "unknown"],
         ),
         (
             "events | sort by at desc, id asc | offset 1 | limit 2",
-            vec!["late-b", "early"],
+            vec![late[1], "early"],
         ),
     ] {
         let selection = reader.prepare_selection(query, &options()).unwrap();

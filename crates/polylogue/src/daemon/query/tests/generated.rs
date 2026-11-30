@@ -4,7 +4,6 @@
 //! compiler and reader, and [`reference`] says what each one means.
 
 use super::*;
-use polylogue_store::fixture::{CallFacts, Fixture, MessageFacts, SessionFacts};
 use proptest::prelude::*;
 use proptest::strategy::{Union, ValueTree};
 use proptest::test_runner::{FileFailurePersistence, RngSeed, TestRunner};
@@ -93,7 +92,7 @@ fn session_row() -> impl Strategy<Value = SessionRow> {
         0..ORIGINS.len(),
         prop::bool::weighted(0.2),
         prop::option::of(0..REPOS.len()),
-        prop::collection::vec(message_row(), 0..5),
+        prop::collection::vec(message_row(), 1..5),
     )
         .prop_map(|(origin, subagent, repo, messages)| SessionRow {
             origin: ORIGINS[origin],
@@ -104,7 +103,38 @@ fn session_row() -> impl Strategy<Value = SessionRow> {
 }
 
 fn rows() -> impl Strategy<Value = Rows> {
-    prop::collection::vec(session_row(), 1..7).prop_map(|sessions| Rows { sessions })
+    prop::collection::vec(session_row(), 1..7).prop_map(|sessions| writer_shaped(Rows { sessions }))
+}
+
+/// `rows` as the writer can record them. A cost is stated only for a
+/// response naming a priced model (it comes from the response's usage); a
+/// call's time is its message's; a call that succeeded has no exit code and
+/// one that failed a nonzero one, or none; and a session's path is either
+/// unknown for every message, empty, or a prefix of its messages ending at
+/// the active leaf, with every later message on an abandoned branch.
+fn writer_shaped(mut rows: Rows) -> Rows {
+    for session in &mut rows.sessions {
+        for m in &mut session.messages {
+            if m.model.is_none() {
+                m.cost = None;
+            }
+            for c in &mut m.calls {
+                c.at = m.at;
+                c.exit_code = match (c.outcome, c.exit_code) {
+                    ("error", Some(0)) => Some(1),
+                    ("error", code) => code,
+                    _ => None,
+                };
+            }
+        }
+        if session.messages.iter().any(|m| m.path.is_some()) {
+            let leaf = session.messages.iter().rposition(|m| m.path == Some(true));
+            for (j, m) in session.messages.iter_mut().enumerate() {
+                m.path = Some(leaf.is_some_and(|leaf| j <= leaf));
+            }
+        }
+    }
+    rows
 }
 
 fn unit() -> impl Strategy<Value = Unit> {
@@ -277,7 +307,7 @@ fn query_cases() -> impl Strategy<Value = QueryCase> {
             let messages = (0..count)
                 .map(|i| MessageRow {
                     speaker: ("assistant", "model"),
-                    model: None,
+                    model: Some(MODELS[0]),
                     cost: Some(cost * TENTH_DOLLAR),
                     at: Some(reference::day_start(day) + i as i64 - 1),
                     text: None,
@@ -365,7 +395,10 @@ fn query_cases() -> impl Strategy<Value = QueryCase> {
             order: Order::Default,
         }
     });
-    prop_oneof![8 => general, 4 => bounds, 6 => text, 2 => repeated]
+    prop_oneof![8 => general, 4 => bounds, 6 => text, 2 => repeated].prop_map(|mut case| {
+        case.rows = writer_shaped(case.rows);
+        case
+    })
 }
 
 fn generated_session(messages: Vec<MessageRow>) -> SessionRow {
@@ -451,7 +484,9 @@ fn generated_cases_include_query_boundaries() {
                 }
                 Leaf::Word(term) if matches!(case.order, Order::Relevance) => {
                     let expected = case.expected();
-                    if expected.len() != 2 || expected.contains(&reference::message_id(0, 2)) {
+                    if expected.len() != 2
+                        || expected.contains(&reference::message_id(&case.rows, 0, 2))
+                    {
                         return Ok(());
                     }
                     let matching_text =
@@ -519,76 +554,108 @@ fn generated_cases_include_query_boundaries() {
     );
 }
 
-/// The generated rows written into an archive, sessions and messages in
-/// the order `order` gives; every message keeps its place in session order.
+/// The generated rows written into an archive through the writer, sessions
+/// and messages in the order `order` gives: each `(i, j)` appends session
+/// `i`'s next message to its input, so every message keeps its place in
+/// session order while sessions interleave as `order` says.
 fn write(rows: &Rows, order: &[(usize, usize)]) -> TestArchive {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fx = Fixture::new(&dir.path().join("archive")).unwrap();
-    let mut sessions = std::collections::BTreeMap::new();
-    let mut place = std::collections::BTreeMap::new();
-    for (i, s) in rows.sessions.iter().enumerate() {
-        for j in 0..s.messages.len() {
-            let next = place.len() as i64 + 1;
-            place.insert((i, j), next);
-        }
-    }
-    let mut session = |fx: &mut Fixture, i: usize| -> i64 {
-        *sessions.entry(i).or_insert_with(|| {
-            let s = &rows.sessions[i];
-            fx.session(SessionFacts {
-                id: &reference::session_id(rows, i),
-                kind: if s.subagent { "subagent" } else { "main" },
-                repo: s.repo,
-                started: s.started(),
-                last: s.last_active(),
-                ..SessionFacts::default()
-            })
-            .unwrap()
-        })
-    };
-    for &(i, j) in order {
-        let pk = session(&mut fx, i);
-        let Some(m) = rows.sessions[i].messages.get(j) else {
+    let mut fx = WriterArchive::new();
+    let mut next = vec![0usize; rows.sessions.len()];
+    for &(i, _) in order {
+        let s = &rows.sessions[i];
+        let j = next[i];
+        if j >= s.messages.len() {
             continue;
+        }
+        next[i] += 1;
+        let id = reference::session_id(rows, i);
+        let kind = if s.subagent {
+            SessionKind::Subagent
+        } else {
+            SessionKind::Main
         };
-        let id = reference::message_id(i, j);
-        let message = fx
-            .message(
-                pk,
-                MessageFacts {
-                    id: &id,
-                    role: m.speaker.0,
-                    written_by: m.speaker.1,
-                    prompt_kind: (m.speaker.1 == "human").then_some("prose"),
-                    at: m.at,
-                    model: m.model,
-                    text: m.text.as_deref(),
-                    cost_nusd: m.cost,
-                    on_active_path: m.path,
-                    seq: Some(place[&(i, j)]),
-                    ..MessageFacts::default()
-                },
-            )
-            .unwrap();
-        for c in &m.calls {
-            fx.tool_call(
-                pk,
-                message,
-                CallFacts {
-                    tool: c.tool.0,
-                    action: c.tool.1,
-                    command: c.command,
-                    outcome: c.outcome,
-                    exit_code: c.exit_code,
-                    at: c.at,
-                    output: Some("done"),
-                    ..CallFacts::default()
-                },
-            )
-            .unwrap();
+        // A known path is stated by a marker: the active leaf, after which
+        // each message's parent is the one before it, or an empty path.
+        let paths: Vec<Option<bool>> = s.messages.iter().map(|m| m.path).collect();
+        let leaf = paths.iter().rposition(|p| *p == Some(true));
+        if j == 0 && paths.iter().all(|p| *p == Some(false)) {
+            fx.events
+                .push(event(&id, "active_path_empty", FIRST_DAY, None));
+        }
+        if Some(j) == leaf {
+            fx.events.push(event(
+                &id,
+                "active_leaf",
+                FIRST_DAY,
+                Some(&reference::message_id(rows, i, j)),
+            ));
+        }
+        let message = generated_message(rows, i, j, leaf.is_some());
+        fx.write_session(
+            session_with(&id, kind, None, s.repo, s.started()),
+            vec![message],
+        );
+    }
+    TestArchive { fx }
+}
+
+/// Message `j` of session `i` as a parser states it: its speaker's role and
+/// prompt kind, its text, usage that costs its stated cost under its
+/// model, and each call followed by its result (none when the outcome is
+/// unknown).
+fn generated_message(rows: &Rows, i: usize, j: usize, chained: bool) -> Message {
+    let m = &rows.sessions[i].messages[j];
+    let session = reference::session_id(rows, i);
+    let id = reference::message_id(rows, i, j);
+    let role = if m.speaker.0 == "assistant" {
+        Role::Assistant
+    } else {
+        Role::User
+    };
+    let mut message = msg(&session, &id, role, "", m.at);
+    message.prompt_kind = match m.speaker.1 {
+        "human" => Some(PromptKind::Prose),
+        "harness" => Some(PromptKind::Harness),
+        _ => None,
+    };
+    message.blocks = m
+        .text
+        .iter()
+        .map(|text| Block::Text { text: text.clone() })
+        .collect();
+    if chained && j > 0 {
+        message.parent = Some(
+            polylogue_model::MessageId::parse(&reference::message_id(rows, i, j - 1)).unwrap(),
+        );
+    }
+    message.model = m.model.map(str::to_owned);
+    if let (Some(model), Some(cost)) = (m.model, m.cost) {
+        message = priced(message, model, cost);
+    }
+    for (k, c) in m.calls.iter().enumerate() {
+        let call_id = format!("{id}-{k}");
+        message.blocks.push(Block::ToolCall {
+            written_text: None,
+            run_by_script: false,
+            call_id: Some(call_id.clone()),
+            tool: Some(c.tool.0.into()),
+            action: <ToolAction as polylogue_model::StoredName>::from_name(c.tool.1).unwrap(),
+            input: Value::Null,
+            command: c.command.map(Into::into),
+            path: None,
+        });
+        let outcome = match c.outcome {
+            "ok" => Some(ToolOutcome::Ok),
+            "error" => Some(ToolOutcome::Error {
+                reason: c.exit_code.map(ErrorReason::ExitCode),
+            }),
+            _ => None,
+        };
+        if let Some(outcome) = outcome {
+            message.blocks.push(result_block(&call_id, outcome, "done"));
         }
     }
-    TestArchive { _dir: dir, fx }
+    message
 }
 
 /// Every session, then every message of each, in the order generated.
@@ -601,8 +668,35 @@ fn written_order(rows: &Rows) -> Vec<(usize, usize)> {
         .collect()
 }
 
+/// The generated rows written into an archive, each session in one write.
 fn build(rows: &Rows) -> TestArchive {
-    write(rows, &written_order(rows))
+    let mut fx = WriterArchive::new();
+    for (i, s) in rows.sessions.iter().enumerate() {
+        let id = reference::session_id(rows, i);
+        let kind = if s.subagent {
+            SessionKind::Subagent
+        } else {
+            SessionKind::Main
+        };
+        let leaf = s.messages.iter().rposition(|m| m.path == Some(true));
+        if !s.messages.is_empty() && s.messages.iter().all(|m| m.path == Some(false)) {
+            fx.events
+                .push(event(&id, "active_path_empty", FIRST_DAY, None));
+        }
+        if let Some(leaf) = leaf {
+            fx.events.push(event(
+                &id,
+                "active_leaf",
+                FIRST_DAY,
+                Some(&reference::message_id(rows, i, leaf)),
+            ));
+        }
+        let messages = (0..s.messages.len())
+            .map(|j| generated_message(rows, i, j, leaf.is_some()))
+            .collect();
+        fx.write_session(session_with(&id, kind, None, s.repo, s.started()), messages);
+    }
+    TestArchive { fx }
 }
 
 /// Runs a query for its whole answer.
@@ -645,34 +739,31 @@ fn keys(unit: Unit, v: &Value) -> Vec<String> {
 #[test]
 fn generated_call_keys_preserve_distinct_time_conditions() {
     let mut w = morrow();
-    let session =
-        w.fx.session(SessionFacts {
-            id: "claude-code:call-times",
-            ..SessionFacts::default()
-        })
-        .unwrap();
-    for (index, at) in [None, Some(FIRST_DAY)].into_iter().enumerate() {
-        let message =
-            w.fx.message(
-                session,
-                msg(&format!("call-times-{index}"), "assistant", "model", "", at),
-            )
-            .unwrap();
-        // Make the cache disagree with the source data so it cannot be substituted.
-        let cached_at = if at.is_some() { None } else { Some(FIRST_DAY) };
-        w.fx.tool_call(
-            session,
-            message,
-            CallFacts {
-                tool: "Read",
-                action: "file_read",
-                outcome: "unknown",
-                at: cached_at,
-                ..CallFacts::default()
-            },
-        )
-        .unwrap();
-    }
+    let s = "claude-code:call-times";
+    // A file read with no result in an untimed response and in one at the
+    // first generated day: a call's time is its message's.
+    let read = |id: &str, at: Option<i64>| {
+        let mut m = msg(s, id, Role::Assistant, "", at);
+        m.blocks = vec![Block::ToolCall {
+            written_text: None,
+            run_by_script: false,
+            call_id: Some(format!("{id}-c")),
+            tool: Some("Read".into()),
+            action: ToolAction::FileRead,
+            input: Value::Null,
+            command: None,
+            path: None,
+        }];
+        m
+    };
+    w.fx.write_session(
+        session(s),
+        [None, Some(FIRST_DAY)]
+            .into_iter()
+            .enumerate()
+            .map(|(index, at)| read(&format!("claude-code:call-times-{index}"), at))
+            .collect(),
+    );
     let query = "tool_calls where session:claude-code:call-times";
     assert_eq!(all(&w, query)["count"], 2);
     let unknown = keys(Unit::ToolCalls, &all(&w, &format!("{query} at:unknown")));
@@ -687,49 +778,34 @@ fn generated_call_keys_preserve_distinct_time_conditions() {
         assert_eq!(
             keys(Unit::ToolCalls, &all(&w, &format!("{query} {condition}"))),
             known,
-            "{condition}: the source's point time survives a null call cache"
+            "{condition}: the call's time is its message's"
         );
     }
-    let message =
-        w.fx.message(
-            session,
-            msg(
-                "call-times-opposing",
-                "assistant",
-                "model",
-                "",
-                Some(FIRST_DAY),
-            ),
-        )
-        .unwrap();
-    let cached_at = FIRST_DAY + 2 * DAY;
-    w.fx.tool_call(
-        session,
-        message,
-        CallFacts {
-            tool: "Read",
-            action: "file_read",
-            outcome: "unknown",
-            at: Some(cached_at),
-            ..CallFacts::default()
-        },
-    )
-    .unwrap();
+    // A call whose result arrives two days later is still timed by its
+    // own message, for the condition and the displayed time alike.
+    let opposing = "claude-code:call-times-opposing";
+    let result = results(
+        s,
+        opposing,
+        Some(FIRST_DAY + 2 * DAY),
+        vec![(format!("{opposing}-c"), ToolOutcome::Ok, "read")],
+    );
+    w.fx.write_session(session(s), vec![read(opposing, Some(FIRST_DAY)), result]);
     let matching = all(&w, &format!("{query} at < 2026-10-02"));
     assert_eq!(matching["count"], 2);
     let opposing = matching["rows"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["message"] == "call-times-opposing")
+        .find(|row| row["message"] == opposing)
         .unwrap();
     assert_eq!(
         opposing["at"]
             .as_str()
             .and_then(polylogue_model::Timestamp::parse_rfc3339)
             .map(polylogue_model::Timestamp::unix_ms),
-        Some(cached_at),
-        "displayed cached time stays distinct from the time the predicate tests"
+        Some(FIRST_DAY),
+        "the result's later time does not move the call"
     );
 }
 
@@ -790,8 +866,8 @@ fn harness_without_prompt_kind_is_false_for_prose_beside_unknown_fields() {
     let w = build(&rows);
     for condition in [
         "walrus",
-        "(model:model-a AND walrus) OR parser",
-        "model:model-a AND ((model:model-a AND walrus) OR parser)",
+        "(model:claude-3-haiku-20240307 AND walrus) OR parser",
+        "model:claude-3-haiku-20240307 AND ((model:claude-3-haiku-20240307 AND walrus) OR parser)",
     ] {
         assert_eq!(
             keys(Unit::Messages, &all(&w, &over(Unit::Messages, condition))),
@@ -802,12 +878,15 @@ fn harness_without_prompt_kind_is_false_for_prose_beside_unknown_fields() {
                 Unit::Messages,
                 &all(&w, &over(Unit::Messages, &format!("NOT ({condition})")))
             ),
-            ["g00m00"],
+            ["claude-code:g00m00"],
             "{condition} is false for this harness message"
         );
     }
     // A missing model still has the usual three-valued field logic.
-    for condition in ["model:model-a", "NOT model:model-a"] {
+    for condition in [
+        "model:claude-3-haiku-20240307",
+        "NOT model:claude-3-haiku-20240307",
+    ] {
         assert_eq!(
             keys(Unit::Messages, &all(&w, &over(Unit::Messages, condition))),
             Vec::<String>::new()
@@ -1013,7 +1092,7 @@ proptest! {
                         found.sort_by_key(|(at, j)| (at.is_none(), *at, *j));
                         found
                             .into_iter()
-                            .map(|(_, j)| json!({"id": reference::message_id(i, j)}))
+                            .map(|(_, j)| json!({"id": reference::message_id(&rows, i, j)}))
                             .collect()
                     }
                     "with messages(id)[role:system]" => vec![],
@@ -1024,7 +1103,7 @@ proptest! {
                                 continue;
                             }
                             for (k, c) in m.calls.iter().enumerate() {
-                                calls.push((c.at, reference::message_id(i, j), k, c.tool.0));
+                                calls.push((c.at, reference::message_id(&rows, i, j), k, c.tool.0));
                             }
                         }
                         calls.sort_by_key(|(at, m, k, _)| (at.is_none(), *at, m.clone(), *k));

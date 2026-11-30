@@ -4,8 +4,12 @@
 //! themselves run on the real archive in `morrow_examples`.
 
 use super::*;
+use polylogue_model::{
+    Block, ErrorReason, LinkKind, Message, PromptKind, Role, Session, SessionId, SessionKind,
+    ToolAction, ToolOutcome, Usage,
+};
 use polylogue_store::SqlValue;
-use polylogue_store::fixture::{CallFacts, Fixture, MessageFacts, SessionFacts};
+use polylogue_store::fixture::writer::{WriterArchive, event, link, message_in, result_block};
 use query_language::time::Clock;
 
 /// Exercise the same resolution and Keep producer used by a Save step.
@@ -23,31 +27,161 @@ fn at(day: i64, hour: i64) -> Option<i64> {
 }
 
 struct TestArchive {
-    _dir: tempfile::TempDir,
-    fx: Fixture,
+    fx: WriterArchive,
 }
 
-fn msg<'a>(
-    id: &'a str,
-    role: &'a str,
-    by: &'a str,
-    text: &'a str,
-    at: Option<i64>,
-) -> MessageFacts<'a> {
-    MessageFacts {
+/// A main session `id` (a full session ID) with no other stated facts.
+fn session(id: &str) -> Session {
+    Session::new(SessionId::parse(id).unwrap(), SessionKind::Main)
+}
+
+/// A session with the facts its source states: kind, working directory,
+/// repository and start time (ms).
+fn session_with(
+    id: &str,
+    kind: SessionKind,
+    cwd: Option<&str>,
+    repo: Option<&str>,
+    started: Option<i64>,
+) -> Session {
+    let mut s = Session::new(SessionId::parse(id).unwrap(), kind);
+    s.cwd = cwd.map(|c| vec![c.to_owned()]).unwrap_or_default();
+    s.repo = repo.map(str::to_owned);
+    s.started = started.and_then(polylogue_model::Timestamp::from_unix_ms);
+    if s.started.is_some() {
+        s.started_quality = polylogue_model::TimeQuality::Intrinsic;
+        s.started_precision = Some(polylogue_model::Precision::Instant);
+    }
+    s
+}
+
+/// A message of `session` (a full ID) under the full message ID `id`
+/// holding `text`; `at` in ms, `None` for a message its source does not time.
+fn msg(session: &str, id: &str, role: Role, text: &str, at: Option<i64>) -> Message {
+    let mut m = message_in(
+        session,
         id,
         role,
-        written_by: by,
-        prompt_kind: (by == "human").then_some("prose"),
-        at,
-        text: Some(text),
-        ..MessageFacts::default()
+        at.unwrap_or(0),
+        vec![Block::Text { text: text.into() }],
+    );
+    if at.is_none() {
+        m.at = None;
+        m.at_quality = polylogue_model::TimeQuality::Unknown;
+        m.at_precision = None;
     }
+    m
+}
+
+/// A model with a catalog price of 250 nano-USD an input token.
+const HAIKU: &str = "claude-3-haiku-20240307";
+/// The catalog's input price of `model`, nano-USD a token.
+fn input_nusd(model: &str) -> i64 {
+    match model {
+        HAIKU => 250,
+        "claude-opus-5-5" => 4_000,
+        other => panic!("no test price for {other}"),
+    }
+}
+
+/// `m` answered by `model` with input tokens that cost exactly `nusd` at the
+/// catalog's price and no output tokens: a known API-equivalent cost.
+fn priced(mut m: Message, model: &str, nusd: i64) -> Message {
+    let rate = input_nusd(model);
+    assert_eq!(nusd % rate, 0, "{nusd} is not a whole number of tokens");
+    m.model = Some(model.into());
+    m.usage = Usage {
+        input: Some((nusd / rate) as u64),
+        output: Some(0),
+        ..Usage::default()
+    };
+    m
+}
+
+/// A tool call's block, as a parser makes it: a call with a command is a
+/// shell call, one with a path a file edit.
+fn call_block(call_id: &str, tool: &str, command: Option<&str>, path: Option<&str>) -> Block {
+    Block::ToolCall {
+        written_text: None,
+        run_by_script: false,
+        call_id: Some(call_id.into()),
+        tool: Some(tool.into()),
+        action: if command.is_some() {
+            ToolAction::Shell
+        } else if path.is_some() {
+            ToolAction::FileEdit
+        } else {
+            ToolAction::Other
+        },
+        input: Value::Null,
+        command: command.map(Into::into),
+        path: path.map(Into::into),
+    }
+}
+
+/// A tool's outcome: success, or failure with the exit code.
+fn outcome(exit: Option<i64>) -> ToolOutcome {
+    match exit {
+        None | Some(0) => ToolOutcome::Ok,
+        Some(code) => ToolOutcome::Error {
+            reason: Some(ErrorReason::ExitCode(code)),
+        },
+    }
+}
+
+/// The harness's message carrying `results` (call ID, outcome, output) for
+/// the calls of the message `call_message` (a full ID) at `at`.
+fn results(
+    session: &str,
+    call_message: &str,
+    at: Option<i64>,
+    results: Vec<(String, ToolOutcome, &str)>,
+) -> Message {
+    let mut m = msg(session, &format!("{call_message}-r"), Role::User, "", at);
+    m.prompt_kind = Some(PromptKind::Harness);
+    m.blocks = results
+        .into_iter()
+        .map(|(id, outcome, output)| result_block(&id, outcome, output))
+        .collect();
+    m
+}
+
+/// An assistant message `id` making one call, of `tool` with its command
+/// and path, and the harness's message with its result, both at `at`. The
+/// call's response is priced at zero so its session's cost stays known.
+fn call_turn(
+    session: &str,
+    id: &str,
+    at: Option<i64>,
+    (tool, command, path): (&str, Option<&str>, Option<&str>),
+    exit: Option<i64>,
+    output: &str,
+) -> Vec<Message> {
+    let mut call = msg(session, id, Role::Assistant, "", at);
+    call.blocks = vec![call_block(&format!("{id}-c"), tool, command, path)];
+    vec![
+        priced(call, HAIKU, 0),
+        results(
+            session,
+            id,
+            at,
+            vec![(format!("{id}-c"), outcome(exit), output)],
+        ),
+    ]
+}
+
+/// An archive of `sessions`, each written through the real writer.
+fn written(sessions: Vec<(Session, Vec<Message>)>) -> TestArchive {
+    let mut fx = WriterArchive::new();
+    for (session, messages) in sessions {
+        fx.write_session(session, messages);
+    }
+    TestArchive { fx }
 }
 
 /// A message ID in its session's origin, as every stored message has.
 fn scoped(session: &str, native_id: &str) -> String {
-    use polylogue_model::{MessageId, NativeId, SessionId};
+    use polylogue_model::{MessageId, NativeId};
     MessageId::new(
         SessionId::parse(session).unwrap().origin().clone(),
         NativeId::new(native_id).unwrap(),
@@ -56,389 +190,241 @@ fn scoped(session: &str, native_id: &str) -> String {
 }
 
 /// Sessions #1–#8 numbered as in the example's FACTS table, with hand-chosen
-/// figures that differ from it.
+/// figures that differ from it. Costs come from priced usage under the
+/// built-in catalog; tool calls are blocks of their messages, answered by
+/// the harness's result messages.
 fn morrow() -> TestArchive {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fx = Fixture::new(&dir.path().join("archive")).unwrap();
+    let mut fx = WriterArchive::new();
     let cc = |n: u8| format!("claude-code:7f3a2c10-000{n}-4000-8000-00000000000{n}");
     let ids: Vec<String> = (1..=4).map(cc).collect();
+    let cwd = Some("/home/op/morrow");
 
     // #1 claude-code, Oct 1, cost 1.26, 3 prompts, 6 calls.
-    let s1 = fx
-        .session(SessionFacts {
-            id: &ids[0],
-            started: at(1, 9),
-            last: at(1, 17),
-            cwd: Some("/home/op/morrow"),
-            ..SessionFacts::default()
-        })
-        .unwrap();
+    let mut m1 = vec![];
     for i in 0..3 {
-        let p = fx
-            .message(
-                s1,
-                msg(
-                    &scoped(&ids[0], &format!("m1p{i}")),
-                    "user",
-                    "human",
-                    "please fix the parser",
-                    at(1, 9 + i),
-                ),
-            )
-            .unwrap();
-        let a = fx
-            .message(
-                s1,
-                MessageFacts {
-                    cost_nusd: Some(420_000_000),
-                    ..msg(
-                        &scoped(&ids[0], &format!("m1a{i}")),
-                        "assistant",
-                        "model",
-                        "done",
-                        at(1, 9 + i),
-                    )
-                },
-            )
-            .unwrap();
-        let _ = p;
+        m1.push(msg(
+            &ids[0],
+            &scoped(&ids[0], &format!("m1p{i}")),
+            Role::User,
+            "please fix the parser",
+            at(1, 9 + i),
+        ));
+        let id = scoped(&ids[0], &format!("m1a{i}"));
+        let mut answer = msg(&ids[0], &id, Role::Assistant, "done", at(1, 9 + i));
         for j in 0..2 {
-            fx.tool_call(
-                s1,
-                a,
-                CallFacts {
-                    tool: "Bash",
-                    action: "shell",
-                    command: Some("cargo build"),
-                    outcome: "ok",
-                    exit_code: Some(0),
-                    at: at(1, 9 + i),
-                    output: Some("ok"),
-                    ..CallFacts::default()
-                },
-            )
-            .unwrap();
-            let _ = j;
+            answer.blocks.push(call_block(
+                &format!("{id}-{j}"),
+                "Bash",
+                Some("cargo build"),
+                None,
+            ));
         }
+        m1.push(priced(answer, HAIKU, 420_000_000));
+        m1.push(results(
+            &ids[0],
+            &id,
+            at(1, 9 + i),
+            (0..2)
+                .map(|j| (format!("{id}-{j}"), ToolOutcome::Ok, "ok"))
+                .collect(),
+        ));
     }
-    // #2 claude-code, Oct 2, cost 2.85, chrono decision, a failing cargo test.
-    let s2 = fx
-        .session(SessionFacts {
-            id: &ids[1],
-            started: at(2, 9),
-            last: at(2, 18),
-            cwd: Some("/home/op/morrow"),
-            ..SessionFacts::default()
-        })
-        .unwrap();
-    fx.message(
-        s2,
-        msg(
-            &scoped(&ids[1], "m2p0"),
-            "user",
-            "human",
-            "let's use chrono, not time",
-            at(2, 9),
-        ),
-    )
-    .unwrap();
-    fx.message(
-        s2,
-        msg(
-            &scoped(&ids[1], "m2p1"),
-            "user",
-            "human",
-            "now run the tests",
-            at(2, 10),
-        ),
-    )
-    .unwrap();
-    fx.message(
-        s2,
-        msg(
-            &scoped(&ids[1], "m2p2"),
-            "user",
-            "human",
-            "ship it",
-            at(2, 11),
-        ),
-    )
-    .unwrap();
-    let a2 = fx
-        .message(
-            s2,
-            MessageFacts {
-                cost_nusd: Some(2_850_000_000),
-                ..msg(
-                    &scoped(&ids[1], "m2a0"),
-                    "assistant",
-                    "model",
-                    "Switching to chrono.",
-                    at(2, 10),
-                )
-            },
-        )
-        .unwrap();
-    fx.tool_call(
-        s2,
-        a2,
-        CallFacts {
-            tool: "Bash",
-            action: "shell",
-            command: Some("cargo test"),
-            outcome: "error",
-            exit_code: Some(101),
-            at: at(2, 10),
-            output: Some("test failed: weekday_offset"),
-            ..CallFacts::default()
-        },
-    )
-    .unwrap();
-    fx.tool_call(
-        s2,
-        a2,
-        CallFacts {
-            tool: "Edit",
-            action: "file_edit",
-            path: Some("src/date.rs"),
-            outcome: "ok",
-            at: at(2, 11),
-            ..CallFacts::default()
-        },
-    )
-    .unwrap();
-    fx.tool_call(
-        s2,
-        a2,
-        CallFacts {
-            tool: "Bash",
-            action: "shell",
-            command: Some("cargo test"),
-            outcome: "ok",
-            exit_code: Some(0),
-            at: at(2, 12),
-            output: Some("ok"),
-            ..CallFacts::default()
-        },
-    )
-    .unwrap();
+    fx.write_session(
+        session_with(&ids[0], SessionKind::Main, cwd, None, at(1, 9)),
+        m1,
+    );
+    // #2 claude-code, Oct 2, cost 2.85, chrono decision, a failing cargo
+    // test, then an edit and a passing test; the answer making the last
+    // call is the session's last response.
+    let mut m2 = vec![];
+    for (n, text, hour) in [
+        (0, "let's use chrono, not time", 9),
+        (1, "now run the tests", 10),
+        (2, "ship it", 11),
+    ] {
+        m2.push(msg(
+            &ids[1],
+            &scoped(&ids[1], &format!("m2p{n}")),
+            Role::User,
+            text,
+            at(2, hour),
+        ));
+    }
+    m2.extend(call_turn(
+        &ids[1],
+        &scoped(&ids[1], "m2c0"),
+        at(2, 10),
+        ("Bash", Some("cargo test"), None),
+        Some(101),
+        "test failed: weekday_offset",
+    ));
+    m2.extend(call_turn(
+        &ids[1],
+        &scoped(&ids[1], "m2c1"),
+        at(2, 11),
+        ("Edit", None, Some("src/date.rs")),
+        None,
+        "",
+    ));
+    let a2 = scoped(&ids[1], "m2a0");
+    let mut answer = msg(
+        &ids[1],
+        &a2,
+        Role::Assistant,
+        "Switching to chrono.",
+        at(2, 12),
+    );
+    answer.blocks.push(call_block(
+        &format!("{a2}-c"),
+        "Bash",
+        Some("cargo test"),
+        None,
+    ));
+    m2.push(priced(answer, HAIKU, 2_850_000_000));
+    m2.push(results(
+        &ids[1],
+        &a2,
+        at(2, 12),
+        vec![(format!("{a2}-c"), ToolOutcome::Ok, "ok")],
+    ));
+    fx.write_session(
+        session_with(&ids[1], SessionKind::Main, cwd, None, at(2, 9)),
+        m2,
+    );
     // #3 subagent of #2, Oct 2, uses claude-opus-5-5, cost 0.16.
-    let s3 = fx
-        .session(SessionFacts {
-            id: &ids[2],
-            kind: "subagent",
-            started: at(2, 13),
-            last: at(2, 14),
-            ..SessionFacts::default()
-        })
-        .unwrap();
-    fx.message(
-        s3,
-        MessageFacts {
-            model: Some("claude-opus-5-5"),
-            cost_nusd: Some(160_000_000),
-            ..msg(
+    fx.links.push(link(LinkKind::Spawn, &ids[1], &ids[2]));
+    fx.write_session(
+        session_with(&ids[2], SessionKind::Subagent, None, None, at(2, 13)),
+        vec![priced(
+            msg(
+                &ids[2],
                 &scoped(&ids[2], "m3a0"),
-                "assistant",
-                "model",
+                Role::Assistant,
                 "searched the docs for chrono",
                 at(2, 13),
-            )
-        },
-    )
-    .unwrap();
-    fx.link(&ids[1], &ids[2], "spawn", None).unwrap();
-    // #4 claude-code, Oct 3, continues #2, cost 1.59.
-    let s4 = fx
-        .session(SessionFacts {
-            id: &ids[3],
-            started: at(3, 9),
-            last: at(3, 12),
-            cwd: Some("/home/op/morrow"),
-            ..SessionFacts::default()
-        })
-        .unwrap();
-    for i in 0..3 {
-        fx.message(
-            s4,
+            ),
+            "claude-opus-5-5",
+            160_000_000,
+        )],
+    );
+    // #4 claude-code, Oct 3, resumes #2, cost 1.59, compacted at 11:00.
+    let mut m4: Vec<Message> = (0..3)
+        .map(|i| {
             msg(
+                &ids[3],
                 &scoped(&ids[3], &format!("m4p{i}")),
-                "user",
-                "human",
+                Role::User,
                 "continue",
                 at(3, 9 + i),
-            ),
-        )
-        .unwrap();
-    }
-    let a4 = fx
-        .message(
-            s4,
-            MessageFacts {
-                cost_nusd: Some(1_590_000_000),
-                ..msg(
-                    &scoped(&ids[3], "m4a0"),
-                    "assistant",
-                    "model",
-                    "continuing",
-                    at(3, 10),
-                )
-            },
-        )
-        .unwrap();
-    fx.tool_call(
-        s4,
-        a4,
-        CallFacts {
-            tool: "Bash",
-            action: "shell",
-            command: Some("cargo clippy"),
-            outcome: "error",
-            exit_code: Some(1),
-            at: at(3, 10),
-            output: Some("warning"),
-            ..CallFacts::default()
-        },
-    )
-    .unwrap();
-    fx.link(&ids[1], &ids[3], "resume", None).unwrap();
-    fx.event(s4, "compaction", at(3, 11)).unwrap();
-    // #5, #6 codex in morrow; #6 forks #5.
-    let s5 = fx
-        .session(SessionFacts {
-            id: "codex:01a20000-0005-7000-8000-000000000005",
-            started: at(5, 9),
-            last: at(5, 10),
-            repo: Some("https://github.com/op/morrow"),
-            ..SessionFacts::default()
-        })
-        .unwrap();
-    fx.message(
-        s5,
-        MessageFacts {
-            cost_nusd: None,
-            ..msg(
-                &scoped("codex:01a20000-0005-7000-8000-000000000005", "m5a0"),
-                "assistant",
-                "model",
-                "codex answer five",
-                at(5, 9),
             )
-        },
-    )
-    .unwrap();
-    let s6 = fx
-        .session(SessionFacts {
-            id: "codex:01a20000-0006-7000-8000-000000000006",
-            started: at(6, 9),
-            last: at(6, 10),
-            repo: Some("op/morrow"),
-            ..SessionFacts::default()
         })
-        .unwrap();
-    fx.message(
-        s6,
-        msg(
-            &scoped("codex:01a20000-0006-7000-8000-000000000006", "m6a0"),
-            "assistant",
-            "model",
-            "codex answer six",
-            at(6, 9),
-        ),
-    )
-    .unwrap();
-    fx.link(
+        .collect();
+    let a4 = scoped(&ids[3], "m4a0");
+    let mut answer = msg(&ids[3], &a4, Role::Assistant, "continuing", at(3, 10));
+    answer.blocks.push(call_block(
+        &format!("{a4}-c"),
+        "Bash",
+        Some("cargo clippy"),
+        None,
+    ));
+    m4.push(priced(answer, HAIKU, 1_590_000_000));
+    m4.push(results(
+        &ids[3],
+        &a4,
+        at(3, 10),
+        vec![(format!("{a4}-c"), outcome(Some(1)), "warning")],
+    ));
+    fx.links.push(link(LinkKind::Resume, &ids[1], &ids[3]));
+    let mut compaction = event(&ids[3], "compaction", at(3, 11).unwrap(), None);
+    compaction.data = serde_json::to_value(polylogue_model::CompactionBoundary::default()).unwrap();
+    fx.events.push(compaction);
+    fx.write_session(
+        session_with(&ids[3], SessionKind::Main, cwd, None, at(3, 9)),
+        m4,
+    );
+    // #5, #6 codex in morrow; #6 forks #5. Neither answer names a priced
+    // model, so their costs are unknown.
+    let (c5, c6) = (
         "codex:01a20000-0005-7000-8000-000000000005",
         "codex:01a20000-0006-7000-8000-000000000006",
-        "fork",
-        None,
-    )
-    .unwrap();
-    // #7 chatgpt with an abandoned branch; #8 claude-ai, no model.
-    let s7 = fx
-        .session(SessionFacts {
-            id: "chatgpt:abc-7",
-            started: at(4, 9),
-            last: at(4, 10),
-            ..SessionFacts::default()
-        })
-        .unwrap();
-    fx.message(
-        s7,
-        msg(
-            &scoped("chatgpt:abc-7", "m7p0"),
-            "user",
-            "human",
-            "dates",
-            at(4, 9),
+    );
+    fx.write_session(
+        session_with(
+            c5,
+            SessionKind::Main,
+            None,
+            Some("https://github.com/op/morrow"),
+            at(5, 9),
         ),
-    )
-    .unwrap();
-    fx.message(
-        s7,
-        MessageFacts {
-            on_active_path: Some(false),
-            ..msg(
-                &scoped("chatgpt:abc-7", "m7p1"),
-                "user",
-                "human",
-                "edited dates",
-                at(4, 9),
-            )
-        },
-    )
-    .unwrap();
-    fx.message(
-        s7,
-        MessageFacts {
-            on_active_path: Some(false),
-            ..msg(
-                &scoped("chatgpt:abc-7", "m7a1"),
-                "assistant",
-                "model",
-                "abandoned",
-                at(4, 9),
-            )
-        },
-    )
-    .unwrap();
-    let s8 = fx
-        .session(SessionFacts {
-            id: "claude-ai:abc-8",
-            started: at(7, 9),
-            last: at(7, 10),
-            ..SessionFacts::default()
-        })
-        .unwrap();
-    fx.message(
-        s8,
-        msg(
-            &scoped("claude-ai:abc-8", "m8p0"),
-            "user",
-            "human",
+        vec![msg(
+            c5,
+            &scoped(c5, "m5a0"),
+            Role::Assistant,
+            "codex answer five",
+            at(5, 9),
+        )],
+    );
+    fx.links.push(link(LinkKind::Fork, c5, c6));
+    fx.write_session(
+        session_with(c6, SessionKind::Main, None, Some("op/morrow"), at(6, 9)),
+        vec![msg(
+            c6,
+            &scoped(c6, "m6a0"),
+            Role::Assistant,
+            "codex answer six",
+            at(6, 9),
+        )],
+    );
+    // #7 chatgpt with an abandoned branch: the active leaf is the first
+    // prompt, and the edited prompt and its answer lie off the path; #8
+    // claude-ai, no model.
+    let c7 = "chatgpt:abc-7";
+    let first = scoped(c7, "m7p0");
+    let edited = scoped(c7, "m7p1");
+    let mut abandoned = msg(
+        c7,
+        &scoped(c7, "m7a1"),
+        Role::Assistant,
+        "abandoned",
+        at(4, 9),
+    );
+    abandoned.parent = Some(polylogue_model::MessageId::parse(&edited).unwrap());
+    fx.events
+        .push(event(c7, "active_leaf", at(4, 10).unwrap(), Some(&first)));
+    fx.write_session(
+        session_with(c7, SessionKind::Main, None, None, at(4, 9)),
+        vec![
+            msg(c7, &first, Role::User, "dates", at(4, 9)),
+            msg(c7, &edited, Role::User, "edited dates", at(4, 9)),
+            abandoned,
+        ],
+    );
+    let c8 = "claude-ai:abc-8";
+    fx.write_session(
+        session_with(c8, SessionKind::Main, None, None, at(7, 9)),
+        vec![msg(
+            c8,
+            &scoped(c8, "m8p0"),
+            Role::User,
             "Shorter, and mention chrono.",
             at(7, 9),
-        ),
-    )
-    .unwrap();
+        )],
+    );
 
     fx.note(
         "tag",
         Some("project:morrow"),
         None,
         &format!("session:{}", ids[1]),
-    )
-    .unwrap();
-    fx.note("tag", Some("research"), None, "session:chatgpt:abc-7")
-        .unwrap();
+    );
+    fx.note("tag", Some("research"), None, "session:chatgpt:abc-7");
     fx.note(
         "decision",
         None,
         Some("decided: chrono, not time"),
         &format!("message:{}", scoped(&ids[1], "m2p0")),
-    )
-    .unwrap();
-    TestArchive { _dir: dir, fx }
+    );
+    TestArchive { fx }
 }
 
 fn ask(text: &str) -> QueryRequest<'_> {
@@ -462,7 +448,18 @@ fn save_definition(w: &mut TestArchive, name: &str, text: &str) {
     let opts = options(&reader, &ask(text), 7).unwrap();
     let plan = reader.prepare_query_plan(text, &opts).unwrap();
     drop(reader);
-    w.fx.saved_query(name, &plan).unwrap();
+    w.fx.saved_query(name, &plan);
+}
+
+/// The saved query `name` of `text` as another archive wrote it, restored
+/// beside any definition of the same name written here.
+fn save_restored_definition(w: &TestArchive, name: &str, text: &str) {
+    let pool = w.fx.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let opts = options(&reader, &ask(text), 7).unwrap();
+    let plan = reader.prepare_query_plan(text, &opts).unwrap();
+    drop(reader);
+    w.fx.restore_saved_query(name, &plan);
 }
 
 fn run_q(w: &TestArchive, a: QueryRequest<'_>) -> Result<Value, Failure> {
@@ -623,7 +620,7 @@ fn seq_matches_are_earliest_first_and_never_overlap() {
 
 #[test]
 fn turns_list_their_prompts_and_whether_their_answer_was_corrected() {
-    let mut w = morrow();
+    let w = morrow();
     let v = q(&w, "turns | limit 100");
     let turns = v["rows"].as_array().unwrap().clone();
     assert!(!turns.is_empty());
@@ -647,8 +644,7 @@ fn turns_list_their_prompts_and_whether_their_answer_was_corrected() {
         None,
         Some("that is wrong"),
         &format!("message:{answer}"),
-    )
-    .unwrap();
+    );
     let v = q(&w, "turns where corrected:true");
     let rows = v["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 1, "{v}");
@@ -667,7 +663,7 @@ fn turns_list_their_prompts_and_whether_their_answer_was_corrected() {
 /// work is the same with 500 saved results stored as with none.
 #[test]
 fn unrelated_query_steps_flat_with_500_kept() {
-    let mut w = morrow();
+    let w = morrow();
     let steps = |w: &TestArchive, text: &str| {
         let limit = polylogue_store::read::limit::ReadLimit::without_deadline(Default::default());
         limit.scope(|| {
@@ -682,19 +678,17 @@ fn unrelated_query_steps_flat_with_500_kept() {
         let r = pool.reader().unwrap();
         save_rows(&r, ask("messages")).unwrap()
     };
-    w.fx.saved_result("0199-named", "messages", &saved_result.to_string())
-        .unwrap();
+    w.fx.keep_result("0199-named", "messages", &saved_result.to_string());
     let unrelated = "sessions where repo:morrow | count";
     let named = "result:0199-named | count";
     let (unrelated_before, named_before) = (steps(&w, unrelated), steps(&w, named));
     assert!(unrelated_before > 0);
     for index in 0..500 {
-        w.fx.saved_result(
+        w.fx.keep_result(
             &format!("0199-other-{index:03}"),
             "messages",
             &saved_result.to_string(),
-        )
-        .unwrap();
+        );
     }
     assert_eq!(steps(&w, unrelated), unrelated_before);
     // A query naming one saved result reads that one alone.
@@ -703,7 +697,7 @@ fn unrelated_query_steps_flat_with_500_kept() {
 
 #[test]
 fn kept_results_read_back_as_they_were_kept() {
-    let mut w = morrow();
+    let w = morrow();
     let saved_result_of = |w: &TestArchive, text: &str| {
         let pool = w.fx.reads().unwrap();
         let r = pool.reader().unwrap();
@@ -718,12 +712,11 @@ fn kept_results_read_back_as_they_were_kept() {
         saved_result["match_columns"].is_array(),
         "match rows kept too"
     );
-    w.fx.saved_result(
+    w.fx.keep_result(
         "0199-kept",
         "sessions where exists tool_calls(action:shell AND outcome:error)",
         &saved_result.to_string(),
-    )
-    .unwrap();
+    );
     let v = q(&w, "result:0199-kept");
     assert_eq!(v["unit"], "sessions");
     assert_eq!(ids(&v), ["#2"]);
@@ -1229,46 +1222,28 @@ fn attachment_windows_apply_per_parent_across_the_page() {
 /// A session that claims a Bead, fails then passes its tests, commits and
 /// closes the Bead; derived into its task and commit links.
 fn worked() -> TestArchive {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fx = Fixture::new(&dir.path().join("archive")).unwrap();
-    let s = fx
-        .session(SessionFacts {
-            id: "claude-code:w1",
-            last: at(2, 13),
-            ..SessionFacts::default()
-        })
-        .unwrap();
-    let m = fx
-        .message(
-            s,
-            msg("claude-code:w1a", "assistant", "model", "", at(2, 12)),
-        )
-        .unwrap();
-    let calls: [(&str, &str, &str, i64); 5] = [
-        ("bd update demo-7 --claim", "ok", "", 0),
-        ("cargo test -p store", "error", "FAILED", 1),
-        ("cargo test -p store", "ok", "ok", 2),
-        ("git commit -m fix", "ok", "[main 0123abcd] fix", 3),
-        ("bd close demo-7", "ok", "", 4),
+    let mut fx = WriterArchive::new();
+    let s = "claude-code:w1";
+    let calls: [(&str, Option<i64>, &str, i64); 5] = [
+        ("bd update demo-7 --claim", None, "", 0),
+        ("cargo test -p store", Some(1), "FAILED", 1),
+        ("cargo test -p store", None, "ok", 2),
+        ("git commit -m fix", None, "[main 0123abcd] fix", 3),
+        ("bd close demo-7", None, "", 4),
     ];
-    for (command, outcome, output, minute) in calls {
-        fx.tool_call(
+    let mut messages = vec![];
+    for (n, (command, exit, output, minute)) in calls.into_iter().enumerate() {
+        messages.extend(call_turn(
             s,
-            m,
-            CallFacts {
-                tool: "Bash",
-                action: "shell",
-                command: Some(command),
-                outcome,
-                at: at(2, 12).map(|t| t + minute * 60_000),
-                output: Some(output),
-                ..CallFacts::default()
-            },
-        )
-        .unwrap();
+            &format!("claude-code:w1a{n}"),
+            at(2, 12).map(|t| t + minute * 60_000),
+            ("Bash", Some(command), None),
+            exit,
+            output,
+        ));
     }
-    fx.derive().unwrap();
-    TestArchive { _dir: dir, fx }
+    fx.write_session(session(s), messages);
+    TestArchive { fx }
 }
 
 #[test]
@@ -1296,8 +1271,7 @@ mod upstream;
 
 #[test]
 fn empty_catalogs_remain_valid_and_unknown_result_names_are_not_found() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+    let fixture = WriterArchive::new();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let saved = reader.selection_definitions("query:none", &[]).unwrap();
@@ -1316,17 +1290,14 @@ fn empty_catalogs_remain_valid_and_unknown_result_names_are_not_found() {
 
 #[test]
 fn kept_results_without_match_rows_do_not_need_match_columns() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+    let fixture = WriterArchive::new();
     let body = {
         let pool = fixture.reads().unwrap();
         let reader = pool.reader().unwrap();
         save_rows(&reader, ask("sessions")).unwrap()
     };
     assert!(body.get("match_columns").is_none());
-    fixture
-        .saved_result("empty", "sessions", &body.to_string())
-        .unwrap();
+    fixture.keep_result("empty", "sessions", &body.to_string());
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let saved_result = reader
@@ -1408,8 +1379,8 @@ mod metadata;
 
 #[test]
 fn a_query_document_carries_its_kind_in_its_fields() {
-    let mut w = morrow();
-    w.fx.derive().unwrap();
+    let w = morrow();
+    w.fx.writer.derive().unwrap();
     let empty = document(&w, "id:absent");
     let typed: crate::protocol::query::Answer = serde_json::from_value(empty).unwrap();
     assert_eq!(typed.rows().unwrap().len(), 0);
@@ -1464,14 +1435,17 @@ fn keep_holds_bound_declarations_of_same_name_text_casts() {
 #[test]
 fn optional_count_timeout_preserves_a_completed_query_answer() {
     use polylogue_store::{cancellation::Cancellation, read::limit::ReadLimit};
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    fixture
-        .session(SessionFacts {
-            id: "claude-code:only",
-            ..Default::default()
-        })
-        .unwrap();
+    let mut fixture = WriterArchive::new();
+    fixture.write_session(
+        session("claude-code:only"),
+        vec![msg(
+            "claude-code:only",
+            "claude-code:only-m",
+            Role::User,
+            "a prompt",
+            Some(1_000),
+        )],
+    );
     let pool = fixture.reads().unwrap();
     let limit = ReadLimit::new(std::time::Duration::from_secs(1), Cancellation::default());
     let response = crate::daemon::handler::within_limit(
@@ -1515,59 +1489,68 @@ fn optional_count_timeout_preserves_a_completed_query_answer() {
 /// Related sessions have different directories and dates. Logical listings must
 /// find the work where it occurred, not just where the root began.
 fn logical_work() -> TestArchive {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fx = Fixture::new(&dir.path().join("archive")).unwrap();
-    for (id, kind, cwd, day) in [
-        ("codex:work-root", "main", "/w/a", 1),
-        ("codex:work-child", "subagent", "/w/b", 2),
-        ("codex:work-continuation", "main", "/w/c", 3),
-        ("codex:work-resume", "main", "/w/d", 4),
-        ("codex:work-fork", "subagent", "/w/e", 5),
-        ("codex:work-reference", "main", "/w/f", 6),
-    ] {
-        let pk = fx
-            .session(SessionFacts {
-                id,
-                kind,
-                cwd: Some(cwd),
-                started: at(day, 9),
-                last: at(day, 10),
-                ..Default::default()
-            })
-            .unwrap();
-        fx.message(
-            pk,
-            MessageFacts {
-                cost_nusd: Some(100),
-                ..msg(
-                    &scoped(id, &format!("response-{day}")),
-                    "assistant",
-                    "model",
-                    if day == 5 {
-                        "forkneedle completed"
-                    } else {
-                        "work completed"
-                    },
-                    at(day, 10),
-                )
-            },
-        )
-        .unwrap();
-    }
-    for (parent, child, kind) in [
-        ("codex:work-root", "codex:work-child", "spawn"),
+    let mut fx = WriterArchive::new();
+    let links = [
+        ("codex:work-root", "codex:work-child", LinkKind::Spawn),
         (
             "codex:work-child",
             "codex:work-continuation",
-            "continuation",
+            LinkKind::Continuation,
         ),
-        ("codex:work-continuation", "codex:work-resume", "resume"),
-        ("codex:work-resume", "codex:work-fork", "fork"),
-        ("codex:work-root", "codex:work-reference", "reference"),
+        (
+            "codex:work-continuation",
+            "codex:work-resume",
+            LinkKind::Resume,
+        ),
+        ("codex:work-resume", "codex:work-fork", LinkKind::Fork),
+        (
+            "codex:work-root",
+            "codex:work-reference",
+            LinkKind::Reference,
+        ),
+    ];
+    for (id, kind, cwd, day) in [
+        ("codex:work-root", SessionKind::Main, "/w/a", 1),
+        ("codex:work-child", SessionKind::Subagent, "/w/b", 2),
+        ("codex:work-continuation", SessionKind::Main, "/w/c", 3),
+        ("codex:work-resume", SessionKind::Main, "/w/d", 4),
+        ("codex:work-fork", SessionKind::Subagent, "/w/e", 5),
+        ("codex:work-reference", SessionKind::Main, "/w/f", 6),
     ] {
-        fx.link(parent, child, kind, None).unwrap();
+        // Each child's write states its link to its parent.
+        fx.links
+            .extend(links.iter().filter(|(_, child, _)| *child == id).map(
+                |(parent, child, kind)| {
+                    let mut link = link(*kind, parent, child);
+                    // A reference states why: here a mention.
+                    if *kind == LinkKind::Reference {
+                        link.reason = Some(polylogue_model::ReferenceReason::Mention);
+                    }
+                    link
+                },
+            ));
+        // A known cost: one input token of a priced model.
+        let response = priced(
+            msg(
+                id,
+                &scoped(id, &format!("response-{day}")),
+                Role::Assistant,
+                if day == 5 {
+                    "forkneedle completed"
+                } else {
+                    "work completed"
+                },
+                at(day, 10),
+            ),
+            HAIKU,
+            250,
+        );
+        fx.write_session(
+            session_with(id, kind, Some(cwd), None, at(day, 9)),
+            vec![response],
+        );
     }
-    TestArchive { _dir: dir, fx }
+    TestArchive { fx }
 }
 
 #[test]
@@ -1583,10 +1566,10 @@ fn subagent_in_other_directory_folds_into_its_session() {
 
 #[test]
 fn continuation_folds_into_its_root() {
-    let mut w = logical_work();
+    let w = logical_work();
     for derived in [false, true] {
         if derived {
-            w.fx.derive().unwrap();
+            w.fx.writer.derive().unwrap();
         }
         for cwd in ["/w/c", "/w/d", "/w/e"] {
             assert_eq!(
@@ -1665,18 +1648,33 @@ fn matching_fork_work_keeps_its_root_rank_and_source_snippet() {
     );
 }
 
+/// A later record of the session `child`, restating its facts, that also
+/// states `link`: an append to the child's input with no new message.
+fn restate_with_link(w: &mut TestArchive, child: Session, link: polylogue_model::Link) {
+    w.fx.links.push(link);
+    w.fx.write_session(child, vec![]);
+}
+
 #[test]
 fn unresolved_ancestry_stays_separate_and_does_not_use_a_stale_root() {
     let mut w = logical_work();
-    w.fx.derive().unwrap();
+    w.fx.writer.derive().unwrap();
     // A second recorded parent makes the old, previously derived root invalid.
-    w.fx.link(
-        "codex:work-reference",
-        "codex:work-continuation",
-        "spawn",
-        None,
-    )
-    .unwrap();
+    restate_with_link(
+        &mut w,
+        session_with(
+            "codex:work-continuation",
+            SessionKind::Main,
+            Some("/w/c"),
+            None,
+            at(3, 9),
+        ),
+        link(
+            LinkKind::Spawn,
+            "codex:work-reference",
+            "codex:work-continuation",
+        ),
+    );
     assert_eq!(
         ids(&q(&w, "sessions where cwd:/w/c")),
         ["codex:work-continuation"]
@@ -1686,8 +1684,17 @@ fn unresolved_ancestry_stays_separate_and_does_not_use_a_stale_root() {
         ["codex:work-resume"]
     );
     // A cycle likewise never chooses an arbitrary logical root.
-    w.fx.link("codex:work-child", "codex:work-root", "resume", None)
-        .unwrap();
+    restate_with_link(
+        &mut w,
+        session_with(
+            "codex:work-root",
+            SessionKind::Main,
+            Some("/w/a"),
+            None,
+            at(1, 9),
+        ),
+        link(LinkKind::Resume, "codex:work-child", "codex:work-root"),
+    );
     assert_eq!(ids(&q(&w, "sessions where cwd:/w/b")), ["codex:work-child"]);
 }
 
@@ -1733,14 +1740,13 @@ fn saved_sessions_fold_their_own_matches() {
 
 #[test]
 fn hidden_logical_root_hides_listing_but_not_measurement() {
-    let mut w = logical_work();
+    let w = logical_work();
     w.fx.note(
         "hidden",
         None,
         Some("hidden work"),
         "session:codex:work-root",
-    )
-    .unwrap();
+    );
     let bare = ids(&q(&w, "sessions"));
     let matched = ids(&q(&w, "sessions where (kind:main OR kind:subagent)"));
     assert_eq!(bare, ["codex:work-reference"]);

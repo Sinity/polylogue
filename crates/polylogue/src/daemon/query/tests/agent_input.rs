@@ -63,8 +63,7 @@ fn a_reference_two_sessions_share_is_refused_listing_both() {
         None,
         Some("the one meant"),
         "session:claude-code:7f3a2c10-0002-4000-8000-000000000002",
-    )
-    .unwrap();
+    );
     for text in [
         "7f3a2c10-000",
         "claude-code:7f3a2c10-000",
@@ -103,16 +102,11 @@ fn a_reference_two_sessions_share_is_refused_listing_both() {
             );
         }
     }
-    let s =
-        w.fx.session(SessionFacts {
-            id: "claude-code:7f3a2c10-0002-4000-8000-000000000002-copy",
-            started: at(9, 9),
-            last: at(9, 10),
-            ..SessionFacts::default()
-        })
-        .unwrap();
-    w.fx.message(s, msg("copy1", "user", "human", "copy", at(9, 9)))
-        .unwrap();
+    let copy = "claude-code:7f3a2c10-0002-4000-8000-000000000002-copy";
+    w.fx.write_session(
+        session_with(copy, SessionKind::Main, None, None, at(9, 9)),
+        vec![msg(copy, "claude-code:copy1", Role::User, "copy", at(9, 9))],
+    );
     for text in [
         "claude-code:7f3a2c10-0002-4000-8000-000000000002",
         "7f3a2c10-0002-4000-8000-000000000002",

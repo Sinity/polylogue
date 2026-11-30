@@ -204,8 +204,7 @@ fn saved_revision_history_diagnoses_missing_parents_and_cycles() {
 
 #[test]
 fn saved_query_record_keeps_history_kept_watch_and_dependent_identities() {
-    let directory = tempfile::tempdir().unwrap();
-    let fixture = crate::fixture::Fixture::new(directory.path()).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let conn = crate::authored_records::test_db::writer(&fixture.archive.paths);
     let first_plan =
         polylogue_query::plan::prepare("sessions", &polylogue_query::Bindings::default(), |_| {
@@ -463,8 +462,7 @@ fn numeric_saved_revisions_ignore_withdrawn_siblings_but_keep_active_redo_forks(
 
 #[test]
 fn saved_query_target_uses_current_names_and_refuses_conflicting_heads() {
-    let directory = tempfile::tempdir().unwrap();
-    let fixture = crate::fixture::Fixture::new(directory.path()).unwrap();
+    let fixture = crate::fixture::writer::WriterArchive::new();
     let conn = crate::authored_records::test_db::writer(&fixture.archive.paths);
     let first = fact("first", "original", 1, None);
     super::super::apply(&conn, &[first], 1).unwrap();

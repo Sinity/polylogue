@@ -1,46 +1,112 @@
-use super::*;
+use crate::Change;
+use crate::fixture::writer::{SourceStep, WriterArchive, seen};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-fn history(count: i64) -> (tempfile::TempDir, Fixture) {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let archive =
-        crate::archive::open_archive_writer(&fixture.archive, crate::source::ArchiveSchema::Inputs)
-            .unwrap();
-    let tx = archive.unchecked_transaction().unwrap();
-    for input in ["source", "imported", "gone", "other"] {
-        tx.execute("INSERT INTO input VALUES(?1,'codex')", [input])
-            .unwrap();
+/// A step of `input` (a Codex rollout) seen by `machine` at `path` at
+/// `seen_at`, its file of size `length` (a different file per `inode`);
+/// a disappearance records the file gone instead. The new bytes come
+/// from `bytes`.
+fn seen_step<'a>(
+    bytes: &'a [u8],
+    input: &'a str,
+    length: u64,
+    change: Change,
+    at: Option<(&str, &str, i64, u64)>,
+) -> SourceStep<'a> {
+    let observation = at.map(|(machine, path, seen_at, inode)| {
+        let mut observation = seen(machine, path, seen_at);
+        observation.facts = (change != Change::Disappeared).then_some(crate::FileFacts {
+            device: 1,
+            inode,
+            size: length,
+            mtime_ns: length.into(),
+            ctime_ns: length.into(),
+        });
+        observation
+    });
+    let new = match change {
+        Change::Appended { from } => length - from,
+        Change::Disappeared => 0,
+        _ => length,
+    };
+    SourceStep {
+        input,
+        format: "codex",
+        change,
+        observation,
+        bytes: &bytes[..usize::try_from(new).unwrap()],
+        length,
     }
+}
+
+/// `source` grown `count` times, each step seen as another file at
+/// `/source` and observed later steps at earlier times; an import of the
+/// same path; `gone` seen gone; `other` seen on another machine.
+/// The archive and the imported input's name.
+fn history(count: u64) -> (WriterArchive, String) {
+    let fixture = WriterArchive::new();
+    let bytes = vec![b'r'; 9000];
+    let mut steps = Vec::new();
     for number in 1..=count {
-        let produced = if number == 1 { "first" } else { "appended" };
-        tx.execute(
-            "INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES('source',?1,?2,1,?1,?1)",
-            params![number, produced],
-        )
-        .unwrap();
-        tx.execute("INSERT INTO observation(id,input,machine,path_bytes,kind,revision,length,file_device,file_inode,file_length,file_mtime_ns,file_ctime_ns,polylogue_version,seen_at,commit_number) VALUES(?1,'source','synthetic', CAST('/source' AS BLOB),?4,?2,?2,1,1,?2,?2,?2,'test',?3,?2)", params![format!("{number:016x}-observation"),number,count-number,produced]).unwrap();
+        let change = if number == 1 {
+            Change::First
+        } else {
+            Change::Appended { from: number - 1 }
+        };
+        let seen_at = (count - number) as i64;
+        steps.push(seen_step(
+            &bytes,
+            "source",
+            number,
+            change,
+            Some(("synthetic", "/source", seen_at, number)),
+        ));
     }
-    for (input, produced, length) in [
-        ("imported", "imported", 9000),
-        ("gone", "first", 10),
-        ("other", "first", 7000),
-    ] {
-        tx.execute(
-            "INSERT INTO revision(input,number,kind,chain,length,commit_number) VALUES(?1,1,?2,1,?3,1)",
-            params![input, produced, length],
-        )
-        .unwrap();
+    // An import is named by its bytes.
+    let import = polylogue_model::BlobHash::of(&bytes).to_string();
+    let mut imported = seen_step(
+        &bytes,
+        &import,
+        9000,
+        Change::First,
+        Some(("synthetic", "/source", 1, 0)),
+    );
+    if let Some(observation) = &mut imported.observation {
+        observation.import = Some(crate::ImportMember {
+            version: 1,
+            import_id: "import-source".into(),
+            member: "source".into(),
+            format: None,
+            authorship: None,
+        });
     }
-    tx.execute_batch("INSERT INTO observation(id,input,machine,path_bytes,kind,polylogue_version,seen_at,commit_number) VALUES ('ffffffffffffff01-import','imported','synthetic', CAST('/source' AS BLOB),'imported','test',1,1), ('ffffffffffffff02-gone','gone','synthetic', CAST('/gone' AS BLOB),'deleted','test',3,1), ('ffffffffffffff03-other','other','elsewhere', CAST('/source' AS BLOB),'first','test',4,1)").unwrap();
-    tx.commit().unwrap();
-    (dir, fixture)
+    steps.push(imported);
+    steps.push(seen_step(&bytes, "gone", 10, Change::First, None));
+    steps.push(seen_step(
+        &bytes,
+        "gone",
+        10,
+        Change::Disappeared,
+        Some(("synthetic", "/gone", 3, 0)),
+    ));
+    steps.push(seen_step(
+        &bytes,
+        "other",
+        7000,
+        Change::First,
+        Some(("elsewhere", "/source", 4, 0)),
+    ));
+    // One commit per step, as each was seen apart.
+    for step in steps {
+        fixture.store_step(step);
+    }
+    (fixture, import)
 }
 
 #[test]
 fn current_source_positions_use_commit_order_and_exclude_imports() {
-    let (_dir, fixture) = history(80);
+    let (fixture, import) = history(80);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let known = reader.known_watched_inputs("synthetic").unwrap();
@@ -69,7 +135,7 @@ fn current_source_positions_use_commit_order_and_exclude_imports() {
             .find(|input| input.path == "/source")
             .unwrap()
             .input_id,
-        "imported"
+        import
     );
     assert_eq!(
         reader.known_watched_inputs("elsewhere").unwrap()[0].input_id,
@@ -77,8 +143,8 @@ fn current_source_positions_use_commit_order_and_exclude_imports() {
     );
 }
 
-fn read_work(count: i64) -> usize {
-    let (_dir, fixture) = history(count);
+fn read_work(count: u64) -> usize {
+    let (fixture, _) = history(count);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let conn = reader.conn().unwrap();

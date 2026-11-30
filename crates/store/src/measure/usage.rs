@@ -219,15 +219,12 @@ pub fn usage(reader: &Reader<'_>, selection: &Selection) -> Result<UsageMeasure>
             api_cost: x.api,
         });
     }
-    let catalog = polylogue_model::Catalog::builtin();
+    let catalog = polylogue_model::Catalog::active();
     let unpriced_models = by_model
         .iter()
         .filter_map(|m| {
             let name = m.model.as_deref()?;
-            catalog
-                .price(name)
-                .is_none()
-                .then(|| (name.to_owned(), m.messages))
+            (!catalog.knows(name)).then(|| (name.to_owned(), m.messages))
         })
         .collect();
     let recorded_usage = recorded(reader, selection)?;
@@ -439,8 +436,11 @@ pub(super) fn recorded_with(
             add(&mut out.known_usage.cache_write, value.usage.cache_write)?;
             add(&mut out.known_usage.output, value.usage.output)?;
             add(&mut out.known_usage.reasoning, value.usage.reasoning)?;
-            let cost =
-                polylogue_model::Catalog::builtin().cost_nusd(value.model.as_deref(), &value.usage);
+            let cost = polylogue_model::Catalog::active().cost_nusd(
+                value.model.as_deref(),
+                at,
+                &value.usage,
+            );
             if let Some(cost) = cost {
                 let sum = out.known_api_cost.map_or(0, Amount::nusd);
                 out.known_api_cost = Some(Amount(sum.checked_add(cost).ok_or_else(|| {

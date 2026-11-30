@@ -1,7 +1,8 @@
 use super::*;
+use crate::fixture::writer::{event, link, shell_block};
 use crate::query::ast::Unit;
 use polylogue_model::{
-    Json, Reference,
+    ErrorReason, Json, LinkKind, MessageId, Reference, Usage,
     annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink},
     user::UserWrite,
 };
@@ -12,7 +13,7 @@ fn all_columns_options() -> crate::query::Options {
     opts
 }
 
-fn rows(f: &Fixture, text: &str, fields: &[&str]) -> Vec<Value> {
+fn rows(f: &WriterArchive, text: &str, fields: &[&str]) -> Vec<Value> {
     let mut opts = all_columns_options();
     opts.fields = fields.iter().map(|s| (*s).into()).collect();
     opts.page_size = Some(100);
@@ -44,35 +45,123 @@ fn statement(kind: AnnotationKind, value: &str, links: &[(LinkRole, String)]) ->
             .collect(),
     }
 }
-fn session(f: &mut Fixture, id: &str) -> i64 {
-    f.session(SessionFacts {
+fn session_of(id: &str) -> Session {
+    Session::new(SessionId::parse(id).unwrap(), SessionKind::Main)
+}
+
+/// A message `id` of `session` (full IDs) holding `text`.
+fn said(session: &str, id: &str, role: Role, at: i64, text: &str) -> Message {
+    message_in(
+        session,
         id,
-        kind: "main",
-        ..Default::default()
-    })
-    .unwrap()
+        role,
+        at,
+        vec![Block::Text { text: text.into() }],
+    )
+}
+
+/// The session `id` (a full ID), holding one model message.
+fn session(f: &mut WriterArchive, id: &str) {
+    f.write_session(
+        session_of(id),
+        vec![said(
+            id,
+            &format!("{id}-said"),
+            Role::Assistant,
+            1_000,
+            "work",
+        )],
+    );
+}
+
+/// A model in the built-in price catalog at 250 nano-USD an input token.
+const PRICED: &str = "claude-3-haiku-20240307";
+
+/// A response `id` of `session` at `at` ms whose API-equivalent cost is
+/// `nusd`, a multiple of 250: input tokens of [`PRICED`] and no output.
+fn priced(session: &str, id: &str, at: i64, nusd: i64) -> Message {
+    let mut m = said(session, id, Role::Assistant, at, "priced");
+    m.model = Some(PRICED.into());
+    m.usage = Usage {
+        input: Some(u64::try_from(nusd / 250).unwrap()),
+        output: Some(0),
+        ..Usage::default()
+    };
+    m
+}
+
+/// Shell call `n` of `session` running `command` at `at` ms and its
+/// result: passed, or failed with exit code 1.
+fn run(session: &str, n: u32, at: i64, command: &str, ok: bool) -> Vec<Message> {
+    let call = format!("call-{n}");
+    let (outcome, output) = if ok {
+        (ToolOutcome::Ok, "passed")
+    } else {
+        (
+            ToolOutcome::Error {
+                reason: Some(ErrorReason::ExitCode(1)),
+            },
+            "failure",
+        )
+    };
+    let mut result = message_in(
+        session,
+        &format!("{session}-result-{n}"),
+        Role::User,
+        at,
+        vec![result_block(&call, outcome, output)],
+    );
+    result.prompt_kind = Some(polylogue_model::PromptKind::Harness);
+    vec![
+        message_in(
+            session,
+            &format!("{session}-call-{n}"),
+            Role::Assistant,
+            at,
+            vec![shell_block(&call, command)],
+        ),
+        result,
+    ]
+}
+
+/// A hook event of `session` (a full ID) of `kind` at `at` ms with `data`.
+fn hook(session: &str, kind: &str, at: i64, data: Value) -> polylogue_model::Event {
+    let mut line = event(
+        session,
+        &format!("{}{kind}", polylogue_model::live::HOOK_PREFIX),
+        at,
+        None,
+    );
+    line.data = data;
+    line
 }
 
 #[test]
 fn request_field_matches_every_row_of_one_write() {
-    let d = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(d.path()).unwrap();
+    let mut f = WriterArchive::new();
     session(&mut f, "test:work");
-    let request = f
-        .user(UserWrite::Assert {
-            annotations: vec![
-                statement(
-                    AnnotationKind::Note,
-                    "first",
-                    &[(LinkRole::About, "session:test:work".into())],
-                ),
-                statement(
-                    AnnotationKind::Note,
-                    "second",
-                    &[(LinkRole::About, "session:test:work".into())],
-                ),
-            ],
-        })
+    // The writer's outcome names the request's first write
+    // (`<request>.1`); the request is the one this test sends.
+    let request = "two-notes";
+    f.writer
+        .archive()
+        .user(crate::fixture::authored::operator_request(
+            request.into(),
+            UserWrite::Assert {
+                annotations: vec![
+                    statement(
+                        AnnotationKind::Note,
+                        "first",
+                        &[(LinkRole::About, "session:test:work".into())],
+                    ),
+                    statement(
+                        AnnotationKind::Note,
+                        "second",
+                        &[(LinkRole::About, "session:test:work".into())],
+                    ),
+                ],
+            },
+        ))
         .unwrap();
     let got = rows(
         &f,
@@ -97,12 +186,9 @@ fn request_field_matches_every_row_of_one_write() {
 
 #[test]
 fn links_to_matches_supports_links_and_ignores_about_links() {
-    let d = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(d.path()).unwrap();
+    let mut f = WriterArchive::new();
     session(&mut f, "test:work");
-    let target = f
-        .note("note", None, Some("original"), "session:test:work")
-        .unwrap();
+    let target = f.note("note", None, Some("original"), "session:test:work");
     let linked = f
         .user(UserWrite::Assert {
             annotations: vec![statement(
@@ -131,9 +217,8 @@ fn links_to_matches_supports_links_and_ignores_about_links() {
 
 #[test]
 fn a_session_counts_open_items_and_corrections_about_anything_inside_it() {
-    let d = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(d.path()).unwrap();
-    let pk = session(&mut f, "test:work");
+    let mut f = WriterArchive::new();
+    session(&mut f, "test:work");
     session(&mut f, "test:other");
     // One reference of each kind that lies in the session, and one outside it.
     let inside = [
@@ -153,17 +238,16 @@ fn a_session_counts_open_items_and_corrections_about_anything_inside_it() {
         }
     }
     // The message arrives after the annotations that name it and its parts.
-    f.message(
-        pk,
-        MessageFacts {
-            id: "test:work-m",
-            role: "assistant",
-            written_by: "model",
-            text: Some("work"),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    f.write_session(
+        session_of("test:work"),
+        vec![said(
+            "test:work",
+            "test:work-m",
+            Role::Assistant,
+            2_000,
+            "work",
+        )],
+    );
     let found = rows(&f, "sessions", &["id", "open_items", "corrections"]);
     let counts: Vec<_> = found
         .iter()
@@ -182,8 +266,7 @@ fn a_session_counts_open_items_and_corrections_about_anything_inside_it() {
 
 #[test]
 fn answered_and_open_follow_links() {
-    let d = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(d.path()).unwrap();
+    let mut f = WriterArchive::new();
     session(&mut f, "test:work");
     let query_id = f
         .user(UserWrite::Assert {
@@ -266,12 +349,9 @@ fn answered_and_open_follow_links() {
 
 #[test]
 fn judged_unknown_includes_an_unjudged_revision() {
-    let d = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(d.path()).unwrap();
+    let mut f = WriterArchive::new();
     session(&mut f, "test:work");
-    let note = f
-        .note("note", None, Some("unreviewed"), "session:test:work")
-        .unwrap();
+    let note = f.note("note", None, Some("unreviewed"), "session:test:work");
     assert_eq!(
         rows(&f, "annotations where judged:unknown", &["id"])[0]["id"],
         note
@@ -280,54 +360,43 @@ fn judged_unknown_includes_an_unjudged_revision() {
 
 #[test]
 fn ends_open_each_fact() {
-    let d = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(d.path()).unwrap();
+    let mut f = WriterArchive::new();
     for id in ["prompt", "tool", "todo", "partial", "handoff", "done"] {
-        let pk = session(&mut f, &format!("test:{id}"));
-        let message = f
-            .message(
-                pk,
-                MessageFacts {
-                    id: &format!("test:{id}-m"),
-                    role: if id == "prompt" { "user" } else { "assistant" },
-                    written_by: if id == "prompt" { "human" } else { "model" },
-                    text: Some("recorded"),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+        let session = format!("test:{id}");
+        let mut m = said(
+            &session,
+            &format!("test:{id}-m"),
+            if id == "prompt" {
+                Role::User
+            } else {
+                Role::Assistant
+            },
+            1_000,
+            "recorded",
+        );
         match id {
-            "tool" => {
-                f.tool_call(
-                    pk,
-                    message,
-                    CallFacts {
-                        tool: "Bash",
-                        action: "shell",
-                        command: Some("cargo test"),
-                        outcome: "unknown",
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-            }
+            // A call with no result: its outcome is unknown.
+            "tool" => m.blocks.push(shell_block("call-1", "cargo test")),
+            // The harness's in-progress todo item, from the hooks of a
+            // finished TodoWrite call.
             "todo" => {
-                f.live_facts(
-                    pk,
-                    &polylogue_model::live::LiveFacts {
-                        todo: Some("next item".into()),
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
+                let call = serde_json::json!({
+                    "tool_name": "TodoWrite",
+                    "tool_input": {"todos": [{"content": "next item", "status": "in_progress"}]},
+                });
+                f.events
+                    .push(hook(&session, "pre_tool_use", 1_000, call.clone()));
+                f.events.push(hook(&session, "post_tool_use", 1_001, call));
             }
+            _ => {}
+        }
+        f.write_session(session_of(&session), vec![m]);
+        match id {
             "partial" => {
-                f.note("outcome", None, Some("partial"), "session:test:partial")
-                    .unwrap();
+                f.note("outcome", None, Some("partial"), "session:test:partial");
             }
             "handoff" => {
-                f.note("handoff", None, Some("continue"), "session:test:handoff")
-                    .unwrap();
+                f.note("handoff", None, Some("continue"), "session:test:handoff");
             }
             _ => {}
         }
@@ -351,100 +420,36 @@ fn ends_open_each_fact() {
 /// (docs/measures.md, tool outcomes); a later failure is not recovery.
 #[test]
 fn a_failure_is_recovered_only_by_a_later_success() {
-    let d = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(d.path()).unwrap();
-    let pk = f
-        .session(SessionFacts {
-            id: "test:work",
-            kind: "main",
-            last: Some(0),
-            ..Default::default()
-        })
-        .unwrap();
-    let m = f
-        .message(
-            pk,
-            MessageFacts {
-                id: "test:work-m",
-                role: "assistant",
-                written_by: "model",
-                text: Some("work"),
-                at: Some(0),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    for (command, outcome, at) in [
-        ("cargo test", "error", 1),
-        ("cargo test", "error", 2),
-        ("cargo build", "error", 3),
-        ("cargo build", "ok", 4),
-    ] {
-        f.tool_call(
-            pk,
-            m,
-            CallFacts {
-                tool: "Bash",
-                action: "shell",
-                command: Some(command),
-                outcome,
-                at: Some(at),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let mut f = WriterArchive::new();
+    let mut messages = vec![said("test:work", "test:work-m", Role::Assistant, 0, "work")];
+    for (n, (command, ok, at)) in [
+        ("cargo test", false, 1),
+        ("cargo test", false, 2),
+        ("cargo build", false, 3),
+        ("cargo build", true, 4),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        messages.extend(run("test:work", u32::try_from(n).unwrap(), at, command, ok));
     }
+    f.write_session(session_of("test:work"), messages);
     let got = rows(&f, "sessions where id:test:work", &["unrecovered_failures"]);
     assert_eq!(got[0]["unrecovered_failures"], 1);
 }
 
 #[test]
 fn triage_score_sums_named_facts() {
-    let d = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(d.path()).unwrap();
-    let pk = f
-        .session(SessionFacts {
-            id: "test:work",
-            kind: "main",
-            last: Some(0),
-            ..Default::default()
-        })
-        .unwrap();
-    let m = f
-        .message(
-            pk,
-            MessageFacts {
-                id: "test:work-m",
-                role: "assistant",
-                written_by: "model",
-                text: Some("work"),
-                at: Some(0),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    for i in 0..3 {
-        f.tool_call(
-            pk,
-            m,
-            CallFacts {
-                tool: "Bash",
-                action: "shell",
-                command: Some("cargo test"),
-                outcome: "error",
-                at: Some(i),
-                output: Some("failure"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let mut f = WriterArchive::new();
+    let mut messages = vec![said("test:work", "test:work-m", Role::Assistant, 0, "work")];
+    for n in 0..3 {
+        messages.extend(run("test:work", n, i64::from(n), "cargo test", false));
     }
+    f.write_session(session_of("test:work"), messages);
     for _ in 0..3 {
-        f.note("correction", None, Some("correction"), "session:test:work")
-            .unwrap();
+        f.note("correction", None, Some("correction"), "session:test:work");
     }
-    f.note("question", None, Some("open question"), "session:test:work")
-        .unwrap();
+    f.note("question", None, Some("open question"), "session:test:work");
     let got = rows(
         &f,
         "sessions where id:test:work",
@@ -463,18 +468,22 @@ fn triage_score_sums_named_facts() {
     assert_eq!(got[0]["corrections"], 3);
     assert_eq!(got[0]["open_items"], 1);
     assert_eq!(got[0]["triage_score"], 4);
-    f.note("tag", Some("triaged"), None, "session:test:work")
-        .unwrap();
+    f.note("tag", Some("triaged"), None, "session:test:work");
     assert_eq!(
         rows(&f, "sessions where id:test:work", &["triage_score"])[0]["triage_score"],
         0
     );
-    f.message_time(
-        m,
-        Some(polylogue_model::Timestamp::from_unix_ms(1000).unwrap()),
-        polylogue_model::TimeAccuracy::intrinsic(polylogue_model::Precision::Instant),
-    )
-    .unwrap();
+    // A later model message, after the triage tag's time.
+    f.write_session(
+        session_of("test:work"),
+        vec![said(
+            "test:work",
+            "test:work-later",
+            Role::Assistant,
+            1000,
+            "more work",
+        )],
+    );
     assert_eq!(
         rows(&f, "sessions where id:test:work", &["triage_score"])[0]["triage_score"],
         4,
@@ -484,28 +493,17 @@ fn triage_score_sums_named_facts() {
 
 #[test]
 fn month_day_matches_across_years() {
-    let d = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(d.path()).unwrap();
-    let pk = session(&mut f, "test:work");
+    let mut f = WriterArchive::new();
+    let mut messages = vec![];
     for (id, at) in [
         ("test:old", "2025-11-09T12:00:00Z"),
         ("test:new", "2026-11-09T12:00:00Z"),
         ("test:other", "2026-11-10T12:00:00Z"),
     ] {
         let at = at.parse::<jiff::Timestamp>().unwrap().as_millisecond();
-        f.message(
-            pk,
-            MessageFacts {
-                id,
-                at: Some(at),
-                role: "user",
-                written_by: "human",
-                text: Some("date"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        messages.push(said("test:work", id, Role::User, at, "date"));
     }
+    f.write_session(session_of("test:work"), messages);
     assert_eq!(
         rows(&f, "messages where month_day:11-09 | sort by id", &["id"])
             .iter()
@@ -517,44 +515,29 @@ fn month_day_matches_across_years() {
 
 #[test]
 fn cost_with_parents_includes_prefix() {
-    let d = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(d.path()).unwrap();
-    for (id, values) in [
-        ("a", vec![2_000_000_000, 3_000_000_000, 100_000_000_000]),
-        ("b", vec![5_000_000_000]),
-        ("c", vec![7_000_000_000]),
+    let mut f = WriterArchive::new();
+    for (id, values, parent) in [
+        (
+            "a",
+            vec![2_000_000_000, 3_000_000_000, 100_000_000_000],
+            None,
+        ),
+        ("b", vec![5_000_000_000], Some(("test:a", "test:a-1"))),
+        ("c", vec![7_000_000_000], Some(("test:b", "test:a-0"))),
     ] {
-        let pk = session(&mut f, &format!("test:{id}"));
-        for (i, cost) in values.into_iter().enumerate() {
-            f.message(
-                pk,
-                MessageFacts {
-                    id: &format!("test:{id}-{i}"),
-                    role: "assistant",
-                    written_by: "model",
-                    text: Some("priced"),
-                    cost_nusd: Some(cost),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+        let session = format!("test:{id}");
+        if let Some((from, branch)) = parent {
+            let mut fork = link(LinkKind::Fork, from, &session);
+            fork.branch_point = Some(MessageId::parse(branch).unwrap());
+            f.links.push(fork);
         }
+        let messages = values
+            .into_iter()
+            .enumerate()
+            .map(|(i, cost)| priced(&session, &format!("test:{id}-{i}"), 1_000, cost))
+            .collect();
+        f.write_session(session_of(&session), messages);
     }
-    f.link("test:a", "test:b", "fork", None).unwrap();
-    f.link("test:b", "test:c", "fork", None).unwrap();
-    let conn =
-        crate::archive::open_write(&f.archive.index_db(), crate::archive::cache::SETUP).unwrap();
-    conn.execute(
-        "UPDATE session_link SET branch_point='test:a-1' WHERE child_id='test:b'",
-        [],
-    )
-    .unwrap();
-    conn.execute(
-        "UPDATE session_link SET branch_point='test:a-0' WHERE child_id='test:c'",
-        [],
-    )
-    .unwrap();
-    drop(conn);
     assert_eq!(
         rows(&f, "sessions where id:test:b", &["cost_with_parents"])[0]["cost_with_parents"],
         10
@@ -730,8 +713,7 @@ fn alternate_true_admits_alternate_text() {
 
 #[test]
 fn queries_runs_results_units_list_rows() {
-    let d = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(d.path()).unwrap();
+    let mut f = WriterArchive::new();
     session(&mut f, "test:work");
     let plan = polylogue_query::plan::prepare(
         "sessions",
@@ -742,8 +724,8 @@ fn queries_runs_results_units_list_rows() {
         |_| Ok(()),
     )
     .unwrap();
-    f.saved_query("example", &plan).unwrap();
-    f.saved_result("018f0000-0000-7000-8000-000000000001","sessions",r#"{"unit":"sessions","columns":[{"name":"id","kind":"text"}],"rows":[{"id":"test:work"}]}"#).unwrap();
+    f.saved_query("example", &plan);
+    f.keep_result("018f0000-0000-7000-8000-000000000001","sessions",r#"{"unit":"sessions","columns":[{"name":"id","kind":"text"}],"rows":[{"id":"test:work"}]}"#);
     let named = rows(&f, "queries where name:*", &["name", "text", "query"]);
     assert_eq!(named.len(), 1);
     assert_eq!(named[0]["name"], "example");
@@ -764,32 +746,13 @@ fn queries_runs_results_units_list_rows() {
 
 #[test]
 fn last_is_a_search_word() {
-    let d = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(d.path()).unwrap();
-    let first = session(&mut f, "test:first");
-    let second = session(&mut f, "test:second");
-    f.message(
-        first,
-        MessageFacts {
-            id: "test:first-m",
-            role: "user",
-            written_by: "human",
-            text: Some("last word"),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    f.message(
-        second,
-        MessageFacts {
-            id: "test:second-m",
-            role: "user",
-            written_by: "human",
-            text: Some("different"),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut f = WriterArchive::new();
+    for (id, text) in [("test:first", "last word"), ("test:second", "different")] {
+        f.write_session(
+            session_of(id),
+            vec![said(id, &format!("{id}-m"), Role::User, 1_000, text)],
+        );
+    }
     assert_eq!(rows(&f, "last", &["id"])[0]["id"], "test:first");
 }
 
@@ -803,16 +766,14 @@ fn recorded_unit_objects_execute_with_original_hash_and_body() {
         fixture["source_revision"],
         "a548c4e667ac2dfe4bf601fedfc9b6fb6299e26d"
     );
-    let d = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(d.path()).unwrap();
+    let mut f = WriterArchive::new();
     session(&mut f, "test:parent");
     f.note(
         "note",
         None,
         Some("retained interpretation"),
         "session:test:parent",
-    )
-    .unwrap();
+    );
     for (n, record) in fixture["objects"].as_array().unwrap().iter().enumerate() {
         let original = record["original_json"].as_str().unwrap();
         let object: polylogue_model::query_objects::QueryObject =
@@ -820,7 +781,13 @@ fn recorded_unit_objects_execute_with_original_hash_and_body() {
         assert_eq!(object.id.to_string(), record["hash"].as_str().unwrap());
         let plan = polylogue_query::plan::rerun(&object).unwrap();
         assert_eq!(plan.query_object().unwrap(), object);
-        f.saved_query(&format!("recorded-{n}"), &plan).unwrap();
+        // The recorded object is kept as it arrived, before the saved name
+        // whose definition re-prepares its text names it.
+        f.writer
+            .archive()
+            .query_object(object.clone(), None)
+            .unwrap();
+        f.saved_query(&format!("recorded-{n}"), &plan);
         let pool = f.reads().unwrap();
         let reader = pool.reader().unwrap();
         let restored = reader
@@ -859,25 +826,34 @@ fn recorded_unit_objects_execute_with_original_hash_and_body() {
 
 #[test]
 fn here_matches_worktrees_and_repo_root() {
-    let d = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(d.path()).unwrap();
+    let mut f = WriterArchive::new();
     for (id, cwd, root) in [
         ("test:main", "/workspace/main/src", None),
         ("test:worktree", "/workspace/branch/src", None),
         ("test:clone", "/elsewhere/clone", Some("shared-root")),
         ("test:other", "/workspace/mainly", None),
     ] {
-        let pk = f
-            .session(SessionFacts {
-                id,
-                kind: "main",
-                cwd: Some(cwd),
-                ..Default::default()
-            })
-            .unwrap();
+        // A repository's root commit comes from a lookup of the directory
+        // the session worked in.
         if let Some(root) = root {
-            f.live(pk, "session_start", 1, None, Some(root)).unwrap();
+            f.repo_lookups.push(polylogue_model::RepoLookup {
+                path: cwd.into(),
+                remote: None,
+                root_commits: vec![root.into()],
+            });
         }
+        let mut session = session_of(id);
+        session.offer_cwd(cwd);
+        f.write_session(
+            session,
+            vec![said(
+                id,
+                &format!("{id}-said"),
+                Role::Assistant,
+                1_000,
+                "work",
+            )],
+        );
     }
     let mut opts = all_columns_options();
     opts.page_size = Some(20);
@@ -928,8 +904,7 @@ fn here_without_cwd_refused() {
 
 #[test]
 fn goal_stays_open_until_a_current_reply_is_accepted() {
-    let d = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(d.path()).unwrap();
+    let mut f = WriterArchive::new();
     session(&mut f, "test:work");
     let goal = f
         .user(UserWrite::Assert {
@@ -974,8 +949,7 @@ fn goal_stays_open_until_a_current_reply_is_accepted() {
 
 #[test]
 fn outlier_uses_only_the_repositorys_preceding_thirty_days() {
-    let d = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(d.path()).unwrap();
+    let mut f = WriterArchive::new();
     let now = "2026-10-29T12:00:00Z"
         .parse::<jiff::Timestamp>()
         .unwrap()
@@ -993,28 +967,12 @@ fn outlier_uses_only_the_repositorys_preceding_thirty_days() {
         ("modest", "morrow", now + 1000, 10_000_000_000),
     ] {
         let name = format!("test:{id}");
-        let pk = f
-            .session(SessionFacts {
-                id: &name,
-                kind: "main",
-                repo: Some(repo),
-                last: Some(at),
-                ..Default::default()
-            })
-            .unwrap();
-        f.message(
-            pk,
-            MessageFacts {
-                id: &format!("test:{id}-m"),
-                role: "assistant",
-                written_by: "model",
-                at: Some(at),
-                text: Some("priced"),
-                cost_nusd: Some(cost),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let mut session = session_of(&name);
+        session.repo = Some(repo.into());
+        f.write_session(
+            session,
+            vec![priced(&name, &format!("test:{id}-m"), at, cost)],
+        );
     }
     assert_eq!(
         rows(&f, "sessions where id:test:current", &["outlier"])[0]["outlier"],
@@ -1421,14 +1379,13 @@ fn original_kept_bodies_retain_their_recorded_units_and_reference_columns() {
         "../../../../../query/src/plan/tests/fixtures/recorded-unit-objects.json"
     ))
     .unwrap();
-    let d = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(d.path()).unwrap();
+    let fixture = WriterArchive::new();
     for record in original["saved_results"].as_array().unwrap() {
         let id = record["id"].as_str().unwrap();
         let query = record["query"].as_str().unwrap();
         let bytes = record["rows_json"].as_str().unwrap();
         let body: Value = serde_json::from_str(bytes).unwrap();
-        fixture.saved_result(id, query, bytes).unwrap();
+        fixture.keep_result(id, query, bytes);
         let pool = fixture.reads().unwrap();
         let reader = pool.reader().unwrap();
         use sha2::{Digest, Sha256};
@@ -1503,8 +1460,7 @@ fn original_kept_bodies_retain_their_recorded_units_and_reference_columns() {
 fn shipped_queries_find_their_expected_populations() {
     use polylogue_model::{query_objects::HereScope, saved_queries::SHIPPED_QUERIES};
     use std::collections::{BTreeMap, BTreeSet};
-    let d = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(d.path()).unwrap();
+    let mut fixture = WriterArchive::new();
     let mut opts = all_columns_options();
     opts.page_size = Some(100);
     opts.here = Some(HereScope {
@@ -1512,6 +1468,13 @@ fn shipped_queries_find_their_expected_populations() {
         repo_roots: vec!["demo-root".into()],
     });
     let now = opts.clock.now.as_millisecond();
+    // The repository at the live sessions' directory has the root commit
+    // the here scope names.
+    fixture.repo_lookups.push(polylogue_model::RepoLookup {
+        path: "/workspace/morrow".into(),
+        remote: None,
+        root_commits: vec!["demo-root".into()],
+    });
     for (id, cwd, live, waiting) in [
         ("test:running", "/workspace/morrow", true, None),
         (
@@ -1523,49 +1486,42 @@ fn shipped_queries_find_their_expected_populations() {
         ("test:unfinished", "/workspace/morrow/src", false, None),
         ("test:elsewhere", "/workspace/other", false, None),
     ] {
-        let pk = fixture
-            .session(SessionFacts {
-                id,
-                kind: "main",
-                cwd: Some(cwd),
-                started: Some(now - 1000),
-                last: Some(now),
-                ..Default::default()
-            })
-            .unwrap();
-        fixture
-            .message(
-                pk,
-                MessageFacts {
-                    id: &format!("{id}-message"),
-                    role: "user",
-                    written_by: "human",
-                    at: Some(now),
-                    text: Some("A synthetic open task"),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+        let mut session = session_of(id);
+        session.offer_cwd(cwd);
+        session.started = polylogue_model::Timestamp::from_unix_ms(now - 1000);
+        session.started_quality = polylogue_model::TimeQuality::Intrinsic;
+        session.started_precision = Some(polylogue_model::Precision::Instant);
         if live {
             fixture
-                .live(
-                    pk,
-                    "hook_user_prompt_submit",
+                .events
+                .push(hook(id, "user_prompt_submit", now, serde_json::json!({})));
+            // The permission request the session then waits on.
+            if waiting == Some("permission") {
+                fixture.events.push(hook(
+                    id,
+                    "permission_request",
                     now,
-                    waiting,
-                    Some("demo-root"),
-                )
-                .unwrap();
+                    serde_json::json!({"tool_name": "Bash"}),
+                ));
+            }
         }
+        fixture.write_session(
+            session,
+            vec![said(
+                id,
+                &format!("{id}-message"),
+                Role::User,
+                now,
+                "A synthetic open task",
+            )],
+        );
     }
-    fixture
-        .note(
-            "question",
-            None,
-            Some("What remains?"),
-            "session:test:unfinished",
-        )
-        .unwrap();
+    fixture.note(
+        "question",
+        None,
+        Some("What remains?"),
+        "session:test:unfinished",
+    );
     let saved = polylogue_query::plan::prepare(
         "sessions where id:test:unfinished",
         &polylogue_query::Bindings {
@@ -1575,7 +1531,7 @@ fn shipped_queries_find_their_expected_populations() {
         |_| Ok(()),
     )
     .unwrap();
-    fixture.saved_query("demo-saved", &saved).unwrap();
+    fixture.saved_query("demo-saved", &saved);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut counts = BTreeMap::new();
@@ -1645,10 +1601,9 @@ fn shipped_queries_find_their_expected_populations() {
 
 #[test]
 fn resolved_result_name_is_disclosed_with_its_immutable_id() {
-    let d = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(d.path()).unwrap();
+    let fixture = WriterArchive::new();
     let id = "018f0000-0000-7000-8000-000000000021";
-    fixture.saved_result(id,"sessions",r#"{"unit":"sessions","columns":[{"name":"id","kind":"text"}],"rows":[{"id":"test:fixed"}]}"#).unwrap();
+    fixture.keep_result(id,"sessions",r#"{"unit":"sessions","columns":[{"name":"id","kind":"text"}],"rows":[{"id":"test:fixed"}]}"#);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let opts = all_columns_options();
@@ -1679,22 +1634,15 @@ fn resolved_result_name_is_disclosed_with_its_immutable_id() {
 
 #[test]
 fn running_keeps_a_silent_session_whose_root_is_alive() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let pk = session(&mut f, "test:silent");
-    f.live_facts(
-        pk,
-        &polylogue_model::live::LiveFacts {
-            root: Some(polylogue_model::live::ProcessIdentity {
-                boot: "boot".into(),
-                pid: 1,
-                start: 1,
-            }),
-            last_at: Some(1_000),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut f = WriterArchive::new();
+    // One hook line naming the harness process, and nothing about the turn.
+    f.events.push(hook(
+        "test:silent",
+        "notification",
+        1_000,
+        serde_json::json!({"boot_id": "boot", "harness_pid": 1, "harness_start": 1}),
+    ));
+    session(&mut f, "test:silent");
     // A live root does not age out: three days of silence is still running.
     let now = 1_000 + 3 * 86_400_000;
     let running = f
@@ -1796,37 +1744,33 @@ fn since_seen_returns_a_session_whose_live_or_derived_counter_passed_the_mark() 
 /// fork spawned (docs/measures.md, session cost).
 #[test]
 fn tree_cost_follows_spawn_links_only() {
-    let d = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(d.path()).unwrap();
-    for (id, cost) in [
-        ("parent", 1_000_000_000),
-        ("spawned", 2_000_000_000),
-        ("grandchild", 4_000_000_000),
-        ("fork", 8_000_000_000),
-        ("fork-spawned", 16_000_000_000),
+    let mut f = WriterArchive::new();
+    for (id, cost, parent) in [
+        ("parent", 1_000_000_000, None),
+        ("spawned", 2_000_000_000, Some((LinkKind::Spawn, "parent"))),
+        (
+            "grandchild",
+            4_000_000_000,
+            Some((LinkKind::Spawn, "spawned")),
+        ),
+        ("fork", 8_000_000_000, Some((LinkKind::Fork, "parent"))),
+        (
+            "fork-spawned",
+            16_000_000_000,
+            Some((LinkKind::Spawn, "fork")),
+        ),
     ] {
-        let pk = session(&mut f, &format!("test:{id}"));
-        f.message(
-            pk,
-            MessageFacts {
-                id: &format!("test:{id}-0"),
-                role: "assistant",
-                written_by: "model",
-                text: Some("priced"),
-                cost_nusd: Some(cost),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let session = format!("test:{id}");
+        if let Some((kind, parent)) = parent {
+            f.links
+                .push(link(kind, &format!("test:{parent}"), &session));
+        }
+        f.write_session(
+            session_of(&session),
+            vec![priced(&session, &format!("test:{id}-0"), 1_000, cost)],
+        );
     }
-    f.link("test:parent", "test:spawned", "spawn", None)
-        .unwrap();
-    f.link("test:spawned", "test:grandchild", "spawn", None)
-        .unwrap();
-    f.link("test:parent", "test:fork", "fork", None).unwrap();
-    f.link("test:fork", "test:fork-spawned", "spawn", None)
-        .unwrap();
-    let costs = |fixture: &Fixture, id: &str| {
+    let costs = |fixture: &WriterArchive, id: &str| {
         let row = rows(
             fixture,
             &format!("sessions where id:test:{id}"),
@@ -1840,7 +1784,9 @@ fn tree_cost_follows_spawn_links_only() {
     assert_eq!(costs(&f, "parent"), (usd(7), usd(6)));
     assert_eq!(costs(&f, "fork"), (usd(24), usd(16)));
     assert_eq!(costs(&f, "grandchild"), (usd(4), usd(0)));
-    f.link("test:grandchild", "test:missing", "spawn", None)
-        .unwrap();
+    // A later step of the grandchild's input names a child the archive lacks.
+    f.links
+        .push(link(LinkKind::Spawn, "test:grandchild", "test:missing"));
+    f.write_session(session_of("test:grandchild"), vec![]);
     assert_eq!(costs(&f, "grandchild"), (usd(4), serde_json::Value::Null));
 }

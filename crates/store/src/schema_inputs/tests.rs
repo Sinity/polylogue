@@ -1,26 +1,64 @@
-use crate::fixture::Fixture;
-use crate::source::{ArchiveSchema, attach_writable};
+use crate::Change;
+use crate::fixture::writer::{SourceStep, WriterArchive, seen};
 
-/// A connection with the fixture's inputs.db attached writable, as the
-/// capture writer holds it.
-fn inputs_writable(fixture: &Fixture) -> rusqlite::Connection {
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    attach_writable(&conn, &fixture.archive.paths, ArchiveSchema::Inputs).unwrap();
-    conn
+/// `length` bytes of source text.
+fn bytes(length: usize) -> Vec<u8> {
+    vec![b'r'; length]
+}
+
+/// Stores one step of `input`'s bytes, unparsed.
+fn store(
+    fixture: &WriterArchive,
+    input: &str,
+    format: &str,
+    change: Change,
+    observation: Option<crate::Observation>,
+    bytes: &[u8],
+    length: u64,
+) {
+    fixture.store_step(SourceStep {
+        input,
+        format,
+        change,
+        observation,
+        bytes,
+        length,
+    });
 }
 
 #[test]
 fn exact_revisions_are_distinguishable_and_missing_selection_stays_empty() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let conn = inputs_writable(&fixture);
-    conn.execute_batch(
-        "INSERT INTO inputs.input VALUES ('input:with:colons','claude-code');
-        INSERT INTO inputs.revision(input,number,kind,chain,length,commit_number) VALUES ('input:with:colons',1,'first',1,10,1);
-        INSERT INTO inputs.revision(input,number,kind,chain,length,commit_number) VALUES ('input:with:colons',2,'appended',1,20,2);
-        INSERT INTO inputs.revision(input,number,kind,chain,length,commit_number) VALUES ('input:with:colons',3,'rewritten',3,5,3);",
-    )
-    .unwrap();
+    // First 10 bytes, 10 appended, then rewritten as 5 bytes: a new chain.
+    let fixture = WriterArchive::new();
+    let input = "input:with:colons";
+    let at = || Some(seen("m", "/p/colons", 1));
+    store(
+        &fixture,
+        input,
+        "claude-code",
+        Change::First,
+        at(),
+        &bytes(10),
+        10,
+    );
+    store(
+        &fixture,
+        input,
+        "claude-code",
+        Change::Appended { from: 10 },
+        None,
+        &bytes(10),
+        20,
+    );
+    store(
+        &fixture,
+        input,
+        "claude-code",
+        Change::Rewritten,
+        at(),
+        b"short",
+        5,
+    );
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let first = reader
@@ -44,13 +82,36 @@ fn exact_revisions_are_distinguishable_and_missing_selection_stays_empty() {
 
 #[test]
 fn schema_selection_pages_all_origins_and_preserves_missing_revisions_and_unknown_times() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let conn = inputs_writable(&fixture);
-    conn.execute_batch("INSERT INTO inputs.input VALUES('a','claude-code'),('b','codex'),('c','claude-code');
-      INSERT INTO inputs.revision(input,number,kind,chain,length,commit_number) VALUES('a',1,'first',1,10,1),('b',1,'first',1,20,2),('b',2,'appended',1,30,3),('c',1,'first',1,5,4);
-      INSERT INTO inputs.observation(id,input,machine,path_bytes,kind,revision,length,polylogue_version,seen_at,commit_number) VALUES
-      ('a-o','a','m', CAST('a.json' AS BLOB),'first',1,10,'test',100,1),('b-o','b','m', CAST('b.jsonl' AS BLOB),'appended',2,30,'test',200,3);").unwrap();
+    // `b`'s first bytes and `c` were stored with no observation.
+    let fixture = WriterArchive::new();
+    store(
+        &fixture,
+        "a",
+        "claude-code",
+        Change::First,
+        Some(seen("m", "a.json", 100)),
+        &bytes(10),
+        10,
+    );
+    store(&fixture, "b", "codex", Change::First, None, &bytes(20), 20);
+    store(
+        &fixture,
+        "b",
+        "codex",
+        Change::Appended { from: 20 },
+        Some(seen("m", "b.jsonl", 200)),
+        &bytes(10),
+        30,
+    );
+    store(
+        &fixture,
+        "c",
+        "claude-code",
+        Change::First,
+        None,
+        &bytes(5),
+        5,
+    );
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let first = reader
@@ -130,13 +191,30 @@ fn schema_selection_pages_all_origins_and_preserves_missing_revisions_and_unknow
 
 #[test]
 fn exact_revision_time_selection_reports_missing_separately_from_unobserved_time() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
-    let conn = inputs_writable(&fixture);
-    conn.execute_batch("INSERT INTO inputs.input VALUES('missing','fixture'),('recent','fixture'),('unknown','fixture');
-      INSERT INTO inputs.revision(input,number,kind,chain,length,commit_number) VALUES('missing',1,'first',1,1,1),('recent',2,'first',2,1,2),('unknown',2,'first',2,1,3);
-      INSERT INTO inputs.observation(id,input,machine,path_bytes,kind,revision,length,polylogue_version,seen_at,commit_number)
-      VALUES('o','recent','m', CAST('recent.json' AS BLOB),'first',2,1,'test',200,2);").unwrap();
+    // `recent` and `unknown` have a second revision, a rewrite; only
+    // `recent`'s was observed, at 200.
+    let fixture = WriterArchive::new();
+    for input in ["missing", "recent", "unknown"] {
+        store(&fixture, input, "fixture", Change::First, None, b"a", 1);
+    }
+    store(
+        &fixture,
+        "recent",
+        "fixture",
+        Change::Rewritten,
+        Some(seen("m", "recent.json", 200)),
+        b"b",
+        1,
+    );
+    store(
+        &fixture,
+        "unknown",
+        "fixture",
+        Change::Rewritten,
+        None,
+        b"b",
+        1,
+    );
     let pool = fixture.reads().unwrap();
     let page = pool
         .reader()

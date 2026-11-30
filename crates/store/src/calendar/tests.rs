@@ -54,35 +54,34 @@ fn logical_week_and_month_labels_use_the_same_shared_day() {
 
 #[test]
 fn calendar_sql_daily_series_and_pooled_reads_agree_at_fractional_dst_boundaries() {
-    use crate::fixture::{Fixture, MessageFacts, SessionFacts};
-    let temp = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(temp.path()).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "test:calendar",
-            ..Default::default()
-        })
-        .unwrap();
-    for (id, at) in [
+    use crate::fixture::writer::{WriterArchive, message_in};
+    let mut fixture = WriterArchive::new();
+    let messages = [
         ("before", "2026-03-07T14:00:01.000Z"),
         ("first", "2026-03-07T14:00:01.001Z"),
         ("last", "2026-03-08T13:00:01.000Z"),
         ("after", "2026-03-08T13:00:01.001Z"),
-    ] {
-        fixture
-            .message(
-                session,
-                MessageFacts {
-                    id,
-                    role: "user",
-                    written_by: "human",
-                    prompt_kind: Some("prose"),
-                    at: Some(at.parse::<Timestamp>().unwrap().as_millisecond()),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-    }
+    ]
+    .into_iter()
+    .map(|(id, at)| {
+        message_in(
+            "codex:calendar",
+            &format!("codex:calendar-{id}"),
+            polylogue_model::Role::User,
+            at.parse::<Timestamp>().unwrap().as_millisecond(),
+            vec![polylogue_model::Block::Text {
+                text: "a prompt".into(),
+            }],
+        )
+    })
+    .collect();
+    fixture.write_session(
+        polylogue_model::Session::new(
+            polylogue_model::SessionId::parse("codex:calendar").unwrap(),
+            polylogue_model::SessionKind::Main,
+        ),
+        messages,
+    );
     let clock = query_language::time::Clock::new(
         "2026-03-09T00:00:00Z".parse().unwrap(),
         day("America/Los_Angeles", "06:00:01.000000001"),

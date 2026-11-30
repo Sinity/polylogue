@@ -1,12 +1,28 @@
-use crate::fixture::{CallFacts, Fixture, MessageFacts, SessionFacts};
-use polylogue_model::{Reference, user::UserWrite};
+use crate::fixture::writer::{WriterArchive, link, message_in, result_block, shell_block};
+use polylogue_model::{
+    Block, ErrorReason, LinkKind, Reference, Role, Session, SessionId, SessionKind, Title,
+    TitleSource, ToolOutcome, Usage, user::UserWrite,
+};
+
+fn session(id: &str) -> Session {
+    Session::new(SessionId::parse(id).unwrap(), SessionKind::Main)
+}
+
+fn said(session: &str, id: &str, role: Role, text: &str) -> polylogue_model::Message {
+    message_in(
+        session,
+        id,
+        role,
+        1_000,
+        vec![Block::Text { text: text.into() }],
+    )
+}
 
 /// A view's columns are part of its version: changing them means a new
 /// version beside it.
 #[test]
 fn each_view_keeps_its_columns() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(&dir.path().join("archive")).unwrap();
+    let fixture = WriterArchive::new();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let conn = reader.conn().unwrap();
@@ -36,28 +52,18 @@ fn each_view_keeps_its_columns() {
 
 #[test]
 fn the_views_read_sessions_messages_and_annotations() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(&dir.path().join("archive")).unwrap();
-    let s = f
-        .session(SessionFacts {
-            id: "test:s1",
-            title: Some("parser work"),
-            ..SessionFacts::default()
-        })
-        .unwrap();
-    f.message(
-        s,
-        MessageFacts {
-            id: "m1",
-            role: "user",
-            written_by: "human",
-            text: Some("fix the parser"),
-            ..MessageFacts::default()
+    let mut f = WriterArchive::new();
+    f.write_session(
+        Session {
+            title: Some(Title {
+                text: "parser work".into(),
+                source: TitleSource::Custom,
+            }),
+            ..session("test:s1")
         },
-    )
-    .unwrap();
-    f.note("tag", Some("research"), None, "session:test:s1")
-        .unwrap();
+        vec![said("test:s1", "test:m1", Role::User, "fix the parser")],
+    );
+    f.note("tag", Some("research"), None, "session:test:s1");
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let sessions = reader
@@ -90,67 +96,60 @@ fn the_views_read_sessions_messages_and_annotations() {
 /// An unknown token count or cost is NULL, never 0; known values pass through.
 #[test]
 fn the_views_keep_unknown_values_null_and_read_calls_and_links() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(&dir.path().join("archive")).unwrap();
-    let s = f
-        .session(SessionFacts {
-            id: "test:s1",
-            ..SessionFacts::default()
-        })
-        .unwrap();
-    f.session(SessionFacts {
-        id: "test:s2",
-        ..SessionFacts::default()
-    })
-    .unwrap();
-    let priced = f
-        .message(
-            s,
-            MessageFacts {
-                id: "m1",
-                role: "assistant",
-                written_by: "model",
-                cost_nusd: Some(2500),
-                ..MessageFacts::default()
+    let mut f = WriterArchive::new();
+    // A priced response making one failing call, and a prompt with no usage.
+    let mut priced = message_in(
+        "test:s1",
+        "test:m1",
+        Role::Assistant,
+        1_000,
+        vec![shell_block("call-1", "ls")],
+    );
+    priced.model = Some("claude-opus-4-1".into());
+    priced.usage = Usage {
+        input: Some(100),
+        output: Some(10),
+        ..Usage::default()
+    };
+    let result = message_in(
+        "test:s1",
+        "test:m1-result",
+        Role::User,
+        1_001,
+        vec![result_block(
+            "call-1",
+            ToolOutcome::Error {
+                reason: Some(ErrorReason::ExitCode(2)),
             },
-        )
-        .unwrap();
-    f.message(
-        s,
-        MessageFacts {
-            id: "m2",
-            role: "user",
-            written_by: "human",
-            ..MessageFacts::default()
-        },
-    )
-    .unwrap();
-    f.tool_call(
-        s,
-        priced,
-        CallFacts {
-            tool: "Bash",
-            action: "shell",
-            command: Some("ls"),
-            outcome: "error",
-            exit_code: Some(2),
-            ..CallFacts::default()
-        },
-    )
-    .unwrap();
-    f.link("test:s1", "test:s2", "fork", None).unwrap();
+            "ls: cannot access",
+        )],
+    );
+    let prompt = said("test:s1", "test:m2", Role::User, "and now");
+    f.write_session(session("test:s1"), vec![priced, result, prompt]);
+    f.links.push(link(LinkKind::Fork, "test:s1", "test:s2"));
+    f.write_session(
+        session("test:s2"),
+        vec![said("test:s2", "test:s2-m", Role::User, "forked")],
+    );
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let messages = reader
         .query(
-            "SELECT id, input_tokens, output_tokens, cost_nusd FROM v1_messages ORDER BY id",
+            "SELECT id, input_tokens, output_tokens, cost_nusd FROM v1_messages
+             WHERE id IN ('test:m1','test:m2') ORDER BY id",
             &[],
         )
         .unwrap();
     assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0]["cost_nusd"], 2500);
-    assert!(messages[0]["input_tokens"].is_null());
-    assert!(messages[0]["output_tokens"].is_null());
+    let stored_cost = reader
+        .query("SELECT cost_nusd FROM message WHERE id = 'test:m1'", &[])
+        .unwrap()[0]["cost_nusd"]
+        .clone();
+    assert!(stored_cost.as_i64().is_some_and(|cost| cost > 0));
+    assert_eq!(messages[0]["cost_nusd"], stored_cost);
+    assert_eq!(messages[0]["input_tokens"], 100);
+    assert_eq!(messages[0]["output_tokens"], 10);
+    assert!(messages[1]["input_tokens"].is_null());
     assert!(messages[1]["cost_nusd"].is_null());
     let calls = reader
         .query(
@@ -176,24 +175,25 @@ fn the_views_keep_unknown_values_null_and_read_calls_and_links() {
 
 #[test]
 fn a_withdrawn_annotation_shows_as_withdrawn_in_its_view() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(&dir.path().join("archive")).unwrap();
-    f.session(SessionFacts {
-        id: "test:s1",
-        ..SessionFacts::default()
-    })
-    .unwrap();
-    let kept = f
-        .note("tag", Some("keep"), None, "session:test:s1")
+    let mut f = WriterArchive::new();
+    f.write_session(
+        session("test:s1"),
+        vec![said("test:s1", "test:s1-m", Role::User, "work")],
+    );
+    let kept = f.note("tag", Some("keep"), None, "session:test:s1");
+    let dropped = f.note("tag", Some("drop"), None, "session:test:s1");
+    f.writer
+        .archive()
+        .user(crate::fixture::authored::operator_request(
+            crate::user_writes::new_request_id(),
+            UserWrite::WithdrawAnnotations {
+                targets: vec![
+                    Reference::parse(&format!("annotation:{dropped}@{dropped}")).unwrap(),
+                ],
+                reason: None,
+            },
+        ))
         .unwrap();
-    let dropped = f
-        .note("tag", Some("drop"), None, "session:test:s1")
-        .unwrap();
-    f.user(UserWrite::WithdrawAnnotations {
-        targets: vec![Reference::parse(&format!("annotation:{dropped}@{dropped}")).unwrap()],
-        reason: None,
-    })
-    .unwrap();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let rows = reader
@@ -213,23 +213,32 @@ fn a_withdrawn_annotation_shows_as_withdrawn_in_its_view() {
 /// sessions only.
 #[test]
 fn the_sessions_view_leaves_out_stubs() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(&dir.path().join("archive")).unwrap();
-    f.session(SessionFacts {
-        id: "test:real",
-        ..SessionFacts::default()
-    })
-    .unwrap();
-    let stub = f
-        .session(SessionFacts {
-            id: "test:stub",
-            ..SessionFacts::default()
-        })
-        .unwrap();
-    crate::archive::open_write(&f.archive.index_db(), crate::archive::cache::SETUP)
-        .unwrap()
-        .execute("UPDATE session SET has_transcript=0 WHERE pk=?1", [stub])
-        .unwrap();
+    let mut f = WriterArchive::new();
+    f.write_session(
+        session("test:real"),
+        vec![said("test:real", "test:real-m", Role::User, "work")],
+    );
+    // A session only an event names (a hook's), before any transcript.
+    f.write_output(
+        "input-stub",
+        "claude-code",
+        "/p/stub",
+        polylogue_model::Output {
+            events: vec![polylogue_model::Event {
+                session: Some(SessionId::parse("test:stub").unwrap()),
+                kind: "synthetic".into(),
+                at: polylogue_model::Timestamp::from_unix_ms(1_000),
+                at_quality: polylogue_model::TimeQuality::Intrinsic,
+                at_precision: Some(polylogue_model::Precision::Instant),
+                at_until: None,
+                after: None,
+                range: None,
+                data: serde_json::Value::Null,
+            }],
+            ..Default::default()
+        },
+        1,
+    );
     let pool = f.reads().unwrap();
     let sessions = pool
         .reader()

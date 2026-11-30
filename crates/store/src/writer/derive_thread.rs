@@ -263,7 +263,7 @@ impl Worker {
         if asked.is_empty() {
             return;
         }
-        let pass = match self.open().and_then(|_| crate::summary::Pass::builtin()) {
+        let pass = match self.open().and_then(|_| crate::summary::Pass::active()) {
             Ok(pass) => pass,
             Err(e) => {
                 let failure = polylogue_model::Failure::new("derive", &e);
@@ -315,7 +315,7 @@ impl Worker {
     ) -> Result<u64> {
         self.open()?;
         let conn = self.conn.as_ref().expect("opened above");
-        let pass = crate::summary::Pass::builtin()?;
+        let pass = crate::summary::Pass::active()?;
         let queue = &self.queue;
         let stopping = &self.stopping;
         let result = pass.run(

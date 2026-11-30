@@ -1,5 +1,5 @@
 use super::*;
-use crate::fixture::{Fixture, SessionFacts};
+use crate::fixture::writer::{WriterArchive, message_in};
 use polylogue_model::{
     Author, BlobHash,
     annotation::{AnnotationFact, AnnotationKind, values},
@@ -31,15 +31,22 @@ fn definition(id: &str, name: &str, text: &str, hash: QueryId) -> AnnotationFact
 #[test]
 
 fn accepting_preparation_uses_original_rows() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
-    fixture
-        .session(SessionFacts {
-            id: "test:latest",
-            last: Some(1000),
-            ..Default::default()
-        })
-        .unwrap();
+    let mut fixture = WriterArchive::new();
+    fixture.write_session(
+        polylogue_model::Session::new(
+            polylogue_model::SessionId::parse("test:latest").unwrap(),
+            polylogue_model::SessionKind::Main,
+        ),
+        vec![message_in(
+            "test:latest",
+            "test:latest:p",
+            polylogue_model::Role::User,
+            1000,
+            vec![polylogue_model::Block::Text {
+                text: "a prompt".into(),
+            }],
+        )],
+    );
     let object =
         polylogue_query::plan::prepare("sessions where repo:scratch", &Bindings::default(), |_| {
             Ok(())
@@ -207,8 +214,7 @@ fn accepting_preparation_uses_original_rows() {
 
 #[test]
 fn hash_prefix_resolves() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(dir.path()).unwrap();
+    let fixture = WriterArchive::new();
     let object = polylogue_query::plan::prepare(
         "sessions where repo:prefixed",
         &Bindings::default(),
@@ -260,8 +266,7 @@ fn hash_prefix_resolves() {
 #[test]
 fn numeric_saved_revision_binds_the_original_recorded_question_and_body() {
     use polylogue_model::annotation::{AnnotationLink, LinkRole};
-    let directory = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new(directory.path()).unwrap();
+    let fixture = WriterArchive::new();
     let conn = crate::authored_records::test_db::writer(&fixture.archive.paths);
     let first =
         polylogue_query::plan::prepare("sessions where repo:first", &Bindings::default(), |_| {

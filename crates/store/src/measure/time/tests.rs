@@ -322,38 +322,40 @@ fn writer_pairs_tools_and_behind_reads_equal_the_next_derivation() {
 
 #[test]
 fn annotations_settings_and_read_clocks_do_not_change_stored_time_products() {
-    use crate::fixture::{Fixture, MessageFacts, SessionFacts};
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
-    let s = f
-        .session(SessionFacts {
-            id: "codex:independent",
-            ..Default::default()
-        })
-        .unwrap();
-    for (id, at, by) in [("h", 0, "human"), ("m", 60000, "model")] {
-        f.message(
-            s,
-            MessageFacts {
-                id,
-                role: if by == "human" { "user" } else { "assistant" },
-                written_by: by,
-                prompt_kind: (by == "human").then_some("prose"),
-                at: Some(at),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    }
+    let mut f = WriterArchive::new();
+    let h = message(
+        "h",
+        "independent",
+        Role::User,
+        0,
+        vec![Block::Text { text: "a".into() }],
+    );
+    let a = message(
+        "m",
+        "independent",
+        Role::Assistant,
+        60000,
+        vec![Block::Text { text: "b".into() }],
+    );
+    f.write("independent", vec![h, a]);
+    let s = f.session_pk("claude-code:independent");
     let before = {
         let pool = f.reads().unwrap();
         let r = pool.reader().unwrap();
         compute(r.conn().unwrap(), s, CLUSTER_GAP_MS).unwrap()
     };
-    f.note("tag", Some("new"), None, "session:codex:independent")
+    f.note("tag", Some("new"), None, "session:claude-code:independent");
+    for (key, value) in [
+        ("browser.actions", "on"),
+        ("reading.alternates", r#"["summary"]"#),
+    ] {
+        f.user(polylogue_model::user::UserWrite::SetSetting {
+            key: key.into(),
+            value: value.into(),
+            machine: None,
+        })
         .unwrap();
-    f.setting("browser.actions", "on").unwrap();
-    f.setting("reading.alternates", r#"["summary"]"#).unwrap();
+    }
     let after = {
         let pool = f.reads().unwrap();
         let r = pool.reader().unwrap();

@@ -4,39 +4,27 @@ use super::*;
 /// session is hidden: each is of the visible sessions.
 #[test]
 fn status_and_the_messages_unit_agree_on_a_hidden_session() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
+    let mut f = WriterArchive::new();
     for (name, messages) in [("one", 3), ("two", 2)] {
         let id = format!("claude-code:{name}");
-        let pk = f
-            .session(SessionFacts {
-                id: &id,
-                kind: "main",
-                ..Default::default()
-            })
-            .unwrap();
-        for i in 0..messages {
-            f.message(
-                pk,
-                MessageFacts {
-                    id: &format!("claude-code:{name}-{i}"),
-                    role: "user",
-                    written_by: "human",
-                    text: Some("text"),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        }
+        f.write_session(
+            Session::new(SessionId::parse(&id).unwrap(), SessionKind::Main),
+            (0..messages)
+                .map(|i| {
+                    message_in(
+                        &id,
+                        &format!("{id}-{i}"),
+                        Role::User,
+                        1_000 + i,
+                        vec![Block::Text {
+                            text: "text".into(),
+                        }],
+                    )
+                })
+                .collect(),
+        );
     }
-    // What the counts summary writes for each session.
-    rusqlite::Connection::open(f.archive.index_db())
-        .unwrap()
-        .execute_batch(
-            "UPDATE session SET message_count=(SELECT count(*) FROM message m WHERE m.session_pk=session.pk)",
-        )
-        .unwrap();
-    let figures = |f: &Fixture| {
+    let figures = |f: &WriterArchive| {
         let pool = f.reads().unwrap();
         let reader = pool.reader().unwrap();
         let mut options = options();
@@ -50,8 +38,7 @@ fn status_and_the_messages_unit_agree_on_a_hidden_session() {
         )
     };
     assert_eq!(figures(&f), (5, 5, Some(5)));
-    f.note("hidden", None, None, "session:claude-code:two")
-        .unwrap();
+    f.note("hidden", None, None, "session:claude-code:two");
     assert_eq!(figures(&f), (3, 3, Some(3)));
 }
 
@@ -61,34 +48,40 @@ fn status_and_the_messages_unit_agree_on_a_hidden_session() {
 /// hidden (docs/operations.md, figures).
 #[test]
 fn status_and_the_sessions_unit_agree() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
+    let mut f = WriterArchive::new();
+    // A subagent folds into the session that spawned it.
+    f.links.push(crate::fixture::writer::link(
+        polylogue_model::LinkKind::Spawn,
+        "test:one",
+        "test:helper",
+    ));
     for (id, kind) in [
-        ("test:one", "main"),
-        ("test:two", "main"),
-        ("test:helper", "subagent"),
-        ("test:named", "main"),
+        ("test:one", SessionKind::Main),
+        ("test:two", SessionKind::Main),
+        ("test:helper", SessionKind::Subagent),
     ] {
-        f.session(SessionFacts {
-            id,
-            kind,
-            last: Some(1000),
-            ..Default::default()
-        })
-        .unwrap();
+        f.write_session(
+            Session::new(SessionId::parse(id).unwrap(), kind),
+            vec![prompt(id, &format!("{id}-prompt"), 1000)],
+        );
     }
-    // A subagent folds into the session that spawned it; a session a hook
-    // named but no transcript holds is not listed.
-    f.link("test:one", "test:helper", "spawn", None).unwrap();
-    rusqlite::Connection::open(f.archive.index_db())
-        .unwrap()
-        .execute(
-            "UPDATE session SET has_transcript = 0 WHERE id = 'test:named'",
-            [],
-        )
-        .unwrap();
-    f.derive().unwrap();
-    let figures = |f: &Fixture| {
+    // A session a hook named but no transcript holds is not listed.
+    f.write_output(
+        "input-named",
+        "claude-code",
+        "/p/named",
+        polylogue_model::Output {
+            events: vec![crate::fixture::writer::event(
+                "test:named",
+                "synthetic",
+                1000,
+                None,
+            )],
+            ..Default::default()
+        },
+        1,
+    );
+    let figures = |f: &WriterArchive| {
         let pool = f.reads().unwrap();
         let reader = pool.reader().unwrap();
         let mut options = options();
@@ -111,6 +104,6 @@ fn status_and_the_sessions_unit_agree() {
         )
     };
     assert_eq!(figures(&f), ((2, (2, Some(2))), (3, (3, Some(3)))));
-    f.note("hidden", None, None, "session:test:two").unwrap();
+    f.note("hidden", None, None, "session:test:two");
     assert_eq!(figures(&f), ((1, (1, Some(1))), (2, (2, Some(2)))));
 }

@@ -1,27 +1,40 @@
 //! One displayed title everywhere: the authored title, else the recorded
 //! one, else the derived one; a conflict shows every current value.
 use super::*;
-use crate::fixture::{Fixture, SessionFacts};
+use crate::fixture::writer::{WriterArchive, message_in};
 use polylogue_model::SessionId;
+use polylogue_model::{Block, Role, Session, SessionKind, Title, TitleSource};
 
-fn fixture() -> (tempfile::TempDir, Fixture) {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(dir.path()).unwrap();
+/// One session whose source records its title.
+fn fixture() -> WriterArchive {
+    let mut fixture = WriterArchive::new();
+    fixture.write_session(
+        Session {
+            title: Some(Title {
+                text: "Recorded title".into(),
+                source: TitleSource::Generated,
+            }),
+            ..Session::new(
+                SessionId::parse("claude-code:titled").unwrap(),
+                SessionKind::Main,
+            )
+        },
+        vec![message_in(
+            "claude-code:titled",
+            "claude-code:titled-prompt",
+            Role::User,
+            1000,
+            vec![Block::Text {
+                text: "a prompt".into(),
+            }],
+        )],
+    );
     fixture
-        .session(SessionFacts {
-            id: "claude-code:titled",
-            kind: "main",
-            title: Some("Recorded title"),
-            started: Some(1000),
-            ..Default::default()
-        })
-        .unwrap();
-    (dir, fixture)
 }
 
 /// The title as the list, the `title` field, a single read and the SQL view
 /// each give it.
-fn shown_titles(fixture: &Fixture) -> [String; 4] {
+fn shown_titles(fixture: &WriterArchive) -> [String; 4] {
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let program = compile("sessions", &opts(&[])).unwrap();
@@ -44,7 +57,7 @@ fn shown_titles(fixture: &Fixture) -> [String; 4] {
     [listed, field, read, view]
 }
 
-fn matches(fixture: &Fixture, text: &str) -> usize {
+fn matches(fixture: &WriterArchive, text: &str) -> usize {
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     reader
@@ -55,19 +68,17 @@ fn matches(fixture: &Fixture, text: &str) -> usize {
 
 #[test]
 fn authored_title_wins_in_list_read_and_title_field() {
-    let (_dir, mut fixture) = fixture();
+    let fixture = fixture();
     assert_eq!(
         shown_titles(&fixture),
         ["Recorded title"; 4].map(String::from)
     );
-    fixture
-        .note(
-            "title",
-            None,
-            Some("Authored title"),
-            "session:claude-code:titled",
-        )
-        .unwrap();
+    fixture.note(
+        "title",
+        None,
+        Some("Authored title"),
+        "session:claude-code:titled",
+    );
     assert_eq!(
         shown_titles(&fixture),
         ["Authored title"; 4].map(String::from)
@@ -78,12 +89,10 @@ fn authored_title_wins_in_list_read_and_title_field() {
 
 #[test]
 fn conflicting_authored_titles_are_both_shown() {
-    let (_dir, mut fixture) = fixture();
+    let fixture = fixture();
     // Two first titles for one session, as two archives each write one.
     for title in ["Second view", "First view"] {
-        fixture
-            .note("title", None, Some(title), "session:claude-code:titled")
-            .unwrap();
+        fixture.restore_note("title", None, Some(title), "session:claude-code:titled");
     }
     assert_eq!(
         shown_titles(&fixture),

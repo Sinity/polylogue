@@ -239,7 +239,9 @@ fn saved_queries_take_their_parameters_as_values() {
 fn a_name_two_saved_queries_share_is_refused() {
     let mut w = morrow();
     saved(&mut w, "twice", "origin:codex");
-    saved(&mut w, "twice", "origin:chatgpt");
+    // The second definition was written apart and restored: two current
+    // definitions, which the operator's own writes never make.
+    save_restored_definition(&w, "twice", "origin:chatgpt");
     let f = error(&w, "query:twice");
     assert_eq!(f.code(), "ambiguous");
     let expected = q(&w, "annotations where kind:saved_query key:twice");

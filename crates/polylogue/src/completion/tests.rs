@@ -1,53 +1,81 @@
 use super::*;
-use polylogue_store::fixture::{Fixture, MessageFacts, SessionFacts};
+use polylogue_model::{Block, Role, Session, SessionId, SessionKind, Title, TitleSource};
+use polylogue_store::fixture::writer::{WriterArchive, message_in};
+
+/// `session` with one message of `role` from
+/// `model` at `at` ms per entry of `messages` (full message IDs).
+fn write(
+    archive: &mut WriterArchive,
+    session: Session,
+    messages: &[&str],
+    role: Role,
+    model: Option<&str>,
+    at: i64,
+) {
+    let id = session.id.to_string();
+    let messages = messages
+        .iter()
+        .map(|message| {
+            let mut message = message_in(
+                &id,
+                message,
+                role,
+                at,
+                vec![Block::Text {
+                    text: "synthetic".into(),
+                }],
+            );
+            message.model = model.map(str::to_owned);
+            message
+        })
+        .collect();
+    archive.write_session(session, messages);
+}
+
+fn session(id: &str, title: Option<&str>, repo: &str, cwd: Option<&str>) -> Session {
+    Session {
+        title: title.map(|text| Title {
+            text: text.into(),
+            source: TitleSource::Generated,
+        }),
+        repo: Some(repo.into()),
+        cwd: cwd.into_iter().map(str::to_owned).collect(),
+        ..Session::new(SessionId::parse(id).unwrap(), SessionKind::Main)
+    }
+}
 
 /// A synthetic archive: one session with a title, a repository, a working
 /// directory and a model, a saved query and a saved result.
-fn populated(root: &std::path::Path) -> Fixture {
-    let mut fixture = Fixture::new(root).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "codex:abc123",
-            title: Some("A neutral test title"),
-            repo: Some("two words"),
-            cwd: Some("/home/op/project/sub"),
-            last: Some(100),
-            ..Default::default()
-        })
-        .unwrap();
-    for id in ["codex:m1", "codex:m2"] {
-        fixture
-            .message(
-                session,
-                MessageFacts {
-                    id,
-                    role: "assistant",
-                    written_by: "model",
-                    model: Some("alpha"),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-    }
-    fixture.derive().unwrap();
-    let plan = polylogue_query::plan::prepare(
+fn populated() -> WriterArchive {
+    let mut fixture = WriterArchive::new();
+    write(
+        &mut fixture,
+        session(
+            "codex:abc123",
+            Some("A neutral test title"),
+            "two words",
+            Some("/home/op/project/sub"),
+        ),
+        &["codex:m1", "codex:m2"],
+        Role::Assistant,
+        Some("alpha"),
+        100,
+    );
+    // An aggregate is saved as a figure over its denominator query.
+    fixture.saved_figure(
+        "by-action",
         "tool_calls | group by action | count",
-        &polylogue_query::Bindings::default(),
-        |_| Ok(()),
-    )
-    .unwrap();
-    fixture.saved_query("by-action", &plan).unwrap();
-    fixture
-        .saved_result(
-            "kept-id",
-            "sessions",
-            r#"{"unit":"sessions","columns":[],"rows":[]}"#,
-        )
-        .unwrap();
+        "tool_calls",
+    );
+    fixture.keep_result(
+        "kept-id",
+        "sessions",
+        r#"{"unit":"sessions","columns":[],"rows":[]}"#,
+    );
     fixture
 }
 
-fn rendered(fixture: &Fixture, text: &str) -> Vec<String> {
+fn rendered(fixture: &WriterArchive, text: &str) -> Vec<String> {
     let reads = fixture.reads().unwrap();
     complete(&reads.reader().unwrap(), text, text.len())
         .unwrap()
@@ -63,15 +91,14 @@ fn rendered(fixture: &Fixture, text: &str) -> Vec<String> {
         .collect()
 }
 
-fn candidates(fixture: &Fixture, text: &str, position: usize) -> Vec<Completion> {
+fn candidates(fixture: &WriterArchive, text: &str, position: usize) -> Vec<Completion> {
     let reads = fixture.reads().unwrap();
     complete(&reads.reader().unwrap(), text, position).unwrap()
 }
 
 #[test]
 fn field_values_come_from_the_archive_with_their_counts() {
-    let directory = tempfile::tempdir().unwrap();
-    let fixture = populated(&directory.path().join("archive"));
+    let fixture = populated();
     assert!(rendered(&fixture, "repo:two").contains(&"repo:\"two words\"".into()));
     let model = candidates(&fixture, "messages where model:al", 23)
         .into_iter()
@@ -91,8 +118,7 @@ fn field_values_come_from_the_archive_with_their_counts() {
 
 #[test]
 fn saved_query_fields_stay_scoped_to_their_output() {
-    let directory = tempfile::tempdir().unwrap();
-    let fixture = populated(&directory.path().join("archive"));
+    let fixture = populated();
     let fields = rendered(&fixture, "query:by-action | where co");
     assert!(
         fields.iter().any(|text| text.ends_with("count")),
@@ -123,8 +149,7 @@ fn saved_query_fields_stay_scoped_to_their_output() {
 
 #[test]
 fn title_and_reference_completions_share_candidates() {
-    let directory = tempfile::tempdir().unwrap();
-    let fixture = populated(&directory.path().join("archive"));
+    let fixture = populated();
     for text in ["codex:a", "codex:abc", "session:codex:abc", "abc", "ntrl"] {
         let found = candidates(&fixture, text, text.len());
         assert!(
@@ -146,8 +171,7 @@ fn title_and_reference_completions_share_candidates() {
 
 #[test]
 fn quoted_middle_token_keeps_utf8_offsets_and_the_query_suffix() {
-    let directory = tempfile::tempdir().unwrap();
-    let fixture = populated(&directory.path().join("archive"));
+    let fixture = populated();
     let text = "messages where repo:\"two old\" | count";
     let position = text.find(" old").unwrap();
     let candidate = candidates(&fixture, text, position)
@@ -168,8 +192,7 @@ fn quoted_middle_token_keeps_utf8_offsets_and_the_query_suffix() {
 
 #[test]
 fn saved_and_kept_names_are_runnable_source_suggestions_at_the_first_word() {
-    let directory = tempfile::tempdir().unwrap();
-    let fixture = populated(&directory.path().join("archive"));
+    let fixture = populated();
     assert!(rendered(&fixture, "by-").contains(&"query:by-action".into()));
     let catalog = base_catalog();
     let query = rendered(&fixture, "kept")
@@ -197,26 +220,24 @@ fn saved_and_kept_names_are_runnable_source_suggestions_at_the_first_word() {
 
 #[test]
 fn terminal_controls_never_enter_candidates() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(&directory.path().join("archive")).unwrap();
+    let mut fixture = WriterArchive::new();
     let hostile = "\x1b]8;;https://example.test\x1b\\link\x1b]8;;\x1b\\\x7f\u{202e}";
-    fixture
-        .session(SessionFacts {
-            id: "claude-code:abc",
-            title: Some(hostile),
-            repo: Some("path\\part \"λ\""),
-            last: Some(100),
-            ..Default::default()
-        })
-        .unwrap();
-    fixture
-        .session(SessionFacts {
-            id: "claude-code:def",
-            repo: Some(hostile),
-            last: Some(90),
-            ..Default::default()
-        })
-        .unwrap();
+    write(
+        &mut fixture,
+        session("claude-code:abc", Some(hostile), "path\\part \"λ\"", None),
+        &["claude-code:abc-prompt"],
+        Role::User,
+        None,
+        100,
+    );
+    write(
+        &mut fixture,
+        session("claude-code:def", None, hostile, None),
+        &["claude-code:def-prompt"],
+        Role::User,
+        None,
+        90,
+    );
     let text = rendered(&fixture, "repo:path").into_iter().next().unwrap();
     let parsed = polylogue_query::parse(&text).unwrap();
     let polylogue_query::ast::Source::Unit {
@@ -253,8 +274,7 @@ fn terminal_controls_never_enter_candidates() {
 
 #[test]
 fn qualified_saved_queries_complete_their_match_fields_and_values() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(&directory.path().join("archive")).unwrap();
+    let fixture = WriterArchive::new();
     let mut bindings = polylogue_query::Bindings::default();
     for (name, text) in [
         ("qualified", "sessions where exists tool_calls()"),
@@ -263,7 +283,7 @@ fn qualified_saved_queries_complete_their_match_fields_and_values() {
         ("nested-calls", "query:calls"),
     ] {
         let plan = polylogue_query::plan::prepare(text, &bindings, |_| Ok(())).unwrap();
-        fixture.saved_query(name, &plan).unwrap();
+        fixture.saved_query(name, &plan);
         bindings
             .add_saved(
                 name,
@@ -318,9 +338,8 @@ fn qualified_saved_queries_complete_their_match_fields_and_values() {
 
 #[test]
 fn settings_offer_declared_keys_and_choices_and_current_values_when_known() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(&directory.path().join("archive")).unwrap();
-    fixture.setting("browser.actions", "on").unwrap();
+    let fixture = WriterArchive::new();
+    fixture.setting("browser.actions", "on");
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
     let authored = reader.completion_setting_keys().unwrap();

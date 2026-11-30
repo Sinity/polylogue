@@ -1,38 +1,33 @@
 use super::*;
-use polylogue_store::fixture::{Fixture, MessageFacts, SessionFacts};
+use polylogue_model::{Block, LinkKind, Role, Session, SessionKind};
+use polylogue_store::fixture::writer::{WriterArchive, link, message_in};
 
-fn child_with(parent_link: impl FnOnce(&mut Fixture)) -> (tempfile::TempDir, Fixture) {
-    let root = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(root.path()).unwrap();
-    let child = fixture
-        .session(SessionFacts {
-            id: "test:child",
-            ..Default::default()
-        })
-        .unwrap();
-    fixture
-        .message(
-            child,
-            MessageFacts {
-                id: "test:own",
-                role: "user",
-                text: Some("own words"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    parent_link(&mut fixture);
-    (root, fixture)
+/// The session `test:child` with one message of its own, written with the
+/// parser link `parent_link` states.
+fn child_with(parent_link: polylogue_model::Link) -> WriterArchive {
+    let mut archive = WriterArchive::new();
+    archive.links.push(parent_link);
+    archive.write_session(
+        Session::new(SessionId::parse("test:child").unwrap(), SessionKind::Main),
+        vec![message_in(
+            "test:child",
+            "test:own",
+            Role::User,
+            1_000,
+            vec![Block::Text {
+                text: "own words".into(),
+            }],
+        )],
+    );
+    archive
 }
 
 #[test]
 fn a_copy_from_an_unstored_session_reads_as_own_with_its_marker() {
-    let (_root, fixture) = child_with(|fixture| {
-        fixture
-            .copying_link("test:missing", "test:child", "fork")
-            .unwrap();
-    });
-    let pool = fixture.reads().unwrap();
+    let mut copying = link(LinkKind::Fork, "test:missing", "test:child");
+    copying.copies_prefix = true;
+    let archive = child_with(copying);
+    let pool = archive.reads().unwrap();
     let reader = pool.reader().unwrap();
     let (parts, parents, unstored) = reader
         .parent_parts(&SessionId::parse("test:child").unwrap())
@@ -44,12 +39,8 @@ fn a_copy_from_an_unstored_session_reads_as_own_with_its_marker() {
 
 #[test]
 fn a_link_that_copies_nothing_is_never_the_unstored_copy_marker() {
-    let (_root, fixture) = child_with(|fixture| {
-        fixture
-            .link("test:missing", "test:child", "continuation", None)
-            .unwrap();
-    });
-    let pool = fixture.reads().unwrap();
+    let archive = child_with(link(LinkKind::Continuation, "test:missing", "test:child"));
+    let pool = archive.reads().unwrap();
     let reader = pool.reader().unwrap();
     let (parts, parents, unstored) = reader
         .parent_parts(&SessionId::parse("test:child").unwrap())

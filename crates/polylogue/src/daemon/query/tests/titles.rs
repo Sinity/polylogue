@@ -2,39 +2,40 @@ use super::*;
 
 #[test]
 fn session_query_uses_the_derived_title_without_replacing_recorded_values() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fx = Fixture::new(&dir.path().join("archive")).unwrap();
+    let mut fx = WriterArchive::new();
     for (id, title) in [
         ("claude-code:derived", None),
         ("claude-code:recorded", Some("Provider title")),
         ("claude-code:empty", Some("")),
     ] {
-        let session = fx
-            .session(SessionFacts {
+        let mut s = session(id);
+        s.title = title.map(|text: &str| polylogue_model::Title {
+            text: text.into(),
+            source: polylogue_model::TitleSource::Generated,
+        });
+        fx.write_session(
+            s,
+            vec![msg(
                 id,
-                title,
-                ..SessionFacts::default()
-            })
-            .unwrap();
-        fx.message(
-            session,
-            msg(
                 &format!("{id}-prompt"),
-                "user",
-                "human",
+                Role::User,
                 "First human question\nextra detail",
                 at(1, 1),
-            ),
-        )
-        .unwrap();
+            )],
+        );
     }
-    fx.session(SessionFacts {
-        id: "claude-code:unknown",
-        ..SessionFacts::default()
-    })
-    .unwrap();
-    fx.derive().unwrap();
-    let w = TestArchive { _dir: dir, fx };
+    // A session no person prompted has no title to derive.
+    fx.write_session(
+        session("claude-code:unknown"),
+        vec![msg(
+            "claude-code:unknown",
+            "claude-code:unknown-answer",
+            Role::Assistant,
+            "an answer",
+            at(1, 2),
+        )],
+    );
+    let w = TestArchive { fx };
     let rows = q(&w, "sessions")["rows"].as_array().unwrap().clone();
     let row = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap();
     assert_eq!(row("claude-code:derived")["title"], "First human question");

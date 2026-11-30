@@ -33,7 +33,7 @@ const IN_MEMORY: &str = ":memory:";
 /// The file holding text `id`'s entries. A search thread selects its
 /// file's queue rows by the same rule in SQL
 /// ([`crate::text_rows::pending_entries`]).
-#[cfg(any(test, feature = "fixture"))]
+#[cfg(test)]
 pub(crate) fn file_of(id: i64) -> usize {
     id.rem_euclid(FILES as i64) as usize
 }
