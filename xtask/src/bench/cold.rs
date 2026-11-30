@@ -1064,6 +1064,35 @@ pub fn run(
             );
         }
     }
+    // The writer's own record, with the per-message and per-byte figures
+    // that compare runs of any size.
+    let writer = daemon::writer_record(&daemon::log_after(&run.log, log_mark));
+    for (name, value) in &writer {
+        if name.starts_with("time.") {
+            figures.time(format!("writer.{name}_seconds"), Some(*value));
+        } else {
+            figures.work(format!("writer.{name}"), Some(*value));
+        }
+    }
+    if let Some(messages) = writer.get("messages").filter(|m| **m > 0.0) {
+        for (name, per) in [
+            ("statements", "statements_per_message"),
+            ("vm_steps", "vm_steps_per_message"),
+            ("pages_written", "pages_written_per_message"),
+            ("rows", "rows_per_message"),
+        ] {
+            figures.work(
+                format!("writer.{per}"),
+                writer.get(name).map(|v| v / messages),
+            );
+        }
+        if let Some(files) = observations.last().map(|o| &o.archive_files) {
+            figures.work(
+                "index_bytes_per_message",
+                files.get("index").map(|b| *b as f64 / messages),
+            );
+        }
+    }
     // The daemon's own counters since it started, as it reports them.
     for (name, value) in product_counters(&last_status["since_start"]) {
         figures.work(format!("product.{name}"), Some(value));

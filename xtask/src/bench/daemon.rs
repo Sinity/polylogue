@@ -773,6 +773,57 @@ pub fn opening_stages(log: &str) -> Vec<(String, f64)> {
         .collect()
 }
 
+/// The writer's own record, the line it logs when it stops (`writer: 810
+/// transactions, 391467 messages (...), ...; parse rows 62.9 s, ...; 7085
+/// folds read 618502 session rows; ...`), as named figures: each count by
+/// the words after it (`transactions`, `vm_steps`, `pages_written`), each
+/// time by the words before it (`time.parse_rows`). Figures given "per
+/// message" are left out; they follow from the counts.
+pub fn writer_record(log: &str) -> BTreeMap<String, f64> {
+    let Some(line) = log
+        .lines()
+        .rev()
+        .find_map(|l| l.split_once("polylogue: writer: ").map(|(_, r)| r))
+    else {
+        return BTreeMap::new();
+    };
+    let mut figures = BTreeMap::new();
+    for clause in line.split([',', ';', '(', ')']) {
+        let words: Vec<&str> = clause.split_whitespace().collect();
+        let mut i = 0;
+        let mut before: Vec<&str> = Vec::new();
+        while i < words.len() {
+            if let Ok(number) = words[i].parse::<f64>() {
+                let mut after = Vec::new();
+                let mut j = i + 1;
+                while j < words.len() && words[j].parse::<f64>().is_err() {
+                    after.push(words[j]);
+                    j += 1;
+                }
+                let name = |parts: &[&str]| {
+                    parts
+                        .join("_")
+                        .to_lowercase()
+                        .replace(|c: char| !c.is_alphanumeric() && c != '_', "")
+                };
+                if after.first() == Some(&"s") {
+                    if !before.is_empty() {
+                        figures.insert(format!("time.{}", name(&before)), number);
+                    }
+                } else if !after.is_empty() && after != ["per", "message"] {
+                    figures.insert(name(&after), number);
+                }
+                before.clear();
+                i = j;
+            } else {
+                before.push(words[i]);
+                i += 1;
+            }
+        }
+    }
+    figures
+}
+
 /// The size of a file's contents so far, for reading only what a daemon
 /// writes after a point.
 pub fn log_length(log: &Path) -> u64 {

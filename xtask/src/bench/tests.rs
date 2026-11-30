@@ -1577,3 +1577,22 @@ fn the_tail_counts_against_its_band_and_a_session_over_its_share_is_reported() {
             .all(|(_, k)| k != "home/.codex/sessions/long.jsonl")
     );
 }
+
+#[test]
+fn the_writer_s_record_becomes_named_figures() {
+    let log = "<6>polylogue: stopping: started\n<6>polylogue: writer: 810 transactions, 391467 messages (363204 composed on the writer), 6103288 rows, 15265239 statements (39.0 per message), 633232716 VM steps (1618 per message), 1758893 pages written (4.49 per message); parse rows 62.959 s, compose 152.364 s, commit 193.243 s; 7085 folds read 618502 session rows; 449 checkpoints copied 1804410 pages in 371.702 s\n";
+    let record = daemon::writer_record(log);
+    assert_eq!(record["transactions"], 810.0);
+    assert_eq!(record["messages"], 391_467.0);
+    assert_eq!(record["composed_on_the_writer"], 363_204.0);
+    assert_eq!(record["statements"], 15_265_239.0);
+    assert_eq!(record["vm_steps"], 633_232_716.0);
+    assert_eq!(record["pages_written"], 1_758_893.0);
+    assert_eq!(record["time.parse_rows"], 62.959);
+    assert_eq!(record["time.commit"], 193.243);
+    assert_eq!(record["folds_read"], 7_085.0);
+    assert_eq!(record["session_rows"], 618_502.0);
+    assert_eq!(record["checkpoints_copied"], 449.0);
+    assert!(!record.contains_key("per_message"));
+    assert!(daemon::writer_record("no record").is_empty());
+}
