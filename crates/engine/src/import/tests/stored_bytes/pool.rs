@@ -1,9 +1,9 @@
 use super::*;
 
+/// Refusing a source row leaves synced bytes catalogued before the pass
+/// answers. A later pass can still capture the original file.
 #[test]
-/// RefusedPath watched bytes commit no source rows; the blob their put
-/// recorded stays.
-fn refused_watched_bytes_commit_no_source_rows() {
+fn refused_watched_capture_keeps_its_blob_and_commits_no_source_rows() {
     for image in [false, true] {
         let home = ClaudeHome::new();
         let path = home.file("pool-stored.jsonl");
@@ -30,6 +30,8 @@ fn refused_watched_bytes_commit_no_source_rows() {
         conn.execute_batch("DROP TRIGGER reject_pool").unwrap();
         let pass = engine.run_pass().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        assert_catalogued(&engine, &raw, true);
+        assert_eq!(home.count("SELECT count(*) AS n FROM inputs.revision"), 1);
     }
 }
 

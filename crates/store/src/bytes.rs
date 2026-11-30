@@ -98,25 +98,30 @@ pub struct StagedBlobs {
     pub end: Option<(String, u64)>,
     /// The store's figures; `added` is left to the caller's insert.
     pub put: PutResult,
-    done: Option<Sender<bool>>,
+    done: Option<Sender<CaptureCommit>>,
 }
 
 impl StagedBlobs {
-    /// Tells the byte store whether the caller's transaction committed the
-    /// rows: if not, the bytes past the committed end are given up.
-    pub fn finish(mut self, committed: bool) {
-        if let Some(done) = self.done.take() {
-            let _ = done.send(committed);
+    /// Tells the byte store whether the caller committed the blob rows. On
+    /// refusal, wait for the store to commit them before returning.
+    pub fn finish(mut self, committed: bool) -> Result<()> {
+        let Some(done) = self.done.take() else {
+            return Ok(());
+        };
+        if committed {
+            let _ = done.send(CaptureCommit::Committed);
+            return Ok(());
         }
+        let (reply, wait) = channel();
+        done.send(CaptureCommit::Refused(reply))
+            .map_err(|_| StoreError::WriterGone)?;
+        wait.recv().map_err(|_| StoreError::WriterGone)?
     }
 }
 
-impl Drop for StagedBlobs {
-    fn drop(&mut self) {
-        if let Some(done) = self.done.take() {
-            let _ = done.send(false);
-        }
-    }
+enum CaptureCommit {
+    Committed,
+    Refused(Sender<Result<()>>),
 }
 
 /// What a home stored for one group of blobs, before their rows commit.
@@ -479,20 +484,22 @@ fn stage(
         home.reset();
         return;
     }
-    let outcome = committed.recv();
-    let recorded = match outcome {
-        Ok(true) => Ok(()),
-        _ => commit_rows(conn, paths, &stored),
-    }
-    .and_then(|()| home.recorded(stored));
-    match recorded {
-        Ok(()) => {
-            let mut recent = recent.locked();
-            for hash in hashes {
-                recent.put(hash);
-            }
+    let (recorded, reply) = match committed.recv() {
+        Ok(CaptureCommit::Committed) => (Ok(()), None),
+        Ok(CaptureCommit::Refused(reply)) => (commit_rows(conn, paths, &stored), Some(reply)),
+        Err(_) => (commit_rows(conn, paths, &stored), None),
+    };
+    let recorded = recorded.and_then(|()| home.recorded(stored));
+    if recorded.is_ok() {
+        let mut recent = recent.locked();
+        for hash in hashes {
+            recent.put(hash);
         }
-        Err(_) => home.reset(),
+    } else {
+        home.reset();
+    }
+    if let Some(reply) = reply {
+        let _ = reply.send(recorded);
     }
 }
 

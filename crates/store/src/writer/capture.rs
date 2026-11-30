@@ -545,20 +545,22 @@ impl WriterSender {
             .collect();
         let staged = self.0.bytes.stage_all(files)?;
         staged.put.report(&mut self.0.archive.report().locked());
-        crate::fault::check("capture.between_put_and_commit", "")?;
-        let agreements = self.agreements(group, &encodings)?;
-        let rows = crate::archive::writer::Staged {
-            extents: staged.extents.clone(),
-            end: staged.end.clone(),
-        };
-        let committed = self.0.archive.commit(Group::Captured {
-            batches: group.iter().map(|item| item.batch.archive_rows()).collect(),
-            added: Default::default(),
-            agreements,
-            atomic,
-            staged: rows,
-        });
-        staged.finish(committed.is_ok());
+        let committed = (|| {
+            crate::fault::check("capture.between_put_and_commit", "")?;
+            let agreements = self.agreements(group, &encodings)?;
+            let rows = crate::archive::writer::Staged {
+                extents: staged.extents.clone(),
+                end: staged.end.clone(),
+            };
+            self.0.archive.commit(Group::Captured {
+                batches: group.iter().map(|item| item.batch.archive_rows()).collect(),
+                added: Default::default(),
+                agreements,
+                atomic,
+                staged: rows,
+            })
+        })();
+        staged.finish(committed.is_ok())?;
         let committed = committed?;
         crate::fault::check("capture.after_commit", "")?;
         let Outcome::Stored(stored) = committed.outcome else {

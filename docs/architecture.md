@@ -212,6 +212,8 @@ Writes reach disk in one order:
    capture rows that cite them (extents, revisions, chains and observations)
    commit in one `inputs.db` transaction of the capture writer, before any of
    those stores returns or their parsed rows go to the index writer.
+   If the capture rows are refused, the byte store commits the synced blobs
+   on their own before the refusal returns.
    Authored records commit in `authored.db` transactions, query objects and
    runs in `queries.db` transactions, each on its own writer.
 3. `index.db` commits a parse's rows, read from bytes `inputs.db` already
