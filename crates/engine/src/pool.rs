@@ -455,7 +455,6 @@ fn work(
     acknowledge: &Sender<PendingJob>,
     chains: &ChainSettings,
 ) {
-    let _worker = polylogue_store::timing::worker();
     let mut group = Group {
         waiting: Vec::new(),
         live: false,

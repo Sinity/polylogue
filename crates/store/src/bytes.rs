@@ -341,7 +341,6 @@ fn run(
     requests: &Receiver<Request>,
     recent: &Mutex<RecentBlobs>,
 ) {
-    let _worker = crate::timing::worker();
     let mut next = None;
     loop {
         let first = match next.take() {

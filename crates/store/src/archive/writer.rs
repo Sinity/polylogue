@@ -639,7 +639,6 @@ type WaitingGroup = (Box<Group>, Option<Reply>);
 impl WriterThread {
     /// The capture writer's loop: every group waiting commits together.
     fn run_capture(&mut self, rx: &Receiver<Capture>) {
-        let _worker = crate::timing::worker();
         let mut idle = crate::archive::Idle::default();
         while let Some(first) = idle.receive(rx, || self.restart_full_log(0)) {
             let _busy = crate::timing::start_stage(crate::timing::PassStage::Writer);
@@ -668,7 +667,6 @@ impl WriterThread {
     /// The authored or query writer's loop: each signal serves the queue;
     /// a restored record commits in its own transaction.
     fn run_queue(&mut self, rx: &Receiver<Signal>, queue: Queue) {
-        let _worker = crate::timing::worker();
         let mut idle = crate::archive::Idle::default();
         while let Some(signal) = idle.receive(rx, || self.restart_full_log(0)) {
             let _busy = crate::timing::start_stage(crate::timing::PassStage::Writer);

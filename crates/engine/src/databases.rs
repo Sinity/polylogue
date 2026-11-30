@@ -63,7 +63,6 @@ impl Databases {
         let bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let captured = Arc::clone(&bytes);
         let thread = polylogue_model::spawn_named("polylogue-databases", move || {
-            let _worker = polylogue_store::timing::worker();
             let mut completed = DatabaseCaptureResult::default();
             let mut pending = Vec::new();
             for source in &inputs {
