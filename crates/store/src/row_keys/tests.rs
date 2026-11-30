@@ -109,3 +109,58 @@ fn rows_of_a_transaction_that_was_rolled_back_are_not_found() {
         (9, 9)
     );
 }
+
+#[test]
+fn a_rolled_back_batch_does_not_advance_the_merge_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = index(dir.path());
+    conn.execute_batch("BEGIN").unwrap();
+    store(&conn, 0..ROUND_MIN + 1);
+    take_in_written(&conn).unwrap();
+    conn.execute_batch("ROLLBACK").unwrap();
+
+    assert!(!merge_step(&conn).unwrap());
+    assert_eq!(merged(&conn), (0, 0));
+}
+
+#[test]
+fn an_event_replacing_the_last_row_during_a_merge_stays_findable() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = index(dir.path());
+    conn.execute("INSERT INTO input_key(pk,id) VALUES (1,'input')", [])
+        .unwrap();
+    let insert = |id: &str| {
+        conn.execute(
+            "INSERT INTO event(id,position,kind,input_pk,content_group,content_start,content_length,data_length)
+             VALUES (?1,0,'message',1,1,0,0,0)",
+            [id],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+    for n in 0..ROUND_MIN {
+        insert(&format!("original {n}"));
+    }
+    let removed = conn.last_insert_rowid();
+    take_in_written(&conn).unwrap();
+    assert!(merge_step(&conn).unwrap());
+
+    conn.execute("DELETE FROM event WHERE pk=?1", [removed])
+        .unwrap();
+    let replacement = insert("replacement");
+    take_in_written(&conn).unwrap();
+    while merge_step(&conn).unwrap() {}
+
+    for n in 0..ROUND_MIN {
+        insert(&format!("later {n}"));
+    }
+    take_in_written(&conn).unwrap();
+    while merge_step(&conn).unwrap() {}
+
+    let reader = crate::archive::open_read(conn.path().unwrap().as_ref()).unwrap();
+    let found = read(&reader, Keyed::Event, &[b"replacement"]).unwrap();
+    assert_eq!(
+        found.get(b"replacement".as_slice()),
+        Some(&vec![replacement])
+    );
+}

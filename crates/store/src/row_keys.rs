@@ -81,8 +81,7 @@ impl Keyed {
     fn row(self) -> &'static str {
         match self {
             Self::Text | Self::Group => "id",
-            Self::Event => "pk",
-            Self::EventParse => "rowid",
+            Self::Event | Self::EventParse => "pk",
         }
     }
 
@@ -126,7 +125,8 @@ const PER_STATEMENT: usize = 500;
 #[derive(Default)]
 struct Entries {
     first: HashMap<i64, i64>,
-    more: Vec<(i64, i64)>,
+    more: HashMap<i64, Vec<i64>>,
+    additional: usize,
 }
 
 impl Entries {
@@ -137,8 +137,10 @@ impl Entries {
             }
             std::collections::hash_map::Entry::Occupied(slot) if *slot.get() == row => {}
             std::collections::hash_map::Entry::Occupied(_) => {
-                if !self.more.contains(&(key, row)) {
-                    self.more.push((key, row));
+                let rows = self.more.entry(key).or_default();
+                if !rows.contains(&row) {
+                    rows.push(row);
+                    self.additional += 1;
                 }
             }
         }
@@ -147,17 +149,22 @@ impl Entries {
     fn rows_of(&self, key: i64, into: &mut Vec<i64>) {
         if let Some(row) = self.first.get(&key) {
             into.push(*row);
-            into.extend(
-                self.more
-                    .iter()
-                    .filter(|(k, _)| *k == key)
-                    .map(|(_, row)| *row),
-            );
+            if let Some(rows) = self.more.get(&key) {
+                into.extend_from_slice(rows);
+            }
         }
     }
 
     fn len(&self) -> usize {
-        self.first.len() + self.more.len()
+        self.first.len() + self.additional
+    }
+
+    fn pairs(&self) -> impl Iterator<Item = (i64, i64)> + '_ {
+        self.first.iter().map(|(&key, &row)| (key, row)).chain(
+            self.more
+                .iter()
+                .flat_map(|(&key, rows)| rows.iter().map(move |&row| (key, row))),
+        )
     }
 }
 
@@ -199,9 +206,8 @@ fn with_all<T>(work: impl FnOnce(&mut HashMap<(String, Keyed), Unmerged>) -> T) 
 }
 
 /// Makes `conn`, a connection that writes an index, tell when it inserts a
-/// row under a key the rows held in memory already passed: a table gives a
-/// removed row's key to the next row it takes, and that row is then read
-/// again by the next lookup.
+/// row under a number the rows held in memory already passed. A row number
+/// from a rolled-back transaction can be reused and must be read again.
 pub(crate) fn watch_inserts(conn: &Connection) -> rusqlite::Result<()> {
     let Some(path) = conn.path().filter(|path| !path.is_empty()) else {
         return Ok(());
@@ -583,36 +589,42 @@ fn merge_step_of(conn: &Connection, kind: Keyed) -> Result<bool> {
     };
     let at = (path.to_owned(), kind);
     // The slice this step merges, when a round is due or under way.
-    let slice = with_all(|all| {
-        let state = all.get_mut(&at)?;
+    let slice = with_all(|all| -> Result<_> {
+        let Some(state) = all.get_mut(&at) else {
+            return Ok(None);
+        };
         if state.round.is_none() {
             if state.entries.len() < ROUND_MIN.max(state.merged / ROUND_SHARE) {
-                return None;
+                return Ok(None);
+            }
+            // A failed transaction can leave candidates above the last
+            // committed row. A round must not advance past that row because
+            // SQLite can give those numbers out again.
+            let through = state.seen.min(highest_row(conn, kind)?);
+            if through <= state.through {
+                return Ok(None);
             }
             let mut entries: Vec<(i64, i64)> = state
                 .entries
-                .first
-                .iter()
-                .map(|(key, row)| (*key, *row))
-                .chain(state.entries.more.iter().copied())
-                .filter(|(_, row)| *row <= state.seen)
+                .pairs()
+                .filter(|(_, row)| *row <= through)
                 .collect();
             entries.sort_unstable();
             state.round = Some(Round {
                 entries,
                 merged: 0,
-                through: state.seen,
+                through,
             });
         }
-        let round = state.round.as_ref()?;
+        let round = state.round.as_ref().expect("round started above");
         let end = (round.merged + STEP_ENTRIES).min(round.entries.len());
-        Some((
+        Ok(Some((
             round.entries[round.merged..end].to_vec(),
             end == round.entries.len(),
             round.through,
             round.entries.len(),
-        ))
-    });
+        )))
+    })?;
     let Some((slice, last, through, entries)) = slice else {
         return Ok(false);
     };
@@ -656,13 +668,7 @@ fn merge_step_of(conn: &Connection, kind: Keyed) -> Result<bool> {
                 state.merged += entries;
                 let mut kept = Entries::default();
                 let mut before = Entries::default();
-                for (key, row) in state
-                    .entries
-                    .first
-                    .iter()
-                    .map(|(key, row)| (*key, *row))
-                    .chain(state.entries.more.iter().copied())
-                {
+                for (key, row) in state.entries.pairs() {
                     if row > through {
                         kept.add(key, row);
                     } else {

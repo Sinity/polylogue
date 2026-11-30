@@ -242,7 +242,7 @@ CREATE INDEX session_link_child ON session_link(child_id, kind);
 
 -- One event as readers see it, naming a piece of the parse it shows.
 CREATE TABLE event (
-  pk                INTEGER PRIMARY KEY,
+  pk                INTEGER PRIMARY KEY AUTOINCREMENT,
   id                TEXT NOT NULL,
   session_pk        INTEGER REFERENCES session(pk),
   position          INTEGER NOT NULL,

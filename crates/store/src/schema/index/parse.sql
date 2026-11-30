@@ -119,6 +119,7 @@ CREATE INDEX message_alias_name ON message_alias(name);
 
 -- One chain's parse of an event; content is the encoded event, then its data.
 CREATE TABLE event_parse (
+  pk                INTEGER PRIMARY KEY AUTOINCREMENT,
   input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
   chain             INTEGER NOT NULL,
   event_id          TEXT NOT NULL,
@@ -136,7 +137,7 @@ CREATE TABLE event_parse (
   content_start     INTEGER NOT NULL,
   content_length    INTEGER NOT NULL,
   data_length       INTEGER NOT NULL,
-  PRIMARY KEY (input_pk, chain, event_id)
+  UNIQUE (input_pk, chain, event_id)
 ) STRICT;
 CREATE INDEX event_parse_session ON event_parse(session_id) WHERE session_id IS NOT NULL;
 CREATE INDEX event_parse_group ON event_parse(content_group);
@@ -379,7 +380,7 @@ CREATE TABLE content_group_key (
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE event_parse_key (
   key               INTEGER NOT NULL,        -- the first eight bytes of the hash of event_parse.event_id
-  id                INTEGER NOT NULL,        -- event_parse.rowid
+  id                INTEGER NOT NULL,        -- event_parse.pk
   PRIMARY KEY (key, id)
 ) STRICT, WITHOUT ROWID;
 
