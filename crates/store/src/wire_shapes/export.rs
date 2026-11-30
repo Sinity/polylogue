@@ -114,14 +114,14 @@ fn accept(previous: Option<&ChainParse>, length: u64, step: &ParsePart) -> Resul
             if delivery.ordinal == cursor.last_ordinal && delivery.prefix_hash != cursor.prefix_hash
             {
                 return Err(StoreError::internal(
-                    "replayed export prefix differs from the committed callback body",
+                    "export returned different data for a part already stored",
                 ));
             }
             if matches!(delivery.source, ExportDeliverySource::Complete { .. })
                 && delivery.ordinal != cursor.last_ordinal
             {
                 return Err(StoreError::internal(
-                    "export replay completed before its kept callback prefix",
+                    "export ended before returning all the parts already stored",
                 ));
             }
             return Ok(false);

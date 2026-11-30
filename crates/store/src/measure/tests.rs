@@ -396,9 +396,9 @@ fn the_five_hour_block_phase_follows_the_chain_start() {
 }
 
 /// A sample whose reset is earlier than the sample is ignored and counted;
-/// the window shows the last good reading.
+/// the window shows the last valid sample.
 #[test]
-fn a_stale_reading_is_counted_and_never_shown() {
+fn a_stale_sample_is_counted_and_never_shown() {
     let hour = 3_600_000;
     let mut w = WriterArchive::new();
     let codex = [
@@ -423,7 +423,7 @@ fn a_stale_reading_is_counted_and_never_shown() {
     let r = pool.reader().unwrap();
     let o = quota::quota(&r, T0 + 3 * hour + 1, KNOWN).unwrap();
     let tool = o.tools.iter().find(|t| t.tool == "codex").unwrap();
-    assert_eq!(tool.stale_parses, 1);
+    assert_eq!(serde_json::to_value(tool).unwrap()["stale_samples"], 1);
     assert_eq!(tool.windows[0].used_percent, Some(20.0));
 }
 
