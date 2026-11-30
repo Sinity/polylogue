@@ -26,6 +26,70 @@ fn append(path: &Path, bytes: &[u8]) {
 }
 
 #[test]
+fn browser_import_mixes_native_and_normalized_provider_records() {
+    let home = ClaudeHome::new();
+    let captures = [
+        (
+            "chatgpt",
+            "native-chat",
+            json!({"provider":"chatgpt", "provider_session_id":"native-chat"}),
+            json!({
+                "id":"native-chat", "current_node":"node",
+                "mapping":{"node":{"id":"node","parent":null,"children":[],"message":{
+                    "id":"chat-first","author":{"role":"user"},
+                    "content":{"content_type":"text","parts":["ChatGPT message"]}}}}
+            }),
+            "ChatGPT message",
+        ),
+        (
+            "grok",
+            "native-grok",
+            json!({"provider":"grok", "provider_session_id":"native-grok"}),
+            json!({
+                "conversation":{"conversationId":"native-grok","title":"Native conversation"},
+                "responses":[{"responseId":"grok-first","sender":"HUMAN","message":"Native message"}]
+            }),
+            "Native message",
+        ),
+        (
+            "grok",
+            "normalized-grok",
+            json!({"provider":"grok", "provider_session_id":"normalized-grok",
+                "turns":[{"provider_turn_id":"grok-turn","role":"user","text":"Normalized message"}]}),
+            serde_json::Value::Null,
+            "Normalized message",
+        ),
+    ];
+    let (mut engine, _lock) = engine(&home, 1 << 20);
+    let options = ImportOptions {
+        origin: Some("browser-capture".into()),
+        ..Default::default()
+    };
+    for (provider, session, envelope, provider_json, text) in captures {
+        let path = home.dir.path().join(format!("{session}.json"));
+        let bytes = serde_json::to_vec(&json!({
+            "polylogue_capture_kind":"browser_llm_session", "schema_version":1,
+            "provenance":{"source_url":format!("https://{provider}.com/c/{session}"),
+                "captured_at":"2026-10-27T00:00:00Z"},
+            "session":envelope, "raw_provider_payload":provider_json,
+        }))
+        .unwrap();
+        append(&path, &bytes);
+        let report = engine.import_with_options(&[path], &options).unwrap();
+        assert!(report.pass.errors.is_empty(), "{report:?}");
+        let id = SessionId::parse(&format!("{provider}:{session}")).unwrap();
+        let messages = home.read(|reader| reader.messages(&id, false));
+        assert_eq!(
+            messages
+                .iter()
+                .map(polylogue_model::Message::text)
+                .collect::<Vec<_>>(),
+            [text],
+        );
+    }
+}
+
+#[test]
 fn claude_ai_keeps_the_first_message_in_each_capture_and_uses_the_latest_capture() {
     fn capture(text: &str, at: &str) -> Vec<u8> {
         serde_json::to_vec(&json!({

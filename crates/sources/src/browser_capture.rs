@@ -15,7 +15,7 @@
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 parser_modules! {
     mod files;
@@ -203,6 +203,15 @@ impl NativeShape {
             _ => None,
         }
     }
+
+    fn origin(self) -> &'static str {
+        match self {
+            Self::CodexCloud => crate::codex_cloud::ORIGIN,
+            Self::ChatGpt => crate::chatgpt::ORIGIN,
+            Self::ClaudeAi => crate::claude_ai::ORIGIN,
+            Self::Grok => crate::grok::ORIGIN,
+        }
+    }
 }
 
 /// The session mode of a provider's temporary chat, which the provider does
@@ -282,6 +291,8 @@ impl DocumentParser for Capture {
         let first_message = sink.out.messages.len();
         let first_session = sink.out.sessions.len();
         let mut elsewhere = false;
+        sink.records
+            .set_wire_origin(native.map(NativeShape::origin));
         match (native, raw) {
             (Some(NativeShape::CodexCloud), Some(raw)) => {
                 let result = serde_json::to_vec(raw)
@@ -327,6 +338,7 @@ impl DocumentParser for Capture {
                 ),
             },
         }
+        sink.records.set_wire_origin(None);
         let session = sink.out.sessions.last().map(|s| s.id.clone()).or_else(|| {
             let native = capture.pointer("/session/provider_session_id")?.as_str()?;
             session_id(origin, native)
