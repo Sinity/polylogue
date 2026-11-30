@@ -594,42 +594,42 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
     use polylogue_model::capture::{
         Accessibility, Classification, FileWalk, PatternFileCount, RootFileCounts,
     };
-    let morrow = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
-    let mut store = morrow
-        .reads()
-        .reader()
-        .unwrap()
-        .status(&polylogue_engine::parser_contracts())
+    let root = tempfile::tempdir().unwrap();
+    let mut config = crate::test_daemon::engine_config(root.path().join("home"));
+    config.reads_sources = false;
+    let runtime = crate::test_daemon::start_runtime(&root.path().join("archive"), config).unwrap();
+    let d = &runtime.daemon;
+    let _server = crate::daemon::server::Server::start(std::sync::Arc::clone(d)).unwrap();
+    let machine = "synthetic-walk";
+    d.writes
+        .coverage(FileWalk {
+            version: 1,
+            machine: machine.into(),
+            observed_at: polylogue_model::Timestamp::from_unix_ms(1_700_000_000_000).unwrap(),
+            roots: (0..20)
+                .map(|n| RootFileCounts {
+                    path_bytes: format!("/home/op/root-{n}").into_bytes(),
+                    status: Accessibility::Accessible,
+                    entries: (0..100)
+                        .map(|p| PatternFileCount {
+                            class: Classification::Collected,
+                            pattern: format!("pattern-{p}/**"),
+                            reason: None,
+                            files: 1,
+                            bytes: 10,
+                            newest_mtime_ms: None,
+                        })
+                        .collect(),
+                    unavailable_paths: Vec::new(),
+                })
+                .collect(),
+        })
         .unwrap();
-    store.unused = vec![("synthetic:field".into(), 2)];
-    store.unused_fields = 1;
-    store.file_walks = vec![FileWalk {
-        version: 1,
-        machine: "synthetic-host".into(),
-        observed_at: polylogue_model::Timestamp::from_unix_ms(1_700_000_000_000).unwrap(),
-        roots: (0..20)
-            .map(|n| RootFileCounts {
-                path_bytes: format!("/home/op/root-{n}").into_bytes(),
-                status: Accessibility::Accessible,
-                entries: (0..100)
-                    .map(|p| PatternFileCount {
-                        class: Classification::Collected,
-                        pattern: format!("pattern-{p}/**"),
-                        reason: None,
-                        files: 1,
-                        bytes: 10,
-                        newest_mtime_ms: None,
-                    })
-                    .collect(),
-                unavailable_paths: Vec::new(),
-            })
-            .collect(),
-    }];
-    let daemon = crate::test_daemon::start("synthetic source");
-    let d = &daemon.daemon;
-    let mut snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), 0);
-    snapshot.store = Ok(store);
-    *d.status_snapshot.latest.locked() = LatestSnapshot::Read(std::sync::Arc::new(snapshot));
+    let mut wait = crate::test_daemon::Call::new("status", serde_json::json!({"wait":"60s"}));
+    wait.deadline = command_surface::Deadline::None;
+    let caught_up = crate::protocol::into_value(wait.answer(d)).unwrap();
+    assert_eq!(caught_up["caught_up"], true, "{caught_up}");
+    assert_eq!(caught_up["store"]["file_walks"][0]["machine"], machine);
     d.status.update(|status| {
         status.last_pass.archive_write = polylogue_store::ArchiveWriteWork {
             blobs_prepared: 1,
@@ -670,29 +670,35 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
         text.chars().count()
     );
     let value = default.value().unwrap();
+    let compact = &value["store"]["file_walks"][0];
     assert!(value["last_pass"].get("archive_write").is_none());
-    assert_eq!(
-        value["store"]["file_walks"][0]["roots"][19]["path"],
-        "/home/op/root-19"
-    );
-    assert_eq!(
-        value["store"]["file_walks"][0]["roots"][0]["collected"],
-        100
-    );
+    assert_eq!(compact["roots"][19]["path"], "/home/op/root-19");
+    assert_eq!(compact["roots"][0]["collected"], 100);
     let details = request(true);
     let value = details.value().unwrap();
     assert_eq!(
         value["last_pass"]["archive_write"]["decoded_bytes_prepared"],
         512
     );
+    let detailed = &value["store"]["file_walks"][0];
     assert_eq!(
-        value["store"]["file_walks"][0]["roots"][19]["entries"][99]["pattern"],
+        detailed["roots"][19]["entries"][99]["pattern"],
         "pattern-99/**"
     );
-    assert_eq!(
-        value["store"]["unused"],
-        serde_json::json!([["synthetic:field", 2]])
-    );
+
+    let mut store = d
+        .reads
+        .reader()
+        .unwrap()
+        .status(&polylogue_engine::parser_contracts())
+        .unwrap();
+    store.unused = vec![("synthetic:field".into(), 2)];
+    store.unused_fields = 1;
+    let compact = crate::protocol::status::Store::from_snapshot(store.clone(), false, &[], machine);
+    let detailed = crate::protocol::status::Store::from_snapshot(store, true, &[], machine);
+    assert!(compact.unused.is_empty());
+    assert_eq!(compact.unused_fields, 1);
+    assert_eq!(detailed.unused, [("synthetic:field".into(), 2)]);
 }
 
 #[test]
