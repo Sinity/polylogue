@@ -459,21 +459,23 @@ fn search_text_committed_between_pages_continues_without_reporting_a_session_edi
     for (session, messages) in three_sessions() {
         fixture.write_session(session, messages);
     }
+    let first = fixture_query(&fixture, "sessions | sort by id", None, 1).unwrap();
     // Search work queued for text already stored, as a re-parse queues it,
     // with no change to any session's records. The writer's search threads
     // settle the queue on their own schedule, so the queued state between
     // the pages is made directly in the index's queue; the writer settles it.
-    polylogue_store::archive::open_write(
+    let queued = polylogue_store::archive::open_write(
         &fixture.archive.index_db(),
         polylogue_store::archive::cache::SETUP,
     )
     .unwrap()
-    .execute_batch(
+    .execute(
         "INSERT INTO search_pending(text_id, fts_table)
          SELECT id, 1 FROM text WHERE indexed & 1 <> 0 LIMIT 1",
+        [],
     )
     .unwrap();
-    let first = fixture_query(&fixture, "sessions | sort by id", None, 1).unwrap();
+    assert_eq!(queued, 1);
     fixture.writer.finish_search().unwrap();
     assert_eq!(
         fixture_query(&fixture, "sessions | sort by id", first["next"].as_str(), 1).unwrap()["rows"]
