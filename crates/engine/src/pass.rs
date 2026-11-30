@@ -699,9 +699,12 @@ impl Engine {
         }
 
         let mut seen = HashSet::new();
+        // A path planned before and never read (a turn that yielded first)
+        // is new work, read in its turn with the other new files, not a
+        // changed file read ahead of them.
         let (fresh, found): (Vec<_>, Vec<_>) = found
             .into_iter()
-            .partition(|f| !self.inputs.contains_key(&f.path));
+            .partition(|f| self.inputs.get(&f.path).is_none_or(InputState::never_read));
         // Give already watched files that changed a turn before a discovery
         // backlog. Unchanged paths are planned after stored catch-up, from
         // the checkpoints it leaves.
