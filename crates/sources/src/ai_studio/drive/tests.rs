@@ -599,3 +599,91 @@ fn pending_names_decode_only_plain_hex_pairs() {
     assert_eq!(decode("3"), None);
     assert_eq!(decode("zz"), None);
 }
+
+#[test]
+fn attachments_fetch_only_the_prompt_head_and_keep_exact_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = FakeDrive::start();
+    provider.create("prompt", "A synthetic prompt", "2026-09-01T00:00:00Z");
+    provider.create_elsewhere("asset", "A synthetic blob", "2026-09-01T00:00:00Z");
+    provider.mime("asset", "application/octet-stream");
+    provider.save(
+        "asset",
+        "asset-revision",
+        "2026-09-01T01:00:00Z",
+        b"\0sample\xff",
+    );
+    let document = |text| {
+        serde_json::to_vec(&serde_json::json!({
+        "chunkedPrompt": {"chunks": [{"role":"user", "text":text, "driveDocument":{"fileId":"asset"}}]}
+    })).unwrap()
+    };
+    let old = document("earlier text");
+    let head = document("current text");
+    provider.save("prompt", "old", "2026-09-01T02:00:00Z", &old);
+    provider.save("prompt", "head", "2026-09-01T03:00:00Z", &head);
+    let mut drive = collector(&provider, dir.path());
+    drive.spool = dir.path().join("polylogue/drive/ai-studio");
+    let stop = AtomicBool::new(false);
+
+    drive.sync(&stop).unwrap();
+    assert_eq!(std::fs::read(drive.spool.join("prompt.json")).unwrap(), old);
+    assert!(
+        !provider
+            .seen()
+            .iter()
+            .any(|request| request.contains("/files/asset?"))
+    );
+    drive.advance(&|_, _, _| Ok(true)).unwrap();
+    drive.sync(&stop).unwrap();
+
+    let receipt = assets::AssetBody {
+        prompt: assets::PromptBody {
+            id: "prompt".into(),
+            revision: "head".into(),
+            hash: polylogue_model::BlobHash::of(&head),
+            size: head.len() as u64,
+        },
+        id: "asset".into(),
+        version: "asset-revision".into(),
+        mime: "application/octet-stream".into(),
+        hash: polylogue_model::BlobHash::of(b"\0sample\xff"),
+        size: 8,
+    };
+    let path = receipt.path(&drive.spool);
+    assert_eq!(
+        std::fs::read(drive.spool.join("prompt.json")).unwrap(),
+        head
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"\0sample\xff");
+    assert_eq!(
+        assets::AssetBody::from_path(&path).unwrap().version,
+        "asset-revision"
+    );
+
+    drive
+        .advance(&|path, _, _| Ok(path.extension().is_some_and(|ext| ext == "json")))
+        .unwrap();
+    assert!(path.exists());
+    drive
+        .advance(&|_, hash, size| {
+            assert_eq!((hash, size), (receipt.hash, receipt.size));
+            Ok(true)
+        })
+        .unwrap();
+    assert!(!path.exists());
+    let count = provider
+        .seen()
+        .iter()
+        .filter(|path| path.contains("/files/asset?alt=media"))
+        .count();
+    drive.sync(&stop).unwrap();
+    assert_eq!(
+        provider
+            .seen()
+            .iter()
+            .filter(|path| path.contains("/files/asset?alt=media"))
+            .count(),
+        count
+    );
+}

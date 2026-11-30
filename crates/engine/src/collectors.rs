@@ -123,7 +123,14 @@ impl CollectorArchive {
                 .known_watched_input_at(&self.machine, path.as_os_str().as_encoded_bytes())
                 .map_err(|e| keep(e.into()))?;
             let Some(known) = known else { return Ok(false) };
-            if known.format != origin || known.stored != length || known.chain.is_none() {
+            let owned_side_file = polylogue_sources::origin::by_name(&known.format)
+                .and_then(|spec| spec.side_file)
+                .and_then(|side_file| side_file(path))
+                .is_some_and(|side| side.tool == origin);
+            if (known.format != origin && !owned_side_file)
+                || known.stored != length
+                || known.chain.is_none()
+            {
                 return Ok(false);
             }
             let facts = match std::fs::metadata(path) {

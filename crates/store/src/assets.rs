@@ -98,7 +98,13 @@ row! {
              JOIN input_key i ON i.pk=m.input_pk AND i.origin='ai-studio'
              JOIN inputs.container_member member ON member.input=i.id
              JOIN import_change change ON change.import_id='container:'||lower(hex(member.container))
-             WHERE s.id=?1 ORDER BY import_id";
+             WHERE s.id=?1
+             UNION
+             SELECT 'drive-attachment:'||side.input,max(observed.commit_number)
+             FROM side_file side JOIN inputs.observation observed ON observed.input=side.input
+             JOIN inputs.input body ON body.id=side.input AND body.origin='ai-studio-drive-attachment'
+             WHERE side.session_id=?1 GROUP BY side.input
+             ORDER BY import_id";
     }
 }
 
@@ -126,12 +132,23 @@ fn asset_source(
     cut: Option<Position>,
 ) -> Result<Option<AssetSource>> {
     let through = cut.map(|position| position.inputs);
-    let extents = &AssetExtent::OF_CHAIN;
     let Some(AssetRevision { chain, length }) =
         conn.maybe(&AssetRevision::LATEST, params![input, through])?
     else {
         return Ok(None);
     };
+    asset_on_chain(index, conn, input, chain, length, through)
+}
+
+fn asset_on_chain(
+    index: &Connection,
+    conn: &Connection,
+    input: &str,
+    chain: i64,
+    length: i64,
+    through: Option<u64>,
+) -> Result<Option<AssetSource>> {
+    let extents = &AssetExtent::OF_CHAIN;
     let length =
         u64::try_from(length).map_err(|_| crate::StoreError::stored(0, "negative asset length"))?;
     if length == 0 {
@@ -326,9 +343,15 @@ impl Reader<'_> {
         session: &polylogue_model::SessionId,
     ) -> Result<Option<polylogue_model::BlobHash>> {
         let conn = self.conn()?;
-        // The join below reads every message row of the session; an archive
-        // that holds no import has nothing for it to find.
-        if !conn.one(&ImportMembersExist::CHECK, [])?.present {
+        // Skip the message walk when the archive has no imports and this
+        // session has no watched attachment bodies.
+        if !conn.one(&ImportMembersExist::CHECK, [])?.present
+            && !conn.scalar::<bool>(
+                "SELECT EXISTS(SELECT 1 FROM side_file
+                WHERE session_id=?1 AND origin='ai-studio' AND kind='Drive attachment')",
+                [session.to_string()],
+            )?
+        {
             self.check()?;
             return Ok(None);
         }

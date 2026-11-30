@@ -108,7 +108,7 @@ An attachment is a stored entity, not a flag on a block:
   | ChatGPT export | `.dat` and named members, by file ID and the export's name maps; sandbox links through a resolver ported from Python Polylogue; generated-image metadata |
   | ChatGPT, claude.ai, Grok, Gemini and AI Studio pages | bytes the extension fetched ([extension.md](extension.md#live-capture)) |
   | claude.ai export | `extracted_content` as a document (the export has no bytes); bytes from captures |
-  | AI Studio | inline base64 and [verified attachment members of the original Takeout](capture.md#ai-studio-attachments-in-a-takeout) |
+  | AI Studio | inline base64, [attachments observed with a current Drive prompt](capture.md#ai-studio-attachments-from-drive), and [verified attachment members of the original Takeout](capture.md#ai-studio-attachments-in-a-takeout) |
   | Claude Code | inline base64 images, `tool_result` media, `paste-cache` |
   | Codex | inline `data:` images; `local_images` files, read when the rollout line is observed, because they are screenshots in paths that disappear. This is the one read outside a root, limited to paths a parsed record names; a missing file is `unavailable_at_source` |
   | Hermes | `pastes/`, `image_cache/` |

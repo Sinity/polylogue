@@ -1152,6 +1152,17 @@ pub static ORIGINS: &[OriginSpec] = &[
         ..LIVE
     },
     OriginSpec {
+        name: crate::ai_studio::drive::assets::ORIGIN,
+        arrival: Arrival::Spool,
+        support: Support::Kept,
+        route: Route::Capture,
+        root: Root::STATE,
+        locations: crate::ai_studio::drive::assets::LOCATIONS,
+        recognize: crate::ai_studio::drive::assets::recognize,
+        side_file: Some(crate::ai_studio::drive::assets::side_file),
+        ..LIVE
+    },
+    OriginSpec {
         name: crate::ai_studio::assets::ORIGIN,
         support: Support::Kept,
         route: Route::Copy,
