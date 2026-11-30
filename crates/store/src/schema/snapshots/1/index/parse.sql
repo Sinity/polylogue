@@ -80,7 +80,6 @@ CREATE INDEX message_parse_position ON message_parse(input_pk, chain, session_id
 CREATE INDEX message_parse_start ON message_parse(input_pk, chain, source_start);
 CREATE INDEX message_parse_response ON message_parse(input_pk, chain, response_key) WHERE response_key IS NOT NULL;
 CREATE INDEX message_parse_content ON message_parse(input_pk, chain, content_name, source_start) WHERE content_name IS NOT NULL;
-CREATE INDEX message_parse_hash ON message_parse(hash);
 CREATE INDEX message_parse_group ON message_parse(content_group);
 
 -- The message parses an input still holds: a content-named message a more
