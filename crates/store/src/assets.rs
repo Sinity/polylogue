@@ -91,7 +91,14 @@ row! {
              JOIN input_key i ON i.pk=m.input_pk
              JOIN import_member im ON im.input=i.id
              LEFT JOIN import_change c ON c.import_id=im.import_id
-             WHERE s.id=?1 ORDER BY im.import_id";
+             WHERE s.id=?1
+             UNION
+             SELECT change.import_id,change.commit_number
+             FROM session s JOIN message m ON m.session_pk=s.pk
+             JOIN input_key i ON i.pk=m.input_pk AND i.origin='ai-studio'
+             JOIN inputs.container_member member ON member.input=i.id
+             JOIN import_change change ON change.import_id='container:'||lower(hex(member.container))
+             WHERE s.id=?1 ORDER BY import_id";
     }
 }
 
@@ -222,6 +229,7 @@ pub enum AssetRow {
         name: Option<String>,
         media_type: Option<String>,
         size: Option<u64>,
+        target: Option<polylogue_sources::origin::AssetTarget>,
     },
     Sidecar {
         input: String,
@@ -367,7 +375,11 @@ fn visit_import_members(
         } = row;
         let details: serde_json::Value = serde_json::from_str(&details)?;
         if let Some(member) = details.get("import") {
-            let membership: ImportMember = serde_json::from_value(member.clone())?;
+            let mut membership: ImportMember = serde_json::from_value(member.clone())?;
+            membership.format = details
+                .get("import_format")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
             if !membership.is_valid() {
                 return Err(StoreError::internal(
                     "unsupported or invalid import membership",
@@ -488,17 +500,19 @@ struct MetadataRow<'a> {
     name: Option<&'a str>,
     media_type: Option<&'a str>,
     size: Option<String>,
+    target: Option<polylogue_sources::origin::AssetTarget>,
 }
 
 /// Stores one asset metadata row; true only when the stored row changed.
 fn put_metadata(conn: &Connection, row: &MetadataRow<'_>) -> Result<bool> {
     let changed = conn.execute(
-        "INSERT INTO import_asset_metadata VALUES (?1,?2,?3,?4,?5,?6,?7)
+        "INSERT INTO import_asset_metadata VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
          ON CONFLICT(input,sidecar,position) DO UPDATE SET
            source_id=excluded.source_id,name=excluded.name,
-           media_type=excluded.media_type,size=excluded.size
-         WHERE (source_id,name,media_type,size)
-           IS NOT (excluded.source_id,excluded.name,excluded.media_type,excluded.size)",
+           media_type=excluded.media_type,size=excluded.size,
+           container=excluded.container,blob=excluded.blob
+         WHERE (source_id,name,media_type,size,container,blob)
+           IS NOT (excluded.source_id,excluded.name,excluded.media_type,excluded.size,excluded.container,excluded.blob)",
         params![
             row.input,
             row.sidecar,
@@ -506,7 +520,9 @@ fn put_metadata(conn: &Connection, row: &MetadataRow<'_>) -> Result<bool> {
             row.source_id,
             row.name,
             row.media_type,
-            row.size
+            row.size,
+            row.target.as_ref().map(|target| target.container.0.as_slice()),
+            row.target.as_ref().map(|target| target.blob.0.as_slice()),
         ],
     )?;
     Ok(changed > 0)
@@ -551,6 +567,7 @@ pub(crate) fn install(
 ) -> Result<()> {
     crate::fault::check("assets.install", "")?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut changed_containers = std::collections::BTreeSet::new();
     while let Some(item) = staged.next_item()? {
         match serde_json::from_reader(item.reader)? {
             AssetRow::Member {
@@ -568,6 +585,7 @@ pub(crate) fn install(
                 name,
                 media_type,
                 size,
+                target,
             } => {
                 let ordinal = crate::to_i64(ordinal, "too many asset metadata entries")?;
                 let row = MetadataRow {
@@ -578,10 +596,14 @@ pub(crate) fn install(
                     name: name.as_deref(),
                     media_type: media_type.as_deref(),
                     size: size.map(|n| n.to_string()),
+                    target,
                 };
                 let changed = put_metadata(&tx, &row)?;
                 if changed {
                     count_input_change(&tx, &input)?;
+                    if let Some(target) = target {
+                        changed_containers.insert(target.container.0.to_vec());
+                    }
                 }
             }
             AssetRow::Sidecar {
@@ -605,6 +627,13 @@ pub(crate) fn install(
                 }
             }
             AssetRow::ResetMetadata { input, sidecar } => {
+                let mut containers = tx.prepare_cached(
+                    "SELECT DISTINCT container FROM import_asset_metadata
+                     WHERE input=?1 AND sidecar=?2 AND container IS NOT NULL",
+                )?;
+                for container in containers.query_map(params![input, sidecar], |row| row.get(0))? {
+                    changed_containers.insert(container?);
+                }
                 if reset_metadata(&tx, &input, &sidecar)? {
                     count_input_change(&tx, &input)?;
                 }
@@ -616,6 +645,12 @@ pub(crate) fn install(
                 )?;
             }
         }
+    }
+    for container in &changed_containers {
+        count_import_change(
+            &tx,
+            &format!("container:{}", polylogue_model::hex(container)),
+        )?;
     }
     tx.commit()?;
     Ok(())

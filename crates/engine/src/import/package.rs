@@ -874,7 +874,7 @@ fn classify(
                         && origin
                             .assets
                             .as_ref()
-                            .is_some_and(|assets| (assets.member_id)(&relative).is_some())
+                            .is_some_and(|assets| (assets.keep_container)(&relative))
                 })
             });
             if attachment {

@@ -19,6 +19,11 @@ impl Engine {
                 .find_map(|rules| (rules.member_id)(member))
                 .map(str::to_owned);
             let sidecar = export_assets()
+                .filter(|rules| {
+                    rules
+                        .sidecar_origin
+                        .is_none_or(|origin| source.membership.format.as_deref() == Some(origin))
+                })
                 .find_map(|rules| (rules.sidecar_kind)(member))
                 .map(str::to_owned);
             // Attachments resolve through their import's rows: a
@@ -80,6 +85,7 @@ impl Engine {
                             name: metadata.name,
                             media_type: metadata.media_type,
                             size: metadata.size,
+                            target: metadata.target,
                         },
                     )
                     .map_err(|e| e.to_string())?;

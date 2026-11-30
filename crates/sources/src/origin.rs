@@ -541,6 +541,10 @@ pub struct CollectorPaths<'a> {
 pub struct ExportAssets {
     /// The asset ID a member file holds, from its path in the export.
     pub member_id: fn(&str) -> Option<&str>,
+    /// A packaged member whose whole body belongs to an attachment.
+    pub keep_container: fn(&str) -> bool,
+    /// The origin a sidecar must declare, when its path alone is insufficient.
+    pub sidecar_origin: Option<&'static str>,
     /// The kind of sidecar a member is, from its path in the export.
     pub sidecar_kind: fn(&str) -> Option<&str>,
     /// Reads a sidecar, one asset's metadata at a time.
@@ -561,6 +565,14 @@ pub struct AssetMetadata {
     pub name: Option<String>,
     pub media_type: Option<String>,
     pub size: Option<u64>,
+    pub target: Option<AssetTarget>,
+}
+
+/// An exact member body in a named source container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AssetTarget {
+    pub container: polylogue_model::BlobHash,
+    pub blob: polylogue_model::BlobHash,
 }
 
 /// A web chat: the page that shows one conversation is
@@ -610,6 +622,8 @@ impl OriginSpec {
     pub fn importable(&self) -> bool {
         self.support == Support::Parsed
             || (self.support == Support::NoParser && !self.capture.is_row_dump())
+            || (self.support == Support::Kept
+                && matches!(self.import.alone, StandaloneRule::Structure(_)))
     }
 
     /// Whether this origin claims a file found at one of its locations: a
@@ -1133,8 +1147,22 @@ pub static ORIGINS: &[OriginSpec] = &[
             actions: false,
             import_job: false,
         }),
+        assets: Some(crate::ai_studio::assets::RULES),
         collector: Some(crate::ai_studio::drive::COLLECTOR),
         ..LIVE
+    },
+    OriginSpec {
+        name: crate::ai_studio::assets::ORIGIN,
+        support: Support::Kept,
+        route: Route::Copy,
+        recognize: crate::ai_studio::assets::recognize,
+        import: Import {
+            alone: StandaloneRule::Structure("AI Studio Drive asset evidence"),
+            member: None,
+            holds_package: |_| false,
+        },
+        side_file: Some(|_| Some(SideFile::unlinked("ai-studio", SideKind::ExportAsset))),
+        ..IMPORTED
     },
     OriginSpec {
         import: Import {

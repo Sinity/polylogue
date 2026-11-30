@@ -20,4 +20,11 @@ pub const STEPS: &[InPlaceStep] = &[
         group: "parse",
         sql: "DROP INDEX IF EXISTS message_parse_hash;",
     },
+    InPlaceStep {
+        name: "identify asset sidecars by original container and blob",
+        group: "parse",
+        sql: "ALTER TABLE import_asset_metadata ADD COLUMN container BLOB;
+              ALTER TABLE import_asset_metadata ADD COLUMN blob BLOB;
+              CREATE INDEX import_asset_metadata_container ON import_asset_metadata(container, source_id) WHERE container IS NOT NULL;",
+    },
 ];

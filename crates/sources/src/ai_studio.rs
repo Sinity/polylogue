@@ -1042,6 +1042,7 @@ impl ExportParser for Listing {
     }
 }
 
+pub mod assets;
 pub mod drive;
 
 #[cfg(test)]
