@@ -732,16 +732,29 @@ fn a_receipt_sent_while_the_writer_is_busy_is_committed_by_the_stop_and_read_by_
         .unwrap();
     assert_eq!(row.events, ["delivered"]);
     assert_eq!(body, startup["prepared"]["text"].as_str().unwrap());
+    // The restarted daemon goes on committing index rows (its first pass,
+    // its stage records), so its scope index can be newer than the brief's
+    // read; the brief then leaves the scope rows out with that reason
+    // (agent-context.md, scope index). The delta from the committed
+    // receipt is what this checks, and nothing else may be left out.
+    d.wait_for(|_| true);
     let resume = brief(&d, "busy-delivery-resume", StartSource::Resume);
     assert_eq!(resume["prepared"]["refs"], serde_json::json!([]));
-    assert_eq!(resume["prepared"]["left_out"], serde_json::json!([]));
+    let scope_newer = serde_json::json!({
+        "item": "live sessions, open Beads, recent sessions",
+        "reason": "the scope index is newer than this brief's read. Check `polylogue status`.",
+    });
+    let left_out = resume["prepared"]["left_out"].as_array().unwrap();
+    assert!(
+        left_out.iter().all(|entry| *entry == scope_newer),
+        "{left_out:?}"
+    );
     assert!(
         resume["prepared"]["text"]
             .as_str()
             .unwrap()
             .contains("Nothing changed.")
     );
-    d.wait_for(|_| true);
     let status = crate::test_answers::ok(
         crate::test_daemon::Call::new("status", serde_json::json!({})).answer(&d.daemon),
     );
