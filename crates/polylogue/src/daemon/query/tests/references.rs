@@ -4,9 +4,7 @@ use super::*;
 
 #[test]
 fn conversation_urls_select_sessions_by_declared_shape() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fx = polylogue_store::fixture::Fixture::new(dir.path()).unwrap();
-    for (index, id) in [
+    let sessions = [
         "chatgpt:a%2Fb",
         "chatgpt:a%2fb",
         "chatgpt:a%61b",
@@ -22,28 +20,21 @@ fn conversation_urls_select_sessions_by_declared_shape() {
     ]
     .into_iter()
     .enumerate()
-    {
-        let session = fx
-            .session(SessionFacts {
-                id,
-                ..Default::default()
-            })
-            .unwrap();
+    .map(|(index, id)| {
         let origin = id.split_once(':').unwrap().0;
-        fx.message(
-            session,
-            MessageFacts {
-                id: &format!("{origin}:provider-message-{index}"),
-                role: "user",
-                written_by: "human",
-                prompt_kind: Some("prose"),
-                text: Some("original provider session"),
-                ..Default::default()
-            },
+        (
+            session(id),
+            vec![msg(
+                id,
+                &format!("{origin}:provider-message-{index}"),
+                Role::User,
+                "original provider session",
+                None,
+            )],
         )
-        .unwrap();
-    }
-    let archive = TestArchive { _dir: dir, fx };
+    })
+    .collect();
+    let archive = written(sessions);
     for (url, expected) in [
         ("https://chatgpt.com/c/a%2Fb", "chatgpt:a%2Fb"),
         ("https://chatgpt.com/c/a%2fb", "chatgpt:a%2fb"),
@@ -88,27 +79,16 @@ fn conversation_urls_select_sessions_by_declared_shape() {
 
 #[test]
 fn a_block_reference_names_its_block_message_and_session() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut fx = polylogue_store::fixture::Fixture::new(dir.path()).unwrap();
-    let session = fx
-        .session(SessionFacts {
-            id: "test:session",
-            ..Default::default()
-        })
-        .unwrap();
-    fx.message(
-        session,
-        MessageFacts {
-            id: "test:message",
-            role: "user",
-            written_by: "human",
-            prompt_kind: Some("prose"),
-            text: Some("synthetic"),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let w = TestArchive { _dir: dir, fx };
+    let w = written(vec![(
+        session("test:session"),
+        vec![msg(
+            "test:session",
+            "test:message",
+            Role::User,
+            "synthetic",
+            None,
+        )],
+    )]);
     let blocks = q(&w, "blocks where block:test:message#0");
     assert_eq!(blocks["count"], 1, "{blocks}");
     assert_eq!(

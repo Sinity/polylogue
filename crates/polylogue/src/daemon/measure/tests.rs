@@ -1,35 +1,35 @@
 use super::run;
-use polylogue_store::fixture::{Fixture, MessageFacts, SessionFacts};
+use polylogue_model::{Block, Role, Session, SessionId, SessionKind, Usage};
+use polylogue_store::fixture::writer::{WriterArchive, message_in};
 use query_language::time::DaySetting;
 
 #[test]
 fn measures_on_a_fresh_reader_see_current_tags_without_a_preceding_query() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(dir.path()).unwrap();
+    let mut f = WriterArchive::new();
     for id in ["codex:shown", "codex:hidden"] {
-        let session = f
-            .session(SessionFacts {
-                id,
-                kind: "main",
-                ..Default::default()
-            })
-            .unwrap();
-        f.message(
-            session,
-            MessageFacts {
-                id: &format!("{id}:reply"),
-                at: Some(1_700_000_000_000),
-                model: Some("test"),
-                role: "assistant",
-                written_by: "model",
-                cost_nusd: Some(5_000_000),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        // 20 000 input tokens at 250 nano-USD each: a known cost of 5 000 000
+        // nano-USD from a priced model's usage.
+        let mut reply = message_in(
+            id,
+            &format!("{id}:reply"),
+            Role::Assistant,
+            1_700_000_000_000,
+            vec![Block::Text {
+                text: "reply".into(),
+            }],
+        );
+        reply.model = Some("claude-3-haiku-20240307".into());
+        reply.usage = Usage {
+            input: Some(20_000),
+            output: Some(0),
+            ..Usage::default()
+        };
+        f.write_session(
+            Session::new(SessionId::parse(id).unwrap(), SessionKind::Main),
+            vec![reply],
+        );
     }
-    f.note("hidden", None, None, "session:codex:hidden")
-        .unwrap();
+    f.note("hidden", None, None, "session:codex:hidden");
     let day = DaySetting::new(jiff::tz::TimeZone::UTC, "00:00:00".parse().unwrap()).unwrap();
     let pool = f.reads().unwrap();
 

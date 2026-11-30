@@ -76,6 +76,47 @@ fn append_live_lines<K: AsRef<str>>(w: &mut WriterArchive, lines: &[(&str, K, i6
     w.write_output("spool", "hook-spool", "/spool", output, lines.len() as u64);
 }
 
+/// A person's prompt in session `n` at `at` ms.
+fn prompt(n: &str, at: i64) -> polylogue_model::Message {
+    polylogue_store::fixture::writer::message_in(
+        &sid(n).to_string(),
+        &format!("claude-code:{n}-prompt"),
+        polylogue_model::Role::User,
+        at,
+        vec![polylogue_model::Block::Text {
+            text: "a prompt".into(),
+        }],
+    )
+}
+
+/// As [`hooks`], with each line's minutes counted from `at` ms instead of
+/// [`T0`].
+fn append_hooks_at(w: &mut WriterArchive, lines: &[(&str, &str, i64, Json)], at: i64) {
+    let shifted: Vec<(&str, String, i64, Json)> = lines
+        .iter()
+        .map(|(s, kind, min, data)| (*s, format!("hook_{kind}"), *min, data.clone()))
+        .collect();
+    let events: Vec<Event> = shifted
+        .iter()
+        .map(|(s, kind, min, data)| Event {
+            session: Some(sid(s)),
+            kind: kind.clone(),
+            at: Timestamp::from_unix_ms(at + min * MIN),
+            at_quality: polylogue_model::TimeQuality::Intrinsic,
+            at_precision: Some(polylogue_model::Precision::Instant),
+            at_until: None,
+            after: None,
+            range: None,
+            data: data.clone(),
+        })
+        .collect();
+    let output = Output {
+        events,
+        ..Output::default()
+    };
+    w.write_output("spool", "hook-spool", "/spool", output, lines.len() as u64);
+}
+
 /// `(session, state, until in minutes after T0)` at `min` minutes.
 fn states(w: &WriterArchive, min: i64) -> Vec<(String, String, Option<i64>)> {
     let pool = ReadPool::open(&w.archive).unwrap();
@@ -211,21 +252,13 @@ fn live_state_is_total_for_sessions_without_hooks() {
     // ended; one whose transcript grew within the window is `unknown`, and
     // ended once the window has passed (live-sessions design §8: "Time-only
     // inference survives only as the `unknown` row").
-    use polylogue_store::fixture::{Fixture, SessionFacts};
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(&dir.path().join("archive")).unwrap();
-    f.session(SessionFacts {
-        id: "claude-code:old",
-        last: Some(T0 - 24 * 60 * MIN),
-        ..SessionFacts::default()
-    })
-    .unwrap();
-    f.session(SessionFacts {
-        id: "claude-code:new",
-        last: Some(T0),
-        ..SessionFacts::default()
-    })
-    .unwrap();
+    let mut f = WriterArchive::new();
+    for (id, last) in [("old", T0 - 24 * 60 * MIN), ("new", T0)] {
+        f.write_session(
+            Session::new(sid(id), SessionKind::Main),
+            vec![prompt(id, last)],
+        );
+    }
     let pool = f.reads().unwrap();
     let r = pool.reader().unwrap();
     let at = |min: i64| -> Vec<Value> {
@@ -258,37 +291,36 @@ fn live_state_is_total_for_sessions_without_hooks() {
 #[test]
 fn peers_are_symmetric() {
     // Peers are symmetric, through the live query.
-    use polylogue_store::fixture::{Fixture, SessionFacts};
-    let dir = tempfile::tempdir().unwrap();
-    let mut f = Fixture::new(&dir.path().join("archive")).unwrap();
+    let mut f = WriterArchive::new();
     let now = T0 + MIN;
-    // (id, latest event, waiting on, repo_root, cwd)
+    // d, e and f work in checkouts of one repository, whose root commit
+    // the repository lookups of their directories read.
+    let root = "1111111111111111111111111111111111111111";
+    f.repo_lookups = ["/x", "/y"]
+        .map(|path| polylogue_model::RepoLookup {
+            path: path.into(),
+            remote: None,
+            root_commits: vec![root.into()],
+        })
+        .into();
+    // (id, latest event, waiting on, cwd)
     let rows = [
-        ("a", "hook_pre_tool_use", None, None, "/src/tide"),
-        (
-            "b",
-            "hook_notification",
-            Some("permission"),
-            None,
-            "/src/tide",
-        ),
-        ("c", "hook_stop", None, None, "/src/tide/web"),
-        ("d", "hook_pre_tool_use", None, Some("r1"), "/x"),
-        ("e", "hook_stop", None, Some("r1"), "/y"),
-        ("f", "hook_stop", None, Some("r1"), "/y"),
+        ("a", "pre_tool_use", None, "/src/tide"),
+        ("b", "notification", Some("permission_request"), "/src/tide"),
+        ("c", "stop", None, "/src/tide/web"),
+        ("d", "pre_tool_use", None, "/x"),
+        ("e", "stop", None, "/y"),
+        ("f", "stop", None, "/y"),
     ];
-    for (id, event, waiting, repo, cwd) in rows {
-        let pk = f
-            .session(SessionFacts {
-                id: &format!("claude-code:{id}"),
-                cwd: Some(cwd),
-                last: Some(if id == "f" { T0 - 48 * 60 * MIN } else { T0 }),
-                ..SessionFacts::default()
-            })
-            .unwrap();
+    for (id, event, waiting, cwd) in rows {
         // f's latest line is two days old: it has ended.
         let at = if id == "f" { T0 - 48 * 60 * MIN } else { T0 };
-        f.live(pk, event, at, waiting, repo).unwrap();
+        let mut session = Session::new(sid(id), SessionKind::Main);
+        session.cwd = vec![cwd.into()];
+        f.write_session(session, vec![prompt(id, at)]);
+        let mut lines = vec![(id, event, 0, Json::Null)];
+        lines.extend(waiting.map(|kind| (id, kind, 0, Json::Null)));
+        append_hooks_at(&mut f, &lines, at);
     }
     let pool = f.reads().unwrap();
     let r = pool.reader().unwrap();

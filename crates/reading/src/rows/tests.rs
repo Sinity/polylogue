@@ -2,7 +2,22 @@ use super::*;
 use crate::records::{SelectedRecord, step};
 use polylogue_model::SessionId;
 use polylogue_model::read::ReadTarget;
-use polylogue_store::fixture::{Fixture, MessageFacts, SessionFacts};
+use polylogue_model::{Block, LinkKind, Role, Session, SessionKind};
+use polylogue_store::fixture::writer::{WriterArchive, link, message_in};
+
+/// A main session `id` holding one user message `message` with `text`.
+fn one_message(archive: &mut WriterArchive, id: &str, message: &str, text: &str) {
+    archive.write_session(
+        Session::new(SessionId::parse(id).unwrap(), SessionKind::Main),
+        vec![message_in(
+            id,
+            message,
+            Role::User,
+            1_000,
+            vec![Block::Text { text: text.into() }],
+        )],
+    );
+}
 
 fn last_record(
     reader: &Reader<'_>,
@@ -193,31 +208,13 @@ fn previous_coordinates_invert_the_existing_session_family_order() {
 #[test]
 fn singleton_and_empty_session_edges_have_no_shifted_fallback() {
     use ReadRecordKind::{Message, Session};
-    let root = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(root.path()).unwrap();
-    fixture
-        .session(SessionFacts {
-            id: "test:empty",
-            ..Default::default()
-        })
-        .unwrap();
-    let other = fixture
-        .session(SessionFacts {
-            id: "test:other",
-            ..Default::default()
-        })
-        .unwrap();
-    fixture
-        .message(
-            other,
-            MessageFacts {
-                id: "test:present",
-                role: "user",
-                text: Some("record"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let mut fixture = WriterArchive::new();
+    // A session its source states without any message.
+    fixture.write_session(
+        polylogue_model::Session::new(SessionId::parse("test:empty").unwrap(), SessionKind::Main),
+        vec![],
+    );
+    one_message(&mut fixture, "test:other", "test:present", "record");
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let reference = read_target("session:test:empty").unwrap();
@@ -264,28 +261,11 @@ fn singleton_and_empty_session_edges_have_no_shifted_fallback() {
 #[test]
 fn lineage_issue_coordinates_resume_and_reverse_at_both_family_boundaries() {
     use ReadRecordKind::{LinkIssue, Message, Session};
-    let root = tempfile::tempdir().unwrap();
-    let mut fixture = Fixture::new(root.path()).unwrap();
-    let target = fixture
-        .session(SessionFacts {
-            id: "test:child",
-            ..Default::default()
-        })
-        .unwrap();
+    let mut fixture = WriterArchive::new();
     fixture
-        .message(
-            target,
-            MessageFacts {
-                id: "test:own",
-                role: "user",
-                text: Some("own body"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    fixture
-        .link("test:missing", "test:child", "fork", None)
-        .unwrap();
+        .links
+        .push(link(LinkKind::Fork, "test:missing", "test:child"));
+    one_message(&mut fixture, "test:child", "test:own", "own body");
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let reference = read_target("session:test:child").unwrap();
