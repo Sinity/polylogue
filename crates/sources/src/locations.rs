@@ -333,6 +333,17 @@ const ANTIGRAVITY_IGNORED: &[(&str, &str)] = &[
     ("*.lock", "tool lock"),
 ];
 
+/// What the Antigravity IDE keeps under its data folder.
+const ANTIGRAVITY_IDE_LOCATIONS: &[Location] = &[
+    at("conversations/*.pb", SideKind::SessionFile),
+    at("brain/**", SideKind::AgentArtifact).session_directory("antigravity", 1),
+    at("annotations/*.pbtxt", SideKind::Annotation),
+    at("implicit/**", SideKind::Memory),
+    at("code_tracker/**", SideKind::FileHistory),
+    at("knowledge/**", SideKind::Knowledge),
+    at("user_settings.pb", SideKind::Settings),
+];
+
 pub static TOOLS: &[Tool] = &[
     Tool {
         name: "claude-code",
@@ -482,15 +493,24 @@ pub static TOOLS: &[Tool] = &[
             env: None,
             default: ".gemini/antigravity",
         },
-        locations: &[
-            at("conversations/*.pb", SideKind::SessionFile),
-            at("brain/**", SideKind::AgentArtifact).session_directory("antigravity", 1),
-            at("annotations/*.pbtxt", SideKind::Annotation),
-            at("implicit/**", SideKind::Memory),
-            at("code_tracker/**", SideKind::FileHistory),
-            at("knowledge/**", SideKind::Knowledge),
-            at("user_settings.pb", SideKind::Settings),
-        ],
+        locations: ANTIGRAVITY_IDE_LOCATIONS,
+        ignored: ANTIGRAVITY_IGNORED,
+    },
+    // The IDE as it installs since its rename keeps the same layout under
+    // its own data folder (`--app_data_dir antigravity-ide`); the earlier
+    // app's folder stays with what it wrote.
+    Tool {
+        name: "antigravity-ide",
+        profiles: None,
+        other_roots: &[],
+        user_projects: false,
+        parsed_by: None,
+        compressed: None,
+        root: Root {
+            env: None,
+            default: ".gemini/antigravity-ide",
+        },
+        locations: ANTIGRAVITY_IDE_LOCATIONS,
         ignored: ANTIGRAVITY_IGNORED,
     },
     Tool {

@@ -109,7 +109,10 @@ impl ExportParser for Atof {
         if value.str("atof_version") != Some("0.1") {
             sink.records.record(
                 "atof",
-                &RecordOutcome::skipped("unsupported ATOF version; original record kept"),
+                &RecordOutcome::unreadable(format!(
+                    "ATOF version {}; this reader reads version 0.1; the record is kept",
+                    value.str("atof_version").unwrap_or("not stated")
+                )),
             );
             return Ok(());
         }
@@ -118,8 +121,8 @@ impl ExportParser for Atof {
         else {
             sink.records.record(
                 "atof",
-                &RecordOutcome::skipped(
-                    "unsupported ATOF envelope or scope phase; original record kept",
+                &RecordOutcome::unreadable(
+                    "an ATOF envelope or scope phase this reader does not know; the record is kept",
                 ),
             );
             return Ok(());

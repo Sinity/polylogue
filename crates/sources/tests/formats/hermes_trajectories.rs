@@ -113,11 +113,11 @@ fn atif_future_versions_are_explicitly_unsupported_and_other_schema_keys_do_not_
     assert!(messages(&parsed).is_empty());
     assert!(sessions(&parsed).is_empty());
     assert!(
-        parsed["counts"]["skipped"]
+        parsed["counts"]["unreadable"]
             .as_object()
             .unwrap()
             .keys()
-            .any(|s| s.contains("unsupported ATIF"))
+            .any(|s| s.contains("unsupported ATIF") && s.contains("the file is kept"))
     );
     assert!(!(by_name("hermes").unwrap().recognize)(
         Path::new("other.json"),
@@ -252,7 +252,7 @@ fn atif_embedded_trajectories_need_a_unique_trajectory_id() {
         &serde_json::to_vec(&root).unwrap(),
     );
     assert_eq!(documents(&parsed).len(), 2);
-    let skipped: Vec<&String> = parsed["counts"]["skipped"]
+    let skipped: Vec<&String> = parsed["counts"]["unreadable"]
         .as_object()
         .unwrap()
         .keys()

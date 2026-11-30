@@ -48,15 +48,17 @@ fn hermes_atof_reports_are_input_owned_observations_without_conversations() {
 }
 
 #[test]
-fn hermes_atof_future_versions_and_bad_scope_phases_are_skipped_with_their_reason() {
+/// A record of a form the reader does not know is counted unreadable with
+/// its reason, so status shows it (docs/capture.md, Every file in one class).
+fn hermes_atof_future_versions_and_bad_scope_phases_are_unreadable_with_their_reason() {
     for (mut value, reason) in [
         (
             json!({"atof_version":"9","kind":"mark","uuid":"synthetic","timestamp":"2026-01-02T00:00:00Z","name":"future"}),
-            "atof: unsupported ATOF version; original record kept",
+            "atof: ATOF version 9; this reader reads version 0.1; the record is kept",
         ),
         (
             json!({"atof_version":"0.1","kind":"scope","scope_category":"future","category":"tool","uuid":"synthetic","timestamp":"2026-01-02T00:00:00Z","name":"terminal"}),
-            "atof: unsupported ATOF envelope or scope phase; original record kept",
+            "atof: an ATOF envelope or scope phase this reader does not know; the record is kept",
         ),
     ] {
         value["data"] = json!({"text":"literal kept evidence"});
@@ -65,7 +67,7 @@ fn hermes_atof_future_versions_and_bad_scope_phases_are_skipped_with_their_reaso
         assert!(sessions(&parsed).is_empty());
         assert!(messages(&parsed).is_empty());
         assert!(parsed["output"]["events"].as_array().unwrap().is_empty());
-        assert_eq!(parsed["counts"]["skipped"], json!({ (reason): 1 }));
+        assert_eq!(parsed["counts"]["unreadable"], json!({ (reason): 1 }));
     }
 }
 
@@ -114,9 +116,9 @@ fn hermes_verification_needs_its_schema_not_markers() {
         assert!(sessions(&parsed).is_empty());
         assert!(messages(&parsed).is_empty());
         assert!(parsed["output"]["events"].as_array().unwrap().is_empty());
-        let reason = "unsupported or absent Hermes verification schema version; original rows kept";
+        let reason = "a Hermes verification schema version this reader does not read (it reads version 1); the rows are kept";
         assert_eq!(
-            parsed["counts"]["skipped"],
+            parsed["counts"]["unreadable"],
             json!({
                 (format!("verification_events: {reason}")): 1,
                 (format!("meta: {reason}")): 1,
@@ -199,5 +201,10 @@ fn a_deleted_meta_row_clears_the_verification_schema_version() {
     let parsed = parse("hermes", "verification_evidence.db.jsonl", &raw);
     assert_eq!(events(&parsed, "hermes_verification_event").len(), 1);
     assert_eq!(events(&parsed, "hermes_verification_row_deleted").len(), 1);
-    assert!(!parsed["counts"]["skipped"].as_object().unwrap().is_empty());
+    assert!(
+        !parsed["counts"]["unreadable"]
+            .as_object()
+            .unwrap()
+            .is_empty()
+    );
 }

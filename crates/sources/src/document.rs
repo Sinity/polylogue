@@ -22,6 +22,15 @@ pub(crate) const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
 /// How many bytes of a document's start a recognizer sees, after the mark.
 pub(crate) const HEAD_LEN: usize = 64;
 
+/// The first bytes of a SQLite database file.
+pub(crate) const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
+
+/// Why a database file handed to a row-dump reader is not read: tools'
+/// databases are captured as rows where the tool keeps them, and their row
+/// dump is what a parser reads.
+pub(crate) const RAW_DATABASE: &str = "a SQLite database file, not its row dump: \
+     a tool's database is read as rows from where the tool keeps it, by the database capture";
+
 /// `bytes` without a leading byte order mark.
 pub(crate) fn after_byte_order_mark(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(BYTE_ORDER_MARK).unwrap_or(bytes)

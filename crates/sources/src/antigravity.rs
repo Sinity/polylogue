@@ -22,7 +22,16 @@ pub const VERSION: u32 = 1;
 parser_modules! {}
 
 pub const ORIGIN: &str = "antigravity";
-pub const LOCATIONS: &[&str] = &[".gemini/antigravity/conversations/**/*.pb", cli::LOCATION];
+/// The IDE's data folders under `~/.gemini`, each read by the language
+/// server started with that `--app_data_dir`: the earlier app's
+/// (`antigravity`) and the renamed IDE's (`antigravity-ide`).
+pub const DATA_DIRS: &[&str] = &["antigravity", "antigravity-ide"];
+
+pub const LOCATIONS: &[&str] = &[
+    ".gemini/antigravity/conversations/**/*.pb",
+    ".gemini/antigravity-ide/conversations/**/*.pb",
+    cli::LOCATION,
+];
 
 pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
     let head = head.bytes;
@@ -30,8 +39,11 @@ pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
         || (path.extension().is_some_and(|e| e == "pb")
             && path.ancestors().any(|p| {
                 p.file_name().is_some_and(|name| name == "conversations")
-                    && p.parent()
-                        .is_some_and(|p| p.ends_with(".gemini/antigravity"))
+                    && p.parent().is_some_and(|p| {
+                        DATA_DIRS
+                            .iter()
+                            .any(|dir| p.ends_with(Path::new(".gemini").join(dir)))
+                    })
             }))
         || path.extension().is_some_and(|e| e == "json")
             && ((String::from_utf8_lossy(head).contains("\"antigravity_language_server\"")
@@ -67,15 +79,50 @@ impl DocumentParser for ConversationFile {
             range: None,
             data: serde_json::json!({"hash":BlobHash::of(bytes).to_string(),"length":bytes.len()}),
         } });
-        records.record("conversation_file", &RecordOutcome::Used);
+        // The bytes are kept; the transcript in them is encrypted and is read
+        // from the language server's export, which the conversion record
+        // for this conversation tracks.
+        records.record(
+            "conversation_file",
+            &RecordOutcome::skipped(
+                "encrypted; its transcript is read from Antigravity's language server export",
+            ),
+        );
     }
 }
+/// What a conversion record says of its conversation. One not converted
+/// yet is counted with a reason a person can act on, so status shows how
+/// many wait and why; a converted one is read from its export.
+fn conversion_outcome(value: &Json) -> RecordOutcome {
+    match value.str("status") {
+        Some("converted") => RecordOutcome::Used,
+        Some("server_unavailable") => RecordOutcome::unreadable(format!(
+            "the conversation file is encrypted and waits for the language server of the \
+             Antigravity app that keeps ~/.gemini/{}, which runs while that app is open; \
+             every collector pass tries again",
+            value.str("dataDir").unwrap_or("antigravity")
+        )),
+        Some("not_converted") => RecordOutcome::unreadable(format!(
+            "Antigravity's language server did not convert the encrypted conversation file: {}; \
+             it is tried again when the file changes or another server runs",
+            value.str("error").unwrap_or("no reason given")
+        )),
+        _ => RecordOutcome::unreadable("an Antigravity conversion record of unknown status"),
+    }
+}
+
 pub(crate) struct Antigravity;
 static FIELDS: Fields = Fields::new(
     "record",
     &[
         ("source", Rule::Read(T::String)),
-        ("conversationFile", Rule::Read(T::String)),
+        ("conversationFile", Rule::Read(T::Object)),
+        ("conversationFile.size", Rule::Read(T::Number)),
+        ("conversationFile.modified_seconds", Rule::Read(T::Number)),
+        (
+            "conversationFile.modified_nanoseconds",
+            Rule::Read(T::Number),
+        ),
         ("cascadeId", Rule::Read(T::String)),
         ("markdown", Rule::Read(T::String)),
         ("title", Rule::Read(T::String)),
@@ -109,10 +156,17 @@ impl DocumentParser for Antigravity {
                     &[
                         ("source", Rule::Read(T::String)),
                         ("cascadeId", Rule::Read(T::String)),
-                        ("conversationFile", Rule::Read(T::String)),
+                        ("conversationFile", Rule::Read(T::Object)),
+                        ("conversationFile.size", Rule::Read(T::Number)),
+                        ("conversationFile.modified_seconds", Rule::Read(T::Number)),
+                        (
+                            "conversationFile.modified_nanoseconds",
+                            Rule::Read(T::Number),
+                        ),
                         ("status", Rule::Read(T::String)),
                         ("server_pid", Rule::Read(T::Number)),
                         ("error", Rule::Read(T::String)),
+                        ("dataDir", Rule::Read(T::String)),
                     ],
                 ),
             );
@@ -127,6 +181,7 @@ impl DocumentParser for Antigravity {
                 );
                 return;
             };
+            let outcome = conversion_outcome(&value);
             out.sessions
                 .push(Session::new(id.clone(), SessionKind::Main));
             out.events.push({
@@ -143,7 +198,7 @@ impl DocumentParser for Antigravity {
                     data: value,
                 }
             });
-            records.record("conversion", &RecordOutcome::Used);
+            records.record("conversion", &outcome);
             return;
         }
         records.fields("export", &value, &FIELDS);

@@ -70,8 +70,8 @@ impl ExportParser for Verification {
         } else if self.version.as_ref().and_then(Json::as_str) != Some("1") {
             sink.records.record(
                 table,
-                &RecordOutcome::skipped(
-                    "unsupported or absent Hermes verification schema version; original rows kept",
+                &RecordOutcome::unreadable(
+                    "a Hermes verification schema version this reader does not read (it reads version 1); the rows are kept",
                 ),
             );
             return Ok(());
