@@ -127,13 +127,14 @@ fn a_rolled_back_batch_does_not_advance_the_merge_position() {
 fn an_event_replacing_the_last_row_during_a_merge_stays_findable() {
     let dir = tempfile::tempdir().unwrap();
     let conn = index(dir.path());
-    conn.execute("INSERT INTO input_key(pk,id) VALUES (1,'input')", [])
+    conn.execute("INSERT INTO input_key(id) VALUES ('row keys test')", [])
         .unwrap();
+    let input = conn.last_insert_rowid();
     let insert = |id: &str| {
         conn.execute(
             "INSERT INTO event(id,position,kind,input_pk,content_group,content_start,content_length,data_length)
-             VALUES (?1,0,'message',1,1,0,0,0)",
-            [id],
+             VALUES (?1,0,'message',?2,1,0,0,0)",
+            params![id, input],
         )
         .unwrap();
         conn.last_insert_rowid()

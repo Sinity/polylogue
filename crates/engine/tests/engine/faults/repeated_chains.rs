@@ -219,6 +219,7 @@ const WRITE_ORDER: &[(&str, &str)] = &[
     ("message", "pk"),
     ("tool_call", "pk"),
     ("event", "pk"),
+    ("event_parse", "pk"),
     ("link", "pk"),
     ("document", "pk"),
     ("text", "id"),
