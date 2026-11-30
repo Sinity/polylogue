@@ -143,6 +143,13 @@ fn a_handle_reports_its_children_and_the_ones_to_come() {
     assert_eq!(reported.children[0].done, 4);
     assert_eq!(reported.children[0].total, Some(10));
     assert_eq!(reported.children[1].started, None);
+    // An uncounted parent names a phase but cannot tell when progress stopped.
+    let checked_at = reported.children[0].last_progress.unwrap().unix_ms() + 600_000;
+    assert_eq!(reported.seconds_without_progress(checked_at), None);
+    assert_eq!(
+        reported.children[0].seconds_without_progress(checked_at),
+        Some(600.)
+    );
     child.finish();
     stage.finish();
     let runs = take_finished_runs();

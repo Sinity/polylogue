@@ -209,6 +209,8 @@ fn caught_up_and_idle() {
     status.files = Some(files(&[
         ("claude-code", FileState::Read, 100_000),
         ("codex", FileState::Read, 12_592),
+        ("codex", FileState::Repeated, 3),
+        ("codex", FileState::Growing, 1),
         ("tool-context", FileState::Side, 34_100),
         ("pi", FileState::NoReader, 600),
         ("llm", FileState::NoReader, 98),
@@ -238,9 +240,12 @@ polylogue  ✓ up to date · checked 13:58, nothing new
            daemon 4479 · up 17h35m · polylogue 0.41.0 · prices 4f1c2a9be07d · /home/op/archive
 
 ARCHIVE    18,204 sessions · 1.92M messages · 412,330 tool calls · 3,110 documents
+           search ready
 
-FILES      147,390 stored (41.2 GiB)
-           112,592 parsed into sessions
+FILES      147,394 stored (41.2 GiB)
+           112,592 of 112,592 files parsed
+           1 partly read, waiting for a trailing record
+           3 covered by a newer copy
            34,100 side files, kept beside their sessions (30,402 linked to one):
              claude-code 31,240: tool outputs 18,410 · file history 9,102 · todos and tasks 2,215
                · shell snapshots 1,020 · debug logs 493
@@ -262,7 +267,16 @@ fn catching_up_after_a_start() {
     status.uptime_seconds = 6 * 60;
     status.caught_up = false;
     status.loop_status.busy = true;
-    status.store = Some(store(11_980, 1_240_000, 270_114, 2_040));
+    status.store = Some(crate::protocol::status::Store {
+        summaries_pending: 9_400,
+        search_pending: 210_000,
+        ..store(11_980, 1_240_000, 270_114, 2_040)
+    });
+    status.origins = vec![polylogue_store::read::OriginSessions {
+        origin: "codex".into(),
+        sessions: 2_500,
+        newest_active: Some(at(today(13, 50, 0))),
+    }];
     status.files = Some(files(&[
         ("claude-code", FileState::Read, 100_000),
         ("codex", FileState::Read, 12_592),
@@ -308,7 +322,7 @@ polylogue  ◐ catching up · about 25 min left
 
 NOW        parsing stored files, newest first
            ######################........  76%  112,592 of 147,392 files · 61 files/s · about 10 min left
-           parsed back to 3 Oct: sessions since then are complete; older ones appear as they are parsed
+           latest batch reached files observed on 3 Oct
 
            computing titles, counts and transcript lines
            ##############................  48%  8,804 of 18,204 sessions · 30 sessions/s · 5 to 7 min left
@@ -318,9 +332,12 @@ NOW        parsing stored files, newest first
            searchable back to 14 Nov; a search says when it may miss older matches
 
 ARCHIVE    11,980 sessions so far · 1.24M messages · 270,114 tool calls · 2,040 documents
+           latest activity in readable sessions: 13:50:00
+           titles, counts and transcript lines pending for 9,400 sessions
+           search filling · 210,000 entries pending
 
 FILES      147,392 stored (41.2 GiB)
-           112,592 parsed into sessions · 34,800 being parsed
+           112,592 of 147,392 files parsed · 34,800 pending
 "
     );
     assert_eq!(line(&status, &[], NOW), "catching up · about 25 min left");
@@ -674,7 +691,7 @@ fn catching_up_with_status_estimating_the_time_left() {
             ),
         ],
         left_seconds: None,
-        words: "not enough yet to say how long in all".into(),
+        words: "not enough yet to estimate the queued work".into(),
     });
     let text = plain(&status, &[]);
     assert!(
@@ -684,7 +701,7 @@ fn catching_up_with_status_estimating_the_time_left() {
     assert!(
         text.contains(
             "\
-NOW        not enough yet to say how long in all
+NOW        not enough yet to estimate the queued work
            about 12 to 18 min left for parsing stored files (an estimated 520,000 messages in 34,800 files, 600/s)
            not enough yet to say how long search will take (more than 10,000 texts)
 "

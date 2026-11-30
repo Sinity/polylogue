@@ -89,6 +89,32 @@ fn status_says_what_it_answers_from() {
     assert!(value.notices.is_some() && value.running.is_some());
 }
 
+#[test]
+fn status_is_not_caught_up_when_it_cannot_read_completeness() {
+    let daemon = crate::test_daemon::start("synthetic source");
+    daemon.wait_for(|status| status["caught_up"] == true);
+    let d = &daemon.daemon;
+    let mut snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), d.writes.commits_made());
+    snapshot.missing = Err(polylogue_store::StoreError::ScopeChanged);
+    let reply = compose(
+        d,
+        crate::protocol::status::FiguresFrom::Snapshot {
+            read_at: snapshot.read_at,
+        },
+        Some(&snapshot),
+        StatusParts {
+            vectors: None,
+            whole_log: false,
+            details: false,
+            changes: 0,
+        },
+    );
+    assert_eq!(reply.exit_code(), 5, "{reply:?}");
+    let value = reply.value().unwrap();
+    assert_eq!(value.store.as_ref().map(|store| store.messages), Some(1));
+    assert!(!value.caught_up);
+}
+
 fn status_is_waiting(limit: &polylogue_store::read::limit::ReadLimit) {
     use std::time::{Duration, Instant};
     let until = Instant::now() + Duration::from_secs(10);
@@ -119,7 +145,13 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
     let deep = ReadLimit::without_deadline(Default::default());
     let mut plain_wait = Call::new("status", json!({"wait":"1m"})).within(&plain);
     plain_wait.deadline = command_surface::Deadline::None;
-    let mut deep_wait = Call::new("status", json!({"wait":"1m", "vectors":true})).within(&deep);
+    // The vector request must remain pending even if the scope worker
+    // publishes a fresh snapshot before the index changes.
+    let mut deep_wait = Call::new(
+        "status",
+        json!({"wait":"1m", "vectors":true, "after_changes":u64::MAX}),
+    )
+    .within(&deep);
     deep_wait.deadline = command_surface::Deadline::None;
 
     std::thread::scope(|scope| {
@@ -158,10 +190,10 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
         assert_eq!(value["figures_from"]["kind"], "snapshot");
         assert_eq!(value["store"]["messages"], 1, "{value}");
         assert_eq!(value["caught_up"], true);
-        assert_eq!(
-            crate::test_answers::refusal(vector_reply).code.as_deref(),
-            Some("scope_changed")
-        );
+        let command_surface::Outcome::Error(error) = vector_reply.outcome else {
+            panic!("expected the vector wait to refuse the new index: {vector_reply:?}");
+        };
+        assert_eq!(error.code.as_deref(), Some("scope_changed"));
     });
 }
 
