@@ -1524,7 +1524,7 @@ fn a_file_marked_as_a_database_that_is_not_sqlite_is_copied_as_it_is() {
 
 #[test]
 fn the_tail_counts_against_its_band_and_a_session_over_its_share_is_reported() {
-    let mut rows: Vec<Row> = (0..200)
+    let mut rows: Vec<Row> = (0..2000)
         .map(|i| Row {
             messages: Some(50),
             ..row(
@@ -1553,14 +1553,16 @@ fn the_tail_counts_against_its_band_and_a_session_over_its_share_is_reported() {
             30_000_000,
         )
     });
-    let drawn = sample::draw(&rows, 800_000_000, 1, &BTreeSet::new());
+    // At 1.6 GB the long Claude Code session's band has 1.6 G × 30 / 2,130
+    // ≈ 22.5 MB, within half the session: taken as a share, not reported.
+    let drawn = sample::draw(&rows, 1_600_000_000, 1, &BTreeSet::new());
     let part = |key: &str| drawn.chosen.iter().find(|(_, k)| k == key).map(|(p, _)| *p);
-    assert_eq!(part("home/.codex/sessions/long.jsonl"), Some(Part::Tail));
-    // At 250 MB the 30 MB Claude Code session fits an eighth of the size
-    // but is over its band's share (250 × 30 / 330 ≈ 23 MB): it is taken
-    // alone and reported. The 100 MB Codex session does not fit at all.
+    assert_eq!(part("home/.claude/projects/-w/long"), Some(Part::Tail));
     assert!(drawn.over_share.is_empty(), "{:?}", drawn.over_share);
-    let small = sample::draw(&rows, 250_000_000, 1, &BTreeSet::new());
+    // At 300 MB its band has about 4 MB: the session is still the origin's
+    // only one over 10,000 messages that fits, so it is taken alone and
+    // named. The 100 MB Codex session fits no eighth of 300 MB.
+    let small = sample::draw(&rows, 300_000_000, 1, &BTreeSet::new());
     assert!(
         small.over_share.iter().any(|(stratum, group, ..)| stratum
             == "claude-code@over-10000@2026"
