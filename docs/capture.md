@@ -234,7 +234,7 @@ AI Studio stores its prompts in Google Drive, which is a known location like a h
 
 Takeout prompts can name an attachment only by Drive file ID while the original ZIP keeps the body under a filename. Import the original ZIP normally. If you also hold independent evidence of the exact bodies fetched by Drive ID, import `ai-studio-drive-assets.jsonl` as a separate file. Its first record is `{"ai_studio_drive_assets":{"container":"BLAKE3"}}`, with the BLAKE3 of the original ZIP. Each following record has `id` (the Drive file ID), `blob` (the body's BLAKE3), and `size` (the byte count).
 
-The mapping is evidence beside the export. It adds neither a prompt nor an attachment body. A prompt's attachment can use an admitted member of that same Takeout only when its whole stored body matches the claimed hash and size. Several member names for the same body give one result. Different verified bodies stay separate candidates. The original messages, original member names, and ZIP member positions remain available. If neither exact evidence nor an admitted matching body exists, the attachment remains unavailable.
+The mapping is evidence beside the export. It adds neither a prompt nor an attachment body. An attachment on a prompt from that Takeout can use an admitted member of the same ZIP when its whole stored body matches the claimed hash and size. A separate Drive revision retains its own attachment sources. Several member names for the same body give one result. Different verified bodies stay separate candidates. The original messages, original member names, and ZIP member positions remain available. Without exact evidence and an admitted matching body, the attachment remains unavailable.
 
 ## Source clocks
 
