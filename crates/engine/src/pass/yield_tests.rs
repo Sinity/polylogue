@@ -34,6 +34,13 @@ fn wait_for(mut ready: impl FnMut() -> bool) {
     }
 }
 
+struct Release;
+impl Drop for Release {
+    fn drop(&mut self) {
+        fault::release();
+    }
+}
+
 #[test]
 fn an_import_yield_keeps_watched_progress_and_a_new_live_path() {
     let home = ClaudeHome::new();
@@ -69,12 +76,6 @@ fn an_import_yield_keeps_watched_progress_and_a_new_live_path() {
     // capture writer acknowledges it. The request must reach the loop
     // before it can start reading the following range.
     fault::arm("capture.after_commit", "", Action::Hold, 0, 1);
-    struct Release;
-    impl Drop for Release {
-        fn drop(&mut self) {
-            fault::release();
-        }
-    }
     let release = Release;
     let run = std::thread::spawn(move || {
         let _lock = lock;
@@ -134,6 +135,114 @@ fn an_import_yield_keeps_watched_progress_and_a_new_live_path() {
             .stored_range(&known.input_id, 1, 0, known.stored, &blobs)
             .unwrap(),
         bytes.as_bytes()
+    );
+}
+
+#[test]
+fn a_notified_browser_file_commits_between_two_queued_imports() {
+    use polylogue_model::capture_log::{Header, MAGIC};
+    use serde_json::json;
+
+    let home = ClaudeHome::new();
+    let (mut engine, lock) = crate::import::tests::engine(&home, 512);
+    engine.config.live_every = Duration::from_secs(2);
+    let older = (0..12)
+        .map(|i| claude_user(&format!("older-{i}"), "older", &format!("older {i}")))
+        .collect::<String>();
+    std::fs::write(home.file("older.jsonl"), older).unwrap();
+    let browser = engine
+        .config
+        .spool_dir("browser-capture")
+        .join("chatgpt/notified.json");
+    std::fs::create_dir_all(browser.parent().unwrap()).unwrap();
+    let payload = serde_json::to_vec(&json!({
+        "polylogue_capture_kind": "browser_llm_session", "schema_version": 1,
+        "provenance": {"captured_at": "2026-10-01T00:00:00Z"},
+        "session": {"provider": "chatgpt", "provider_session_id": "notified",
+            "turns": [{"provider_turn_id": "live-first", "role": "user", "text": "Notified"}]}
+    }))
+    .unwrap();
+    let mut frame = MAGIC.to_vec();
+    frame.extend(Header::of(&payload).encode());
+    frame.extend(payload);
+    let exports: Vec<_> = ["first", "second"]
+        .into_iter()
+        .map(|id| {
+            let path = home.dir.path().join(format!("{id}.jsonl"));
+            std::fs::write(&path, claude_user(id, id, id)).unwrap();
+            path
+        })
+        .collect();
+
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let (watch_tx, watch_rx) = crossbeam_channel::unbounded();
+    engine.watcher = Some(watch::Roots::new(&engine.config, watch_tx).unwrap());
+    engine.wake = Some(tx.clone());
+    engine.requests = Some(Requests::new(rx));
+    let first = import(&tx, exports[0].clone());
+    // The first import is taken before discovery and cannot be interrupted.
+    fault::arm("capture.after_commit", "", Action::Hold, 0, 1);
+    let release = Release;
+    let run = std::thread::spawn(move || {
+        let _lock = lock;
+        let status = Arc::new(SharedLoopStatus::default());
+        engine.run_passes(&status, Lifetime::UntilIdle).unwrap()
+    });
+    wait_for(fault::held);
+    std::fs::write(&browser, &frame).unwrap();
+    // This signal comes from the actual watcher. The file remains in its
+    // recorded path set, even though the test consumes the wake-up.
+    assert!(matches!(
+        watch_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+        LoopMsg::Changed
+    ));
+    let second = import(&tx, exports[1].clone());
+    assert!(matches!(
+        first.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+    drop(release);
+
+    for (reply, path) in [first, second].into_iter().zip(&exports) {
+        let report = reply
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.imported.as_slice(), std::slice::from_ref(path));
+        assert!(report.pass.errors.is_empty(), "{report:?}");
+    }
+    let summary = run.join().unwrap();
+    assert!(summary.work.errors.is_empty(), "{summary:?}");
+    assert_eq!(summary.work.full_scans, 1);
+    assert_eq!(home.texts("older").len(), 12);
+    let commit = |path: &Path| {
+        home.read(|reader| {
+            reader.query(
+                "SELECT min(commit_number) AS committed FROM inputs.observation
+                 WHERE machine='test-machine' AND path_bytes=CAST(?1 AS BLOB)",
+                &[polylogue_store::SqlValue::Text(
+                    path.to_str().unwrap().into(),
+                )],
+            )
+        })[0]["committed"]
+            .as_i64()
+            .expect("the exact source path was observed")
+    };
+    let browser_commit = commit(&browser);
+    assert!(commit(&exports[0]) < browser_commit);
+    assert!(browser_commit < commit(&exports[1]));
+    let pool = home.reads();
+    let reader = pool.reader().unwrap();
+    let stored = reader
+        .known_watched_input_at("test-machine", browser.as_os_str().as_encoded_bytes())
+        .unwrap()
+        .unwrap();
+    let blobs = Archive::at(&home.root).blobs().unwrap();
+    assert_eq!(
+        reader
+            .stored_range(&stored.input_id, 1, 0, stored.stored, &blobs)
+            .unwrap(),
+        frame
     );
 }
 

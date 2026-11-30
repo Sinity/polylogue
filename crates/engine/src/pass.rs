@@ -145,6 +145,7 @@ impl Requests {
             pending: None,
             yielding: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             serving: false,
+            live_until: None,
         }
     }
 
@@ -265,6 +266,14 @@ impl Engine {
     pub(super) fn yielding(&self) -> bool {
         self.requests.as_ref().is_some_and(|requests| {
             !requests.serving && requests.yielding.load(std::sync::atomic::Ordering::Acquire)
+        })
+    }
+
+    fn work_deadline(&self) -> Option<Instant> {
+        self.import_deadline.or_else(|| {
+            self.requests
+                .as_ref()
+                .and_then(|requests| requests.live_until)
         })
     }
 
@@ -1873,7 +1882,7 @@ impl Engine {
         while let Some(plan) = plans.pop_front() {
             if self.archive.stop().is_cancelled()
                 || self.poll_request()
-                || self.import_deadline.is_some_and(|at| Instant::now() >= at)
+                || self.work_deadline().is_some_and(|at| Instant::now() >= at)
             {
                 break;
             }
@@ -1911,7 +1920,7 @@ impl Engine {
                     &later,
                     pass,
                 )?;
-                if self.yielding() {
+                if self.yielding() || self.work_deadline().is_some_and(|at| Instant::now() >= at) {
                     return Ok(());
                 }
                 if let Err(error) = self.store_plan(&mut plan, pass) {
@@ -1967,6 +1976,7 @@ impl Engine {
             return Err(EngineError::internal("a replacement needs a stored chain"));
         }
         let mut active_chains = HashMap::<u64, PathBuf>::new();
+        let deadline = self.work_deadline();
         let workers = self.parse_workers()?;
         let result = (|| {
             let pool = &workers.pool;
@@ -2022,23 +2032,14 @@ impl Engine {
             // turns wait for it (`Plan::turn`).
             let mut capture_turns: HashMap<PathBuf, usize> = HashMap::new();
             'work: loop {
-                if !yielding && self.import_deadline.is_some_and(|at| Instant::now() >= at) {
-                    // An import answers now; what it has not parsed stays
-                    // pending for the catch-up sweep. Running exports stop
-                    // after their last committed batch.
+                let expired = deadline.is_some_and(|at| Instant::now() >= at);
+                if !yielding && (expired || self.poll_request()) {
                     yielding = true;
-                    workers
-                        .yielding
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    waiting.clear();
-                    chains.clear();
-                    exports.clear();
-                    self.rollout_captures.clear();
-                    outstanding -=
-                        self.cancel_pool(pool, &mut active_chains, &mut capturing, &mut exporting);
-                }
-                if !yielding && self.poll_request() {
-                    yielding = true;
+                    if expired {
+                        workers
+                            .yielding
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
                     // Retain the paths whose earlier ranges were stored.
                     // Reload only their acknowledged state after draining.
                     waiting.retain(|plan| plan.tracked && plan.storing_started);
@@ -2453,13 +2454,13 @@ impl Engine {
                     waiting.push_front(plan);
                 }
             }
-            if self.import_deadline.is_some() {
+            if deadline.is_some() {
                 workers
                     .yielding
                     .store(false, std::sync::atomic::Ordering::Release);
             }
             pass.record_writes(self.flush_writes()?);
-            if self.yielding() {
+            if yielding && !stopping {
                 for plan in waiting.into_iter().chain(running.into_values()) {
                     if plan.tracked && plan.storing_started {
                         self.refresh_confirmed_input(&plan.path)?;
@@ -2702,12 +2703,14 @@ impl Engine {
         let mut repeated;
         let mut waits_for_change;
         let mut changed = std::collections::BTreeSet::new();
+        let mut notices = std::collections::BTreeSet::new();
         let mut watch_errors = Vec::new();
         loop {
             if self.archive.stop().is_cancelled() {
                 return Ok(self.stopped(summary));
             }
-            discover |= self.take_watched(&mut changed, &mut watch_errors);
+            discover |= self.take_watched(&mut notices, &mut watch_errors);
+            changed.extend(notices.iter().cloned());
             discover |= self.source_walk_pending();
             busy(true);
             let pending;
@@ -2761,6 +2764,7 @@ impl Engine {
                         changed.extend(seen);
                     } else {
                         changed.clear();
+                        notices.clear();
                     }
                     // A request can arrive before a requested walk starts.
                     discover &= yielded && pass.full_scans == 0;
@@ -2880,7 +2884,7 @@ impl Engine {
                             return Ok(self.stopped(summary));
                         }
                         Ok(message) => {
-                            self.answer(message, &busy, pending, &mut summary);
+                            self.answer(message, &busy, pending, &mut summary, &mut notices);
                         }
                         Err(RecvTimeoutError::Timeout) => {}
                     }
@@ -2895,13 +2899,14 @@ impl Engine {
                             }
                             Ok(message) => {
                                 more = true;
-                                self.answer(message, &busy, pending, &mut summary);
+                                self.answer(message, &busy, pending, &mut summary, &mut notices);
                             }
                             Err(crossbeam_channel::TryRecvError::Empty) => break,
                         }
                     }
                     let watch_requested_discovery =
-                        self.take_watched(&mut changed, &mut watch_errors);
+                        self.take_watched(&mut notices, &mut watch_errors);
+                    changed.extend(notices.iter().cloned());
                     discover |= watch_requested_discovery;
                     more |= watch_requested_discovery || !changed.is_empty();
                     if more {
@@ -2994,7 +2999,7 @@ impl Engine {
                         return Ok(self.stopped(summary));
                     }
                     Ok(message) => {
-                        self.answer(message, &busy, pending, &mut summary);
+                        self.answer(message, &busy, pending, &mut summary, &mut notices);
                     }
                     Err(RecvTimeoutError::Timeout) => {}
                 }
@@ -3067,12 +3072,13 @@ impl Engine {
 
     /// Answers one message other than `Stop`, adding an import's work to
     /// `summary`.
-    pub(crate) fn answer(
+    fn answer(
         &mut self,
         message: LoopMsg,
         busy: &impl Fn(bool),
         pending: bool,
         summary: &mut RunSummary,
+        notices: &mut std::collections::BTreeSet<PathBuf>,
     ) {
         if let LoopMsg::Sweep = message {
             self.catch_up.sweep_again();
@@ -3105,15 +3111,9 @@ impl Engine {
                     origin: format,
                     dry_run,
                 };
-                let report = self
-                    .import_with_options(&paths, &options)
-                    .map_err(ImportFailure::Import);
-                busy(pending);
-                report
+                self.import_with_options(&paths, &options)
+                    .map_err(ImportFailure::Import)
             });
-        if let Some(requests) = &mut self.requests {
-            requests.serving = false;
-        }
         summary.imports += 1;
         match &report {
             Ok(report) => summary.work.add(report.pass.clone()),
@@ -3124,6 +3124,68 @@ impl Engine {
             Err(ImportFailure::Parent(_)) => {}
         }
         let _ = reply.send(report);
+        self.capture_notified_files(notices, summary);
+        if let Some(requests) = &mut self.requests {
+            requests.serving = false;
+        }
+        busy(pending);
+    }
+
+    /// Gives directly notified files a turn before another import can take
+    /// the loop. Directory events still belong to ordinary reconciliation.
+    fn capture_notified_files(
+        &mut self,
+        notices: &mut std::collections::BTreeSet<PathBuf>,
+        summary: &mut RunSummary,
+    ) {
+        if let Some(watcher) = &mut self.watcher {
+            notices.extend(
+                watcher
+                    .take_notices()
+                    .into_iter()
+                    .map(|path| collect::database_path(&self.config, &path).unwrap_or(path)),
+            );
+        }
+        let paths: std::collections::BTreeSet<_> = (0..LIVE_BURST)
+            .filter_map(|_| notices.pop_first())
+            .filter(|path| path.is_file())
+            .collect();
+        if paths.is_empty() || self.archive.stop().is_cancelled() {
+            return;
+        }
+        let _doing = activity::doing("storing notified source files");
+        let started = Instant::now();
+        let mut pass = Pass::default();
+        let result = (|| {
+            self.load()?;
+            let scope = self.cached_scope()?;
+            let until = Instant::now() + self.config.live_every;
+            self.requests.as_mut().expect("running inbox").live_until = Some(until);
+            for path in &paths {
+                self.source_retries.remove(path);
+            }
+            let result = self
+                .plan_live_paths(&paths, &HashSet::new(), &mut pass)
+                .and_then(|plans| self.execute_plans(plans, &mut pass));
+            self.requests.as_mut().expect("running inbox").live_until = None;
+            pass.record_writes(self.flush_writes()?);
+            scope.check()?;
+            result?;
+            if Instant::now() >= until {
+                notices.extend(paths.iter().cloned());
+            } else {
+                notices.extend(paths.intersection(&self.source_retries).cloned());
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            pass.errors
+                .push(polylogue_model::Failure::of(&self.failed_read_turn(error)));
+            notices.extend(paths);
+        }
+        pass.seconds = started.elapsed().as_secs_f64();
+        pass.capture_pending = summary.work.capture_pending || !notices.is_empty();
+        summary.work.add(pass);
     }
 
     fn stopped(&mut self, summary: RunSummary) -> RunSummary {

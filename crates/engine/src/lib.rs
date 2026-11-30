@@ -739,6 +739,8 @@ struct Requests {
     pending: Option<LoopMsg>,
     yielding: Arc<std::sync::atomic::AtomicBool>,
     serving: bool,
+    /// End of the watched-file turn between import requests.
+    live_until: Option<Instant>,
 }
 
 pub struct Engine {
