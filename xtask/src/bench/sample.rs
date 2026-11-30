@@ -10,14 +10,14 @@
 //!   order that reaches that share. Larger sizes take longer prefixes of the
 //!   same order, so with one seed the 1G body lies inside the 5G body, which
 //!   lies inside the 20G body.
-//! - **tail**: groups of 64 MiB and over, as large a share of the size as
-//!   such groups have in the population: round by round each origin's next
-//!   largest group that fits an eighth of the size, at most three per
-//!   origin, and at most a quarter of the size. Where an index counted
-//!   messages, the longest sessions come first and the body's strata are
-//!   origin, session-length band and year. The largest and longest inputs
-//!   are where memory, the longest single job and head-of-line waiting
-//!   show; the stratified share alone never takes them.
+//! - **tail**: the longest sessions (over 10,000 messages) and groups of
+//!   64 MiB and over, at most three per origin, each fitting an eighth of
+//!   the size. Where an index counted messages, a tail session counts
+//!   against its own stratum's share (origin, session-length band, year),
+//!   so the bands follow the population; a session larger than its
+//!   stratum's whole share is taken alone and named in the report's
+//!   `over_share`. Without counts, the tail takes the share large groups
+//!   have in the population, at most a quarter of the size.
 //! - **export**: per provider, its exports and import items oldest first
 //!   while they fit in 15% of the size, and all of them in 30%, providers
 //!   with the smallest items first; overlapping snapshots of one provider
@@ -102,19 +102,49 @@ fn long_or_large(group: &Group) -> bool {
 
 /// The body's group keys for `target` bytes.
 pub fn body(groups: &[&Group], target: u64, seed: u64) -> Vec<String> {
+    body_quotas(groups, &shares(groups, target), &BTreeSet::new(), seed)
+}
+
+/// Each stratum's share of `target`, by its bytes among `groups`.
+pub fn shares(groups: &[&Group], target: u64) -> BTreeMap<String, u64> {
     let total: u64 = groups.iter().map(|g| g.bytes).sum();
-    if total == 0 || target == 0 {
-        return Vec::new();
+    let mut bytes: BTreeMap<String, u64> = BTreeMap::new();
+    for group in groups {
+        *bytes.entry(group.stratum()).or_default() += group.bytes;
     }
+    bytes
+        .into_iter()
+        .map(|(stratum, b)| {
+            let share = if total == 0 {
+                0
+            } else {
+                (u128::from(target) * u128::from(b) / u128::from(total)) as u64
+            };
+            (stratum, share)
+        })
+        .collect()
+}
+
+/// The body's group keys: each stratum's groups split into ten size bands
+/// of equal count, each band taking the shortest seeded prefix that reaches
+/// its part of the stratum's quota. A stratum not in `touched` that would
+/// take nothing takes its smallest band's first group, so every stratum is
+/// exercised by the same group at every size.
+pub fn body_quotas(
+    groups: &[&Group],
+    quotas: &BTreeMap<String, u64>,
+    touched: &BTreeSet<String>,
+    seed: u64,
+) -> Vec<String> {
     let mut strata: BTreeMap<String, Vec<&Group>> = BTreeMap::new();
     for group in groups {
         strata.entry(group.stratum()).or_default().push(group);
     }
     let mut chosen = Vec::new();
-    for members in strata.values_mut() {
+    for (stratum, members) in strata.iter_mut() {
+        let share = quotas.get(stratum).copied().unwrap_or(0);
         members.sort_by(|a, b| a.bytes.cmp(&b.bytes).then_with(|| a.key.cmp(&b.key)));
         let stratum_bytes: u64 = members.iter().map(|g| g.bytes).sum();
-        let share = (u128::from(target) * u128::from(stratum_bytes) / u128::from(total)) as u64;
         let per_band = members.len().div_ceil(BANDS.min(members.len()));
         let mut taken = Vec::new();
         let mut first_of_smallest = None;
@@ -147,8 +177,7 @@ pub fn body(groups: &[&Group], target: u64, seed: u64) -> Vec<String> {
             }
             carried = quota.saturating_sub(got);
         }
-        if taken.is_empty() {
-            // Every stratum is exercised, by the same group at every size.
+        if taken.is_empty() && !touched.contains(stratum) {
             taken.extend(first_of_smallest);
         }
         chosen.extend(taken);
@@ -162,10 +191,176 @@ pub fn body(groups: &[&Group], target: u64, seed: u64) -> Vec<String> {
 pub struct Draw {
     pub chosen: Vec<(Part, String)>,
     pub tail_left_out: Vec<(String, u64)>,
+    /// Tail groups larger than their stratum's whole share: (stratum,
+    /// group, bytes, share). One such session is all its band gets.
+    pub over_share: Vec<(String, String, u64, u64)>,
+}
+
+/// Exports and import items: per provider oldest first within 15% of the
+/// size and all within 30%, providers with the smallest items first.
+fn pick_exports(rows: &[Row], target: u64) -> Vec<&Row> {
+    let mut exports: Vec<&Row> = rows.iter().filter(|r| r.export).collect();
+    let mut smallest: BTreeMap<&Option<String>, u64> = BTreeMap::new();
+    for export in &exports {
+        let entry = smallest.entry(&export.provider).or_insert(u64::MAX);
+        *entry = (*entry).min(export.bytes);
+    }
+    exports.sort_by(|a, b| {
+        (smallest[&a.provider], &a.provider, a.modified_unix, &a.rel).cmp(&(
+            smallest[&b.provider],
+            &b.provider,
+            b.modified_unix,
+            &b.rel,
+        ))
+    });
+    let budget = (target as f64 * EXPORT_SHARE) as u64;
+    let mut all_left = (target as f64 * EXPORTS_MAX) as u64;
+    let mut spent: BTreeMap<&Option<String>, u64> = BTreeMap::new();
+    let mut picked = Vec::new();
+    for export in exports {
+        let spent = spent.entry(&export.provider).or_default();
+        if *spent + export.bytes <= budget && export.bytes <= all_left {
+            *spent += export.bytes;
+            all_left -= export.bytes;
+            picked.push(export);
+        }
+    }
+    picked
+}
+
+/// Takes a tail group, spending its stratum's share.
+fn take_tail(
+    group: &Group,
+    left: &mut BTreeMap<String, u64>,
+    chosen: &mut Vec<(Part, String)>,
+    touched: &mut BTreeSet<String>,
+    taken_tail: &mut BTreeSet<String>,
+) {
+    let stratum = group.stratum();
+    let share = left.entry(stratum.clone()).or_default();
+    *share = share.saturating_sub(group.bytes);
+    touched.insert(stratum);
+    taken_tail.insert(group.key.clone());
+    chosen.push((Part::Tail, group.key.clone()));
+}
+
+/// The draw where an index counted messages: the tail's longest sessions
+/// count against their own stratum's share (origin, session-length band,
+/// year), so each band's share of the sample follows the population's;
+/// a tail session larger than its stratum's whole share is taken alone
+/// and reported in `over_share`.
+fn draw_by_length(
+    groups: &[Group],
+    rows: &[Row],
+    target: u64,
+    seed: u64,
+    traced: &BTreeSet<String>,
+) -> Draw {
+    let mut chosen: Vec<(Part, String)> = Vec::new();
+    let mut used = 0u64;
+    for group in groups.iter().filter(|g| traced.contains(&g.key)) {
+        chosen.push((Part::Traced, group.key.clone()));
+        used += group.bytes;
+    }
+    for export in pick_exports(rows, target) {
+        used += export.bytes;
+        chosen.push((Part::Export, export.rel.clone()));
+    }
+    let pool: Vec<&Group> = groups.iter().filter(|g| !traced.contains(&g.key)).collect();
+    let mut left = shares(&pool, target.saturating_sub(used));
+    let fits = |g: &Group| g.bytes <= target / TAIL_DIVISOR;
+    let mut queues: BTreeMap<&str, Vec<&Group>> = BTreeMap::new();
+    for group in pool.iter().filter(|g| long_or_large(g) && fits(g)) {
+        queues.entry(&group.origin).or_default().push(group);
+    }
+    let mut queues: Vec<Vec<&Group>> = queues
+        .into_values()
+        .map(|mut members| {
+            members.sort_by(|a, b| {
+                (b.messages, b.bytes)
+                    .cmp(&(a.messages, a.bytes))
+                    .then_with(|| a.key.cmp(&b.key))
+            });
+            members
+        })
+        .collect();
+    queues.sort_by(|a, b| {
+        (b[0].messages, b[0].bytes)
+            .cmp(&(a[0].messages, a[0].bytes))
+            .then_with(|| a[0].key.cmp(&b[0].key))
+    });
+    let mut taken_tail: BTreeSet<String> = BTreeSet::new();
+    let mut touched: BTreeSet<String> = BTreeSet::new();
+    let mut over_share = Vec::new();
+    // Longest first, each within half a group of what its stratum has left.
+    for _ in 0..TAIL_PER_ORIGIN {
+        for queue in &queues {
+            let found = queue.iter().find(|g| {
+                !taken_tail.contains(&g.key)
+                    && left
+                        .get(&g.stratum())
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_mul(2)
+                        >= g.bytes
+            });
+            if let Some(group) = found {
+                take_tail(group, &mut left, &mut chosen, &mut touched, &mut taken_tail);
+            }
+        }
+    }
+    // An origin with sessions over 10,000 messages none of which fits its
+    // share still gets one: its smallest such session, named as over its
+    // share, rather than a sample without the longest band.
+    for queue in &queues {
+        let long: Vec<&&Group> = queue
+            .iter()
+            .filter(|g| g.messages.is_some_and(|m| m > 10_000))
+            .collect();
+        if long.is_empty() || long.iter().any(|g| taken_tail.contains(&g.key)) {
+            continue;
+        }
+        let smallest = long
+            .iter()
+            .min_by(|a, b| a.bytes.cmp(&b.bytes).then_with(|| a.key.cmp(&b.key)))
+            .expect("not empty");
+        let stratum = smallest.stratum();
+        let share = left.get(&stratum).copied().unwrap_or(0);
+        over_share.push((stratum, smallest.key.clone(), smallest.bytes, share));
+        take_tail(
+            smallest,
+            &mut left,
+            &mut chosen,
+            &mut touched,
+            &mut taken_tail,
+        );
+    }
+    let tail_left_out: Vec<(String, u64)> = pool
+        .iter()
+        .filter(|g| long_or_large(g) && !taken_tail.contains(&g.key))
+        .map(|g| (g.key.clone(), g.bytes))
+        .collect();
+    let body_groups: Vec<&Group> = pool
+        .into_iter()
+        .filter(|g| !taken_tail.contains(&g.key) && fits(g))
+        .collect();
+    chosen.extend(
+        body_quotas(&body_groups, &left, &touched, seed)
+            .into_iter()
+            .map(|key| (Part::Body, key)),
+    );
+    Draw {
+        chosen,
+        tail_left_out,
+        over_share,
+    }
 }
 
 pub fn draw(rows: &[Row], target: u64, seed: u64, traced: &BTreeSet<String>) -> Draw {
     let groups = inventory::groups(rows);
+    if groups.iter().any(|g| g.messages.is_some()) {
+        return draw_by_length(&groups, rows, target, seed, traced);
+    }
     let mut chosen: Vec<(Part, String)> = Vec::new();
     let mut used = 0u64;
     for group in groups.iter().filter(|g| traced.contains(&g.key)) {
@@ -226,34 +421,9 @@ pub fn draw(rows: &[Row], target: u64, seed: u64, traced: &BTreeSet<String>) -> 
         .filter(|g| !taken_tail.contains(g.key.as_str()))
         .map(|g| (g.key.clone(), g.bytes))
         .collect();
-    let mut exports: Vec<&Row> = rows.iter().filter(|r| r.export).collect();
-    // Providers whose smallest item is smallest come first, so a provider
-    // of many small items (a day of hook files) is not crowded out; inside
-    // a provider, oldest first.
-    let mut smallest: BTreeMap<&Option<String>, u64> = BTreeMap::new();
-    for export in &exports {
-        let entry = smallest.entry(&export.provider).or_insert(u64::MAX);
-        *entry = (*entry).min(export.bytes);
-    }
-    exports.sort_by(|a, b| {
-        (smallest[&a.provider], &a.provider, a.modified_unix, &a.rel).cmp(&(
-            smallest[&b.provider],
-            &b.provider,
-            b.modified_unix,
-            &b.rel,
-        ))
-    });
-    let budget = (target as f64 * EXPORT_SHARE) as u64;
-    let mut all_left = (target as f64 * EXPORTS_MAX) as u64;
-    let mut spent: BTreeMap<&Option<String>, u64> = BTreeMap::new();
-    for export in exports {
-        let spent = spent.entry(&export.provider).or_default();
-        if *spent + export.bytes <= budget && export.bytes <= all_left {
-            *spent += export.bytes;
-            all_left -= export.bytes;
-            used += export.bytes;
-            chosen.push((Part::Export, export.rel.clone()));
-        }
+    for export in pick_exports(rows, target) {
+        used += export.bytes;
+        chosen.push((Part::Export, export.rel.clone()));
     }
     // The body draws from everything not taken otherwise that fits an
     // eighth of the size; with messages counted, its strata include the
@@ -278,6 +448,7 @@ pub fn draw(rows: &[Row], target: u64, seed: u64, traced: &BTreeSet<String>) -> 
     Draw {
         chosen,
         tail_left_out,
+        over_share: Vec::new(),
     }
 }
 
@@ -330,8 +501,8 @@ fn copy_input(source: &Path, destination: &Path, database: bool) -> Result<(), S
 }
 
 /// Where a population entry lies in a sample: at its own path, or for an
-/// import item named by absolute path, under `imports/` by a name that
-/// keeps its file name and tells apart items with the same one.
+/// import item named by absolute path, in its own directory under
+/// `imports/`. Format recognition can depend on the original basename.
 pub fn copy_path(rel: &str) -> String {
     match rel.strip_prefix('/') {
         None => rel.to_owned(),
@@ -340,7 +511,7 @@ pub fn copy_path(rel: &str) -> String {
                 .file_name()
                 .map_or_else(|| "item".into(), |n| n.to_string_lossy().into_owned());
             format!(
-                "imports/{}-{name}",
+                "imports/{}/{name}",
                 &blake3::hash(rel.as_bytes()).to_hex()[..12]
             )
         }
@@ -527,6 +698,10 @@ fn report(rows: &[Row], entries: &[Value], drawn: &Draw) -> Value {
             "population": {"files": pf, "bytes": pb}, "sample": {"files": sf, "bytes": sb},
         }))).collect::<serde_json::Map<_, _>>(),
         "session_length": session_length(rows, entries),
+        "over_share": drawn.over_share.iter().map(|(stratum, group, bytes, share)| json!({
+            "stratum": stratum, "group": group, "bytes": bytes, "share": share,
+            "note": "one session larger than its stratum's whole share: the stratum is over-weighted by it",
+        })).collect::<Vec<_>>(),
         "large_groups_left_out": drawn.tail_left_out.iter().map(|(k, b)| json!({"group": k, "bytes": b})).collect::<Vec<_>>(),
     })
 }
@@ -579,7 +754,7 @@ pub struct Sample {
 }
 
 impl Sample {
-    /// Reads the manifest and checks every copy is there at its size.
+    /// Checks that the sample still contains the bytes recorded in its manifest.
     pub fn load(dir: &Path) -> Result<Sample, String> {
         let path = dir.join("manifest.json");
         let manifest: Value = serde_json::from_slice(
@@ -592,6 +767,12 @@ impl Sample {
         let entries = manifest["entries"]
             .as_array()
             .ok_or("a manifest without entries")?;
+        if manifest["manifest_hash"] != manifest_hash(entries) {
+            return Err(format!(
+                "{}: manifest hash does not match its entries",
+                path.display()
+            ));
+        }
         let mut sizes = BTreeMap::new();
         let mut exports = Vec::new();
         let mut export_origins = BTreeMap::new();
@@ -601,16 +782,15 @@ impl Sample {
                 .ok_or("an entry without rel")?
                 .to_owned();
             let bytes = entry["bytes"].as_u64().ok_or("an entry without bytes")?;
+            let hash = entry["blake3"]
+                .as_str()
+                .ok_or("an entry without a BLAKE3 hash")?;
             let copy = dir.join(&rel);
-            let actual = if copy.is_dir() {
-                Some(super::cold::dir_size(&copy))
-            } else {
-                fs::metadata(&copy).map(|m| m.len()).ok()
-            };
-            if actual != Some(bytes) {
+            let (actual_bytes, actual_hash) = size_and_hash(&copy)?;
+            if actual_bytes != bytes || actual_hash != hash {
                 return Err(format!(
                     "{} is not the copy the manifest names; draw the sample again",
-                    dir.join(&rel).display()
+                    copy.display()
                 ));
             }
             if entry["part"] == "export" {

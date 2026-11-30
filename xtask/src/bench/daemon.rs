@@ -773,6 +773,77 @@ pub fn opening_stages(log: &str) -> Vec<(String, f64)> {
         .collect()
 }
 
+/// Figures from the writer's shutdown record. Recognize the counts and
+/// timings by their labels, since a binary under test may omit some fields.
+pub fn writer_record(log: &str) -> BTreeMap<String, f64> {
+    let Some(line) = log
+        .lines()
+        .rev()
+        .find_map(|l| l.split_once("polylogue: writer: ").map(|(_, r)| r))
+    else {
+        return BTreeMap::new();
+    };
+    let before = |text: &str, label| {
+        text.match_indices(label).find_map(|(at, _)| {
+            text[..at]
+                .split([' ', '('])
+                .next_back()?
+                .parse::<f64>()
+                .ok()
+        })
+    };
+    let after = |text: &str, label| {
+        text.split_once(label)?
+            .1
+            .split([' ', ',', ';', ')'])
+            .next()?
+            .parse::<f64>()
+            .ok()
+    };
+    let mut figures = BTreeMap::new();
+    for (name, label) in [
+        ("transactions", " transactions"),
+        ("batches", " batches,"),
+        ("groups_of_parsed_rows", " groups of parsed rows"),
+        ("messages", " messages"),
+        ("composed_on_the_writer", " composed on the writer"),
+        ("inserted_as_planned", " inserted as planned"),
+        ("events_inserted_as_planned", " events inserted as planned"),
+        ("plans_taken", " plans taken"),
+        ("made_again_on_the_writer", " made again on the writer"),
+        ("rows", " rows,"),
+        ("statements", " statements"),
+        ("vm_steps", " VM steps"),
+        ("pages_written", " pages written"),
+        ("steps_batched", " steps batched"),
+        ("row_by_row", " row by row"),
+        ("folds_read", " folds read"),
+        ("session_rows", " session rows"),
+        ("checkpoints_copied", " checkpoints copied"),
+    ] {
+        figures.extend(before(line, label).map(|number| (name.to_owned(), number)));
+    }
+    for (name, label) in [
+        ("time.parse_rows", "; parse rows "),
+        ("time.compose", ", compose "),
+        ("time.commit", ", commit "),
+        (
+            "content_groups_decoded_on_the_writer",
+            "content groups decoded on the writer ",
+        ),
+        ("on_the_summary_thread", ", on the summary thread "),
+        ("checkpoint_pages", " checkpoints copied "),
+    ] {
+        figures.extend(after(line, label).map(|number| (name.to_owned(), number)));
+    }
+    if let Some((_, checkpoint)) = line.split_once(" checkpoints copied ") {
+        figures.extend(
+            after(checkpoint, " pages in ").map(|number| ("time.checkpoint".into(), number)),
+        );
+    }
+    figures
+}
+
 /// The size of a file's contents so far, for reading only what a daemon
 /// writes after a point.
 pub fn log_length(log: &Path) -> u64 {
