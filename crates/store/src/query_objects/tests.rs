@@ -171,7 +171,8 @@ fn run_begin_is_visible_before_completion_and_both_facts_are_immutable() {
     let object = sample_object("sessions where since:7d");
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let before = pool.reader().unwrap().read_position().unwrap();
-    let expected = run(&object, "run:opaque:one", 123_456, before.clone());
+    let run_label = "run:opaque:one";
+    let expected = run(&object, run_label, 123_456, before.clone());
     archive
         .writer
         .archive()
@@ -223,12 +224,15 @@ fn run_begin_is_visible_before_completion_and_both_facts_are_immutable() {
     let position = reader.read_position().unwrap();
     drop(reader);
     let other = sample_object("sessions where since:8d");
-    let conflicting = run(&other, expected.id.as_str(), 123_456, position.clone());
+    let conflicting = run(&other, run_label, 123_456, position.clone());
     let rejected = archive
         .writer
         .archive()
         .begin_query_run(Some(other.clone()), conflicting, None);
-    assert!(matches!(rejected, Err(StoreError::Conflict(_))));
+    assert!(
+        matches!(rejected, Err(StoreError::Conflict(_))),
+        "{rejected:?}"
+    );
     let reader = pool.reader().unwrap();
     assert_eq!(reader.read_position().unwrap(), position);
     assert!(
