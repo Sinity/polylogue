@@ -21,7 +21,7 @@ pub(crate) fn resolve(
     hash: &[u8; 32],
     prepared: Option<groups::PreparedTextInGroup<'_>>,
 ) -> Result<i64> {
-    if let Some(id) = crate::hash_keys::find_one(conn, crate::hash_keys::Hashed::Text, hash)? {
+    if let Some(id) = crate::row_keys::find_one(conn, crate::row_keys::Keyed::Text, hash)? {
         return Ok(id);
     }
     let prepared =

@@ -1345,14 +1345,17 @@ impl<'c> CompositionWork<'_, 'c> {
     /// show it.
     fn session_event_id(&mut self, stated: &str) -> Result<(String, BTreeSet<String>)> {
         let mut ids = BTreeSet::from([stated.to_owned()]);
+        let rows =
+            crate::row_keys::written_rows(self.tx(), crate::row_keys::Keyed::EventParse, stated)?;
         type StoredContentRef = (Option<String>, Option<String>, crate::content::ContentPiece);
         let stored: Option<StoredContentRef> = self
             .tx()
             .prepare_cached(
                 "SELECT session_id,after_message_id,content_group,content_start,
-                        content_length,data_length FROM event_parse WHERE event_id=?1 LIMIT 1",
+                        content_length,data_length FROM event_parse
+                 WHERE rowid IN (SELECT value FROM json_each(?1)) LIMIT 1",
             )?
-            .query_row([stated], |r| {
+            .query_row([&rows], |r| {
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
@@ -1376,14 +1379,17 @@ impl<'c> CompositionWork<'_, 'c> {
 
     /// The parses stating an event under `id`.
     fn event_rows(&mut self, id: &str) -> Result<Vec<EventRow>> {
+        let rows =
+            crate::row_keys::written_rows(self.tx(), crate::row_keys::Keyed::EventParse, id)?;
         Ok(self
             .tx()
             .prepare_cached(
                 "SELECT i.id,r.chain,r.input_pk,r.route,r.hash,r.position,r.source_start,r.source_start+r.source_length,
                      r.content_group,r.content_start,r.content_length,r.data_length
-                 FROM event_parse r JOIN input_key i ON i.pk=r.input_pk WHERE r.event_id=?1",
+                 FROM event_parse r JOIN input_key i ON i.pk=r.input_pk
+                 WHERE r.rowid IN (SELECT value FROM json_each(?1))",
             )?
-            .query_map([id], |r| {
+            .query_map([&rows], |r| {
                 Ok(EventRow {
                     input: r.get(0)?,
                     chain: r.get(1)?,
@@ -1438,13 +1444,15 @@ impl<'c> CompositionWork<'_, 'c> {
         }
         keep_newest_chains(self.tx(), &mut found, |r| (r.input_pk, r.chain))?;
         found.sort_by(|a, b| (&a.input, a.chain).cmp(&(&b.input, b.chain)));
+        let shown_rows =
+            crate::row_keys::written_rows(self.tx(), crate::row_keys::Keyed::Event, shown)?;
         let stored: Option<(i64, Option<i64>, crate::content::ContentPiece)> = self
             .tx()
             .prepare_cached(
                 "SELECT pk,session_pk,content_group,content_start,content_length,data_length
-                 FROM event WHERE id=?1",
+                 FROM event WHERE pk IN (SELECT value FROM json_each(?1))",
             )?
-            .query_row([shown], |r| {
+            .query_row([&shown_rows], |r| {
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
@@ -1521,12 +1529,12 @@ impl<'c> CompositionWork<'_, 'c> {
         match stored {
             Some((pk, before_session, before)) => {
                 let same = self.tx().exists(
-                    "SELECT EXISTS(SELECT 1 FROM event WHERE id=?1 AND session_pk IS ?2 AND position IS ?3 AND after_message_id IS ?4
+                    "SELECT EXISTS(SELECT 1 FROM event WHERE pk=?12 AND id=?1 AND session_pk IS ?2 AND position IS ?3 AND after_message_id IS ?4
                      AND kind IS ?5 AND at IS ?6 AND input_pk IS ?7 AND source_chain IS ?8 AND source_start IS ?9
                      AND source_length IS ?10 AND session_order IS ?11)",
                     params![shown, session_pk, seq, after, winner.event.kind,
                         winner.event.at.map(Timestamp::unix_ms), winner.input_pk, winner.chain,
-                        winner.start, length, order],
+                        winner.start, length, order, pk],
                 )?;
                 if same && before == piece {
                     return Ok(());

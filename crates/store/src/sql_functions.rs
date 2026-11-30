@@ -74,6 +74,7 @@ pub fn register(conn: &Connection) -> rusqlite::Result<()> {
     temporal::register(conn)?;
     register_source_alias(conn)?;
     crate::content::register_group_body(conn)?;
+    crate::row_keys::register_rows_found(conn)?;
     conn.create_scalar_function("pl_glob", 2, FLAGS, |ctx| {
         let text: Option<String> = ctx.get(0)?;
         let pattern: Option<String> = ctx.get(1)?;

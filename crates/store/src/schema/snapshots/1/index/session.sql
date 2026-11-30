@@ -263,7 +263,20 @@ CREATE TABLE event (
   CHECK ((at IS NULL) = (at_precision IS NULL)),
   CHECK (at_until IS NULL OR at_until > at)
 ) STRICT;
-CREATE UNIQUE INDEX event_id ON event(id);
+-- Finding an event by its ID (row_keys.rs); no two events have one ID.
+CREATE TABLE event_key (
+  key               INTEGER NOT NULL,        -- the first eight bytes of the hash of event.id
+  id                INTEGER NOT NULL,        -- event.pk
+  PRIMARY KEY (key, id)
+) STRICT, WITHOUT ROWID;
+
+-- How far each key table of this group is filled: the last row merged into
+-- it and how many entries it holds.
+CREATE TABLE shown_row_key_state (
+  kind              TEXT PRIMARY KEY,        -- the table whose rows the key table finds
+  through           INTEGER NOT NULL,
+  entries           INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
 CREATE INDEX event_session_order ON event(session_pk, session_order, id) WHERE session_pk IS NOT NULL;
 CREATE INDEX event_path_marker ON event(session_pk) WHERE kind IN ('active_leaf', 'active_path_empty', 'active_path_unknown');
 CREATE INDEX event_session ON event(session_pk, position);

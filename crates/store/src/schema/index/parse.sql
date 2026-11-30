@@ -138,7 +138,6 @@ CREATE TABLE event_parse (
   data_length       INTEGER NOT NULL,
   PRIMARY KEY (input_pk, chain, event_id)
 ) STRICT;
-CREATE INDEX event_parse_id ON event_parse(event_id);
 CREATE INDEX event_parse_session ON event_parse(session_id) WHERE session_id IS NOT NULL;
 CREATE INDEX event_parse_group ON event_parse(content_group);
 
@@ -362,27 +361,32 @@ CREATE TABLE content_group (
   CHECK ((at IS NULL) <> (body IS NULL))
 ) STRICT;
 
--- Finding a text or a content group by its hash (hash_keys.rs). Hashes
--- arrive in no order, so an index ordered by them would have each new entry
--- dirty a leaf of its own. These tables map the first eight bytes of a hash
--- to the row, and are filled in the order of their keys, a round at a time,
--- from the rows added since the last round; the thread that writes the
--- index holds the rows not merged yet in memory.
+-- Finding a row by its hash or its ID (row_keys.rs). Hashes and IDs arrive
+-- in no order, so an index ordered by them would have each new entry dirty
+-- a leaf of its own. These tables map the first eight bytes of a hash, or of
+-- the hash of an ID, to the row, and are filled in the order of their keys,
+-- a round at a time, from the rows added since the last round; the rows not
+-- merged yet are held in memory.
 CREATE TABLE text_key (
   key               INTEGER NOT NULL,        -- the first eight bytes of text.hash
-  id                INTEGER NOT NULL,
+  id                INTEGER NOT NULL,        -- text.id
   PRIMARY KEY (key, id)
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE content_group_key (
   key               INTEGER NOT NULL,        -- the first eight bytes of content_group.hash
-  id                INTEGER NOT NULL,
+  id                INTEGER NOT NULL,        -- content_group.id
+  PRIMARY KEY (key, id)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE event_parse_key (
+  key               INTEGER NOT NULL,        -- the first eight bytes of the hash of event_parse.event_id
+  id                INTEGER NOT NULL,        -- event_parse.rowid
   PRIMARY KEY (key, id)
 ) STRICT, WITHOUT ROWID;
 
--- How far each of those tables is filled: the last row merged into it and
--- how many entries it holds.
-CREATE TABLE hash_key_state (
-  kind              TEXT PRIMARY KEY,        -- text | content_group
+-- How far each key table of this group is filled: the last row merged into
+-- it and how many entries it holds.
+CREATE TABLE row_key_state (
+  kind              TEXT PRIMARY KEY,        -- the table whose rows the key table finds
   through           INTEGER NOT NULL,
   entries           INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
@@ -390,7 +394,7 @@ CREATE TABLE hash_key_state (
 -- One distinct text: its hashes, search membership and place in a content group.
 CREATE TABLE text (
   id                INTEGER PRIMARY KEY AUTOINCREMENT, -- the rowid of its full-text entries; never reused
-  hash              BLOB NOT NULL,           -- BLAKE3 of the UTF-8 text; vectors are keyed by it; one row per hash (hash_keys.rs)
+  hash              BLOB NOT NULL,           -- BLAKE3 of the UTF-8 text; vectors are keyed by it; one row per hash (row_keys.rs)
   indexed           INTEGER NOT NULL DEFAULT 0, -- bit 1: in text_fts; bit 2: in output_fts
   group_id          INTEGER NOT NULL REFERENCES content_group(id),
   start             INTEGER NOT NULL,

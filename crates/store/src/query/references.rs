@@ -95,7 +95,10 @@ pub(crate) fn membership(
             let Reference::Event(id) = reference else {
                 return None;
             };
-            format!("SELECT pk FROM event WHERE id={}", bind(id.clone()))
+            format!(
+                "SELECT pk FROM event WHERE pk IN (SELECT value FROM json_each(pl_rows_found('event', {})))",
+                bind(id.clone())
+            )
         }
         Unit::Annotations => {
             let Reference::Annotation(revision) = reference else {

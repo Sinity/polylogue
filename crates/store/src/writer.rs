@@ -855,7 +855,7 @@ impl IndexWriterThread {
                 for owed in batch.owed {
                     owed(None);
                 }
-                self.merge_hash_keys();
+                self.merge_row_keys();
                 self.copy_index_log();
             }
             Err(error) => self.lose_batch(batch, &error),
@@ -925,6 +925,11 @@ impl IndexWriterThread {
         }
         self.settles_open
             .store(false, std::sync::atomic::Ordering::Release);
+        // Readers find the rows this commit added by their keys in what
+        // the process holds.
+        if let Err(error) = crate::row_keys::take_in_written(&self.index) {
+            crate::log!(warning, "writer: reading the rows it added: {error}");
+        }
         if after.derived_from || after.content {
             self.search.wake();
         }
@@ -937,12 +942,12 @@ impl IndexWriterThread {
     }
 
     /// One step of merging the rows found by their hashes into their key
-    /// tables ([`crate::hash_keys`]), between two batches.
-    fn merge_hash_keys(&mut self) -> bool {
+    /// tables ([`crate::row_keys`]), between two batches.
+    fn merge_row_keys(&mut self) -> bool {
         if self.stop.is_cancelled() {
             return false;
         }
-        match crate::hash_keys::merge_step(&self.index) {
+        match crate::row_keys::merge_step(&self.index) {
             Ok(under_way) => {
                 record::committed(&self.index, std::time::Duration::ZERO, record::Wrote::Other);
                 under_way
@@ -1046,7 +1051,7 @@ impl IndexWriterThread {
                 match rx.recv_timeout(IDLE_AFTER) {
                     Ok(first) => first,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        while self.merge_hash_keys() {}
+                        while self.merge_row_keys() {}
                         idle_truncated = true;
                         self.restart_logs();
                         continue;

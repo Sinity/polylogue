@@ -51,7 +51,7 @@ pub const IGNORED: &[Ignored] = &[
         reason: "a text is stored in the content group of the first parse that brought it, which follows arrival order; its hash, length and stored bytes are compared",
     },
     Ignored {
-        table: "text_key, content_group_key, hash_key_state",
+        table: "text_key, content_group_key, event_key, event_parse_key, row_key_state, shown_row_key_state",
         column: "*",
         reason: "which texts and content groups are merged into their key tables follows when rounds ran; that each hash has one row is seen in the rows that name texts and groups",
     },
@@ -138,7 +138,10 @@ const SKIPPED_TABLES: &[&str] = &[
     "content_group",
     "text_key",
     "content_group_key",
-    "hash_key_state",
+    "event_key",
+    "event_parse_key",
+    "row_key_state",
+    "shown_row_key_state",
     "field_shape_occurrence",
 ];
 

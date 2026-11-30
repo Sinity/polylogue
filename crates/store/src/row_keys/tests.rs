@@ -22,7 +22,7 @@ fn merged(conn: &Connection) -> (i64, i64) {
         conn.query_row("SELECT count(*) FROM text_key", [], |row| row.get(0))
             .unwrap(),
         conn.query_row(
-            "SELECT coalesce((SELECT through FROM hash_key_state WHERE kind = 'text'), 0)",
+            "SELECT coalesce((SELECT through FROM row_key_state WHERE kind = 'text'), 0)",
             [],
             |row| row.get(0),
         )
@@ -56,12 +56,12 @@ fn a_text_is_found_by_its_hash_before_and_after_it_is_merged_and_stored_once() {
     );
     let reader = crate::archive::open_read(conn.path().unwrap().as_ref()).unwrap();
     let wanted: Vec<[u8; 32]> = [0, ROUND_MIN + 9, ROUND_MIN + 15].map(hash).to_vec();
-    let found = find_merged(&reader, Hashed::Text, &wanted).unwrap();
+    let found = find_merged(&reader, Keyed::Text, &wanted).unwrap();
     assert_eq!(found.get(&wanted[0]), Some(&first[0]));
     assert_eq!(found.get(&wanted[1]), Some(&first[ROUND_MIN + 9]));
     assert_eq!(found.get(&wanted[2]), None);
     assert_eq!(
-        find(&conn, Hashed::Text, &wanted).unwrap().get(&wanted[2]),
+        find(&conn, Keyed::Text, &wanted).unwrap().get(&wanted[2]),
         Some(&later[5])
     );
     // A second connection, with nothing in memory, reads the rows not
@@ -88,14 +88,14 @@ fn rows_of_a_transaction_that_was_rolled_back_are_not_found() {
     let lost = store(&conn, 3..6);
     conn.execute_batch("ROLLBACK").unwrap();
     assert_eq!(
-        find(&conn, Hashed::Text, &[hash(1), hash(4)]).unwrap(),
+        find(&conn, Keyed::Text, &[hash(1), hash(4)]).unwrap(),
         HashMap::from([(hash(1), kept[1])])
     );
     // Their keys are given out again, to other texts.
     let other = store(&conn, 10..13);
     assert_eq!(other, lost, "the keys are given out again");
     assert_eq!(
-        find(&conn, Hashed::Text, &[hash(4), hash(11)]).unwrap(),
+        find(&conn, Keyed::Text, &[hash(4), hash(11)]).unwrap(),
         HashMap::from([(hash(11), other[1])])
     );
     assert_eq!(store(&conn, 3..6).len(), 3);

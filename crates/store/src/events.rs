@@ -81,9 +81,9 @@ impl Reader<'_> {
             .prepare_cached(&format!(
                 "SELECT e.pk,i.id,e.source_chain,e.source_start+e.source_length,{SESSION_EVENT_COLUMNS}
                  FROM event e JOIN input_key i ON i.pk=e.input_pk LEFT JOIN session s ON s.pk=e.session_pk
-                 WHERE e.id=?1"
+                 WHERE e.pk IN (SELECT value FROM json_each(?1))"
             ))?
-            .query_and_then([id], |r| {
+            .query_and_then([crate::row_keys::read_rows(conn, crate::row_keys::Keyed::Event, id)?], |r| {
                 Ok::<_, StoreError>(StoredEvent {
                     pk: r.get(0)?,
                     input: r.get(1)?,

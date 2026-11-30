@@ -146,9 +146,7 @@ pub(crate) fn insert(
         length: prepared.text.length as i64,
     };
     conn.insert(&NewText::INSERT, &row)?;
-    let id = conn.last_insert_rowid();
-    crate::hash_keys::added(conn, crate::hash_keys::Hashed::Text, hash, id);
-    Ok(id)
+    Ok(conn.last_insert_rowid())
 }
 
 /// Removes a text row, and its group once nothing names it.

@@ -340,11 +340,11 @@ fn for_keys<T>(
 }
 
 /// The part's texts the index holds, by hash: those a thread that only
-/// reads can find ([`crate::hash_keys::find_merged`]). The writer looks for
+/// reads can find ([`crate::row_keys::find_merged`]). The writer looks for
 /// the rest when it writes the part.
 fn stored_texts(conn: &Connection, part: &super::ParsePart) -> Result<HashMap<[u8; 32], i64>> {
     let hashes: Vec<[u8; 32]> = part.prepared.texts.hashes().copied().collect();
-    crate::hash_keys::find_merged(conn, crate::hash_keys::Hashed::Text, &hashes)
+    crate::row_keys::find_merged(conn, crate::row_keys::Keyed::Text, &hashes)
 }
 
 /// The part's own parse of message `index` as the writer would read it
@@ -463,25 +463,21 @@ fn fresh_events(
     for id in &ids {
         *times.entry(id).or_default() += 1;
     }
-    let mut taken: HashSet<String> = for_keys(
-        conn,
-        "SELECT DISTINCT event_id FROM event_parse
-         WHERE event_id IN (SELECT value FROM json_each(?1))",
-        &ids,
-        None,
-        |row| row.get(0),
-    )?
-    .into_iter()
-    .collect();
-    // A chain being replaced has lost its parse rows while its events
-    // still show theirs, until the replacement ends and compares them.
-    taken.extend(for_keys(
-        conn,
-        "SELECT id FROM event WHERE id IN (SELECT value FROM json_each(?1))",
-        &ids,
-        None,
-        |row| row.get::<_, String>(0),
-    )?);
+    // An event some parse states, or one still shown: a chain being
+    // replaced has lost its parse rows while its events still show theirs,
+    // until the replacement ends and compares them.
+    let wanted: Vec<&[u8]> = ids.iter().map(String::as_bytes).collect();
+    let mut taken = HashSet::<String>::new();
+    for kind in [
+        crate::row_keys::Keyed::EventParse,
+        crate::row_keys::Keyed::Event,
+    ] {
+        taken.extend(
+            crate::row_keys::read(conn, kind, &wanted)?
+                .into_keys()
+                .filter_map(|id| String::from_utf8(id).ok()),
+        );
+    }
     let fresh_messages: HashSet<&str> = plan.fresh.iter().map(|m| m.id.as_str()).collect();
     let mut followed = BTreeSet::new();
     for (index, id) in &named {

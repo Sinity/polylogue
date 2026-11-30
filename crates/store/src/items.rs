@@ -636,9 +636,15 @@ impl Reader<'_> {
                 .prepare_cached(
                     "SELECT i.position FROM event e JOIN transcript_line i
                        ON i.event_pk = e.pk AND i.session_pk = e.session_pk
-                     WHERE e.id = ?1 AND e.session_pk = ?2",
+                     WHERE e.pk IN (SELECT value FROM json_each(?1)) AND e.session_pk = ?2",
                 )?
-                .query_row(params![event, session_pk], |row| row.get::<_, i64>(0))
+                .query_row(
+                    params![
+                        crate::row_keys::read_rows(conn, crate::row_keys::Keyed::Event, event)?,
+                        session_pk
+                    ],
+                    |row| row.get::<_, i64>(0),
+                )
                 .optional()?
                 .map(counter)
                 .transpose()?),

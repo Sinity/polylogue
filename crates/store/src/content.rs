@@ -153,8 +153,8 @@ impl Packer {
 /// The row of a group, stored once: a group already stored with the same
 /// bytes is shared.
 pub(crate) fn store(conn: &Connection, group: &Group) -> Result<i64> {
-    use crate::hash_keys::{self, Hashed};
-    if let Some(id) = hash_keys::find_one(conn, Hashed::Group, &group.hash)? {
+    use crate::row_keys::{self, Keyed};
+    if let Some(id) = row_keys::find_one(conn, Keyed::Group, &group.hash)? {
         return Ok(id);
     }
     let length = crate::to_i64(group.body.len() as u64, "a content group's length")?;
@@ -167,9 +167,7 @@ pub(crate) fn store(conn: &Connection, group: &Group) -> Result<i64> {
             .prepare_cached("INSERT INTO content_group(hash,length,body) VALUES (?1,?2,?3)")?
             .execute(rusqlite::params![group.hash.as_slice(), length, group.body])?,
     };
-    let id = conn.last_insert_rowid();
-    hash_keys::added(conn, Hashed::Group, &group.hash, id);
-    Ok(id)
+    Ok(conn.last_insert_rowid())
 }
 
 /// The content file of the index at `index_db`.

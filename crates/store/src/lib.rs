@@ -11,8 +11,8 @@
 //!   writer catching up, and replaceable by deleting it;
 //! - `scratch/`: work files, cleared at open.
 
-mod hash_keys;
 mod helpers;
+mod row_keys;
 pub use helpers::{ConnExt, OptionExt, ResultExt, meta_get, meta_set, to_i64, to_u64};
 
 pub mod annotations;

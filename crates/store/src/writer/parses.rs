@@ -1082,7 +1082,7 @@ fn planned_texts(
     if unknown.is_empty() {
         return Ok(resolved);
     }
-    let stored = crate::hash_keys::find(tx, crate::hash_keys::Hashed::Text, &unknown)?;
+    let stored = crate::row_keys::find(tx, crate::row_keys::Keyed::Text, &unknown)?;
     // A text's key is never given out twice (docs/archive.md, text): the
     // next one follows the highest ever given.
     let mut next: i64 = tx.scalar(
@@ -1092,7 +1092,6 @@ fn planned_texts(
     )?;
     let mut groups = HashMap::<[u8; 32], i64>::new();
     let mut rows = Vec::new();
-    let mut added = Vec::new();
     for hash in unknown {
         if let Some(id) = stored.get(&hash) {
             resolved.insert(hash, *id);
@@ -1112,7 +1111,6 @@ fn planned_texts(
             }
         };
         next += 1;
-        added.push((hash, next));
         let (start, length) = prepared.text.place()?;
         rows.push(vec![
             Value::Integer(next),
@@ -1129,9 +1127,6 @@ fn planned_texts(
         5,
         &rows,
     )?;
-    for (hash, id) in added {
-        crate::hash_keys::added(tx, crate::hash_keys::Hashed::Text, &hash, id);
-    }
     Ok(resolved)
 }
 
@@ -2060,10 +2055,20 @@ pub(crate) fn event_parses(conn: &Connection, event_pk: i64) -> Result<Vec<Event
             "SELECT i.id,i.origin,r.chain,r.source_start,r.source_start+r.source_length,r.imported_sources,r.hash,
                  r.event_id,r.content_group,r.content_start,r.content_length,r.data_length
              FROM event_parse r JOIN input_key i ON i.pk=r.input_pk
-             WHERE (?1 IS NOT NULL AND r.event_id=?1) OR (?2 IS NOT NULL AND r.session_id=?2)",
+             WHERE (?1 IS NOT NULL AND r.rowid IN (SELECT value FROM json_each(?1)))
+                OR (?2 IS NOT NULL AND r.session_id=?2)",
         )?;
+        // The parses naming the ID are found by it; a copy's by its session.
+        let named = match &event_id {
+            Some(id) => Some(crate::row_keys::read_rows(
+                conn,
+                crate::row_keys::Keyed::EventParse,
+                id,
+            )?),
+            None => None,
+        };
         let rows = statement
-            .query_map(params![event_id, copy], |r| {
+            .query_map(params![named, copy], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
