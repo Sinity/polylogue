@@ -753,7 +753,7 @@ pub struct Engine {
     pub config: Config,
     pub archive: Archive,
     writer: Writer,
-    reads: ReadPool,
+    reads: Arc<ReadPool>,
     import_reads: ReadPool,
     /// The existing archive scope that committed the cached confirmed state.
     read_scope: Option<polylogue_store::ReadScopeToken>,
@@ -826,7 +826,7 @@ impl Engine {
 
     fn with_writer(config: Config, archive: Archive, writer: Writer) -> Result<Self, EngineError> {
         let reader_memory = config.reader_memory_per_connection()?;
-        let reads = ReadPool::with_budget(&archive, 1, reader_memory)?;
+        let reads = Arc::new(ReadPool::with_budget(&archive, 1, reader_memory)?);
         let import_reads = ReadPool::with_budget(&archive, 1, reader_memory)?;
         let blobs = Arc::new(archive.blobs()?);
         Ok(Self {

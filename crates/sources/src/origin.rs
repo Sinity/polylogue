@@ -511,15 +511,13 @@ pub struct OriginSpec {
 /// The side file at a path, or `None` when the file there is not one.
 pub type SideFileOf = fn(&Path) -> Option<crate::locations::SideFile>;
 
-/// Fetches an origin's files into its spool before the loop reads it.
+/// Fetches an origin's files into its spool on an engine worker.
 pub struct Collector {
-    /// Run outside the loop thread when requests can wait on another process.
-    pub background: bool,
     /// Advances past inputs the archive has accepted before fetching more.
     /// The callback verifies bytes, not parser completion or provider presence.
     pub advance: Option<AdvanceCollector>,
     /// Writes new inputs into the spool and returns the errors for the pass.
-    /// Background collectors check the stop flag between files.
+    /// Collectors check the stop flag between files.
     pub sync: fn(&CollectorPaths<'_>, &std::sync::atomic::AtomicBool) -> Vec<String>,
 }
 

@@ -229,7 +229,6 @@ fn answering(candidates: Vec<(u64, String, Vec<u16>)>) -> Vec<Server> {
 }
 
 pub const COLLECTOR: crate::origin::Collector = crate::origin::Collector {
-    background: true,
     advance: None,
     sync: |paths, stop| sync(paths.home, paths.spool, stop),
 };

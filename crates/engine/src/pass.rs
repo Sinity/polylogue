@@ -410,14 +410,8 @@ impl Engine {
                 state: &state,
                 spool: &spool,
             };
-            if let Err(error) = self.advance_collector(origin.name, collector, &paths) {
-                errors.push(polylogue_model::Failure::new(
-                    format_args!("{} collector", origin.name),
-                    &error,
-                ));
-                continue;
-            }
-            errors.extend(self.collectors.run(origin.name, collector, &paths));
+            let archive = self.collector_archive();
+            errors.extend(self.collectors.run(origin.name, collector, &paths, archive));
         }
         errors
     }

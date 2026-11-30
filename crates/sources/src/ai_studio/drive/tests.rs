@@ -88,7 +88,7 @@ fn revision_survives_repeated_sync_and_restart_until_archive_acceptance() {
     let c = collector(&drive, dir.path());
     let prompt = c.spool.join("1AbC.json");
 
-    let first = c.sync().unwrap();
+    let first = c.sync(&AtomicBool::default()).unwrap();
     assert_eq!(first.revisions_written, 1);
     assert_eq!(first.pending, 2);
     assert_eq!(published(&c, "1AbC"), "r1");
@@ -98,7 +98,7 @@ fn revision_survives_repeated_sync_and_restart_until_archive_acceptance() {
     let kept = c.pending_revisions().unwrap().remove("1AbC").unwrap();
     assert_eq!(std::fs::read(&kept.body).unwrap(), original);
     assert!(c.load_state().unwrap().accepted.is_empty());
-    assert_eq!(c.sync().unwrap().revisions_written, 0);
+    assert_eq!(c.sync(&AtomicBool::default()).unwrap().revisions_written, 0);
     assert_eq!(std::fs::read(&prompt).unwrap(), original);
     let c = collector(&drive, dir.path());
     c.advance(&|_, _, _| Ok(false)).unwrap();
@@ -110,7 +110,7 @@ fn revision_survives_repeated_sync_and_restart_until_archive_acceptance() {
     };
     assert_eq!(error.kind(), std::io::ErrorKind::Other);
     assert_eq!(error.to_string(), "archive rejected");
-    assert_eq!(c.sync().unwrap().revisions_written, 0);
+    assert_eq!(c.sync(&AtomicBool::default()).unwrap().revisions_written, 0);
     assert_eq!(std::fs::read(&prompt).unwrap(), original);
     assert_eq!(std::fs::read(&kept.body).unwrap(), original);
     assert!(c.load_state().unwrap().accepted.is_empty());
@@ -133,12 +133,12 @@ fn revision_survives_repeated_sync_and_restart_until_archive_acceptance() {
     assert_eq!(c.load_state().unwrap().accepted.get("1AbC").unwrap(), "r1");
     assert!(!kept.body.exists());
     assert_eq!(std::fs::read(&prompt).unwrap(), original);
-    let second = c.sync().unwrap();
+    let second = c.sync(&AtomicBool::default()).unwrap();
     assert_eq!((second.revisions_written, second.pending), (1, 1));
     assert_eq!(published(&c, "1AbC"), "r2");
 
     c.advance(&|_, _, _| Ok(true)).unwrap();
-    let third = c.sync().unwrap();
+    let third = c.sync(&AtomicBool::default()).unwrap();
     assert_eq!(third.revisions_written, 0);
 }
 
@@ -148,7 +148,7 @@ fn drive_follows_the_changes_feed_from_the_stored_token() {
     drive.page_size(2);
     let dir = tempfile::tempdir().unwrap();
     let c = collector(&drive, dir.path());
-    let first = c.sync().unwrap();
+    let first = c.sync(&AtomicBool::default()).unwrap();
     assert_eq!((first.prompts, first.revisions_written), (1, 1));
     assert!(relisted(&drive.seen()));
     // The token was taken before the listing: the feed starts after the
@@ -163,7 +163,7 @@ fn drive_follows_the_changes_feed_from_the_stored_token() {
     let before = drive.seen().len();
     // A restart keeps the token: it is in the collector's state.
     let c = collector(&drive, dir.path());
-    let second = c.sync().unwrap();
+    let second = c.sync(&AtomicBool::default()).unwrap();
     let requests = drive.seen()[before..].to_vec();
     assert!(!relisted(&requests), "{requests:?}");
     assert!(
@@ -196,12 +196,12 @@ fn a_deleted_prompt_stays_in_the_listing_marked_removed() {
     drive.save("2Def", "m1", "2026-05-17T13:00:00Z", &body("m1"));
     let dir = tempfile::tempdir().unwrap();
     let c = collector(&drive, dir.path());
-    c.sync().unwrap();
+    c.sync(&AtomicBool::default()).unwrap();
     c.advance(&|_, _, _| Ok(true)).unwrap();
     drive.save("1AbC", "r2", "2026-05-17T12:30:00Z", &body("r2"));
     drive.delete("1AbC");
     let before = drive.seen().len();
-    let report = c.sync().unwrap();
+    let report = c.sync(&AtomicBool::default()).unwrap();
     assert_eq!((report.prompts, report.removed), (1, 1));
     assert_eq!(report.revisions_written, 0);
     assert!(
@@ -227,7 +227,7 @@ fn a_deleted_prompt_stays_in_the_listing_marked_removed() {
         br#"{"files":[{"id":"1AbC","name":"Electrons"}]}"#,
     )
     .unwrap();
-    c.sync().unwrap();
+    c.sync(&AtomicBool::default()).unwrap();
     let entries = listing(&c);
     assert_eq!(entries["1AbC"]["removed"], true);
     assert!(entries["2Def"].get("removed").is_none());
@@ -244,7 +244,7 @@ fn revisions_order_by_time_whatever_the_fraction_width() {
     ]);
     let dir = tempfile::tempdir().unwrap();
     let c = collector(&drive, dir.path());
-    c.sync().unwrap();
+    c.sync(&AtomicBool::default()).unwrap();
     assert_eq!(published(&c, "1AbC"), "a");
     c.advance(&|_, _, _| Ok(true)).unwrap();
     // Drive prunes the accepted revision: the walk continues at the first
@@ -254,8 +254,10 @@ fn revisions_order_by_time_whatever_the_fraction_width() {
 }
 
 #[test]
-fn a_revisions_reply_without_revisions_is_unreadable() {
+fn a_bad_revision_reply_preserves_the_cursor_and_other_prompts_are_fetched() {
     let drive = drive(&[("r1", "2026-05-17T12:20:00Z")]);
+    drive.create("2Def", "Photons", "2026-05-17T12:00:00Z");
+    drive.save("2Def", "r2", "2026-05-17T12:05:00Z", &body("r2"));
     drive.answer_when(
         |target| target.starts_with("/drive/files/1AbC/revisions?"),
         r#"{"nextPageToken":null}"#,
@@ -263,13 +265,16 @@ fn a_revisions_reply_without_revisions_is_unreadable() {
     let dir = tempfile::tempdir().unwrap();
     let c = collector(&drive, dir.path());
     assert!(matches!(
-        c.sync(),
+        c.sync(&AtomicBool::default()),
         Err(DriveError::Unreadable(url, reason))
             if url.ends_with("/files/1AbC/revisions") && reason == "no `revisions` array"
     ));
     assert!(!c.spool.join("1AbC.json").exists());
-    // The failed sync saved no token: the next one starts over.
+    assert_eq!(published(&c, "2Def"), "r2");
     assert_eq!(c.load_state().unwrap().change_token, None);
+    c.advance(&|_, _, _| Ok(true)).unwrap();
+    assert_eq!(c.load_state().unwrap().revision("2Def"), Some("r2"));
+    assert_eq!(c.load_state().unwrap().revision("1AbC"), None);
 }
 
 #[test]
@@ -277,7 +282,10 @@ fn an_unreadable_revision_time_is_refused() {
     let drive = drive(&[("r1", "17 May 2026")]);
     let dir = tempfile::tempdir().unwrap();
     let c = collector(&drive, dir.path());
-    assert!(matches!(c.sync(), Err(DriveError::Unreadable(..))));
+    assert!(matches!(
+        c.sync(&AtomicBool::default()),
+        Err(DriveError::Unreadable(..))
+    ));
     assert!(!c.spool.join("1AbC.json").exists());
 }
 
@@ -289,7 +297,10 @@ fn a_missing_token_is_a_typed_error() {
         token_path: dir.path().join("absent.json"),
         spool: dir.path().join("spool"),
     };
-    assert!(matches!(c.sync(), Err(DriveError::Token(..))));
+    assert!(matches!(
+        c.sync(&AtomicBool::default()),
+        Err(DriveError::Token(..))
+    ));
 }
 
 #[test]
@@ -306,7 +317,7 @@ fn an_unpublished_body_is_reused_and_conflicting_bytes_are_refused() {
         c.keep_revision("1AbC", Some(revision("r1")), b"changed"),
         Err(DriveError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData
     ));
-    assert_eq!(c.sync().unwrap().revisions_written, 0);
+    assert_eq!(c.sync(&AtomicBool::default()).unwrap().revisions_written, 0);
     assert_eq!(std::fs::read(c.spool.join("1AbC.json")).unwrap(), body);
     assert_eq!(std::fs::read(kept.body).unwrap(), body);
 }
@@ -349,7 +360,7 @@ fn corrupt_or_newer_revision_state_is_preserved_and_refused() {
     ] {
         std::fs::write(c.spool.join(STATE), state).unwrap();
         assert!(matches!(
-            c.sync(),
+            c.sync(&AtomicBool::default()),
             Err(DriveError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData
         ));
         assert_eq!(std::fs::read(c.spool.join(STATE)).unwrap(), state);
@@ -368,7 +379,10 @@ fn a_listing_reply_without_files_keeps_the_saved_listing() {
     std::fs::create_dir_all(&c.spool).unwrap();
     let saved = br#"{"files":[{"id":"1AbC"}]}"#;
     std::fs::write(c.spool.join("files.json"), saved).unwrap();
-    assert!(matches!(c.sync(), Err(DriveError::Unreadable(..))));
+    assert!(matches!(
+        c.sync(&AtomicBool::default()),
+        Err(DriveError::Unreadable(..))
+    ));
     assert_eq!(std::fs::read(c.spool.join("files.json")).unwrap(), saved);
 }
 
@@ -378,7 +392,10 @@ fn a_missing_folder_is_reported() {
     drive.without_folder();
     let dir = tempfile::tempdir().unwrap();
     let c = collector(&drive, dir.path());
-    assert!(matches!(c.sync(), Err(DriveError::NoFolder)));
+    assert!(matches!(
+        c.sync(&AtomicBool::default()),
+        Err(DriveError::NoFolder)
+    ));
 }
 
 #[test]
@@ -423,7 +440,7 @@ fn walk(c: &Drive) -> Vec<String> {
     let mut texts = Vec::new();
     loop {
         c.advance(&|_, _, _| Ok(true)).unwrap();
-        if c.sync().unwrap().revisions_written == 0 {
+        if c.sync(&AtomicBool::default()).unwrap().revisions_written == 0 {
             return texts;
         }
         texts.push(published(c, "1AbC"));
@@ -445,7 +462,7 @@ fn two_pages_of_revisions_all_captured() {
     drive.page_size(100);
     let dir = tempfile::tempdir().unwrap();
     let c = collector(&drive, dir.path());
-    let first = c.sync().unwrap();
+    let first = c.sync(&AtomicBool::default()).unwrap();
     assert_eq!((first.revisions_written, first.pending), (1, 250));
     let mut texts = vec![published(&c, "1AbC")];
     texts.extend(walk(&c));
@@ -469,9 +486,9 @@ fn resume_after_pruned_revision_continues_from_next_newer() {
     ]);
     let dir = tempfile::tempdir().unwrap();
     let c = collector(&drive, dir.path());
-    c.sync().unwrap();
+    c.sync(&AtomicBool::default()).unwrap();
     c.advance(&|_, _, _| Ok(true)).unwrap();
-    assert_eq!(c.sync().unwrap().revisions_written, 1);
+    assert_eq!(c.sync(&AtomicBool::default()).unwrap().revisions_written, 1);
     c.advance(&|_, _, _| Ok(true)).unwrap();
     assert_eq!(c.load_state().unwrap().revision("1AbC"), Some("r2"));
     // Drive prunes the accepted revision and one older than it.
