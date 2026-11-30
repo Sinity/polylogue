@@ -217,7 +217,7 @@ impl ExportItems {
         // cost the square of their number.
         let next = |condition: &str,
                     values: &[&dyn rusqlite::ToSql]|
-         -> Result<Option<(Vec<u8>, i64, i64, i64, i64, i64)>> {
+         -> Result<Option<(Vec<u8>, i64, ItemPlace)>> {
             Ok(self
                 .db
                 .prepare_cached(&format!(
@@ -225,7 +225,16 @@ impl ExportItems {
                      FROM item WHERE {condition} ORDER BY {column},ordinal LIMIT 1"
                 ))?
                 .query_row(values, |r| {
-                    <(Vec<u8>, i64, i64, i64, i64, i64)>::try_from(r)
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        ItemPlace {
+                            start: r.get(2)?,
+                            end: r.get(3)?,
+                            compressed_start: r.get(4)?,
+                            compressed_end: r.get(5)?,
+                        },
+                    ))
                 })
                 .optional()?)
         };
@@ -233,15 +242,15 @@ impl ExportItems {
             Some(row) => Some(row),
             None => next(&format!("{column}>?1"), &[&sort])?,
         };
-        let Some((sort, ordinal, start, end, compressed_start, compressed_end)) = row else {
+        let Some((sort, ordinal, place)) = row else {
             return Ok(None);
         };
         self.cursor = Some((sort, ordinal));
         Ok(Some(self.item(
-            start,
-            end,
-            compressed_start,
-            compressed_end,
+            place.start,
+            place.end,
+            place.compressed_start,
+            place.compressed_end,
         )?))
     }
 
@@ -370,6 +379,14 @@ impl Drop for ExportItems {
             let _ = self.checkpoint();
         }
     }
+}
+
+/// Where an item's bytes lie: its source range and its stored payload range.
+struct ItemPlace {
+    start: i64,
+    end: i64,
+    compressed_start: i64,
+    compressed_end: i64,
 }
 
 #[cfg(test)]
