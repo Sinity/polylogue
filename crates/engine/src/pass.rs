@@ -7,7 +7,10 @@ use crate::source_read::PlannedFile;
 use crate::*;
 use crossbeam_channel::RecvTimeoutError;
 use polylogue_sources::export::ExportParser;
-use polylogue_store::activity::{self, ActivityGuard};
+use polylogue_store::{
+    Batch,
+    activity::{self, ActivityGuard},
+};
 use std::collections::BTreeSet;
 
 /// The loop has one current phase. Worker and per-root work can report
@@ -552,18 +555,18 @@ impl Engine {
         self.discard_confirmed_progress();
         self.read_scope = None;
         self.catch_up.restart();
+        self.capture_checked = None;
+        self.collectors_at = None;
+        self.lookups.forget();
+        self.lookups_at = None;
     }
 
-    fn discard_confirmed_progress(&mut self) {
+    pub(super) fn discard_confirmed_progress(&mut self) {
         for state in self.inputs.values_mut() {
             state.discard_confirmed();
         }
         self.watched_loaded = false;
         self.pass_open = true;
-        self.capture_checked = None;
-        self.collectors_at = None;
-        self.lookups.forget();
-        self.lookups_at = None;
     }
 
     fn read_pass(
@@ -600,14 +603,8 @@ impl Engine {
             if self.yielding() {
                 // A plan can also queue an observation without any byte
                 // jobs. Confirm it before retaining the watched state.
-                let writes = self
-                    .flush_writes()
-                    .inspect_err(|_| self.discard_confirmed_progress())?;
-                result.0.record_writes(writes);
+                result.0.record_writes(self.flush_writes()?);
                 result.1.extend(retries.iter().cloned());
-                if !result.0.errors.is_empty() {
-                    self.discard_confirmed_progress();
-                }
             }
             // A completed reset can race the last SQL read. Its cached progress
             // cannot establish completion in the new scope.
@@ -859,8 +856,8 @@ impl Engine {
                     state.stored,
                 );
                 batch.observation = Some(self.observation(&path, None));
+                self.send_observation(&path, batch)?;
                 self.inputs.get_mut(&path).expect("known input").facts = None;
-                self.writer.send(batch)?;
             }
             // Its stored chain, if not yet parsed, is catch-up's.
         }
@@ -1205,7 +1202,7 @@ impl Engine {
             now.size,
         );
         batch.observation = Some(self.observation(path, Some(now)));
-        self.writer.send(batch)?;
+        self.send_observation(path, batch)?;
         let st = self.inputs.get_mut(path).expect("tracked input");
         st.facts = Some(now);
         st.unread = None;
@@ -1222,12 +1219,19 @@ impl Engine {
             state.stored,
         );
         batch.observation = Some(self.observation(path, Some(now)));
-        self.writer.send(batch)?;
+        self.send_observation(path, batch)?;
         let st = self.inputs.get_mut(path).expect("tracked input");
         st.facts = Some(now);
         st.unread = None;
         // Its stored chain, if not yet parsed, is catch-up's.
         Ok(None)
+    }
+
+    /// Queues an observation whose facts the loop uses before the writer's flush.
+    fn send_observation(&mut self, path: &Path, batch: Batch) -> Result<(), EngineError> {
+        self.writer.send(batch)?;
+        self.unconfirmed_observations.insert(path.to_owned());
+        Ok(())
     }
 
     /// Plans a found file, live or found by a walk; the pass counts it as
