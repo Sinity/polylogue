@@ -750,7 +750,8 @@ impl IndexWriterThread {
                     following = true;
                     false
                 }
-                IndexWriterMessage::Batch(parsed) => {
+                IndexWriterMessage::Batch(mut parsed) => {
+                    parsed.taken();
                     for b in &parsed.batches {
                         *rows += weight(b);
                         *bytes += input_bytes(b);
@@ -1257,12 +1258,10 @@ impl IndexWriterThread {
             }
         }
         for (parsed, answer) in group.into_iter().zip(answers) {
-            let capture::ParsedGroup {
-                batches,
-                atomic,
-                reply,
-                ..
-            } = parsed;
+            let mut parsed = parsed;
+            let batches = std::mem::take(&mut parsed.batches);
+            let atomic = parsed.atomic;
+            let reply = std::mem::replace(&mut parsed.reply, capture::Reply::Nobody);
             let inputs: Vec<String> = batches.iter().map(|b| b.input.id.clone()).collect();
             // A reply also observes the release of the batches' memory
             // charges, not only their committed rows.

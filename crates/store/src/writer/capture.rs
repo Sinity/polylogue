@@ -27,6 +27,26 @@ pub(super) struct ParsedGroup {
     /// so a stop may drop them.
     pub replay: bool,
     pub reply: Reply,
+    /// The capture thread that stored the group, told when the index
+    /// writer takes the group in ([`CaptureQueue::taken`]).
+    pub from_capture: Option<Arc<CaptureQueue>>,
+}
+
+impl ParsedGroup {
+    /// The index writer has taken the group into a transaction it forms.
+    pub(super) fn taken(&mut self) {
+        if let Some(capture) = self.from_capture.take() {
+            capture.taken();
+        }
+    }
+}
+
+impl Drop for ParsedGroup {
+    /// A group dropped before it was taken in (a stop, a writer gone) no
+    /// longer keeps the capture thread forming its next commit.
+    fn drop(&mut self) {
+        self.taken();
+    }
 }
 
 /// Who waits for a [`ParsedGroup`] group.
@@ -141,6 +161,7 @@ impl WriterSender {
                 atomic: false,
                 replay,
                 reply: Reply::Nobody,
+                from_capture: None,
             }))
             .map_err(|_| StoreError::WriterGone)
     }
@@ -226,11 +247,20 @@ impl CaptureJob {
 /// New bytes of the groups one capture commit takes together at most.
 pub(super) const CAPTURE_BYTES: u64 = 64 << 20;
 
+/// What the capture thread is sent: a group to store, or word that the
+/// index writer took in a group it stored.
+enum CaptureMessage {
+    Job(CaptureJob),
+    Taken,
+}
+
 /// The capture thread's queue and how many groups it still holds.
 #[derive(Default)]
 pub(super) struct CaptureQueue {
-    sender: Mutex<Option<std::sync::mpsc::Sender<CaptureJob>>>,
+    sender: Mutex<Option<std::sync::mpsc::Sender<CaptureMessage>>>,
     held: Mutex<usize>,
+    /// Groups it stored that the index writer has not taken in yet.
+    with_index: Mutex<usize>,
     handed_on: std::sync::Condvar,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -251,11 +281,33 @@ impl CaptureQueue {
         let sender = self.sender.locked();
         let sender = sender.as_ref().ok_or(StoreError::WriterGone)?;
         *self.held.locked() += 1;
-        sender.send(job).map_err(|failed| {
+        sender.send(CaptureMessage::Job(job)).map_err(|failed| {
             *self.held.locked() -= 1;
             drop(failed);
             StoreError::WriterGone
         })
+    }
+
+    /// A stored group goes on to the index writer.
+    fn handed_to_index(&self) {
+        *self.with_index.locked() += 1;
+    }
+
+    /// The index writer took in a stored group: the capture thread, which
+    /// may be forming its next commit until then, is woken.
+    fn taken(&self) {
+        let mut with_index = self.with_index.locked();
+        *with_index = with_index.saturating_sub(1);
+        if *with_index == 0
+            && let Some(sender) = self.sender.locked().as_ref()
+        {
+            let _ = sender.send(CaptureMessage::Taken);
+        }
+    }
+
+    /// Whether every group it stored has been taken in by the index writer.
+    fn index_ready(&self) -> bool {
+        *self.with_index.locked() == 0
     }
 
     fn done(&self, count: usize) {
@@ -285,30 +337,60 @@ impl CaptureQueue {
 }
 
 impl WriterSender {
-    fn capture_loop(&self, receiver: &std::sync::mpsc::Receiver<CaptureJob>) {
+    /// Each commit takes every group waiting, up to [`CAPTURE_BYTES`] of
+    /// new bytes, and goes on taking groups as they arrive while the index
+    /// writer has not yet taken in the groups this thread stored before: the
+    /// index could not read the new groups' rows any sooner, so they share
+    /// one segment sync and one `inputs.db` commit. A live or atomic group
+    /// closes the commit and is stored next, on its own. Each group's bytes
+    /// are synced and its rows committed before its parsed rows go on and
+    /// before it is answered, as before.
+    fn capture_loop(&self, receiver: &std::sync::mpsc::Receiver<CaptureMessage>) {
         let mut next = None;
         loop {
             let first = match next.take() {
                 Some(job) => job,
                 None => match receiver.recv() {
-                    Ok(job) => job,
+                    Ok(CaptureMessage::Job(job)) => job,
+                    Ok(CaptureMessage::Taken) => continue,
                     Err(_) => return,
                 },
             };
             let mut jobs = vec![first];
             if !jobs[0].atomic && !jobs[0].live {
                 let mut bytes = jobs[0].new_bytes();
-                // Every group waiting now, never waiting for more. A live
-                // group closes the commit: it is stored next, on its own.
-                while bytes < CAPTURE_BYTES {
-                    match receiver.try_recv() {
-                        Ok(job) if !job.atomic && !job.live => {
-                            bytes += job.new_bytes();
-                            jobs.push(job);
+                let mut take =
+                    |message, jobs: &mut Vec<CaptureJob>, next: &mut Option<CaptureJob>| {
+                        match message {
+                            CaptureMessage::Job(job) if !job.atomic && !job.live => {
+                                bytes += job.new_bytes();
+                                jobs.push(job);
+                                bytes >= CAPTURE_BYTES
+                            }
+                            CaptureMessage::Job(job) => {
+                                *next = Some(job);
+                                true
+                            }
+                            CaptureMessage::Taken => false,
                         }
-                        Ok(job) => {
-                            next = Some(job);
-                            break;
+                    };
+                'forming: loop {
+                    // Every group waiting now.
+                    while let Ok(message) = receiver.try_recv() {
+                        if take(message, &mut jobs, &mut next) {
+                            break 'forming;
+                        }
+                    }
+                    if self.0.capture.index_ready() {
+                        break;
+                    }
+                    // The index writer is still busy with earlier groups:
+                    // wait for another group or for it to take them in.
+                    match receiver.recv() {
+                        Ok(message) => {
+                            if take(message, &mut jobs, &mut next) {
+                                break;
+                            }
                         }
                         Err(_) => break,
                     }
@@ -385,7 +467,9 @@ impl WriterSender {
         // A group without parsed rows is answered once the index has taken
         // in what its commit changed (the progress of the chains it stored),
         // as one with parsed rows is once they commit.
-        // A writer gone drops the reply: its receiver reports it gone.
+        // A writer gone drops the reply: its receiver reports it gone, and
+        // the dropped group counts as taken in.
+        self.0.capture.handed_to_index();
         let _ = self.0.send(IndexWriterMessage::Batch(ParsedGroup {
             batches: parsed,
             atomic,
@@ -395,6 +479,7 @@ impl WriterSender {
                 positions,
                 reply,
             },
+            from_capture: Some(Arc::clone(&self.0.capture)),
         }));
     }
 
