@@ -447,3 +447,25 @@ fn a_result_written_after_its_call_in_the_same_transaction_pairs_with_it() {
     fault::clear();
     assert_same_rows_of(&planned, &composed, 3);
 }
+
+/// A recompute step with nothing queued writes no row, so a plan read
+/// before it is still taken: the loop asks for a step on every pass.
+#[test]
+fn a_recompute_step_with_nothing_queued_leaves_plans_standing() {
+    fault::clear();
+    let w = test_archive();
+    let (mut first, bytes) = arrivals().remove(0);
+    first.parse[0].prepare();
+    crate::writer::plan::plan_batch(&w.archive, &mut first).unwrap();
+    assert!(w.writer.recompute_step(1_000).unwrap().is_none());
+    let before = crate::writer::record();
+    w.store_reading(first, Some(&bytes)).unwrap();
+    let after = crate::writer::record();
+    assert_eq!(
+        (
+            after.plans_taken - before.plans_taken,
+            after.plans_made_again - before.plans_made_again
+        ),
+        (1, 0)
+    );
+}

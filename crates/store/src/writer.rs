@@ -852,15 +852,23 @@ impl IndexWriterThread {
                 }));
             }
             for (again, reply) in agains.drain(..) {
-                Arc::make_mut(&mut self.recent).forget();
+                // Making an origin's chains pending changes parse states a
+                // plan read; a count of those waiting changes nothing.
+                if !matches!(again, Again::OriginWaiting(_)) {
+                    Arc::make_mut(&mut self.recent).forget();
+                }
                 let _ = reply.send(self.again(&again));
             }
             for (budget, reply) in recomputes.drain(..) {
                 let _doing = crate::activity::doing("recomputing an index group");
-                // A recompute writes session rows again without naming
-                // them: no plan read before it is taken.
-                Arc::make_mut(&mut self.recent).forget();
-                let _ = reply.send(self.recompute_step(budget));
+                let step = self.recompute_step(budget);
+                // A recompute step writes rows again without naming them:
+                // no plan read before it is taken. With nothing queued, a
+                // step does nothing and plans stand.
+                if !matches!(step, Ok(None)) {
+                    Arc::make_mut(&mut self.recent).forget();
+                }
+                let _ = reply.send(step);
             }
             if let Some(counts) = censuses.drain(..).next_back() {
                 let written = (|| -> Result<()> {
