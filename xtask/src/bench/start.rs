@@ -50,8 +50,8 @@ pub fn run(
     fs::create_dir_all(&home).map_err(|e| format!("{}: {e}", home.display()))?;
     let archive = dir.join("archive");
     cold::copy_archive(&args.archive, &archive)?;
-    daemon::check_socket_path(&archive)?;
-    let environment = daemon::environment(&dir, &home)?;
+    let mut environment = daemon::environment(&dir, &home)?;
+    let runtime = daemon::short_runtime(&mut environment)?;
     let binary = std::path::absolute(binary).map_err(|e| e.to_string())?;
     let archive_bytes = cold::dir_size(&archive);
     let mut run = Run {
@@ -61,6 +61,7 @@ pub fn run(
             archive: archive.clone(),
             environment,
         },
+        _runtime: runtime,
         id,
         dir,
         out,

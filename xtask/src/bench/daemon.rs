@@ -44,17 +44,37 @@ pub fn environment(run: &Path, home: &Path) -> Result<Vec<(String, OsString)>, S
     Ok(environment)
 }
 
-/// Refuses an archive whose socket path the kernel would not take.
-pub fn check_socket_path(archive: &Path) -> Result<(), String> {
-    let socket = archive.join("daemon.sock");
+/// The daemon keeps its socket under a twelve-digit archive-path hash.
+pub fn check_socket_path(runtime: &Path) -> Result<(), String> {
+    let socket = runtime.join("polylogue/000000000000/daemon.sock");
     let length = socket.as_os_str().len();
     if length > SOCKET_PATH_MAX {
         return Err(format!(
-            "the daemon's socket {} would be {length} bytes, over the {SOCKET_PATH_MAX} a Unix socket takes; use a shorter --out",
-            socket.display()
+            "a daemon socket under {} would be {length} bytes, over the Unix socket limit of {SOCKET_PATH_MAX}; use a shorter XDG_RUNTIME_DIR",
+            runtime.display()
         ));
     }
     Ok(())
+}
+
+/// Keeps sockets private and short even when reports are nested. The run
+/// owns the returned directory for every launch, client call and restart.
+pub fn short_runtime(environment: &mut [(String, OsString)]) -> Result<tempfile::TempDir, String> {
+    let root = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let root = std::path::absolute(root).map_err(|e| e.to_string())?;
+    let short = tempfile::Builder::new()
+        .prefix("pl-bench-")
+        .tempdir_in(&root)
+        .map_err(|error| format!("{}: {error}", root.display()))?;
+    check_socket_path(short.path())?;
+    let (_, value) = environment
+        .iter_mut()
+        .find(|(name, _)| name == "XDG_RUNTIME_DIR")
+        .expect("the sandbox supplies a runtime directory");
+    *value = short.path().as_os_str().to_owned();
+    Ok(short)
 }
 
 /// One command-line request's exit status, JSON answer and duration.
