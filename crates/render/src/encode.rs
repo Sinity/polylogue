@@ -45,8 +45,8 @@ impl Default for EncodeOptions<'_> {
 }
 /// Writes immediately to a caller-owned sink. No record or item is kept.
 /// The caller stages a file and publishes it only after successful `finish`.
-pub struct Encoder<'a> {
-    out: &'a mut dyn Write,
+pub struct Encoder<'a, W: Write> {
+    out: W,
     format: Format,
     options: EncodeOptions<'a>,
     first: bool,
@@ -54,7 +54,7 @@ pub struct Encoder<'a> {
     zone: jiff::tz::TimeZone,
     days: Days,
 }
-impl<'a> Encoder<'a> {
+impl<'a, W: Write> Encoder<'a, W> {
     fn call_text(&self, call: &ReadyCall) -> io::Result<String> {
         follow_up_text(self.options, call)
     }
@@ -63,7 +63,7 @@ impl<'a> Encoder<'a> {
         header: &ReadHeader,
         format: Format,
         options: EncodeOptions<'a>,
-        out: &'a mut dyn Write,
+        out: W,
     ) -> io::Result<Self> {
         let mut encoder = Self {
             out,
@@ -76,11 +76,11 @@ impl<'a> Encoder<'a> {
         match format {
             Format::Json => {
                 encoder.out.write_all(b"{\"header\":")?;
-                json(encoder.out, header)?;
+                json(&mut encoder.out, header)?;
                 encoder.out.write_all(b",\"items\":[")?;
             }
             Format::Jsonl => {
-                json(encoder.out, &ReadPart::Header(header.clone()))?;
+                json(&mut encoder.out, &ReadPart::Header(header.clone()))?;
                 writeln!(encoder.out)?;
             }
             Format::Html => {
@@ -152,10 +152,10 @@ impl<'a> Encoder<'a> {
                 if !self.first {
                     self.out.write_all(b",")?;
                 }
-                json(self.out, item)?;
+                json(&mut self.out, item)?;
             }
             Format::Jsonl => {
-                json(self.out, &ReadPart::Item(item.clone()))?;
+                json(&mut self.out, &ReadPart::Item(item.clone()))?;
                 writeln!(self.out)?;
             }
             Format::Html => {
@@ -184,15 +184,20 @@ impl<'a> Encoder<'a> {
     }
     /// Footer metadata stays outside prose content. Delivery prints its ready
     /// calls separately (stderr, MCP answer metadata, or web navigation).
-    pub fn finish(self, footer: &ReadFooter) -> io::Result<()> {
+    pub fn finish(mut self, footer: &ReadFooter) -> io::Result<W> {
+        self.write_footer(footer)?;
+        Ok(self.out)
+    }
+
+    fn write_footer(&mut self, footer: &ReadFooter) -> io::Result<()> {
         match self.format {
             Format::Json => {
                 self.out.write_all(b"],\"footer\":")?;
-                json(self.out, footer)?;
+                json(&mut self.out, footer)?;
                 self.out.write_all(b"}\n")
             }
             Format::Jsonl => {
-                json(self.out, &ReadPart::Footer(Box::new(footer.clone())))?;
+                json(&mut self.out, &ReadPart::Footer(Box::new(footer.clone())))?;
                 writeln!(self.out)
             }
             Format::Html => {
@@ -210,7 +215,7 @@ impl<'a> Encoder<'a> {
                 Ok(())
             }
             Format::Terminal | Format::Markdown => {
-                let (out, format, options) = (self.out, self.format, self.options);
+                let (out, format, options) = (&mut self.out, self.format, self.options);
                 if let (Some(ended), Some(_)) = (&footer.ended_by, &footer.next) {
                     let line = format!("\n… the page ended at {ended}; the next page continues");
                     if format == Format::Markdown {
@@ -779,7 +784,7 @@ pub fn encode_document(
     for item in &document.items {
         encoder.push(item)?;
     }
-    encoder.finish(&document.footer)
+    encoder.finish(&document.footer).map(drop)
 }
 /// Archived text in Markdown: control characters shown escaped, `<`, `>`
 /// and `&` as entities so raw HTML stays text, and a line that Markdown

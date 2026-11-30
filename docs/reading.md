@@ -161,7 +161,7 @@ A format encodes a reading or a row table. It never selects content, and it esca
 |---|---|
 | `stdout` | the default off a terminal |
 | `pager` | the default on a terminal for output longer than the screen ([terminal.md](terminal.md#output)) |
-| `FILE` | one document, written to a temporary sibling, synced, and renamed over `FILE` when complete; symlinks are resolved and the existing mode stays; a failed read leaves the old file intact |
+| `FILE` | one document, encoded as items arrive into a private temporary sibling, then synced and renamed over `FILE` after validated completion; symlinks are resolved and the existing mode stays; a failed read leaves the old file intact |
 | `DIR` | a bundle ([Writing out](#writing-out)) |
 | `clipboard` | Markdown, through the host's tool: `wl-copy` first on Wayland, then `xclip` or `xsel` on X11, `pbcopy` on macOS; with none available it fails naming the tools tried and the session type detected |
 | `browser` | HTML: the live web UI page for the reading when the daemon serves the web (`/s/SESSION?view=…`), otherwise a self-contained file under `$XDG_RUNTIME_DIR/polylogue/<key>/read/`, opened in the browser; Polylogue removes its own files there older than one day at the next use. The chosen view carries over |
