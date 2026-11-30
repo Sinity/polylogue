@@ -773,12 +773,8 @@ pub fn opening_stages(log: &str) -> Vec<(String, f64)> {
         .collect()
 }
 
-/// The writer's own record, the line it logs when it stops (`writer: 810
-/// transactions, 391467 messages (...), ...; parse rows 62.9 s, ...; 7085
-/// folds read 618502 session rows; ...`), as named figures: each count by
-/// the words after it (`transactions`, `vm_steps`, `pages_written`), each
-/// time by the words before it (`time.parse_rows`). Figures given "per
-/// message" are left out; they follow from the counts.
+/// Figures from the writer's shutdown record. Recognize the counts and
+/// timings by their labels, since a binary under test may omit some fields.
 pub fn writer_record(log: &str) -> BTreeMap<String, f64> {
     let Some(line) = log
         .lines()
@@ -787,56 +783,63 @@ pub fn writer_record(log: &str) -> BTreeMap<String, f64> {
     else {
         return BTreeMap::new();
     };
-    // A parenthesis that gives figures per message is left out whole;
-    // they follow from the counts.
-    let mut kept = String::with_capacity(line.len());
-    let mut rest = line;
-    while let Some(open) = rest.find('(') {
-        let close = rest[open..].find(')').map_or(rest.len(), |c| open + c + 1);
-        kept.push_str(&rest[..open]);
-        let inside = &rest[open..close];
-        if !inside.contains("per message") {
-            kept.push_str(inside);
-        }
-        rest = &rest[close..];
-    }
-    kept.push_str(rest);
+    let before = |text: &str, label| {
+        text.match_indices(label).find_map(|(at, _)| {
+            text[..at]
+                .split([' ', '('])
+                .next_back()?
+                .parse::<f64>()
+                .ok()
+        })
+    };
+    let after = |text: &str, label| {
+        text.split_once(label)?
+            .1
+            .split([' ', ',', ';', ')'])
+            .next()?
+            .parse::<f64>()
+            .ok()
+    };
     let mut figures = BTreeMap::new();
-    for clause in kept.split([',', ';', '(', ')']) {
-        let words: Vec<&str> = clause.split_whitespace().collect();
-        let mut i = 0;
-        let mut before: Vec<&str> = Vec::new();
-        while i < words.len() {
-            if let Ok(number) = words[i].parse::<f64>() {
-                let mut after = Vec::new();
-                let mut j = i + 1;
-                while j < words.len() && words[j].parse::<f64>().is_err() {
-                    after.push(words[j]);
-                    j += 1;
-                }
-                let name = |parts: &[&str]| {
-                    parts
-                        .join("_")
-                        .to_lowercase()
-                        .replace(|c: char| !c.is_alphanumeric() && c != '_', "")
-                };
-                if after.first() == Some(&"s") {
-                    if !before.is_empty() {
-                        figures.insert(format!("time.{}", name(&before)), number);
-                    }
-                } else if !after.is_empty() {
-                    figures.insert(name(&after), number);
-                } else if !before.is_empty() {
-                    // `content groups decoded on the writer 897256`
-                    figures.insert(name(&before), number);
-                }
-                before.clear();
-                i = j;
-            } else {
-                before.push(words[i]);
-                i += 1;
-            }
-        }
+    for (name, label) in [
+        ("transactions", " transactions"),
+        ("batches", " batches,"),
+        ("groups_of_parsed_rows", " groups of parsed rows"),
+        ("messages", " messages"),
+        ("composed_on_the_writer", " composed on the writer"),
+        ("inserted_as_planned", " inserted as planned"),
+        ("events_inserted_as_planned", " events inserted as planned"),
+        ("plans_taken", " plans taken"),
+        ("made_again_on_the_writer", " made again on the writer"),
+        ("rows", " rows,"),
+        ("statements", " statements"),
+        ("vm_steps", " VM steps"),
+        ("pages_written", " pages written"),
+        ("steps_batched", " steps batched"),
+        ("row_by_row", " row by row"),
+        ("folds_read", " folds read"),
+        ("session_rows", " session rows"),
+        ("checkpoints_copied", " checkpoints copied"),
+    ] {
+        figures.extend(before(line, label).map(|number| (name.to_owned(), number)));
+    }
+    for (name, label) in [
+        ("time.parse_rows", "; parse rows "),
+        ("time.compose", ", compose "),
+        ("time.commit", ", commit "),
+        (
+            "content_groups_decoded_on_the_writer",
+            "content groups decoded on the writer ",
+        ),
+        ("on_the_summary_thread", ", on the summary thread "),
+        ("checkpoint_pages", " checkpoints copied "),
+    ] {
+        figures.extend(after(line, label).map(|number| (name.to_owned(), number)));
+    }
+    if let Some((_, checkpoint)) = line.split_once(" checkpoints copied ") {
+        figures.extend(
+            after(checkpoint, " pages in ").map(|number| ("time.checkpoint".into(), number)),
+        );
     }
     figures
 }

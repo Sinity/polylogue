@@ -637,7 +637,7 @@ impl Run {
         if keep_archive {
             return;
         }
-        for name in ["archive", "home", "exports", "env"] {
+        for name in ["archive", "home", "exports", "imports", "env"] {
             let _ = fs::remove_dir_all(self.dir.join(name));
         }
     }
@@ -718,6 +718,28 @@ pub fn dir_size(dir: &Path) -> u64 {
         .sum()
 }
 
+/// Checks what the import stored. Accepted inputs that are still being
+/// parsed are covered by the later convergence polls.
+pub fn import_incomplete(code: Option<i32>, reply: &Value) -> bool {
+    let report = &reply["value"];
+    !matches!(code, Some(0 | 5))
+        || !report.is_object()
+        || [
+            &report["refused"],
+            &report["pass"]["errors"],
+            &report["readable"]["failed"],
+        ]
+        .iter()
+        .any(|field| field.as_array().is_some_and(|items| !items.is_empty()))
+        || report["record_outcomes"]
+            .as_array()
+            .is_some_and(|outcomes| {
+                outcomes
+                    .iter()
+                    .any(|item| item["unreadable"].as_u64().is_some_and(|n| n > 0))
+            })
+}
+
 /// Offers each export in turn, again after a failure (the daemon may be
 /// restarting), until it returns or the run stops.
 fn import_all(
@@ -751,18 +773,19 @@ fn import_all(
             }
             thread::sleep(Duration::from_secs(2));
         };
-        let packages = reply
-            .value
-            .as_ref()
-            .and_then(|v| v["value"]["packages"].as_array().cloned())
-            .unwrap_or_default();
+        let answer = reply.value.as_ref().unwrap_or(&Value::Null);
+        let report = &answer["value"];
         log.lock().expect("import log").push(json!({
             "export": rel, "offered_seconds": offered,
             "returned_seconds": started.elapsed().as_secs_f64(),
-            "exit_code": reply.code, "outcome": reply.value.as_ref().map(|v| v["outcome"].clone()),
+            "exit_code": reply.code, "outcome": answer["outcome"],
             "attempts": attempts,
-            "sessions": packages.iter().filter_map(|p| p["sessions"].as_u64()).sum::<u64>(),
-            "refused": reply.value.as_ref().and_then(|v| v["value"]["refused"].as_array().map(Vec::len)),
+            "sessions": report["packages"].as_array().into_iter().flatten()
+                .filter_map(|p| p["sessions"].as_u64()).sum::<u64>(),
+            "refused": report["refused"].as_array().map(Vec::len),
+            "incomplete": import_incomplete(reply.code, answer),
+            "error": answer["error"],
+            "missing": answer["missing"],
         }));
         if stop.load(Ordering::Relaxed) {
             return;
@@ -1074,7 +1097,20 @@ pub fn run(
     }
     let load = load.finish()?;
     let imports_done = *imports_done.lock().expect("import end");
-    let found = milestones(&observations, imports_done);
+    let imports = imports.lock().expect("import log").clone();
+    let incomplete_imports = imports
+        .iter()
+        .filter(|item| item["incomplete"] == true)
+        .count();
+    let outcome = if outcome == "completed" && incomplete_imports > 0 {
+        "imports_incomplete"
+    } else {
+        outcome
+    };
+    let found = milestones(
+        &observations,
+        imports_done.filter(|_| incomplete_imports == 0),
+    );
     let instructions = run.wrapper.instructions(&run.dir, run.segments);
     let last_status = observations
         .iter()
@@ -1093,7 +1129,8 @@ pub fn run(
     }
     // The writer's own record, with the per-message and per-byte figures
     // that compare runs of any size.
-    let writer = daemon::writer_record(&daemon::log_after(&run.log, log_mark));
+    let shutdown_log = daemon::log_after(&run.log, log_mark);
+    let writer = daemon::writer_record(&shutdown_log);
     for (name, value) in &writer {
         if name.starts_with("time.") {
             figures.time(format!("writer.{name}_seconds"), Some(*value));
@@ -1107,6 +1144,11 @@ pub fn run(
             ("vm_steps", "vm_steps_per_message"),
             ("pages_written", "pages_written_per_message"),
             ("rows", "rows_per_message"),
+            (
+                "content_groups_decoded_on_the_writer",
+                "writer_decodes_per_message",
+            ),
+            ("on_the_summary_thread", "summary_decodes_per_message"),
         ] {
             figures.work(
                 format!("writer.{per}"),
@@ -1136,6 +1178,18 @@ pub fn run(
         "messages",
         store_number(&last_status, "messages").map(|n| n as f64),
     );
+    if let Some(messages) = store_number(&last_status, "messages").filter(|n| *n > 0) {
+        figures.work(
+            "bytes_written_per_stored_message",
+            accounting
+                .written_bytes
+                .map(|bytes| bytes as f64 / messages as f64),
+        );
+        figures.time(
+            "messages_per_second",
+            found.converged.map(|seconds| messages as f64 / seconds),
+        );
+    }
     figures.time("first_status_seconds", Some(first_status_seconds));
     figures.time("parsed_seconds", found.parsed);
     figures.time("search_complete_seconds", found.search_complete);
@@ -1147,7 +1201,6 @@ pub fn run(
     for (origin, seconds) in &found.newest_session_complete {
         figures.time(format!("newest_session_complete.{origin}"), Some(*seconds));
     }
-    let imports = imports.lock().expect("import log").clone();
     for (index, import) in imports.iter().enumerate() {
         let took = import["returned_seconds"]
             .as_f64()
@@ -1195,13 +1248,14 @@ pub fn run(
             "index_removed": removed_index,
             "imports": imports,
             "imports_returned_seconds": imports_done,
+            "incomplete_imports": incomplete_imports,
             "restarts": restarts,
             "reads": reads,
             "probes": probes,
             "sessions_by_origin": observations.last().map(|o| o.origins.clone()),
             "final_status": last_status,
             "opening_steps": daemon::opening_stages(&daemon::log_after(&run.log, 0)),
-            "log_after_stop": daemon::log_after(&run.log, log_mark).lines().collect::<Vec<_>>(),
+            "log_after_stop": shutdown_log.lines().collect::<Vec<_>>(),
             "time_left": time_left,
             "host_load": load.to_json(),
             "beside": {

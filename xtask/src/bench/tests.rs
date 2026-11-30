@@ -668,12 +668,15 @@ fn a_sample_is_copied_with_its_layout_and_refused_once_a_copy_changes() {
     assert!(sample::create(&inventory_dir, 1_000_000_000, 3, &samples, "tiny", None).is_err());
     let again = sample::create(&inventory_dir, 1_000_000_000, 3, &samples, "same", None).unwrap();
     assert_eq!(again["manifest_hash"], created["manifest_hash"]);
-    fs::write(
-        dir.join("home/.codex/sessions/2026/01/03/rollout-2026-01-03T00-00-00-u.jsonl"),
-        "x",
-    )
-    .unwrap();
-    assert!(sample::Sample::load(&dir).is_err());
+    let rollout = dir.join("home/.codex/sessions/2026/01/03/rollout-2026-01-03T00-00-00-u.jsonl");
+    let mut changed = fs::read(&rollout).unwrap();
+    changed[0] ^= 1;
+    fs::write(rollout, changed).unwrap();
+    let error = sample::Sample::load(&dir).unwrap_err();
+    assert!(
+        error.contains("is not the copy the manifest names"),
+        "{error}"
+    );
 }
 
 // Comparison.
@@ -1134,7 +1137,17 @@ fn import_items_and_a_recorded_listing_make_a_population_without_a_lister() {
         .filter(|rel| rel.starts_with("imports/"))
         .collect();
     assert_eq!(copied.len(), 2, "{:?}", loaded.exports);
-    assert!(copied.iter().any(|rel| rel.ends_with("-elsewhere")));
+    assert!(copied.iter().any(|rel| rel.ends_with("/elsewhere")));
+    let original_name = "rollout-2026-01-03T00-00-00-u.jsonl";
+    let first = sample::copy_path(&format!("/from/a/{original_name}"));
+    let second = sample::copy_path(&format!("/from/b/{original_name}"));
+    assert_ne!(first, second);
+    for path in [&first, &second] {
+        assert_eq!(
+            std::path::Path::new(path).file_name().unwrap(),
+            original_name
+        );
+    }
     assert_eq!(sample::copy_path("home/a"), "home/a");
 }
 
@@ -1593,15 +1606,38 @@ fn the_writer_s_record_becomes_named_figures() {
     assert_eq!(record["folds_read"], 7_085.0);
     assert_eq!(record["session_rows"], 618_502.0);
     assert_eq!(record["checkpoints_copied"], 449.0);
+    assert_eq!(record["checkpoint_pages"], 1_804_410.0);
+    assert_eq!(record["time.checkpoint"], 371.702);
     assert!(!record.contains_key("per_message"));
     assert!(daemon::writer_record("no record").is_empty());
     let newer = daemon::writer_record(
-        "<6>polylogue: writer: 3953 transactions, 383377 messages (353099 composed on the writer), 4729592 rows, 11312770 statements (29.5 per message, 4.7 writing parse rows), 597124120 VM steps (1558 per message, 745 writing parse rows), 1997627 pages written (5.21 per message); parse rows 56.396 s; content groups decoded on the writer 897256 (2.34 per message), on the summary thread 898200; 6134 folds read 3463746 session rows\n",
+        "<6>polylogue: writer: 3953 transactions, 5 batches, 7 groups of parsed rows, 383377 messages (353099 composed on the writer), 4729592 rows, 11312770 statements (29.5 per message, 4.7 writing parse rows), 597124120 VM steps (1558 per message, 745 writing parse rows), 1997627 pages written (5.21 per message); parse rows 56.396 s; content groups decoded on the writer 897256 (2.34 per message), on the summary thread 898200; 6134 folds read 3463746 session rows; pages by transaction: 998 in 5 batches, 45 in 4 others\n",
     );
+    assert_eq!(newer["batches"], 5.0);
+    assert_eq!(newer["rows"], 4_729_592.0);
     assert_eq!(newer["statements"], 11_312_770.0);
     assert!(!newer.contains_key("writing_parse_rows"));
     assert_eq!(newer["content_groups_decoded_on_the_writer"], 897_256.0);
     assert_eq!(newer["on_the_summary_thread"], 898_200.0);
+}
+
+#[test]
+fn an_import_without_all_its_entries_cannot_certify_a_completed_run() {
+    let pending = json!({"outcome":"degraded","value":{
+        "refused":[], "pass":{"errors":[]}, "readable":{"pending":["input"],"failed":[]}
+    }});
+    assert!(!cold::import_incomplete(Some(5), &pending));
+    let mut partial = pending.clone();
+    partial["value"]["refused"] = json!([{"reason":"unknown format"}]);
+    assert!(cold::import_incomplete(Some(5), &partial));
+    let mut unreadable = pending;
+    unreadable["value"]["record_outcomes"] = json!([{"unreadable":1}]);
+    assert!(cold::import_incomplete(Some(5), &unreadable));
+    assert!(cold::import_incomplete(
+        Some(2),
+        &json!({"outcome":"error"})
+    ));
+    assert!(cold::import_incomplete(None, &Value::Null));
 }
 
 #[test]

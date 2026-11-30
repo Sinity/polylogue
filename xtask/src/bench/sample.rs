@@ -335,7 +335,6 @@ fn draw_by_length(
             &mut taken_tail,
         );
     }
-    let touched = touched;
     let tail_left_out: Vec<(String, u64)> = pool
         .iter()
         .filter(|g| long_or_large(g) && !taken_tail.contains(&g.key))
@@ -502,8 +501,8 @@ fn copy_input(source: &Path, destination: &Path, database: bool) -> Result<(), S
 }
 
 /// Where a population entry lies in a sample: at its own path, or for an
-/// import item named by absolute path, under `imports/` by a name that
-/// keeps its file name and tells apart items with the same one.
+/// import item named by absolute path, in its own directory under
+/// `imports/`. Format recognition can depend on the original basename.
 pub fn copy_path(rel: &str) -> String {
     match rel.strip_prefix('/') {
         None => rel.to_owned(),
@@ -512,7 +511,7 @@ pub fn copy_path(rel: &str) -> String {
                 .file_name()
                 .map_or_else(|| "item".into(), |n| n.to_string_lossy().into_owned());
             format!(
-                "imports/{}-{name}",
+                "imports/{}/{name}",
                 &blake3::hash(rel.as_bytes()).to_hex()[..12]
             )
         }
@@ -755,7 +754,7 @@ pub struct Sample {
 }
 
 impl Sample {
-    /// Reads the manifest and checks every copy is there at its size.
+    /// Checks that the sample still contains the bytes recorded in its manifest.
     pub fn load(dir: &Path) -> Result<Sample, String> {
         let path = dir.join("manifest.json");
         let manifest: Value = serde_json::from_slice(
@@ -768,6 +767,12 @@ impl Sample {
         let entries = manifest["entries"]
             .as_array()
             .ok_or("a manifest without entries")?;
+        if manifest["manifest_hash"] != manifest_hash(entries) {
+            return Err(format!(
+                "{}: manifest hash does not match its entries",
+                path.display()
+            ));
+        }
         let mut sizes = BTreeMap::new();
         let mut exports = Vec::new();
         let mut export_origins = BTreeMap::new();
@@ -777,16 +782,15 @@ impl Sample {
                 .ok_or("an entry without rel")?
                 .to_owned();
             let bytes = entry["bytes"].as_u64().ok_or("an entry without bytes")?;
+            let hash = entry["blake3"]
+                .as_str()
+                .ok_or("an entry without a BLAKE3 hash")?;
             let copy = dir.join(&rel);
-            let actual = if copy.is_dir() {
-                Some(super::cold::dir_size(&copy))
-            } else {
-                fs::metadata(&copy).map(|m| m.len()).ok()
-            };
-            if actual != Some(bytes) {
+            let (actual_bytes, actual_hash) = size_and_hash(&copy)?;
+            if actual_bytes != bytes || actual_hash != hash {
                 return Err(format!(
                     "{} is not the copy the manifest names; draw the sample again",
-                    dir.join(&rel).display()
+                    copy.display()
                 ));
             }
             if entry["part"] == "export" {
