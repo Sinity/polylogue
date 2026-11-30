@@ -275,3 +275,65 @@ fn unread_files_are_estimated_in_messages() {
         "{left:?}"
     );
 }
+
+#[test]
+fn hook_files_make_progress_without_messages() {
+    use polylogue_model::missing::{Missing, MissingKind};
+    use polylogue_store::read::{FileCount, FileCounts, FileState};
+
+    let mut samples = Samples::default();
+    let start = Instant::now();
+    let count = |origin: &str, state, count, bytes| FileCount {
+        origin: origin.into(),
+        state,
+        count,
+        bytes,
+    };
+    for at in [0, 100, 200, 300] {
+        let files = FileCounts {
+            counts: vec![
+                count("codex", FileState::Read, 10, 1_000),
+                count("codex", FileState::NotRead, 5, 4_000),
+                count(
+                    hook_spool::ORIGIN,
+                    FileState::Read,
+                    1_000 + 10 * at,
+                    2_000_000 + 10_000 * at,
+                ),
+                count(hook_spool::ORIGIN, FileState::NotRead, 8_900, 10_000_000),
+                count(hook_spool::ORIGIN, FileState::NewLines, 100, 1_000_000),
+            ],
+            from_previous_run: false,
+        };
+        let measured = measure(Some(&files), Some(100), 0, None, None, &[], Some(&samples));
+        samples.record(start + Duration::from_secs(at), measured);
+    }
+    let left = samples.time_left(start + Duration::from_secs(300));
+    let [conversations, hooks] = left.kinds.as_slice() else {
+        panic!("{left:?}");
+    };
+    assert_eq!(conversations.kind, WorkKind::Parsing);
+    assert_eq!(conversations.pending, 400);
+    assert_eq!(conversations.left_seconds, None);
+    assert!(conversations.words.starts_with("no messages written"));
+    assert_eq!(hooks.kind, WorkKind::ParsingHooks);
+    assert_eq!(hooks.pending, 9_000);
+    assert_eq!(hooks.per_second, Some(10.));
+    assert_eq!(hooks.left_seconds, Some([900, 900]));
+    assert_eq!(
+        hooks.words,
+        "about 15 min left for parsing hook event files (9,000 files, 10/s)"
+    );
+    assert_eq!(left.left_seconds, None);
+
+    let mut missing = [
+        Missing::files(MissingKind::FilesNotRead, hook_spool::ORIGIN, 8_900),
+        Missing::files(MissingKind::FilesNotRead, "codex", 5),
+        Missing::new(MissingKind::IndexBuilding),
+    ];
+    super::super::status::with_time_left(&mut missing, &[], &left);
+    assert_eq!(
+        missing.map(|item| item.left_seconds),
+        [Some([900, 900]), None, None]
+    );
+}

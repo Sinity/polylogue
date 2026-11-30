@@ -1,9 +1,8 @@
 //! How long the remaining work will take, computed by status itself.
 //!
 //! Each kind of pending work status counts is measured in the unit it is
-//! paid in: parsing stored files by messages written (the writer's own
-//! record, since parsing and composing cost per message and per row, not
-//! per byte), session details by sessions, search by texts, a table group's
+//! paid in: parsing conversation files by messages written, parsing hook
+//! events by files read, session details by sessions, search by texts, a table group's
 //! recompute by its own stage's rows. A sample of each kind's work done and
 //! work pending is kept at every status snapshot (after commits) for
 //! [`KEPT_FOR`]. The rate is measured over the last [`WINDOW`], in three
@@ -13,7 +12,7 @@
 //! fewer than [`ENOUGH_SAMPLES`], gives no number ("not enough yet"); a
 //! rate of zero over the last part gives "no progress".
 //!
-//! For files not read yet only their stored bytes are known. Their messages
+//! For conversation files not read yet only their stored bytes are known. Their messages
 //! are estimated from this run's messages per stored byte read (or from the
 //! archive's ratio before this run has read any).
 //!
@@ -23,6 +22,7 @@
 //! latest; when any kind still pending has no number, neither does the
 //! whole.
 use polylogue_model::missing::{minutes, stages, thousands};
+use polylogue_sources::hook_spool;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -43,6 +43,7 @@ polylogue_model::stored_names! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub enum WorkKind {
         Parsing => "parsing",
+        ParsingHooks => "parsing_hooks",
         SessionDetails => "session_details",
         Search => "search",
         Recompute => "recompute",
@@ -53,7 +54,8 @@ impl WorkKind {
     /// The work in words, after "left for".
     fn words(self) -> &'static str {
         match self {
-            Self::Parsing => stages::PARSING,
+            Self::Parsing => "parsing conversation files",
+            Self::ParsingHooks => "parsing hook event files",
             Self::SessionDetails => "titles, counts and transcript lines",
             Self::Search => "search",
             Self::Recompute => "recomputing tables",
@@ -64,6 +66,7 @@ impl WorkKind {
     fn unit(self) -> &'static str {
         match self {
             Self::Parsing => "messages",
+            Self::ParsingHooks => "files",
             Self::SessionDetails => "sessions",
             Self::Search => "texts",
             Self::Recompute => "rows",
@@ -284,6 +287,12 @@ fn kind_left(m: &Measured, samples: &[Sample], now: Instant) -> KindLeft {
                 WorkKind::SessionDetails | WorkKind::Search => {
                     format!("the queue for {what} has not shrunk for {span} ({counted})")
                 }
+                WorkKind::Parsing => format!("no messages written for {span} ({counted})"),
+                WorkKind::ParsingHooks => {
+                    format!(
+                        "the count of read hook event files has not risen for {span} ({counted})"
+                    )
+                }
                 _ => format!("no progress on {what} for {span} ({counted})"),
             }
         }
@@ -431,24 +440,23 @@ pub(crate) fn measure(
     use polylogue_store::read::FileState;
     let mut measured = Vec::new();
     if let Some(files) = files.filter(|files| !files.from_previous_run) {
-        let read_bytes: u64 = files
-            .counts
-            .iter()
-            .filter(|count| count.state == FileState::Read)
-            .map(|count| count.bytes)
-            .sum();
-        let (files_pending, bytes_pending) = files
-            .counts
-            .iter()
-            .filter(|count| {
-                matches!(
-                    count.state,
-                    FileState::NotRead | FileState::ReadAgain | FileState::NewLines
-                )
-            })
-            .fold((0_u64, 0_u64), |(n, b), count| {
-                (n + count.count, b + count.bytes)
-            });
+        let (mut read_bytes, mut files_pending, mut bytes_pending) = (0_u64, 0_u64, 0_u64);
+        let (mut hooks_read, mut hooks_pending) = (0_u64, 0_u64);
+        for count in &files.counts {
+            let hook = count.origin == hook_spool::ORIGIN;
+            match count.state {
+                FileState::Read if hook => hooks_read += count.count,
+                FileState::Read => read_bytes += count.bytes,
+                FileState::NotRead | FileState::ReadAgain | FileState::NewLines if hook => {
+                    hooks_pending += count.count;
+                }
+                FileState::NotRead | FileState::ReadAgain | FileState::NewLines => {
+                    files_pending += count.count;
+                    bytes_pending += count.bytes;
+                }
+                _ => {}
+            }
+        }
         if files_pending > 0 {
             let run =
                 previous
@@ -480,6 +488,17 @@ pub(crate) fn measure(
                     if files_pending == 1 { "file" } else { "files" }
                 )),
                 read_bytes,
+            });
+        }
+        if hooks_pending > 0 {
+            measured.push(Measured {
+                kind: WorkKind::ParsingHooks,
+                done: hooks_read as f64,
+                pending: hooks_pending as f64,
+                estimated: false,
+                at_least: false,
+                counted: None,
+                read_bytes: 0,
             });
         }
     }
