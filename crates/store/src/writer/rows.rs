@@ -169,10 +169,30 @@ pub(crate) fn write_append(
 /// Returns the messages written.
 pub(crate) fn finish(
     tx: &Transaction<'_>,
-    touched: ChangedNames,
+    mut touched: ChangedNames,
     changes: &ChangeSummary,
     counter: i64,
-) -> Result<u64> {
+) -> Result<(u64, super::plan::TxWrites)> {
+    // Every name the transaction wrote under, beyond what its parts state
+    // (a deleted parse's sessions and messages, another chain's messages):
+    // a plan read before this commit was made without them.
+    let mut wrote = std::mem::take(&mut touched.planning).tx;
+    wrote.sessions.extend(touched.sessions.iter().cloned());
+    wrote.sessions.extend(touched.whole.iter().cloned());
+    for (session, message) in &touched.messages {
+        wrote.sessions.insert(session.clone());
+        wrote.messages.insert(message.clone());
+    }
+    wrote.sessions.extend(
+        touched
+            .events
+            .iter()
+            .filter_map(|(session, _)| session.clone()),
+    );
+    wrote
+        .sessions
+        .extend(touched.calls.iter().map(|(session, _)| session.clone()));
+    wrote.texts_removed = !touched.released_texts.is_empty();
     let written = super::session_rows::compose(
         &super::session_rows::Context {
             tx,
@@ -183,7 +203,7 @@ pub(crate) fn finish(
     )?;
     finish_summaries(tx, changes, counter)?;
     crate::meta_set(tx, "parsing_position", counter)?;
-    Ok(written)
+    Ok((written, wrote))
 }
 
 /// Marks the sessions a transaction's session rows changed due for their

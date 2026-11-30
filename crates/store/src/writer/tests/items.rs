@@ -1141,3 +1141,57 @@ fn an_append_reads_no_event_rows_of_stored_history() {
          with 8 and with 256 events of stored history"
     );
 }
+
+/// An event without a time of its own is placed by the order time of the
+/// message it follows, whichever of the two arrives first: it never sorts
+/// before the session's timed rows (docs/sessions.md, order).
+#[test]
+fn an_untimed_event_is_placed_with_the_message_it_follows_in_either_arrival_order() {
+    let orders = |event_first: bool| -> (Vec<u8>, Vec<u8>) {
+        let w = test_archive();
+        let mut followed = message("m1", Role::Assistant, "work");
+        followed.at = Timestamp::from_unix_ms(7_000);
+        let messages = batch("i1", Route::Live, 0, vec![row(10, followed)], &["s"]);
+        let mut side = batch("i2", Route::Live, 0, Vec::new(), &["s"]);
+        side.parse[0].output.events.push(polylogue_model::Event {
+            session: Some(sid("s")),
+            kind: "progress".into(),
+            at: None,
+            at_quality: polylogue_model::TimeQuality::Unknown,
+            at_precision: None,
+            at_until: None,
+            after: Some(MessageId::parse("claude-code:m1").unwrap()),
+            range: Some((20, 21)),
+            data: serde_json::json!({}),
+        });
+        let arrivals = if event_first {
+            [side, messages]
+        } else {
+            [messages, side]
+        };
+        for (n, arrival) in arrivals.into_iter().enumerate() {
+            let bytes = [b'a' + n as u8; 100];
+            w.store_reading(arrival, Some(&bytes)).unwrap();
+            let report = w.writer.flush().unwrap();
+            assert!(report.errors.is_empty(), "{report:?}");
+        }
+        let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
+        let order = |sql: &str| -> Vec<u8> { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+        (
+            order("SELECT session_order FROM message WHERE id = 'claude-code:m1'"),
+            order("SELECT session_order FROM event WHERE kind = 'progress'"),
+        )
+    };
+    let (message_order, event_order) = orders(false);
+    assert_eq!(
+        crate::encoding::order_time_of(&event_order),
+        Some(7_000),
+        "the event takes its message's order time"
+    );
+    assert_eq!(crate::encoding::order_time_of(&message_order), Some(7_000));
+    assert_eq!(
+        orders(true),
+        (message_order, event_order),
+        "the event arriving before its message is placed the same"
+    );
+}

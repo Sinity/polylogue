@@ -744,6 +744,12 @@ pub(crate) fn message_order_key(
     bytes
 }
 
+/// The order time a session order was made with ([`message_order_key`]).
+pub(crate) fn order_time_of(order: &[u8]) -> Option<i64> {
+    let time: [u8; 8] = order.get(1..9)?.try_into().ok()?;
+    (order.first() == Some(&1)).then(|| (u64::from_be_bytes(time) ^ (1 << 63)) as i64)
+}
+
 /// The length of every session order.
 pub(crate) const ORDER_LENGTH: usize = 1 + 8 + 16 + 8 + 8;
 

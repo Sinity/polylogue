@@ -3,3 +3,4 @@ mod faults;
 mod passes;
 mod properties;
 mod recorded_agreement;
+mod same_rows;

@@ -57,3 +57,60 @@ fn corrupt_stored_session_facts_refuse_without_erasure_and_can_retry_after_repai
         );
     }
 }
+
+/// Whether a response's boundary is unknown has three values: a source that
+/// states it is known (false) is read back as stating that, not as silent,
+/// alone and after a route that is silent about it joins the message.
+#[test]
+fn a_stated_known_response_boundary_is_read_back_as_stated() {
+    let w = test_archive();
+    let stated = |id: &str, value: Option<bool>| {
+        let mut message = text_message(id, "s", Role::Assistant, id, Some("end_turn"));
+        message.production.response_boundary_unknown = value;
+        message
+    };
+    w.store_reading(
+        batch(
+            "live",
+            Route::Live,
+            0,
+            vec![
+                row(10, stated("known", Some(false))),
+                row(20, stated("unknown", Some(true))),
+                row(30, stated("silent", None)),
+            ],
+            &["s"],
+        ),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    let boundaries = |w: &TestArchive| -> Vec<Option<bool>> {
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+        let pool = ReadPool::open(&w.archive).unwrap();
+        pool.reader()
+            .unwrap()
+            .messages(&sid("s"), false)
+            .unwrap()
+            .iter()
+            .map(|message| message.production.response_boundary_unknown)
+            .collect()
+    };
+    assert_eq!(boundaries(&w), [Some(false), Some(true), None]);
+    // A capture of the same messages says nothing about their boundaries.
+    w.store_reading(
+        batch(
+            "capture",
+            Route::Capture,
+            0,
+            vec![
+                row(10, stated("known", None)),
+                row(20, stated("unknown", None)),
+                row(30, stated("silent", None)),
+            ],
+            &["s"],
+        ),
+        Some(&[b'e'; 100]),
+    )
+    .unwrap();
+    assert_eq!(boundaries(&w), [Some(false), Some(true), None]);
+}

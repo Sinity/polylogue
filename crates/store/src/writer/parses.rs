@@ -35,6 +35,68 @@ pub(crate) struct ChangedNames {
     /// names any more leave before the commit, once the session rows name the
     /// parses present.
     pub released_groups: BTreeSet<i64>,
+    /// Messages inserted as their parts' plans composed them
+    /// ([`super::session_rows::FreshPart`]); they are not among `messages`.
+    pub planned: u64,
+    pub planning: Planning,
+}
+
+/// What a transaction takes plans with ([`super::plan`]).
+#[derive(Debug, Default)]
+pub(crate) struct Planning {
+    /// The names written since the plans in flight were read. `None`
+    /// writes every row by composing from the parses present (a recompute,
+    /// which states nothing new).
+    pub recent: Option<std::sync::Arc<super::plan::RecentWrites>>,
+    /// The names this transaction has written so far.
+    pub tx: super::plan::TxWrites,
+    /// The transaction's commit number.
+    pub counter: i64,
+}
+
+impl Planning {
+    /// The plan `step`'s rows are written from: the one its worker made
+    /// when nothing it read was written since, else one made here, on the
+    /// writer's transaction, before the step's rows go in.
+    fn plan_for(
+        &mut self,
+        tx: &Connection,
+        chain: &Chain<'_>,
+        batch: &Batch,
+        step: &ParsePart,
+    ) -> Result<Option<std::sync::Arc<super::PartPlan>>> {
+        let names = super::plan::PartNames::of(chain.input, step);
+        let plan = match &self.recent {
+            // A test arms this point to compose every message from the
+            // parses present, as a message several inputs state is.
+            Some(_) if crate::fault::check("write.unplanned", chain.input).is_err() => None,
+            Some(recent) => match &step.planned {
+                Some(plan)
+                    if plan.chain.is_none_or(|planned| planned == chain.chain)
+                        && recent.current(plan, &names, &self.tx) =>
+                {
+                    super::record::plan(true);
+                    Some(std::sync::Arc::clone(plan))
+                }
+                _ => {
+                    let made = super::plan::plan(
+                        tx,
+                        &super::plan::PlanRead::of(tx)?,
+                        &batch.input,
+                        Some(chain.chain),
+                        step,
+                    )?;
+                    if made.is_some() {
+                        super::record::plan(false);
+                    }
+                    made.map(std::sync::Arc::new)
+                }
+            },
+            None => None,
+        };
+        self.tx.record(names);
+        Ok(plan)
+    }
 }
 
 /// The chain a step's rows belong to and what they are written with.
@@ -421,8 +483,9 @@ pub(crate) fn write(
 ) -> Result<()> {
     let key = params![chain.input_pk, chain.chain];
     let mut groups = crate::content::StoredGroupRows::new(&step.prepared.content);
+    let plan = touched.planning.plan_for(tx, chain, batch, step)?;
     write_sessions(tx, chain, step, touched)?;
-    write_messages(tx, chain, step, &mut groups, touched)?;
+    write_messages(tx, chain, step, &mut groups, plan, touched)?;
     write_documents(tx, chain, step, touched)?;
     write_events(tx, chain, step, &mut groups, touched)?;
     for alias in &step.output.aliases {
@@ -661,7 +724,12 @@ const ROWS_PER_INSERT: usize = 100;
 
 /// Inserts `rows` with `head` (`INSERT INTO t(c1,...)`), a statement per
 /// [`ROWS_PER_INSERT`] rows of `width` values each.
-fn insert_rows(tx: &Connection, head: &str, width: usize, rows: &[Vec<Value>]) -> Result<()> {
+pub(super) fn insert_rows(
+    tx: &Connection,
+    head: &str,
+    width: usize,
+    rows: &[Vec<Value>],
+) -> Result<()> {
     for chunk in rows.chunks(ROWS_PER_INSERT) {
         let row = format!("({})", vec!["?"; width].join(","));
         let sql = format!(
@@ -678,6 +746,9 @@ fn insert_rows(tx: &Connection, head: &str, width: usize, rows: &[Vec<Value>]) -
 /// the one parse kept of each message ID, and for each session the order
 /// time its first new parse continues from.
 struct NewMessages {
+    /// The place of each of the step's messages in its chain
+    /// ([`message_places`]).
+    places: Vec<(i64, i64)>,
     /// Indexes into the step's messages, in step order.
     kept: Vec<usize>,
     running: BTreeMap<String, Option<i64>>,
@@ -697,7 +768,7 @@ fn new_messages(
     tx: &Connection,
     chain: &Chain<'_>,
     step: &ParsePart,
-    places: &[(i64, i64)],
+    places: Vec<(i64, i64)>,
 ) -> Result<Option<NewMessages>> {
     let mut by_id = BTreeMap::<String, Vec<usize>>::new();
     for (i, row) in step.output.messages.iter().enumerate() {
@@ -765,7 +836,11 @@ fn new_messages(
         }
         running.insert(session, before.and_then(|(time, _)| time));
     }
-    Ok(Some(NewMessages { kept, running }))
+    Ok(Some(NewMessages {
+        places,
+        kept,
+        running,
+    }))
 }
 
 /// The place of each message of a step in its chain: its position, then
@@ -800,12 +875,37 @@ fn write_new_messages(
     tx: &Connection,
     chain: &Chain<'_>,
     step: &ParsePart,
-    places: &[(i64, i64)],
     new: NewMessages,
     groups: &mut crate::content::StoredGroupRows<'_>,
+    plan: Option<std::sync::Arc<super::PartPlan>>,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    let NewMessages { kept, mut running } = new;
+    let NewMessages {
+        places,
+        kept,
+        mut running,
+    } = new;
+    // With a plan, every text of the step is resolved at once, and the
+    // messages the plan composed are set aside with where their parse rows
+    // lie instead of being named for composition.
+    let resolved = match &plan {
+        Some(plan) => Some(planned_texts(tx, step, &kept, plan)?),
+        None => None,
+    };
+    let fresh_at: HashMap<usize, usize> = plan
+        .iter()
+        .flat_map(|plan| plan.fresh.iter().enumerate())
+        .map(|(n, message)| (message.index, n))
+        .collect();
+    // A message this transaction has already named for composition (a
+    // parse of it was deleted or replaced before this step) still shows its
+    // earlier row: composition writes it from the parses present.
+    let named: std::collections::HashSet<String> = if plan.is_some() {
+        touched.messages.iter().map(|(_, id)| id.clone()).collect()
+    } else {
+        Default::default()
+    };
+    let mut placed = Vec::new();
     let mut message_order_times = vec![None; places.len()];
     let mut by_session = BTreeMap::<String, Vec<usize>>::new();
     for &i in &kept {
@@ -831,7 +931,10 @@ fn write_new_messages(
         let content = groups.place(tx, prepared.content)?;
         for (n, hash) in prepared.texts.iter().enumerate() {
             let Some(hash) = hash else { continue };
-            let text = crate::text_rows::resolve(tx, hash, step.prepared.texts.get(hash))?;
+            let text = match &resolved {
+                Some(resolved) => resolved[hash],
+                None => crate::text_rows::resolve(tx, hash, step.prepared.texts.get(hash))?,
+            };
             texts.push(vec![
                 Value::Integer(chain.input_pk),
                 Value::Integer(chain.chain),
@@ -876,7 +979,19 @@ fn write_new_messages(
             Value::Integer(content.length),
         ]);
         write_injection_fields(tx, chain, step, i, &id, false)?;
-        touched.messages.insert((session, id));
+        match fresh_at.get(&i) {
+            Some(&fresh) if !named.contains(&id) && !touched.whole.contains(&session) => placed
+                .push(super::session_rows::Placed {
+                    fresh,
+                    content,
+                    order_time: message_order_times[i],
+                    position: places[i].0,
+                    record_position: places[i].1,
+                }),
+            _ => {
+                touched.messages.insert((session, id));
+            }
+        }
     }
     insert_rows(
         tx,
@@ -891,7 +1006,109 @@ fn write_new_messages(
         "INSERT INTO parse_text(input_pk,chain,document,item,position,text_id)",
         6,
         &texts,
-    )
+    )?;
+    if let (Some(plan), Some(texts)) = (plan, resolved)
+        && !placed.is_empty()
+    {
+        super::session_rows::insert_fresh(
+            tx,
+            chain.changes,
+            super::session_rows::FreshPart {
+                plan,
+                input: chain.input.to_owned(),
+                input_pk: chain.input_pk,
+                chain: chain.chain,
+                texts,
+                placed,
+            },
+            touched,
+        )?;
+    }
+    Ok(())
+}
+
+/// The key of every text the kept messages of `step` hold, by hash: those
+/// the plan found stored, those stored since its read, and the rest
+/// inserted here with keys counted from the last one given out.
+fn planned_texts(
+    tx: &Connection,
+    step: &ParsePart,
+    kept: &[usize],
+    plan: &super::PartPlan,
+) -> Result<HashMap<[u8; 32], i64>> {
+    let mut resolved = HashMap::new();
+    let mut unknown = Vec::new();
+    for &i in kept {
+        for hash in step.prepared.messages[i].texts.iter().flatten() {
+            if resolved.contains_key(hash) {
+                continue;
+            }
+            match plan.texts.get(hash) {
+                Some(id) => {
+                    resolved.insert(*hash, *id);
+                }
+                None => {
+                    // Marked until its key is known.
+                    resolved.insert(*hash, 0);
+                    unknown.push(*hash);
+                }
+            }
+        }
+    }
+    if unknown.is_empty() {
+        return Ok(resolved);
+    }
+    let hex: Vec<String> = unknown
+        .iter()
+        .map(|hash| polylogue_model::hex(hash))
+        .collect();
+    let stored = super::plan::stored_text_keys(tx, &hex)?;
+    // A text's key is never given out twice (docs/archive.md, text): the
+    // next one follows the highest ever given.
+    let mut next: i64 = tx.scalar(
+        "SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name='text'), 0),
+                    coalesce((SELECT max(id) FROM text), 0))",
+        [],
+    )?;
+    let mut groups = HashMap::<[u8; 32], i64>::new();
+    let mut rows = Vec::new();
+    for hash in unknown {
+        if let Some(id) = stored.get(&hash) {
+            resolved.insert(hash, *id);
+            continue;
+        }
+        let prepared = step
+            .prepared
+            .texts
+            .get(&hash)
+            .ok_or_else(|| StoreError::Invalid("a new text has no prepared bytes".into()))?;
+        let group = match groups.get(&prepared.group.hash) {
+            Some(group) => *group,
+            None => {
+                let group = crate::content::store(tx, prepared.group)?;
+                groups.insert(prepared.group.hash, group);
+                group
+            }
+        };
+        next += 1;
+        let (start, length) = prepared.text.place()?;
+        rows.push(vec![
+            Value::Integer(next),
+            Value::Blob(hash.to_vec()),
+            Value::Blob(prepared.text.normalized_hash.to_vec()),
+            Value::Integer(group),
+            Value::Integer(start),
+            Value::Integer(length),
+        ]);
+        resolved.insert(hash, next);
+    }
+    insert_rows(
+        tx,
+        "INSERT INTO text(id, hash, normalized_hash, group_id, start, length)",
+        6,
+        &rows,
+    )?;
+    Ok(resolved)
 }
 
 fn write_messages(
@@ -899,12 +1116,12 @@ fn write_messages(
     chain: &Chain<'_>,
     step: &ParsePart,
     groups: &mut crate::content::StoredGroupRows<'_>,
+    plan: Option<std::sync::Arc<super::PartPlan>>,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    let places = message_places(step)?;
-    if let Some(new) = new_messages(tx, chain, step, &places)? {
+    if let Some(new) = new_messages(tx, chain, step, message_places(step)?)? {
         crate::writer::message_step(true);
-        return write_new_messages(tx, chain, step, &places, new, groups, touched);
+        return write_new_messages(tx, chain, step, new, groups, plan, touched);
     }
     crate::writer::message_step(false);
     // Messages one record holds share its offset; their order in the record

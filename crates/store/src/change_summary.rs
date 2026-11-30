@@ -63,6 +63,11 @@ struct ChangedMessages {
     /// Sessions pending from their first row: a change the writer does not
     /// describe row by row.
     whole: BTreeSet<i64>,
+    /// Messages inserted with their place known: (session, row key).
+    inserted: Vec<(i64, Key)>,
+    /// Row keys a change reached besides the changed rows' own: (session,
+    /// row key).
+    reached: Vec<(i64, Key)>,
     linked_sessions_changed: bool,
 }
 
@@ -113,6 +118,18 @@ impl ChangeSummary {
     /// Records a message new in this transaction.
     pub(crate) fn new_message(&self, pk: i64) {
         self.changed.borrow_mut().messages.entry(pk).or_insert(None);
+    }
+
+    /// Records a message the transaction inserted at `key` of `session`,
+    /// for a caller that knows its place: nothing is read back for it.
+    pub(crate) fn inserted_message(&self, session: i64, key: Key) {
+        self.changed.borrow_mut().inserted.push((session, key));
+    }
+
+    /// Records that a change reached `key` of `session`: a message there
+    /// gained a second reply.
+    pub(crate) fn reached(&self, session: i64, key: Key) {
+        self.changed.borrow_mut().reached.push((session, key));
     }
 
     /// Records an event the transaction inserted.
@@ -302,6 +319,17 @@ impl ChangeSummary {
                     lower(session, key);
                 }
             }
+        }
+        // An inserted message had no parent before: its session's
+        // duplicates and active path are computed again, as for a message
+        // found new above.
+        for (session, key) in &changed.inserted {
+            duplicates.insert(*session);
+            active_path.insert(*session);
+            lower(*session, key.clone());
+        }
+        for (session, key) in &changed.reached {
+            lower(*session, key.clone());
         }
         for (&pk, before) in &changed.events {
             let after = event_position(conn, pk)?;

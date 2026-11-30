@@ -25,7 +25,6 @@ impl WriterSender {
 mod annotations;
 mod append_cost;
 mod build_upkeep;
-mod composed;
 mod empty_source;
 mod extent_checkpoint;
 #[cfg(all(feature = "faults", target_os = "linux"))]
@@ -33,6 +32,7 @@ mod input_events;
 mod items;
 mod parent_order;
 mod parity;
+mod planned;
 mod recompute;
 mod relationships;
 mod routes;
@@ -75,7 +75,7 @@ fn write_test_rows(
         },
         &mut touched,
     )?;
-    let written = rows::finish(tx, touched, &changes, counter)?;
+    let (written, _) = rows::finish(tx, touched, &changes, counter)?;
     Ok(written)
 }
 

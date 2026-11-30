@@ -43,20 +43,20 @@ mod capture;
 pub(crate) mod chain;
 mod checkpoint;
 mod compose;
-mod composed;
 mod derive_thread;
 pub(crate) mod fragment;
 mod hook_fields;
 pub(crate) mod identity;
 pub(crate) use parses::{read_message, session_message};
 pub(crate) mod parses;
+mod plan;
 mod recompute;
 mod record;
 pub(crate) mod rows;
 mod search;
 pub(crate) mod session_rows;
 pub use chain::Replacement;
-pub use composed::{ComposedAgainst, ComposedPart, compose_part};
+pub use plan::PartPlan;
 pub(crate) use recompute::queue_recompute;
 pub use recompute::{Again, RecomputeProgress};
 pub use record::{WriterRecord, record};
@@ -320,7 +320,9 @@ impl Writer {
             )
         };
         queue.published.publish(index_position(&index)?);
+        let recent = Arc::new(plan::RecentWrites::start(&index)?);
         let mut inner = IndexWriterThread {
+            recent,
             follow,
             published: Arc::clone(&queue.published),
             stop: stop.clone(),
@@ -648,6 +650,9 @@ struct IndexWriterThread {
     location: Archive,
     /// Copies the index's logs into its files beside the writer.
     checkpoint: checkpoint::Checkpointer,
+    /// What the parse transactions wrote since the plans in flight were
+    /// read ([`plan`]).
+    recent: Arc<plan::RecentWrites>,
 }
 
 impl IndexWriterThread {
@@ -812,6 +817,16 @@ impl IndexWriterThread {
             for (write, reply) in derive_writes.drain(..) {
                 let _doing = crate::activity::doing("writing session summaries");
                 let result = crate::summary::apply(&self.index, &write);
+                if let Ok(applied) = &result {
+                    // A summary can change which replies of a message count
+                    // (duplicate marks), which a plan reads.
+                    Arc::make_mut(&mut self.recent).rows_changed(
+                        write
+                            .session_rows()
+                            .zip(applied)
+                            .filter_map(|(row, applied)| applied.then_some(row)),
+                    );
+                }
                 if result.is_ok() {
                     self.commits
                         .committed(crate::completion::CommittedParts::CONTENT);
@@ -836,10 +851,14 @@ impl IndexWriterThread {
                 }));
             }
             for (again, reply) in agains.drain(..) {
+                Arc::make_mut(&mut self.recent).forget();
                 let _ = reply.send(self.again(&again));
             }
             for (budget, reply) in recomputes.drain(..) {
                 let _doing = crate::activity::doing("recomputing an index group");
+                // A recompute writes session rows again without naming
+                // them: no plan read before it is taken.
+                Arc::make_mut(&mut self.recent).forget();
                 let _ = reply.send(self.recompute_step(budget));
             }
             if let Some(counts) = censuses.drain(..).next_back() {
@@ -1396,10 +1415,12 @@ impl IndexWriterThread {
         let counter = bump_counter(&tx)?;
         let changes = crate::change_summary::ChangeSummary::start(&tx)?;
         let mut touched = parses::ChangedNames::default();
+        touched.planning.recent = Some(Arc::clone(&self.recent));
+        touched.planning.counter = counter;
         write(&tx, archive, &changes, &mut touched)?;
-        let stated = touched.messages.len() as u64;
+        let stated = touched.messages.len() as u64 + touched.planned;
         meter.parse_rows_written();
-        let messages = rows::finish(&tx, touched, &changes, counter)?;
+        let (messages, wrote) = rows::finish(&tx, touched, &changes, counter)?;
         crate::summary::settle(&tx, &settling.settled, &settling.waiting)?;
         meter.composed();
         crate::fault::check("write.index_commit", "")?;
@@ -1407,6 +1428,9 @@ impl IndexWriterThread {
             crate::fault::check("reparse.commit", input)?;
         }
         crate::timing::time(crate::timing::PassStage::Commit, || tx.commit())?;
+        // Only a committed transaction's names are remembered: a failed one
+        // wrote nothing.
+        Arc::make_mut(&mut self.recent).committed(counter, wrote);
         meter.committed(&self.index, stated, messages);
         if let Some(scope) = scope {
             self.census
@@ -1558,9 +1582,10 @@ fn cancellable_catch_up(batch: &Batch) -> bool {
     batch.parse.iter().all(|step| step.failure.is_none())
 }
 
-/// Packs each step's rows and settles its attachment references on the
-/// sending thread, before the writer takes the batches: references name only
-/// bytes the archive holds (`writer/attachments.rs`).
+/// Packs each step's rows, settles its attachment references and plans its
+/// rows ([`plan`]) on the sending thread, before the writer takes the
+/// batches: references name only bytes the archive holds
+/// (`writer/attachments.rs`).
 fn prepare_batches(location: &Archive, batches: &mut [&mut Batch]) -> Result<()> {
     if batches.iter().all(|batch| batch.parse.is_empty()) {
         return Ok(());
@@ -1580,6 +1605,21 @@ fn prepare_batches(location: &Archive, batches: &mut [&mut Batch]) -> Result<()>
     for batch in batches.iter_mut() {
         attachments::normalize(batch, &archive, &pending)?;
     }
+    // Each part's rows are planned here against one read of the index, so
+    // the writer reads nothing for a message only this input states; it
+    // plans again a part whose sessions were written after this read, and
+    // a plan that cannot be made here is the writer's to make.
+    crate::timing::time(crate::timing::PassStage::Compose, || {
+        for batch in batches.iter_mut() {
+            if let Err(error) = plan::plan_batch(location, batch) {
+                crate::log!(
+                    warning,
+                    "input {}: rows left to the writer to plan: {error}",
+                    batch.input.id
+                );
+            }
+        }
+    });
     Ok(())
 }
 

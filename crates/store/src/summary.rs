@@ -915,6 +915,14 @@ pub(crate) struct Write {
     finish: bool,
 }
 
+impl Write {
+    /// The session row of each session written, in the order [`apply`]
+    /// answers for them.
+    pub(crate) fn session_rows(&self) -> impl Iterator<Item = i64> + '_ {
+        self.sessions.iter().map(|session| session.pk)
+    }
+}
+
 struct SessionWrite {
     pk: i64,
     token: Token,

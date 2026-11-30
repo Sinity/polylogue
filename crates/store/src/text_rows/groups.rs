@@ -27,6 +27,16 @@ pub(crate) struct PreparedText {
     pub(crate) normalized_hash: [u8; 32],
 }
 
+impl PreparedText {
+    /// Where the text lies in its group: its start and length.
+    pub(crate) fn place(&self) -> Result<(i64, i64)> {
+        Ok((
+            crate::to_i64(self.start, "a text's start in its group")?,
+            crate::to_i64(self.length, "a text's length")?,
+        ))
+    }
+}
+
 /// A prepared text with its group, as the writer stores them.
 #[derive(Clone, Copy)]
 pub(crate) struct PreparedTextInGroup<'a> {
@@ -66,6 +76,11 @@ impl PreparedTexts {
         }
         self.groups = packer.finish()?.into();
         Ok(())
+    }
+
+    /// The hash of every prepared text.
+    pub(crate) fn hashes(&self) -> impl Iterator<Item = &[u8; 32]> {
+        self.texts.keys()
     }
 
     pub(crate) fn get(&self, hash: &[u8; 32]) -> Option<PreparedTextInGroup<'_>> {

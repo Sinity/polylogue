@@ -41,6 +41,14 @@ pub struct WriterRecord {
     pub compose: Duration,
     /// Time committing.
     pub commit: Duration,
+    /// Of the messages written, those a plan composed from their own parse
+    /// alone: inserted with nothing read back for them.
+    pub planned_messages: u64,
+    /// Parts written from the plan their worker made, and parts whose plan
+    /// was made again on the writer because a session or message it was
+    /// made from had been written since its read (or no worker made one).
+    pub plans_taken: u64,
+    pub plans_made_again: u64,
     /// Parse steps whose messages went in with multi-row inserts, and those
     /// written row by row (a step placing messages before or among stored
     /// ones, or restating stored ones).
@@ -76,6 +84,9 @@ static RECORD: Mutex<WriterRecord> = Mutex::new(WriterRecord {
     parse_rows: Duration::ZERO,
     compose: Duration::ZERO,
     commit: Duration::ZERO,
+    planned_messages: 0,
+    plans_taken: 0,
+    plans_made_again: 0,
     batched_steps: 0,
     per_row_steps: 0,
     writer_decodes: 0,
@@ -98,7 +109,8 @@ impl WriterRecord {
     pub fn line(&self) -> String {
         let per = |n: u64| n as f64 / self.messages.max(1) as f64;
         format!(
-            "{} transactions, {} messages ({} composed on the writer), {} rows, \
+            "{} transactions, {} messages ({} inserted as planned, {} composed on the writer; \
+             {} plans taken, {} made again on the writer), {} rows, \
              {} statements ({:.1} per message, {:.1} writing parse rows), \
              {} VM steps ({:.0} per message, {:.0} writing parse rows), \
              {} pages written ({:.2} per message); parse rows {:.3} s, compose {:.3} s, \
@@ -107,7 +119,10 @@ impl WriterRecord {
              {} checkpoints copied {} pages in {:.3} s",
             self.transactions,
             self.messages,
+            self.planned_messages,
             self.composed_messages,
+            self.plans_taken,
+            self.plans_made_again,
             self.rows,
             self.statements,
             per(self.statements),
@@ -149,6 +164,7 @@ impl TransactionMeter {
     /// Starts measuring; the connection's page commit number starts again.
     pub(super) fn start(conn: &Connection) -> Self {
         let _ = cache_writes(conn, true);
+        PLANNED.with(|planned| planned.set(0));
         Self {
             changes: conn.total_changes(),
             statements: crate::activity::writer_statements(),
@@ -183,9 +199,11 @@ impl TransactionMeter {
         let statements = crate::activity::writer_statements();
         let pages = cache_writes(conn, false).unwrap_or(0);
         let mut record = RECORD.locked();
+        let planned = PLANNED.with(|planned| planned.take());
         record.transactions += 1;
         record.messages += messages;
-        record.composed_messages += composed;
+        record.composed_messages += composed.saturating_sub(planned);
+        record.planned_messages += planned;
         record.rows += conn.total_changes().saturating_sub(self.changes);
         record.statements += statements.statements - self.statements.statements;
         record.vm_steps += statements.vm_steps - self.statements.vm_steps;
@@ -206,6 +224,27 @@ pub(crate) fn content_decoded() {
         Some(super::WRITER_THREAD) => RECORD.locked().writer_decodes += 1,
         Some(super::derive_thread::THREAD) => RECORD.locked().summary_decodes += 1,
         _ => {}
+    }
+}
+
+thread_local! {
+    /// Messages inserted from plans in the transaction being formed.
+    static PLANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Records messages inserted from a plan in the transaction being formed.
+pub(crate) fn planned(messages: u64) {
+    PLANNED.with(|planned| planned.set(planned.get() + messages));
+}
+
+/// Records whether a part was written from its worker's plan (`taken`) or
+/// from one made again on the writer.
+pub(crate) fn plan(taken: bool) {
+    let mut record = RECORD.locked();
+    if taken {
+        record.plans_taken += 1;
+    } else {
+        record.plans_made_again += 1;
     }
 }
 
