@@ -247,6 +247,8 @@ fn open_index_writer(archive: &Archive) -> Result<Connection> {
     // The checkpoint thread copies the log ([`checkpoint`]); a commit never
     // stops for it.
     index.pragma_update(None, "wal_autocheckpoint", 0)?;
+    // Set after the pragma, which replaces the log hook.
+    checkpoint::count_frames(&index);
     attach_archive(&index, archive)?;
     Ok(index)
 }
@@ -657,7 +659,6 @@ struct IndexWriterThread {
 
 impl IndexWriterThread {
     fn run(&mut self, rx: &Receiver<IndexWriterMessage>) {
-        let _worker = crate::timing::worker();
         let mut flushes = Vec::new();
         let mut derives = Vec::new();
         let mut pending_counts = Vec::new();

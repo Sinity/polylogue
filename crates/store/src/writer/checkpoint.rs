@@ -1,13 +1,14 @@
 //! The index's checkpoint thread (layout/WRITE-PATH.md 2.5): it copies the
 //! index's write-ahead log, and each full-text file's, into the database
 //! files on a connection of its own, so the writer never stops for a
-//! checkpoint. A passive checkpoint runs whenever a log exceeds its window
-//! ([`window`]); the writer still starts its logs over when it is idle
-//! ([`super::Inner::restart_full_logs`]).
+//! checkpoint. A passive checkpoint runs once a log holds a window of
+//! frames not yet copied ([`window`], [`full`]); the writer still starts
+//! its logs over when it is idle ([`super::Inner::restart_full_logs`]).
 
 use crate::Result;
 use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -26,6 +27,54 @@ const LOG_SHARE: u64 = 16;
 /// How long a checkpoint waits for the database lock a reader or the writer
 /// holds before trying again at the next wake.
 const BUSY_WAIT: Duration = Duration::from_millis(100);
+
+/// Frames in the index's log after the writer's last commit, as SQLite's
+/// write-ahead log hook reports them, and how many times the log has
+/// started over. A log file keeps its size once it has grown, and is
+/// written again from its start after a checkpoint copied it all, so its
+/// size does not say how much it holds that is not yet copied.
+static INDEX_LOG_FRAMES: AtomicI64 = AtomicI64::new(0);
+static INDEX_LOG_STARTS: AtomicI64 = AtomicI64::new(0);
+/// The start the index's log was on at its last checkpoint, and the frames
+/// that checkpoint had copied.
+static INDEX_LOG_COPIED: [AtomicI64; 2] = [AtomicI64::new(0), AtomicI64::new(0)];
+
+/// Makes the index writer's commits report the frames in its log.
+pub(super) fn count_frames(index: &Connection) {
+    index.wal_hook(Some(
+        |wal: &rusqlite::hooks::Wal, frames: std::ffi::c_int| {
+            if wal.name() == c"main" {
+                let frames = i64::from(frames);
+                // Fewer frames than after the commit before: the log started over.
+                if INDEX_LOG_FRAMES.swap(frames, Ordering::Relaxed) > frames {
+                    INDEX_LOG_STARTS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Ok(())
+        },
+    ));
+}
+
+/// The frames a log holds that no checkpoint has copied: all of `frames`
+/// when it has started over since the checkpoint that copied `copied.1`
+/// of them (on start `copied.0`; it is on start `starts` now).
+fn uncopied(frames: i64, starts: i64, copied: (i64, i64)) -> i64 {
+    if starts == copied.0 {
+        frames.saturating_sub(copied.1)
+    } else {
+        frames
+    }
+}
+
+/// Whether a log is copied now: its file exceeds `window`, and, where the
+/// frames it holds are known, those not yet copied fill the window too. A
+/// page many transactions write is then copied once per window of new
+/// frames, never once per commit.
+fn full(log_bytes: u64, window: u64, uncopied: Option<i64>, page: i64) -> bool {
+    log_bytes > window
+        && uncopied
+            .is_none_or(|frames| u64::try_from(frames.saturating_mul(page)).unwrap_or(0) > window)
+}
 
 /// The log size above which a database file of `database` bytes is
 /// checkpointed.
@@ -93,7 +142,6 @@ impl Drop for Checkpointer {
 }
 
 fn run(conn: &Connection, logs: &[(String, PathBuf)], woken: &Receiver<()>) {
-    let _worker = crate::timing::worker();
     // Each log's frames and frames copied at its last checkpoint: SQLite
     // reports the log's totals, which a later checkpoint of the same log
     // reports again.
@@ -125,7 +173,25 @@ fn checkpoint_if_full(
     };
     let mut log = path.as_os_str().to_owned();
     log.push("-wal");
-    if size(Path::new(&log))? <= window(size(path)?) {
+    let (log_bytes, window) = (size(Path::new(&log))?, window(size(path)?));
+    if log_bytes <= window {
+        return Ok(());
+    }
+    // Only the index's own log reports its frames: the full-text files'
+    // logs are written by their own threads and judged by size.
+    let starts = INDEX_LOG_STARTS.load(Ordering::Relaxed);
+    let held = (schema == "main").then(|| {
+        uncopied(
+            INDEX_LOG_FRAMES.load(Ordering::Relaxed),
+            starts,
+            (
+                INDEX_LOG_COPIED[0].load(Ordering::Relaxed),
+                INDEX_LOG_COPIED[1].load(Ordering::Relaxed),
+            ),
+        )
+    });
+    let page: i64 = conn.query_row(&format!("PRAGMA {schema}.page_size"), [], |row| row.get(0))?;
+    if !full(log_bytes, window, held, page) {
         return Ok(());
     }
     let _doing = crate::activity::doing("checkpointing the index log");
@@ -135,6 +201,10 @@ fn checkpoint_if_full(
         [],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
+    if schema == "main" {
+        INDEX_LOG_COPIED[0].store(starts, Ordering::Relaxed);
+        INDEX_LOG_COPIED[1].store(copied, Ordering::Relaxed);
+    }
     // A log that started over since the last checkpoint counts from zero.
     let before = if frames >= seen.0 { seen.1 } else { 0 };
     *seen = (frames, copied);
@@ -144,3 +214,6 @@ fn checkpoint_if_full(
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
