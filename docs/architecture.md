@@ -29,8 +29,8 @@ It has two kinds of users with the same powers:
 **The archive keeps the original inputs, and holds what cannot be
 recomputed.** Every revision of every captured file, export and tool database
 is stored as bytes; everything parsed from them is an index that can be built
-again by reading the bytes. Exports are kept whole, and a file a tool later
-deletes or rewrites stays in the archive.
+again by reading the bytes. Exports keep their member bytes and a record of
+the container. A file a tool later deletes or rewrites stays in the archive.
 
 **Agents are primary users.** Agents get every power the operator has: every
 command, every kind of authored record, every setting. What distinguishes the

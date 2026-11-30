@@ -63,7 +63,7 @@ struct ImportRun {
     members: usize,
     /// Members kept as their bytes because they could not be read as the
     /// archive they look like, with the reader's reason.
-    not_expanded: BTreeMap<PathBuf, String>,
+    not_expanded: BTreeMap<String, String>,
 }
 
 /// Most members of one import committed in one group.
@@ -160,11 +160,11 @@ impl Engine {
             }
             match walked {
                 Ok(refused) => {
-                    for (file, reason) in refused {
-                        recognition::refuse(&mut report, &file, reason);
+                    for (file, error) in refused {
+                        recognition::file_refused(&mut report, &file, error);
                     }
                 }
-                Err(error) => recognition::refuse(&mut report, path, error.to_string()),
+                Err(error) => recognition::file_refused(&mut report, path, error),
             }
             if let Some(run) = run.filter(|run| run.members > 0) {
                 stored_packages.push(self.finish_import(run, options, &mut report)?);
@@ -311,6 +311,13 @@ impl Engine {
         report.scratch_peak = report
             .scratch_peak
             .max(polylogue_store::staging::held_bytes());
+        let container_member = member
+            .in_container
+            .as_ref()
+            .map(|place| ImportContainerMember {
+                container: place.container,
+                position: place.position,
+            });
         let Some(origin) = member.origin else {
             let reason = member
                 .refusal
@@ -318,17 +325,25 @@ impl Engine {
             recognition::refuse(report, &member.path, reason.clone());
             report.members.push(ImportClassification {
                 path: member.path,
+                container_member,
                 origin: None,
                 class: "refused".into(),
                 reason: Some(reason),
             });
             return Ok(());
         };
-        classify_accepted(report, &mut run.package, &member.path, origin);
+        classify_accepted(
+            report,
+            &mut run.package,
+            &member.path,
+            container_member,
+            origin,
+        );
         // A damaged archive kept as its bytes is said so, with the reader's
         // reason: a person learns their download is broken.
         if let Some(reason) = &member.not_expanded {
-            run.not_expanded.insert(member.path.clone(), reason.clone());
+            run.not_expanded
+                .insert(member.bytes.hash().to_string(), reason.clone());
             if let Some(classification) = report.members.last_mut() {
                 classification.class = "kept as a file, not expanded".into();
                 classification.reason = Some(reason.clone());
@@ -407,7 +422,7 @@ impl Engine {
         // A damaged archive kept as its bytes keeps why as its chain's
         // refusal: status counts it with the other inputs refused.
         for member in &stored {
-            if let Some(reason) = run.not_expanded.remove(&member.path) {
+            if let Some(reason) = run.not_expanded.remove(&member.stored.input) {
                 self.record_not_expanded(member, reason)?;
             }
         }
@@ -875,10 +890,12 @@ fn classify_accepted(
     report: &mut ImportReport,
     package: &mut ImportPackage,
     at: &Path,
+    container_member: Option<ImportContainerMember>,
     origin: &OriginSpec,
 ) {
     report.members.push(ImportClassification {
         path: at.to_path_buf(),
+        container_member,
         origin: Some(origin.name.into()),
         class: match origin.support {
             Support::Parsed => "parsed",

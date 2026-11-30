@@ -586,7 +586,7 @@ pub fn census(
                 .into_iter()
                 .map(|(path, reason)| RefusedPath {
                     path: path.display().to_string(),
-                    reason,
+                    reason: reason.to_string(),
                 }),
         );
         let mut inputs = Vec::new();

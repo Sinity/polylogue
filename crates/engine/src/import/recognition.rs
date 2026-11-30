@@ -102,7 +102,24 @@ pub(super) fn declared(
 pub(super) fn refuse(report: &mut ImportReport, path: &Path, reason: impl Into<String>) {
     report.refused.push(ImportRefusal {
         path: path.to_path_buf(),
+        code: polylogue_model::Code::Refused,
         reason: reason.into(),
         structures_tried: structures(),
+    });
+}
+
+pub(super) fn file_refused(report: &mut ImportReport, path: &Path, error: std::io::Error) {
+    use polylogue_model::Code;
+    use std::io::ErrorKind;
+    let code = match polylogue_model::Cause::of_io(&error) {
+        _ if error.kind() == ErrorKind::NotFound => Code::NotFound,
+        polylogue_model::Cause::Content => Code::Refused,
+        _ => Code::Io,
+    };
+    report.refused.push(ImportRefusal {
+        path: path.to_path_buf(),
+        code,
+        reason: error.to_string(),
+        structures_tried: Vec::new(),
     });
 }
