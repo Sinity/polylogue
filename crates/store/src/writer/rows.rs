@@ -183,12 +183,10 @@ pub(crate) fn finish(
         wrote.sessions.insert(session.clone());
         wrote.messages.insert(message.clone());
     }
-    wrote.sessions.extend(
-        touched
-            .events
-            .iter()
-            .filter_map(|(session, _)| session.clone()),
-    );
+    for (session, event) in &touched.events {
+        wrote.sessions.extend(session.clone());
+        wrote.messages.insert(super::plan::event_name(event));
+    }
     wrote
         .sessions
         .extend(touched.calls.iter().map(|(session, _)| session.clone()));

@@ -41,6 +41,25 @@ fn result(id: &str, call: &str, parent: Option<&str>, at: i64) -> Message {
     message
 }
 
+/// An event of session `s` over `range` of its input, following `after`.
+fn event(kind: &str, at: Option<i64>, after: Option<&str>, range: (u64, u64)) -> Event {
+    Event {
+        session: Some(sid("s")),
+        kind: kind.into(),
+        at: at.and_then(Timestamp::from_unix_ms),
+        at_quality: if at.is_some() {
+            polylogue_model::TimeQuality::Captured
+        } else {
+            polylogue_model::TimeQuality::Unknown
+        },
+        at_precision: None,
+        at_until: None,
+        after: after.map(|id| MessageId::parse(&format!("claude-code:{id}")).unwrap()),
+        range: Some(range),
+        data: serde_json::json!({"kind": kind, "at": at}),
+    }
+}
+
 fn said(id: &str, session: &str, role: Role, text: &str, parent: Option<&str>, at: i64) -> Message {
     let mut message = text_message(id, session, role, text, Some("end_turn"));
     message.at = Timestamp::from_unix_ms(at);
@@ -51,8 +70,10 @@ fn said(id: &str, session: &str, role: Role, text: &str, parent: Option<&str>, a
 /// Arrivals that meet every case a plan decides: messages only one input
 /// states, with calls answered in their own part, in a later part and
 /// never; a message two inputs state; replies to a message another input
-/// brings later; a second reply to a stored message; a repeated text; and
-/// a second session in a file of its own.
+/// brings later; a second reply to a stored message; a repeated text; a
+/// second session in a file of its own; and events with a time of their
+/// own, and without one following a message of their own part, a stored
+/// message, a message two inputs state, and a message that never arrives.
 fn arrivals() -> Vec<(Batch, [u8; 100])> {
     let mut shared = said(
         "shared",
@@ -125,6 +146,13 @@ fn arrivals() -> Vec<(Batch, [u8; 100])> {
         ],
         &["s"],
     );
+    let mut first = first;
+    first.parse[0].output.events = vec![
+        event("hook_run", Some(2_500), None, (21, 22)),
+        event("progress", None, Some("r1"), (31, 32)),
+        event("progress", None, Some("shared"), (81, 82)),
+        event("progress", None, Some("never"), (91, 92)),
+    ];
     let second = batch(
         "live",
         Route::Live,
@@ -178,6 +206,11 @@ fn arrivals() -> Vec<(Batch, [u8; 100])> {
         ],
         &["t"],
     );
+    let mut second = second;
+    second.parse[0].output.events = vec![
+        event("progress", None, Some("a3"), (141, 142)),
+        event("file_snapshot", Some(14_500), Some("a4"), (151, 152)),
+    ];
     vec![
         (first, [b'a'; 100]),
         (capture, [b'b'; 100]),
@@ -214,6 +247,7 @@ fn assert_same_rows(planned: &TestArchive, composed: &TestArchive) {
     };
     assert_eq!(rows("message"), 17);
     assert_eq!(rows("tool_call"), 4);
+    assert_eq!(rows("event"), 6);
 }
 
 #[test]
@@ -227,6 +261,9 @@ fn planned_rows_equal_rows_composed_from_the_parses_present() {
     // both parses.
     assert_eq!(after.planned_messages - before.planned_messages, 17);
     assert_eq!(after.composed_messages - before.composed_messages, 1);
+    // Every event but the one following a message that never arrives
+    // goes in with its step: that one has no message to be placed by.
+    assert_eq!(after.planned_events - before.planned_events, 5);
     fault::arm("write.unplanned", "", Action::Fail, 0, u32::MAX);
     let composed = written(arrivals());
     assert_eq!(

@@ -68,6 +68,9 @@ struct ChangedMessages {
     /// Row keys a change reached besides the changed rows' own: (session,
     /// row key).
     reached: Vec<(i64, Key)>,
+    /// Events inserted with their place known: (session, row key, whether
+    /// the event marks the active path).
+    inserted_events: Vec<(i64, Key, bool)>,
     linked_sessions_changed: bool,
 }
 
@@ -130,6 +133,15 @@ impl ChangeSummary {
     /// gained a second reply.
     pub(crate) fn reached(&self, session: i64, key: Key) {
         self.changed.borrow_mut().reached.push((session, key));
+    }
+
+    /// Records an event the transaction inserted at `key` of `session`,
+    /// for a caller that knows its place: nothing is read back for it.
+    pub(crate) fn inserted_event(&self, session: i64, key: Key, path_marker: bool) {
+        self.changed
+            .borrow_mut()
+            .inserted_events
+            .push((session, key, path_marker));
     }
 
     /// Records an event the transaction inserted.
@@ -330,6 +342,12 @@ impl ChangeSummary {
         }
         for (session, key) in &changed.reached {
             lower(*session, key.clone());
+        }
+        for (session, key, path_marker) in &changed.inserted_events {
+            lower(*session, key.clone());
+            if *path_marker {
+                active_path.insert(*session);
+            }
         }
         for (&pk, before) in &changed.events {
             let after = event_position(conn, pk)?;

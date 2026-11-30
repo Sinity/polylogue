@@ -485,9 +485,17 @@ pub(crate) fn write(
     let mut groups = crate::content::StoredGroupRows::new(&step.prepared.content);
     let plan = touched.planning.plan_for(tx, chain, batch, step)?;
     write_sessions(tx, chain, step, touched)?;
-    write_messages(tx, chain, step, &mut groups, plan, touched)?;
+    let placed = write_messages(tx, chain, step, &mut groups, plan.clone(), touched)?;
     write_documents(tx, chain, step, touched)?;
-    write_events(tx, chain, step, &mut groups, touched)?;
+    write_events(
+        tx,
+        chain,
+        step,
+        &mut groups,
+        plan.as_deref(),
+        &placed,
+        touched,
+    )?;
     for alias in &step.output.aliases {
         tx.prepare_cached(
             "INSERT INTO message_alias(input_pk,chain,name,target,source_start,source_length) VALUES (?1,?2,?3,?4,?5,?6-?5)
@@ -879,7 +887,7 @@ fn write_new_messages(
     groups: &mut crate::content::StoredGroupRows<'_>,
     plan: Option<std::sync::Arc<super::PartPlan>>,
     touched: &mut ChangedNames,
-) -> Result<()> {
+) -> Result<PlacedOrders> {
     let NewMessages {
         places,
         kept,
@@ -906,6 +914,7 @@ fn write_new_messages(
         Default::default()
     };
     let mut placed = Vec::new();
+    let mut orders = PlacedOrders::new();
     let mut message_order_times = vec![None; places.len()];
     let mut by_session = BTreeMap::<String, Vec<usize>>::new();
     for &i in &kept {
@@ -980,14 +989,16 @@ fn write_new_messages(
         ]);
         write_injection_fields(tx, chain, step, i, &id, false)?;
         match fresh_at.get(&i) {
-            Some(&fresh) if !named.contains(&id) && !touched.whole.contains(&session) => placed
-                .push(super::session_rows::Placed {
+            Some(&fresh) if !named.contains(&id) && !touched.whole.contains(&session) => {
+                orders.insert(id.clone(), message_order_times[i]);
+                placed.push(super::session_rows::Placed {
                     fresh,
                     content,
                     order_time: message_order_times[i],
                     position: places[i].0,
                     record_position: places[i].1,
-                }),
+                });
+            }
             _ => {
                 touched.messages.insert((session, id));
             }
@@ -1024,8 +1035,13 @@ fn write_new_messages(
             touched,
         )?;
     }
-    Ok(())
+    Ok(orders)
 }
+
+/// The order time of each message a step inserted as planned, by ID: what
+/// an event of the step that follows one of them without a time of its
+/// own is placed by.
+type PlacedOrders = HashMap<String, Option<i64>>;
 
 /// The key of every text the kept messages of `step` hold, by hash: those
 /// the plan found stored, those stored since its read, and the rest
@@ -1118,7 +1134,7 @@ fn write_messages(
     groups: &mut crate::content::StoredGroupRows<'_>,
     plan: Option<std::sync::Arc<super::PartPlan>>,
     touched: &mut ChangedNames,
-) -> Result<()> {
+) -> Result<PlacedOrders> {
     if let Some(new) = new_messages(tx, chain, step, message_places(step)?)? {
         crate::writer::message_step(true);
         return write_new_messages(tx, chain, step, new, groups, plan, touched);
@@ -1294,7 +1310,7 @@ fn write_messages(
             touched,
         )?;
     }
-    Ok(())
+    Ok(PlacedOrders::new())
 }
 
 /// Gives the chain's parses in `session` from `first` on their order
@@ -1473,6 +1489,8 @@ fn write_events(
     chain: &Chain<'_>,
     step: &ParsePart,
     groups: &mut crate::content::StoredGroupRows<'_>,
+    plan: Option<&super::PartPlan>,
+    placed: &PlacedOrders,
     touched: &mut ChangedNames,
 ) -> Result<()> {
     if step.output.events.is_empty() {
@@ -1480,6 +1498,20 @@ fn write_events(
     }
     let ids = step.event_identities(chain.input, chain.chain)?;
     let mut reader = crate::content::Reader::default();
+    // The events the plan found only this step to state go in together,
+    // with their shown rows; an event this transaction has already named
+    // for composition still shows its earlier row and is composed.
+    let fresh: HashMap<usize, &str> = plan
+        .iter()
+        .flat_map(|plan| &plan.fresh_events)
+        .map(|(index, id)| (*index, id.as_str()))
+        .collect();
+    let named: std::collections::HashSet<String> = if fresh.is_empty() {
+        Default::default()
+    } else {
+        touched.events.iter().map(|(_, id)| id.clone()).collect()
+    };
+    let mut planned = Vec::new();
     for (i, (event, prepared)) in step
         .output
         .events
@@ -1505,6 +1537,51 @@ fn write_events(
             length: prepared.fields_length as i64,
             ..content
         };
+        if fresh.get(&i) == Some(&id.as_str())
+            && !named.contains(id)
+            && let (Some(position), Some(session)) = (seq, &event.session)
+            && !touched.whole.contains(&session.to_string())
+            // An event without a time of its own is placed by the message
+            // it follows: one inserted with this step, or one stored when
+            // the plan was read. Following a message composition has yet
+            // to write, it is composed after it.
+            && let Some(order_time) = match (event.at, &event.after) {
+                (Some(at), _) => Some(Some(at.unix_ms())),
+                (None, None) => Some(None),
+                (None, Some(after)) => {
+                    let after = after.to_string();
+                    placed.get(&after).copied().or_else(|| {
+                        plan.and_then(|plan| plan.followed.get(&after))
+                            .map(|order| crate::encoding::order_time_of(order))
+                    })
+                }
+            }
+        {
+            let range = event.range.unwrap_or((step.start, step.parsed_upto));
+            let time = crate::encoding::TimeColumns::of(event.at, event.time_accuracy());
+            planned.push(super::session_rows::FreshEvent {
+                id: id.clone(),
+                session: session.to_string(),
+                position,
+                after: event.after.as_ref().map(ToString::to_string),
+                kind: event.kind.clone(),
+                at: time.at,
+                until: time.until,
+                precision: time.precision_name().map(str::to_owned),
+                stated_at: event.at.map(Timestamp::unix_ms),
+                start: range.0 as i64,
+                length: range.1 as i64 - range.0 as i64,
+                hash: prepared.hash,
+                content: crate::content::ContentPiece {
+                    group: content.group,
+                    start: content.start,
+                    length: prepared.fields_length as i64,
+                    data_length: Some(prepared.data_length() as i64),
+                },
+                order_time,
+            });
+            continue;
+        }
         let mut original = imported
             .map(|identity| identity.sources.clone())
             .unwrap_or_default();
@@ -1580,7 +1657,7 @@ fn write_events(
         ])?;
         touched.events.insert((session, id.clone()));
     }
-    Ok(())
+    super::session_rows::insert_fresh_events(tx, chain, planned, touched)
 }
 
 fn write_links(

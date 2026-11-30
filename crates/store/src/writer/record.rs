@@ -44,6 +44,9 @@ pub struct WriterRecord {
     /// Of the messages written, those a plan composed from their own parse
     /// alone: inserted with nothing read back for them.
     pub planned_messages: u64,
+    /// Events inserted with their step as its plan found only it to state
+    /// them.
+    pub planned_events: u64,
     /// Parts written from the plan their worker made, and parts whose plan
     /// was made again on the writer because a session or message it was
     /// made from had been written since its read (or no worker made one).
@@ -85,6 +88,7 @@ static RECORD: Mutex<WriterRecord> = Mutex::new(WriterRecord {
     compose: Duration::ZERO,
     commit: Duration::ZERO,
     planned_messages: 0,
+    planned_events: 0,
     plans_taken: 0,
     plans_made_again: 0,
     batched_steps: 0,
@@ -110,7 +114,7 @@ impl WriterRecord {
         let per = |n: u64| n as f64 / self.messages.max(1) as f64;
         format!(
             "{} transactions, {} messages ({} inserted as planned, {} composed on the writer; \
-             {} plans taken, {} made again on the writer), {} rows, \
+             {} events inserted as planned; {} plans taken, {} made again on the writer), {} rows, \
              {} statements ({:.1} per message, {:.1} writing parse rows), \
              {} VM steps ({:.0} per message, {:.0} writing parse rows), \
              {} pages written ({:.2} per message); parse rows {:.3} s, compose {:.3} s, \
@@ -121,6 +125,7 @@ impl WriterRecord {
             self.messages,
             self.planned_messages,
             self.composed_messages,
+            self.planned_events,
             self.plans_taken,
             self.plans_made_again,
             self.rows,
@@ -235,6 +240,11 @@ thread_local! {
 /// Records messages inserted from a plan in the transaction being formed.
 pub(crate) fn planned(messages: u64) {
     PLANNED.with(|planned| planned.set(planned.get() + messages));
+}
+
+/// Records events inserted as planned.
+pub(crate) fn planned_events(events: u64) {
+    RECORD.locked().planned_events += events;
 }
 
 /// Records whether a part was written from its worker's plan (`taken`) or

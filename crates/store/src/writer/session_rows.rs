@@ -21,7 +21,9 @@ use rusqlite::types::{ToSqlOutput, Value, ValueRef};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod fresh;
-pub(crate) use fresh::{FreshPart, Placed, insert as insert_fresh};
+pub(crate) use fresh::{
+    FreshEvent, FreshPart, Placed, insert as insert_fresh, insert_events as insert_fresh_events,
+};
 
 /// What composition writes with.
 pub(crate) struct Context<'a> {
