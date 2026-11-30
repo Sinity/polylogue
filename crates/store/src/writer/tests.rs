@@ -25,6 +25,7 @@ impl WriterSender {
 mod annotations;
 mod append_cost;
 mod build_upkeep;
+mod capture_commits;
 mod composed;
 mod empty_source;
 mod extent_checkpoint;

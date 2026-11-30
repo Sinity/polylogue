@@ -203,12 +203,15 @@ bytes Sinex has not acknowledged yet ([primary mode](primary-mode.md#local-state
 
 Writes reach disk in one order:
 
-1. Bytes are stored: appended to the current segment and synced, once for all
-   the stores waiting together; their `blob` rows commit, with how far the
-   segment is committed, in a small `inputs.db` transaction of their own
-   before any of those stores returns.
-2. The capture rows that cite them (extents, revisions, chains and
-   observations) commit in one `inputs.db` transaction of the capture writer.
+1. Bytes are stored: appended to the current segment and synced once per
+   capture commit. A capture commit takes every group of stores waiting, and
+   keeps taking groups as they arrive while the index writer has not yet
+   taken in the groups stored before them, up to 64 MiB of new bytes; a live
+   file's group closes it and is stored next on its own.
+2. The bytes' `blob` rows, with how far the segment is committed, and the
+   capture rows that cite them (extents, revisions, chains and observations)
+   commit in one `inputs.db` transaction of the capture writer, before any of
+   those stores returns or their parsed rows go to the index writer.
    Authored records commit in `authored.db` transactions, query objects and
    runs in `queries.db` transactions, each on its own writer.
 3. `index.db` commits a parse's rows, read from bytes `inputs.db` already
