@@ -730,3 +730,31 @@ fn an_appended_sessionless_event_follows_the_resumed_sessions_response() {
     assert_eq!(placed.len(), 1, "{placed:?}");
     assert_eq!(placed[0]["id"], "claude-code:q1");
 }
+
+/// A path a turn planned and never read (the turn yielded first) is new
+/// work for the next turn, read in its turn with the other new files; a
+/// path read, refused or stored before is a known input whose change makes
+/// it live work.
+#[test]
+fn only_a_path_never_read_counts_as_new_work() {
+    let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
+    let planned = InputState::new("input".into(), origin);
+    assert!(planned.never_read());
+    let facts = polylogue_store::FileFacts {
+        device: 1,
+        inode: 1,
+        size: 10,
+        mtime_ns: 1,
+        ctime_ns: 1,
+    };
+    let mut read = InputState::new("input".into(), origin);
+    read.facts = Some(facts);
+    assert!(!read.never_read());
+    let mut refused = InputState::new("input".into(), origin);
+    refused.unread = Some(facts);
+    assert!(!refused.never_read());
+    let mut stored = InputState::new("input".into(), origin);
+    stored.stored = 10;
+    stored.chain = Some(1);
+    assert!(!stored.never_read());
+}
