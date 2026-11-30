@@ -100,7 +100,10 @@ impl PendingMember {
                 std::io::copy(&mut magic.as_slice().chain(source), output)?;
                 Ok(Container::of(&path, &magic))
             })
-            .map_err(std::io::Error::other)?;
+            .map_err(|error| match error {
+                polylogue_store::StoreError::Io(error) => error,
+                error => std::io::Error::other(error),
+            })?;
         Ok(Self {
             path,
             bytes: Some(bytes),
@@ -503,12 +506,21 @@ fn expand(
         // The first pass: non-attachments prepared (their content decides
         // the package), attachments read through to check them.
         for (listed, entry) in listed {
+            let shown = display(&listed.name);
+            let expected = listed.length;
+            let read_failed = |error: std::io::Error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "member {shown} of {} declares {expected} decoded bytes: {error}",
+                        path.display()
+                    ),
+                )
+            };
             let mut member = entry
                 .as_ref()
                 .with_reader(&mut file, ZipReadOptions::default())
-                .map_err(zip_error)?;
-            let shown = display(&listed.name);
-            let expected = listed.length;
+                .map_err(|error| read_failed(zip_error(error)))?;
             let wrong_length = || {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -525,11 +537,15 @@ fn expand(
             // A container is prepared whatever its name: whether it is kept
             // whole or expanded is its level's to decide.
             let mut magic = Vec::with_capacity(4);
-            (&mut limited).take(4).read_to_end(&mut magic)?;
+            (&mut limited)
+                .take(4)
+                .read_to_end(&mut magic)
+                .map_err(read_failed)?;
             let container = !matches!(Container::of(&child_path, &magic), Ok(None));
             if is_attachment(&shown) && !container {
                 // Read through so a damaged member refuses the container now.
-                let rest = std::io::copy(&mut limited, &mut std::io::sink())?;
+                let rest =
+                    std::io::copy(&mut limited, &mut std::io::sink()).map_err(read_failed)?;
                 if magic.len() as u64 + rest != expected {
                     return Err(wrong_length());
                 }
@@ -538,7 +554,8 @@ fn expand(
                 continue;
             }
             let child =
-                PendingMember::prepare(child_path, archive, magic.as_slice().chain(limited), None)?;
+                PendingMember::prepare(child_path, archive, magic.as_slice().chain(limited), None)
+                    .map_err(read_failed)?;
             let prepared = child.bytes.as_ref().map_or(0, |bytes| bytes.len());
             if prepared != expected {
                 return Err(wrong_length());

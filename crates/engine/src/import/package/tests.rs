@@ -361,7 +361,13 @@ fn a_zip_member_larger_than_its_declared_size_is_refused() {
         panic!("member larger than its declaration was accepted");
     };
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-    assert!(error.to_string().contains("different from its declared 2"));
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "member conversations.json of {} declares 2 decoded bytes: File is larger than its declared uncompressed size",
+            source.display()
+        )
+    );
 }
 
 #[test]
