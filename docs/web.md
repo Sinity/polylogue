@@ -161,7 +161,7 @@ Every view renders four states as a persistent line in the view, never a modal, 
 | Search | "0 rows" with the rows each condition kept and the nearest line that returns rows | results stream in; the coverage line says `partial` | `up_to_date: false` banner naming what is behind | a refused query: kind, the submitted text, the corrected query |
 | Reader | "No messages" (only harness records) with the raw view link | first-page skeleton | session behind its derived products: values computed on the spot or `pending` | not found: the reference and the nearest match by prefix |
 | Pages | "No pages yet" with the templates and the line that makes one (`polylogue page:NAME note TITLE --as page --template investigation`) | slots `pending` independently | a slot whose target is gone from the index: `unresolved reference` with the reference text; a `sinex:<kind>/<id>` slot standalone: `unresolved: Sinex not configured` | a write refused on a moved base: the current revision shown beside the edit; two current revisions shown as a conflict; an `import` of a working copy lists each refused block |
-| Judging passes | "No passes" with the built-in rubrics and the line that keeps a population | figures `pending` | agreement `not measured` until a sample is judged | a refused value or judgment: the reason and the revision it needs |
+| Rubric runs | "No rubric runs" with the built-in rubrics and the line that saves a result | figures `pending` | agreement `not measured` until a sample is judged | a refused value or judgment: the reason and the revision it needs |
 | Review | "Nothing to review" with the judged count | rows `pending` | judgments by other authors shown apart when the operator's are missing | a refused judgment: the reason and the revision it needs |
 | Cost, Analysis | "No priced sessions in this range" | figures `pending` | `≥ X (N unknown)`, sessions behind counted | measure refused: reason and a narrower query |
 | Timeline, Day | "No activity on this day" | rows `pending` | undated records listed apart | — |
@@ -297,7 +297,7 @@ The MK2 board is drawn for Python Polylogue, so its command and module names (`p
 | [Pages](web-views.md#the-page-view): a page | [boards/page.html](web/boards/page.html) (sections, slots, sessions on the page); [mockups/page.html](web/mockups/page.html) (members, the send composer, decision box, saved result, live query) |
 | [Pages](web-views.md#pages): the page list | [boards/pages.html](web/boards/pages.html) |
 | [Project story](web-views.md#project-story) | [boards/story.html](web/boards/story.html) |
-| [Judging passes](web-views.md#judging-passes-judge) | [boards/claims.html](web/boards/claims.html) (sampled items, agreement so far) |
+| [Rubric runs](web-views.md#rubric-runs-judge) | [boards/claims.html](web/boards/claims.html) (sampled items, agreement so far) |
 | [Workspaces](web.md#workspaces) | MK3.1 11–14 |
 | [Cost](web-views.md#cost) | [mockups/cost.html](web/mockups/cost.html), chosen where it differs from [boards/cost.html](web/boards/cost.html) (cost by origin, most expensive sessions, the Codex observation subset priced apart) |
 | Extension popup | [boards/extension-popup.html](web/boards/extension-popup.html) |
