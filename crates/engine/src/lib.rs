@@ -766,6 +766,8 @@ pub struct Engine {
     reparsing: HashMap<PathBuf, usize>,
     /// `inputs` holds the watched inputs the index knows, for this scope.
     watched_loaded: bool,
+    /// Paths whose new file facts the loop used before their observation commits.
+    unconfirmed_observations: std::collections::BTreeSet<PathBuf>,
     /// Where the catch-up sweep of pending stored chains stands.
     catch_up: catch_up::CatchUp,
     /// The parse workers, kept between runs ([`pool::Workers`]).
@@ -804,7 +806,15 @@ impl Engine {
     /// Commits the rows the writer holds and reports how many of each it wrote.
     fn flush_writes(&mut self) -> Result<WriteReport, EngineError> {
         let _doing = polylogue_store::activity::doing("waiting for the writer");
-        let report = self.writer.flush_rows()?;
+        let report = self.writer.flush_rows();
+        let observed = std::mem::take(&mut self.unconfirmed_observations);
+        if !observed.is_empty() && !matches!(&report, Ok(report) if report.errors.is_empty()) {
+            // The aggregate report cannot confirm all the observations used
+            // in memory. Reload their durable facts before planning again.
+            self.source_retries.extend(observed);
+            self.discard_confirmed_progress();
+        }
+        let report = report?;
         self.archive_write.add(report.archive_write);
         polylogue_store::activity::progressed();
         Ok(report)
@@ -842,6 +852,7 @@ impl Engine {
             inputs: BTreeMap::new(),
             reparsing: HashMap::new(),
             watched_loaded: false,
+            unconfirmed_observations: Default::default(),
             catch_up: Default::default(),
             parse_workers: None,
             import_deadline: None,

@@ -157,6 +157,129 @@ fn an_import_yield_keeps_watched_progress_and_a_new_live_path() {
 }
 
 #[test]
+fn a_walk_error_before_an_import_keeps_watched_checkpoints_and_schedules() {
+    let home = ClaudeHome::new();
+    let watched = home.file("watched.jsonl");
+    std::fs::write(&watched, claude_user("u1", "watched", "stored")).unwrap();
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 1 << 20);
+    assert!(engine.run_pass().unwrap().errors.is_empty());
+    engine.config.live_every = Duration::from_millis(10);
+    let checkpoint = |engine: &Engine| {
+        let state = &engine.inputs[&watched];
+        (state.facts, state.stored, state.chain)
+    };
+    let before = checkpoint(&engine);
+    assert!(before.1 > 0);
+
+    let other = home.home.join(".gemini");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("unreadable"), "synthetic content").unwrap();
+    std::fs::write(
+        home.file("new.jsonl"),
+        claude_user("new", "new", "newly watched"),
+    )
+    .unwrap();
+    let exported = home.dir.path().join("explicit.jsonl");
+    std::fs::write(&exported, claude_user("imported", "explicit", "imported")).unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let requests = Requests::new(rx);
+    let yielding = Arc::clone(&requests.yielding);
+    engine.requests = Some(requests);
+
+    fault::arm("source.walk", other.to_str().unwrap(), Action::Fail, 0, 1);
+    fault::arm("capture.after_commit", "", Action::Hold, 0, 1);
+    let release = Release;
+    let run = std::thread::spawn(move || {
+        let result = engine.read_pass(true, &BTreeSet::new(), &mut PassProgress::new());
+        (engine, result.unwrap())
+    });
+    wait_for(fault::held);
+    let reply = import(&tx, exported.clone());
+    wait_for(|| yielding.load(std::sync::atomic::Ordering::Acquire));
+    drop(release);
+
+    let (mut engine, (paused, seen)) = run.join().unwrap();
+    assert!(paused.capture_pending);
+    assert_eq!(paused.full_scans, 1);
+    assert_eq!(paused.errors.len(), 1, "{paused:?}");
+    assert!(
+        paused.errors[0]
+            .to_string()
+            .contains("injected fault at source.walk")
+    );
+    assert_eq!(checkpoint(&engine), before, "the unrelated walk failed");
+    let collectors_at = engine
+        .collectors_at
+        .expect("collectors retain their last run");
+    let import = engine.requests.as_mut().unwrap().queued().unwrap();
+    let mut summary = RunSummary::default();
+    engine.answer(
+        import,
+        &|_| {},
+        true,
+        &mut summary,
+        &mut FileNotices::default(),
+    );
+    assert_eq!(reply.try_recv().unwrap().unwrap().imported, [exported]);
+    let (resumed, _) = engine
+        .read_pass(false, &seen.into_iter().collect(), &mut PassProgress::new())
+        .unwrap();
+    assert_eq!(resumed.full_scans, 0);
+    assert_eq!(engine.collectors_at, Some(collectors_at));
+    assert_eq!(home.texts("watched"), ["stored"]);
+}
+
+#[test]
+fn a_rejected_disappearance_is_retried_after_the_writer_flush() {
+    let home = ClaudeHome::new();
+    let gone = home.file("gone.jsonl");
+    std::fs::write(&gone, claude_user("gone", "gone", "stored")).unwrap();
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 1 << 20);
+    assert!(engine.run_pass().unwrap().errors.is_empty());
+    std::fs::remove_file(&gone).unwrap();
+
+    fault::arm("write.archive_commit", "", Action::Fail, 0, u32::MAX);
+    let (failed, _) = engine
+        .read_pass(
+            false,
+            &BTreeSet::from([gone.clone()]),
+            &mut PassProgress::new(),
+        )
+        .unwrap();
+    fault::clear();
+    assert!(
+        failed.errors.iter().any(|error| error
+            .to_string()
+            .contains("injected fault at write.archive_commit")),
+        "{failed:?}"
+    );
+    let observed = || {
+        home.reads()
+            .reader()
+            .unwrap()
+            .known_watched_input_at("test-machine", gone.as_os_str().as_encoded_bytes())
+            .unwrap()
+            .unwrap()
+            .facts
+    };
+    assert!(
+        observed().is_some(),
+        "the rejected disappearance did not commit"
+    );
+
+    // A notified-file turn can load the checkpoint cache before the next
+    // ordinary pass. No second notice of the disappearance arrives.
+    engine.load().unwrap();
+    let (retry, _) = engine
+        .read_pass(false, &BTreeSet::new(), &mut PassProgress::new())
+        .unwrap();
+    assert!(retry.errors.is_empty(), "{retry:?}");
+    assert_eq!(retry.full_scans, 0);
+    assert!(observed().is_none());
+    assert_eq!(home.texts("gone"), ["stored"]);
+}
+
+#[test]
 fn a_notified_browser_file_commits_between_two_queued_imports() {
     use polylogue_model::capture_log::{Header, MAGIC};
     use serde_json::json;
