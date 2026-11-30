@@ -76,6 +76,8 @@ pub(crate) fn write_append(
             changes: w.changes,
             holds_changed: matches!(previous, ChainState::Parsed { .. })
                 != matches!(next, ChainState::Parsed { .. }),
+            chains_change: matches!(previous, ChainState::Unparsed)
+                != matches!(next, ChainState::Unparsed),
         },
         b,
         p,
@@ -173,18 +175,18 @@ pub(crate) fn finish(
     changes: &ChangeSummary,
     counter: i64,
 ) -> Result<(u64, super::plan::TxWrites)> {
-    // Every name the transaction wrote under, beyond what its parts state
-    // (a deleted parse's sessions and messages, another chain's messages):
-    // a plan read before this commit was made without them.
+    // The names the transaction wrote under beyond those its parts state
+    // (a deleted parse's sessions and messages, another chain's messages,
+    // sessions composed whole): a plan read before this commit was made
+    // without them. An event writes nothing a plan reads of its session;
+    // its own ID is what another statement of it meets.
     let mut wrote = std::mem::take(&mut touched.planning).tx;
-    wrote.sessions.extend(touched.sessions.iter().cloned());
     wrote.sessions.extend(touched.whole.iter().cloned());
     for (session, message) in &touched.messages {
         wrote.sessions.insert(session.clone());
         wrote.messages.insert(message.clone());
     }
-    for (session, event) in &touched.events {
-        wrote.sessions.extend(session.clone());
+    for (_, event) in &touched.events {
         wrote.messages.insert(super::plan::event_name(event));
     }
     wrote

@@ -65,7 +65,8 @@ impl Planning {
         batch: &Batch,
         step: &ParsePart,
     ) -> Result<Option<std::sync::Arc<super::PartPlan>>> {
-        let names = super::plan::PartNames::of(chain.input, step);
+        let names = super::plan::PartNames::of(step);
+        let written_to = (chain.input, chain.chain);
         let plan = match &self.recent {
             // A test arms this point to compose every message from the
             // parses present, as a message several inputs state is.
@@ -73,7 +74,7 @@ impl Planning {
             Some(recent) => match &step.planned {
                 Some(plan)
                     if plan.chain.is_none_or(|planned| planned == chain.chain)
-                        && recent.current(plan, &names, &self.tx) =>
+                        && recent.current(plan, &names, &self.tx, written_to) =>
                 {
                     super::record::plan(true);
                     Some(std::sync::Arc::clone(plan))
@@ -94,7 +95,10 @@ impl Planning {
             },
             None => None,
         };
-        self.tx.record(names);
+        self.tx.record(names.written(step));
+        if chain.chains_change {
+            self.tx.chain_changed(chain.input, chain.chain);
+        }
         Ok(plan)
     }
 }
@@ -113,6 +117,10 @@ pub(crate) struct Chain<'a> {
     /// The chain gains or loses its parse with this step, which decides
     /// which content-named messages of the input's older chains are held.
     pub holds_changed: bool,
+    /// The chain gains or loses its parse state with this step: the
+    /// input's set of parsed chains, which a plan of any of its parts
+    /// read, changes.
+    pub chains_change: bool,
 }
 
 /// The coordinates of a link as its chain states them: its natural key.

@@ -114,16 +114,34 @@ pub(in crate::writer) struct FreshBlock {
 /// under, and so what a plan of it was made from.
 #[derive(Debug, Default)]
 pub(in crate::writer) struct PartNames {
-    /// Its sessions, and its input under a name no session has: a part of
-    /// the same input changes the chains a plan read.
     pub sessions: BTreeSet<String>,
     pub messages: Vec<String>,
 }
 
 impl PartNames {
-    pub(in crate::writer) fn of(input: &str, part: &super::ParsePart) -> Self {
+    /// The names among these that writing the part changes what a plan
+    /// read of. A part that states only events writes nothing a plan reads
+    /// of their sessions: an event's own ID and the message it follows are
+    /// remembered among the messages.
+    pub(in crate::writer) fn written(mut self, part: &super::ParsePart) -> Self {
+        let output = &part.output;
+        let only_events = output.messages.is_empty()
+            && output.links.is_empty()
+            && output.prefix_copies.is_empty()
+            && output.prefix_members.is_empty()
+            && output.background.is_empty()
+            && output
+                .sessions
+                .iter()
+                .all(|session| session.aliases.is_empty());
+        if only_events {
+            self.sessions.clear();
+        }
+        self
+    }
+
+    pub(in crate::writer) fn of(part: &super::ParsePart) -> Self {
         let mut names = Self::default();
-        names.sessions.insert(format!("\0input {input}"));
         let output = &part.output;
         for session in &output.sessions {
             names.sessions.insert(session.id.to_string());
@@ -753,6 +771,9 @@ fn session_facts(
 pub(crate) struct TxWrites {
     pub sessions: HashSet<String>,
     pub messages: HashSet<String>,
+    /// Inputs that gained or lost a parsed chain, with the chain; an input
+    /// more than one chain of which did has none named.
+    pub inputs: HashMap<String, Option<i64>>,
     /// Texts no parse holds any more left with the transaction: a plan
     /// that found one of them stored names a row that is gone.
     pub texts_removed: bool,
@@ -762,6 +783,20 @@ impl TxWrites {
     pub(in crate::writer) fn record(&mut self, names: PartNames) {
         self.sessions.extend(names.sessions);
         self.messages.extend(names.messages);
+    }
+
+    /// Records that `chain` of `input` gained or lost its parse state: the
+    /// input's set of parsed chains, which a plan of any part of it read,
+    /// has changed.
+    pub(in crate::writer) fn chain_changed(&mut self, input: &str, chain: i64) {
+        self.inputs
+            .entry(input.to_owned())
+            .and_modify(|held| {
+                if *held != Some(chain) {
+                    *held = None;
+                }
+            })
+            .or_insert(Some(chain));
     }
 }
 
@@ -785,6 +820,9 @@ pub(crate) struct RecentWrites {
     texts_removed: i64,
     sessions: HashMap<Arc<str>, i64>,
     messages: HashMap<Arc<str>, i64>,
+    /// Inputs that gained or lost a parsed chain: the chain (none when
+    /// more than one did) and the last commit that changed one.
+    inputs: HashMap<String, (Option<i64>, i64)>,
     session_rows: HashMap<i64, i64>,
     /// Session rows changed outside a parse transaction, taken as changed
     /// by the next one.
@@ -820,8 +858,20 @@ impl RecentWrites {
         plan: &PartPlan,
         names: &PartNames,
         tx: &TxWrites,
+        (input, chain): (&str, i64),
     ) -> bool {
         let read = plan.read.commit;
+        // A plan reads which chains of its input are parsed: only the one
+        // it is written to may have become so since.
+        let other_chain = |changed: &Option<i64>| *changed != Some(chain);
+        if tx.inputs.get(input).is_some_and(other_chain)
+            || self
+                .inputs
+                .get(input)
+                .is_some_and(|(changed, at)| *at > read && other_chain(changed))
+        {
+            return false;
+        }
         if self.forgotten
             || plan.read.instance != self.instance
             || read < self.floor
@@ -867,6 +917,14 @@ impl RecentWrites {
                 })
                 .collect::<Vec<_>>()
         };
+        for (input, chain) in tx.inputs {
+            self.inputs
+                .entry(input)
+                .and_modify(|held| {
+                    *held = (if held.0 == chain { chain } else { None }, commit);
+                })
+                .or_insert((chain, commit));
+        }
         let sessions = share(tx.sessions, &mut self.sessions);
         let messages = share(tx.messages, &mut self.messages);
         self.kept += sessions.len() + messages.len();

@@ -469,3 +469,72 @@ fn a_recompute_step_with_nothing_queued_leaves_plans_standing() {
         (1, 0)
     );
 }
+
+/// Two parts of one chain that state different sessions, both planned
+/// before either is written, as an export's deliveries are while the one
+/// before commits: writing the first changes nothing the second's plan
+/// read, so both plans are taken. Two files that each state one event of
+/// one session are planned together likewise.
+#[test]
+fn a_part_of_a_parsed_chain_or_of_events_alone_leaves_other_plans_standing() {
+    fault::clear();
+    let w = test_archive();
+    let first = batch(
+        "deliveries",
+        Route::Live,
+        0,
+        vec![row(
+            10,
+            said("d1", "s", Role::User, "the first conversation", None, 1_000),
+        )],
+        &["s"],
+    );
+    let second = batch(
+        "deliveries",
+        Route::Live,
+        100,
+        vec![row(
+            110,
+            said(
+                "d2",
+                "t",
+                Role::User,
+                "the second conversation",
+                None,
+                2_000,
+            ),
+        )],
+        &["t"],
+    );
+    let mut first = w.commit_source(first, &[b'a'; 100]).unwrap();
+    let mut second = w.commit_source(second, &[b'b'; 100]).unwrap();
+    let side = |input: &str, range: (u64, u64)| {
+        let mut side = batch(input, Route::Live, 0, Vec::new(), &["u"]);
+        let mut stated = event("tool_result_file", None, None, range);
+        stated.session = Some(sid("u"));
+        stated.data = serde_json::json!({"file": input});
+        side.parse[0].output.events = vec![stated];
+        w.commit_source(side, &[input.as_bytes()[5]; 100]).unwrap()
+    };
+    let mut sides = [side("side-a", (0, 50)), side("side-b", (0, 60))];
+    for part in [&mut first, &mut second].into_iter().chain(&mut sides) {
+        part.parse[0].prepare();
+        crate::writer::plan::plan_batch(&w.archive, part).unwrap();
+    }
+    let before = crate::writer::record();
+    let [side_a, side_b] = sides;
+    for part in [first, second, side_a, side_b] {
+        w.writer.send(part).unwrap();
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+    }
+    let after = crate::writer::record();
+    assert_eq!(
+        (
+            after.plans_taken - before.plans_taken,
+            after.plans_made_again - before.plans_made_again
+        ),
+        (4, 0)
+    );
+    assert_eq!(after.planned_messages - before.planned_messages, 2);
+    assert_eq!(after.planned_events - before.planned_events, 2);
+}
