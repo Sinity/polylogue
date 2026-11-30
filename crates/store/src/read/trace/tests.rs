@@ -256,3 +256,90 @@ fn trace_states_when_the_reader_checkpoint_stops_before_the_record() {
     assert!(card.chain.iter().any(|step| matches!(step,TraceStep::Unavailable{reason} if reason=="the current reader checkpoint does not cover this record; its original reader version is unavailable")));
     assert!(card.chain.iter().any(|step| matches!(step,TraceStep::ReaderVersion{parse_version,parsed_upto:0,..} if parse_version=="synthetic=1")));
 }
+
+#[test]
+fn trace_seeks_only_the_message_and_its_unique_aliases() {
+    use crate::fixture::writer::message_in;
+    use crate::row::Row;
+    use polylogue_model::{Block, Role};
+    use rusqlite::StatementStatus;
+
+    let mut archive = WriterArchive::new();
+    for session in ["trace", "copy", "shared", "other"] {
+        archive.write(
+            session,
+            vec![message_in(
+                &format!("claude-code:{session}"),
+                &format!("claude-code:{session}~answer"),
+                Role::Assistant,
+                1,
+                vec![Block::Text {
+                    text: "answer".into(),
+                }],
+            )],
+        );
+    }
+    let index = crate::archive::open_write(&archive.archive.index_db(), 64).unwrap();
+    index
+        .execute_batch(
+            "INSERT INTO session_alias(input_pk,chain,session_id,alias)
+             SELECT pk,1,'claude-code:trace','claude-code:copy' FROM input_key WHERE id='input-trace'
+             UNION ALL SELECT pk,2,'claude-code:trace','claude-code:copy' FROM input_key WHERE id='input-trace'
+             UNION ALL SELECT pk,1,'claude-code:copy','claude-code:copy' FROM input_key WHERE id='input-copy'
+             UNION ALL SELECT pk,1,'claude-code:trace','claude-code:shared' FROM input_key WHERE id='input-trace'
+             UNION ALL SELECT pk,1,'claude-code:other','claude-code:shared' FROM input_key WHERE id='input-other'
+             UNION ALL SELECT pk,1,'claude-code:other','claude-code:trace' FROM input_key WHERE id='input-other';
+             UPDATE message_parse SET route='copy' WHERE message_id='claude-code:copy~answer';",
+        )
+        .unwrap();
+    let pool = archive.reads().unwrap();
+    let expected = vec![
+        TraceSource {
+            input: "input-trace".into(),
+            chain: 1,
+            source_start: 0,
+            source_end: 1,
+            route: Route::Live,
+            shown: true,
+        },
+        TraceSource {
+            input: "input-copy".into(),
+            chain: 1,
+            source_start: 0,
+            source_end: 1,
+            route: Route::Copy,
+            shown: false,
+        },
+    ];
+    let measure = || {
+        let reader = pool.reader().unwrap();
+        let conn = reader.conn().unwrap();
+        let mut query = conn.prepare(TraceSource::OF_MESSAGE.sql()).unwrap();
+        let sources = query
+            .query_map(["claude-code:trace~answer"], TraceSource::from_row)
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(sources, expected);
+        query.get_status(StatementStatus::VmStep)
+    };
+    let before = measure();
+    index
+        .execute_batch(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2000)
+             INSERT INTO message_parse(
+                input_pk,chain,message_id,session_id,source_start,source_length,position,
+                record_position,route,finish_state,id_kind,hash,layout,content_group,content_start,content_length
+             )
+             SELECT p.input_pk,p.chain,'claude-code:unrelated-'||x,p.session_id,p.source_start,p.source_length,
+                p.position,p.record_position,p.route,p.finish_state,p.id_kind,p.hash,p.layout,
+                p.content_group,p.content_start,p.content_length
+             FROM n CROSS JOIN message_parse p WHERE p.message_id='claude-code:other~answer';",
+        )
+        .unwrap();
+    let after = measure();
+    assert!(
+        after <= before + 500,
+        "tracing one message grew from {before} to {after} SQLite VM steps"
+    );
+}
