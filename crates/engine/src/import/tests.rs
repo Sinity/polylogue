@@ -674,7 +674,12 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
             .iter()
             .map(|(path, text)| {
                 let captured = StagedImport::stream(&engine.archive, text.as_bytes()).unwrap();
-                (PathBuf::from(path), origin, None, captured)
+                ImportItem {
+                    path: PathBuf::from(path),
+                    origin,
+                    facts: None,
+                    staged: captured,
+                }
             })
             .collect::<Vec<_>>()
     };
@@ -682,7 +687,7 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
     let mut report = ImportReport::default();
     for item in group(&reference) {
         reference
-            .store_import_group(vec![item], &mut report)
+            .store_import_group(vec![item], &[1], &mut report)
             .unwrap();
     }
     assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
@@ -696,7 +701,9 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
             items.reverse();
         }
         let mut report = ImportReport::default();
-        receiver.store_import_group(items, &mut report).unwrap();
+        receiver
+            .store_import_group(items, &[1, 1], &mut report)
+            .unwrap();
         assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
         assert_eq!(batched.texts("session"), expected);
         assert_eq!(

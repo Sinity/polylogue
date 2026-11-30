@@ -21,6 +21,49 @@ fn assert_catalogued(engine: &Engine, hash: &hashed_blobs::Hash, present: bool) 
 }
 
 #[test]
+fn one_refused_file_does_not_block_other_named_files() {
+    let home = ClaudeHome::new();
+    let paths = ["first", "refused", "last"].map(|name| {
+        let path = home.dir.path().join(format!("{name}.jsonl"));
+        std::fs::write(&path, claude_user(name, name, "synthetic import")).unwrap();
+        path
+    });
+    let hash = polylogue_model::BlobHash::of(&std::fs::read(&paths[1]).unwrap());
+    let (mut engine, _lock) = engine(&home, 1 << 20);
+    let conn = rusqlite::Connection::open(home.root.join("archive/inputs.db")).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER reject_named_file BEFORE INSERT ON input WHEN NEW.id='{hash}' \
+         BEGIN SELECT RAISE(ABORT,'synthetic import refusal'); END;"
+    ))
+    .unwrap();
+
+    let report = engine
+        .import_with_options(
+            &paths,
+            &ImportOptions {
+                origin: Some("claude-code".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    assert_eq!(report.imported, [paths[0].clone(), paths[2].clone()]);
+    assert_eq!(report.pass.errors.len(), 1, "{:?}", report.pass.errors);
+    assert_eq!(
+        report.pass.errors[0].subject,
+        paths[1].display().to_string()
+    );
+    assert!(
+        report.pass.errors[0]
+            .message
+            .contains("synthetic import refusal")
+    );
+    assert_eq!(home.count("SELECT count(*) AS n FROM inputs.extent"), 2);
+    assert_eq!(home.texts("first"), ["synthetic import"]);
+    assert_eq!(home.texts("last"), ["synthetic import"]);
+}
+
+#[test]
 /// A refused import commits no source rows; the blob its put recorded
 /// stays, cited by nothing, and the next import of the same bytes finds it.
 fn a_refused_import_commits_no_source_rows_and_keeps_its_put_blob() {
