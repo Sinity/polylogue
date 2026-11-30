@@ -144,7 +144,7 @@ fn file_import_reports_what_was_stored_and_logs_failures() {
     assert_eq!(out.status.code(), Some(4), "{out:?}");
     let answer: Answer<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
     let failure = answer.failure().unwrap();
-    assert_eq!(failure.kind, FailureKind::Io);
+    assert_eq!(failure.kind, FailureKind::NotFound);
     let cause = format!(
         "failed {absent_path}: {}",
         std::fs::File::open(&absent).unwrap_err()
@@ -174,7 +174,10 @@ fn file_import_reports_what_was_stored_and_logs_failures() {
                 "error",
                 format!("import failed (bad_value): no files were stored | {refusal}").as_str()
             ),
-            ("error", format!("import failed (io): {cause}").as_str()),
+            (
+                "error",
+                format!("import failed (not_found): {cause}").as_str()
+            ),
         ]
     );
     // Only the original directory members belong to the repeated request.

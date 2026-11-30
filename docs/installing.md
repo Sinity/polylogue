@@ -135,13 +135,13 @@ Rebuilding the index is catch-up started from an empty index. It happens when th
 
 When a release changes the archive's layout (which files exist and what their tables are), it does not convert an existing archive: the open path refuses a home in an earlier layout, unchanged. The move is fresh capture into a new home:
 
-1. Stop the old daemon and keep the old home where it is; it remains the copy of the original bytes until the end of the move.
-2. Write out, with the old build, what only the old archive holds: earlier versions of files the tools have since rewritten, imported files, and files whose source no longer holds them, as ordinary files in each tool's own layout ([capture](capture.md#earlier-stores)); and the authored records as a bundle (`polylogue 'annotations' read --to DIR --format jsonl`, and the same for deliveries, saved results and alternates).
+1. Stop the old daemon. Keep its archive and the build that reads it available for validation and rollback.
+2. Inventory the files at their sources and in the old archive. Use the old build to write out whole originals whose only copy is in the old archive, in each tool's own layout ([capture](capture.md#earlier-stores)). Earlier versions of files still at source stay in the old archive unless the move calls for them. Write out any authored records that need to move as a bundle (`polylogue 'annotations' read --to DIR --format jsonl`, and the same for deliveries, saved results and alternates).
 3. Start the new build on a new home. It captures every source root from the start, newest first.
 4. Import the written-out files and the bundles with `polylogue import`; Python Polylogue's paid vectors with `--origin python-vectors`.
-5. Compare the two archives' sessions and authored records; only then set the old home aside.
+5. Verify the new archive's source coverage, authored records and paid vectors against the inventory before switching readers.
 
-Query history is not carried; query objects are written again as they are used.
+Previous query runs remain readable in the old archive. The new archive records every query run it executes.
 
 ## Backup and restore
 

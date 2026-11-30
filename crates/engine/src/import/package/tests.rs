@@ -249,6 +249,7 @@ fn a_corrupt_file_of_a_directory_is_refused_alone() {
     assert!(staged.members[0].path.ends_with("conversations.json"));
     assert_eq!(staged.refused.len(), 1);
     assert!(staged.refused[0].0.ends_with("broken.zip"));
+    assert_eq!(staged.refused[0].1.kind(), std::io::ErrorKind::InvalidData);
 }
 
 #[test]
@@ -395,6 +396,15 @@ fn takeout_routes_only_declared_products() {
         Some("export-file")
     );
     assert_eq!(origin_of(&members, "Mail/message.json"), None);
+    assert_eq!(
+        members
+            .iter()
+            .find(|member| member.path.ends_with("Mail/message.json"))
+            .unwrap()
+            .refusal
+            .as_deref(),
+        Some("Google Takeout product outside Polylogue's capture scope")
+    );
 }
 
 #[test]

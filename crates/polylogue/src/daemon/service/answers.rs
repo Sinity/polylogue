@@ -48,19 +48,10 @@ pub(crate) fn import_answer(
 ) -> Answer<polylogue_engine::ImportReport> {
     let mut missing = Vec::new();
     if !dry_run && (!report.refused.is_empty() || !report.pass.errors.is_empty()) {
-        // Staging failures have no entry among the classified members.
-        let refused_members: HashSet<_> = report
-            .members
-            .iter()
-            .filter(|member| member.class == "refused")
-            .map(|member| &member.path)
-            .collect();
-        let mut staging_failed = false;
         missing.extend(report.refused.iter().map(|r| {
-            let label = if refused_members.contains(&r.path) {
+            let label = if r.code == Code::Refused {
                 "refused"
             } else {
-                staging_failed = true;
                 "failed"
             };
             format!("{label} {}: {}", r.path.display(), r.reason)
@@ -74,8 +65,12 @@ pub(crate) fn import_answer(
             }) {
                 return error(failure.code, problem);
             }
-            if staging_failed {
-                return error(Code::Io, problem);
+            if let Some(failure) = report
+                .refused
+                .iter()
+                .find(|failure| failure.code != Code::Refused)
+            {
+                return error(failure.code, problem);
             }
             return Failure::refusal(polylogue_model::Reason::ImportRefused { problem }).answer();
         }
