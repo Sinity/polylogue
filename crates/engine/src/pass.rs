@@ -8,6 +8,7 @@ use crate::*;
 use crossbeam_channel::RecvTimeoutError;
 use polylogue_sources::export::ExportParser;
 use polylogue_store::activity::{self, ActivityGuard};
+use std::collections::BTreeSet;
 
 /// The loop has one current phase. Worker and per-root work can report
 /// nested activity without counting the same time twice.
@@ -94,6 +95,37 @@ const IN_POOL_PER_WORKER: usize = 64;
 pub(super) const LIVE_BURST: usize = 8;
 /// Reconcile sources at a lower rate in case the watcher silently missed an event.
 pub(crate) const SOURCE_RECONCILE_EVERY: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Default)]
+struct FileNotices {
+    paths: BTreeSet<PathBuf>,
+    last: Option<PathBuf>,
+}
+
+impl FileNotices {
+    fn take_turn(&mut self) -> BTreeSet<PathBuf> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        // An unfinished file can return to the set. Advance past it so
+        // the next turn also reaches later paths.
+        let mut selected = BTreeSet::new();
+        if let Some(last) = &self.last {
+            selected.extend(
+                self.paths
+                    .range::<PathBuf, _>((Excluded(last), Unbounded))
+                    .take(LIVE_BURST)
+                    .cloned(),
+            );
+        }
+        if selected.is_empty() {
+            selected.extend(self.paths.iter().take(LIVE_BURST).cloned());
+        }
+        for path in &selected {
+            self.paths.remove(path);
+        }
+        self.last = selected.last().cloned();
+        selected
+    }
+}
 
 /// The export parser that reads `plan`'s input item by item, when its
 /// origin opens the path as an export. Every plan is routed by it before
@@ -2703,14 +2735,14 @@ impl Engine {
         let mut repeated;
         let mut waits_for_change;
         let mut changed = std::collections::BTreeSet::new();
-        let mut notices = std::collections::BTreeSet::new();
+        let mut notices = FileNotices::default();
         let mut watch_errors = Vec::new();
         loop {
             if self.archive.stop().is_cancelled() {
                 return Ok(self.stopped(summary));
             }
-            discover |= self.take_watched(&mut notices, &mut watch_errors);
-            changed.extend(notices.iter().cloned());
+            discover |= self.take_watched(&mut notices.paths, &mut watch_errors);
+            changed.extend(notices.paths.iter().cloned());
             discover |= self.source_walk_pending();
             busy(true);
             let pending;
@@ -2764,7 +2796,7 @@ impl Engine {
                         changed.extend(seen);
                     } else {
                         changed.clear();
-                        notices.clear();
+                        notices = FileNotices::default();
                     }
                     // A request can arrive before a requested walk starts.
                     discover &= yielded && pass.full_scans == 0;
@@ -2905,8 +2937,8 @@ impl Engine {
                         }
                     }
                     let watch_requested_discovery =
-                        self.take_watched(&mut notices, &mut watch_errors);
-                    changed.extend(notices.iter().cloned());
+                        self.take_watched(&mut notices.paths, &mut watch_errors);
+                    changed.extend(notices.paths.iter().cloned());
                     discover |= watch_requested_discovery;
                     more |= watch_requested_discovery || !changed.is_empty();
                     if more {
@@ -3078,7 +3110,7 @@ impl Engine {
         busy: &impl Fn(bool),
         pending: bool,
         summary: &mut RunSummary,
-        notices: &mut std::collections::BTreeSet<PathBuf>,
+        notices: &mut FileNotices,
     ) {
         if let LoopMsg::Sweep = message {
             self.catch_up.sweep_again();
@@ -3133,23 +3165,17 @@ impl Engine {
 
     /// Gives directly notified files a turn before another import can take
     /// the loop. Directory events still belong to ordinary reconciliation.
-    fn capture_notified_files(
-        &mut self,
-        notices: &mut std::collections::BTreeSet<PathBuf>,
-        summary: &mut RunSummary,
-    ) {
+    fn capture_notified_files(&mut self, notices: &mut FileNotices, summary: &mut RunSummary) {
         if let Some(watcher) = &mut self.watcher {
-            notices.extend(
+            notices.paths.extend(
                 watcher
                     .take_notices()
                     .into_iter()
                     .map(|path| collect::database_path(&self.config, &path).unwrap_or(path)),
             );
         }
-        let paths: std::collections::BTreeSet<_> = (0..LIVE_BURST)
-            .filter_map(|_| notices.pop_first())
-            .filter(|path| path.is_file())
-            .collect();
+        let mut paths = notices.take_turn();
+        paths.retain(|path| path.is_file());
         if paths.is_empty() || self.archive.stop().is_cancelled() {
             return;
         }
@@ -3172,19 +3198,21 @@ impl Engine {
             scope.check()?;
             result?;
             if Instant::now() >= until {
-                notices.extend(paths.iter().cloned());
+                notices.paths.extend(paths.iter().cloned());
             } else {
-                notices.extend(paths.intersection(&self.source_retries).cloned());
+                notices
+                    .paths
+                    .extend(paths.intersection(&self.source_retries).cloned());
             }
             Ok(())
         })();
         if let Err(error) = result {
             pass.errors
                 .push(polylogue_model::Failure::of(&self.failed_read_turn(error)));
-            notices.extend(paths);
+            notices.paths.extend(paths);
         }
         pass.seconds = started.elapsed().as_secs_f64();
-        pass.capture_pending = summary.work.capture_pending || !notices.is_empty();
+        pass.capture_pending = summary.work.capture_pending || !notices.paths.is_empty();
         summary.work.add(pass);
     }
 

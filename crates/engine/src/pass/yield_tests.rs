@@ -42,6 +42,24 @@ impl Drop for Release {
 }
 
 #[test]
+fn an_expired_file_turn_leaves_room_for_later_notices() {
+    let first: BTreeSet<PathBuf> = (0..LIVE_BURST)
+        .map(|number| format!("early-{number:02}").into())
+        .collect();
+    let later = PathBuf::from("later");
+    let mut notices = FileNotices::default();
+    notices.paths.extend(first.iter().cloned());
+    notices.paths.insert(later.clone());
+    let selected = notices.take_turn();
+    assert_eq!(selected, first);
+
+    // The turn ran out of time, so the same eight files all return.
+    notices.paths.extend(selected);
+    assert_eq!(notices.take_turn(), BTreeSet::from([later]));
+    assert_eq!(notices.take_turn(), first);
+}
+
+#[test]
 fn an_import_yield_keeps_watched_progress_and_a_new_live_path() {
     let home = ClaudeHome::new();
     let first = claude_user("u1", "watched", "first");
