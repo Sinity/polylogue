@@ -1158,7 +1158,8 @@ pub static ORIGINS: &[OriginSpec] = &[
         recognize: crate::ai_studio::assets::recognize,
         import: Import {
             alone: StandaloneRule::Structure("AI Studio Drive asset evidence"),
-            ..Import::NOT_IMPORTED
+            member: None,
+            holds_package: |_| false,
         },
         side_file: Some(|_| Some(SideFile::unlinked("ai-studio", SideKind::ExportAsset))),
         ..IMPORTED
