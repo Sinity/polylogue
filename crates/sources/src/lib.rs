@@ -60,6 +60,7 @@ pub mod claude_code;
 pub mod codex;
 pub mod codex_cloud;
 pub mod content_ids;
+pub mod datasette_llm;
 pub mod document;
 pub mod export;
 pub mod fields;

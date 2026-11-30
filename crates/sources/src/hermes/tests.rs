@@ -1,6 +1,7 @@
 use super::*;
 use polylogue_model::{Block, ErrorReason, Role, ToolOutcome, UnknownReason};
 use serde_json::json;
+use std::ops::Range;
 
 fn header(profile: &str) -> Json {
     json!({"db":"state.db","at_ms":9,"schema":{"sessions":"CREATE TABLE sessions(id TEXT PRIMARY KEY)","messages":"CREATE TABLE messages(id INTEGER PRIMARY KEY)"},"source":{"machine":"synthetic-machine","path":format!("/synthetic/.hermes/profiles/{profile}/state.db")}})

@@ -4,8 +4,9 @@ pub const VERSION: u32 = 1;
 
 parser_modules! {}
 
-use super::{Event, Json, Parse, Sink, lines};
+use super::{Event, Json, Parse, Sink};
 use crate::RecordOutcome;
+use crate::export::scan_row_dump;
 use crate::export::{ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats};
 use crate::row_dump::Line;
 use polylogue_model::JsonExt;
@@ -33,7 +34,7 @@ impl ExportParser for Verification {
         items: &mut dyn ItemSink,
     ) -> Result<ScanStats, ScanError> {
         self.version = None;
-        lines(reader, |range, _, raw| {
+        scan_row_dump(reader, |range, _, raw| {
             items.push(range.clone(), range.start.to_be_bytes().to_vec(), None, raw)
         })
     }

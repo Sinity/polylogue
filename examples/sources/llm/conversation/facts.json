@@ -1,0 +1,35 @@
+{
+  "sessions": [
+    {
+      "id": "llm:conversation-one",
+      "kind": "main",
+      "title": "Water plants",
+      "messages": [
+        {
+          "id": "llm:prompt:response-one",
+          "role": "user",
+          "at": null,
+          "parent": null,
+          "text": "Should I water the fern?"
+        },
+        {
+          "id": "llm:response:response-one",
+          "role": "assistant",
+          "at": "2026-02-01T12:00:03Z",
+          "parent": "llm:prompt:response-one",
+          "text": "Check whether the soil is dry."
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "records": 3,
+    "used": {
+      "conversations": 1,
+      "responses": 1,
+      "schema": 1
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
+}
