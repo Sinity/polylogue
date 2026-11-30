@@ -157,6 +157,15 @@ fn stream_line(
     words: &[&str],
     events: &[(&str, serde_json::Value)],
 ) -> Result<u8, OutputError> {
+    observe_stream_line(root, words, events, |_| {})
+}
+
+fn observe_stream_line(
+    root: &Path,
+    words: &[&str],
+    events: &[(&str, serde_json::Value)],
+    mut after: impl FnMut(&str),
+) -> Result<u8, OutputError> {
     let engine = polylogue_engine::Config::new(
         root.to_owned(),
         Default::default(),
@@ -177,8 +186,123 @@ fn stream_line(
         &startup.client,
         &parsed,
         &mut Default::default(),
-        |callback| crate::client::receive(&mut bytes.as_slice(), None, callback),
+        |callback| {
+            crate::client::receive(&mut bytes.as_slice(), None, |frame| {
+                let event = frame.event.clone();
+                let stop = callback(frame)?;
+                after(&event);
+                Ok(stop)
+            })
+        },
     )
+}
+
+#[test]
+fn a_read_file_encodes_during_transfer_and_publishes_only_after_completion() {
+    let text = ReadItem {
+        source: Source::record("session:codex:synthetic"),
+        kind: ItemKind::Text {
+            text: "archived synthetic text\n".repeat(4096),
+        },
+    };
+    let item = ReadPart::Item(text);
+    let record = serde_json::to_value(ReadRecord::Presentation {
+        parts: vec![item.clone()],
+    })
+    .unwrap();
+    let footer = ReadFooter {
+        shown: 1,
+        count: ValueState::known(1),
+        ..Default::default()
+    };
+    let mismatched = ReadFooter {
+        counts: Counts {
+            sessions: 1,
+            ..Default::default()
+        },
+        ..footer.clone()
+    };
+    for (ending, failure) in [
+        (None, Some("daemon went away before it answered")),
+        (Some(&mismatched), Some("counts disagree")),
+        (Some(&footer), None),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("reading.jsonl");
+        std::fs::write(&destination, b"previous reading").unwrap();
+        let mut events = vec![("begin", begin()), ("record", record.clone())];
+        if let Some(ending) = ending {
+            events.push(("complete", serde_json::to_value(ending).unwrap()));
+            let answer = serde_json::to_value(command_surface::Answer::ok(serde_json::json!({
+                "kind":"steps", "reply":{"resolved":null, "steps":[{
+                    "verb":"read", "request_id":null,
+                    "outcome":{"status":"done", "reply":{"kind":"streamed", "reply":ending}, "undo":[]}
+                }]}
+            })))
+            .unwrap();
+            events.push(("steps", answer.clone()));
+            events.push(("answer", answer));
+        }
+        let temporary = || {
+            std::fs::read_dir(root.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(".tmp")
+                })
+        };
+        let result = observe_stream_line(
+            root.path(),
+            &[
+                "sessions",
+                "read",
+                "--format",
+                "jsonl",
+                "--to",
+                destination.to_str().unwrap(),
+            ],
+            &events,
+            |event| {
+                if event == "record" {
+                    let partial = std::fs::read(temporary().expect("a staged reading")).unwrap();
+                    let text = b"archived synthetic text";
+                    assert!(partial.windows(text.len()).any(|window| window == text));
+                    assert_eq!(std::fs::read(&destination).unwrap(), b"previous reading");
+                }
+            },
+        );
+        assert!(temporary().is_none());
+        if let Some(failure) = failure {
+            let error = match result {
+                Err(OutputError::Text(error)) => error,
+                Err(OutputError::Answer(answer)) => answer.failure().unwrap().message.clone(),
+                Ok(_) => panic!("the incomplete reading must fail"),
+            };
+            assert!(error.contains(failure), "{error}");
+            assert_eq!(std::fs::read(&destination).unwrap(), b"previous reading");
+        } else {
+            assert_eq!(result.unwrap(), 0);
+            let output = std::fs::read_to_string(&destination).unwrap();
+            let parts: Vec<ReadPart> = serde_json::Deserializer::from_str(&output)
+                .into_iter()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let mut header: ReadHeader = serde_json::from_value(begin()).unwrap();
+            header.snapshot = None;
+            header.options = None;
+            assert_eq!(
+                parts,
+                [
+                    ReadPart::Header(header),
+                    item.clone(),
+                    ReadPart::Footer(Box::new(footer.clone()))
+                ]
+            );
+        }
+    }
 }
 
 /// docs/interfaces.md#exit-codes: a line exits with its failed step's

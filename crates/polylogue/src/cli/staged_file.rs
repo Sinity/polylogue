@@ -8,7 +8,7 @@ pub(crate) struct StagedFile {
     temporary: tempfile::NamedTempFile,
     target: PathBuf,
     requested: PathBuf,
-    permissions: Option<fs::Permissions>,
+    permissions: fs::Permissions,
 }
 
 impl StagedFile {
@@ -30,14 +30,20 @@ impl StagedFile {
         let parent = target.parent().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "output file has no parent")
         })?;
-        // A new file gets the mode any new file gets (0666 under the caller's
-        // umask); an existing file's mode is restored at commit, so its
-        // temporary stays private until then.
-        let mut builder = tempfile::Builder::new();
-        if permissions.is_none() {
-            builder.permissions(fs::Permissions::from_mode(0o666));
-        }
-        let temporary = builder.tempfile_in(parent)?;
+        let permissions = match permissions {
+            Some(permissions) => permissions,
+            None => {
+                // Ask the filesystem for the ordinary creation mode on a
+                // separate empty file. The actual staging file starts private.
+                tempfile::Builder::new()
+                    .permissions(fs::Permissions::from_mode(0o666))
+                    .tempfile_in(parent)?
+                    .as_file()
+                    .metadata()?
+                    .permissions()
+            }
+        };
+        let temporary = tempfile::NamedTempFile::new_in(parent)?;
         Ok(Self {
             temporary,
             target,
@@ -47,9 +53,7 @@ impl StagedFile {
     }
 
     pub(crate) fn commit(self) -> io::Result<PathBuf> {
-        if let Some(permissions) = self.permissions {
-            self.temporary.as_file().set_permissions(permissions)?;
-        }
+        self.temporary.as_file().set_permissions(self.permissions)?;
         self.temporary.as_file().sync_all()?;
         self.temporary
             .persist(&self.target)

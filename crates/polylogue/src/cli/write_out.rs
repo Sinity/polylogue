@@ -7,8 +7,7 @@ mod tests;
 
 use base64::Engine as _;
 use polylogue_model::{bundle::Counts, read::*};
-use polylogue_store::export_items::ExportItems;
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Seek, Write};
 
 #[derive(Debug)]
 enum OutputError {
@@ -309,7 +308,7 @@ fn through_pager(
             }
             let Some(next) = page.document.footer.next.clone() else {
                 return match encoder.finish(&page.document.footer) {
-                    Ok(()) => Ok(()),
+                    Ok(_) => Ok(()),
                     Err(error) if closed(&error) => Ok(()),
                     Err(error) => Err(error.to_string().into()),
                 };
@@ -397,11 +396,30 @@ impl<W: Write> Write for BoldFirstLine<W> {
 enum Sink {
     Directory(Box<bundle::Bundle>),
     Encoded {
-        header: Box<ReadHeader>,
-        items: Box<ExportItems>,
+        encoder: Option<Box<polylogue_render::Encoder<'static, BufWriter<DocumentOutput>>>>,
         received: Counts,
-        ordinal: u64,
     },
+}
+
+enum DocumentOutput {
+    File(super::staged_file::StagedFile),
+    Stdout(std::fs::File),
+}
+
+impl Write for DocumentOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::File(file) => file.write(bytes),
+            Self::Stdout(file) => file.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::File(file) => file.flush(),
+            Self::Stdout(file) => file.flush(),
+        }
+    }
 }
 
 fn write_read_stream(
@@ -414,8 +432,6 @@ fn write_read_stream(
 ) -> Result<u8, OutputError> {
     use super::line::Destination;
     let json = parsed.line.json;
-    let mut destination = None;
-    let mut format = polylogue_render::Format::Terminal;
     let mut sink = None;
     let mut completed = false;
     let mut code = 0_u8;
@@ -488,20 +504,21 @@ fn write_read_stream(
                     .steps
                     .get(state.offset)
                     .ok_or_else(|| io::Error::other("read stream has no declared step"))?;
-                destination = match &step.to {
+                let destination = match &step.to {
                     Some(Destination::File(path) | Destination::Dir(path)) => Some(path.as_path()),
                     _ => None,
                 };
                 let directory = matches!(&step.to, Some(Destination::Dir(_)))
                     || destination.is_some_and(|path| path.is_dir());
-                format = polylogue_render::Format::parse(step.step["format"].as_str().unwrap_or(
-                    if destination.is_some() {
-                        "markdown"
-                    } else {
-                        "terminal"
-                    },
-                ))
-                .ok_or_else(|| io::Error::other("unknown read format"))?;
+                let format =
+                    polylogue_render::Format::parse(step.step["format"].as_str().unwrap_or(
+                        if destination.is_some() {
+                            "markdown"
+                        } else {
+                            "terminal"
+                        },
+                    ))
+                    .ok_or_else(|| io::Error::other("unknown read format"))?;
                 let package_format = match format {
                     polylogue_render::Format::Json => Some(polylogue_model::bundle::Format::Json),
                     polylogue_render::Format::Jsonl => Some(polylogue_model::bundle::Format::Jsonl),
@@ -515,7 +532,7 @@ fn write_read_stream(
                 if sink.is_some() {
                     return Err(invalid("the read repeated its header"));
                 }
-                let header: ReadHeader = serde_json::from_str(&frame.data).map_err(invalid)?;
+                let mut header: ReadHeader = serde_json::from_str(&frame.data).map_err(invalid)?;
                 let (Some(snapshot), Some(options)) = (&header.snapshot, &header.options) else {
                     return Err(invalid(
                         "the read stream's header has no snapshot or options",
@@ -538,11 +555,36 @@ fn write_read_stream(
                         .map_err(invalid)?,
                     ))
                 } else {
+                    let output = if let Some(path) = destination {
+                        Some(DocumentOutput::File(super::staged_file::StagedFile::new(
+                            path,
+                        )?))
+                    } else if !json {
+                        // Document stdout stays silent until the stream is validated.
+                        Some(DocumentOutput::Stdout(tempfile::tempfile()?))
+                    } else {
+                        None
+                    };
+                    // The snapshot and options describe the transfer, not the document.
+                    header.snapshot = None;
+                    header.options = None;
+                    let encoder = output
+                        .map(|output| {
+                            polylogue_render::Encoder::new(
+                                &header,
+                                format,
+                                polylogue_render::EncodeOptions {
+                                    commands: Some(crate::commands::declarations()),
+                                    ..Default::default()
+                                },
+                                BufWriter::with_capacity(64 * 1024, output),
+                            )
+                        })
+                        .transpose()?
+                        .map(Box::new);
                     Sink::Encoded {
-                        header: Box::new(header),
-                        items: Box::new(ExportItems::new().map_err(invalid)?),
+                        encoder,
                         received: Counts::default(),
-                        ordinal: 0,
                     }
                 });
             }
@@ -553,27 +595,18 @@ fn write_read_stream(
                     .ok_or_else(|| invalid("the read omitted its header"))?
                 {
                     Sink::Directory(bundle) => bundle.push(record).map_err(invalid)?,
-                    Sink::Encoded {
-                        items,
-                        received,
-                        ordinal,
-                        ..
-                    } => {
+                    Sink::Encoded { encoder, received } => {
                         if let Some(record) = record.record() {
                             record.validate().map_err(invalid)?;
                             count_record(received, record)?;
                         }
-                        items
-                            .push(
-                                0..frame.data.len() as u64,
-                                ordinal.to_be_bytes().to_vec(),
-                                None,
-                                frame.data.as_bytes(),
-                            )
-                            .map_err(invalid)?;
-                        *ordinal = ordinal
-                            .checked_add(1)
-                            .ok_or_else(|| invalid("read transfer count overflow"))?;
+                        if let Some(encoder) = encoder {
+                            for part in record.parts() {
+                                if let ReadPart::Item(item) = part {
+                                    encoder.push(item)?;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -619,36 +652,37 @@ fn write_read_stream(
                             eprintln!("polylogue: previous bundle kept at {}", previous.display());
                         }
                     }
-                    Sink::Encoded {
-                        header,
-                        mut items,
-                        received,
-                        ..
-                    } => {
+                    Sink::Encoded { encoder, received } => {
                         if footer.counts != received {
                             return Err(invalid(
                                 "read completion counts disagree with its records",
                             ));
                         }
-                        if let Some(path) = destination {
-                            let mut output = super::staged_file::StagedFile::new(path)?;
-                            encode(&header, &mut items, &footer, format, &mut output)?;
-                            let path = output.commit()?;
-                            if json {
-                                written(
-                                    serde_json::json!({"written":path,"counts":footer.counts}),
-                                    code,
-                                )?;
+                        if let Some(encoder) = encoder {
+                            let document_footer = ReadFooter {
+                                counts: Default::default(),
+                                ..footer.clone()
+                            };
+                            let output = encoder
+                                .finish(&document_footer)?
+                                .into_inner()
+                                .map_err(io::IntoInnerError::into_error)?;
+                            match output {
+                                DocumentOutput::File(output) => {
+                                    let path = output.commit()?;
+                                    if json {
+                                        written(
+                                            serde_json::json!({"written":path,"counts":footer.counts}),
+                                            code,
+                                        )?;
+                                    }
+                                    eprintln!("polylogue: wrote {}", path.display());
+                                }
+                                DocumentOutput::Stdout(mut output) => {
+                                    output.rewind()?;
+                                    io::copy(&mut output, &mut io::stdout().lock())?;
+                                }
                             }
-                            eprintln!("polylogue: wrote {}", path.display());
-                        } else if !json {
-                            encode(
-                                &header,
-                                &mut items,
-                                &footer,
-                                format,
-                                &mut io::stdout().lock(),
-                            )?;
                         }
                     }
                 }
@@ -771,46 +805,6 @@ fn written(value: serde_json::Value, code: u8) -> io::Result<()> {
         "{}",
         polylogue_render::terminal::json(&event, false)
     )
-}
-
-fn encode(
-    header: &ReadHeader,
-    items: &mut ExportItems,
-    footer: &ReadFooter,
-    format: polylogue_render::Format,
-    output: &mut dyn Write,
-) -> io::Result<()> {
-    // The snapshot, options and record counts describe the transfer; the
-    // written document is the header, items and footer of the reading.
-    let header = ReadHeader {
-        snapshot: None,
-        options: None,
-        ..header.clone()
-    };
-    let footer = ReadFooter {
-        counts: Default::default(),
-        ..footer.clone()
-    };
-    let mut encoder = polylogue_render::Encoder::new(
-        &header,
-        format,
-        polylogue_render::EncodeOptions {
-            commands: Some(crate::commands::declarations()),
-            ..Default::default()
-        },
-        output,
-    )?;
-    while let Some(mut item) = items.next_item().map_err(invalid)? {
-        let mut raw = Vec::new();
-        item.reader.read_to_end(&mut raw)?;
-        let record: ReadRecord = serde_json::from_slice(&raw).map_err(invalid)?;
-        for part in record.parts() {
-            if let ReadPart::Item(item) = part {
-                encoder.push(item)?;
-            }
-        }
-    }
-    encoder.finish(&footer)
 }
 
 /// A stream that does not hold what the read promised.
