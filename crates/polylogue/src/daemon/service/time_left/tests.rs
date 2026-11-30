@@ -19,7 +19,7 @@ fn sampled(
                 pending: pending(at),
                 estimated: false,
                 at_least: false,
-                counted: None,
+                pending_files: None,
                 read_bytes: 0,
             }],
         );
@@ -300,7 +300,12 @@ fn hook_files_make_progress_without_messages() {
                     1_000 + 10 * at,
                     2_000_000 + 10_000 * at,
                 ),
-                count(hook_spool::ORIGIN, FileState::NotRead, 8_900, 10_000_000),
+                count(
+                    hook_spool::ORIGIN,
+                    FileState::NotRead,
+                    11_900 - 10 * at,
+                    10_000_000,
+                ),
                 count(hook_spool::ORIGIN, FileState::NewLines, 100, 1_000_000),
             ],
             from_previous_run: false,
@@ -336,4 +341,52 @@ fn hook_files_make_progress_without_messages() {
         missing.map(|item| item.left_seconds),
         [Some([900, 900]), None, None]
     );
+}
+
+#[test]
+fn throughput_does_not_extrapolate_a_growing_queue_or_a_burst() {
+    let start = Instant::now();
+    let mut samples = Samples::default();
+    for at in (0..=300).step_by(5) {
+        let messages = if at < 195 {
+            0.
+        } else {
+            2_000. + (at - 195) as f64 * 10.
+        };
+        samples.record(
+            start + Duration::from_secs(at),
+            vec![
+                Measured {
+                    kind: WorkKind::Parsing,
+                    done: messages,
+                    pending: 30_000.,
+                    estimated: true,
+                    at_least: false,
+                    pending_files: Some(100 - at / 5),
+                    read_bytes: 0,
+                },
+                Measured {
+                    kind: WorkKind::ParsingHooks,
+                    done: (10 * at) as f64,
+                    pending: (12_000 + 4 * at) as f64,
+                    estimated: false,
+                    at_least: false,
+                    pending_files: Some(12_000 + 4 * at),
+                    read_bytes: 0,
+                },
+            ],
+        );
+    }
+    let left = samples.time_left(start + Duration::from_secs(300));
+    let [conversations, hooks] = left.kinds.as_slice() else {
+        panic!("{left:?}");
+    };
+    assert_eq!(conversations.per_second, Some(3_050. / 300.));
+    assert_eq!(hooks.per_second, Some(10.));
+    for kind in [conversations, hooks] {
+        assert_eq!(kind.rate_seconds, Some(300.));
+        assert_eq!(kind.left_seconds, None);
+        assert!(kind.words.contains("/s observed"), "{}", kind.words);
+    }
+    assert_eq!(left.left_seconds, None);
 }
