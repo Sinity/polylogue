@@ -265,7 +265,7 @@ fn visit_blocks_selected_from(
     let data = if text_only { "NULL" } else { "b.data" };
     let order = if backwards { "DESC" } else { "ASC" };
     let statement = Statement::<DocumentBlockRow>::built(format!(
-        "SELECT b.body, g.body AS group_body, t.start, t.length, {data} AS data, b.position FROM document_block b LEFT JOIN text t ON t.id=b.text_id LEFT JOIN content_group g ON g.id=t.group_id WHERE b.document_pk=?1 AND b.position>=?2 {bound} {kinds} ORDER BY b.position {order}"
+        "SELECT b.body, pl_group_body(g.body,g.at,g.length) AS group_body, t.start, t.length, {data} AS data, b.position FROM document_block b LEFT JOIN text t ON t.id=b.text_id LEFT JOIN content_group g ON g.id=t.group_id WHERE b.document_pk=?1 AND b.position>=?2 {bound} {kinds} ORDER BY b.position {order}"
     ));
     let mut each = |row: DocumentBlockRow| {
         if let Some(reader) = reader {

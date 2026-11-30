@@ -83,6 +83,7 @@ fn main() -> ExitCode {
                     .map(|(stage, seconds)| (stage.name(), seconds))
                     .collect::<std::collections::BTreeMap<_, _>>(),
                 "workers": polylogue_store::timing::workers(),
+                "process_cpu_seconds": polylogue_store::timing::process_cpu_seconds(),
                 "sqlite_memory_peak_bytes": polylogue_store::timing::sqlite_memory_peak(),
             })
         );

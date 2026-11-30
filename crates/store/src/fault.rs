@@ -21,6 +21,7 @@ pub const DECLARED_POINTS: &[&str] = &[
     "parse",
     "parser.checkpoint",
     "pass.admit",
+    "plan.part",
     "pool.chain_reply",
     "read.annotation_validity",
     "read.pending_chains",
@@ -46,7 +47,9 @@ pub const DECLARED_POINTS: &[&str] = &[
     "write.coverage",
     "write.index_commit",
     "write.input",
+    "write.unplanned",
     "write.archive_sync",
+    "write.batch_commit",
     "write.catch_up_rows",
     "write.user",
 ];

@@ -492,7 +492,7 @@ impl RolloutCapture {
             ),
         ));
         let queued_at = std::time::Instant::now();
-        let reply = writer.enqueue_group(group)?;
+        let reply = writer.enqueue_group(group, polylogue_store::writer::Waits::Sender)?;
         Ok(Some((
             RolloutCaptureState {
                 added,

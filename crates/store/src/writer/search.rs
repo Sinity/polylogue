@@ -172,13 +172,16 @@ struct Worker {
     queue: WriterQueue,
     stop: crate::cancellation::Cancellation,
     cache_mib: i64,
-    /// The index read connection and the file's write connection.
-    opened: Option<(Connection, Connection)>,
+    /// The index read connection, the file's write connection and its
+    /// page size.
+    opened: Option<(Connection, Connection, u64)>,
 }
 
 impl Worker {
     fn run(mut self, wake: Receiver<()>, requests: Receiver<Fence>) {
         let mut more = false;
+        // Where the walk of the queue is; `None` starts it from the first row.
+        let mut after = None;
         loop {
             if !more {
                 match wake.recv_timeout(std::time::Duration::from_secs(1)) {
@@ -191,15 +194,34 @@ impl Worker {
             }
             let fences: Vec<_> = requests.try_iter().collect();
             if fences.is_empty() {
+                // Entries the writer settled in its open batch read as
+                // queued here until that batch commits: the walk goes on
+                // past them, and starts again from the first row only once
+                // they are committed (a commit wakes this thread).
+                let settles_open = Arc::clone(&self.queue.settles_open);
+                let settles_open = || settles_open.load(std::sync::atomic::Ordering::Acquire);
+                if after.is_none() && settles_open() {
+                    more = false;
+                    continue;
+                }
                 // Check for requests between batches even when the queue
                 // never empties.
                 match self
                     .open()
-                    .and_then(|()| self.batch(FIRST_SEARCH_KEY, LAST_SEARCH_KEY))
+                    .and_then(|()| self.batch(after.unwrap_or(FIRST_SEARCH_KEY), LAST_SEARCH_KEY))
                 {
-                    Ok(Some(_)) => more = true,
-                    Ok(None) => more = false,
+                    Ok(Some(next)) => {
+                        after = Some(next);
+                        more = true;
+                    }
+                    Ok(None) => {
+                        // The end: a walk that started from the first row
+                        // found nothing more; one that started further on
+                        // goes back for what a later write left behind it.
+                        more = after.take().is_some() && !settles_open();
+                    }
                     Err(error) => {
+                        after = None;
                         more = false;
                         if !matches!(error, StoreError::WriterGone | StoreError::ScopeChanged) {
                             crate::log!(warning, "search thread {}: {error}", self.file);
@@ -218,6 +240,7 @@ impl Worker {
                     };
                     fence.answer(result);
                 }
+                after = None;
                 more = true;
             }
         }
@@ -236,7 +259,12 @@ impl Worker {
             .ok_or_else(|| StoreError::internal("the index names no full-text file on disk"))?;
         let file = crate::archive::open_write(&path, self.cache_mib)?;
         file.busy_timeout(crate::archive::BUSY_TIMEOUT)?;
-        self.opened = Some((index, file));
+        // This thread copies its file's log itself, between two of its
+        // transactions ([`crate::archive::restart_log`]).
+        file.pragma_update(None, "wal_autocheckpoint", 0)?;
+        let page: u64 = file.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
+        crate::archive::count_log_frames(&file);
+        self.opened = Some((index, file, page));
         Ok(())
     }
 
@@ -252,7 +280,7 @@ impl Worker {
 
     fn batch(&self, after: SearchKey, through: SearchKey) -> Result<Option<SearchKey>> {
         self.stop.check()?;
-        let (index, file) = self.opened.as_ref().expect("search index was opened");
+        let (index, file, page) = self.opened.as_ref().expect("search index was opened");
         let kind = if through == LAST_SEARCH_KEY {
             "background"
         } else {
@@ -272,6 +300,17 @@ impl Worker {
         crate::fault::check("search.before_apply", kind)?;
         self.stop.check()?;
         let written = crate::text_rows::write_file_entries(file, index, entries)?;
+        if crate::archive::log_bytes(*page) >= crate::archive::LOG_RESTART_BYTES
+            && let Err(error) =
+                crate::archive::restart_log(file, "main", crate::archive::LOG_RESTART_WAIT)
+        {
+            // A failed copy loses nothing: the log stays for the next one.
+            crate::log!(
+                warning,
+                "search thread {}: copying its log: {error}",
+                self.file
+            );
+        }
         self.queue
             .ask(|reply| IndexWriterMessage::SearchSettle(Box::new(written), reply))?;
         // A later commit that overtook this read leaves its queue row for

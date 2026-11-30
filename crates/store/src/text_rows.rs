@@ -21,8 +21,7 @@ pub(crate) fn resolve(
     hash: &[u8; 32],
     prepared: Option<groups::PreparedTextInGroup<'_>>,
 ) -> Result<i64> {
-    let stored: Option<i64> = conn.value("SELECT id FROM text WHERE hash=?1", [hash.as_slice()])?;
-    if let Some(id) = stored {
+    if let Some(id) = crate::row_keys::find_one(conn, crate::row_keys::Keyed::Text, hash)? {
         return Ok(id);
     }
     let prepared =
@@ -261,8 +260,7 @@ pub(crate) fn settle_entries(conn: &Connection, written: &WrittenEntries) -> Res
         return Ok(0);
     }
     crate::fault::check("search.before_queue", conn.path().unwrap_or_default())?;
-    // Immediate: a deferred reader cannot wait to upgrade its writer lock.
-    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let tx = crate::unit::Unit::begin(conn)?;
     let mut settled = 0;
     for (text_id, fts_table, hash) in &written.entries {
         if current(&tx, *text_id, *fts_table, hash.as_deref())? {

@@ -141,11 +141,11 @@ pub struct ParsePart {
     #[serde(skip)]
     pub(crate) prepared: PreparedRows,
     pub(crate) comparison: Option<crate::tool_databases::RowComparison>,
-    /// Its messages composed on the parse worker against a read of the
-    /// index ([`super::compose_part`]); the writer composes again whatever
-    /// changed after that read.
+    /// Its rows planned on the parse worker against a read of the index
+    /// ([`super::plan_part`]); the writer plans again a part whose sessions
+    /// or messages were written after that read.
     #[serde(skip)]
-    pub composed: Option<super::ComposedPart>,
+    pub planned: Option<std::sync::Arc<super::PartPlan>>,
 }
 
 mod export;
@@ -194,7 +194,7 @@ impl ParsePart {
             failure: None,
             prepared: PreparedRows::default(),
             comparison: None,
-            composed: None,
+            planned: None,
         }
     }
 

@@ -12,4 +12,12 @@ pub struct InPlaceStep {
     pub sql: &'static str,
 }
 
-pub const STEPS: &[InPlaceStep] = &[];
+pub const STEPS: &[InPlaceStep] = &[
+    // No query reads message parses by their content hash alone, and each
+    // entry was a page of its own written per message.
+    InPlaceStep {
+        name: "drop message_parse_hash",
+        group: "parse",
+        sql: "DROP INDEX IF EXISTS message_parse_hash;",
+    },
+];

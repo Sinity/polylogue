@@ -1370,6 +1370,7 @@ impl Engine {
             storing_started: false,
             storing_only: source_uncertain || never_parsed && st.stored > 0,
             parser_state,
+            names: None,
             parser_chain,
             span: span(st.origin, path, self.config.chunk),
             chunk: self.config.chunk,

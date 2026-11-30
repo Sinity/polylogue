@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 /// Raises the index's commit number (`main.meta.commit_number`); one value
 /// per transaction.
-pub(crate) fn bump_counter(tx: &Transaction<'_>) -> Result<i64> {
+pub(crate) fn bump_counter(tx: &Connection) -> Result<i64> {
     raise_commit_number(tx, "main").map(|next| next as i64)
 }
 
@@ -31,7 +31,7 @@ pub(crate) fn bump_file_counter(
     raise_commit_number(tx, schema.name())
 }
 
-fn raise_commit_number(tx: &Transaction<'_>, schema: &str) -> Result<u64> {
+fn raise_commit_number(tx: &Connection, schema: &str) -> Result<u64> {
     let current: Option<String> = tx
         .query_row(
             &format!("SELECT value FROM {schema}.meta WHERE key='commit_number'"),
@@ -497,6 +497,68 @@ pub(crate) fn restart_full_log(
     Ok(busy? == 0)
 }
 
+thread_local! {
+    /// The frames in the main write-ahead log of the database this thread
+    /// writes, after its last commit ([`count_log_frames`]).
+    static LOG_FRAMES: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// Makes `conn`'s commits report the frames in its main log to the thread
+/// that commits. A log file keeps its size once it has grown and is written
+/// again from its start after it was copied whole, so its size does not say
+/// how much it holds. Each thread that writes a database writes one, so one
+/// count per thread is enough. Call it after setting `wal_autocheckpoint`,
+/// which replaces the hook.
+pub(crate) fn count_log_frames(conn: &Connection) {
+    conn.wal_hook(Some(
+        |wal: &rusqlite::hooks::Wal, frames: std::ffi::c_int| {
+            if wal.name() == c"main" {
+                LOG_FRAMES.with(|held| held.set(i64::from(frames)));
+            }
+            Ok(())
+        },
+    ));
+}
+
+/// The bytes the log of the database this thread writes held after its
+/// last commit, at `page` bytes a page.
+pub(crate) fn log_bytes(page: u64) -> u64 {
+    u64::try_from(LOG_FRAMES.with(std::cell::Cell::get))
+        .unwrap_or(0)
+        .saturating_mul(page)
+}
+
+/// Copies the write-ahead log of `conn`'s database `schema` into the
+/// database and makes the next write start the log from its beginning;
+/// returns the frames copied. The connection that writes the database calls
+/// it between two of its transactions, once the log holds
+/// [`LOG_RESTART_BYTES`]: nothing is being written then, so each page in the
+/// log is copied once, and a page many commits wrote is copied once for all
+/// of them. Readers still on an earlier state of the log are waited for at
+/// most `wait`; with one still there the log is copied as far as it can be
+/// and started over after a later commit.
+pub(crate) fn restart_log(
+    conn: &Connection,
+    schema: &str,
+    wait: std::time::Duration,
+) -> Result<i64> {
+    let _doing = crate::activity::doing("copying a SQLite log into its database");
+    conn.busy_timeout(wait)?;
+    let copied = conn.query_row(
+        &format!("PRAGMA {schema}.wal_checkpoint(RESTART)"),
+        [],
+        |row| row.get::<_, i64>(2),
+    );
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    Ok(copied?)
+}
+
+/// The log size at which a writer of an index file copies its log into the
+/// file and starts it over ([`restart_log`]), and how long that waits for
+/// readers.
+pub(crate) const LOG_RESTART_BYTES: u64 = 64 << 20;
+pub(crate) const LOG_RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// How long an archive writer waits with nothing to do before it truncates
 /// its write-ahead log (docs/operations.md, idle and steady-state work).
 pub(crate) const IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
@@ -552,6 +614,9 @@ pub fn open_write(path: &Path, cache_mib: i64) -> Result<Connection> {
     tune(&conn)?;
     crate::activity::trace_statements(&conn, crate::activity::Connection::Writer);
     crate::sql_functions::register_source_alias(&conn)?;
+    crate::content::register_group_body(&conn)?;
+    crate::content::sync_before_commits(&conn)?;
+    crate::row_keys::watch_inserts(&conn)?;
     writer_settings(&conn, cache_mib)?;
     conn.pragma_update(None, "wal_autocheckpoint", WAL_AUTOCHECKPOINT)?;
     crate::search::files::attach(&conn)?;

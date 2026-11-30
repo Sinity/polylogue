@@ -337,6 +337,8 @@ pub(crate) fn run_with_catalog(index: &mut Connection, catalog: &Catalog) -> Res
 pub(crate) struct Pass<'a> {
     catalog: &'a Catalog,
     versions: Vec<String>,
+    /// The summary thread's in-memory end states, which folds resume from.
+    end_states: Option<std::sync::Arc<std::sync::Mutex<ordered::EndStates>>>,
 }
 
 /// The shipped summaries' versions under this process's catalog, resolved
@@ -368,6 +370,7 @@ impl Pass<'static> {
         Ok(Pass {
             catalog: Catalog::active(),
             versions: active_versions()?.to_vec(),
+            end_states: None,
         })
     }
 }
@@ -427,7 +430,26 @@ impl<'a> Pass<'a> {
                 );
             }
         }
-        Ok(Self { catalog, versions })
+        Ok(Self {
+            catalog,
+            versions,
+            end_states: None,
+        })
+    }
+
+    /// Folds resume from, and leave, the end states `end_states` keeps for
+    /// the index `read` holds.
+    pub(crate) fn keeping_end_states(
+        mut self,
+        read: &Connection,
+        end_states: std::sync::Arc<std::sync::Mutex<ordered::EndStates>>,
+    ) -> Result<Self> {
+        end_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .for_index(crate::meta_get(read, "index_instance")?);
+        self.end_states = Some(end_states);
+        Ok(self)
     }
 
     /// Computes rounds of due sessions until none is left below the last
@@ -712,7 +734,11 @@ impl<'a> Pass<'a> {
             }
             let id = session_id(snapshot, *pk)?;
             let doing = crate::activity::doing_on("folding session summaries", id.clone());
-            let run = ordered::OrderedSummaryDriver { conn: snapshot }.session(*pk, from)?;
+            let run = ordered::OrderedSummaryDriver {
+                conn: snapshot,
+                end_states: self.end_states.as_deref(),
+            }
+            .session(*pk, from)?;
             crate::writer::folded(run.read);
             drop(doing);
             if run.after.is_start() && run.read > 0 {
@@ -914,6 +940,14 @@ pub(crate) struct Write {
     finish: bool,
 }
 
+impl Write {
+    /// The session row of each session written, in the order [`apply`]
+    /// answers for them.
+    pub(crate) fn session_rows(&self) -> impl Iterator<Item = i64> + '_ {
+        self.sessions.iter().map(|session| session.pk)
+    }
+}
+
 struct SessionWrite {
     pk: i64,
     token: Token,
@@ -931,16 +965,14 @@ struct SessionWrite {
 /// read under. Returns, per session, whether it was applied; one that was
 /// not keeps its mark and its earlier values.
 pub(crate) fn apply(index: &Connection, write: &Write) -> Result<Vec<bool>> {
-    // Immediate, like the writer's and the search thread's: a deferred
-    // transaction fails to upgrade while the search thread writes.
-    let tx = Transaction::new_unchecked(index, TransactionBehavior::Immediate)?;
+    let tx = crate::unit::Unit::begin(index)?;
     let counter = crate::archive::bump_counter(&tx)?;
     let applied = apply_in(&tx, write, counter)?;
     tx.commit()?;
     Ok(applied)
 }
 
-fn apply_in(tx: &Transaction<'_>, write: &Write, counter: i64) -> Result<Vec<bool>> {
+fn apply_in(tx: &Connection, write: &Write, counter: i64) -> Result<Vec<bool>> {
     let mut applied = Vec::with_capacity(write.sessions.len());
     let versions = active_versions()?;
     let mut state = tx.prepare_cached(
@@ -986,7 +1018,7 @@ fn apply_in(tx: &Transaction<'_>, write: &Write, counter: i64) -> Result<Vec<boo
 }
 
 /// Writes one session's outputs.
-fn apply_output(tx: &Transaction<'_>, pk: i64, output: &Output, counter: i64) -> Result<()> {
+fn apply_output(tx: &Connection, pk: i64, output: &Output, counter: i64) -> Result<()> {
     if let Some(value) = &output.lineage {
         lineage::apply(tx, pk, value)?;
     }

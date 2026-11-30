@@ -14,7 +14,7 @@ fn completed_read_diagnostics_keep_stages_and_hide_caller_text() {
     });
     let identifier = "caller text that must stay private";
     assert!(
-        slow_read(
+        read_record(
             Duration::from_millis(999),
             "rows",
             identifier,
@@ -23,7 +23,7 @@ fn completed_read_diagnostics_keep_stages_and_hide_caller_text() {
         )
         .is_none()
     );
-    let line = slow_read(Duration::from_secs(2), "rows", identifier, true, &limit).unwrap();
+    let line = read_record(Duration::from_secs(2), "rows", identifier, true, &limit).unwrap();
     assert!(line.starts_with("slow read rows ("));
     assert!(line.contains("degraded in 2000.0 ms, 0 SQLite steps"));
     assert!(line.contains("query preparation"));

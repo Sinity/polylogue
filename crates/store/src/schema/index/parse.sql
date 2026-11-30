@@ -80,7 +80,6 @@ CREATE INDEX message_parse_position ON message_parse(input_pk, chain, session_id
 CREATE INDEX message_parse_start ON message_parse(input_pk, chain, source_start);
 CREATE INDEX message_parse_response ON message_parse(input_pk, chain, response_key) WHERE response_key IS NOT NULL;
 CREATE INDEX message_parse_content ON message_parse(input_pk, chain, content_name, source_start) WHERE content_name IS NOT NULL;
-CREATE INDEX message_parse_hash ON message_parse(hash);
 CREATE INDEX message_parse_group ON message_parse(content_group);
 
 -- The message parses an input still holds: a content-named message a more
@@ -120,6 +119,7 @@ CREATE INDEX message_alias_name ON message_alias(name);
 
 -- One chain's parse of an event; content is the encoded event, then its data.
 CREATE TABLE event_parse (
+  pk                INTEGER PRIMARY KEY AUTOINCREMENT,
   input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
   chain             INTEGER NOT NULL,
   event_id          TEXT NOT NULL,
@@ -137,9 +137,8 @@ CREATE TABLE event_parse (
   content_start     INTEGER NOT NULL,
   content_length    INTEGER NOT NULL,
   data_length       INTEGER NOT NULL,
-  PRIMARY KEY (input_pk, chain, event_id)
+  UNIQUE (input_pk, chain, event_id)
 ) STRICT;
-CREATE INDEX event_parse_id ON event_parse(event_id);
 CREATE INDEX event_parse_session ON event_parse(session_id) WHERE session_id IS NOT NULL;
 CREATE INDEX event_parse_group ON event_parse(content_group);
 
@@ -349,27 +348,60 @@ CREATE TABLE markup_annotation_link (
 CREATE INDEX markup_annotation_link_ref ON markup_annotation_link(ref, role, annotation);
 
 -- One content group: a zstd frame of pieces (texts, or message and event
--- parse content) laid out in the order a parse worker wrote them.
+-- parse content) laid out in the order a parse worker wrote them. Its bytes
+-- are appended to the index's content file (content.rs), so they are
+-- written once and never through this file's log; `at` and `length` say
+-- where. An index without a file (one in memory) keeps them in `body`.
+-- Read them as `pl_group_body(body, at, length)`.
 CREATE TABLE content_group (
   id                INTEGER PRIMARY KEY AUTOINCREMENT,
   hash              BLOB NOT NULL,           -- BLAKE3 of the compressed body
-  body              BLOB NOT NULL
+  at                INTEGER,                 -- where the body starts in the content file
+  length            INTEGER NOT NULL,        -- the body's bytes
+  body              BLOB,
+  CHECK ((at IS NULL) <> (body IS NULL))
 ) STRICT;
-CREATE UNIQUE INDEX content_group_hash ON content_group(hash);
+
+-- Finding a row by its hash or its ID (row_keys.rs). Hashes and IDs arrive
+-- in no order, so an index ordered by them would have each new entry dirty
+-- a leaf of its own. These tables map the first eight bytes of a hash, or of
+-- the hash of an ID, to the row, and are filled in the order of their keys,
+-- a round at a time, from the rows added since the last round; the rows not
+-- merged yet are held in memory.
+CREATE TABLE text_key (
+  key               INTEGER NOT NULL,        -- the first eight bytes of text.hash
+  id                INTEGER NOT NULL,        -- text.id
+  PRIMARY KEY (key, id)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE content_group_key (
+  key               INTEGER NOT NULL,        -- the first eight bytes of content_group.hash
+  id                INTEGER NOT NULL,        -- content_group.id
+  PRIMARY KEY (key, id)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE event_parse_key (
+  key               INTEGER NOT NULL,        -- the first eight bytes of the hash of event_parse.event_id
+  id                INTEGER NOT NULL,        -- event_parse.pk
+  PRIMARY KEY (key, id)
+) STRICT, WITHOUT ROWID;
+
+-- How far each key table of this group is filled: the last row merged into
+-- it and how many entries it holds.
+CREATE TABLE row_key_state (
+  kind              TEXT PRIMARY KEY,        -- the table whose rows the key table finds
+  through           INTEGER NOT NULL,
+  entries           INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
 
 -- One distinct text: its hashes, search membership and place in a content group.
 CREATE TABLE text (
   id                INTEGER PRIMARY KEY AUTOINCREMENT, -- the rowid of its full-text entries; never reused
-  normalized_hash   BLOB NOT NULL,           -- BLAKE3 of NFC UTF-8
-  hash              BLOB NOT NULL,           -- BLAKE3 of the UTF-8 text; vectors are keyed by it
+  hash              BLOB NOT NULL,           -- BLAKE3 of the UTF-8 text; vectors are keyed by it; one row per hash (row_keys.rs)
   indexed           INTEGER NOT NULL DEFAULT 0, -- bit 1: in text_fts; bit 2: in output_fts
   group_id          INTEGER NOT NULL REFERENCES content_group(id),
   start             INTEGER NOT NULL,
   length            INTEGER NOT NULL
 ) STRICT;
-CREATE UNIQUE INDEX text_hash ON text(hash);
 CREATE INDEX text_group_member ON text(group_id);
-CREATE INDEX text_normalized ON text(normalized_hash, id);
 
 -- Facts parses of repository lookups and of exports state: a recompute of
 -- the parse group refills them as the chains are read again.

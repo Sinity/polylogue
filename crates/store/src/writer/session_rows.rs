@@ -20,9 +20,14 @@ use polylogue_model::{Document, FieldGroup, FinishState, MessageId, Route};
 use rusqlite::types::{ToSqlOutput, Value, ValueRef};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod fresh;
+pub(crate) use fresh::{
+    FreshEvent, FreshPart, Placed, insert as insert_fresh, insert_events as insert_fresh_events,
+};
+
 /// What composition writes with.
 pub(crate) struct Context<'a> {
-    pub tx: &'a Transaction<'a>,
+    pub tx: &'a Connection,
     pub counter: i64,
     pub changes: &'a ChangeSummary,
 }
@@ -97,6 +102,24 @@ pub(crate) fn compose(context: &Context<'_>, touched: ChangedNames) -> Result<u6
     let mut work = CompositionWork::new(context, Identities::new(context.tx));
     work.run(touched)?;
     Ok(work.written)
+}
+
+/// The row of a shown session, when it has one.
+fn session_pk(tx: &Connection, session: &str) -> Result<Option<i64>> {
+    tx.scalar_optional("SELECT pk FROM session WHERE id=?1", [session])
+}
+
+/// Inserts the row of a session first seen, with its lineage due.
+fn insert_session(tx: &Connection, session: &str, counter: i64) -> Result<i64> {
+    let id = SessionId::parse(session).map_err(StoreError::invalid)?;
+    tx.prepare_cached("INSERT INTO session(id,origin,native_id,kind,cwd_json,commit_number,harness,has_transcript,
+        message_count,human_prompt_count,human_command_count,word_count,human_word_count,model_word_count,
+        thinking_count,compaction_count,tool_call_count,error_count)
+        VALUES (?1,?2,?3,'main','[]',?4,?2,0,0,0,0,0,0,0,0,0,0,0)")?
+        .execute(params![session, id.origin().as_str(), id.native().as_str(), counter])?;
+    let pk = tx.last_insert_rowid();
+    crate::lineage::mark_pending(tx, session)?;
+    Ok(pk)
 }
 
 /// A parse's content group and its start within the decoded group.
@@ -220,6 +243,12 @@ struct Call {
     block_pk: i64,
     call_id: Option<String>,
     at: Option<i64>,
+    facts: CallFacts,
+}
+
+/// What a tool call block states of its call's row.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct CallFacts {
     /// The tool's name; `None` when the source does not give it.
     tool: Option<String>,
     action: &'static str,
@@ -227,6 +256,86 @@ struct Call {
     path: Option<String>,
     run_by_script: bool,
     command_norm: Option<String>,
+}
+
+/// The call a block makes, when it is a tool call.
+pub(super) fn call_facts(block: &Block) -> Option<CallFacts> {
+    let Block::ToolCall {
+        tool,
+        action,
+        command,
+        path,
+        run_by_script,
+        ..
+    } = block
+    else {
+        return None;
+    };
+    Some(CallFacts {
+        tool: tool.clone(),
+        action: action.as_str(),
+        command: command.clone(),
+        path: path.clone(),
+        run_by_script: *run_by_script,
+        // The tool-call derivation's value, written with the row so a
+        // first build's derive does not rewrite every shell call.
+        command_norm: (*action == ToolAction::Shell)
+            .then(|| {
+                command
+                    .as_deref()
+                    .and_then(polylogue_model::command::normalize)
+            })
+            .flatten(),
+    })
+}
+
+/// The columns of a block row its value alone decides.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct BlockFacts {
+    pub kind: &'static str,
+    /// The call ID as the block states it.
+    pub call_id: Option<String>,
+    /// `blob_hash`, `media_type`, `file_name`, `size`, `url`, `direction`,
+    /// `encrypted` and `other_type`.
+    pub tail: [Value; 8],
+}
+
+pub(super) fn block_facts(block: &Block) -> BlockFacts {
+    let (kind, call_id, attachment) = match block {
+        Block::Text { .. } => ("text", None, None),
+        Block::Thinking { .. } => ("thinking", None, None),
+        Block::ToolCall { call_id, .. } => ("tool_call", call_id.as_deref(), None),
+        Block::ToolResult { call_id, .. } => ("tool_result", call_id.as_deref(), None),
+        Block::Image(a) => ("image", None, Some(a)),
+        Block::File(a) => ("file", None, Some(a)),
+        Block::Other { .. } => ("other", None, None),
+    };
+    let text = |value: Option<&str>| value.map_or(Value::Null, |v| Value::Text(v.to_owned()));
+    BlockFacts {
+        kind,
+        call_id: call_id.map(str::to_owned),
+        tail: [
+            attachment
+                .and_then(|a| a.blob)
+                .map_or(Value::Null, |h| Value::Blob(h.0.to_vec())),
+            text(attachment.and_then(|a| a.media_type.as_deref())),
+            text(attachment.and_then(|a| a.name.as_deref())),
+            attachment
+                .and_then(|a| a.size)
+                .and_then(|s| i64::try_from(s).ok())
+                .map_or(Value::Null, Value::Integer),
+            text(attachment.and_then(|a| a.url.as_deref())),
+            attachment.map_or(Value::Null, |a| Value::Text(name(&a.direction))),
+            Value::Integer(i64::from(matches!(
+                block,
+                Block::Thinking { redacted: true, .. }
+            ))),
+            match block {
+                Block::Other { type_name, .. } => Value::Text(type_name.clone()),
+                _ => Value::Null,
+            },
+        ],
+    }
 }
 
 /// One chain's parse of an event.
@@ -259,7 +368,7 @@ impl<'a, 'c> CompositionWork<'a, 'c> {
 }
 
 impl<'c> CompositionWork<'_, 'c> {
-    fn tx(&self) -> &'c Transaction<'c> {
+    fn tx(&self) -> &'c Connection {
         self.context.tx
     }
 
@@ -274,7 +383,13 @@ impl<'c> CompositionWork<'_, 'c> {
             calls,
             released_texts,
             released_groups,
+            planned,
+            planning: _,
         } = touched;
+        // The messages inserted as planned are written already; what
+        // follows composes the other names from every parse present, those
+        // rows among them.
+        self.written += planned;
         // Sessions composed whole: every message, event and link their
         // parses state, and every row they show now, are composed again.
         let mut shown_whole = BTreeSet::new();
@@ -443,9 +558,7 @@ impl<'c> CompositionWork<'_, 'c> {
         if let Some(pk) = self.sessions.get(session) {
             return Ok(Some(*pk));
         }
-        let pk: Option<i64> = self
-            .tx()
-            .scalar_optional("SELECT pk FROM session WHERE id=?1", [session])?;
+        let pk = session_pk(self.tx(), session)?;
         if let Some(pk) = pk {
             self.sessions.insert(session.to_owned(), pk);
         }
@@ -457,15 +570,8 @@ impl<'c> CompositionWork<'_, 'c> {
         if let Some(pk) = self.session_pk(session)? {
             return Ok(pk);
         }
-        let id = SessionId::parse(session).map_err(StoreError::invalid)?;
-        self.tx().prepare_cached("INSERT INTO session(id,origin,native_id,kind,cwd_json,commit_number,harness,has_transcript,
-            message_count,human_prompt_count,human_command_count,word_count,human_word_count,model_word_count,
-            thinking_count,compaction_count,tool_call_count,error_count)
-            VALUES (?1,?2,?3,'main','[]',?4,?2,0,0,0,0,0,0,0,0,0,0,0)")?
-            .execute(params![session, id.origin().as_str(), id.native().as_str(), self.context.counter])?;
-        let pk = self.tx().last_insert_rowid();
+        let pk = insert_session(self.tx(), session, self.context.counter)?;
         self.sessions.insert(session.to_owned(), pk);
-        crate::lineage::mark_pending(self.tx(), session)?;
         Ok(pk)
     }
 
@@ -1025,41 +1131,40 @@ impl<'c> CompositionWork<'_, 'c> {
                 .as_ref()
                 .map(|hash| crate::text_rows::resolve(self.tx(), hash, None))
                 .transpose()?;
-            let (kind, call_id, attachment) = match block {
-                Block::Text { .. } => ("text", None, None),
-                Block::Thinking { .. } => ("thinking", None, None),
-                Block::ToolCall { call_id, .. } => ("tool_call", call_id.as_deref(), None),
-                Block::ToolResult { call_id, .. } => ("tool_result", call_id.as_deref(), None),
-                Block::Image(a) => ("image", None, Some(a)),
-                Block::File(a) => ("file", None, Some(a)),
-                Block::Other { .. } => ("other", None, None),
-            };
-            let call_id = call_id.map(|id| self.ids.call(&origin, id)).transpose()?;
-            let encrypted = matches!(block, Block::Thinking { redacted: true, .. });
-            let other_type = match block {
-                Block::Other { type_name, .. } => Some(type_name.as_str()),
-                _ => None,
-            };
+            let facts = block_facts(block);
+            let call_id = facts
+                .call_id
+                .as_deref()
+                .map(|id| self.ids.call(&origin, id))
+                .transpose()?;
+            let [
+                blob_hash,
+                media_type,
+                file_name,
+                size,
+                url,
+                direction,
+                encrypted,
+                other_type,
+            ] = &facts.tail;
             insert.execute(params![
                 message_pk,
                 session_pk,
                 idx as i64,
-                kind,
+                facts.kind,
                 text_id,
                 piece.group,
                 piece.start,
                 piece.length,
                 piece.data_length,
                 call_id,
-                attachment.and_then(|a| a.blob).map(|h| h.0.to_vec()),
-                attachment.and_then(|a| a.media_type.as_deref()),
-                attachment.and_then(|a| a.name.as_deref()),
-                attachment
-                    .and_then(|a| a.size)
-                    .and_then(|s| i64::try_from(s).ok()),
-                attachment.and_then(|a| a.url.as_deref()),
-                attachment.map(|a| name(&a.direction)),
-                i64::from(encrypted),
+                blob_hash,
+                media_type,
+                file_name,
+                size,
+                url,
+                direction,
+                encrypted,
                 other_type,
                 value.selection.block_ordinals[idx].to_string(),
             ])?;
@@ -1067,34 +1172,13 @@ impl<'c> CompositionWork<'_, 'c> {
             if let Some(call_id) = &call_id {
                 self.calls.insert((session_pk, call_id.clone()));
             }
-            if let Block::ToolCall {
-                tool,
-                action,
-                command,
-                path,
-                run_by_script,
-                ..
-            } = block
-            {
+            if let Some(facts) = call_facts(block) {
                 let call = Call {
                     session_pk,
                     block_pk,
                     call_id: call_id.clone(),
                     at,
-                    tool: tool.clone(),
-                    action: action.as_str(),
-                    command: command.clone(),
-                    path: path.clone(),
-                    run_by_script: *run_by_script,
-                    // The tool-call derivation's value, written with the row so a
-                    // first build's derive does not rewrite every shell call.
-                    command_norm: (*action == ToolAction::Shell)
-                        .then(|| {
-                            command
-                                .as_deref()
-                                .and_then(polylogue_model::command::normalize)
-                        })
-                        .flatten(),
+                    facts,
                 };
                 self.insert_call(&call, &Pairing::unpaired())?;
             }
@@ -1116,14 +1200,14 @@ impl<'c> CompositionWork<'_, 'c> {
                 call.block_pk,
                 call.call_id,
                 call.at,
-                call.tool,
-                call.action,
-                call.command,
-                call.path,
+                call.facts.tool,
+                call.facts.action,
+                call.facts.command,
+                call.facts.path,
                 pairing.outcome,
                 pairing.reason,
-                call.run_by_script,
-                call.command_norm,
+                call.facts.run_by_script,
+                call.facts.command_norm,
                 pairing.message(),
                 pairing.position(),
                 pairing.exit,
@@ -1261,14 +1345,17 @@ impl<'c> CompositionWork<'_, 'c> {
     /// show it.
     fn session_event_id(&mut self, stated: &str) -> Result<(String, BTreeSet<String>)> {
         let mut ids = BTreeSet::from([stated.to_owned()]);
+        let rows =
+            crate::row_keys::written_rows(self.tx(), crate::row_keys::Keyed::EventParse, stated)?;
         type StoredContentRef = (Option<String>, Option<String>, crate::content::ContentPiece);
         let stored: Option<StoredContentRef> = self
             .tx()
             .prepare_cached(
                 "SELECT session_id,after_message_id,content_group,content_start,
-                        content_length,data_length FROM event_parse WHERE event_id=?1 LIMIT 1",
+                        content_length,data_length FROM event_parse
+                 WHERE rowid IN (SELECT value FROM json_each(?1)) LIMIT 1",
             )?
-            .query_row([stated], |r| {
+            .query_row([&rows], |r| {
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
@@ -1292,14 +1379,17 @@ impl<'c> CompositionWork<'_, 'c> {
 
     /// The parses stating an event under `id`.
     fn event_rows(&mut self, id: &str) -> Result<Vec<EventRow>> {
+        let rows =
+            crate::row_keys::written_rows(self.tx(), crate::row_keys::Keyed::EventParse, id)?;
         Ok(self
             .tx()
             .prepare_cached(
                 "SELECT i.id,r.chain,r.input_pk,r.route,r.hash,r.position,r.source_start,r.source_start+r.source_length,
                      r.content_group,r.content_start,r.content_length,r.data_length
-                 FROM event_parse r JOIN input_key i ON i.pk=r.input_pk WHERE r.event_id=?1",
+                 FROM event_parse r JOIN input_key i ON i.pk=r.input_pk
+                 WHERE r.rowid IN (SELECT value FROM json_each(?1))",
             )?
-            .query_map([id], |r| {
+            .query_map([&rows], |r| {
                 Ok(EventRow {
                     input: r.get(0)?,
                     chain: r.get(1)?,
@@ -1354,13 +1444,15 @@ impl<'c> CompositionWork<'_, 'c> {
         }
         keep_newest_chains(self.tx(), &mut found, |r| (r.input_pk, r.chain))?;
         found.sort_by(|a, b| (&a.input, a.chain).cmp(&(&b.input, b.chain)));
+        let shown_rows =
+            crate::row_keys::written_rows(self.tx(), crate::row_keys::Keyed::Event, shown)?;
         let stored: Option<(i64, Option<i64>, crate::content::ContentPiece)> = self
             .tx()
             .prepare_cached(
                 "SELECT pk,session_pk,content_group,content_start,content_length,data_length
-                 FROM event WHERE id=?1",
+                 FROM event WHERE pk IN (SELECT value FROM json_each(?1))",
             )?
-            .query_row([shown], |r| {
+            .query_row([&shown_rows], |r| {
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
@@ -1395,9 +1487,18 @@ impl<'c> CompositionWork<'_, 'c> {
             None => None,
         };
         let piece = winner.piece;
+        // An event without a time of its own takes the order time of the
+        // message it follows, as a message without one takes the time of
+        // the one before it: it stays in its place, and one appended to a
+        // long session changes the session from its end, not its start.
+        let order_time = match (winner.event.at, &after) {
+            (Some(at), _) => Some(at.unix_ms()),
+            (None, Some(after)) => self.message_order_time(after)?,
+            (None, None) => None,
+        };
         let order = session_pk.map(|_| {
             crate::encoding::message_order_key(
-                winner.event.at.map(Timestamp::unix_ms),
+                order_time,
                 &winner.input,
                 seq,
                 winner.start.unwrap_or(0),
@@ -1428,12 +1529,12 @@ impl<'c> CompositionWork<'_, 'c> {
         match stored {
             Some((pk, before_session, before)) => {
                 let same = self.tx().exists(
-                    "SELECT EXISTS(SELECT 1 FROM event WHERE id=?1 AND session_pk IS ?2 AND position IS ?3 AND after_message_id IS ?4
+                    "SELECT EXISTS(SELECT 1 FROM event WHERE pk=?12 AND id=?1 AND session_pk IS ?2 AND position IS ?3 AND after_message_id IS ?4
                      AND kind IS ?5 AND at IS ?6 AND input_pk IS ?7 AND source_chain IS ?8 AND source_start IS ?9
-                     AND source_length IS ?10)",
+                     AND source_length IS ?10 AND session_order IS ?11)",
                     params![shown, session_pk, seq, after, winner.event.kind,
                         winner.event.at.map(Timestamp::unix_ms), winner.input_pk, winner.chain,
-                        winner.start, length],
+                        winner.start, length, order, pk],
                 )?;
                 if same && before == piece {
                     return Ok(());
@@ -1483,6 +1584,14 @@ impl<'c> CompositionWork<'_, 'c> {
         b: crate::content::ContentPiece,
     ) -> Result<bool> {
         parses::same_piece_bytes(self.context.tx, &mut self.reader, a, b)
+    }
+
+    /// The order time a shown message's row is placed by.
+    fn message_order_time(&mut self, message: &str) -> Result<Option<i64>> {
+        let order: Option<Vec<u8>> = self
+            .tx()
+            .scalar_optional("SELECT session_order FROM message WHERE id=?1", [message])?;
+        Ok(order.and_then(|order| crate::encoding::order_time_of(&order)))
     }
 
     /// The place in its input of the reading a shown message shows.
@@ -1937,8 +2046,8 @@ impl Pairing {
 }
 
 /// What a tool result block states of its call's outcome.
-#[derive(Clone)]
-struct ResultOutcome {
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ResultOutcome {
     outcome: &'static str,
     reason: Option<String>,
     exit: Option<i64>,
@@ -1946,7 +2055,7 @@ struct ResultOutcome {
 }
 
 impl ResultOutcome {
-    fn of(block: &Block) -> Option<Self> {
+    pub(super) fn of(block: &Block) -> Option<Self> {
         let Block::ToolResult {
             outcome,
             reported_duration_ms,
@@ -1966,19 +2075,19 @@ impl ResultOutcome {
 }
 
 /// The main parse of a shown message and what it is shown with.
-struct MainRouteParse<'a> {
-    session_pk: i64,
+pub(super) struct MainRouteParse<'a> {
+    pub session_pk: i64,
     /// The words of the main parse's text blocks.
-    words: i64,
-    order: &'a [u8],
-    input_pk: i64,
-    chain: i64,
-    start: i64,
-    end: i64,
-    in_progress: bool,
-    time: Vec<u8>,
-    version: &'a [u8],
-    layout: Option<&'a [u8]>,
+    pub words: i64,
+    pub order: &'a [u8],
+    pub input_pk: i64,
+    pub chain: i64,
+    pub start: i64,
+    pub end: i64,
+    pub in_progress: bool,
+    pub time: Vec<u8>,
+    pub version: &'a [u8],
+    pub layout: Option<&'a [u8]>,
 }
 
 /// The message columns composition writes. The first [`CONTENT_COLUMNS`]
@@ -2019,9 +2128,17 @@ const MESSAGE_COLUMNS: &[&str] = &[
     "in_progress",
 ];
 const CONTENT_COLUMNS: usize = 27;
+/// Where the columns a plan leaves to the writer are in [`MESSAGE_COLUMNS`].
+const SESSION_COLUMN: usize = 0;
+const AT_COLUMN: usize = 7;
+const ORDER_COLUMN: usize = 27;
+const INPUT_COLUMN: usize = 28;
+const CHAIN_COLUMN: usize = 29;
 
 /// A block layout worth storing: `None` for a message holding every block.
-fn layout_column(selection: &polylogue_model::bundle::ShownBlocks) -> Result<Option<Vec<u8>>> {
+pub(super) fn layout_column(
+    selection: &polylogue_model::bundle::ShownBlocks,
+) -> Result<Option<Vec<u8>>> {
     let dense = selection.block_count == selection.block_ordinals.len() as u64
         && selection
             .block_ordinals
@@ -2035,7 +2152,7 @@ fn layout_column(selection: &polylogue_model::bundle::ShownBlocks) -> Result<Opt
     }
 }
 
-fn message_columns(m: &Message, main: MainRouteParse<'_>) -> Result<Vec<Value>> {
+pub(super) fn message_columns(m: &Message, main: MainRouteParse<'_>) -> Result<Vec<Value>> {
     let author = polylogue_model::WrittenBy::of(m);
     let attrs = {
         let mut a = serde_json::Map::new();

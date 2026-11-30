@@ -86,6 +86,7 @@ fn job(
         finished: false,
         length: size,
         parser_state: None,
+        names: None,
         parser_chain: None,
         store_only: false,
         priority: crate::pool::Priority::Bulk,

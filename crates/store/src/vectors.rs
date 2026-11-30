@@ -203,14 +203,11 @@ row! {
         length: i64,
     }
     statements {
-        const BY_NORMALIZED_HASH = "SELECT t.id,t.hash,g.body,t.start,t.length FROM text t JOIN content_group g ON g.id=t.group_id WHERE t.normalized_hash=?1 AND t.id>?2 AND t.indexed & 1
-             AND EXISTS(SELECT 1 FROM block b JOIN message m ON m.pk=b.message_pk WHERE b.text_id=t.id)
-             ORDER BY t.id LIMIT ?3";
-        const AFTER_ID = "SELECT t.id, t.hash, g.body, t.start, t.length FROM text t JOIN content_group g ON g.id=t.group_id
+        const AFTER_ID = "SELECT t.id, t.hash, pl_group_body(g.body,g.at,g.length) AS body, t.start, t.length FROM text t JOIN content_group g ON g.id=t.group_id
                      WHERE t.indexed & 1 AND t.id > ?1
                      AND EXISTS (SELECT 1 FROM block b JOIN message m ON m.pk=b.message_pk WHERE b.text_id=t.id)
                      ORDER BY t.id LIMIT ?2";
-        const OF_SESSIONS = "SELECT t.id, t.hash, g.body, t.start, t.length FROM text t JOIN content_group g ON g.id=t.group_id
+        const OF_SESSIONS = "SELECT t.id, t.hash, pl_group_body(g.body,g.at,g.length) AS body, t.start, t.length FROM text t JOIN content_group g ON g.id=t.group_id
                          WHERE t.indexed & 1 AND t.id > ?1
                          AND t.id IN (SELECT b.text_id FROM block b JOIN message m ON m.pk=b.message_pk JOIN session s ON s.pk = b.session_pk
                                       WHERE s.id IN (SELECT value FROM json_each(?3)))
@@ -760,40 +757,6 @@ pub struct ProseText {
 }
 
 impl Reader<'_> {
-    /// Current prose spellings of one normalized request, bounded by the
-    /// request index before body decoding. Raw hashes remain vector keys.
-    pub fn prose_texts_by_normalized_hash(
-        &self,
-        hash: &[u8; 32],
-        after: i64,
-        limit: u64,
-    ) -> Result<Vec<ProseText>> {
-        let conn = self.conn()?;
-        let mut out = Vec::new();
-        let _ = conn.each(
-            &ProseRow::BY_NORMALIZED_HASH,
-            params![hash.as_slice(), TextKey(after), limit as i64],
-            |row| {
-                let text = row.text()?;
-                let raw = row.hash;
-                if raw.as_slice() != blake3::hash(text.as_bytes()).as_bytes()
-                    || crate::encoding::normalized_text_hash(&text) != *hash
-                {
-                    return Err(StoreError::internal(
-                        "stored text does not match its request identity",
-                    ));
-                }
-                out.push(ProseText {
-                    id: row.id.0,
-                    hash: raw,
-                    text,
-                });
-                Ok(ControlFlow::Continue(()))
-            },
-        )?;
-        Ok(out)
-    }
-
     /// Physical members of the selected logical sessions, using the same
     /// known-root predicate as session query folding. Unresolved ancestry
     /// belongs to the session itself, not to an assumed ancestor.

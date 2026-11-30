@@ -8,7 +8,7 @@
 
 use super::{Kind, Output, Summary, Version};
 use crate::Result;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "repository",
@@ -40,7 +40,7 @@ pub(super) fn compute(conn: &Connection, session_pk: i64, out: &mut Output) -> R
 }
 
 pub(super) fn apply(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     session_pk: i64,
     repo: &Option<String>,
     root: &Option<String>,

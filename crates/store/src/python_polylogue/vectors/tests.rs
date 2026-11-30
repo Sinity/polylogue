@@ -27,7 +27,6 @@ fn an_addressed_store_yields_every_vector_from_its_chunk() {
             model: "voyage-4".into(),
             dims: 4,
             embedded_at: Some(7_000),
-            normalized_hash: None,
         }
     );
     let mut seen = Vec::new();
@@ -137,10 +136,7 @@ fn prepared_requests_validate_preimages_before_returning_lookup_keys() {
         match request {
             Some("Café") => {
                 let rows = source.addressed().unwrap();
-                assert_eq!(
-                    rows[0].normalized_hash,
-                    Some(*blake3::hash("Café".as_bytes()).as_bytes())
-                );
+                assert_eq!(rows.len(), 1);
             }
             _ => match source.addressed().unwrap_err() {
                 StoreError::StoredValue { column, reason } => {

@@ -43,10 +43,74 @@ const LATEST_KEPT: i64 = 4;
 /// before the window, which is rare, reads at most half the rows before it.
 const DENSE_ROWS: i64 = 4_096;
 
-/// A run's end state larger than this is not kept: the next run resumes
-/// from the last [`EVERY`]th state and reads at most [`EVERY`] rows again,
-/// instead of every append to a long session writing a state of a megabyte.
+/// A run's end state larger than this is not stored: every append to a
+/// long session would write a state of a megabyte. The summary thread keeps
+/// each session's latest end state in memory instead ([`EndStates`]), so the
+/// next run resumes from it; only after a restart does a run resume from the
+/// last stored state and read up to [`EVERY`] rows again.
 const END_STATE_LIMIT: usize = 64 << 10;
+
+/// Bytes of end states the summary thread keeps in memory at most, oldest
+/// out first: the end states of every session a pass is folding, a
+/// long session's being about a megabyte.
+const END_STATES_BYTES: usize = 256 << 20;
+
+/// Each session's latest fold states, in memory, for the index whose
+/// instance they were folded on: the state after the last row a run read,
+/// and the state before the first row of that run holding a call no result
+/// names yet. A state stands for the rows up to its row as a run read
+/// them; a change at or before that row marks the session pending from no
+/// later than it, so a run resumes from a state only when it is before
+/// where the session is pending from, as with a stored state. An append
+/// resumes from the end; a result that answers a call of the run before
+/// resumes from before that call, and reads again only the rows since.
+#[derive(Default)]
+pub(crate) struct EndStates {
+    instance: Option<String>,
+    states: std::collections::HashMap<i64, Vec<ResumeState>>,
+    order: std::collections::VecDeque<i64>,
+    bytes: usize,
+}
+
+impl EndStates {
+    /// Forgets every state when the index is another one: session keys of
+    /// a rebuilt index name other sessions.
+    pub(crate) fn for_index(&mut self, instance: Option<String>) {
+        if self.instance != instance {
+            *self = Self {
+                instance,
+                ..Self::default()
+            };
+        }
+    }
+
+    /// The session's latest state before `from`.
+    fn before(&self, session_pk: i64, from: &Key) -> Option<&ResumeState> {
+        self.states
+            .get(&session_pk)?
+            .iter()
+            .filter(|state| state.after < *from)
+            .max_by(|a, b| a.after.cmp(&b.after))
+    }
+
+    fn put(&mut self, session_pk: i64, states: Vec<ResumeState>) {
+        let size = |states: &[ResumeState]| states.iter().map(|s| s.state.len()).sum::<usize>();
+        self.bytes += size(&states);
+        if let Some(old) = self.states.insert(session_pk, states) {
+            self.bytes -= size(&old);
+        } else {
+            self.order.push_back(session_pk);
+        }
+        while self.bytes > END_STATES_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.states.remove(&oldest) {
+                self.bytes -= size(&old);
+            }
+        }
+    }
+}
 
 /// A row's place in its session's order, as stored bytes: the row's
 /// `session_order`, 0 for a message or 1 for an event, and its ID. No
@@ -308,6 +372,7 @@ macro_rules! each_fold {
 
 /// A state to store: the folds after the row `after`, the `rows`th of the
 /// session.
+#[derive(Clone)]
 pub(crate) struct ResumeState {
     pub after: Key,
     pub rows: u64,
@@ -372,6 +437,9 @@ pub(crate) struct OrderedSummaryRun {
 /// The driver: folds a session's rows on a connection that holds them.
 pub(crate) struct OrderedSummaryDriver<'c> {
     pub conn: &'c Connection,
+    /// The summary thread's end states, which a run resumes from and
+    /// leaves its own in; none outside the summary thread.
+    pub end_states: Option<&'c std::sync::Mutex<EndStates>>,
 }
 
 impl OrderedSummaryDriver<'_> {
@@ -417,6 +485,26 @@ impl OrderedSummaryDriver<'_> {
                 })
                 .optional()?
         };
+        // The session's latest state in memory before the change, when it
+        // is later than the stored one.
+        let resumed = match self.end_states {
+            Some(end_states) if !from.is_start() => {
+                let end_states = end_states
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match end_states.before(session_pk, from) {
+                    Some(end)
+                        if resumed
+                            .as_ref()
+                            .is_none_or(|(after, ..)| *after < end.after) =>
+                    {
+                        Some((end.after.clone(), end.rows, end.state.clone()))
+                    }
+                    _ => resumed,
+                }
+            }
+            _ => resumed,
+        };
         let began = match &resumed {
             Some((_, rows, _)) => RunStart::Kept { rows: *rows },
             None if from.is_start() => RunStart::First(RecomputeCause::Change),
@@ -435,7 +523,24 @@ impl OrderedSummaryDriver<'_> {
         let mut last = None;
         let mut read = 0;
         let mut reader = Rows::after(self.conn, session_pk, &after)?;
+        // The state before the run's first row holding a call no result
+        // names yet: where the run after a result's arrival resumes from.
+        let mut open: Option<ResumeState> = None;
         while let Some(row) = reader.next(self.conn)? {
+            // Only a run that may store states settles before its end.
+            if sparse
+                && self.end_states.is_some()
+                && open.is_none()
+                && let Some(before) = &last
+                && matches!(&row, SessionRow::Message(message)
+                    if message.calls.iter().any(|call| !call.paired))
+            {
+                open = Some(ResumeState {
+                    after: Key::clone(before),
+                    rows,
+                    state: rest(&mut states)?,
+                });
+            }
             let mut restart = None;
             each_fold!(states, state, {
                 if let ResumeCheck::Restart = F::step(state, &row, &cx, &mut output)? {
@@ -458,11 +563,24 @@ impl OrderedSummaryDriver<'_> {
             }
             last = Some(row.key().clone());
         }
-        if let Some(last) = last
-            && kept.last().is_none_or(|k| k.after != last)
-        {
+        if let Some(last) = last {
             let state = rest(&mut states)?;
-            if state.len() <= END_STATE_LIMIT {
+            if let Some(end_states) = self.end_states {
+                end_states
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .put(
+                        session_pk,
+                        open.into_iter()
+                            .chain([ResumeState {
+                                after: last.clone(),
+                                rows,
+                                state: state.clone(),
+                            }])
+                            .collect(),
+                    );
+            }
+            if state.len() <= END_STATE_LIMIT && kept.last().is_none_or(|k| k.after != last) {
                 kept.push(ResumeState {
                     after: last,
                     rows,

@@ -8,7 +8,7 @@ mod time;
 pub use stored_names::StoredName;
 
 mod helpers;
-pub use helpers::{JsonExt, LockExt, hex, spawn_named, unhex, unpoisoned};
+pub use helpers::{JsonExt, LockExt, hex, observe_threads, spawn_named, unhex, unpoisoned};
 pub mod cause;
 pub use cause::{
     CaughtPanic, Cause, ChainFailure, ChainFailureKind, Failure, HasCause, caught,

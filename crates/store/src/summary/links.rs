@@ -14,7 +14,7 @@ use super::ordered::{Context, Key, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
 use polylogue_model::Block;
 use polylogue_model::command::{PipelineCommand, effective_commands};
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, params};
 use std::collections::BTreeMap;
 
 pub(crate) struct Links;
@@ -94,7 +94,7 @@ impl OrderedSummary for Links {
 fn result(conn: &Connection, call_pk: i64) -> Result<Option<String>> {
     let (text, piece): (Option<String>, Option<crate::content::ContentPiece>) = conn
         .prepare_cached(
-            "SELECT rg.body, rt.start, rt.length, rb.content_group, rb.content_start,
+            "SELECT pl_group_body(rg.body,rg.at,rg.length), rt.start, rt.length, rb.content_group, rb.content_start,
                  rb.content_length, rb.data_length FROM tool_call t
              LEFT JOIN message rm ON rm.id = t.result_message_id
              LEFT JOIN block rb ON rb.message_pk = rm.pk AND rb.position = t.result_position
@@ -168,7 +168,7 @@ fn pull_requests(output: &str) -> Vec<(String, i64, String)> {
 /// (the row a run started after) with `found`; those found before stay,
 /// and so does a link another source states (a commit trailer).
 pub(super) fn apply(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     session_pk: i64,
     after: &Key,
     found: &CallLinks,

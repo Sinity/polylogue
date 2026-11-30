@@ -12,6 +12,7 @@
 //! - `scratch/`: work files, cleared at open.
 
 mod helpers;
+mod row_keys;
 pub use helpers::{ConnExt, OptionExt, ResultExt, meta_get, meta_set, to_i64, to_u64};
 
 pub mod annotations;
@@ -38,6 +39,7 @@ pub(crate) mod file_walk;
 pub mod fixture;
 pub(crate) mod import_jobs;
 pub mod index;
+pub mod index_rows;
 pub mod input_rows;
 pub mod items;
 pub mod lineage;
@@ -81,6 +83,7 @@ pub mod storage_failure;
 mod text_rows;
 pub mod timing;
 pub mod tool_databases;
+mod unit;
 pub(crate) mod user_state;
 pub mod user_writes;
 pub mod vectors;
@@ -101,9 +104,8 @@ pub use sessions_by_directory::{
     NearbySession, OpenBead, ScopeChanges, ScopeSession, ScopedLiveSession, SessionsByDirectory,
 };
 pub use writer::{
-    ArchiveWriteWork, Batch, ComposedAgainst, ComposedPart, ContainerDirectory, DatabaseLog,
-    ImportMember, InContainer, InFlight, InputKey, Observation, ParsePart, WriteReport, Writer,
-    WriterSender, compose_part,
+    ArchiveWriteWork, Batch, ContainerDirectory, DatabaseLog, ImportMember, InContainer, InFlight,
+    InputKey, Observation, ParsePart, WriteReport, Writer, WriterSender,
 };
 
 #[derive(Debug, thiserror::Error)]

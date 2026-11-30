@@ -5,7 +5,7 @@
 use super::ordered::{Context, OrderedSummary, ResumeCheck, SessionRow};
 use super::{Kind, Output, Summary, Version};
 use crate::Result;
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, params};
 
 pub(super) const COMMAND_NORM: Summary = Summary {
     name: "command_norm",
@@ -39,10 +39,7 @@ fn normalize(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Option<Stri
         .collect())
 }
 
-pub(super) fn apply_command_norm(
-    tx: &Transaction<'_>,
-    calls: &[(i64, Option<String>)],
-) -> Result<()> {
+pub(super) fn apply_command_norm(tx: &Connection, calls: &[(i64, Option<String>)]) -> Result<()> {
     let mut set = tx.prepare_cached(
         "UPDATE tool_call SET command_norm = ?2 WHERE pk = ?1 AND command_norm IS NOT ?2",
     )?;
@@ -115,7 +112,7 @@ impl OrderedSummary for Reasons {
     }
 }
 
-pub(super) fn apply_reasons(tx: &Transaction<'_>, calls: &[(i64, &'static str)]) -> Result<()> {
+pub(super) fn apply_reasons(tx: &Connection, calls: &[(i64, &'static str)]) -> Result<()> {
     let mut set = tx.prepare_cached(
         "UPDATE tool_call SET outcome_reason = ?2 WHERE pk = ?1 AND outcome_reason IS NOT ?2",
     )?;

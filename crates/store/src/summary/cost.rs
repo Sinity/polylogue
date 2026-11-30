@@ -4,7 +4,7 @@
 use super::{Kind, Summary, Version};
 use crate::Result;
 use polylogue_model::{Catalog, Usage};
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, params};
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "cost",
@@ -57,7 +57,7 @@ fn compute(
     Ok(changed)
 }
 
-pub(super) fn apply(tx: &Transaction<'_>, costs: &[(i64, Option<i64>)]) -> Result<()> {
+pub(super) fn apply(tx: &Connection, costs: &[(i64, Option<i64>)]) -> Result<()> {
     let mut write = tx.prepare_cached("UPDATE message SET cost_nusd = ?2 WHERE pk = ?1")?;
     for (pk, cost) in costs {
         write.execute(params![pk, cost])?;

@@ -187,8 +187,8 @@ fn rows(w: &TestArchive, groups: &[&str]) -> Vec<String> {
             }
             let commands: i64 = conn
                 .query_row(
-                    "SELECT count(*) FROM tool_call_trigram WHERE tool_call_trigram MATCH '\"cargo\"'",
-                    [],
+                    "SELECT count(*) FROM tool_call_trigram WHERE tool_call_trigram MATCH ?1",
+                    [crate::search::holds_every_sequence("cargo")],
                     |r| r.get(0),
                 )
                 .unwrap();

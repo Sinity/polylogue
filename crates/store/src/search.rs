@@ -411,5 +411,23 @@ pub fn cut(text: &str, terms: &[impl AsRef<str>]) -> (String, Vec<(usize, usize)
     (out, marks)
 }
 
+/// The full-text expression for "holds every three-character sequence of
+/// `value`", for the trigram index on tool calls, which keeps no positions:
+/// a row that matches holds the sequences somewhere, in either field, and
+/// the caller tests the field's text for the value itself.
+pub(crate) fn holds_every_sequence(value: &str) -> String {
+    let characters: Vec<char> = value.chars().collect();
+    let mut sequences: Vec<String> = characters
+        .windows(3)
+        .map(|three| {
+            let three: String = three.iter().collect();
+            format!("\"{}\"", three.replace('"', "\"\""))
+        })
+        .collect();
+    sequences.sort();
+    sequences.dedup();
+    sequences.join(" AND ")
+}
+
 #[cfg(test)]
 mod tests;

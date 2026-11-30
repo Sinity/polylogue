@@ -59,6 +59,8 @@ pub struct Job {
     /// The input's stored length once this job is written.
     pub length: u64,
     pub parser_state: Option<Json>,
+    /// The names of the input's earlier ranges of this pass.
+    pub(crate) names: Option<crate::chain_names::CarriedNames>,
     pub parser_chain: Option<i64>,
     /// The bytes are stored and not parsed: parsing waits ([`Plan`]'s
     /// `storing_only`).
@@ -108,6 +110,8 @@ pub struct JobResult {
     /// input starts here.
     pub parsed_upto: u64,
     pub parser_state: Option<Json>,
+    /// The names of the input's ranges through this one, for its next range.
+    pub(crate) names: Option<crate::chain_names::CarriedNames>,
     pub(crate) frozen_file: Option<read::FrozenFile>,
     pub(crate) extra_source_read: u64,
     pub(crate) capture: FileCaptureWork,
@@ -224,6 +228,9 @@ pub(crate) struct PoolShared {
     chains_running_limit: usize,
     /// The archive's stop request: once made, workers start no further job.
     stop: polylogue_store::cancellation::Cancellation,
+    /// Told when nothing is in flight any more, so the index writer does
+    /// not hold its batch open for work that is not coming.
+    writer: WriterSender,
 }
 
 /// The engine's parse workers and the channel their results arrive on,
@@ -269,6 +276,7 @@ impl Pool {
             limit: bytes_in_flight.max(1),
             chains_running_limit: workers.saturating_sub(1).max(1),
             stop: archive.stop().clone(),
+            writer: writer.clone(),
         });
         let stop_wake = {
             let shared = Arc::downgrade(&shared);
@@ -441,8 +449,15 @@ fn release(shared: &PoolShared, bytes: u64) {
     if bytes == 0 {
         return;
     }
-    shared.queue.locked().in_flight -= bytes;
+    let none_left = {
+        let mut queue = shared.queue.locked();
+        queue.in_flight -= bytes;
+        queue.in_flight == 0
+    };
     shared.room.notify_all();
+    if none_left {
+        shared.writer.nothing_coming();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -455,7 +470,6 @@ fn work(
     acknowledge: &Sender<PendingJob>,
     chains: &ChainSettings,
 ) {
-    let _worker = polylogue_store::timing::worker();
     let mut group = Group {
         waiting: Vec::new(),
         live: false,
@@ -826,8 +840,9 @@ pub(crate) type Answer = Receiver<Vec<polylogue_store::Result<polylogue_store::w
 pub(crate) fn hand_over(
     writer: &WriterSender,
     parts: Vec<PreparedBatch>,
+    waits: polylogue_store::writer::Waits,
 ) -> polylogue_store::Result<Answer> {
-    writer.enqueue_group(parts)
+    writer.enqueue_group(parts, waits)
 }
 
 /// Hands a live input's parts over: the writer stores them next rather than
@@ -869,7 +884,7 @@ fn flush(
     let results = if std::mem::take(&mut group.live) {
         hand_over_live(writer, batches)
     } else {
-        hand_over(writer, batches)
+        hand_over(writer, batches, polylogue_store::writer::Waits::Nobody)
     };
     let waiting = waiting.into_iter().map(|(_, result, _)| result).collect();
     acknowledge
@@ -1173,6 +1188,7 @@ pub(crate) fn run(
         end: job.end,
         parsed_upto: job.start,
         parser_state: job.parser_state.take(),
+        names: None,
         frozen_file: None,
         extra_source_read: 0,
         capture: FileCaptureWork::default(),
@@ -1292,10 +1308,11 @@ pub(crate) fn run(
         });
     out.cancelled = stop.is_cancelled();
     let parsed = job.origin.support == polylogue_sources::Support::Parsed;
-    let mut own_names;
+    let mut own_names = job.names.take().map(|carried| carried.0);
     let names = match names {
         Some(names) => Some(names),
         None if out.cancelled || job.store_only || !parsed => None,
+        None if own_names.is_some() => own_names.as_mut(),
         None => match crate::chain_names::open(
             archive,
             &job.input.id,
@@ -1502,27 +1519,6 @@ pub(crate) fn run(
             }
             vec![step]
         });
-    // Each message is composed here with the other inputs' parses of it, so
-    // the writer need not gather and read them back; it composes again what
-    // changed after this read. A composition that fails leaves the writer
-    // to compose as before.
-    if prepare && !out.cancelled && !parse.is_empty() {
-        let chain = job.parser_chain.or(match job.change {
-            Change::Reparse { chain } => Some(chain),
-            _ => None,
-        });
-        match time(PassStage::Compose, || {
-            polylogue_store::compose_part(archive, &job.input, chain, &mut parse)
-        }) {
-            Ok(()) => {}
-            Err(polylogue_store::StoreError::Stopped) => out.cancelled = true,
-            Err(error) => polylogue_store::log!(
-                warning,
-                "{}: messages left to the writer to compose: {error}",
-                job.path.display()
-            ),
-        }
-    }
     if !out.cancelled
         && let Bytes::Import(source) = &job.source
     {
@@ -1542,6 +1538,10 @@ pub(crate) fn run(
         if new_blob.is_none() && extra.is_empty() {
             return (None, out);
         }
+    }
+    // The input's next range of this pass settles its names against these.
+    if out.error.is_none() && !out.restart && !job.store_only {
+        out.names = own_names.map(crate::chain_names::CarriedNames);
     }
     let batch = Batch {
         input: job.input,

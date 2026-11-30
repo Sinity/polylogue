@@ -116,7 +116,7 @@ fn inventory(root: &Path) -> BTreeMap<std::path::PathBuf, Option<blake3::Hash>> 
 
 #[test]
 fn schema_tools_no_values_stored_revisions_and_unreadable_records() {
-    let stored = Stored::new();
+    let mut stored = Stored::new();
     stored.put(
         "selected",
         "claude-code",
@@ -133,6 +133,9 @@ fn schema_tools_no_values_stored_revisions_and_unreadable_records() {
         20,
         b"{\"count\":2}\n",
     );
+    // The segment writer publishes its length marker after the capture
+    // commit. Finish that work before taking the byte-for-byte baseline.
+    drop(stored.writer.take());
     let before = inventory(&stored.archive.root);
     let report = stored.read(selection(
         Some("claude-code"),

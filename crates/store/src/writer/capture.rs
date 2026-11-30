@@ -26,6 +26,11 @@ pub(super) struct ParsedGroup {
     /// or a new observation): its rows can be made again from stored bytes,
     /// so a stop may drop them.
     pub replay: bool,
+    /// Nobody waits to read its rows at once (catch-up, or a group sent
+    /// without a reply): the writer's open batch may stay open after it.
+    pub held: bool,
+    /// Its sender hands over its next group only after this one commits.
+    pub sender_waits: bool,
     pub reply: Reply,
     /// The capture thread that stored the group, told when the index
     /// writer takes the group in ([`CaptureQueue::taken`]).
@@ -160,6 +165,8 @@ impl WriterSender {
                 batches: vec![batch],
                 atomic: false,
                 replay,
+                held: true,
+                sender_waits: false,
                 reply: Reply::Nobody,
                 from_capture: None,
             }))
@@ -170,7 +177,7 @@ impl WriterSender {
     /// their parsed rows to commit; answers, per batch, where its bytes are
     /// stored and what its parse committed.
     pub fn store_group(&self, group: Vec<PreparedBatch>) -> Result<Vec<Result<Committed>>> {
-        self.enqueue_group(group)?
+        self.enqueue(group, false, Waits::Reader)?
             .recv()
             .map_err(|_| StoreError::WriterGone)
     }
@@ -180,28 +187,43 @@ impl WriterSender {
     /// committed, with where each batch is stored. ParsedGroup rows of independent
     /// inputs that are refused together are written again batch by batch, so
     /// one bad batch costs only itself; one capture group (a package, one
-    /// consistent database read) succeeds or fails as a whole.
+    /// consistent database read) succeeds or fails as a whole. `waits` says
+    /// who waits for the commit, which decides when the index writer's open
+    /// batch commits (docs/architecture.md, index commits).
     pub fn enqueue_group(
         &self,
         group: Vec<PreparedBatch>,
+        waits: Waits,
     ) -> Result<Receiver<Vec<Result<Committed>>>> {
-        self.enqueue(group, false)
+        self.enqueue(group, false, waits)
+    }
+
+    /// Tells the index writer that its senders have nothing more on the
+    /// way: an open batch commits now instead of waiting for more.
+    pub fn nothing_coming(&self) {
+        if let Ok(wake) = self.0.wake.lock()
+            && let Some(wake) = wake.as_ref()
+        {
+            let _ = wake.try_send(IndexWriterMessage::NothingComing);
+        }
     }
 
     /// As [`Self::enqueue_group`], for a live input's group: the capture
-    /// thread closes the commit it is forming when this group arrives, so a
-    /// live change waits for at most the groups already taken.
+    /// thread closes the commit it is forming when this group arrives, and
+    /// the index writer commits its open batch with it, so a live change
+    /// waits for at most the groups already taken.
     pub fn enqueue_live_group(
         &self,
         group: Vec<PreparedBatch>,
     ) -> Result<Receiver<Vec<Result<Committed>>>> {
-        self.enqueue(group, true)
+        self.enqueue(group, true, Waits::Reader)
     }
 
     fn enqueue(
         &self,
         mut group: Vec<PreparedBatch>,
         live: bool,
+        waits: Waits,
     ) -> Result<Receiver<Vec<Result<Committed>>>> {
         let mut batches: Vec<_> = group.iter_mut().map(|item| &mut item.batch).collect();
         prepare_batches(&self.0.location, &mut batches)?;
@@ -217,6 +239,7 @@ impl WriterSender {
             atomic,
             replay,
             live,
+            waits,
             reply,
         })?;
         Ok(wait)
@@ -230,7 +253,24 @@ pub(super) struct CaptureJob {
     replay: bool,
     /// A live input's group: it closes the commit being formed.
     live: bool,
+    waits: Waits,
     reply: SyncSender<Vec<Result<Committed>>>,
+}
+
+/// Who waits for a group's rows to commit in the index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Waits {
+    /// A caller that reads them at once: the index writer's open batch
+    /// commits with the group.
+    Reader,
+    /// Their sender, which hands over its next group only after this one
+    /// commits (an export's deliveries, a database capture's batches): the
+    /// batch commits once the writer has taken everything that was waiting.
+    Sender,
+    /// Nobody (catch-up): they commit with the batch, and the group is
+    /// answered once its rows are written into it. A flush waits for the
+    /// commit and reports a batch that did not commit.
+    Nobody,
 }
 
 impl CaptureJob {
@@ -453,6 +493,7 @@ impl WriterSender {
             atomic,
             replay,
             live: _,
+            waits,
             reply,
         } = job;
         let mut parsed = Vec::new();
@@ -474,6 +515,8 @@ impl WriterSender {
             batches: parsed,
             atomic,
             replay,
+            held: waits != Waits::Reader,
+            sender_waits: waits == Waits::Sender,
             reply: Reply::Stored {
                 stored,
                 positions,
@@ -502,20 +545,22 @@ impl WriterSender {
             .collect();
         let staged = self.0.bytes.stage_all(files)?;
         staged.put.report(&mut self.0.archive.report().locked());
-        crate::fault::check("capture.between_put_and_commit", "")?;
-        let agreements = self.agreements(group, &encodings)?;
-        let rows = crate::archive::writer::Staged {
-            extents: staged.extents.clone(),
-            end: staged.end.clone(),
-        };
-        let committed = self.0.archive.commit(Group::Captured {
-            batches: group.iter().map(|item| item.batch.archive_rows()).collect(),
-            added: Default::default(),
-            agreements,
-            atomic,
-            staged: rows,
-        });
-        staged.finish(committed.is_ok());
+        let committed = (|| {
+            crate::fault::check("capture.between_put_and_commit", "")?;
+            let agreements = self.agreements(group, &encodings)?;
+            let rows = crate::archive::writer::Staged {
+                extents: staged.extents.clone(),
+                end: staged.end.clone(),
+            };
+            self.0.archive.commit(Group::Captured {
+                batches: group.iter().map(|item| item.batch.archive_rows()).collect(),
+                added: Default::default(),
+                agreements,
+                atomic,
+                staged: rows,
+            })
+        })();
+        staged.finish(committed.is_ok())?;
         let committed = committed?;
         crate::fault::check("capture.after_commit", "")?;
         let Outcome::Stored(stored) = committed.outcome else {
@@ -671,7 +716,7 @@ impl WriterSender {
 /// was read), and, for an input whose path is a side file of its origin, the
 /// file's kind and the session its path names. Upserts only, so taking a
 /// commit in again changes nothing.
-pub(crate) fn take_in_inputs(tx: &Transaction<'_>, after: u64, through: u64) -> Result<()> {
+pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64) -> Result<()> {
     let (after, through) = (after as i64, through as i64);
     tx.prepare_cached(
         "INSERT INTO catch_up_order(input, format, chain, observed_at)
@@ -734,11 +779,7 @@ pub(crate) fn take_in_inputs(tx: &Transaction<'_>, after: u64, through: u64) -> 
 /// it its input's latest. Returns the inputs whose current chain (the most
 /// recent parsed one) changed; their sessions are composed again, as a newly
 /// current chain shows other parses.
-pub(crate) fn take_in_revisions(
-    tx: &Transaction<'_>,
-    after: u64,
-    through: u64,
-) -> Result<Vec<i64>> {
+pub(crate) fn take_in_revisions(tx: &Connection, after: u64, through: u64) -> Result<Vec<i64>> {
     let chains: Vec<(i64, i64)> = tx
         .prepare_cached(
             "SELECT DISTINCT k.pk, r.chain FROM inputs.revision r JOIN input_key k ON k.id = r.input
@@ -802,7 +843,7 @@ impl WriterSender {
 }
 
 /// Writes a census in one index transaction, replacing the last one.
-pub(super) fn write_census(tx: &Transaction<'_>, counts: &crate::read::FileCounts) -> Result<()> {
+pub(super) fn write_census(tx: &Connection, counts: &crate::read::FileCounts) -> Result<()> {
     let measured_at = Timestamp::from(jiff::Timestamp::now()).unix_ms();
     tx.execute("DELETE FROM file_census", [])?;
     let mut insert = tx.prepare_cached(
@@ -821,10 +862,7 @@ pub(super) fn write_census(tx: &Transaction<'_>, counts: &crate::read::FileCount
 }
 
 /// Stores stage runs, keeping the latest 20 of each stage.
-pub(super) fn write_stage_runs(
-    tx: &Transaction<'_>,
-    runs: &[crate::activity::StageRun],
-) -> Result<()> {
+pub(super) fn write_stage_runs(tx: &Connection, runs: &[crate::activity::StageRun]) -> Result<()> {
     let mut insert = tx.prepare_cached(
         "INSERT INTO stage_run(name, unit, done, seconds, ended_at) VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;

@@ -42,11 +42,19 @@ fn groups_arriving_while_the_index_writer_is_busy_share_one_capture_commit() {
     // The index writer takes the first group in and stops inside its
     // transaction.
     fault::arm("write.catch_up_rows", "", Action::Hold, 0, 1);
-    let mut answers = vec![sender.enqueue_group(group(&w, "first")).unwrap()];
+    let mut answers = vec![
+        sender
+            .enqueue_group(group(&w, "first"), Waits::Nobody)
+            .unwrap(),
+    ];
     assert!(fault::wait_held_within(Duration::from_secs(30)));
     // The index writer has taken in every stored group: the next one is
     // stored at once, and waits for the index writer.
-    answers.push(sender.enqueue_group(group(&w, "second")).unwrap());
+    answers.push(
+        sender
+            .enqueue_group(group(&w, "second"), Waits::Nobody)
+            .unwrap(),
+    );
     let started = Instant::now();
     while !commits(&w).contains_key("second") {
         assert!(started.elapsed() < Duration::from_secs(30));
@@ -54,7 +62,11 @@ fn groups_arriving_while_the_index_writer_is_busy_share_one_capture_commit() {
     }
     // These arrive while "second" waits for the index writer: one commit.
     for input in ["third", "fourth", "fifth"] {
-        answers.push(sender.enqueue_group(group(&w, input)).unwrap());
+        answers.push(
+            sender
+                .enqueue_group(group(&w, input), Waits::Nobody)
+                .unwrap(),
+        );
     }
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(commits(&w).len(), 2, "nothing more is committed meanwhile");
@@ -78,7 +90,9 @@ fn a_group_arriving_while_the_index_writer_is_idle_is_committed_at_once() {
     let w = test_archive();
     let sender = w.writer.sender();
     for input in ["one", "two"] {
-        let answer = sender.enqueue_group(group(&w, input)).unwrap();
+        let answer = sender
+            .enqueue_group(group(&w, input), Waits::Nobody)
+            .unwrap();
         for result in answer.recv().unwrap() {
             result.unwrap();
         }

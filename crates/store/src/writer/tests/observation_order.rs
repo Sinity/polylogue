@@ -1,7 +1,7 @@
 use super::*;
 
 /// Records `b`'s observation as a disappearance.
-fn observe(tx: &Transaction<'_>, b: &Batch, seq: i64) {
+fn observe(tx: &Connection, b: &Batch, seq: i64) {
     let rows = crate::input_rows::InputRows {
         capture_read: None,
         input: b.input.id.clone(),
@@ -21,7 +21,7 @@ fn observe(tx: &Transaction<'_>, b: &Batch, seq: i64) {
 }
 
 /// The next inputs.db commit number, raised in `tx`.
-fn inputs_commit(tx: &Transaction<'_>) -> i64 {
+fn inputs_commit(tx: &rusqlite::Transaction<'_>) -> i64 {
     crate::archive::bump_file_counter(tx, crate::source::ArchiveSchema::Inputs).unwrap() as i64
 }
 

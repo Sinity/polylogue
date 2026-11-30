@@ -133,11 +133,29 @@ struct WorkerStart {
 pub struct WorkerTimeGuard(Option<WorkerStart>);
 static WORKERS_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Records, from now on, the lifetime and CPU time of every thread
+/// `polylogue_model::spawn_named` starts ([`workers`]): each named thread
+/// of the process has a record, with none asking for its own.
 pub fn set_workers_enabled(enabled: bool) {
     WORKERS_ENABLED.store(enabled, Ordering::Relaxed);
+    if enabled {
+        polylogue_model::observe_threads(|| Box::new(worker()));
+    }
 }
 
-pub fn worker() -> WorkerTimeGuard {
+/// The CPU seconds the whole process has used, threads that ended
+/// included: what the threads' records add up against.
+pub fn process_cpu_seconds() -> Option<f64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // The command, the second field, may hold spaces; the rest follow it.
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    let user: f64 = fields.nth(11)?.parse().ok()?;
+    let system: f64 = fields.next()?.parse().ok()?;
+    // Linux reports both in ticks of a hundredth of a second.
+    Some((user + system) / 100.0)
+}
+
+fn worker() -> WorkerTimeGuard {
     WorkerTimeGuard(WORKERS_ENABLED.load(Ordering::Relaxed).then(|| {
         WorkerStart {
             name: std::thread::current()

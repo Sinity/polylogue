@@ -18,7 +18,7 @@ fn message_text_parts(
     mut check: impl FnMut() -> Result<()>,
 ) -> Result<Vec<String>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT g.body, t.start, t.length FROM block b JOIN text t ON t.id = b.text_id
+        "SELECT pl_group_body(g.body,g.at,g.length), t.start, t.length FROM block b JOIN text t ON t.id = b.text_id
            JOIN content_group g ON g.id = t.group_id
           WHERE b.message_pk = ?1 AND b.kind = 'text' ORDER BY b.position",
     )?;
@@ -235,7 +235,7 @@ impl Reader<'_> {
     pub fn prompts(&self, session: &str) -> Result<Vec<Prompt>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare_cached(
-            "SELECT m.id, m.at, g.body, t.start, t.length
+            "SELECT m.id, m.at, pl_group_body(g.body,g.at,g.length), t.start, t.length
                FROM session s
                JOIN message m ON m.session_pk = s.pk
                JOIN block b ON b.message_pk = m.pk AND b.kind = 'text'

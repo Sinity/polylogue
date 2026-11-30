@@ -75,7 +75,7 @@ These words have one meaning everywhere in Polylogue. Every other word is used
 in its ordinary sense and explained where it is used.
 
 - **Archive**: the files that cannot be rebuilt: `archive/inputs.db`, `authored.db`, `queries.db`, `vectors.db` and the segment files ([stores](#stores)).
-- **Index**: `index/index.db` and its search files: everything parsed and derived, rebuilt from the archive ([stores](#stores)).
+- **Index**: `index/index.db`, its content file ([archive](archive.md#content)) and its search files: everything parsed and derived, rebuilt from the archive ([stores](#stores)).
 - **Segment**: an append-only file of compressed frames holding blobs ([archive](archive.md#stored-inputs)).
 - **Blob**: bytes stored once under their hash ([archive](archive.md#stored-inputs)).
 - **Input**: one file as Polylogue tracks it: one location's history, or one imported file ([archive](archive.md#stored-inputs)).
@@ -157,7 +157,7 @@ holds three directories and the lock:
 | Path | Holds | Can be rebuilt from |
 |---|---|---|
 | `archive/` | everything that cannot be recomputed: `archive.json` (the archive's identity, mode and the format of each file), `inputs.db`, `authored.db`, `queries.db`, `vectors.db`, and `segments/` | nothing: it is the source |
-| `index/` | `index.db` and its full-text files `search/<id>/N.db`: everything parsed and derived | the archive |
+| `index/` | `index.db`, its content file `index.db-content`, and full-text files `search/<id>/N.db`: everything parsed and derived | the archive |
 | `scratch/` | work files: prepared encodings before they are stored (`staging/`), an export's scan while it is parsed | nothing needed; emptied at open |
 | `lock` | the daemon's pid, under an exclusive file lock | — |
 
@@ -212,6 +212,8 @@ Writes reach disk in one order:
    capture rows that cite them (extents, revisions, chains and observations)
    commit in one `inputs.db` transaction of the capture writer, before any of
    those stores returns or their parsed rows go to the index writer.
+   If the capture rows are refused, the byte store commits the synced blobs
+   on their own before the refusal returns.
    Authored records commit in `authored.db` transactions, query objects and
    runs in `queries.db` transactions, each on its own writer.
 3. `index.db` commits a parse's rows, read from bytes `inputs.db` already
@@ -249,7 +251,9 @@ writes the kernel had not yet flushed, so the files that hold irreplaceable
 data sync every commit: each archive database commits with SQLite's
 `synchronous=FULL`, its log synced before the commit is acknowledged or
 anything is written after it, and segments sync before their blob rows
-commit. `index.db` is rebuilt from those, so it commits with `NORMAL`. A
+commit. `index.db` is rebuilt from those, so it commits with `NORMAL`, in
+batches, and its log is copied into its file between two batches
+([Index commits](#index-commits)). A
 writer's sync happens after the commit is visible and outside the lock
 readers take to start a read, so a read never waits for a disk sync; a power
 loss during that sync loses only that commit, which nothing was written
@@ -394,6 +398,22 @@ store's module documentation, not of this page.
   which the rows depend on the order of the steps. Recomputing may be
   confined to the part of a session a step can have changed, on the
   condition that the result is that of recomputing all of it.
+- **A message only one parse states is composed before the writer takes
+  it.** The thread that hands a part to the index writer reads the index
+  once for the part: which of its texts are stored, which of its messages
+  another parse states, and what the sessions it adds to hold for its calls
+  and parents. A message no other parse states, in a session shown under its
+  own ID, is composed there from its own parse into its message, block and
+  tool call rows, and the writer inserts them without reading anything for
+  them. The plan names the index commit it was read at; the writer keeps the
+  sessions, messages and inputs its transactions wrote since, takes a plan
+  only when none of what it was made from was written after its read, and
+  otherwise makes it again on its own transaction, by the same function,
+  before the part's rows go in. Planned rows go in with their part, so a
+  plan made for a later part of the same transaction reads them. Every
+  other message is composed from the parses present. The rows are the same
+  either way: with every message composed from its parses, the same inputs
+  give the same index, row for row ([testing](testing.md#properties)).
 - **Composition writes the session rows and nothing else.** What follows
   from them (search membership, the trigram index on tool calls) is kept by
   the index schema as they change ([search](search.md#index-maintenance));
@@ -445,7 +465,7 @@ and no private index file.
 
 A writer's transactions are sized by the bytes and rows they cover, not by
 input boundaries: a growing file is read and committed in steps, and each
-record lies whole inside one transaction. A user's write waits for at most
+record lies whole inside one transaction ([Index commits](#index-commits)). A user's write waits for at most
 the authored commit being written, never for an index transaction. What
 follows in the index from archive commits alone (alternate text and its
 search entries, import membership, the inputs' activity order) is applied by
@@ -465,6 +485,64 @@ process's allowance is the memory the system has available when it starts,
 at most the smallest memory limit in its control group and its ancestors.
 Parse workers follow the physical cores the process may use, capped by the
 smallest CPU quota in that group or its ancestors.
+
+### Index commits
+
+The index writer keeps one transaction of `index.db` open across the work it
+takes: a batch. Each group of parsed rows, each summary write and each
+settled search entry is a unit inside it, undone alone when it fails, so one
+refused input costs only itself. This is the one write path: a single live
+append is a batch of one group, a catch-up is batches of many.
+
+**What a reader sees.** Nothing of the open batch until it commits, then all
+of it at once. A reader never sees part of a group, and never rows without
+the session rows composed from them. Summaries and search entries are
+computed from committed rows, so they follow a batch by one commit.
+
+**When a batch commits.** At once, when somebody waits to read what it
+holds: a live capture, a write a caller waits on, a flush, a read that waits
+for the index to follow the archive or for a session's summary, a stop. As
+soon as the writer has taken everything that was waiting, when a sender
+waits for the commit before sending more (an export hands over a delivery
+after the one before it committed, a database capture its next batch), or
+when a group brought no rows and is answered once the index has followed the
+archive commit that stored it. Otherwise, during catch-up, when the parse
+pool has nothing more in flight, when no group has come for 250 ms, or when
+the batch covers 200,000 rows, 512 MB of input or 20 seconds. A live change
+arriving while a catch-up batch is open is written into it and commits it,
+so it is readable as fast as with no catch-up running.
+
+**What catch-up is told.** A group of catch-up rows is answered once its
+rows are in the open batch, not at the commit: the parse pool goes on to an
+input's next range at once, with the parser state and the chain's names it
+carries in memory from the range before, and reads the index again only
+after a flush, which commits the batch.
+
+**The log.** A page that many groups of a batch write goes to the index's
+write-ahead log once, when the batch commits. After a commit that leaves the
+log at 64 MiB or more, a thread copies the whole log into the index file
+while the writer holds back the work nobody waits for; nothing is written to
+the log during the copy, so each page in it is copied once, and the next
+batch finds the log wholly copied and writes it again from its start. Work
+somebody waits for is written during a copy all the same, and the log then
+starts over after a later batch. Each full-text file's thread does the same
+for its own log.
+
+**The archive files inside a batch.** The writer's connection has
+`inputs.db` and `authored.db` attached, and a transaction that reads an
+attached file keeps the state it first saw for its whole length. So inside
+a batch nothing reads them: what a group needs from `inputs.db` (the commit
+that stored its bytes, its input's activity time, its chain's latest
+revision) is read on a separate connection, and the index follows the
+archive between two batches.
+
+**After a crash or a failed commit.** A crash leaves the index at its last
+committed batch; a batch that fails to commit is rolled back whole, its
+waiting callers are told, the next flush reports it, and nothing it wrote
+is remembered. Either way the
+inputs it covered are still pending by their chains' parse positions, which
+committed with the rows they describe, and catch-up reads them again from
+their stored bytes; what earlier batches committed is not read again.
 
 ### The index's table groups
 

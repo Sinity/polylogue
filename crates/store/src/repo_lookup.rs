@@ -5,7 +5,7 @@
 
 use crate::Result;
 use polylogue_model::RepoLookup;
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 impl crate::Reader<'_> {
     /// Recorded repository identities at these exact worktree roots.
@@ -31,7 +31,7 @@ impl crate::Reader<'_> {
 /// Stores a lookup; when it differs from the stored one, marks every
 /// session at or under its directory due for its repository.
 pub(crate) fn upsert_lookup(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     lookup: &RepoLookup,
     input_pk: i64,
     chain: i64,

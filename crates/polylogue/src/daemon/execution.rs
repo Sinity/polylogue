@@ -69,16 +69,20 @@ pub fn stopped_read<T>(
     }
 }
 
-/// One record for a slow completed finite read, using only daemon labels,
-/// clock measurements and a safe correlation key.
-pub(crate) fn slow_read(
+/// One record for a completed finite read that was slow, or for any one
+/// while the performance log is on, using only daemon labels, clock
+/// measurements and a safe correlation key.
+pub(crate) fn read_record(
     elapsed: Duration,
     operation: &str,
     request_id: &str,
     degraded: bool,
     limit: &ReadLimit,
 ) -> Option<String> {
-    if elapsed < SLOW_READ {
+    // With the performance log on, every finite read is recorded, so a
+    // benchmark reads each call's cost from the daemon itself.
+    let slow = elapsed >= SLOW_READ;
+    if !slow && !polylogue_store::log::performance_enabled() {
         return None;
     }
     let request = uuid::Uuid::parse_str(request_id).map_or_else(
@@ -96,8 +100,9 @@ pub(crate) fn slow_read(
     let outcome = if degraded { "degraded" } else { "answered" };
     let milliseconds = elapsed.as_secs_f64() * 1000.0;
     let steps = limit.sqlite_steps();
+    let slow = if slow { "slow " } else { "" };
     let mut message = format!(
-        "slow read {operation} ({request}) {outcome} in {milliseconds:.1} ms, {steps} SQLite steps"
+        "{slow}read {operation} ({request}) {outcome} in {milliseconds:.1} ms, {steps} SQLite steps"
     );
     if !stages.is_empty() {
         message.push_str(" | ");

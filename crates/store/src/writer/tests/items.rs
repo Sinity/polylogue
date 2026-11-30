@@ -268,12 +268,14 @@ fn identical_lower_priority_messages_leave_items_unchanged() {
          BEGIN UPDATE test_message_updates SET n=n+1; END;",
     )
     .unwrap();
-    w.store_reading(
-        batch("z-extra", Route::Capture, 0, messages, &[]),
-        Some(&SOURCE_RECORD),
-    )
-    .unwrap();
-    let (report, counted) = lines_counted(|| w.writer.flush().unwrap());
+    let (report, counted) = lines_counted(|| {
+        w.store_reading(
+            batch("z-extra", Route::Capture, 0, messages, &[]),
+            Some(&SOURCE_RECORD),
+        )
+        .unwrap();
+        w.writer.flush().unwrap()
+    });
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     let claims: i64 = conn
         .query_row("SELECT count(*) FROM message_parse", [], |r| r.get(0))
@@ -310,8 +312,10 @@ fn a_new_citation_chain_does_not_reread_unchanged_message_items() {
     let before = stored(&w, "s").entries;
     let mut rewrite = batch("main", Route::Live, 0, messages, &[]);
     rewrite.change = Change::Rewritten;
-    w.store_reading(rewrite, Some(&[b'x'; 100])).unwrap();
-    let (report, counted) = lines_counted(|| w.writer.flush().unwrap());
+    let (report, counted) = lines_counted(|| {
+        w.store_reading(rewrite, Some(&[b'x'; 100])).unwrap();
+        w.writer.flush().unwrap()
+    });
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
     assert_eq!(
@@ -850,8 +854,10 @@ fn long_session_append_visits_only_suffix() {
         .output
         .events
         .push(hook_event(5_005, (115, 116)));
-    w.store_reading(append, Some(&SOURCE_RECORD)).unwrap();
-    let (report, counted) = lines_counted(|| w.writer.flush().unwrap());
+    let (report, counted) = lines_counted(|| {
+        w.store_reading(append, Some(&SOURCE_RECORD)).unwrap();
+        w.writer.flush().unwrap()
+    });
     assert!(report.errors.is_empty(), "{report:?}");
     // The last earlier message and its hook line, then the two new units;
     // only the new message is read from its blocks.
@@ -951,8 +957,10 @@ fn settling_an_old_call_rewrites_none_of_its_session_lines() {
         });
         let mut edit = batch("i1", Route::Live, 200, vec![row(0, call)], &["s"]);
         edit.parse[0].output.background.push(settled);
-        w.store_reading(edit, Some(&SOURCE_RECORD)).unwrap();
-        let (report, counted) = lines_counted(|| w.writer.flush().unwrap());
+        let (report, counted) = lines_counted(|| {
+            w.store_reading(edit, Some(&SOURCE_RECORD)).unwrap();
+            w.writer.flush().unwrap()
+        });
         assert!(report.errors.is_empty(), "{report:?}");
         assert_eq!(counted[1..3], [history + 2, 1], "{counted:?}");
         assert!(stored(&w, "s").rewrite_version > after.rewrite_version);
@@ -979,8 +987,10 @@ fn a_late_hook_line_is_placed_by_its_time_from_the_suffix() {
     // A hook line from another input, timed between the 15th and 16th messages.
     let mut late = batch("i2", Route::Live, 0, Vec::new(), &["s"]);
     late.parse[0].output.events.push(hook_event(1_155, (1, 2)));
-    w.store_reading(late, Some(&SOURCE_RECORD)).unwrap();
-    let (report, counted) = lines_counted(|| w.writer.flush().unwrap());
+    let (report, counted) = lines_counted(|| {
+        w.store_reading(late, Some(&SOURCE_RECORD)).unwrap();
+        w.writer.flush().unwrap()
+    });
     assert!(report.errors.is_empty(), "{report:?}");
     assert!(counted[1] < 10, "{counted:?}");
     assert_matches_rows(&w, "s");
@@ -1139,4 +1149,136 @@ fn an_append_reads_no_event_rows_of_stored_history() {
         "event rows read, message bodies read and lines written by one append, \
          with 8 and with 256 events of stored history"
     );
+}
+
+/// An event without a time of its own is placed by the order time of the
+/// message it follows, whichever of the two arrives first: it never sorts
+/// before the session's timed rows (docs/sessions.md, order).
+#[test]
+fn an_untimed_event_is_placed_with_the_message_it_follows_in_either_arrival_order() {
+    let orders = |event_first: bool| -> (Vec<u8>, Vec<u8>) {
+        let w = test_archive();
+        let mut followed = message("m1", Role::Assistant, "work");
+        followed.at = Timestamp::from_unix_ms(7_000);
+        let messages = batch("i1", Route::Live, 0, vec![row(10, followed)], &["s"]);
+        let mut side = batch("i2", Route::Live, 0, Vec::new(), &["s"]);
+        side.parse[0].output.events.push(polylogue_model::Event {
+            session: Some(sid("s")),
+            kind: "progress".into(),
+            at: None,
+            at_quality: polylogue_model::TimeQuality::Unknown,
+            at_precision: None,
+            at_until: None,
+            after: Some(MessageId::parse("claude-code:m1").unwrap()),
+            range: Some((20, 21)),
+            data: serde_json::json!({}),
+        });
+        let arrivals = if event_first {
+            [side, messages]
+        } else {
+            [messages, side]
+        };
+        for (n, arrival) in arrivals.into_iter().enumerate() {
+            let bytes = [b'a' + n as u8; 100];
+            w.store_reading(arrival, Some(&bytes)).unwrap();
+            let report = w.writer.flush().unwrap();
+            assert!(report.errors.is_empty(), "{report:?}");
+        }
+        let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
+        let order = |sql: &str| -> Vec<u8> { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+        (
+            order("SELECT session_order FROM message WHERE id = 'claude-code:m1'"),
+            order("SELECT session_order FROM event WHERE kind = 'progress'"),
+        )
+    };
+    let (message_order, event_order) = orders(false);
+    assert_eq!(
+        crate::encoding::order_time_of(&event_order),
+        Some(7_000),
+        "the event takes its message's order time"
+    );
+    assert_eq!(crate::encoding::order_time_of(&message_order), Some(7_000));
+    assert_eq!(
+        orders(true),
+        (message_order, event_order),
+        "the event arriving before its message is placed the same"
+    );
+}
+
+/// Appending to a long session folds each row once, whatever the session's
+/// length: a fold resumes from the end state of the one before it, however
+/// large that state (the span fold keeps a time per tool command, so it
+/// grows with the session past what is stored). Each batch here ends with
+/// a call the next batch's first message answers, and with an event that
+/// has no time of its own: the result reaches back only to its call, and
+/// the event joins the session at its end.
+#[test]
+fn appending_to_a_long_session_folds_each_row_once() {
+    const BATCHES: u64 = 40;
+    const PER_BATCH: u64 = 500;
+    let w = test_archive();
+    let before = crate::summary::rows_summarized();
+    for b in 0..BATCHES {
+        let rows = (0..PER_BATCH)
+            .map(|i| {
+                let n = b * PER_BATCH + i;
+                let mut m = message(&format!("m{n}"), Role::Assistant, "work");
+                m.at = Timestamp::from_unix_ms(1_000 + n as i64 * 10);
+                if n > 0 {
+                    m.blocks.push(Block::ToolResult {
+                        reported_duration_ms: None,
+                        call_id: Some(format!("call-{}", n - 1)),
+                        outcome: ToolOutcome::Ok,
+                        output: Some(format!("step-{} done", n - 1)),
+                        data: None,
+                        attachments: vec![],
+                    });
+                }
+                m.blocks.push(Block::ToolCall {
+                    call_id: Some(format!("call-{n}")),
+                    tool: Some("exec_command".into()),
+                    action: polylogue_model::ToolAction::Shell,
+                    input: Json::Null,
+                    written_text: None,
+                    command: Some(format!("run step-{n}")),
+                    path: None,
+                    run_by_script: false,
+                });
+                row(b * 100 + i / 5, m)
+            })
+            .collect();
+        let mut part = batch("i1", Route::Live, b * 100, rows, &["s"]);
+        let last = b * PER_BATCH + PER_BATCH - 1;
+        part.parse[0].output.events.push(polylogue_model::Event {
+            session: Some(sid("s")),
+            kind: "progress".into(),
+            at: None,
+            at_quality: polylogue_model::TimeQuality::Unknown,
+            at_precision: None,
+            at_until: None,
+            after: Some(MessageId::parse(&format!("claude-code:m{last}")).unwrap()),
+            range: Some((b * 100 + 99, b * 100 + 100)),
+            data: serde_json::json!({}),
+        });
+        w.store_reading(part, Some(&SOURCE_RECORD)).unwrap();
+        let report = w.writer.flush().unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+    }
+    let rows = BATCHES * (PER_BATCH + 1);
+    let read = crate::summary::rows_summarized() - before;
+    // Besides its own rows, a batch reads again the message whose call its
+    // first message answers and the event after it.
+    assert!(
+        read <= rows + 2 * BATCHES,
+        "{read} session rows folded for {rows} rows appended in {BATCHES} batches"
+    );
+    let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let unanswered: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM tool_call WHERE result_message_id IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(unanswered, 1, "every call but the last has its result");
 }

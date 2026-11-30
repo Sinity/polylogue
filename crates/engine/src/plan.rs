@@ -116,6 +116,9 @@ pub(crate) struct Plan {
     /// confirmed, or a parse that failed after its bytes were stored.
     pub(crate) storing_only: bool,
     pub(crate) parser_state: Option<Json>,
+    /// The names of the ranges read so far in this pass, with the parser
+    /// state they belong to.
+    pub(crate) names: Option<crate::chain_names::CarriedNames>,
     /// The chain the parse continues, kept across jobs.
     pub(crate) parser_chain: Option<i64>,
     pub(crate) span: u64,
@@ -192,6 +195,7 @@ impl Plan {
             storing_started: false,
             storing_only: false,
             parser_state: None,
+            names: None,
             parser_chain,
             chunk,
             priority: Priority::Bulk,
@@ -271,6 +275,7 @@ impl Plan {
             finished: self.input_finished && end == self.size,
             length,
             parser_state: self.parser_state.take(),
+            names: self.names.take(),
             parser_chain: self.parser_chain,
             store_only: self.storing_only,
             priority: self.priority,
@@ -298,6 +303,7 @@ impl Plan {
             self.parse_pos = 0;
             self.read_to = 0;
             self.parser_state = None;
+            self.names = None;
             self.replace = true;
             return;
         }
@@ -321,6 +327,7 @@ impl Plan {
             return;
         }
         self.parser_state = d.parser_state;
+        self.names = d.names;
         if parsed {
             self.read_to = d.end;
         }

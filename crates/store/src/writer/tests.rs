@@ -24,9 +24,9 @@ impl WriterSender {
 
 mod annotations;
 mod append_cost;
+mod batches;
 mod build_upkeep;
 mod capture_commits;
-mod composed;
 mod empty_source;
 mod extent_checkpoint;
 #[cfg(all(feature = "faults", target_os = "linux"))]
@@ -34,6 +34,7 @@ mod input_events;
 mod items;
 mod parent_order;
 mod parity;
+mod planned;
 mod recompute;
 mod relationships;
 mod routes;
@@ -52,7 +53,7 @@ mod usage_range;
 mod written_text;
 
 fn write_test_rows(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     batch: &Batch,
     step: &ParsePart,
     chain: i64,
@@ -71,18 +72,19 @@ fn write_test_rows(
         rows::AppendWrite {
             chain,
             source_commit: &fixture_commit(),
+            inputs: tx,
             replacement: false,
             changes: &changes,
         },
         &mut touched,
     )?;
-    let written = rows::finish(tx, touched, &changes, counter)?;
+    let (written, _) = rows::finish(tx, touched, &changes, counter)?;
     Ok(written)
 }
 
 /// Attachment references in a test step name only bytes the index's
 /// attached register holds, as the sending thread settles them.
-fn normalize_attachments_with(tx: &Transaction<'_>, batch: &mut Batch) -> Result<()> {
+fn normalize_attachments_with(tx: &Connection, batch: &mut Batch) -> Result<()> {
     let pending: HashMap<_, _> = batch
         .new_blob
         .iter()
@@ -484,7 +486,7 @@ fn a_tool_result_pairs_with_its_call_in_either_order() {
         );
         let hits = r
             .query(
-                "SELECT COUNT(*) AS n FROM tool_call_trigram WHERE tool_call_trigram MATCH 'cargo'",
+                "SELECT COUNT(*) AS n FROM tool_call_trigram WHERE tool_call_trigram MATCH '\"car\" AND \"arg\" AND \"rgo\"'",
                 &[],
             )
             .unwrap();

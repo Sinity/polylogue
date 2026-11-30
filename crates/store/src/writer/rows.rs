@@ -17,6 +17,10 @@ pub(crate) struct AppendWrite<'a> {
     pub chain: i64,
     /// The record commit that holds the step's bytes.
     pub source_commit: &'a crate::wire_shapes::ParseCommit,
+    /// inputs.db, on a connection outside the index transaction: inside
+    /// the writer's open batch nothing reads the attached archive files,
+    /// whose state the transaction would then keep for its whole length.
+    pub inputs: &'a Connection,
     /// The first step of a complete replacement replaces the chain's wire
     /// shapes rather than adding to them.
     pub replacement: bool,
@@ -26,7 +30,7 @@ pub(crate) struct AppendWrite<'a> {
 /// Writes a parse step's rows into its chain's parse, recording what they
 /// state in `touched`; returns the chain's state after the step.
 pub(crate) fn write_append(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     b: &Batch,
     p: &ParsePart,
     w: AppendWrite<'_>,
@@ -76,6 +80,8 @@ pub(crate) fn write_append(
             changes: w.changes,
             holds_changed: matches!(previous, ChainState::Parsed { .. })
                 != matches!(next, ChainState::Parsed { .. }),
+            chains_change: matches!(previous, ChainState::Unparsed)
+                != matches!(next, ChainState::Unparsed),
         },
         b,
         p,
@@ -101,7 +107,8 @@ pub(crate) fn write_append(
         },
         p,
     )?;
-    crate::parse_state::write(tx, input_pk, chain, &next)?;
+    let latest_revision = crate::parse_state::latest_revision(w.inputs, &b.input.id, chain)?;
+    crate::parse_state::write(tx, input_pk, chain, &next, latest_revision)?;
     // An export's activity time is the newest message time it states
     // (layout/ENGINE-LOOP.md, decision 1), its file's time until then.
     if p.delivery.is_some()
@@ -168,11 +175,29 @@ pub(crate) fn write_append(
 /// they state and marks the sessions it touched pending their summaries.
 /// Returns the messages written.
 pub(crate) fn finish(
-    tx: &Transaction<'_>,
-    touched: ChangedNames,
+    tx: &Connection,
+    mut touched: ChangedNames,
     changes: &ChangeSummary,
     counter: i64,
-) -> Result<u64> {
+) -> Result<(u64, super::plan::TxWrites)> {
+    // The names the transaction wrote under beyond those its parts state
+    // (a deleted parse's sessions and messages, another chain's messages,
+    // sessions composed whole): a plan read before this commit was made
+    // without them. An event writes nothing a plan reads of its session;
+    // its own ID is what another statement of it meets.
+    let mut wrote = std::mem::take(&mut touched.planning).tx;
+    wrote.sessions.extend(touched.whole.iter().cloned());
+    for (session, message) in &touched.messages {
+        wrote.sessions.insert(session.clone());
+        wrote.messages.insert(message.clone());
+    }
+    for (_, event) in &touched.events {
+        wrote.messages.insert(super::plan::event_name(event));
+    }
+    wrote
+        .sessions
+        .extend(touched.calls.iter().map(|(session, _)| session.clone()));
+    wrote.texts_removed = !touched.released_texts.is_empty();
     let written = super::session_rows::compose(
         &super::session_rows::Context {
             tx,
@@ -183,13 +208,13 @@ pub(crate) fn finish(
     )?;
     finish_summaries(tx, changes, counter)?;
     crate::meta_set(tx, "parsing_position", counter)?;
-    Ok(written)
+    Ok((written, wrote))
 }
 
 /// Marks the sessions a transaction's session rows changed due for their
 /// summaries. Nothing of a summary is computed here.
 pub(crate) fn finish_summaries(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     changes: &ChangeSummary,
     counter: i64,
 ) -> Result<()> {

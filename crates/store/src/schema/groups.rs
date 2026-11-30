@@ -116,6 +116,8 @@ pub const RECOMPUTE_QUEUE: &str = "recompute_queue";
 /// full-text files, writes `group_versions`, and attaches the full-text
 /// files. Runs in one transaction (its own when `conn` has none open).
 pub fn create_index(conn: &Connection) -> Result<()> {
+    // Content groups are read through this function.
+    crate::content::register_group_body(conn)?;
     if conn.is_autocommit() {
         let tx =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;

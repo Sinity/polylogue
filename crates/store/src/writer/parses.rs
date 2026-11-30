@@ -35,6 +35,72 @@ pub(crate) struct ChangedNames {
     /// names any more leave before the commit, once the session rows name the
     /// parses present.
     pub released_groups: BTreeSet<i64>,
+    /// Messages inserted as their parts' plans composed them
+    /// ([`super::session_rows::FreshPart`]); they are not among `messages`.
+    pub planned: u64,
+    pub planning: Planning,
+}
+
+/// What a transaction takes plans with ([`super::plan`]).
+#[derive(Debug, Default)]
+pub(crate) struct Planning {
+    /// The names written since the plans in flight were read. `None`
+    /// writes every row by composing from the parses present (a recompute,
+    /// which states nothing new).
+    pub recent: Option<std::sync::Arc<super::plan::RecentWrites>>,
+    /// The names this transaction has written so far.
+    pub tx: super::plan::TxWrites,
+    /// The transaction's commit number.
+    pub counter: i64,
+}
+
+impl Planning {
+    /// The plan `step`'s rows are written from: the one its worker made
+    /// when nothing it read was written since, else one made here, on the
+    /// writer's transaction, before the step's rows go in.
+    fn plan_for(
+        &mut self,
+        tx: &Connection,
+        chain: &Chain<'_>,
+        batch: &Batch,
+        step: &ParsePart,
+    ) -> Result<Option<std::sync::Arc<super::PartPlan>>> {
+        let names = super::plan::PartNames::of(step);
+        let written_to = (chain.input, chain.chain);
+        let plan = match &self.recent {
+            // A test arms this point to compose every message from the
+            // parses present, as a message several inputs state is.
+            Some(_) if crate::fault::check("write.unplanned", chain.input).is_err() => None,
+            Some(recent) => match &step.planned {
+                Some(plan)
+                    if plan.chain.is_none_or(|planned| planned == chain.chain)
+                        && recent.current(plan, &names, &self.tx, written_to) =>
+                {
+                    super::record::plan(true);
+                    Some(std::sync::Arc::clone(plan))
+                }
+                _ => {
+                    let made = super::plan::plan(
+                        tx,
+                        &super::plan::PlanRead::of(tx)?,
+                        &batch.input,
+                        Some(chain.chain),
+                        step,
+                    )?;
+                    if made.is_some() {
+                        super::record::plan(false);
+                    }
+                    made.map(std::sync::Arc::new)
+                }
+            },
+            None => None,
+        };
+        self.tx.record(names.written(step));
+        if chain.chains_change {
+            self.tx.chain_changed(chain.input, chain.chain);
+        }
+        Ok(plan)
+    }
 }
 
 /// The chain a step's rows belong to and what they are written with.
@@ -51,6 +117,10 @@ pub(crate) struct Chain<'a> {
     /// The chain gains or loses its parse with this step, which decides
     /// which content-named messages of the input's older chains are held.
     pub holds_changed: bool,
+    /// The chain gains or loses its parse state with this step: the
+    /// input's set of parsed chains, which a plan of any of its parts
+    /// read, changes.
+    pub chains_change: bool,
 }
 
 /// The coordinates of a link as its chain states them: its natural key.
@@ -413,7 +483,7 @@ struct StoredMessageParse {
 
 /// Writes the rows one parse step states into its chain's parse.
 pub(crate) fn write(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     chain: &Chain<'_>,
     batch: &Batch,
     step: &ParsePart,
@@ -421,10 +491,19 @@ pub(crate) fn write(
 ) -> Result<()> {
     let key = params![chain.input_pk, chain.chain];
     let mut groups = crate::content::StoredGroupRows::new(&step.prepared.content);
+    let plan = touched.planning.plan_for(tx, chain, batch, step)?;
     write_sessions(tx, chain, step, touched)?;
-    write_messages(tx, chain, step, &mut groups, touched)?;
+    let placed = write_messages(tx, chain, step, &mut groups, plan.clone(), touched)?;
     write_documents(tx, chain, step, touched)?;
-    write_events(tx, chain, step, &mut groups, touched)?;
+    write_events(
+        tx,
+        chain,
+        step,
+        &mut groups,
+        plan.as_deref(),
+        &placed,
+        touched,
+    )?;
     for alias in &step.output.aliases {
         tx.prepare_cached(
             "INSERT INTO message_alias(input_pk,chain,name,target,source_start,source_length) VALUES (?1,?2,?3,?4,?5,?6-?5)
@@ -661,7 +740,12 @@ const ROWS_PER_INSERT: usize = 100;
 
 /// Inserts `rows` with `head` (`INSERT INTO t(c1,...)`), a statement per
 /// [`ROWS_PER_INSERT`] rows of `width` values each.
-fn insert_rows(tx: &Connection, head: &str, width: usize, rows: &[Vec<Value>]) -> Result<()> {
+pub(super) fn insert_rows(
+    tx: &Connection,
+    head: &str,
+    width: usize,
+    rows: &[Vec<Value>],
+) -> Result<()> {
     for chunk in rows.chunks(ROWS_PER_INSERT) {
         let row = format!("({})", vec!["?"; width].join(","));
         let sql = format!(
@@ -678,6 +762,9 @@ fn insert_rows(tx: &Connection, head: &str, width: usize, rows: &[Vec<Value>]) -
 /// the one parse kept of each message ID, and for each session the order
 /// time its first new parse continues from.
 struct NewMessages {
+    /// The place of each of the step's messages in its chain
+    /// ([`message_places`]).
+    places: Vec<(i64, i64)>,
     /// Indexes into the step's messages, in step order.
     kept: Vec<usize>,
     running: BTreeMap<String, Option<i64>>,
@@ -697,7 +784,7 @@ fn new_messages(
     tx: &Connection,
     chain: &Chain<'_>,
     step: &ParsePart,
-    places: &[(i64, i64)],
+    places: Vec<(i64, i64)>,
 ) -> Result<Option<NewMessages>> {
     let mut by_id = BTreeMap::<String, Vec<usize>>::new();
     for (i, row) in step.output.messages.iter().enumerate() {
@@ -765,7 +852,11 @@ fn new_messages(
         }
         running.insert(session, before.and_then(|(time, _)| time));
     }
-    Ok(Some(NewMessages { kept, running }))
+    Ok(Some(NewMessages {
+        places,
+        kept,
+        running,
+    }))
 }
 
 /// The place of each message of a step in its chain: its position, then
@@ -800,12 +891,38 @@ fn write_new_messages(
     tx: &Connection,
     chain: &Chain<'_>,
     step: &ParsePart,
-    places: &[(i64, i64)],
     new: NewMessages,
     groups: &mut crate::content::StoredGroupRows<'_>,
+    plan: Option<std::sync::Arc<super::PartPlan>>,
     touched: &mut ChangedNames,
-) -> Result<()> {
-    let NewMessages { kept, mut running } = new;
+) -> Result<PlacedOrders> {
+    let NewMessages {
+        places,
+        kept,
+        mut running,
+    } = new;
+    // With a plan, every text of the step is resolved at once, and the
+    // messages the plan composed are set aside with where their parse rows
+    // lie instead of being named for composition.
+    let resolved = match &plan {
+        Some(plan) => Some(planned_texts(tx, step, &kept, plan)?),
+        None => None,
+    };
+    let fresh_at: HashMap<usize, usize> = plan
+        .iter()
+        .flat_map(|plan| plan.fresh.iter().enumerate())
+        .map(|(n, message)| (message.index, n))
+        .collect();
+    // A message this transaction has already named for composition (a
+    // parse of it was deleted or replaced before this step) still shows its
+    // earlier row: composition writes it from the parses present.
+    let named: std::collections::HashSet<String> = if plan.is_some() {
+        touched.messages.iter().map(|(_, id)| id.clone()).collect()
+    } else {
+        Default::default()
+    };
+    let mut placed = Vec::new();
+    let mut orders = PlacedOrders::new();
     let mut message_order_times = vec![None; places.len()];
     let mut by_session = BTreeMap::<String, Vec<usize>>::new();
     for &i in &kept {
@@ -831,7 +948,10 @@ fn write_new_messages(
         let content = groups.place(tx, prepared.content)?;
         for (n, hash) in prepared.texts.iter().enumerate() {
             let Some(hash) = hash else { continue };
-            let text = crate::text_rows::resolve(tx, hash, step.prepared.texts.get(hash))?;
+            let text = match &resolved {
+                Some(resolved) => resolved[hash],
+                None => crate::text_rows::resolve(tx, hash, step.prepared.texts.get(hash))?,
+            };
             texts.push(vec![
                 Value::Integer(chain.input_pk),
                 Value::Integer(chain.chain),
@@ -876,7 +996,21 @@ fn write_new_messages(
             Value::Integer(content.length),
         ]);
         write_injection_fields(tx, chain, step, i, &id, false)?;
-        touched.messages.insert((session, id));
+        match fresh_at.get(&i) {
+            Some(&fresh) if !named.contains(&id) && !touched.whole.contains(&session) => {
+                orders.insert(id.clone(), message_order_times[i]);
+                placed.push(super::session_rows::Placed {
+                    fresh,
+                    content,
+                    order_time: message_order_times[i],
+                    position: places[i].0,
+                    record_position: places[i].1,
+                });
+            }
+            _ => {
+                touched.messages.insert((session, id));
+            }
+        }
     }
     insert_rows(
         tx,
@@ -891,7 +1025,109 @@ fn write_new_messages(
         "INSERT INTO parse_text(input_pk,chain,document,item,position,text_id)",
         6,
         &texts,
-    )
+    )?;
+    if let (Some(plan), Some(texts)) = (plan, resolved)
+        && !placed.is_empty()
+    {
+        super::session_rows::insert_fresh(
+            tx,
+            chain.changes,
+            super::session_rows::FreshPart {
+                plan,
+                input: chain.input.to_owned(),
+                input_pk: chain.input_pk,
+                chain: chain.chain,
+                texts,
+                placed,
+            },
+            touched,
+        )?;
+    }
+    Ok(orders)
+}
+
+/// The order time of each message a step inserted as planned, by ID: what
+/// an event of the step that follows one of them without a time of its
+/// own is placed by.
+type PlacedOrders = HashMap<String, Option<i64>>;
+
+/// The key of every text the kept messages of `step` hold, by hash: those
+/// the plan found stored, those stored since its read, and the rest
+/// inserted here with keys counted from the last one given out.
+fn planned_texts(
+    tx: &Connection,
+    step: &ParsePart,
+    kept: &[usize],
+    plan: &super::PartPlan,
+) -> Result<HashMap<[u8; 32], i64>> {
+    let mut resolved = HashMap::new();
+    let mut unknown = Vec::new();
+    for &i in kept {
+        for hash in step.prepared.messages[i].texts.iter().flatten() {
+            if resolved.contains_key(hash) {
+                continue;
+            }
+            match plan.texts.get(hash) {
+                Some(id) => {
+                    resolved.insert(*hash, *id);
+                }
+                None => {
+                    // Marked until its key is known.
+                    resolved.insert(*hash, 0);
+                    unknown.push(*hash);
+                }
+            }
+        }
+    }
+    if unknown.is_empty() {
+        return Ok(resolved);
+    }
+    let stored = crate::row_keys::find(tx, crate::row_keys::Keyed::Text, &unknown)?;
+    // A text's key is never given out twice (docs/archive.md, text): the
+    // next one follows the highest ever given.
+    let mut next: i64 = tx.scalar(
+        "SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name='text'), 0),
+                    coalesce((SELECT max(id) FROM text), 0))",
+        [],
+    )?;
+    let mut groups = HashMap::<[u8; 32], i64>::new();
+    let mut rows = Vec::new();
+    for hash in unknown {
+        if let Some(id) = stored.get(&hash) {
+            resolved.insert(hash, *id);
+            continue;
+        }
+        let prepared = step
+            .prepared
+            .texts
+            .get(&hash)
+            .ok_or_else(|| StoreError::Invalid("a new text has no prepared bytes".into()))?;
+        let group = match groups.get(&prepared.group.hash) {
+            Some(group) => *group,
+            None => {
+                let group = crate::content::store(tx, prepared.group)?;
+                groups.insert(prepared.group.hash, group);
+                group
+            }
+        };
+        next += 1;
+        let (start, length) = prepared.text.place()?;
+        rows.push(vec![
+            Value::Integer(next),
+            Value::Blob(hash.to_vec()),
+            Value::Integer(group),
+            Value::Integer(start),
+            Value::Integer(length),
+        ]);
+        resolved.insert(hash, next);
+    }
+    insert_rows(
+        tx,
+        "INSERT INTO text(id, hash, group_id, start, length)",
+        5,
+        &rows,
+    )?;
+    Ok(resolved)
 }
 
 fn write_messages(
@@ -899,12 +1135,12 @@ fn write_messages(
     chain: &Chain<'_>,
     step: &ParsePart,
     groups: &mut crate::content::StoredGroupRows<'_>,
+    plan: Option<std::sync::Arc<super::PartPlan>>,
     touched: &mut ChangedNames,
-) -> Result<()> {
-    let places = message_places(step)?;
-    if let Some(new) = new_messages(tx, chain, step, &places)? {
+) -> Result<PlacedOrders> {
+    if let Some(new) = new_messages(tx, chain, step, message_places(step)?)? {
         crate::writer::message_step(true);
-        return write_new_messages(tx, chain, step, &places, new, groups, touched);
+        return write_new_messages(tx, chain, step, new, groups, plan, touched);
     }
     crate::writer::message_step(false);
     // Messages one record holds share its offset; their order in the record
@@ -1077,7 +1313,7 @@ fn write_messages(
             touched,
         )?;
     }
-    Ok(())
+    Ok(PlacedOrders::new())
 }
 
 /// Gives the chain's parses in `session` from `first` on their order
@@ -1256,6 +1492,8 @@ fn write_events(
     chain: &Chain<'_>,
     step: &ParsePart,
     groups: &mut crate::content::StoredGroupRows<'_>,
+    plan: Option<&super::PartPlan>,
+    placed: &PlacedOrders,
     touched: &mut ChangedNames,
 ) -> Result<()> {
     if step.output.events.is_empty() {
@@ -1263,6 +1501,20 @@ fn write_events(
     }
     let ids = step.event_identities(chain.input, chain.chain)?;
     let mut reader = crate::content::Reader::default();
+    // The events the plan found only this step to state go in together,
+    // with their shown rows; an event this transaction has already named
+    // for composition still shows its earlier row and is composed.
+    let fresh: HashMap<usize, &str> = plan
+        .iter()
+        .flat_map(|plan| &plan.fresh_events)
+        .map(|(index, id)| (*index, id.as_str()))
+        .collect();
+    let named: std::collections::HashSet<String> = if fresh.is_empty() {
+        Default::default()
+    } else {
+        touched.events.iter().map(|(_, id)| id.clone()).collect()
+    };
+    let mut planned = Vec::new();
     for (i, (event, prepared)) in step
         .output
         .events
@@ -1288,6 +1540,51 @@ fn write_events(
             length: prepared.fields_length as i64,
             ..content
         };
+        if fresh.get(&i) == Some(&id.as_str())
+            && !named.contains(id)
+            && let (Some(position), Some(session)) = (seq, &event.session)
+            && !touched.whole.contains(&session.to_string())
+            // An event without a time of its own is placed by the message
+            // it follows: one inserted with this step, or one stored when
+            // the plan was read. Following a message composition has yet
+            // to write, it is composed after it.
+            && let Some(order_time) = match (event.at, &event.after) {
+                (Some(at), _) => Some(Some(at.unix_ms())),
+                (None, None) => Some(None),
+                (None, Some(after)) => {
+                    let after = after.to_string();
+                    placed.get(&after).copied().or_else(|| {
+                        plan.and_then(|plan| plan.followed.get(&after))
+                            .map(|order| crate::encoding::order_time_of(order))
+                    })
+                }
+            }
+        {
+            let range = event.range.unwrap_or((step.start, step.parsed_upto));
+            let time = crate::encoding::TimeColumns::of(event.at, event.time_accuracy());
+            planned.push(super::session_rows::FreshEvent {
+                id: id.clone(),
+                session: session.to_string(),
+                position,
+                after: event.after.as_ref().map(ToString::to_string),
+                kind: event.kind.clone(),
+                at: time.at,
+                until: time.until,
+                precision: time.precision_name().map(str::to_owned),
+                stated_at: event.at.map(Timestamp::unix_ms),
+                start: range.0 as i64,
+                length: range.1 as i64 - range.0 as i64,
+                hash: prepared.hash,
+                content: crate::content::ContentPiece {
+                    group: content.group,
+                    start: content.start,
+                    length: prepared.fields_length as i64,
+                    data_length: Some(prepared.data_length() as i64),
+                },
+                order_time,
+            });
+            continue;
+        }
         let mut original = imported
             .map(|identity| identity.sources.clone())
             .unwrap_or_default();
@@ -1363,7 +1660,7 @@ fn write_events(
         ])?;
         touched.events.insert((session, id.clone()));
     }
-    Ok(())
+    super::session_rows::insert_fresh_events(tx, chain, planned, touched)
 }
 
 fn write_links(
@@ -1544,7 +1841,7 @@ fn restore_texts(
     blocks: &mut [Block],
 ) -> Result<()> {
     let mut statement = conn.prepare_cached(
-        "SELECT r.position,g.body,t.start,t.length FROM parse_text r JOIN text t ON t.id=r.text_id
+        "SELECT r.position,pl_group_body(g.body,g.at,g.length),t.start,t.length FROM parse_text r JOIN text t ON t.id=r.text_id
          JOIN content_group g ON g.id=t.group_id
          WHERE r.input_pk=?1 AND r.chain=?2 AND r.document=?3 AND r.item=?4 ORDER BY r.position",
     )?;
@@ -1758,10 +2055,20 @@ pub(crate) fn event_parses(conn: &Connection, event_pk: i64) -> Result<Vec<Event
             "SELECT i.id,i.origin,r.chain,r.source_start,r.source_start+r.source_length,r.imported_sources,r.hash,
                  r.event_id,r.content_group,r.content_start,r.content_length,r.data_length
              FROM event_parse r JOIN input_key i ON i.pk=r.input_pk
-             WHERE (?1 IS NOT NULL AND r.event_id=?1) OR (?2 IS NOT NULL AND r.session_id=?2)",
+             WHERE (?1 IS NOT NULL AND r.rowid IN (SELECT value FROM json_each(?1)))
+                OR (?2 IS NOT NULL AND r.session_id=?2)",
         )?;
+        // The parses naming the ID are found by it; a copy's by its session.
+        let named = match &event_id {
+            Some(id) => Some(crate::row_keys::read_rows(
+                conn,
+                crate::row_keys::Keyed::EventParse,
+                id,
+            )?),
+            None => None,
+        };
         let rows = statement
-            .query_map(params![event_id, copy], |r| {
+            .query_map(params![named, copy], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,

@@ -159,6 +159,7 @@ fn command_only_links_do_not_read_tool_result_bodies() {
     ));
     w.write("s", messages);
     let mut index = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+    crate::content::register_group_body(&index).unwrap();
     let session_pk: i64 = index
         .query_row("SELECT pk FROM session WHERE id='claude-code:s'", [], |r| {
             r.get(0)
@@ -203,6 +204,7 @@ fn compound_commands_keep_text_and_result_source() {
             ),
         );
         let mut index = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+        crate::content::register_group_body(&index).unwrap();
         if output_in_body {
             let body = serde_json::to_vec(
                 &json!({"type":"tool_result", "outcome":{"kind":"ok"}, "output":output}),
@@ -247,6 +249,7 @@ fn stored_and_derived(w: &WriterArchive) -> (Vec<serde_json::Value>, Vec<serde_j
         rows
     };
     let mut conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+    crate::content::register_group_body(&conn).unwrap();
     let stored = links(&conn);
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -380,6 +383,7 @@ fn links_derived_by_the_earlier_rules_are_derived_again() {
     );
     // An index the earlier rules derived: the raw URL token, at their version.
     let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+    crate::content::register_group_body(&conn).unwrap();
     let version: String = conn
         .query_row(
             "SELECT version FROM summary_state WHERE name='links'",
@@ -415,8 +419,11 @@ fn links_derived_by_the_earlier_rules_are_derived_again() {
 
 /// The session's links folded from its first row, written in `tx`.
 fn from_start(tx: &rusqlite::Transaction<'_>, pk: i64) {
-    let folded = crate::summary::ordered::OrderedSummaryDriver { conn: tx }
-        .session(pk, &crate::summary::Key::start())
-        .unwrap();
+    let folded = crate::summary::ordered::OrderedSummaryDriver {
+        conn: tx,
+        end_states: None,
+    }
+    .session(pk, &crate::summary::Key::start())
+    .unwrap();
     super::apply(tx, pk, &folded.after, folded.output.links.as_ref().unwrap()).unwrap();
 }

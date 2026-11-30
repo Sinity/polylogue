@@ -85,15 +85,6 @@ pub(crate) fn pack_text(text: &str) -> std::io::Result<Vec<u8>> {
     pack_bytes(text.as_bytes())
 }
 
-pub(crate) fn normalized_text_hash(text: &str) -> [u8; 32] {
-    use unicode_normalization::UnicodeNormalization;
-    if unicode_normalization::is_nfc(text) {
-        *blake3::hash(text.as_bytes()).as_bytes()
-    } else {
-        *blake3::hash(text.nfc().collect::<String>().as_bytes()).as_bytes()
-    }
-}
-
 pub(crate) fn unpack_text(packed: &[u8]) -> Result<String> {
     String::from_utf8(unpack_bytes(packed)?).map_err(StoreError::stored_data)
 }
@@ -742,6 +733,12 @@ pub(crate) fn message_order_key(
     bytes.extend_from_slice(&sortable(seq));
     bytes.extend_from_slice(&sortable(position));
     bytes
+}
+
+/// The order time a session order was made with ([`message_order_key`]).
+pub(crate) fn order_time_of(order: &[u8]) -> Option<i64> {
+    let time: [u8; 8] = order.get(1..9)?.try_into().ok()?;
+    (order.first() == Some(&1)).then(|| (u64::from_be_bytes(time) ^ (1 << 63)) as i64)
 }
 
 /// The length of every session order.

@@ -8,8 +8,13 @@
 //!   block's body or data, an event's fields or data;
 //!   [`crate::content`] has the expressions);
 //! - `pl_content(group_body, start, length)`: the same piece as bytes;
+//! - `pl_group_body(body, at, length)`: a content group's bytes, from its
+//!   row or from the index's content file
+//!   ([`crate::content::register_group_body`]);
 //! - `pl_key(text)`: [`polylogue_model::text::key`], for case- and
 //!   accent-blind substring tests;
+//! - `pl_lower(text)`: the text in lower case, every script's letters
+//!   included (SQLite's `lower` folds ASCII only);
 //! - `pl_glob(text, pattern)`: the shared language's glob match;
 //! - `pl_random(text_key, decimal_seed)`: a seeded integer order value;
 //! - `pl_percentile(x, p)`, `pl_integer_percentile(x, p)`: nearest-rank
@@ -68,6 +73,8 @@ pub(crate) fn register_source_alias(conn: &Connection) -> rusqlite::Result<()> {
 pub fn register(conn: &Connection) -> rusqlite::Result<()> {
     temporal::register(conn)?;
     register_source_alias(conn)?;
+    crate::content::register_group_body(conn)?;
+    crate::row_keys::register_rows_found(conn)?;
     conn.create_scalar_function("pl_glob", 2, FLAGS, |ctx| {
         let text: Option<String> = ctx.get(0)?;
         let pattern: Option<String> = ctx.get(1)?;
@@ -154,6 +161,11 @@ pub fn register(conn: &Connection) -> rusqlite::Result<()> {
         Ok(ctx
             .get::<Option<String>>(0)?
             .map(|t| polylogue_model::text::key(&t)))
+    })?;
+    conn.create_scalar_function("pl_lower", 1, FLAGS, |ctx| {
+        Ok(ctx
+            .get::<Option<String>>(0)?
+            .map(|text| text.to_lowercase()))
     })?;
     conn.create_scalar_function("pl_random", 2, FLAGS, |ctx| {
         // Callers cast numeric row keys to TEXT. Hash opaque string IDs as

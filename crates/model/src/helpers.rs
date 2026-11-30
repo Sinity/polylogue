@@ -71,6 +71,19 @@ pub fn unhex(text: &str) -> Option<Vec<u8>> {
     ::hex::decode(text).ok()
 }
 
+/// What runs at the start of every thread [`spawn_named`] starts; what it
+/// returns is dropped when the thread ends.
+static THREAD_OBSERVER: std::sync::OnceLock<fn() -> Box<dyn std::any::Any>> =
+    std::sync::OnceLock::new();
+
+/// Has `observer` run on every thread [`spawn_named`] starts from now on,
+/// and its value dropped when that thread ends: how a process records each
+/// of its threads' work without each thread asking for it. The first
+/// observer set stays.
+pub fn observe_threads(observer: fn() -> Box<dyn std::any::Any>) {
+    let _ = THREAD_OBSERVER.set(observer);
+}
+
 /// Start a thread whose name appears in panics, debuggers and `top -H`.
 pub fn spawn_named<F, T>(
     name: impl Into<String>,
@@ -80,7 +93,12 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    std::thread::Builder::new().name(name.into()).spawn(f)
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let _observed = THREAD_OBSERVER.get().map(|observer| observer());
+            f()
+        })
 }
 
 #[cfg(test)]

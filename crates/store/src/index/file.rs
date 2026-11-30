@@ -363,7 +363,13 @@ fn installed_in(
 /// Removes a SQLite database file with its journal, log and shared-memory
 /// siblings. Full-text files are collected after the index paths settle.
 pub(crate) fn remove_database(path: &Path) -> Result<()> {
-    for suffix in ["-journal", "-wal", "-shm", ""] {
+    for suffix in [
+        "-journal",
+        "-wal",
+        "-shm",
+        crate::content::CONTENT_SUFFIX,
+        "",
+    ] {
         remove(&with_suffix(path, suffix))?;
     }
     Ok(())

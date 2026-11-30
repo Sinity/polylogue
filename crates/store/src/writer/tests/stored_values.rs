@@ -89,7 +89,7 @@ fn encrypted_reasoning_and_restated_history_are_read_from_the_record_when_shown(
     let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
     let mut held = Vec::new();
     for body in conn
-        .prepare("SELECT body FROM content_group")
+        .prepare("SELECT pl_group_body(body,at,length) FROM content_group")
         .unwrap()
         .query_map([], |r| r.get::<_, Vec<u8>>(0))
         .unwrap()

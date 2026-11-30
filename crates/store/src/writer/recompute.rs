@@ -135,7 +135,7 @@ impl IndexWriterThread {
 
 /// The next page of inputs in the newest-first order after `cursor`.
 fn next_inputs(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     cursor: Option<&InputCursor>,
     budget: usize,
 ) -> Result<Vec<(i64, String, i64)>> {
@@ -160,7 +160,7 @@ fn next_inputs(
 /// newest first, composed whole from the parses present, by the code that
 /// composes touched sessions.
 fn recompose_sessions(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     counter: i64,
     cursor: Option<&str>,
     budget: usize,
@@ -188,11 +188,7 @@ fn recompose_sessions(
 /// Composes whole, from the parses present, every session the inputs
 /// `input_pks` state, by the code that composes touched sessions; their
 /// summaries start again from their first rows.
-pub(crate) fn recompose_inputs(
-    tx: &Transaction<'_>,
-    counter: i64,
-    input_pks: &[i64],
-) -> Result<()> {
+pub(crate) fn recompose_inputs(tx: &Connection, counter: i64, input_pks: &[i64]) -> Result<()> {
     let mut touched = parses::ChangedNames::default();
     for pk in input_pks {
         for session in tx
@@ -226,7 +222,7 @@ pub(crate) fn recompose_inputs(
 
 /// Marks every session (or those `only` names) pending from its first row, newest
 /// activity first; returns how many.
-fn mark_every_session(tx: &Transaction<'_>, only: Option<&str>) -> Result<u64> {
+fn mark_every_session(tx: &Connection, only: Option<&str>) -> Result<u64> {
     let filter = only.unwrap_or("true");
     let marked = tx.execute(
         &format!(
@@ -242,7 +238,7 @@ fn mark_every_session(tx: &Transaction<'_>, only: Option<&str>) -> Result<u64> {
 /// The live group: the live facts of every session that had some are
 /// cleared and the session's folds run again from its first row, which
 /// replays its live events (`summary/live.rs`) into the recreated tables.
-fn replay_live(tx: &Transaction<'_>) -> Result<u64> {
+fn replay_live(tx: &Connection) -> Result<u64> {
     let marked = mark_every_session(
         tx,
         Some("live_last_at IS NOT NULL OR live_facts IS NOT NULL"),
@@ -258,7 +254,7 @@ fn replay_live(tx: &Transaction<'_>) -> Result<u64> {
 /// The capture facts group: inputs.db taken in again from its first commit,
 /// a page of commits per step, for these tables only.
 fn retake_capture_facts(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     cursor: Option<&str>,
     budget: usize,
 ) -> Result<(bool, u64)> {

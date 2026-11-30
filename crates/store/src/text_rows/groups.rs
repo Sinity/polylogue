@@ -24,7 +24,16 @@ pub(crate) struct PreparedText {
     group: usize,
     start: u64,
     length: u64,
-    pub(crate) normalized_hash: [u8; 32],
+}
+
+impl PreparedText {
+    /// Where the text lies in its group: its start and length.
+    pub(crate) fn place(&self) -> Result<(i64, i64)> {
+        Ok((
+            crate::to_i64(self.start, "a text's start in its group")?,
+            crate::to_i64(self.length, "a text's length")?,
+        ))
+    }
 }
 
 /// A prepared text with its group, as the writer stores them.
@@ -60,12 +69,16 @@ impl PreparedTexts {
                     group: placed.group,
                     start: placed.start,
                     length: placed.length,
-                    normalized_hash: crate::encoding::normalized_text_hash(text),
                 },
             );
         }
         self.groups = packer.finish()?.into();
         Ok(())
+    }
+
+    /// The hash of every prepared text.
+    pub(crate) fn hashes(&self) -> impl Iterator<Item = &[u8; 32]> {
+        self.texts.keys()
     }
 
     pub(crate) fn get(&self, hash: &[u8; 32]) -> Option<PreparedTextInGroup<'_>> {
@@ -110,13 +123,12 @@ row! {
     /// A text row as it is inserted; `id` and `indexed` take their defaults.
     struct NewText {
         hash: [u8; 32],
-        normalized_hash: [u8; 32],
         group_id: i64,
         start: i64,
         length: i64,
     }
     statements {
-        const INSERT = "INSERT INTO text(hash, normalized_hash, group_id, start, length) VALUES (?1, ?2, ?3, ?4, ?5)";
+        const INSERT = "INSERT INTO text(hash, group_id, start, length) VALUES (?1, ?2, ?3, ?4)";
     }
 }
 
@@ -129,7 +141,6 @@ pub(crate) fn insert(
 ) -> Result<i64> {
     let row = NewText {
         hash: *hash,
-        normalized_hash: prepared.text.normalized_hash,
         group_id: crate::content::store(conn, prepared.group)?,
         start: prepared.text.start as i64,
         length: prepared.text.length as i64,
@@ -179,7 +190,7 @@ row! {
         length: i64,
     }
     statements {
-        const OF_ID = "SELECT g.body, t.start, t.length FROM text t JOIN content_group g ON g.id=t.group_id
+        const OF_ID = "SELECT pl_group_body(g.body,g.at,g.length) AS body, t.start, t.length FROM text t JOIN content_group g ON g.id=t.group_id
             WHERE t.id=?1";
     }
 }
