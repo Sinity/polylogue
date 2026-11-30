@@ -889,3 +889,81 @@ fn package_import_respects_a_bounded_descriptor_window() {
 
 mod declarations;
 mod projects;
+
+#[test]
+fn ai_studio_folder_keeps_extensionless_zip_upload_with_its_original_locator() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let nested = home.dir.path().join("nested.zip");
+    zip(&nested, &[("conversations.json", CHAT.as_bytes())]);
+    let export = std::fs::read(nested).unwrap();
+    let upload = home.dir.path().join("upload.zip");
+    zip(&upload, &[("src/main.ts", b"export const sample = 1;")]);
+    let upload = std::fs::read(upload).unwrap();
+    let mut tar = tar::Builder::new(Vec::new());
+    let prompt = br#"{"chunkedPrompt":{"chunks":[{"role":"user","text":"Synthetic prompt"}]}}"#;
+    for (name, bytes) in [
+        ("Prompts/Example", prompt.as_slice()),
+        ("Prompts/Example upload", upload.as_slice()),
+        ("Prompts/Separate export.zip", export.as_slice()),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o600);
+        header.set_cksum();
+        tar.append_data(&mut header, name, bytes).unwrap();
+    }
+    let outer = zstd::stream::encode_all(tar.into_inner().unwrap().as_slice(), 1).unwrap();
+    let path = home.dir.path().join("folder.tar.zst");
+    std::fs::write(&path, &outer).unwrap();
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 64);
+    let report = engine.import(std::slice::from_ref(&path)).unwrap();
+    assert!(report.refused.is_empty(), "{:?}", report.refused);
+    assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+    assert_eq!(report.packages[0].assets, 1);
+    assert_eq!(report.members.len(), 3);
+
+    let outer_hash = polylogue_model::BlobHash::of(&outer);
+    let upload_hash = polylogue_model::BlobHash::of(&upload);
+    let export_hash = polylogue_model::BlobHash::of(&export);
+    let classification = report
+        .members
+        .iter()
+        .find(|member| member.path.ends_with("Prompts/Example upload"))
+        .unwrap();
+    assert_eq!(classification.origin.as_deref(), Some(KEPT));
+    let locator = classification.container_member.as_ref().unwrap();
+    assert_eq!((locator.container, locator.position), (outer_hash, 1));
+    assert!(report.members.iter().any(|member| {
+        member.path.ends_with("conversations.json")
+            && member.origin.as_deref() == Some("chatgpt")
+            && member.container_member.as_ref().unwrap().container == export_hash
+    }));
+
+    let rows = home.read(|reader| {
+        reader.query(
+            &format!(
+                "SELECT m.input FROM inputs.container_member m JOIN inputs.extent e ON e.input=m.input
+                 WHERE m.container=x'{outer_hash}' AND m.position=1 AND m.kind='file'
+                   AND CAST(m.path_bytes AS TEXT)='Prompts/Example upload' AND m.length={}
+                   AND m.nested IS NULL AND e.blob=x'{upload_hash}'",
+                upload.len()
+            ),
+            &[],
+        )
+    });
+    let [row] = rows.as_slice() else {
+        panic!("expected one original upload membership");
+    };
+    let input = row["input"].as_str().unwrap();
+    let blobs = Archive::at(&home.root).blobs().unwrap();
+    assert_eq!(
+        home.read(|reader| reader.stored_range(input, 1, 0, upload.len() as u64, &blobs)),
+        upload
+    );
+    assert_eq!(
+        home.count(&format!(
+            "SELECT count(*) AS n FROM inputs.container WHERE hash=x'{upload_hash}'"
+        )),
+        0
+    );
+}

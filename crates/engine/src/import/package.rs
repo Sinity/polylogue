@@ -851,13 +851,25 @@ fn classify(
     for (key, group) in &groups {
         let package = Package::of(key, &group.members)
             .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidData, reason))?;
-        packages.insert(*key, (package, group.recognized));
+        // Without an explicit package root, a group is one directory. A
+        // Drive folder download can put uploads with no extension next to
+        // its AI Studio prompt documents.
+        let ai_studio_folder = package.is_none()
+            && group.recognized
+            && !package_roots.contains(key)
+            && group
+                .members
+                .iter()
+                .filter_map(|(_, origin)| *origin)
+                .all(|origin| origin.name == polylogue_sources::ai_studio::ORIGIN);
+        packages.insert(*key, (package, group.recognized, ai_studio_folder));
     }
     let kept = polylogue_sources::origin::by_name(KEPT);
     for (item, key) in pending.iter_mut().zip(&keys) {
         let container = item.is_container();
         let member = item;
-        let (package, recognized) = packages.get(key).copied().unwrap_or_default();
+        let (package, recognized, ai_studio_folder) =
+            packages.get(key).copied().unwrap_or_default();
         if container {
             let attachment = package.is_some_and(|package| {
                 let relative = member
@@ -877,7 +889,11 @@ fn classify(
                             .is_some_and(|assets| (assets.keep_container)(&relative))
                 })
             });
-            if attachment {
+            let folder_upload = ai_studio_folder
+                && member.in_container.is_some()
+                && member.path.extension().is_none()
+                && matches!(member.format, Ok(Some(Container::Zip)));
+            if attachment || folder_upload {
                 member.format = Ok(None);
                 member.origin = kept;
             }
