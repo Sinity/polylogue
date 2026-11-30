@@ -106,8 +106,9 @@ pub struct Stage {
 }
 
 impl Stage {
-    /// Seconds since the stage last made progress, at `now_ms`.
+    /// Seconds since a running stage that measures work last advanced.
     pub fn seconds_without_progress(&self, now_ms: i64) -> Option<f64> {
+        self.unit?;
         (self.ended.is_none())
             .then_some(self.last_progress?)
             .map(|at| now_ms.saturating_sub(at.unix_ms()) as f64 / 1000.)
