@@ -46,6 +46,20 @@ pub const PROGRESS_SHOWN_AFTER: f64 = 10.;
 /// How long a SQL statement runs before status lists it.
 pub const STATEMENTS_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// The web reader's listener as `status` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WebListener {
+    /// What a browser opens, without the token: `https://NAME:PORT` under
+    /// TLS, NAME being the certificate's first DNS name off loopback.
+    pub origin: String,
+    /// Whether the listener serves TLS.
+    pub tls: bool,
+    /// Why the certificate files on disk are not the ones served: a renewed
+    /// pair that does not load, while the previous pair is still served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_problem: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Answer {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -54,6 +68,9 @@ pub struct Answer {
     /// the generated requests of an answer unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<PathBuf>,
+    /// The web reader's listener; absent when it is not serving.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<WebListener>,
     pub pid: u32,
     pub uptime_seconds: u64,
     /// This binary's version and the parser version of every origin.

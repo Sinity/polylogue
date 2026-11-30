@@ -269,8 +269,8 @@ fn working_words(status: &Answer, gaps: &[&Missing]) -> String {
     "catching up".into()
 }
 
-/// The headline, then the daemon's facts dimmed: its pid, uptime, version
-/// and archive.
+/// The headline, then the daemon's facts dimmed: its pid, uptime, version,
+/// the web reader's address (`https://` when it serves TLS) and archive.
 fn header(status: &Answer, problems: &[&String], view: &View<'_>) -> Vec<String> {
     let headline = match Headline::of(status, problems, view) {
         Headline::NotReadYet(words) => view.paint("1;33", &format!("◐ {words}")),
@@ -296,6 +296,9 @@ fn header(status: &Answer, problems: &[&String], view: &View<'_>) -> Vec<String>
         ),
         version,
     ];
+    if let Some(web) = &status.web {
+        parts.push(format!("web {}", clean(&web.origin)));
+    }
     if let Some(archive) = &status.archive {
         parts.push(clean(&archive.display().to_string()));
     }

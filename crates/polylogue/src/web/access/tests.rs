@@ -104,9 +104,13 @@ fn the_archive_path_is_scrubbed() {
 fn access_files_are_private() {
     let dir = tempfile::tempdir().unwrap();
     let rt = dir.path().join("k");
-    write_access_files(&rt, "tok", 1234).unwrap();
+    write_access_files(&rt, "tok", &loopback(1234)).unwrap();
     assert_eq!(fs::read_to_string(rt.join("token")).unwrap(), "tok");
     assert_eq!(fs::read_to_string(rt.join("port")).unwrap(), "1234");
+    assert_eq!(
+        fs::read_to_string(rt.join("origin")).unwrap(),
+        "http://127.0.0.1:1234"
+    );
     let mode = fs::metadata(rt.join("token")).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 }
@@ -120,7 +124,7 @@ fn rewriting_access_files_restricts_existing_files_and_ignores_stale_temporary_p
     fs::set_permissions(&token, fs::Permissions::from_mode(0o644)).unwrap();
     fs::write(&other, "unchanged").unwrap();
     std::os::unix::fs::symlink(&other, dir.path().join("token.tmp")).unwrap();
-    write_access_files(dir.path(), "new", 4321).unwrap();
+    write_access_files(dir.path(), "new", &loopback(4321)).unwrap();
     assert_eq!(fs::read_to_string(token).unwrap(), "new");
     assert_eq!(fs::read_to_string(other).unwrap(), "unchanged");
     assert_eq!(
@@ -133,12 +137,17 @@ fn rewriting_access_files_restricts_existing_files_and_ignores_stale_temporary_p
     );
 }
 
+/// The origin of a plain listener on 127.0.0.1.
+fn loopback(port: u16) -> Origin {
+    Origin::of(std::net::Ipv4Addr::LOCALHOST.into(), port, None)
+}
+
 #[test]
-fn reader_location_uses_the_written_port_and_requires_a_live_own_listener() {
+fn reader_location_uses_the_written_origin_and_requires_a_live_own_listener() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    write_access_files(dir.path(), "synthetic-reader-token", port).unwrap();
+    write_access_files(dir.path(), "synthetic-reader-token", &loopback(port)).unwrap();
     assert_eq!(
         reader_url_in(dir.path()).unwrap(),
         format!("http://127.0.0.1:{port}/auth#synthetic-reader-token")
@@ -148,7 +157,7 @@ fn reader_location_uses_the_written_port_and_requires_a_live_own_listener() {
         reader_url_in(dir.path()).unwrap_err().kind(),
         io::ErrorKind::NotFound
     );
-    write_access_files(dir.path(), "synthetic-reader-token", 0).unwrap();
+    write_access_files(dir.path(), "synthetic-reader-token", &loopback(0)).unwrap();
     assert_eq!(
         reader_url_in(dir.path()).unwrap_err().to_string(),
         "no reader listens on the recorded port"
@@ -156,34 +165,43 @@ fn reader_location_uses_the_written_port_and_requires_a_live_own_listener() {
 }
 
 #[test]
-fn reader_location_names_an_ipv6_loopback_listener() {
-    // A host without IPv6 loopback has nothing to check here.
-    let Ok(listener) = TcpListener::bind("[::1]:0") else {
-        return;
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let port = listener.local_addr().unwrap().port();
-    write_access_files(dir.path(), "synthetic-reader-token", port).unwrap();
+fn the_origin_follows_the_bind_and_the_certificate() {
+    let names = ["reader.example.ts.net".to_owned(), "localhost".to_owned()];
+    let v4 = std::net::Ipv4Addr::LOCALHOST.into();
+    let v6 = std::net::Ipv6Addr::LOCALHOST.into();
+    let tailnet: std::net::IpAddr = "100.64.0.7".parse().unwrap();
+    let wildcard = std::net::Ipv4Addr::UNSPECIFIED.into();
+    let origin = |bind, names: Option<&[String]>| Origin::of(bind, 8765, names).to_string();
+    assert_eq!(origin(v4, None), "http://127.0.0.1:8765");
+    assert_eq!(origin(v6, None), "http://[::1]:8765");
+    // Off loopback the certificate's first DNS name, which a browser checks.
     assert_eq!(
-        reader_url_in(dir.path()).unwrap(),
-        format!("http://[::1]:{port}/auth#synthetic-reader-token")
+        origin(tailnet, Some(&names)),
+        "https://reader.example.ts.net:8765"
     );
+    assert_eq!(
+        origin(wildcard, Some(&names)),
+        "https://reader.example.ts.net:8765"
+    );
+    // On loopback `localhost` when the certificate names it.
+    assert_eq!(origin(v4, Some(&names)), "https://localhost:8765");
+    assert_eq!(origin(v4, Some(&names[..1])), "https://127.0.0.1:8765");
+    // A certificate without a DNS name: the bound address.
+    assert_eq!(origin(tailnet, Some(&[])), "https://100.64.0.7:8765");
 }
 
 #[test]
-fn only_a_listener_on_127_0_0_1_counts() {
-    let port = 0x1F4D;
+fn every_listener_on_the_port_counts() {
     let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 00000000:1F4D 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1
    1: 0101A8C0:1F4D 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 2
-   2: 0100007F:1F4D 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1002        0 3
+   2: 0100007F:1F4D 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1003        0 4
+   3: 0100007F:1F4E 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1004        0 5
 ";
-    let loopback = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port);
-    // The wildcard and the LAN address listen on the same port first in the
-    // table; only the loopback listener's owner is returned.
-    assert_eq!(listener_in(table, &v4_hex(loopback)), Some(1002));
-    let without = table.lines().take(3).collect::<Vec<_>>().join("\n");
-    assert_eq!(listener_in(&without, &v4_hex(loopback)), None);
+    // Listeners on any address at the port, and nothing that is not
+    // listening or is on another port.
+    assert_eq!(listeners_in(table, 0x1F4D), [1000, 1001]);
+    assert_eq!(listeners_in(table, 0x1F4F), Vec::<u32>::new());
 }
 
 #[test]
@@ -232,7 +250,12 @@ fn reader_location_agrees_with_daemon_paths_with_and_without_xdg_runtime_dir() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         // The daemon writes through Paths; the client reads through its own entry point.
-        write_access_files(&paths.runtime_dir(&archive), "synthetic-reader-token", port).unwrap();
+        write_access_files(
+            &paths.runtime_dir(&archive),
+            "synthetic-reader-token",
+            &loopback(port),
+        )
+        .unwrap();
         assert_eq!(
             reader_url(&paths, &archive).unwrap(),
             format!("http://127.0.0.1:{port}/auth#synthetic-reader-token")

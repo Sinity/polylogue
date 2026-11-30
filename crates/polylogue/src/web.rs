@@ -1,7 +1,8 @@
-//! The daemon's loopback HTTP port: the web reader
-//! and its JSON API, for the browser only. Every route answers through the
-//! same `answer` as the Unix socket, in a blocking task, so a page and a
-//! command cannot drift apart. Other programs use the socket; the extension
+//! The daemon's HTTP port: the web reader and its JSON API, for the
+//! browser only. It binds loopback unless configured otherwise, and serves
+//! TLS when a certificate and key are configured (required off loopback).
+//! Every route answers through the same `answer` as the Unix socket, in a
+//! blocking task, so a page and a command cannot drift apart. Other programs use the socket; the extension
 //! uses its native messaging host (`crate::browser`).
 
 pub mod access;
@@ -9,6 +10,7 @@ mod api;
 mod connection;
 pub mod pages;
 mod reader;
+pub(crate) mod tls;
 
 use crate::daemon::service::Daemon;
 use axum::Router;
@@ -18,6 +20,7 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response as HttpResponse};
 use axum::routing::get;
 use command_surface::Answer;
+use polylogue_model::LockExt as _;
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
@@ -30,10 +33,15 @@ pub struct Web {
     pub port: u16,
 }
 
+/// The listener as `status` reports it, set while the web reader serves.
+pub type Listening = Arc<std::sync::Mutex<Option<crate::protocol::status::WebListener>>>;
+
 /// Owns the HTTP runtime. Dropping it aborts network input in progress and
 /// joins blocking application handlers before the application itself stops.
 pub struct Server {
-    pub port: u16,
+    /// What a browser opens, without the token.
+    pub origin: access::Origin,
+    listening: Listening,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
     directory: std::path::PathBuf,
@@ -50,6 +58,7 @@ impl Server {
                 .join()
                 .map_err(|_| std::io::Error::other("HTTP worker panicked"))?
         });
+        *self.listening.locked() = None;
         if std::fs::read_to_string(self.directory.join("token"))
             .ok()
             .as_deref()
@@ -57,6 +66,7 @@ impl Server {
         {
             let _ = std::fs::remove_file(self.directory.join("token"));
             let _ = std::fs::remove_file(self.directory.join("port"));
+            let _ = std::fs::remove_file(self.directory.join("origin"));
             let _ = std::fs::remove_dir(&self.directory);
         }
         result
@@ -100,6 +110,26 @@ fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
     let directory = daemon.config.paths.runtime_dir(&daemon.archive.root);
     let uid = access::my_uid().ok_or_else(|| std::io::Error::other("cannot read this uid"))?;
     let stop_request = daemon.archive.stop().clone();
+    let listening = Arc::clone(&daemon.web);
+    let (certificates, names) = match &daemon.config.http.tls {
+        Some(files) => {
+            let (certificates, names) =
+                tls::Certificates::load(files.clone(), Arc::clone(&listening))
+                    .map_err(std::io::Error::other)?;
+            (Some(certificates), Some(names))
+        }
+        None => (None, None),
+    };
+    let acceptor = certificates
+        .as_ref()
+        .map(|certificates| {
+            certificates
+                .server_config()
+                .map(tokio_rustls::TlsAcceptor::from)
+        })
+        .transpose()
+        .map_err(std::io::Error::other)?;
+    let origin = access::Origin::of(bind, port, names.as_deref());
     let web = Arc::new(Web {
         daemon,
         key,
@@ -108,17 +138,23 @@ fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
     });
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let mut server = Server {
-        port,
+        origin: origin.clone(),
+        listening: Arc::clone(&listening),
         stop: Some(stop),
         thread: None,
         directory,
         token,
     };
-    access::write_access_files(&server.directory, &server.token, port)?;
+    access::write_access_files(&server.directory, &server.token, &origin)?;
+    *listening.locked() = Some(crate::protocol::status::WebListener {
+        origin: origin.to_string(),
+        tls: origin.tls,
+        certificate_problem: None,
+    });
     server.thread = Some(polylogue_model::spawn_named("polylogue-http", move || {
         let result = runtime.block_on(async move {
             tokio::select! {
-                result = axum::serve(OwnerListener { inner: listener, bind, uid, stop: stop_request }, router(web).into_make_service_with_connect_info::<connection::Peer>()).into_future() => result,
+                result = axum::serve(OwnerListener::start(listener, std::net::SocketAddr::new(bind, port), uid, stop_request, acceptor, certificates), router(web).into_make_service_with_connect_info::<connection::Peer>()).into_future() => result,
                 _ = stopped => Ok(()),
             }
         });
@@ -132,22 +168,64 @@ fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
 }
 
 /// Accepts only connections whose peer socket belongs to the operator's
-/// uid; others are closed unanswered. A peer whose owner cannot be read is
-/// refused too.
+/// uid on a loopback bind; others are closed unanswered. A peer whose owner
+/// cannot be read is refused too. The check runs before any TLS handshake,
+/// and each handshake runs in its own task under [`tls::HANDSHAKE_LIMIT`],
+/// so a slow client never holds up the next.
 struct OwnerListener {
+    incoming: tokio::sync::mpsc::Receiver<(connection::Connection, std::net::SocketAddr)>,
+    local: std::net::SocketAddr,
+}
+
+/// What the accept loop needs.
+struct Accepting {
     inner: tokio::net::TcpListener,
     /// The address bound; the same-user check applies on loopback only.
     bind: std::net::IpAddr,
     uid: u32,
     /// The archive's stop request; each connection's requests derive from it.
     stop: polylogue_store::cancellation::Cancellation,
+    acceptor: Option<tokio_rustls::TlsAcceptor>,
+    ready: tokio::sync::mpsc::Sender<(connection::Connection, std::net::SocketAddr)>,
 }
 
-impl axum::serve::Listener for OwnerListener {
-    type Io = connection::Connection;
-    type Addr = std::net::SocketAddr;
+impl OwnerListener {
+    /// Starts the accept loop, and under TLS the periodic check of the
+    /// certificate files, on the current runtime.
+    fn start(
+        inner: tokio::net::TcpListener,
+        local: std::net::SocketAddr,
+        uid: u32,
+        stop: polylogue_store::cancellation::Cancellation,
+        acceptor: Option<tokio_rustls::TlsAcceptor>,
+        certificates: Option<Arc<tls::Certificates>>,
+    ) -> Self {
+        let (ready, incoming) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(
+            Accepting {
+                inner,
+                bind: local.ip(),
+                uid,
+                stop,
+                acceptor,
+                ready,
+            }
+            .run(),
+        );
+        if let Some(certificates) = certificates {
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(tls::CHECK_EVERY).await;
+                    certificates.current();
+                }
+            });
+        }
+        Self { incoming, local }
+    }
+}
 
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+impl Accepting {
+    async fn run(self) {
         loop {
             let Ok((stream, peer)) = self.inner.accept().await else {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -156,16 +234,56 @@ impl axum::serve::Listener for OwnerListener {
             let Ok(server) = stream.local_addr() else {
                 continue;
             };
-            if access::admits(self.bind, || access::socket_owner(peer, server), self.uid)
-                && let Ok(connection) = connection::Connection::new(stream, self.stop.child())
-            {
-                return (connection, peer);
+            if !access::admits(self.bind, || access::socket_owner(peer, server), self.uid) {
+                continue;
             }
+            let stop = self.stop.child();
+            match &self.acceptor {
+                None => {
+                    if let Ok(connection) =
+                        connection::Connection::new(connection::Stream::Plain(stream), stop)
+                        && self.ready.send((connection, peer)).await.is_err()
+                    {
+                        return;
+                    }
+                }
+                Some(acceptor) => {
+                    let acceptor = acceptor.clone();
+                    let ready = self.ready.clone();
+                    tokio::spawn(async move {
+                        let Ok(Ok(stream)) =
+                            tokio::time::timeout(tls::HANDSHAKE_LIMIT, acceptor.accept(stream))
+                                .await
+                        else {
+                            return;
+                        };
+                        if let Ok(connection) = connection::Connection::new(
+                            connection::Stream::Tls(Box::new(stream)),
+                            stop,
+                        ) {
+                            let _ = ready.send((connection, peer)).await;
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl axum::serve::Listener for OwnerListener {
+    type Io = connection::Connection;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.incoming.recv().await {
+            Some(accepted) => accepted,
+            // The accept loop ended with the runtime.
+            None => std::future::pending().await,
         }
     }
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.inner.local_addr()
+        Ok(self.local)
     }
 }
 
@@ -242,8 +360,9 @@ async fn guarded(web: Arc<Web>, req: HttpRequest, next: Next) -> HttpResponse {
             );
             let mut response = Redirect::to("/auth").into_response();
             let cookie = format!(
-                "{}_page={next}; Path=/auth; HttpOnly; SameSite=Strict",
-                access::cookie_name(&web.key)
+                "{}_page={next}; Path=/auth; HttpOnly; SameSite=Strict{}",
+                access::cookie_name(&web.key),
+                secure(&web)
             );
             if let Ok(cookie) = HeaderValue::from_str(&cookie) {
                 response.headers_mut().insert(header::SET_COOKIE, cookie);
@@ -261,9 +380,15 @@ async fn guarded(web: Arc<Web>, req: HttpRequest, next: Next) -> HttpResponse {
     }
     // A write from a page must come from the reader's own origin.
     if req.method() == Method::POST {
-        // Off loopback the reader's origin is the name the request reached.
+        // Off loopback the reader's origin is the name the request reached;
+        // under TLS its scheme is https.
+        let scheme = if web.daemon.config.http.tls.is_some() {
+            "https://"
+        } else {
+            "http://"
+        };
         let ok = origin
-            .and_then(|o| o.strip_prefix("http://"))
+            .and_then(|o| o.strip_prefix(scheme))
             .is_some_and(|o| {
                 access::host_allowed(Some(o), listen)
                     && (listen.ip().is_loopback() || Some(o) == host)
@@ -625,8 +750,18 @@ struct SignIn {
     token: String,
 }
 
+/// The cookie attribute that keeps a cookie set over TLS off plain HTTP.
+fn secure(web: &Web) -> &'static str {
+    if web.daemon.config.http.tls.is_some() {
+        "; Secure"
+    } else {
+        ""
+    }
+}
+
 /// Exchanges the token for the archive's cookie. The page posts the token
-/// from its URL fragment; the cookie is `SameSite=Strict` and `HttpOnly`.
+/// from its URL fragment; the cookie is `SameSite=Strict` and `HttpOnly`,
+/// and `Secure` under TLS.
 async fn auth_exchange(
     State(web): State<Arc<Web>>,
     headers: HeaderMap,
@@ -648,9 +783,10 @@ async fn auth_exchange(
             .into_response();
     }
     let cookie = format!(
-        "{}={}; Path=/; HttpOnly; SameSite=Strict",
+        "{}={}; Path=/; HttpOnly; SameSite=Strict{}",
         access::cookie_name(&web.key),
-        web.token
+        web.token,
+        secure(&web)
     );
     let mut r = StatusCode::NO_CONTENT.into_response();
     if let Ok(v) = HeaderValue::from_str(&cookie) {
@@ -667,7 +803,8 @@ async fn auth_exchange(
         r.headers_mut().insert("x-polylogue-return-to", page);
     }
     if let Ok(cookie) = HeaderValue::from_str(&format!(
-        "{page_cookie}=; Path=/auth; HttpOnly; SameSite=Strict; Max-Age=0"
+        "{page_cookie}=; Path=/auth; HttpOnly; SameSite=Strict; Max-Age=0{}",
+        secure(&web)
     )) {
         r.headers_mut().append(header::SET_COOKIE, cookie);
     }

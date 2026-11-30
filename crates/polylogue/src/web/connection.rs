@@ -1,4 +1,5 @@
-//! A connection carries its disconnect signal into each HTTP request.
+//! A connection, plain or TLS, carries its disconnect signal into each HTTP
+//! request.
 use axum::extract::connect_info::Connected;
 use polylogue_store::cancellation::Cancellation;
 use std::io;
@@ -21,8 +22,23 @@ impl Connected<axum::serve::IncomingStream<'_, super::OwnerListener>> for Peer {
     }
 }
 
+/// The connection's byte stream: plain TCP, or TLS over it.
+pub(super) enum Stream {
+    Plain(tokio::net::TcpStream),
+    Tls(Box<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>),
+}
+
+impl Stream {
+    fn tcp(&self) -> &tokio::net::TcpStream {
+        match self {
+            Self::Plain(stream) => stream,
+            Self::Tls(stream) => stream.get_ref().0,
+        }
+    }
+}
+
 pub(super) struct Connection {
-    stream: tokio::net::TcpStream,
+    stream: Stream,
     peer: Peer,
     watch: tokio::task::JoinHandle<()>,
 }
@@ -30,16 +46,17 @@ pub(super) struct Connection {
 impl Connection {
     /// `cancellation` is cancelled when the peer disconnects; it derives
     /// from the archive's stop request, so a stop reaches it too.
-    pub(super) fn new(
-        stream: tokio::net::TcpStream,
-        cancellation: Cancellation,
-    ) -> io::Result<Self> {
-        let owned = stream.as_fd().try_clone_to_owned()?;
+    pub(super) fn new(stream: Stream, cancellation: Cancellation) -> io::Result<Self> {
+        let owned = stream.tcp().as_fd().try_clone_to_owned()?;
         // SAFETY: this privately owned descriptor stays open and unchanged
         // until AsyncFd is dropped.
         #[allow(unsafe_code)]
         let fd = unsafe { tokio::io::unix::AsyncFd::register(owned) }.map_err(io::Error::from)?;
-        let ends = stream.peer_addr().ok().zip(stream.local_addr().ok());
+        let ends = stream
+            .tcp()
+            .peer_addr()
+            .ok()
+            .zip(stream.tcp().local_addr().ok());
         let peer = Peer(cancellation, ends);
         let cancellation = peer.0.clone();
         let watch = tokio::spawn(async move {
@@ -80,7 +97,10 @@ impl AsyncRead for Connection {
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buffer)
+        match &mut self.stream {
+            Stream::Plain(stream) => Pin::new(stream).poll_read(cx, buffer),
+            Stream::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buffer),
+        }
     }
 }
 
@@ -90,12 +110,21 @@ impl AsyncWrite for Connection {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, bytes)
+        match &mut self.stream {
+            Stream::Plain(stream) => Pin::new(stream).poll_write(cx, bytes),
+            Stream::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, bytes),
+        }
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
+        match &mut self.stream {
+            Stream::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Stream::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+        }
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
+        match &mut self.stream {
+            Stream::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Stream::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+        }
     }
 }
