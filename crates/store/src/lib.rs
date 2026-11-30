@@ -40,6 +40,7 @@ pub(crate) mod import_jobs;
 pub mod index;
 pub mod input_rows;
 pub mod items;
+mod keys_by_hash;
 pub mod lineage;
 mod live;
 pub mod log;

@@ -6,7 +6,7 @@ use crate::ConnExt as _;
 use crate::archive::Archive;
 use crate::archive::writer::Position;
 use crate::blobs::FileFacts;
-use crate::row::{Json, MessagePk, Rows as _, SessionPk, Statement, row};
+use crate::row::{MessagePk, Rows as _, SessionPk, Statement, row};
 use crate::writer::WriterSender;
 use crate::{Result, StoreError};
 use polylogue_model::LockExt;
@@ -198,9 +198,11 @@ row! {
 /// The columns of [`MessageRow`] before `record_order`.
 macro_rules! message_columns {
     () => {
-        "SELECT m.pk, m.id, m.role, m.prompt_kind, m.model, m.at_time, m.parent_id,
+        "SELECT m.pk, m.id, m.role, m.prompt_kind, m.model, m.at, m.at_ns, m.at_until, m.at_until_ns, m.at_precision, m.at_quality,
+            m.parent_id,
             m.input_tokens, m.cache_read_tokens, m.cache_write_tokens, m.output_tokens,
-            m.reasoning_tokens, m.service_tier, m.stop_reason, m.duration_ms, m.attrs_json,
+            m.reasoning_tokens, m.service_tier, m.stop_reason, m.duration_ms,
+            m.response_boundary_unknown, m.quota_json, m.production_json, m.reported_cost_usd,
             m.cache_write_1h_tokens, m.speed, m.version_hash, m.layout,
             CASE WHEN m.layout IS NULL THEN
                 (SELECT count(*) FROM block WHERE message_pk=m.pk) ELSE 0 END AS stored_block_count,
@@ -219,7 +221,12 @@ row! {
         role: Role,
         prompt_kind: Option<PromptKind>,
         model: Option<String>,
-        at_time: Json<(Option<polylogue_model::Timestamp>, polylogue_model::TimeAccuracy)>,
+        at: Option<i64>,
+        at_ns: i64,
+        at_until: Option<i64>,
+        at_until_ns: Option<i64>,
+        at_precision: Option<String>,
+        at_quality: String,
         parent_id: Option<MessageId>,
         input_tokens: Option<u64>,
         cache_read_tokens: Option<u64>,
@@ -229,7 +236,10 @@ row! {
         service_tier: Option<String>,
         stop_reason: Option<String>,
         duration_ms: Option<u64>,
-        attrs_json: Option<String>,
+        response_boundary_unknown: Option<bool>,
+        quota_json: Option<String>,
+        production_json: Option<String>,
+        reported_cost_usd: Option<String>,
         cache_write_1h_tokens: Option<u64>,
         speed: Option<String>,
         version_hash: Option<Vec<u8>>,
@@ -1504,6 +1514,7 @@ impl Reader<'_> {
                 &MessageRow::GIVEN_ORDER_FROM
             }
         };
+        let mut header_reader = crate::content::Reader::default();
         self.conn()?.each(statement, rusqlite::params_from_iter(parameters), |row| {
             let pk = row.pk;
             if !keep(pk) {
@@ -1512,11 +1523,36 @@ impl Reader<'_> {
             let named = row.id.to_string();
             let unreadable =
                 |what: &str| StoreError::stored(0, format!("message {named} has {what}"));
-            let attrs: Option<serde_json::Value> = row
-                .attrs_json
-                .map(|attrs| serde_json::from_str(&attrs))
+            let (at, accuracy) = crate::encoding::TimeColumns::read(
+                row.at,
+                row.at_ns,
+                row.at_until,
+                row.at_until_ns,
+                row.at_precision.as_deref(),
+                &row.at_quality,
+            )
+            .map_err(|_| unreadable("an unreadable time"))?;
+            let mut production: polylogue_model::Production = row
+                .production_json
+                .as_deref()
+                .map(serde_json::from_str)
                 .transpose()
-                .map_err(|_| unreadable("unparseable attributes"))?;
+                .map_err(|_| unreadable("an unparseable production record"))?
+                .unwrap_or_default();
+            production.quota = row
+                .quota_json
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|_| unreadable("an unparseable quota"))?;
+            production.response_boundary_unknown = row.response_boundary_unknown;
+            let reported_cost_usd = row
+                .reported_cost_usd
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|_| unreadable("an unparseable reported cost"))?;
+            let attrs = crate::content::message_attrs(self.conn()?, &mut header_reader, pk)?;
             let (role, kind) = (row.role, row.prompt_kind);
             let visible = match content.visibility {
                 None => true,
@@ -1545,7 +1581,6 @@ impl Reader<'_> {
             {
                 self.resolve_stored_blocks(input, chain, &mut blocks)?;
             }
-            let Json((at, accuracy)) = row.at_time;
             let message = Message {
                 id: row.id,
                 session: session.clone(),
@@ -1569,24 +1604,10 @@ impl Reader<'_> {
                     speed: row.speed,
                 },
                 stop_reason: row.stop_reason,
-                reported_cost_usd: attrs
-                    .as_ref()
-                    .and_then(|a| a.get("reported_cost_usd"))
-                    .and_then(serde_json::Value::as_number)
-                    .cloned(),
+                reported_cost_usd,
                 duration_ms: row.duration_ms,
-                attrs: match attrs.as_ref().and_then(|value| value.get("attrs")) {
-                    None => Default::default(),
-                    Some(serde_json::Value::Object(map)) => map.clone(),
-                    Some(_) => return Err(unreadable("unparseable attributes")),
-                },
-                production: attrs
-                    .as_ref()
-                    .and_then(|a| a.get("production"))
-                    .map(|p| serde_json::from_value(p.clone()))
-                    .transpose()
-                    .map_err(|_| unreadable("an unparseable production record"))?
-                    .unwrap_or_default(),
+                attrs,
+                production,
             };
             let version = row.version_hash.clone().map(|hash| (named.clone(), hash));
             let block_selection = row

@@ -4,6 +4,7 @@
 //! while the index serves. Each step commits on its own and records where it
 //! stands, so a stop loses at most one step and the next start continues.
 use super::*;
+use crate::keys_by_hash::KeysByHash;
 
 /// The queue the open path leaves: group names, in group order.
 const QUEUE_KEY: &str = crate::schema::groups::RECOMPUTE_QUEUE;
@@ -104,9 +105,10 @@ impl IndexWriterThread {
             .index
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let counter = bump_counter(&tx)?;
+        let mut keys = self.keys.take();
         let cursor: Option<String> = crate::meta_get(&tx, CURSOR_KEY)?;
         let (finished, progress) = match group.as_str() {
-            "session" => recompose_sessions(&tx, counter, cursor.as_deref(), budget)?,
+            "session" => recompose_sessions(&tx, &mut keys, counter, cursor.as_deref(), budget)?,
             "summary" => (true, mark_every_session(&tx, None)?),
             "live" => (true, replay_live(&tx)?),
             "capture_facts" => retake_capture_facts(&tx, cursor.as_deref(), budget)?,
@@ -120,6 +122,7 @@ impl IndexWriterThread {
             tx.execute("DELETE FROM meta WHERE key = ?1", [CURSOR_KEY])?;
         }
         tx.commit()?;
+        self.keys = keys;
         self.commits
             .committed(crate::completion::CommittedParts::CONTENT);
         self.search.wake();
@@ -161,6 +164,7 @@ fn next_inputs(
 /// composes touched sessions.
 fn recompose_sessions(
     tx: &Transaction<'_>,
+    keys: &mut Option<KeysByHash>,
     counter: i64,
     cursor: Option<&str>,
     budget: usize,
@@ -171,7 +175,7 @@ fn recompose_sessions(
         return Ok((true, cursor.map_or(0, |c| c.done)));
     };
     let pks: Vec<i64> = inputs.iter().map(|(pk, _, _)| *pk).collect();
-    recompose_inputs(tx, counter, &pks)?;
+    recompose_inputs(tx, keys, counter, &pks)?;
     let done = cursor.map_or(0, |c| c.done) + inputs.len() as u64;
     crate::meta_set(
         tx,
@@ -187,9 +191,12 @@ fn recompose_sessions(
 
 /// Composes whole, from the parses present, every session the inputs
 /// `input_pks` state, by the code that composes touched sessions; their
-/// summaries start again from their first rows.
+/// summaries start again from their first rows. `keys` are the writer's
+/// text and group keys, as this transaction leaves them; the caller keeps
+/// them once it commits.
 pub(crate) fn recompose_inputs(
     tx: &Transaction<'_>,
+    keys: &mut Option<KeysByHash>,
     counter: i64,
     input_pks: &[i64],
 ) -> Result<()> {
@@ -203,7 +210,7 @@ pub(crate) fn recompose_inputs(
         }
     }
     let sessions: Vec<String> = touched.whole.iter().cloned().collect();
-    let changes = crate::change_summary::ChangeSummary::start(tx)?;
+    let changes = crate::change_summary::ChangeSummary::start(tx, keys.take())?;
     session_rows::compose(
         &session_rows::Context {
             tx,
@@ -221,7 +228,9 @@ pub(crate) fn recompose_inputs(
             changes.whole_session(pk);
         }
     }
-    rows::finish_summaries(tx, &changes, counter)
+    rows::finish_summaries(tx, &changes, counter)?;
+    *keys = changes.into_keys();
+    Ok(())
 }
 
 /// Marks every session (or those `only` names) pending from its first row, newest

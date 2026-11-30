@@ -162,7 +162,9 @@ pub(crate) fn stored_time(unit: Unit, field: &str, a: &Aliases) -> Option<Stored
             "{m}.at_until",
             "{m}.at_precision",
             Some("message"),
-            "{m}.at_time".to_owned(),
+            "pl_time_tuple({m}.at, {m}.at_ns, {m}.at_until, {m}.at_until_ns, {m}.at_precision, \
+             {m}.at_quality)"
+                .to_owned(),
             TimeStorage::Tuple,
         ),
         (Sessions, "started") => (
@@ -180,7 +182,9 @@ pub(crate) fn stored_time(unit: Unit, field: &str, a: &Aliases) -> Option<Stored
             "{s}.last_active_until",
             "{s}.last_active_precision",
             None,
-            "(SELECT pl_time_latest({s}_activity.at_time) FROM message {s}_activity \
+            "(SELECT pl_time_latest(pl_time_tuple({s}_activity.at, {s}_activity.at_ns, \
+              {s}_activity.at_until, {s}_activity.at_until_ns, {s}_activity.at_precision, \
+              {s}_activity.at_quality)) FROM message {s}_activity \
               WHERE {s}_activity.session_pk={s}.pk AND {s}_activity.at IS NOT NULL)"
                 .to_owned(),
             TimeStorage::Latest,

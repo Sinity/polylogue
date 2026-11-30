@@ -2,12 +2,16 @@
 //! that writes a message, event or link row records it here before it
 //! changes the row. When the transaction ends, each session it touched is
 //! marked pending for its summaries from the earliest row key its changes
-//! reached ([`ChangeSummary::mark_due`]). A summary lives for one
+//! reached ([`ChangeSummary::mark_pending`]). A summary lives for one
 //! transaction and is never stored; nothing here is a value of a session.
+//! It also carries the writer's text and content group keys
+//! ([`crate::keys_by_hash`]) through the transaction, so they return to the
+//! writer only when it commits.
+use crate::keys_by_hash::KeysByHash;
 use crate::summary::Key;
 use crate::{ConnExt as _, Result};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) struct ChangeSummary {
@@ -16,6 +20,9 @@ pub(crate) struct ChangeSummary {
     /// (`catch_up_order.observed_at`): the sessions it marks are summarized
     /// in that order.
     observed_at: std::cell::Cell<Option<i64>>,
+    /// The writer's keys by hash, loaded from the tables on first use when
+    /// the writer had none to hand over.
+    keys: RefCell<Option<KeysByHash>>,
 }
 
 /// A message as it was before the transaction changed it.
@@ -68,11 +75,29 @@ struct ChangedMessages {
 
 impl ChangeSummary {
     /// Starts the summary of a transaction.
-    pub(crate) fn start(_conn: &Connection) -> Result<Self> {
+    pub(crate) fn start(_conn: &Connection, keys: Option<KeysByHash>) -> Result<Self> {
         Ok(Self {
             changed: RefCell::default(),
             observed_at: std::cell::Cell::new(None),
+            keys: RefCell::new(keys),
         })
+    }
+
+    /// The text and content group keys, as the committed tables and this
+    /// transaction's writes hold them.
+    pub(crate) fn keys(&self, conn: &Connection) -> Result<RefMut<'_, KeysByHash>> {
+        let mut keys = self.keys.borrow_mut();
+        if keys.is_none() {
+            *keys = Some(KeysByHash::load(conn)?);
+        }
+        Ok(RefMut::map(keys, |keys| {
+            keys.get_or_insert_with(KeysByHash::default)
+        }))
+    }
+
+    /// The keys, for the writer to keep once the transaction has committed.
+    pub(crate) fn into_keys(self) -> Option<KeysByHash> {
+        self.keys.into_inner()
     }
 
     /// Records a message before its row changes or is inserted, or one the

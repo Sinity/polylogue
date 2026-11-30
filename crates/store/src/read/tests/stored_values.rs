@@ -1,4 +1,4 @@
-//! What a reader makes of stored time accuracy and message attributes.
+//! What a reader makes of stored time accuracy and message production records.
 
 use crate::StoreError;
 use crate::fixture::writer::{WriterArchive, message_in};
@@ -57,8 +57,8 @@ fn bounded_times_survive_storage() {
     );
 }
 
-/// One stored message whose attributes `attrs_json` then replaces, read.
-fn read_with_attrs(attrs_json: &str) -> StoreError {
+/// One stored message whose `column` then holds `value`, read.
+fn read_with(column: &str, value: &str) -> StoreError {
     let mut w = WriterArchive::new();
     w.write(
         "decode",
@@ -73,7 +73,7 @@ fn read_with_attrs(attrs_json: &str) -> StoreError {
     let index = rusqlite::Connection::open(w.archive.paths.index_db()).unwrap();
     assert_eq!(
         index
-            .execute("UPDATE message SET attrs_json = ?1", [attrs_json])
+            .execute(&format!("UPDATE message SET {column} = ?1"), [value])
             .unwrap(),
         1
     );
@@ -85,19 +85,24 @@ fn read_with_attrs(attrs_json: &str) -> StoreError {
         .unwrap_err()
 }
 
-/// Attributes that do not parse, or an `attrs` entry that is not an object,
-/// are a read error, never empty attributes.
+/// A production record, quota or reported cost of a shape its type does not
+/// take is a read error, never an empty value. (The columns hold valid JSON
+/// only.)
 #[test]
-fn unreadable_message_attrs_fail_the_read() {
-    for attrs in ["{not json", "{\"attrs\":[1]}"] {
-        let error = read_with_attrs(attrs);
+fn unparseable_production_columns_fail_the_read() {
+    for (column, what) in [
+        ("production_json", "an unparseable production record"),
+        ("quota_json", "an unparseable quota"),
+        ("reported_cost_usd", "an unparseable reported cost"),
+    ] {
+        let error = read_with(column, "\"not a record\"");
+        let wanted = format!("message claude-code:decode-message has {what}");
         assert!(
             matches!(
                 &error,
-                StoreError::StoredValue { column: Some(0), reason }
-                    if reason == "message claude-code:decode-message has unparseable attributes"
+                StoreError::StoredValue { column: Some(0), reason } if *reason == wanted
             ),
-            "{attrs}: {error:?}"
+            "{column}: {error:?}"
         );
     }
 }

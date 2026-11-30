@@ -358,6 +358,8 @@ CREATE TABLE content_group (
 CREATE UNIQUE INDEX content_group_hash ON content_group(hash);
 
 -- One distinct text: its hashes, search membership and place in a content group.
+-- `hash` is unique by the index writer's map of text keys (keys_by_hash.rs),
+-- which is the only writer and the only lookup by hash.
 CREATE TABLE text (
   id                INTEGER PRIMARY KEY AUTOINCREMENT, -- the rowid of its full-text entries; never reused
   normalized_hash   BLOB NOT NULL,           -- BLAKE3 of NFC UTF-8
@@ -367,7 +369,6 @@ CREATE TABLE text (
   start             INTEGER NOT NULL,
   length            INTEGER NOT NULL
 ) STRICT;
-CREATE UNIQUE INDEX text_hash ON text(hash);
 CREATE INDEX text_group_member ON text(group_id);
 CREATE INDEX text_normalized ON text(normalized_hash, id);
 

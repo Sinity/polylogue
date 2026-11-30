@@ -236,10 +236,10 @@ pub fn quota(reader: &Reader<'_>, now: i64, known: &[(&str, &[QuotaLimit])]) -> 
     };
     {
         let mut stmt = conn.prepare(
-            "SELECT s.origin, m.at, json_extract(m.attrs_json, '$.production.quota')
+            "SELECT s.origin, m.at, m.quota_json
              FROM message m JOIN session s ON s.pk = m.session_pk
              WHERE m.at IS NOT NULL
-               AND json_extract(m.attrs_json, '$.production.quota') IS NOT NULL
+               AND m.quota_json IS NOT NULL
              ORDER BY m.at",
         )?;
         let rows = stmt.query_map([], |r| <(String, i64, String)>::try_from(r))?;
@@ -674,9 +674,9 @@ pub fn current_cached(
             <(i64, String, i64, i64)>::try_from(row)
         })?;
         let mut samples = conn.prepare(
-            "SELECT at, json_extract(attrs_json, '$.production.quota') FROM message
+            "SELECT at, quota_json FROM message
          WHERE session_pk = ?1 AND at >= ?2
-           AND json_extract(attrs_json, '$.production.quota') IS NOT NULL",
+           AND quota_json IS NOT NULL",
         )?;
         for session in recent {
             let (session, tool, last_activity, changed) = session?;

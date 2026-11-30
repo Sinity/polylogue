@@ -319,7 +319,7 @@ pub(crate) fn response_cost_unknown() -> String {
 }
 
 pub(crate) const RESPONSE_ROWS: &str = "m.role = 'assistant' AND m.written_by = 'model'
- AND coalesce(json_extract(m.attrs_json, '$.production.response_boundary_unknown'), 0) = 0
+ AND coalesce(m.response_boundary_unknown, 0) = 0
  AND m.session_pk NOT IN (SELECT e.session_pk FROM event e WHERE e.kind='response_boundaries_unknown' AND e.session_pk IS NOT NULL)";
 
 /// The `own` population (docs/measures.md, populations): each recorded

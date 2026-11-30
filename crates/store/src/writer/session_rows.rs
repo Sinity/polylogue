@@ -433,8 +433,9 @@ impl<'c> CompositionWork<'_, 'c> {
         for session in session_work {
             self.settle_session(&session)?;
         }
-        parses::remove_released_texts(self.tx(), &released_texts)?;
-        parses::remove_released_groups(self.tx(), &released_groups)?;
+        let mut keys = self.context.changes.keys(self.tx())?;
+        parses::remove_released_texts(self.tx(), &mut keys, &released_texts)?;
+        parses::remove_released_groups(self.tx(), &mut keys, &released_groups)?;
         Ok(())
     }
 
@@ -733,7 +734,6 @@ impl<'c> CompositionWork<'_, 'c> {
                 start: r.start,
                 end: r.end,
                 in_progress,
-                time: crate::encoding::time_bytes(message.at, message.time_accuracy())?,
                 version: &r.hash,
                 layout: layout.as_deref(),
                 words: value.words,
@@ -1023,7 +1023,10 @@ impl<'c> CompositionWork<'_, 'c> {
         for (idx, (block, piece)) in m.blocks.iter().zip(&value.pieces).enumerate() {
             let text_id = value.texts[idx]
                 .as_ref()
-                .map(|hash| crate::text_rows::resolve(self.tx(), hash, None))
+                .map(|hash| {
+                    let mut keys = self.context.changes.keys(self.tx())?;
+                    crate::text_rows::resolve(self.tx(), &mut keys, hash, None)
+                })
                 .transpose()?;
             let (kind, call_id, attachment) = match block {
                 Block::Text { .. } => ("text", None, None),
@@ -1976,7 +1979,6 @@ struct MainRouteParse<'a> {
     start: i64,
     end: i64,
     in_progress: bool,
-    time: Vec<u8>,
     version: &'a [u8],
     layout: Option<&'a [u8]>,
 }
@@ -1994,7 +1996,9 @@ const MESSAGE_COLUMNS: &[&str] = &[
     "at",
     "at_until",
     "at_precision",
-    "at_time",
+    "at_quality",
+    "at_ns",
+    "at_until_ns",
     "parent_id",
     "input_tokens",
     "output_tokens",
@@ -2010,7 +2014,10 @@ const MESSAGE_COLUMNS: &[&str] = &[
     "stop_reason",
     "duration_ms",
     "words",
-    "attrs_json",
+    "response_boundary_unknown",
+    "quota_json",
+    "production_json",
+    "reported_cost_usd",
     "session_order",
     "input_pk",
     "source_chain",
@@ -2018,7 +2025,7 @@ const MESSAGE_COLUMNS: &[&str] = &[
     "source_length",
     "in_progress",
 ];
-const CONTENT_COLUMNS: usize = 27;
+const CONTENT_COLUMNS: usize = 32;
 
 /// A block layout worth storing: `None` for a message holding every block.
 fn layout_column(selection: &polylogue_model::bundle::ShownBlocks) -> Result<Option<Vec<u8>>> {
@@ -2037,22 +2044,18 @@ fn layout_column(selection: &polylogue_model::bundle::ShownBlocks) -> Result<Opt
 
 fn message_columns(m: &Message, main: MainRouteParse<'_>) -> Result<Vec<Value>> {
     let author = polylogue_model::WrittenBy::of(m);
-    let attrs = {
-        let mut a = serde_json::Map::new();
-        if !m.attrs.is_empty() {
-            a.insert("attrs".into(), Json::Object(m.attrs.clone()));
-        }
-        if let Some(c) = &m.reported_cost_usd {
-            a.insert("reported_cost_usd".into(), c.clone().into());
-        }
-        if !m.production.is_empty() {
-            a.insert(
-                "production".into(),
-                serde_json::to_value(&m.production).unwrap_or_default(),
-            );
-        }
-        (!a.is_empty()).then(|| serde_json::Value::Object(a).to_string())
-    };
+    // The facts queries test have their own columns; the rest of the
+    // production record is kept whole.
+    let mut production = m.production.clone();
+    let quota = production
+        .quota
+        .take()
+        .map(|quota| serde_json::to_string(&quota))
+        .transpose()?;
+    let response_boundary_unknown = production.response_boundary_unknown.take();
+    let production = (!production.is_empty())
+        .then(|| serde_json::to_string(&production))
+        .transpose()?;
     let time = crate::encoding::TimeColumns::of(m.at, m.time_accuracy());
     let u = &m.usage;
     // A count beyond SQLite's integer range is unknown, never wrapped.
@@ -2070,7 +2073,9 @@ fn message_columns(m: &Message, main: MainRouteParse<'_>) -> Result<Vec<Value>> 
         int(time.at),
         int(time.until),
         text(time.precision_name().map(str::to_owned)),
-        Value::Blob(main.time),
+        Value::Text(m.at_quality.as_str().to_owned()),
+        Value::Integer(time.at_ns),
+        int(time.until_ns),
         text(m.parent.as_ref().map(ToString::to_string)),
         int(n(u.input)),
         int(n(u.output)),
@@ -2092,7 +2097,10 @@ fn message_columns(m: &Message, main: MainRouteParse<'_>) -> Result<Vec<Value>> 
         text(m.stop_reason.clone()),
         int(n(m.duration_ms)),
         Value::Integer(main.words),
-        text(attrs),
+        int(response_boundary_unknown.map(i64::from)),
+        text(quota),
+        text(production),
+        text(m.reported_cost_usd.as_ref().map(ToString::to_string)),
         Value::Blob(main.order.to_owned()),
         Value::Integer(main.input_pk),
         Value::Integer(main.chain),

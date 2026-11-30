@@ -7,11 +7,13 @@
 //! Groups are made off the writer (the parse workers compress them) and
 //! never change once stored, and a group's key is never given to another
 //! group, so a reference read once stays valid while the group exists.
+use crate::keys_by_hash::KeysByHash;
 use crate::row::Rows as _;
 use crate::{Result, StoreError};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _};
 use std::cell::RefCell;
 use std::ops::Range;
+use std::sync::Arc;
 
 /// Uncompressed bytes a group collects before it is closed. A piece longer
 /// than this is a group of its own.
@@ -23,11 +25,22 @@ const LEVEL: i32 = 3;
 const KEPT_GROUP_BYTES: usize = 4 * GROUP_BYTES;
 
 /// One compressed group and the hash that names it: two equal groups are one
-/// row.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+/// row. A group compressed in this process also holds its decoded bytes,
+/// which the writer hands to [`DECODED`] when it stores the group, so the
+/// transaction's composition and the summaries that follow it read them
+/// without decoding; a group read back from a staged file has none.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Group {
     pub(crate) hash: [u8; 32],
     pub(crate) body: Vec<u8>,
+    #[serde(skip)]
+    decoded: Option<Arc<[u8]>>,
+}
+
+impl PartialEq for Group {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.body == other.body
+    }
 }
 
 impl Group {
@@ -43,8 +56,85 @@ impl Group {
         Ok(Self {
             hash: *blake3::hash(&body).as_bytes(),
             body,
+            decoded: Some(Arc::from(bytes)),
         })
     }
+
+    /// Makes the group's decoded bytes readable from [`DECODED`].
+    fn hand_on(&self) {
+        if let Some(decoded) = &self.decoded {
+            DECODED.remember(self.hash, Arc::clone(decoded));
+        }
+    }
+}
+
+/// Decoded bytes the cache of recently stored and read groups holds at
+/// most: about two index batches of content (a batch is 64 MiB of source),
+/// so the summaries that follow a commit find what it wrote.
+const DECODED_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Decoded group bytes by the hash of the compressed group. Equal compressed
+/// bytes decode to equal bytes, so an entry is right for every archive,
+/// connection and snapshot; entries leave oldest first.
+static DECODED: DecodedGroups = DecodedGroups(std::sync::Mutex::new(DecodedInner {
+    groups: None,
+    order: std::collections::VecDeque::new(),
+    bytes: 0,
+}));
+
+struct DecodedGroups(std::sync::Mutex<DecodedInner>);
+
+struct DecodedInner {
+    groups: Option<std::collections::HashMap<[u8; 32], Arc<[u8]>>>,
+    order: std::collections::VecDeque<[u8; 32]>,
+    bytes: usize,
+}
+
+impl DecodedGroups {
+    fn get(&self, hash: &[u8; 32]) -> Option<Arc<[u8]>> {
+        let inner = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.groups.as_ref()?.get(hash).cloned()
+    }
+
+    fn remember(&self, hash: [u8; 32], decoded: Arc<[u8]>) {
+        if decoded.len() > KEPT_GROUP_BYTES {
+            return;
+        }
+        let mut inner = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inner = &mut *inner;
+        let groups = inner.groups.get_or_insert_with(Default::default);
+        if groups.contains_key(&hash) {
+            return;
+        }
+        inner.bytes += decoded.len();
+        groups.insert(hash, decoded);
+        inner.order.push_back(hash);
+        while inner.bytes > DECODED_CACHE_BYTES {
+            let Some(oldest) = inner.order.pop_front() else {
+                break;
+            };
+            if let Some(left) = groups.remove(&oldest) {
+                inner.bytes -= left.len();
+            }
+        }
+    }
+}
+
+/// The decoded bytes of the group whose compressed bytes are `body`, from
+/// the cache or decoded and kept there.
+fn decoded_group(hash: [u8; 32], body: impl FnOnce() -> Result<Vec<u8>>) -> Result<Arc<[u8]>> {
+    if let Some(decoded) = DECODED.get(&hash) {
+        return Ok(decoded);
+    }
+    let decoded: Arc<[u8]> = Arc::from(decode(&body()?)?);
+    DECODED.remember(hash, Arc::clone(&decoded));
+    Ok(decoded)
 }
 
 /// Where a piece lies in the groups prepared with it: the group's place in
@@ -141,18 +231,29 @@ impl Packer {
 }
 
 /// The row of a group, stored once: a group already stored with the same
-/// bytes is shared.
-pub(crate) fn store(conn: &Connection, group: &Group) -> Result<i64> {
-    let stored: Option<i64> = conn.value(
-        "SELECT id FROM content_group WHERE hash=?1",
-        [group.hash.as_slice()],
-    )?;
-    if let Some(id) = stored {
+/// bytes is shared. The writer's keys answer for groups it knows; a group
+/// stored by another connection (test archives) is found by the unique
+/// index on its hash.
+pub(crate) fn store(conn: &Connection, keys: &mut KeysByHash, group: &Group) -> Result<i64> {
+    group.hand_on();
+    if let Some(id) = keys.group(&group.hash) {
         return Ok(id);
     }
-    conn.prepare_cached("INSERT INTO content_group(hash,body) VALUES (?1,?2)")?
-        .execute(rusqlite::params![group.hash.as_slice(), group.body])?;
-    Ok(conn.last_insert_rowid())
+    let inserted: Option<i64> = conn.value(
+        "INSERT INTO content_group(hash,body) VALUES (?1,?2) ON CONFLICT(hash) DO NOTHING RETURNING id",
+        rusqlite::params![group.hash.as_slice(), group.body],
+    )?;
+    let id = match inserted {
+        Some(id) => id,
+        None => conn
+            .value(
+                "SELECT id FROM content_group WHERE hash=?1",
+                [group.hash.as_slice()],
+            )?
+            .ok_or_else(|| StoreError::internal("a group's insert conflicted with no row"))?,
+    };
+    keys.group_added(group.hash, id);
+    Ok(id)
 }
 
 /// The rows of one list of prepared groups, each stored when a row first
@@ -174,13 +275,14 @@ impl<'g> StoredGroupRows<'g> {
     pub(crate) fn place(
         &mut self,
         conn: &Connection,
+        keys: &mut KeysByHash,
         placed: PieceLocation,
     ) -> Result<ContentRange> {
         let group = self.groups.get(placed.group)?;
         let row = match self.rows[placed.group] {
             Some(row) => row,
             None => {
-                let row = store(conn, group)?;
+                let row = store(conn, keys, group)?;
                 self.rows[placed.group] = Some(row);
                 row
             }
@@ -191,6 +293,44 @@ impl<'g> StoredGroupRows<'g> {
             length: to_i64(placed.length)?,
         })
     }
+}
+
+/// The provider fields of message `message_pk`: from the header of its main
+/// parse's piece (`encoding::message_content`, the message without its
+/// blocks), which the content field group always comes from. A message
+/// written without a parse (test archives) has none.
+pub(crate) fn message_attrs(
+    conn: &Connection,
+    reader: &mut Reader,
+    message_pk: impl rusqlite::ToSql,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let range: Option<ContentRange> = conn
+        .prepare_cached(
+            "SELECT r.content_group, r.content_start, r.content_length
+             FROM message m JOIN message_parse r
+             ON r.input_pk=m.input_pk AND r.chain=m.source_chain AND r.source_start=m.source_start
+                AND r.hash=m.version_hash
+             WHERE m.pk=?1 ORDER BY r.message_id=m.id DESC LIMIT 1",
+        )?
+        .query_row([message_pk], |row| {
+            Ok(ContentRange {
+                group: row.get(0)?,
+                start: row.get(1)?,
+                length: row.get(2)?,
+            })
+        })
+        .optional()?;
+    let Some(range) = range else {
+        return Ok(serde_json::Map::new());
+    };
+    let piece = reader.bytes(conn, range)?;
+    let header = parts(piece)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| StoreError::stored(0, "a message piece has no header"))?;
+    let message: polylogue_model::Message = serde_json::from_slice(&piece[header])
+        .map_err(|_| StoreError::stored(0, "a message piece's header is unreadable"))?;
+    Ok(message.attrs)
 }
 
 /// A stored piece: its group's row, start and length.
@@ -268,14 +408,18 @@ pub(crate) fn sql_for(expression: &str, row: &str) -> String {
 /// Removes a group once no text, message parse or event parse names it.
 /// The session rows name only pieces of the parses present, so a group no
 /// reading names is named by nothing.
-pub(crate) fn release(conn: &Connection, group: i64) -> Result<()> {
-    conn.prepare_cached(
+pub(crate) fn release(conn: &Connection, keys: &mut KeysByHash, group: i64) -> Result<()> {
+    let removed: Option<[u8; 32]> = conn.value(
         "DELETE FROM content_group WHERE id=?1
          AND NOT EXISTS(SELECT 1 FROM text WHERE group_id=?1)
          AND NOT EXISTS(SELECT 1 FROM message_parse WHERE content_group=?1)
-         AND NOT EXISTS(SELECT 1 FROM event_parse WHERE content_group=?1)",
-    )?
-    .execute([group])?;
+         AND NOT EXISTS(SELECT 1 FROM event_parse WHERE content_group=?1)
+         RETURNING hash",
+        [group],
+    )?;
+    if let Some(hash) = removed {
+        keys.group_removed(&hash);
+    }
     Ok(())
 }
 
@@ -289,7 +433,9 @@ pub(crate) fn store_piece(
 ) -> Result<ContentPiece> {
     let mut bytes = body.to_vec();
     bytes.extend_from_slice(data.unwrap_or_default());
-    let group = store(conn, &Group::compress(&bytes)?)?;
+    // Test archives write beside the writer; the unique index finds a
+    // group already stored.
+    let group = store(conn, &mut KeysByHash::default(), &Group::compress(&bytes)?)?;
     Ok(ContentPiece {
         group,
         start: 0,
@@ -384,7 +530,7 @@ fn matching(
 /// never reused, so the decoded group stays right across transactions.
 #[derive(Default)]
 pub(crate) struct Reader {
-    last: Option<(i64, Vec<u8>)>,
+    last: Option<(i64, Arc<[u8]>)>,
 }
 
 impl Reader {
@@ -394,13 +540,20 @@ impl Reader {
             .as_ref()
             .is_none_or(|(id, _)| *id != stretch.group)
         {
-            let body: Vec<u8> = conn
+            let hash: [u8; 32] = conn
                 .value(
-                    "SELECT body FROM content_group WHERE id=?1",
+                    "SELECT hash FROM content_group WHERE id=?1",
                     [stretch.group],
                 )?
                 .ok_or_else(|| StoreError::stored(0, "a stored piece names no group"))?;
-            self.last = Some((stretch.group, decode(&body)?));
+            let decoded = decoded_group(hash, || {
+                conn.value(
+                    "SELECT body FROM content_group WHERE id=?1",
+                    [stretch.group],
+                )?
+                .ok_or_else(|| StoreError::stored(0, "a stored piece names no group"))
+            })?;
+            self.last = Some((stretch.group, decoded));
         }
         let decoded = &self.last.as_ref().expect("just read").1;
         decoded
@@ -418,6 +571,9 @@ impl Reader {
     }
 }
 
+/// A group's compressed bytes and, once decoded, its decoded bytes.
+type KeptGroup = (Vec<u8>, Option<Arc<[u8]>>);
+
 thread_local! {
     /// Each worker reuses its compression context: creating one per group
     /// costs more than compressing a small group.
@@ -425,7 +581,7 @@ thread_local! {
     /// The compressed and decoded bytes of the group this thread last read
     /// by its body. Groups are compared by their bytes, so the entry is right
     /// for any connection and any snapshot.
-    static LAST_GROUP: RefCell<(Vec<u8>, Vec<u8>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+    static LAST_GROUP: RefCell<KeptGroup> = const { RefCell::new((Vec::new(), None)) };
 }
 
 /// The bytes at `start..start + length` of the group `body`. Consecutive
@@ -434,14 +590,14 @@ pub(crate) fn slice(body: &[u8], start: i64, length: i64) -> Result<Vec<u8>> {
     let range = range(start, length)?;
     LAST_GROUP.with(|last| {
         let mut last = last.borrow_mut();
-        if last.0 != body {
-            let decoded = decode(body)?;
+        if last.0 != body || last.1.is_none() {
+            let decoded = decoded_group(*blake3::hash(body).as_bytes(), || Ok(body.to_vec()))?;
             if decoded.len() > KEPT_GROUP_BYTES {
                 return within(&decoded, range).map(<[u8]>::to_vec);
             }
-            *last = (body.to_vec(), decoded);
+            *last = (body.to_vec(), Some(decoded));
         }
-        within(&last.1, range).map(<[u8]>::to_vec)
+        within(last.1.as_deref().unwrap_or_default(), range).map(<[u8]>::to_vec)
     })
 }
 

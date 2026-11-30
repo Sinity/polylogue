@@ -90,9 +90,10 @@ fn unmarked_sessions_do_not_read_all_message_rows_and_marks_without_capture_clea
     use crate::fixture::writer::{WriterArchive, message_in};
     use polylogue_model::{Role, Session, SessionId, SessionKind};
     // Two sessions of 256 prompts each, every row large enough that their
-    // rows exceed the reading connection's cache.
+    // rows exceed the reading connection's cache: a 2 KB production record
+    // stays on the message row.
     let mut fixture = WriterArchive::new();
-    let kept = serde_json::Value::String("x".repeat(2048));
+    let kept = "x".repeat(2048);
     fixture.write_many(
         ["gemini:withdrawn", "gemini:other"]
             .into_iter()
@@ -100,7 +101,7 @@ fn unmarked_sessions_do_not_read_all_message_rows_and_marks_without_capture_clea
                 let messages = (1..=256)
                     .map(|i| {
                         let mut m = message_in(id, &format!("{id}-{i}"), Role::User, i, vec![]);
-                        m.attrs.insert("kept".into(), kept.clone());
+                        m.production.phase = Some(kept.clone());
                         m
                     })
                     .collect();

@@ -1,5 +1,6 @@
 use super::*;
 use crate::content::GROUP_BYTES;
+use crate::keys_by_hash::KeysByHash;
 use crate::text_rows::{remove, resolve};
 
 fn hash(text: &str) -> [u8; 32] {
@@ -103,19 +104,26 @@ fn prepared_texts_survive_a_staged_step_and_refuse_a_missing_group() {
 #[test]
 fn the_writer_stores_a_group_once_and_removes_it_with_its_last_text() {
     let mut conn = index();
+    let mut keys = KeysByHash::default();
     let prepared = PreparedTexts::pack(["kept", "removed", "never new"]).unwrap();
     let tx = conn.transaction().unwrap();
-    let kept = resolve(&tx, &hash("kept"), prepared.get(&hash("kept"))).unwrap();
-    let removed = resolve(&tx, &hash("removed"), prepared.get(&hash("removed"))).unwrap();
+    let kept = resolve(&tx, &mut keys, &hash("kept"), prepared.get(&hash("kept"))).unwrap();
+    let removed = resolve(
+        &tx,
+        &mut keys,
+        &hash("removed"),
+        prepared.get(&hash("removed")),
+    )
+    .unwrap();
     tx.commit().unwrap();
     assert_eq!(count(&conn, "content_group"), 1);
     assert_eq!(read(&conn, kept).unwrap(), "kept");
     assert_eq!(read(&conn, removed).unwrap(), "removed");
 
-    remove(&conn, removed).unwrap();
+    remove(&conn, &mut keys, removed).unwrap();
     assert_eq!(count(&conn, "content_group"), 1);
     assert_eq!(read(&conn, kept).unwrap(), "kept");
-    remove(&conn, kept).unwrap();
+    remove(&conn, &mut keys, kept).unwrap();
     assert_eq!(count(&conn, "content_group"), 0);
     assert_eq!(count(&conn, "text"), 0);
 }
@@ -123,25 +131,44 @@ fn the_writer_stores_a_group_once_and_removes_it_with_its_last_text() {
 #[test]
 fn an_equal_group_is_one_row_across_steps_and_a_rolled_back_group_is_stored_again() {
     let mut conn = index();
+    let mut keys = KeysByHash::default();
     let first = PreparedTexts::pack(["shared", "first only"]).unwrap();
-    let id = resolve(&conn, &hash("shared"), first.get(&hash("shared"))).unwrap();
+    let id = resolve(
+        &conn,
+        &mut keys,
+        &hash("shared"),
+        first.get(&hash("shared")),
+    )
+    .unwrap();
     // A later step whose group has the same bytes shares the stored row.
     let same = PreparedTexts::pack(["shared", "first only"]).unwrap();
-    let other = resolve(&conn, &hash("first only"), same.get(&hash("first only"))).unwrap();
+    let other = resolve(
+        &conn,
+        &mut keys,
+        &hash("first only"),
+        same.get(&hash("first only")),
+    )
+    .unwrap();
     assert_eq!(count(&conn, "content_group"), 1);
     assert_eq!(read(&conn, other).unwrap(), "first only");
     let later = PreparedTexts::pack(["shared", "fresh"]).unwrap();
     {
+        // The transaction takes the keys, as the writer's change record
+        // does, and they go with it when it rolls back.
+        let mut keys = keys;
         let tx = conn.transaction().unwrap();
-        let again = resolve(&tx, &hash("shared"), later.get(&hash("shared"))).unwrap();
+        let again = resolve(&tx, &mut keys, &hash("shared"), later.get(&hash("shared"))).unwrap();
         assert_eq!(again, id);
         assert_eq!(count(&tx, "content_group"), 1);
-        resolve(&tx, &hash("fresh"), later.get(&hash("fresh"))).unwrap();
+        resolve(&tx, &mut keys, &hash("fresh"), later.get(&hash("fresh"))).unwrap();
         assert_eq!(count(&tx, "content_group"), 2);
         // Rolled back with its group.
     }
     assert_eq!(count(&conn, "content_group"), 1);
-    let fresh = resolve(&conn, &hash("fresh"), later.get(&hash("fresh"))).unwrap();
+    // The next transaction reads the keys again.
+    let mut keys = KeysByHash::load(&conn).unwrap();
+    assert_eq!(keys.text(&hash("fresh")), None);
+    let fresh = resolve(&conn, &mut keys, &hash("fresh"), later.get(&hash("fresh"))).unwrap();
     assert_eq!(read(&conn, fresh).unwrap(), "fresh");
     assert_eq!(read(&conn, id).unwrap(), "shared");
     assert_eq!(count(&conn, "content_group"), 2);
