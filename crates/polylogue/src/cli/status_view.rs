@@ -196,17 +196,16 @@ impl Headline {
                 Some(left) => words.push_str(&format!(
                     " · {}",
                     if left.left_seconds.is_some() {
-                        left.words.trim_end_matches(" in all").to_owned()
+                        left.words.as_str()
                     } else {
-                        "not enough yet to say how long".to_owned()
+                        "not enough yet to say how long"
                     }
                 )),
                 None => {
-                    if let Some(latest) = gaps
-                        .iter()
-                        .filter_map(|m| m.left_seconds)
-                        .max_by_key(|[_, latest]| *latest)
-                    {
+                    if let Some(latest) = gaps.iter().try_fold([0, 0], |[soonest, latest], gap| {
+                        gap.left_seconds
+                            .map(|[s, l]| [soonest.max(s), latest.max(l)])
+                    }) {
                         words.push_str(&format!(" · {}", time_left(latest)));
                     }
                 }
@@ -214,7 +213,18 @@ impl Headline {
             return Self::Working(words);
         }
         if !status.caught_up {
-            return Self::Working("checking for new files".into());
+            return Self::Working(
+                if status
+                    .work
+                    .iter()
+                    .any(|stage| stage.name == stages::IMPORT && stage.ended.is_none())
+                {
+                    "importing files"
+                } else {
+                    "checking for new files"
+                }
+                .into(),
+            );
         }
         let looped = &status.loop_status;
         let checked = looped.last_pass_at.map(|at| {
@@ -341,10 +351,10 @@ fn now(status: &Answer, view: &View<'_>) -> Vec<String> {
         if let Some(reached) = stage.reached {
             let date = view.date(reached.unix_ms());
             lines.push(view.dim(&match stage.name.as_str() {
-                stages::PARSING => format!(
-                    "parsed back to {date}: sessions since then are complete; older ones appear as they are parsed"
+                stages::PARSING => format!("latest batch reached files observed on {date}"),
+                stages::SEARCH => format!(
+                    "searchable back to {date}; a search says when it may miss older matches"
                 ),
-                stages::SEARCH => format!("searchable back to {date}; a search says when it may miss older matches"),
                 _ => format!("done back to {date}"),
             }));
         }
@@ -535,6 +545,38 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
             count_words(store.tool_calls),
             count_words(store.documents)
         ));
+        if let Some(latest) = status
+            .origins
+            .iter()
+            .filter_map(|origin| origin.newest_active)
+            .max()
+        {
+            lines.push(format!(
+                "latest activity in readable sessions: {}",
+                view.time(latest.unix_ms())
+            ));
+        }
+        if store.summaries_pending > 0 {
+            lines.push(format!(
+                "titles, counts and transcript lines pending for {} sessions",
+                count_words(store.summaries_pending)
+            ));
+        }
+        if store.search_pending > 0 {
+            let bound = if store.search_pending_is_minimum {
+                "more than "
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "search filling · {bound}{} entries pending",
+                count_words(store.search_pending)
+            ));
+        } else if status.caught_up {
+            lines.push("search ready".into());
+        } else {
+            lines.push("search has caught up with text available so far".into());
+        }
     } else if let Some(error) = &status.totals_error {
         lines.push(view.error(&format!("totals unavailable: {error}")));
     }
@@ -582,14 +624,31 @@ fn files(status: &Answer, view: &View<'_>) -> Vec<String> {
         first.push_str(&view.dim(" · counted before the restart"));
     }
     lines.push(first);
-    let read = total(FileState::Read) + total(FileState::Growing) + total(FileState::Repeated);
+    let read = total(FileState::Read);
     let parsing =
         total(FileState::NotRead) + total(FileState::ReadAgain) + total(FileState::NewLines);
-    let mut parts = vec![format!("{} parsed into sessions", count_words(read))];
-    if parsing > 0 {
-        parts.push(format!("{} being parsed", count_words(parsing)));
+    if read + parsing > 0 {
+        let mut progress = format!(
+            "{} of {} files parsed",
+            count_words(read),
+            count_words(read + parsing)
+        );
+        if parsing > 0 {
+            progress.push_str(&format!(" · {} pending", count_words(parsing)));
+        }
+        lines.push(progress);
     }
-    lines.push(parts.join(" · "));
+    let growing = total(FileState::Growing);
+    if growing > 0 {
+        lines.push(format!(
+            "{} partly read, waiting for a trailing record",
+            count_words(growing)
+        ));
+    }
+    let repeated = total(FileState::Repeated);
+    if repeated > 0 {
+        lines.push(format!("{} covered by a newer copy", count_words(repeated)));
+    }
     // Side files by origin and kind, from the links made when they were
     // stored; without links yet, by origin from the counts.
     let side = total(FileState::Side);
@@ -948,7 +1007,7 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
                 parts.push(view.error(error));
             }
             if collected > 0 {
-                parts.push(format!("{} collected", count_words(collected)));
+                parts.push(format!("{} discovered", count_words(collected)));
             }
             let mut reasons: Vec<(&str, u64)> = ignored.into_iter().collect();
             reasons.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));

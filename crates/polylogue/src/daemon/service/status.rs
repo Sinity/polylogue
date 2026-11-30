@@ -151,6 +151,7 @@ impl StatusSnapshot {
     pub(crate) fn clear(&self, d: &Daemon) {
         *self.latest.locked() =
             LatestSnapshot::NotRead(crate::protocol::status::NotReadSince::Install);
+        *self.progress.locked() = Default::default();
         d.status.changed();
     }
 
@@ -332,8 +333,14 @@ fn compose(
         }
         None => d.missing_at(Vec::new(), &loop_status),
     };
-    let time_left = d.status_snapshot.time_left();
-    with_time_left(&mut missing, &work, &time_left);
+    let time_left = snapshot
+        .map(|_| d.status_snapshot.time_left())
+        .filter(|left| !left.kinds.is_empty());
+    if let Some(left) = &time_left {
+        with_time_left(&mut missing, &work, left);
+    } else {
+        with_stage_time_left(&mut missing, &work);
+    }
     problems.extend(loop_status.last_pass.errors.iter().map(ToString::to_string));
     problems.extend(
         loop_status
@@ -392,7 +399,7 @@ fn compose(
         changes,
         caught_up: false,
         missing: Vec::new(),
-        time_left: (!time_left.kinds.is_empty()).then_some(time_left),
+        time_left,
         work,
         files: None,
         side_files: Vec::new(),
@@ -419,6 +426,12 @@ fn compose(
     if let Some(snapshot) = snapshot {
         fill_from_snapshot(d, &mut status, snapshot, details, now, &mut problems);
         status.caught_up = !status.loop_status.busy
+            && snapshot.missing.is_ok()
+            && status.store.is_some()
+            && status
+                .files
+                .as_ref()
+                .is_some_and(|files| !files.from_previous_run)
             && !polylogue_model::missing::degrades(&missing)
             && snapshot.commits_read >= d.writes.commits_made();
     }

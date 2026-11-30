@@ -89,6 +89,32 @@ fn status_says_what_it_answers_from() {
     assert!(value.notices.is_some() && value.running.is_some());
 }
 
+#[test]
+fn status_is_not_caught_up_when_it_cannot_read_completeness() {
+    let daemon = crate::test_daemon::start("synthetic source");
+    daemon.wait_for(|status| status["caught_up"] == true);
+    let d = &daemon.daemon;
+    let mut snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), d.writes.commits_made());
+    snapshot.missing = Err(polylogue_store::StoreError::ScopeChanged);
+    let reply = compose(
+        d,
+        crate::protocol::status::FiguresFrom::Snapshot {
+            read_at: snapshot.read_at,
+        },
+        Some(&snapshot),
+        StatusParts {
+            vectors: None,
+            whole_log: false,
+            details: false,
+            changes: 0,
+        },
+    );
+    assert_eq!(reply.exit_code(), 5, "{reply:?}");
+    let value = reply.value().unwrap();
+    assert_eq!(value.store.as_ref().map(|store| store.messages), Some(1));
+    assert!(!value.caught_up);
+}
+
 fn status_is_waiting(limit: &polylogue_store::read::limit::ReadLimit) {
     use std::time::{Duration, Instant};
     let until = Instant::now() + Duration::from_secs(10);

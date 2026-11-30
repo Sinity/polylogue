@@ -82,10 +82,10 @@ pub struct Answer {
     /// Changes to what status reports since the daemon started: the loop's
     /// work, and the snapshot read after a commit.
     pub changes: u64,
-    /// Converged for everything found so far: the first check of the
-    /// watched folders is done, no import or other work is running, every
-    /// stored file is read, session details and search are filled (`missing`
-    /// is empty), and this answer was read after the latest commit.
+    /// Actionable work has converged for everything found so far. The
+    /// watched folders have been checked, no import or pass is running,
+    /// and a complete current snapshot confirms no parsing, session
+    /// details or search work is pending.
     pub caught_up: bool,
     /// The work the daemon has not finished, each item with its count and
     /// time left; empty when caught up.

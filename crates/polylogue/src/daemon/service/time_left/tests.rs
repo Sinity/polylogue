@@ -54,7 +54,58 @@ fn a_known_rate_gives_the_expected_range() {
         kind.words,
         "about 10 min left for titles, counts and transcript lines (6,000 sessions, 10/s)"
     );
-    assert_eq!(left.words, "about 10 min left in all");
+    assert_eq!(left.words, "about 10 min left for queued work");
+}
+
+#[test]
+fn frequent_commits_still_give_a_rate() {
+    let start = Instant::now();
+    let samples = sampled(start, 300, 1, |at| at as f64 * 10., |_| 6_000.);
+    let left = samples.time_left(start + Duration::from_secs(300));
+    assert_eq!(only(&left).per_second, Some(10.));
+    assert_eq!(left.left_seconds, Some([600, 600]));
+}
+
+#[test]
+fn capped_queue_has_a_lower_bound_without_a_rate_or_stall() {
+    let start = Instant::now();
+    let mut samples = Samples::default();
+    for s in (0..=300).step_by(10) {
+        let measured = measure(None, None, 0, None, Some((1_000_000, true)), &[], None);
+        samples.record(start + Duration::from_secs(s), measured);
+    }
+    let left = samples.time_left(start + Duration::from_secs(300));
+    let search = only(&left);
+    assert_eq!(search.pending, 1_000_000);
+    assert!(search.at_least);
+    assert_eq!(search.per_second, None);
+    assert_eq!(search.left_seconds, None);
+    assert_eq!(
+        search.words,
+        "no rate measured for search (more than 1,000,000 texts)"
+    );
+}
+
+#[test]
+fn a_growing_summary_queue_has_no_drain_estimate() {
+    let start = Instant::now();
+    let mut samples = Samples::default();
+    for s in (0..=300).step_by(10) {
+        // Each burst adds more than the worker clears between bursts.
+        let pending = 10_000 + if s % 20 == 0 { s } else { s + 200 };
+        let measured = measure(None, None, 0, Some(pending), None, &[], Some(&samples));
+        samples.record(start + Duration::from_secs(s), measured);
+    }
+    let left = samples.time_left(start + Duration::from_secs(300));
+    let summaries = only(&left);
+    assert_eq!(summaries.per_second, None);
+    assert_eq!(summaries.left_seconds, None);
+    assert!(
+        summaries
+            .words
+            .starts_with("the queue for titles, counts and transcript lines has not shrunk"),
+        "{summaries:?}"
+    );
 }
 
 /// The rate halving in the last third of the window widens the range: the
@@ -96,7 +147,7 @@ fn no_history_gives_no_number() {
         "not enough yet to say how long titles, counts and transcript lines will take (100 sessions)"
     );
     assert_eq!(left.left_seconds, None);
-    assert_eq!(left.words, "not enough yet to say how long in all");
+    assert_eq!(left.words, "not enough yet to estimate the queued work");
     let one = sampled(start, 0, 10, |_| 0., |_| 100.);
     assert_eq!(
         one.time_left(start + Duration::from_secs(400)).left_seconds,
@@ -130,7 +181,10 @@ fn no_progress_says_so_instead_of_a_number() {
     let left = samples.time_left(start + Duration::from_secs(400));
     let kind = only(&left);
     assert_eq!(kind.left_seconds, None);
-    assert!(kind.words.starts_with("no progress on "), "{}", kind.words);
+    assert_eq!(
+        kind.words,
+        "the queue for titles, counts and transcript lines has not shrunk for 5 min (50 sessions)"
+    );
 }
 
 /// The kinds run at once: the whole is the longest, bound by bound, and a
@@ -153,7 +207,7 @@ fn the_whole_is_the_longest_kind() {
         kind(WorkKind::Search, Some([720, 800])),
     ]);
     assert_eq!(both.left_seconds, Some([720, 900]));
-    assert_eq!(both.words, "about 12 to 15 min left in all");
+    assert_eq!(both.words, "about 12 to 15 min left for queued work");
     let unknown = TimeLeft::of(vec![
         kind(WorkKind::Parsing, Some([600, 900])),
         kind(WorkKind::Search, None),
