@@ -228,6 +228,22 @@ fn pick_exports<'a>(rows: &'a [Row], target: u64) -> Vec<&'a Row> {
     picked
 }
 
+/// Takes a tail group, spending its stratum's share.
+fn take_tail(
+    group: &Group,
+    left: &mut BTreeMap<String, u64>,
+    chosen: &mut Vec<(Part, String)>,
+    touched: &mut BTreeSet<String>,
+    taken_tail: &mut BTreeSet<String>,
+) {
+    let stratum = group.stratum();
+    let share = left.entry(stratum.clone()).or_default();
+    *share = share.saturating_sub(group.bytes);
+    touched.insert(stratum);
+    taken_tail.insert(group.key.clone());
+    chosen.push((Part::Tail, group.key.clone()));
+}
+
 /// The draw where an index counted messages: the tail's longest sessions
 /// count against their own stratum's share (origin, session-length band,
 /// year), so each band's share of the sample follows the population's;
@@ -276,31 +292,50 @@ fn draw_by_length(
     let mut taken_tail: BTreeSet<String> = BTreeSet::new();
     let mut touched: BTreeSet<String> = BTreeSet::new();
     let mut over_share = Vec::new();
+    // Longest first, each within half a group of what its stratum has left.
     for _ in 0..TAIL_PER_ORIGIN {
         for queue in &queues {
             let found = queue.iter().find(|g| {
-                if taken_tail.contains(&g.key) {
-                    return false;
-                }
-                let stratum = g.stratum();
-                let share = left.get(&stratum).copied().unwrap_or(0);
-                // Within half a group of what the stratum has left, or the
-                // stratum's first group however large.
-                share.saturating_mul(2) >= g.bytes || !touched.contains(&stratum)
+                !taken_tail.contains(&g.key)
+                    && left
+                        .get(&g.stratum())
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_mul(2)
+                        >= g.bytes
             });
             if let Some(group) = found {
-                let stratum = group.stratum();
-                let share = left.entry(stratum.clone()).or_default();
-                if group.bytes > *share && !touched.contains(&stratum) {
-                    over_share.push((stratum.clone(), group.key.clone(), group.bytes, *share));
-                }
-                *share = share.saturating_sub(group.bytes);
-                touched.insert(stratum);
-                taken_tail.insert(group.key.clone());
-                chosen.push((Part::Tail, group.key.clone()));
+                take_tail(group, &mut left, &mut chosen, &mut touched, &mut taken_tail);
             }
         }
     }
+    // An origin with sessions over 10,000 messages none of which fits its
+    // share still gets one: its smallest such session, named as over its
+    // share, rather than a sample without the longest band.
+    for queue in &queues {
+        let long: Vec<&&Group> = queue
+            .iter()
+            .filter(|g| g.messages.is_some_and(|m| m > 10_000))
+            .collect();
+        if long.is_empty() || long.iter().any(|g| taken_tail.contains(&g.key)) {
+            continue;
+        }
+        let smallest = long
+            .iter()
+            .min_by(|a, b| a.bytes.cmp(&b.bytes).then_with(|| a.key.cmp(&b.key)))
+            .expect("not empty");
+        let stratum = smallest.stratum();
+        let share = left.get(&stratum).copied().unwrap_or(0);
+        over_share.push((stratum, smallest.key.clone(), smallest.bytes, share));
+        take_tail(
+            smallest,
+            &mut left,
+            &mut chosen,
+            &mut touched,
+            &mut taken_tail,
+        );
+    }
+    let touched = touched;
     let tail_left_out: Vec<(String, u64)> = pool
         .iter()
         .filter(|g| long_or_large(g) && !taken_tail.contains(&g.key))
