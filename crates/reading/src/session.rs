@@ -250,9 +250,12 @@ impl SessionReading {
         let mut runs = compose::runs(reader, &composed, options)?;
         let omission = window::apply(reader, &composed, &mut runs, &mut accepted, &scope.session)?;
         still_wanted(reader)?;
-        let read_session = reader
+        let mut read_session = reader
             .session(&scope.session)?
             .ok_or_else(|| Error::not_found(format!("no session {}", scope.session)))?;
+        // The header and opening card describe the session. Its archived
+        // instructions belong to the original session record in the stream.
+        read_session.instructions = None;
         let inherited_messages = if !options.inherited() && options.view != View::Context {
             let mut total = 0;
             for (at, part) in composed.parts.iter().enumerate() {
@@ -288,9 +291,13 @@ impl SessionReading {
             },
         );
         let mut header = header(reader, &scope.session, &request.target, options)?;
-        if scope.logical {
-            header.kind = compose::logical_header(reader, &scope.session, &composed)?;
-        }
+        header.kind = if scope.logical {
+            compose::logical_header(reader, &scope.session, &composed)?
+        } else {
+            HeaderKind::Session {
+                session: Box::new(read_session),
+            }
+        };
         let omission = if let Some(omission) = omission {
             let item = ReadItem {
                 source: Source::record(&request.target),
@@ -473,7 +480,7 @@ pub(super) fn page(
     operation: &Arc<crate::operation::Context>,
     scope: Scope,
 ) -> Result<(ReadPage, Vec<polylogue_model::user::SeenMark>), Error> {
-    let (_, _, digest) = super::page_terms(request);
+    let (_, limits, digest) = super::page_terms(request);
     let key = super::cursor_seal(reader)?;
     let opened = request
         .cursor
@@ -487,7 +494,35 @@ pub(super) fn page(
         })
         .transpose()?;
     let reading = SessionReading::open(reader, request, operation, scope, opened.as_ref())?;
-    cut::page(reader, services, request, operation, &reading, opened, key)
+    let bound = limits.bytes.get();
+    let mut room = bound;
+    loop {
+        let result = cut::page(
+            reader,
+            services,
+            request,
+            operation,
+            &reading,
+            (opened.as_ref(), &key),
+            room,
+        )?;
+        if request.options.view != View::Raw {
+            return Ok(result);
+        }
+        let bytes = polylogue_render::json_bytes(&result.0)
+            .map_err(Error::internal)?
+            .len();
+        if bytes <= bound {
+            return Ok(result);
+        }
+        // The ready calls depend on the chosen cut. Give their actual
+        // encoded size, the snapshot and JSON structure room before
+        // returning a raw page. Seen marks from a trial are never applied.
+        room = room
+            .checked_sub(bytes - bound)
+            .filter(|room| *room > 0)
+            .ok_or(Reason::BudgetBelowFraming {})?;
+    }
 }
 
 /// The whole session reading as a stream, laid out window by window. Only a

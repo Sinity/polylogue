@@ -17,16 +17,17 @@ pub(super) fn page(
     original: &ReadRequest,
     operation: &Arc<crate::operation::Context>,
     reading: &SessionReading,
-    opened: Option<PageCursor>,
-    key: CursorSeal,
+    (opened, key): (Option<&PageCursor>, &CursorSeal),
+    room: usize,
 ) -> Result<(ReadPage, Vec<polylogue_model::user::SeenMark>), Error> {
     let (format, limits, digest) = crate::page_terms(original);
+    let byte_bound = limits.bytes.get() as u64;
     let target = &original.target;
     let request = &reading.request;
     let continuation = &reading.continuation;
     let composed = &reading.composed;
     let versions = PageCursor::version(&composed.versions(reader)?);
-    if let Some(opened) = &opened
+    if let Some(opened) = opened
         && opened.rewritten(&versions)
     {
         return Err(Error::stale_cursor(
@@ -50,7 +51,7 @@ pub(super) fn page(
     let lead = &reading.lead;
     let tokens = limits.tokens.get();
     let items = limits.items.get();
-    let (page_entries, next_entry): (Vec<PageEntry>, Option<PageEntry>) = match &opened {
+    let (page_entries, next_entry): (Vec<PageEntry>, Option<PageEntry>) = match opened {
         // The first page's lead lines spend its budget first; when they
         // use all of it, the page is those lines alone.
         None => {
@@ -129,7 +130,7 @@ pub(super) fn page(
     let mut items_out: Vec<ReadItem> = Vec::new();
     // Lead lines open the reading: on its first page, and on a backward
     // page that reaches the start; never again after a lead-only page.
-    let continues_forward = opened.as_ref().is_some_and(|opened| {
+    let continues_forward = opened.is_some_and(|opened| {
         matches!(opened.direction, ReadDirection::After | ReadDirection::Past)
     });
     // A forward page at the start that left out the lead lines has them
@@ -153,7 +154,6 @@ pub(super) fn page(
         )?
         .items;
     // The transfer bound: what one page may carry, whatever the budget.
-    let room = limits.bytes.get();
     let used = serde_json::to_vec(&header)
         .map(|bytes| bytes.len())
         .unwrap_or(0)
@@ -161,6 +161,9 @@ pub(super) fn page(
             .iter()
             .map(|item| serde_json::to_vec(item).map_or(0, |bytes| bytes.len()))
             .sum::<usize>();
+    if request.options.view == View::Raw && used >= room {
+        return Err(polylogue_model::Reason::BudgetBelowFraming {}.into());
+    }
     let sizes: Vec<usize> = laid
         .iter()
         .map(|items| {
@@ -174,10 +177,8 @@ pub(super) fn page(
     // and gives up its first ones. A forward page takes the whole entries
     // that fit the transfer and cuts the first one that does not into the
     // room left, so a long message starts on the page it reaches.
-    let backward = opened
-        .as_ref()
-        .is_some_and(|opened| opened.direction == ReadDirection::Before);
-    let inside = opened.as_ref().and_then(|opened| match &opened.position {
+    let backward = opened.is_some_and(|opened| opened.direction == ReadDirection::Before);
+    let inside = opened.and_then(|opened| match &opened.position {
         PagePosition::Entry { inside, .. } => *inside,
         _ => None,
     });
@@ -259,7 +260,7 @@ pub(super) fn page(
                 kind,
                 room: room.saturating_sub(filled),
                 tokens,
-                bound: PageEnd::Bytes { limit: room as u64 },
+                bound: PageEnd::Bytes { limit: byte_bound },
                 token_bound: PageEnd::Tokens { limit: tokens },
                 force: whole.is_empty(),
             },
@@ -298,7 +299,7 @@ pub(super) fn page(
         crate::next_call(
             services,
             continuation,
-            next.seal(&key),
+            next.seal(key),
             crate::deadline(operation),
         )
     };
@@ -317,7 +318,7 @@ pub(super) fn page(
     } else if unfinished.is_some() {
         cut_ended
     } else if keep.end < page_entries.len() {
-        Some(PageEnd::Bytes { limit: room as u64 })
+        Some(PageEnd::Bytes { limit: byte_bound })
     } else if next_entry.is_some() {
         Some(
             if page_entries.len() + if opened.is_none() { lead.len() } else { 0 } >= items {
@@ -349,7 +350,7 @@ pub(super) fn page(
             Some(crate::next_call(
                 services,
                 continuation,
-                cursor.seal(&key),
+                cursor.seal(key),
                 crate::deadline(operation),
             )?)
         }
@@ -382,7 +383,7 @@ pub(super) fn page(
                     },
                     direction: ReadDirection::Before,
                 }
-                .seal(&key),
+                .seal(key),
                 crate::deadline(operation),
             )?),
             (Some(first), None) if start > 0 || lead_before => {
