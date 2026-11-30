@@ -1502,6 +1502,27 @@ pub(crate) fn run(
             }
             vec![step]
         });
+    // Each message is composed here with the other inputs' parses of it, so
+    // the writer need not gather and read them back; it composes again what
+    // changed after this read. A composition that fails leaves the writer
+    // to compose as before.
+    if prepare && !out.cancelled && !parse.is_empty() {
+        let chain = job.parser_chain.or(match job.change {
+            Change::Reparse { chain } => Some(chain),
+            _ => None,
+        });
+        match time(PassStage::Compose, || {
+            polylogue_store::compose_part(archive, &job.input, chain, &mut parse)
+        }) {
+            Ok(()) => {}
+            Err(polylogue_store::StoreError::Stopped) => out.cancelled = true,
+            Err(error) => polylogue_store::log!(
+                warning,
+                "{}: messages left to the writer to compose: {error}",
+                job.path.display()
+            ),
+        }
+    }
     if !out.cancelled
         && let Bytes::Import(source) = &job.source
     {

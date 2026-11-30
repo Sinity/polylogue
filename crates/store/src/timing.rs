@@ -23,6 +23,8 @@ polylogue_model::stored_names! {
         Store => "store",
         /// Running the parser (pool).
         Parse => "parse",
+        /// Composing a part's messages with the other inputs' parses (pool).
+        Compose => "compose",
         /// Writing a group of batches' rows (writer thread).
         Rows => "rows",
         /// All writer work between receiving a message and returning to its queue.
@@ -48,6 +50,7 @@ impl PassStage {
                 | PassStage::BlobCatalog
                 | PassStage::Store
                 | PassStage::Parse
+                | PassStage::Compose
                 | PassStage::Database
         )
     }

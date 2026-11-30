@@ -128,7 +128,9 @@ fn member_scan_fixture() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(
         "ATTACH DATABASE ':memory:' AS inputs;
-         CREATE TABLE inputs.observation(id TEXT PRIMARY KEY,input TEXT NOT NULL,details_json TEXT,commit_number INTEGER NOT NULL);",
+         CREATE TABLE inputs.observation(id TEXT PRIMARY KEY,input TEXT NOT NULL,details_json TEXT,commit_number INTEGER NOT NULL);
+         CREATE TABLE inputs.input(id TEXT PRIMARY KEY,origin TEXT NOT NULL);
+         INSERT INTO inputs.input VALUES ('archive','chatgpt'),('asset','export-file'),('other','export-file'),('unrelated','chatgpt');",
     )
     .unwrap();
     for (seq, (id, input, namespace, member)) in [
@@ -271,6 +273,7 @@ fn import_members_move_their_import_counters() {
         let member = ObservedMember {
             observation: observation.into(),
             input: "shared-input".into(),
+            origin: "chatgpt".into(),
             membership: crate::ImportMember {
                 version: 1,
                 import_id: import.into(),
@@ -313,6 +316,7 @@ fn an_identical_reimport_is_not_counted_and_asset_rows_report_only_real_changes(
     let member = ObservedMember {
         observation: "one".into(),
         input: "input-a".into(),
+        origin: "chatgpt".into(),
         membership: crate::ImportMember {
             version: 1,
             import_id: "import-a".into(),

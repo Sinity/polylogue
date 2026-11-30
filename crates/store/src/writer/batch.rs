@@ -141,6 +141,11 @@ pub struct ParsePart {
     #[serde(skip)]
     pub(crate) prepared: PreparedRows,
     pub(crate) comparison: Option<crate::tool_databases::RowComparison>,
+    /// Its messages composed on the parse worker against a read of the
+    /// index ([`super::compose_part`]); the writer composes again whatever
+    /// changed after that read.
+    #[serde(skip)]
+    pub composed: Option<super::ComposedPart>,
 }
 
 mod export;
@@ -189,6 +194,7 @@ impl ParsePart {
             failure: None,
             prepared: PreparedRows::default(),
             comparison: None,
+            composed: None,
         }
     }
 

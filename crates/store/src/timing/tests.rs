@@ -23,6 +23,7 @@ fn stage_seconds_keeps_its_names_and_order() {
             "database",
             "store",
             "parse",
+            "compose",
             "rows",
             "writer",
             "commit",

@@ -101,8 +101,9 @@ pub use sessions_by_directory::{
     NearbySession, OpenBead, ScopeChanges, ScopeSession, ScopedLiveSession, SessionsByDirectory,
 };
 pub use writer::{
-    ArchiveWriteWork, Batch, ContainerDirectory, DatabaseLog, ImportMember, InContainer, InFlight,
-    InputKey, Observation, ParsePart, WriteReport, Writer, WriterSender,
+    ArchiveWriteWork, Batch, ComposedAgainst, ComposedPart, ContainerDirectory, DatabaseLog,
+    ImportMember, InContainer, InFlight, InputKey, Observation, ParsePart, WriteReport, Writer,
+    WriterSender, compose_part,
 };
 
 #[derive(Debug, thiserror::Error)]

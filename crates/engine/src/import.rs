@@ -23,6 +23,24 @@ struct StoredImport {
     stored: StoredInput,
 }
 
+/// How an origin's parser reads a file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParserKind {
+    Lines,
+    Export,
+    Other,
+}
+
+impl ParserKind {
+    fn of(origin: &OriginSpec, path: &Path) -> Self {
+        match (origin.open)(path) {
+            Some(polylogue_sources::Parse::Lines(_)) => Self::Lines,
+            Some(polylogue_sources::Parse::Export(_)) => Self::Export,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// One path of an import while its members arrive.
 struct ImportRun {
     package: ImportPackage,
@@ -43,6 +61,9 @@ struct ImportRun {
     executed: BTreeSet<String>,
     /// Members handed on, refused ones included.
     members: usize,
+    /// Members kept as their bytes because they could not be read as the
+    /// archive they look like, with the reader's reason.
+    not_expanded: BTreeMap<PathBuf, String>,
 }
 
 /// Most members of one import committed in one group.
@@ -274,6 +295,7 @@ impl Engine {
             executed: BTreeSet::new(),
             original_stored: false,
             members: 0,
+            not_expanded: BTreeMap::new(),
         }
     }
 
@@ -303,6 +325,27 @@ impl Engine {
             return Ok(());
         };
         classify_accepted(report, &mut run.package, &member.path, origin);
+        // A damaged archive kept as its bytes is said so, with the reader's
+        // reason: a person learns their download is broken.
+        if let Some(reason) = &member.not_expanded {
+            run.not_expanded.insert(member.path.clone(), reason.clone());
+            if let Some(classification) = report.members.last_mut() {
+                classification.class = "kept as a file, not expanded".into();
+                classification.reason = Some(reason.clone());
+            }
+            // Status shows recent warnings: it says so too.
+            polylogue_store::log!(
+                warning,
+                "{}: kept as a file, not expanded: {reason}",
+                member.path.display()
+            );
+            report.pass.errors.push(polylogue_model::Failure::stated(
+                member.path.display(),
+                polylogue_model::Cause::Content,
+                polylogue_model::Code::Import,
+                format!("kept as a file, not expanded: {reason}"),
+            ));
+        }
         if options.dry_run {
             return Ok(());
         }
@@ -361,7 +404,39 @@ impl Engine {
             .chain(&report.already_stored[stored_before..])
             .any(|stored| *stored == run.path);
         run.executed.extend(executed);
+        // A damaged archive kept as its bytes keeps why as its chain's
+        // refusal: status counts it with the other inputs refused.
+        for member in &stored {
+            if let Some(reason) = run.not_expanded.remove(&member.path) {
+                self.record_not_expanded(member, reason)?;
+            }
+        }
         run.stored.extend(stored);
+        Ok(())
+    }
+
+    /// Records a kept archive's refusal on the chain its bytes are in.
+    fn record_not_expanded(
+        &mut self,
+        member: &StoredImport,
+        reason: String,
+    ) -> Result<(), EngineError> {
+        let mut step = polylogue_store::ParsePart::failed(
+            0..0,
+            polylogue_model::ChainFailure::refused(reason),
+        );
+        step.reset = false;
+        step.parse_version = member.origin.parse_version();
+        step.prepare();
+        let mut batch = crate::plan::batch(
+            crate::plan::input_key(member.stored.input.clone(), member.origin, true),
+            Change::Reparse {
+                chain: member.stored.chain,
+            },
+            member.stored.length,
+        );
+        batch.parse = vec![step];
+        self.writer.send(batch)?;
         Ok(())
     }
 
@@ -489,8 +564,9 @@ impl Engine {
         const LINE_PLANS: usize = 128;
         let mut lines: Vec<Plan> = Vec::with_capacity(LINE_PLANS);
         for ((at, origin, facts, input), outcome) in metadata.into_iter().zip(outcomes) {
-            let batch_lines =
-                matches!((origin.open)(&at), Some(polylogue_sources::Parse::Lines(_)));
+            // The parser is opened once per member, to learn how it reads.
+            let reads = ParserKind::of(origin, &at);
+            let batch_lines = reads == ParserKind::Lines;
             if !batch_lines
                 || outcome.is_err()
                 || lines.len() == LINE_PLANS
@@ -517,7 +593,7 @@ impl Engine {
                 report.imported.push(at.clone());
                 report.pass.bytes_stored += stored.length;
             }
-            let plan = self.stored_import_plan(&at, origin, input, &stored, facts);
+            let plan = self.stored_import_plan(&at, origin, reads, input, &stored, facts);
             accepted.push(StoredImport {
                 path: at,
                 origin,
@@ -665,6 +741,7 @@ impl Engine {
         &self,
         path: &Path,
         origin: &'static OriginSpec,
+        reads: ParserKind,
         input: InputKey,
         stored: &StoredInput,
         facts: Option<FileFacts>,
@@ -673,18 +750,23 @@ impl Engine {
         if origin.support != Support::Parsed {
             return Ok(None);
         }
-        let reader = self.import_reads.reader()?;
-        let state = reader.chain_state(&input.id, stored.chain)?;
+        // Bytes this import stored have no parse yet; only bytes stored
+        // before have a state to read.
+        let state = if stored.already_stored {
+            self.import_reads
+                .reader()?
+                .chain_state(&input.id, stored.chain)?
+        } else {
+            polylogue_model::chain::ChainState::Unparsed
+        };
         let need = polylogue_model::chain::parse_need(&state, &import_chain_facts(origin, stored));
         if need == ParseNeed::No {
             return Ok(None);
         }
-        let parser = (origin.open)(path);
         // A line import interrupted at a record boundary goes on from there.
         let resume_from = match need {
             ParseNeed::Extend { from }
-                if matches!(parser.as_ref(), Some(polylogue_sources::Parse::Lines(_)))
-                    && (1..size).contains(&from) =>
+                if reads == ParserKind::Lines && (1..size).contains(&from) =>
             {
                 from
             }
@@ -700,8 +782,11 @@ impl Engine {
                 decoded: false,
             }
         } else {
-            let chain = reader.stored_chain(&input.id, stored.chain, size)?;
-            if matches!(parser, Some(polylogue_sources::Parse::Export(_))) {
+            let chain = self
+                .import_reads
+                .reader()?
+                .stored_chain(&input.id, stored.chain, size)?;
+            if reads == ParserKind::Export {
                 pool::Bytes::Stored(Arc::new(chain))
             } else {
                 pool::Bytes::Import(Arc::new(Mutex::new(read::ImportedBlobReader::from_chain(

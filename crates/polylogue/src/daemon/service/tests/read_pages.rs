@@ -981,8 +981,14 @@ fn continuation_pages_write_nothing() {
         None,
     );
     // The first page's run record enters the writer's queue before the page
-    // answers; a blocking write queued after it commits after it.
+    // answers; a blocking write queued after it commits after it. The index
+    // takes in those archive commits with a commit of its own, after them:
+    // the read position is taken once it has.
     d.set("browser.actions", "on");
+    let writes = &d.daemon.writes;
+    writes
+        .followed(writes.archive().committed_position(), None)
+        .unwrap();
     let before = d.daemon.reads.reader().unwrap().read_position().unwrap();
     let mut cursor = next(&first);
     let mut pages = 0;

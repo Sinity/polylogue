@@ -237,7 +237,16 @@ pub fn status(state: &ChainState, facts: &ChainFacts) -> ChainStatus {
         return ChainStatus::Repeated;
     }
     if facts.parser.is_none() {
-        return ChainStatus::NoParser;
+        // A file kept as its bytes can still carry why it could not be read
+        // as what it looked like (a damaged archive): that is its status.
+        return match state {
+            ChainState::Failed { failure, .. } if failure.kind == ChainFailureKind::Refused => {
+                ChainStatus::Refused {
+                    reason: failure.detail.clone(),
+                }
+            }
+            _ => ChainStatus::NoParser,
+        };
     }
     if parse_need(state, facts) != ParseNeed::No {
         return ChainStatus::Parsing;

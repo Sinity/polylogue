@@ -99,10 +99,12 @@ row! {
     struct ImportObservation {
         id: String,
         input: String,
+        origin: String,
         details_json: String,
     }
     statements {
-        const BETWEEN = "SELECT o.id,o.input,o.details_json FROM inputs.observation o
+        const BETWEEN = "SELECT o.id,o.input,i.origin,o.details_json FROM inputs.observation o
+            JOIN inputs.input i ON i.id=o.input
             WHERE o.commit_number>?1 AND o.commit_number<=?2 AND (?3 IS NULL OR o.input=?3)
               AND o.details_json IS NOT NULL ORDER BY o.commit_number, o.id";
     }
@@ -199,6 +201,8 @@ fn asset_source(
 pub struct ObservedMember {
     pub observation: String,
     pub input: String,
+    /// The origin the member was stored under.
+    pub origin: String,
     pub membership: ImportMember,
 }
 
@@ -358,6 +362,7 @@ fn visit_import_members(
         let ImportObservation {
             id: observation,
             input,
+            origin,
             details_json: details,
         } = row;
         let details: serde_json::Value = serde_json::from_str(&details)?;
@@ -371,6 +376,7 @@ fn visit_import_members(
             visit(ObservedMember {
                 observation,
                 input,
+                origin,
                 membership,
             })?;
         }
@@ -431,26 +437,24 @@ pub(crate) fn project_member(
         if !learned {
             return Ok(());
         }
-        conn.execute(
+        conn.prepare_cached(
             "UPDATE import_member SET source_id=?2,sidecar=?3 WHERE observation=?1",
-            params![
-                source.observation,
-                known_id.as_deref().or(source_id),
-                known_sidecar.as_deref().or(sidecar)
-            ],
-        )?;
+        )?
+        .execute(params![
+            source.observation,
+            known_id.as_deref().or(source_id),
+            known_sidecar.as_deref().or(sidecar)
+        ])?;
     } else {
-        conn.execute(
-            "INSERT INTO import_member VALUES (?1,?2,?3,?4,?5,?6)",
-            params![
+        conn.prepare_cached("INSERT INTO import_member VALUES (?1,?2,?3,?4,?5,?6)")?
+            .execute(params![
                 source.observation,
                 source.membership.import_id,
                 source.input,
                 source.membership.member,
                 source_id,
                 sidecar
-            ],
-        )?;
+            ])?;
     }
     count_import_change(conn, &source.membership.import_id)
 }

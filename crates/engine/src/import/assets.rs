@@ -21,6 +21,19 @@ impl Engine {
             let sidecar = export_assets()
                 .find_map(|rules| (rules.sidecar_kind)(member))
                 .map(str::to_owned);
+            // Attachments resolve through their import's rows: a
+            // transcript's row names its import, and a kept file's row holds
+            // its path there. A transcript of an origin without attachments,
+            // other than a bundle, that names no attachment and no sidecar,
+            // has nothing to resolve: a folder of one-event files records no
+            // row per file.
+            let parsed_without_attachments = source.origin != polylogue_model::bundle::FORMAT
+                && polylogue_sources::origin::by_name(&source.origin).is_some_and(|origin| {
+                    origin.support == polylogue_sources::Support::Parsed && origin.assets.is_none()
+                });
+            if parsed_without_attachments && source_id.is_none() && sidecar.is_none() {
+                continue;
+            }
             stage(
                 &mut staged,
                 &AssetRow::Member {
