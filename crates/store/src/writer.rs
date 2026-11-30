@@ -1975,7 +1975,6 @@ impl IndexWriterThread {
     ) -> Result<(i64, i64, u64)> {
         let archive = &self.archive;
         let tx = crate::unit::Unit::begin(&self.index)?;
-        crate::fault::check("write.catch_up_rows", "")?;
         let mut meter = record::TransactionMeter::start(&tx);
         let previous = crate::read::completeness::parsing_commit(&tx)?;
         let counter = bump_counter(&tx)?;

@@ -50,7 +50,6 @@ pub const DECLARED_POINTS: &[&str] = &[
     "write.unplanned",
     "write.archive_sync",
     "write.batch_commit",
-    "write.catch_up_rows",
     "write.user",
 ];
 

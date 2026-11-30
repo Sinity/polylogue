@@ -73,14 +73,11 @@ fn positions(w: &TestArchive) -> (BTreeMap<String, i64>, BTreeMap<String, i64>) 
 fn a_live_group_commits_the_catch_up_batch_it_arrives_in() {
     let w = test_archive();
     let sender = w.writer.sender();
-    // The writer takes the first catch-up group into its batch and stops
-    // inside the second: the batch is open with the first group's rows.
-    fault::arm("write.catch_up_rows", "", Action::Hold, 1, 1);
-    let first = sender
-        .enqueue_group(group(&w, &["old-1"]), Waits::Nobody)
-        .unwrap();
-    let second = sender
-        .enqueue_group(group(&w, &["old-2"]), Waits::Nobody)
+    // Hold the writer after the catch-up rows have been written into its
+    // open transaction. The capture thread can combine separate groups.
+    fault::arm("write.index_commit", "", Action::Hold, 0, 1);
+    let catch_up = sender
+        .enqueue_group(group(&w, &["old-1", "old-2"]), Waits::Nobody)
         .unwrap();
     assert!(fault::wait_held_within(Duration::from_secs(30)));
     assert_eq!(
@@ -93,6 +90,7 @@ fn a_live_group_commits_the_catch_up_batch_it_arrives_in() {
     // are readable, and it brings the catch-up groups written before it
     // along.
     let live = sender.enqueue_live_group(group(&w, &["live"])).unwrap();
+    sender.0.capture.wait_handed_on();
     let stop = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -121,10 +119,8 @@ fn a_live_group_commits_the_catch_up_batch_it_arrives_in() {
             "{seen:?}"
         );
     }
-    for answer in [first, second] {
-        for result in answer.try_recv().expect("answered by then") {
-            result.unwrap();
-        }
+    for result in catch_up.try_recv().expect("answered by then") {
+        result.unwrap();
     }
 }
 
