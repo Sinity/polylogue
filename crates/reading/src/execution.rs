@@ -3,7 +3,7 @@
 use crate::Error;
 use polylogue_model::{
     BlobHash, Timestamp,
-    query_objects::{QueryRun, QueryRunOutcome, RunOutcome},
+    query_objects::{QueryObject, QueryRun, QueryRunOutcome, RunOutcome},
     read::ReadyCall,
 };
 use polylogue_store::WriterSender;
@@ -19,12 +19,15 @@ pub struct InvocationResult<T> {
 pub fn record<T>(
     writer: &WriterSender,
     parent: Option<std::sync::Arc<polylogue_store::writer::ParentLifetime>>,
+    object: Option<QueryObject>,
     run: QueryRun,
     binding_hash: BlobHash,
     completed_at: impl FnOnce() -> Timestamp,
     execute: impl FnOnce() -> Result<InvocationResult<T>, Error>,
 ) -> Result<T, Error> {
-    writer.archive().begin_query_run(run.clone(), parent)?;
+    writer
+        .archive()
+        .begin_query_run(object, run.clone(), parent)?;
     finish(writer, &run, binding_hash, completed_at, execute()).map(|completed| completed.value)
 }
 

@@ -29,8 +29,6 @@ fn a_parent_cancelled_after_queueing_cannot_store_the_question_or_begin() {
             .unwrap()
             .is_none()
     );
-    // Store the query independently, then exercise the closed Begin alternate.
-    sender.archive().query_object(object.clone(), None).unwrap();
     let expected = run(
         &object,
         "parent-queued-begin",
@@ -43,7 +41,12 @@ fn a_parent_cancelled_after_queueing_cannot_store_the_question_or_begin() {
         sender.pause_user_dispatch_for_test(expected.id.as_str(), DispatchStage::BeforeParentCheck);
     let queued = sender.clone();
     let supplied = expected.clone();
-    let task = std::thread::spawn(move || queued.archive().begin_query_run(supplied, Some(parent)));
+    let question = object.clone();
+    let task = std::thread::spawn(move || {
+        queued
+            .archive()
+            .begin_query_run(Some(question), supplied, Some(parent))
+    });
     pause.wait().unwrap();
     cancellation.cancel();
     pause.release();
@@ -52,6 +55,12 @@ fn a_parent_cancelled_after_queueing_cannot_store_the_question_or_begin() {
         Err(StoreError::ReadCancelled)
     ));
     let reader = pool.reader().unwrap();
+    assert!(
+        reader
+            .query_object(&object.id.to_string())
+            .unwrap()
+            .is_none()
+    );
     assert!(reader.query_run(&expected.id).unwrap().is_none());
     assert!(reader.query_run_outcome(&expected.id).unwrap().is_none());
 }
@@ -62,7 +71,6 @@ fn checked_begin_finishes_after_parent_cancellation() {
     let sender = archive.writer.sender();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let object = sample_object("sessions where title:owned");
-    sender.archive().query_object(object.clone(), None).unwrap();
     let expected = run(
         &object,
         "parent-owned-begin",
@@ -74,7 +82,12 @@ fn checked_begin_finishes_after_parent_cancellation() {
     let pause = sender.pause_user_dispatch_for_test(expected.id.as_str(), DispatchStage::Owned);
     let queued = sender.clone();
     let supplied = expected.clone();
-    let task = std::thread::spawn(move || queued.archive().begin_query_run(supplied, Some(parent)));
+    let question = object.clone();
+    let task = std::thread::spawn(move || {
+        queued
+            .archive()
+            .begin_query_run(Some(question), supplied, Some(parent))
+    });
     pause.wait().unwrap();
     cancellation.cancel();
     pause.release();
@@ -89,6 +102,10 @@ fn checked_begin_finishes_after_parent_cancellation() {
         .unwrap()
         .unwrap();
     let reader = pool.reader().unwrap();
+    assert_eq!(
+        reader.query_object(&object.id.to_string()).unwrap(),
+        Some(object)
+    );
     assert_eq!(reader.query_run(&expected.id).unwrap().unwrap(), expected);
     assert_eq!(
         reader.query_run_outcome(&expected.id).unwrap().unwrap(),

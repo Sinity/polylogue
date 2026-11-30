@@ -591,12 +591,10 @@ fn record_read<T>(
         .ok_or_else(|| Error::not_yet_available("the read's run record is unavailable"))?;
     let (object, run) = compiled_run(reader, operation, request, reading, compiled)?;
     let hash = run.binding_hash().map_err(Error::internal)?;
-    writer
-        .archive()
-        .query_object(object, operation.parent_lifetime())?;
     execution::record(
         writer,
         operation.parent_lifetime(),
+        Some(object),
         run,
         hash,
         || services.requests().now(),

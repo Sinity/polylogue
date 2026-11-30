@@ -192,6 +192,7 @@ enum UserMsg {
         SyncSender<Result<()>>,
     ),
     QueryRun(
+        Option<Box<polylogue_model::query_objects::QueryObject>>,
         Box<polylogue_model::query_objects::QueryRun>,
         Option<Arc<ParentLifetime>>,
         SyncSender<Result<()>>,
@@ -891,12 +892,12 @@ impl WriterThread {
                         .and_then(|()| self.write_query_object(&object));
                     let _ = reply.send(result);
                 }
-                UserMsg::QueryRun(run, parent, reply) => {
+                UserMsg::QueryRun(object, run, parent, reply) => {
                     if let Err(error) = self.check_user_parent(run.id.as_str(), parent.as_deref()) {
                         let _ = reply.send(Err(error));
                         continue;
                     }
-                    let result = self.write_query_run(&run);
+                    let result = self.write_query_run(object.as_deref(), &run, None);
                     if let Err(error) = &result {
                         self.failed(format_args!("query run {}", run.id), error);
                     }
@@ -912,7 +913,13 @@ impl WriterThread {
                 UserMsg::History(history, reply) => {
                     let result = self
                         .check_user_parent(history.run.id.as_str(), None)
-                        .and_then(|()| self.write_history(&history));
+                        .and_then(|()| {
+                            self.write_query_run(
+                                Some(&history.object),
+                                &history.run,
+                                Some(&history.outcome),
+                            )
+                        });
                     if let Err(error) = &result {
                         self.failed(format_args!("query history {}", history.run.id), error);
                     }

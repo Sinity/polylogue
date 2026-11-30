@@ -22,7 +22,7 @@ fn run_objects_distinguish_missing_pending_and_complete_records() {
     archive
         .writer
         .archive()
-        .begin_query_run(beginning.clone(), None)
+        .begin_query_run(None, beginning.clone(), None)
         .unwrap();
     let pending_hash = {
         let reader = pool.reader().unwrap();
@@ -89,7 +89,7 @@ fn run_object_read_checks_the_completion_identity() {
     archive
         .writer
         .archive()
-        .begin_query_run(beginning.clone(), None)
+        .begin_query_run(None, beginning.clone(), None)
         .unwrap();
     let mut completion = outcome(&beginning, 1);
     archive

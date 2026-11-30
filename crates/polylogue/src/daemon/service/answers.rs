@@ -600,12 +600,10 @@ pub(crate) fn query_targets_in(
         let hash = run.binding_hash().map_err(Failure::internal)?;
         let writes = &d.writes;
         operation.check_parent_lifetime()?;
-        writes
-            .archive()
-            .query_object(object, operation.parent_lifetime())?;
         polylogue_reading::execution::record(
                 writes,
                 operation.parent_lifetime(),
+                Some(object),
                 run,
                 hash,
                 || d.config.requests.now(),
