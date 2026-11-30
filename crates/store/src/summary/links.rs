@@ -94,7 +94,7 @@ impl OrderedSummary for Links {
 fn result(conn: &Connection, call_pk: i64) -> Result<Option<String>> {
     let (text, piece): (Option<String>, Option<crate::content::ContentPiece>) = conn
         .prepare_cached(
-            "SELECT rg.body, rt.start, rt.length, rb.content_group, rb.content_start,
+            "SELECT pl_group_body(rg.body,rg.at,rg.length), rt.start, rt.length, rb.content_group, rb.content_start,
                  rb.content_length, rb.data_length FROM tool_call t
              LEFT JOIN message rm ON rm.id = t.result_message_id
              LEFT JOIN block rb ON rb.message_pk = rm.pk AND rb.position = t.result_position

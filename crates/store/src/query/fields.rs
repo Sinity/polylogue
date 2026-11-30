@@ -335,7 +335,7 @@ pub const MESSAGE_HAS: [HasValue; 4] = [
             format!(
                 "EXISTS (SELECT 1 FROM block xb JOIN text tx ON tx.id = xb.text_id \
                  JOIN content_group xg ON xg.id = tx.group_id WHERE xb.message_pk = {m}.pk \
-                 AND xb.kind = 'text' AND instr(pl_text_at(xg.body, tx.start, tx.length), char(96, 96, 96)) > 0)"
+                 AND xb.kind = 'text' AND instr(pl_text_at(pl_group_body(xg.body,xg.at,xg.length), tx.start, tx.length), char(96, 96, 96)) > 0)"
             )
         },
     },

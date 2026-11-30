@@ -1082,11 +1082,7 @@ fn planned_texts(
     if unknown.is_empty() {
         return Ok(resolved);
     }
-    let hex: Vec<String> = unknown
-        .iter()
-        .map(|hash| polylogue_model::hex(hash))
-        .collect();
-    let stored = super::plan::stored_text_keys(tx, &hex)?;
+    let stored = crate::hash_keys::find(tx, crate::hash_keys::Hashed::Text, &unknown)?;
     // A text's key is never given out twice (docs/archive.md, text): the
     // next one follows the highest ever given.
     let mut next: i64 = tx.scalar(
@@ -1096,6 +1092,7 @@ fn planned_texts(
     )?;
     let mut groups = HashMap::<[u8; 32], i64>::new();
     let mut rows = Vec::new();
+    let mut added = Vec::new();
     for hash in unknown {
         if let Some(id) = stored.get(&hash) {
             resolved.insert(hash, *id);
@@ -1115,11 +1112,11 @@ fn planned_texts(
             }
         };
         next += 1;
+        added.push((hash, next));
         let (start, length) = prepared.text.place()?;
         rows.push(vec![
             Value::Integer(next),
             Value::Blob(hash.to_vec()),
-            Value::Blob(prepared.text.normalized_hash.to_vec()),
             Value::Integer(group),
             Value::Integer(start),
             Value::Integer(length),
@@ -1128,10 +1125,13 @@ fn planned_texts(
     }
     insert_rows(
         tx,
-        "INSERT INTO text(id, hash, normalized_hash, group_id, start, length)",
-        6,
+        "INSERT INTO text(id, hash, group_id, start, length)",
+        5,
         &rows,
     )?;
+    for (hash, id) in added {
+        crate::hash_keys::added(tx, crate::hash_keys::Hashed::Text, &hash, id);
+    }
     Ok(resolved)
 }
 
@@ -1846,7 +1846,7 @@ fn restore_texts(
     blocks: &mut [Block],
 ) -> Result<()> {
     let mut statement = conn.prepare_cached(
-        "SELECT r.position,g.body,t.start,t.length FROM parse_text r JOIN text t ON t.id=r.text_id
+        "SELECT r.position,pl_group_body(g.body,g.at,g.length),t.start,t.length FROM parse_text r JOIN text t ON t.id=r.text_id
          JOIN content_group g ON g.id=t.group_id
          WHERE r.input_pk=?1 AND r.chain=?2 AND r.document=?3 AND r.item=?4 ORDER BY r.position",
     )?;

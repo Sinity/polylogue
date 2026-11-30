@@ -19,6 +19,12 @@ pub struct WriterRecord {
     pub transactions: u64,
     /// Those of them that were batches holding parsed rows.
     pub batches: u64,
+    /// Pages written to the log by each kind of transaction ([`Wrote`]).
+    pub pages_by: [u64; 5],
+    /// Transactions of each kind.
+    pub commits_by: [u64; 5],
+    /// Batches by what ended them ([`Ended`]).
+    pub batches_ended: [u64; 7],
     /// Groups of parsed rows written, each a unit inside a transaction.
     pub units: u64,
     /// Messages the transactions stated.
@@ -81,6 +87,9 @@ pub struct WriterRecord {
 static RECORD: Mutex<WriterRecord> = Mutex::new(WriterRecord {
     transactions: 0,
     batches: 0,
+    pages_by: [0; 5],
+    commits_by: [0; 5],
+    batches_ended: [0; 7],
     units: 0,
     messages: 0,
     composed_messages: 0,
@@ -126,7 +135,11 @@ impl WriterRecord {
              {} pages written ({:.2} per message); parse rows {:.3} s, compose {:.3} s, \
              commit {:.3} s; {} steps batched, {} row by row; content groups decoded on the writer {} ({:.2} per message), \
              on the summary thread {}; {} folds read {} session rows; \
-             {} checkpoints copied {} pages in {:.3} s",
+             {} checkpoints copied {} pages in {:.3} s; \
+             pages by transaction: {} in {} batches, {} in {} of summaries alone, \
+             {} in {} of search settles alone, {} in {} following the archive, {} in {} others; \
+             batches ended by: {} a reader, {} a request, {} a sender, {} nothing coming, \
+             {} no catch-up in them, {} their size or age, {} no group arriving",
             self.transactions,
             self.batches,
             self.units,
@@ -158,6 +171,23 @@ impl WriterRecord {
             self.checkpoints,
             self.checkpoint_pages,
             self.checkpoint_time.as_secs_f64(),
+            self.pages_by[0],
+            self.commits_by[0],
+            self.pages_by[1],
+            self.commits_by[1],
+            self.pages_by[2],
+            self.commits_by[2],
+            self.pages_by[3],
+            self.commits_by[3],
+            self.pages_by[4],
+            self.commits_by[4],
+            self.batches_ended[0],
+            self.batches_ended[1],
+            self.batches_ended[2],
+            self.batches_ended[3],
+            self.batches_ended[4],
+            self.batches_ended[5],
+            self.batches_ended[6],
         )
     }
 }
@@ -229,17 +259,56 @@ impl TransactionMeter {
 /// An index transaction of the writer committed after `commit` of commit
 /// time: the pages it wrote to the log since the commit before it, whatever
 /// wrote them (parsed rows, summaries, search settles), are counted here.
-pub(super) fn committed(conn: &Connection, commit: Duration, batch: bool) {
+pub(super) fn committed(conn: &Connection, commit: Duration, wrote: Wrote) {
     let pages = cache_writes(conn, true).unwrap_or(0);
     let mut record = RECORD.locked();
     record.transactions += 1;
-    record.batches += u64::from(batch);
+    record.batches += u64::from(wrote == Wrote::Batch);
+    record.pages_by[wrote as usize] += pages;
+    record.commits_by[wrote as usize] += 1;
     record.pages_written += pages;
     record.commit += commit;
 }
 
 /// Records one content group decompression, when it runs on the writer or
 /// the summary thread.
+/// What a transaction of the writer held: a batch of parsed rows (with the
+/// summary writes and search settles that joined it), or one of these alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Wrote {
+    Batch = 0,
+    Summaries = 1,
+    SearchSettles = 2,
+    ArchiveFollowed = 3,
+    #[default]
+    Other = 4,
+}
+
+/// What ended a batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ended {
+    /// Somebody waits to read its rows, or the writer stops.
+    Reader = 0,
+    /// A message that needs committed rows or writes a transaction of its
+    /// own (a flush, a summary pass a caller waits for, a recompute step).
+    Request = 1,
+    /// A sender waits for the commit, or a group brought no rows, and the
+    /// queue was drained.
+    Sender = 2,
+    /// The parse pool had nothing more in flight.
+    NothingComing = 3,
+    /// It held no catch-up group.
+    NotHeld = 4,
+    /// It covered enough rows, bytes or time.
+    Full = 5,
+    /// No group had come for a while.
+    Idle = 6,
+}
+
+pub(super) fn batch_ended(by: Ended) {
+    RECORD.locked().batches_ended[by as usize] += 1;
+}
+
 pub(crate) fn content_decoded() {
     let thread = std::thread::current();
     match thread.name() {

@@ -758,8 +758,11 @@ pub(crate) fn session_tool_call(
     ))
 }
 
-/// `command:` and `path:` on tool calls: a substring, through the trigram
-/// index from three characters.
+/// `command:` and `path:` on tool calls: a substring, whatever the case of
+/// its letters. From three characters the trigram index names the calls
+/// that hold every three-character sequence of the value, in either field
+/// and anywhere in it; the field's own text is then tested against the
+/// value.
 pub(crate) fn tool_call_text(
     c: &mut Compiler<'_>,
     x: &Call<'_, '_, '_>,
@@ -773,12 +776,12 @@ pub(crate) fn tool_call_text(
     for v in x.values() {
         // A full-text query ends at a NUL, so such a value is compared as text.
         if v.chars().count() >= 3 && !v.contains('\0') {
-            let phrase = format!("\"{}\"", v.replace('"', "\"\""));
-            let p = c.text_param(&phrase);
+            let holds_all = c.text_param(&crate::search::holds_every_sequence(&v));
+            let lowered = c.text_param(&v.to_lowercase());
             // A call without the value is unknown for the condition, as
             // the shorter values' `instr` already makes it.
             parts.push(format!(
-                "CASE WHEN {t}.{name} IS NOT NULL THEN {t}.pk IN (SELECT rowid FROM tool_call_trigram WHERE tool_call_trigram MATCH '{name}:' || {p}) END"
+                "CASE WHEN {t}.{name} IS NOT NULL THEN {t}.pk IN (SELECT rowid FROM tool_call_trigram WHERE tool_call_trigram MATCH {holds_all}) AND instr(pl_lower({t}.{name}), {lowered}) > 0 END"
             ));
         } else {
             let p = c.text_param(&v.to_lowercase());

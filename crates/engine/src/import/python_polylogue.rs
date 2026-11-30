@@ -176,28 +176,13 @@ impl Engine {
         let models: Vec<&String> = keys.keys().collect();
         let mut texts: HashMap<[u8; 32], Vec<(Vec<u8>, bool)>> = HashMap::new();
         {
+            // One pass over every prose text: an import runs once, so the
+            // index keeps nothing for it.
             let reader = self.reads.reader()?;
-            let prepared = identities
-                .iter()
-                .all(|identity| identity.normalized_hash.is_some());
-            let lookups: Vec<_> = if prepared {
-                identities.iter().map(Some).collect()
-            } else {
-                vec![None]
-            };
-            for lookup in lookups {
+            {
                 let mut after = 0;
                 loop {
-                    let page = match lookup {
-                        Some(identity) => reader.prose_texts_by_normalized_hash(
-                            &identity
-                                .normalized_hash
-                                .expect("validated prepared request"),
-                            after,
-                            TEXTS_PER_PAGE,
-                        )?,
-                        None => reader.prose_texts(after, TEXTS_PER_PAGE, None)?,
-                    };
+                    let page = reader.prose_texts(after, TEXTS_PER_PAGE, None)?;
                     let Some(last) = page.last() else { break };
                     after = last.id;
                     for text in page {
@@ -205,9 +190,6 @@ impl Engine {
                         let chunked = nfc.chars().count() > polylogue_store::vectors::CHUNK_CHARS;
                         for model in &models {
                             let address = address(model, &nfc);
-                            if lookup.is_some_and(|identity| identity.address != address) {
-                                continue;
-                            }
                             if by_address.contains_key(&address) {
                                 texts
                                     .entry(address)

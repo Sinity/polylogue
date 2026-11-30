@@ -6,6 +6,17 @@
 use crate::Result;
 use rusqlite::Connection;
 
+/// Begins a write transaction on `conn`'s main database alone.
+pub(crate) fn begin_on_main(conn: &Connection) -> Result<()> {
+    conn.execute_batch("BEGIN; UPDATE main.meta SET value = value WHERE key = ''")
+        .inspect_err(|_| {
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+        })?;
+    Ok(())
+}
+
 pub(crate) struct Unit<'c> {
     conn: &'c Connection,
     nested: bool,
@@ -13,15 +24,20 @@ pub(crate) struct Unit<'c> {
 }
 
 impl<'c> Unit<'c> {
-    /// Begins the unit; a transaction of its own takes the write lock at
-    /// once, since a deferred one cannot upgrade behind another writer.
+    /// Begins the unit. A transaction of its own begins as a write on the
+    /// connection's main database, so it waits for the write lock like any
+    /// writer (a transaction that has read cannot wait to write). It is
+    /// not `BEGIN IMMEDIATE`, which begins on every attached file too: on
+    /// the index writer's connection that takes the full-text files'
+    /// write locks from their threads and fixes the state of the attached
+    /// archive files the transaction sees.
     pub(crate) fn begin(conn: &'c Connection) -> Result<Self> {
         let nested = !conn.is_autocommit();
-        conn.execute_batch(if nested {
-            "SAVEPOINT unit"
+        if nested {
+            conn.execute_batch("SAVEPOINT unit")?;
         } else {
-            "BEGIN IMMEDIATE"
-        })?;
+            begin_on_main(conn)?;
+        }
         Ok(Self {
             conn,
             nested,

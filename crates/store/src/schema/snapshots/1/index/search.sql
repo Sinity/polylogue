@@ -12,8 +12,12 @@ CREATE TABLE search_pending (
 ) STRICT, WITHOUT ROWID;
 
 -- Substring search on tool call commands and paths (content from tool_call).
+-- For each sequence of three characters the index keeps only which calls
+-- hold it (`detail=none`), a quarter of the size with positions: a search
+-- takes the calls that hold every sequence of the wanted text and tests the
+-- text itself against each (query/compile/custom_fields.rs).
 CREATE VIRTUAL TABLE tool_call_trigram USING fts5(command, path,
-    content='tool_call', content_rowid='pk', tokenize='trigram');
+    content='tool_call', content_rowid='pk', tokenize='trigram', detail=none, columnsize=0);
 INSERT INTO tool_call_trigram(tool_call_trigram, rank) VALUES ('automerge', 16);
 INSERT INTO tool_call_trigram(tool_call_trigram, rank) VALUES ('hashsize', 67108864);
 

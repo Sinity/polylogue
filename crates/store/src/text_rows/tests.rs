@@ -14,18 +14,8 @@ fn alone(text: &str) -> Vec<u8> {
 /// The group holding only `text`, stored once.
 fn alone_group(conn: &Connection, text: &str) -> i64 {
     let body = alone(text);
-    let hash = blake3::hash(&body);
-    conn.execute(
-        "INSERT INTO content_group(hash,body) VALUES (?1,?2) ON CONFLICT(hash) DO NOTHING",
-        params![hash.as_bytes().as_slice(), body],
-    )
-    .unwrap();
-    crate::ConnExt::scalar(
-        conn,
-        "SELECT id FROM content_group WHERE hash=?1",
-        [hash.as_bytes().as_slice()],
-    )
-    .unwrap()
+    let hash = *blake3::hash(&body).as_bytes();
+    crate::content::store(conn, &crate::content::Group { hash, body }).unwrap()
 }
 
 /// Inserts a text row, under the hashes given, holding `text` in a group of
@@ -34,15 +24,14 @@ pub(crate) fn insert_alone(
     conn: &Connection,
     id: Option<i64>,
     hash: &[u8],
-    normalized_hash: &[u8],
     text: &str,
     indexed: i64,
 ) -> i64 {
     let group = alone_group(conn, text);
     conn.execute(
-        "INSERT INTO text(id,hash,normalized_hash,indexed,group_id,start,length)
-         VALUES (?1,?2,?3,?4,?5,0,?6)",
-        params![id, hash, normalized_hash, indexed, group, text.len() as i64],
+        "INSERT INTO text(id,hash,indexed,group_id,start,length)
+         VALUES (?1,?2,?3,?4,0,?5)",
+        params![id, hash, indexed, group, text.len() as i64],
     )
     .unwrap();
     conn.last_insert_rowid()
@@ -64,7 +53,8 @@ pub(crate) fn replace_text(conn: &Connection, id: i64, text: &str) {
 fn replace_group_body(conn: &Connection, id: i64, body: &[u8]) {
     let changed = conn
         .execute(
-            "UPDATE content_group SET body=?2 WHERE id=(SELECT group_id FROM text WHERE id=?1)",
+            "UPDATE content_group SET at=NULL, body=?2, length=length(?2)
+             WHERE id=(SELECT group_id FROM text WHERE id=?1)",
             params![id, body],
         )
         .unwrap();
@@ -353,13 +343,13 @@ fn the_trigram_index_follows_tool_calls() {
     let conn = Connection::open_in_memory().unwrap();
     crate::schema::create_index(&conn).unwrap();
     conn.pragma_update(None, "foreign_keys", false).unwrap();
-    let matches = |pattern: &str| {
-        count(
-            &conn,
-            &format!(
-                "SELECT count(*) FROM tool_call_trigram WHERE tool_call_trigram MATCH '{pattern}'"
-            ),
+    let matches = |value: &str| -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM tool_call_trigram WHERE tool_call_trigram MATCH ?1",
+            [crate::search::holds_every_sequence(value)],
+            |row| row.get(0),
         )
+        .unwrap()
     };
     conn.execute(
         "INSERT INTO tool_call(pk,session_pk,call_block_pk,tool,command,path,outcome)
@@ -367,13 +357,10 @@ fn the_trigram_index_follows_tool_calls() {
         [],
     )
     .unwrap();
-    assert_eq!((matches("command:walrus"), matches("path:narwhal")), (1, 1));
+    assert_eq!((matches("walrus"), matches("narwhal")), (1, 1));
     conn.execute("UPDATE tool_call SET command='git beluga' WHERE pk=1", [])
         .unwrap();
-    assert_eq!(
-        (matches("command:walrus"), matches("command:beluga")),
-        (0, 1)
-    );
+    assert_eq!((matches("walrus"), matches("beluga")), (0, 1));
     conn.execute("DELETE FROM tool_call WHERE pk=1", [])
         .unwrap();
     assert_eq!((matches("command:beluga"), matches("path:narwhal")), (0, 0));
@@ -458,14 +445,7 @@ fn computed_entries_apply_only_to_the_queue_and_text_they_were_read_from() {
     let stale =
         pending_entries(&conn, SEARCH_BYTES, FIRST_SEARCH_KEY, LAST_SEARCH_KEY, None).unwrap();
     remove(&conn, orca).unwrap();
-    insert_alone(
-        &conn,
-        Some(orca),
-        b"beluga-hash",
-        b"beluga-norm",
-        "beluga",
-        1,
-    );
+    insert_alone(&conn, Some(orca), b"beluga-hash", "beluga", 1);
     conn.execute(
         "INSERT OR IGNORE INTO search_pending(text_id,fts_table) VALUES (?1,1)",
         [orca],

@@ -381,13 +381,6 @@ proptest::proptest! {
     }
 }
 
-#[test]
-fn text_hash_is_blake3_of_the_composed_form() {
-    let composed = *blake3::hash("caf\u{e9}".as_bytes()).as_bytes();
-    assert_eq!(normalized_text_hash("caf\u{e9}"), composed);
-    assert_eq!(normalized_text_hash("cafe\u{301}"), composed);
-}
-
 /// Two copies of one hook invocation, saved with slightly different bytes,
 /// are one event: they share its session and `event_id`. Another
 /// invocation, or the same ID in another session, is another event.

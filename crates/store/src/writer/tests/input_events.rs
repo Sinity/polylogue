@@ -51,7 +51,7 @@ fn rows(archive: &Archive) -> Vec<Json> {
         .reader()
         .unwrap()
         .query(
-            "SELECT e.id,r.id AS input,s.id AS session,(SELECT pl_text_at(g.body,e.content_start+e.content_length,e.data_length) FROM content_group g WHERE g.id=e.content_group) AS data
+            "SELECT e.id,r.id AS input,s.id AS session,(SELECT pl_text_at(pl_group_body(g.body,g.at,g.length),e.content_start+e.content_length,e.data_length) FROM content_group g WHERE g.id=e.content_group) AS data
          FROM event e JOIN input_key r ON r.pk=e.input_pk
          LEFT JOIN session s ON s.pk=e.session_pk ORDER BY r.id,e.id",
             &[],

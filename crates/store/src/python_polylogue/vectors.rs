@@ -34,8 +34,6 @@ pub struct VectorAddress {
     pub model: String,
     pub dims: usize,
     pub embedded_at: Option<i64>,
-    /// Validated NFC request identity, available only in a marked prepared source.
-    pub normalized_hash: Option<[u8; 32]>,
 }
 
 pub struct VectorStore {
@@ -226,7 +224,9 @@ impl VectorStore {
                 .ok_or_else(|| {
                     StoreError::stored_data(format!("dimension {dims} is not a size"))
                 })?;
-            let normalized_hash = if self.prepared {
+            // A marked prepared source carries each request's text, which
+            // must prove the address it is stored under.
+            if self.prepared {
                 let request = request.ok_or_else(|| {
                     StoreError::stored_data("prepared vector has no request text")
                 })?;
@@ -237,16 +237,12 @@ impl VectorStore {
                         "prepared vector request does not prove its address",
                     ));
                 }
-                Some(crate::encoding::normalized_text_hash(&request))
-            } else {
-                None
-            };
+            }
             out.push(VectorAddress {
                 address,
                 model,
                 dims,
                 embedded_at,
-                normalized_hash,
             });
             Ok(ControlFlow::Continue(()))
         })?;

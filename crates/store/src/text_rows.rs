@@ -21,8 +21,7 @@ pub(crate) fn resolve(
     hash: &[u8; 32],
     prepared: Option<groups::PreparedTextInGroup<'_>>,
 ) -> Result<i64> {
-    let stored: Option<i64> = conn.value("SELECT id FROM text WHERE hash=?1", [hash.as_slice()])?;
-    if let Some(id) = stored {
+    if let Some(id) = crate::hash_keys::find_one(conn, crate::hash_keys::Hashed::Text, hash)? {
         return Ok(id);
     }
     let prepared =

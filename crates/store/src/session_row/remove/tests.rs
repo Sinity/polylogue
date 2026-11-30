@@ -67,11 +67,11 @@ fn many_tool_calls_remove_search_entries_and_keep_another_session() {
     );
     // The external-content index has no triggers: only the removal's own
     // 'delete' entries take the removed session's commands and paths out.
-    for term in ["syntheticcommand1", "\"/synthetic/path/1\""] {
+    for term in ["syntheticcommand1", "/synthetic/path/1"] {
         assert_eq!(
             tx.query_row(
                 "SELECT count(*) FROM tool_call_trigram WHERE tool_call_trigram MATCH ?1",
-                [term],
+                [crate::search::holds_every_sequence(term)],
                 |r| r.get::<_, i64>(0)
             )
             .unwrap(),
@@ -79,7 +79,15 @@ fn many_tool_calls_remove_search_entries_and_keep_another_session() {
             "{term}"
         );
     }
-    assert_eq!(tx.query_row("SELECT rowid FROM tool_call_trigram WHERE tool_call_trigram MATCH 'syntheticcommand4097'",[],|r|r.get::<_,i64>(0)).unwrap(),4097);
+    assert_eq!(
+        tx.query_row(
+            "SELECT rowid FROM tool_call_trigram WHERE tool_call_trigram MATCH ?1",
+            [crate::search::holds_every_sequence("syntheticcommand4097")],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        4097
+    );
 }
 
 #[test]

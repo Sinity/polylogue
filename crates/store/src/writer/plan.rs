@@ -339,31 +339,12 @@ fn for_keys<T>(
     Ok(found)
 }
 
-/// The part's texts the index holds, by hash.
+/// The part's texts the index holds, by hash: those a thread that only
+/// reads can find ([`crate::hash_keys::find_merged`]). The writer looks for
+/// the rest when it writes the part.
 fn stored_texts(conn: &Connection, part: &super::ParsePart) -> Result<HashMap<[u8; 32], i64>> {
-    let hashes: Vec<String> = part
-        .prepared
-        .texts
-        .hashes()
-        .map(|hash| polylogue_model::hex(hash))
-        .collect();
-    stored_text_keys(conn, &hashes)
-}
-
-/// The keys of the texts with these hashes (as hex) that the index holds.
-pub(in crate::writer) fn stored_text_keys(
-    conn: &Connection,
-    hashes: &[String],
-) -> Result<HashMap<[u8; 32], i64>> {
-    Ok(for_keys(
-        conn,
-        "SELECT hash, id FROM text WHERE hash IN (SELECT unhex(value) FROM json_each(?1))",
-        hashes,
-        None,
-        |row| Ok((row.get::<_, [u8; 32]>(0)?, row.get::<_, i64>(1)?)),
-    )?
-    .into_iter()
-    .collect())
+    let hashes: Vec<[u8; 32]> = part.prepared.texts.hashes().copied().collect();
+    crate::hash_keys::find_merged(conn, crate::hash_keys::Hashed::Text, &hashes)
 }
 
 /// The part's own parse of message `index` as the writer would read it

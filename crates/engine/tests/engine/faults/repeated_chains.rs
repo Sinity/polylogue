@@ -80,11 +80,9 @@ fn grouped_piece(
 /// by the byte ranges it was read in or the revisions it took them at
 /// ([`READ_RANGES`]). A status count no chain has reads as absent.
 pub(super) fn dump(w: &ClaudeHome) -> BTreeMap<String, Vec<String>> {
-    let conn = rusqlite::Connection::open_with_flags(
-        w.index_db(),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
+    // The store's read connection: content groups are read through its
+    // functions.
+    let conn = polylogue_store::archive::open_read(&w.index_db()).unwrap();
     assert_eq!(
         conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
             row.get::<_, i64>(0)
@@ -123,11 +121,11 @@ pub(super) fn dump(w: &ClaudeHome) -> BTreeMap<String, Vec<String>> {
             } else if table == "text" && name == "group_id" {
                 // Which group holds a text's bytes follows the steps that wrote
                 // it (docs/archive.md, evolution); readers see only the text.
-                "(SELECT g.body FROM content_group g WHERE g.id=t.group_id) AS group_id".to_owned()
+                "(SELECT pl_group_body(g.body,g.at,g.length) FROM content_group g WHERE g.id=t.group_id) AS group_id".to_owned()
             } else if name == "content_group" {
                 // Likewise where a parse's content lies: its bytes are
                 // compared.
-                "(SELECT g.body FROM content_group g WHERE g.id=t.content_group) AS content_group"
+                "(SELECT pl_group_body(g.body,g.at,g.length) FROM content_group g WHERE g.id=t.content_group) AS content_group"
                     .to_owned()
             } else if table == "wire_parse" && name == "state" {
                 format!("json_remove(t.state,{}) AS state", READ_RANGES.iter().map(|key| format!("'$.{key}'")).collect::<Vec<_>>().join(","))

@@ -82,7 +82,7 @@ fn a_stored_group_is_one_row_per_body_and_leaves_once_nothing_names_it() {
     assert_eq!(reader.bytes(&conn, first).unwrap(), b"{\"fields\":true}");
     // A text names its group: it stays.
     conn.execute(
-        "INSERT INTO text(hash,normalized_hash,group_id,start,length) VALUES (x'00',x'00',?1,0,1)",
+        "INSERT INTO text(hash,group_id,start,length) VALUES (x'00',?1,0,1)",
         [first.group],
     )
     .unwrap();

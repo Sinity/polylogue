@@ -75,7 +75,7 @@ These words have one meaning everywhere in Polylogue. Every other word is used
 in its ordinary sense and explained where it is used.
 
 - **Archive**: the files that cannot be rebuilt: `archive/inputs.db`, `authored.db`, `queries.db`, `vectors.db` and the segment files ([stores](#stores)).
-- **Index**: `index/index.db` and its search files: everything parsed and derived, rebuilt from the archive ([stores](#stores)).
+- **Index**: `index/index.db`, its content file ([archive](archive.md#content)) and its search files: everything parsed and derived, rebuilt from the archive ([stores](#stores)).
 - **Segment**: an append-only file of compressed frames holding blobs ([archive](archive.md#stored-inputs)).
 - **Blob**: bytes stored once under their hash ([archive](archive.md#stored-inputs)).
 - **Input**: one file as Polylogue tracks it: one location's history, or one imported file ([archive](archive.md#stored-inputs)).

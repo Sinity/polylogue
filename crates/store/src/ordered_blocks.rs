@@ -10,8 +10,7 @@ use rusqlite::Connection;
 use std::ops::ControlFlow;
 
 /// The columns [`decode`] reads, from `block b` joined with [`TEXT_JOIN`].
-pub(crate) const COLUMNS: &str =
-    "b.content_group,b.content_start,b.content_length,b.data_length,g.body,t.start,t.length";
+pub(crate) const COLUMNS: &str = "b.content_group,b.content_start,b.content_length,b.data_length,pl_group_body(g.body,g.at,g.length),t.start,t.length";
 /// A block's text, joined to `block b`.
 pub(crate) const TEXT_JOIN: &str =
     "LEFT JOIN text t ON t.id=b.text_id LEFT JOIN content_group g ON g.id=t.group_id";

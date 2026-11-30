@@ -486,7 +486,7 @@ fn a_tool_result_pairs_with_its_call_in_either_order() {
         );
         let hits = r
             .query(
-                "SELECT COUNT(*) AS n FROM tool_call_trigram WHERE tool_call_trigram MATCH 'cargo'",
+                "SELECT COUNT(*) AS n FROM tool_call_trigram WHERE tool_call_trigram MATCH '\"car\" AND \"arg\" AND \"rgo\"'",
                 &[],
             )
             .unwrap();
