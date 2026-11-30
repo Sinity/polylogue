@@ -261,15 +261,14 @@ impl Judged<'_> {
             .any(|name| self.status["store"][name].as_u64().is_some_and(|n| n > 0))
     }
 
-    /// Every discovered input is read: nothing unread missing, and caught
-    /// up unless the only thing in the way is a later check of the folders.
-    /// Status judges this against what it has found so far; the caller
-    /// adds that the imports have returned.
+    /// Parsing settles independently of search and session details.
     pub fn parsed(&self) -> bool {
+        let initial_scan_ended = self.walked || self.status["caught_up"] == true;
         if self.legacy() {
-            return self.status["caught_up"] == true && self.fresh("parsing");
+            return initial_scan_ended && self.fresh("parsing");
         }
-        (self.status["caught_up"] == true || (self.walked && checking(self.status)))
+        initial_scan_ended
+            && self.status["store"].is_object()
             && !missing_any(self.status, self.unread())
     }
 
@@ -298,6 +297,7 @@ impl Judged<'_> {
     pub fn converged(&self) -> bool {
         self.searched()
             && self.summarized()
+            && (self.status["caught_up"] == true || (self.walked && checking(self.status)))
             && self.status["missing"].as_array().is_none_or(|missing| {
                 missing.iter().all(|m| {
                     m["kind"] == "count_from_previous_run"
@@ -309,9 +309,11 @@ impl Judged<'_> {
 
 /// Whether a run of polls has seen the first check of the folders end.
 pub fn walked<'a>(statuses: impl IntoIterator<Item = &'a Value>) -> bool {
-    statuses
-        .into_iter()
-        .any(|status| status.is_object() && !checking(status))
+    statuses.into_iter().any(|status| {
+        !checking(status)
+            && (status["caught_up"] == true
+                || status["full_scans"].as_u64().is_some_and(|count| count > 0))
+    })
 }
 
 /// One poll of a running daemon.
@@ -1087,10 +1089,11 @@ pub fn run(
     let log_mark = daemon::log_length(&run.log);
     stop.store(true, Ordering::Relaxed);
     unit_pressure = unit_pressure.add(unit.pressure().unwrap_or_default());
-    let (host_after, host_pressure_after) = (daemon::Host::now(), daemon::Pressure::host());
     accounting = accounting.add(unit.finish(pid, Duration::from_secs(600)));
     // What else ran over the run, from the host's totals less the unit's.
-    let others = host_after.others(host_before, accounting, end_seconds);
+    let (host_after, host_pressure_after) = (daemon::Host::now(), daemon::Pressure::host());
+    let accounted_seconds = started.elapsed().as_secs_f64();
+    let others = host_after.others(host_before, accounting, accounted_seconds);
     let quiet = daemon::quiet(&others);
     for worker in [importer, reader].into_iter().flatten() {
         let _ = worker.join();
@@ -1107,10 +1110,9 @@ pub fn run(
     } else {
         outcome
     };
-    let found = milestones(
-        &observations,
-        imports_done.filter(|_| incomplete_imports == 0),
-    );
+    let found = milestones(&observations, imports_done);
+    let complete_imports = incomplete_imports == 0;
+    let converged = found.converged.filter(|_| complete_imports);
     let instructions = run.wrapper.instructions(&run.dir, run.segments);
     let last_status = observations
         .iter()
@@ -1187,14 +1189,20 @@ pub fn run(
         );
         figures.time(
             "messages_per_second",
-            found.converged.map(|seconds| messages as f64 / seconds),
+            converged.map(|seconds| messages as f64 / seconds),
         );
     }
     figures.time("first_status_seconds", Some(first_status_seconds));
-    figures.time("parsed_seconds", found.parsed);
-    figures.time("search_complete_seconds", found.search_complete);
-    figures.time("summaries_complete_seconds", found.summaries_complete);
-    figures.time("converged_seconds", found.converged);
+    figures.time("parsed_seconds", found.parsed.filter(|_| complete_imports));
+    figures.time(
+        "search_complete_seconds",
+        found.search_complete.filter(|_| complete_imports),
+    );
+    figures.time(
+        "summaries_complete_seconds",
+        found.summaries_complete.filter(|_| complete_imports),
+    );
+    figures.time("converged_seconds", converged);
     for (origin, seconds) in &found.first_session {
         figures.time(format!("first_session.{origin}"), Some(*seconds));
     }
@@ -1223,14 +1231,14 @@ pub fn run(
         );
     }
     let reads = read_figures(&mut figures, &reads.lock().expect("read timings"));
-    let time_left = time_left_check(&observations, found.converged);
+    let time_left = time_left_check(&observations, converged);
     for (point, check) in time_left["at"].as_object().into_iter().flatten() {
         figures.time(
             format!("time_left.at_{point}.actual_over_midpoint"),
             check["actual_over_midpoint"].as_f64(),
         );
     }
-    figures.time("wall_seconds", Some(found.converged.unwrap_or(end_seconds)));
+    figures.time("wall_seconds", Some(converged.unwrap_or(end_seconds)));
     let results = Results {
         workload,
         run: run.id.clone(),
@@ -1249,6 +1257,7 @@ pub fn run(
             "imports": imports,
             "imports_returned_seconds": imports_done,
             "incomplete_imports": incomplete_imports,
+            "accepted_inputs_settled_seconds": found.converged.filter(|_| !complete_imports),
             "restarts": restarts,
             "reads": reads,
             "probes": probes,
@@ -1262,7 +1271,7 @@ pub fn run(
                 "others": others,
                 "quiet": quiet,
                 "rule": format!("others below {} cores and {} MB/s of disk", daemon::QUIET_CPU_CORES, daemon::QUIET_DISK_MB_PER_S),
-                "host_pressure": host_pressure_after.shares(host_pressure_before, end_seconds),
+                "host_pressure": host_pressure_after.shares(host_pressure_before, accounted_seconds),
                 "unit_pressure": unit_pressure.shares(daemon::Pressure::default(), end_seconds),
             },
         }),

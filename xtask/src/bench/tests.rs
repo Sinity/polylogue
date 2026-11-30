@@ -759,7 +759,7 @@ fn status(caught_up: bool, parsing: &str, search: &str, derivation: &str, pendin
     }
     missing.push(json!({"kind": "count_from_previous_run"}));
     json!({
-        "pid": 9, "caught_up": caught_up, "changes": 3,
+        "pid": 9, "caught_up": caught_up, "changes": 3, "full_scans": 1,
         "index": {"installed": {"position": {"inputs": 5, "authored": 0, "queries": 0}}},
         "missing": missing,
         "store": {"search_pending": pending, "summaries_pending": 0, "stored_bytes": 600, "messages": 40},
@@ -804,18 +804,24 @@ fn milestones_wait_for_the_imports_and_two_settled_polls() {
         ),
         observation(
             30.0,
-            status(true, "complete", "complete", "complete", 4),
+            status(false, "complete", "incomplete", "incomplete", 4),
             &[("codex", 3), ("chatgpt", 2)],
             &[("codex", "2026-01-02"), ("chatgpt", "2025-05-05")],
         ),
         observation(
             40.0,
-            complete.clone(),
+            status(false, "complete", "complete", "incomplete", 0),
             &[("codex", 3), ("chatgpt", 2)],
             &[("codex", "2026-01-02"), ("chatgpt", "2025-05-05")],
         ),
         observation(
             50.0,
+            complete.clone(),
+            &[("codex", 3), ("chatgpt", 2)],
+            &[("codex", "2026-01-02"), ("chatgpt", "2025-05-05")],
+        ),
+        observation(
+            60.0,
             complete,
             &[("codex", 3), ("chatgpt", 2)],
             &[("codex", "2026-01-02"), ("chatgpt", "2025-05-05")],
@@ -824,8 +830,8 @@ fn milestones_wait_for_the_imports_and_two_settled_polls() {
     let found = cold::milestones(&observations, Some(25.0));
     assert_eq!(found.parsed, Some(30.0));
     assert_eq!(found.search_complete, Some(40.0));
-    assert_eq!(found.summaries_complete, Some(30.0));
-    assert_eq!(found.converged, Some(40.0));
+    assert_eq!(found.summaries_complete, Some(50.0));
+    assert_eq!(found.converged, Some(50.0));
     assert_eq!(
         found.first_session,
         [("chatgpt".to_owned(), 30.0), ("codex".to_owned(), 10.0)].into()
