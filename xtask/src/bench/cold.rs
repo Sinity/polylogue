@@ -243,27 +243,54 @@ impl Judged<'_> {
         if self.walked { &UNREAD[1..] } else { UNREAD }
     }
 
+    /// A status from before `missing` existed (the reference build
+    /// `4f598f425` reports `freshness` instead), judged by that.
+    fn legacy(&self) -> bool {
+        self.status.get("missing").is_none() && self.status.get("freshness").is_some()
+    }
+
+    fn fresh(&self, dimension: &str) -> bool {
+        self.status["freshness"]["local"][dimension]["state"] == "complete"
+    }
+
+    /// Session summaries still to compute, under either name the status
+    /// has used (`summaries_due`, then `summaries_pending`).
+    fn summaries_left(&self) -> bool {
+        ["summaries_pending", "summaries_due"]
+            .iter()
+            .any(|name| self.status["store"][name].as_u64().is_some_and(|n| n > 0))
+    }
+
     /// Every discovered input is read: nothing unread missing, and caught
     /// up unless the only thing in the way is a later check of the folders.
     /// Status judges this against what it has found so far; the caller
     /// adds that the imports have returned.
     pub fn parsed(&self) -> bool {
+        if self.legacy() {
+            return self.status["caught_up"] == true && self.fresh("parsing");
+        }
         (self.status["caught_up"] == true || (self.walked && checking(self.status)))
             && !missing_any(self.status, self.unread())
     }
 
     pub fn searched(&self) -> bool {
         self.parsed()
-            && !missing_any(self.status, &["search_text"])
+            && (if self.legacy() {
+                self.fresh("search")
+            } else {
+                !missing_any(self.status, &["search_text"])
+            })
             && self.status["store"]["search_pending"] == 0
     }
 
     pub fn summarized(&self) -> bool {
         self.parsed()
-            && !missing_any(self.status, &["session_details"])
-            && self.status["store"]["summaries_pending"]
-                .as_u64()
-                .is_none_or(|n| n == 0)
+            && (if self.legacy() {
+                self.fresh("derivation")
+            } else {
+                !missing_any(self.status, &["session_details"])
+            })
+            && !self.summaries_left()
     }
 
     /// Everything read, searchable and summarized, with nothing else

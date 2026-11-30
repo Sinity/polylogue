@@ -1596,3 +1596,41 @@ fn the_writer_s_record_becomes_named_figures() {
     assert!(!record.contains_key("per_message"));
     assert!(daemon::writer_record("no record").is_empty());
 }
+
+#[test]
+fn a_reference_build_s_status_without_a_missing_list_is_judged_by_its_freshness() {
+    let legacy = |parsing: &str, due: u64| {
+        json!({"caught_up": true, "freshness": {"local": {"parsing": {"state": parsing}, "search": {"state": "complete"}, "derivation": {"state": "complete"}}},
+               "store": {"search_pending": 0, "summaries_due": due}})
+    };
+    assert!(
+        cold::Judged {
+            status: &legacy("complete", 0),
+            walked: false
+        }
+        .converged()
+    );
+    assert!(
+        !cold::Judged {
+            status: &legacy("incomplete", 0),
+            walked: true
+        }
+        .converged()
+    );
+    assert!(
+        !cold::Judged {
+            status: &legacy("complete", 4),
+            walked: true
+        }
+        .converged()
+    );
+    let mut current = status(true, "complete", "complete", "complete", 0);
+    current["store"]["summaries_due"] = json!(2);
+    assert!(
+        !cold::Judged {
+            status: &current,
+            walked: true
+        }
+        .summarized()
+    );
+}
