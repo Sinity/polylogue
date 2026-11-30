@@ -71,11 +71,11 @@ fn a_hang_up_stops_a_read_on_the_socket() {
 
 /// The daemon's HTTP port for `daemon` and a raw GET on it.
 fn http_get(server: &crate::web::Server, path: &str) -> std::net::TcpStream {
-    let mut peer = std::net::TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    let mut peer = std::net::TcpStream::connect(("127.0.0.1", server.origin.port)).unwrap();
     write!(
         peer,
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
-        server.port, server.token
+        server.origin.port, server.token
     )
     .unwrap();
     peer

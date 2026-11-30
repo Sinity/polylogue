@@ -34,11 +34,13 @@ pub(crate) enum Deployment {
     Config,
     Listen,
     AuthTokenFile,
+    TlsCert,
+    TlsKey,
 }
 
 /// The global options. The clap command tree, the scan and the request
 /// envelope are built from this table.
-pub(crate) const GLOBAL_OPTIONS: [GlobalOption; 10] = [
+pub(crate) const GLOBAL_OPTIONS: [GlobalOption; 12] = [
     GlobalOption {
         name: "json",
         value: None,
@@ -99,6 +101,18 @@ pub(crate) const GLOBAL_OPTIONS: [GlobalOption; 10] = [
         help: "HTTP bearer token file",
         owner: Owner::Deployment(Deployment::AuthTokenFile),
     },
+    GlobalOption {
+        name: "tls-cert",
+        value: Some("FILE"),
+        help: "HTTP TLS certificate chain (PEM)",
+        owner: Owner::Deployment(Deployment::TlsCert),
+    },
+    GlobalOption {
+        name: "tls-key",
+        value: Some("FILE"),
+        help: "HTTP TLS private key (PEM)",
+        owner: Owner::Deployment(Deployment::TlsKey),
+    },
 ];
 
 impl GlobalOption {
@@ -129,6 +143,8 @@ impl Deployment {
             Self::Archive => overrides.archive = Some(value.into()),
             Self::Config => overrides.config_file = Some(value.into()),
             Self::AuthTokenFile => overrides.auth_token_file = Some(value.into()),
+            Self::TlsCert => overrides.tls_cert = Some(value.into()),
+            Self::TlsKey => overrides.tls_key = Some(value.into()),
             Self::Listen => {
                 overrides.listen = Some(
                     value

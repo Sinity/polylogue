@@ -34,6 +34,7 @@ fn answer() -> Answer {
     Answer {
         archive: Some("/home/op/archive".into()),
         socket: None,
+        web: None,
         pid: 4479,
         uptime_seconds: 17 * 3600 + 35 * 60,
         version: Version {

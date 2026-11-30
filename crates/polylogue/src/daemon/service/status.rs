@@ -359,9 +359,18 @@ fn compose(
     if let Some(error) = &vectors_error {
         problems.push(format!("vector counts: {error}"));
     }
+    if let Some(problem) = d
+        .web
+        .locked()
+        .as_ref()
+        .and_then(|web| web.certificate_problem.clone())
+    {
+        problems.push(format!("web reader: {problem}"));
+    }
     let mut status = crate::protocol::status::Answer {
         archive: Some(d.archive.root.clone()),
         socket: Some(d.address().socket),
+        web: d.web.locked().clone(),
         pid: std::process::id(),
         uptime_seconds: d.started.elapsed().as_secs(),
         version: {

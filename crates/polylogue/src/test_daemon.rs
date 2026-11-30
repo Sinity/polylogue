@@ -36,7 +36,7 @@ pub(crate) fn start_runtime(
 
 /// Starts a fixture runtime and waits for its first status snapshot, which
 /// the index serves during catch-up.
-fn start_with_deployment(
+pub(crate) fn start_with_deployment(
     deployment: Arc<crate::config::Config>,
     engine: Config,
 ) -> std::io::Result<service::Runtime> {

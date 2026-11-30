@@ -27,6 +27,8 @@ let
           options = {
             listen = nullableOption types.str "HTTP socket address.";
             auth_token_file = nullableOption absolutePath "File containing the HTTP bearer token.";
+            tls_cert = nullableOption absolutePath "PEM certificate chain the HTTP listener serves TLS with; set with tls_key. A non-loopback listen address needs both and the token file.";
+            tls_key = nullableOption absolutePath "PEM private key of tls_cert.";
           };
         };
       };

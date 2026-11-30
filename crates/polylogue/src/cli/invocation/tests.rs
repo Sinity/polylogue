@@ -78,7 +78,9 @@ fn valued_globals_come_from_the_declarations() {
             "archive",
             "config",
             "listen",
-            "auth-token-file"
+            "auth-token-file",
+            "tls-cert",
+            "tls-key"
         ]
     );
     for name in valued {
@@ -117,6 +119,9 @@ fn deployment_options_leave_the_words_and_select_the_native_host() {
         "127.0.0.1:8102",
         "--auth-token-file",
         "/synthetic/token",
+        "--tls-cert",
+        "/synthetic/cert.pem",
+        "--tls-key=/synthetic/key.pem",
         origin,
     ]);
     assert!(matches!(invocation.shape, Shape::NativeHost));
@@ -126,6 +131,8 @@ fn deployment_options_leave_the_words_and_select_the_native_host() {
     assert_eq!(overrides.config_file, Some("/synthetic/config".into()));
     assert_eq!(overrides.listen, Some("127.0.0.1:8102".parse().unwrap()));
     assert_eq!(overrides.auth_token_file, Some("/synthetic/token".into()));
+    assert_eq!(overrides.tls_cert, Some("/synthetic/cert.pem".into()));
+    assert_eq!(overrides.tls_key, Some("/synthetic/key.pem".into()));
     assert!(matches!(
         scanned(&["polylogue", origin, "extra"]).shape,
         Shape::Line

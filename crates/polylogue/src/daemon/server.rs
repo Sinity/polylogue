@@ -446,7 +446,7 @@ pub fn serve(
     steps.next("starting the web reader");
     let web = match crate::web::start(Arc::clone(&runtime.daemon)) {
         Ok(web) => {
-            polylogue_store::log!(info, "web reader on http://127.0.0.1:{}/", web.port);
+            polylogue_store::log!(info, "web reader on {}/", web.origin);
             Some(web)
         }
         Err(error) => {

@@ -183,27 +183,46 @@ fn configuration_precedence_is_file_then_flags_then_meaningful_environment() {
     assert_eq!(startup.engine.machine, "synthetic-machine");
     assert_eq!(startup.config.requests.now(), process.clock.now().into());
 }
+/// A certificate and key for `localhost`, written under `root`.
+fn tls_pair(root: &Path) -> TlsFiles {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let files = TlsFiles {
+        cert: root.join("cert.pem"),
+        key: root.join("key.pem"),
+    };
+    std::fs::write(&files.cert, cert.pem()).unwrap();
+    std::fs::write(&files.key, key.serialize_pem()).unwrap();
+    files
+}
 #[test]
-fn remote_listen_requires_a_loaded_token_and_never_reads_it_again() {
+fn remote_listen_requires_a_loaded_token_and_a_tls_pair() {
     let root = tempfile::tempdir().unwrap();
     let process = process(root.path());
     let overrides = || Overrides {
         listen: Some("0.0.0.0:8765".parse().unwrap()),
         ..Overrides::default()
     };
-    match loaded(&process, overrides()) {
-        Err(Error::Invalid(message)) => assert_eq!(
-            message,
-            "a non-loopback listen address requires an authentication token file"
-        ),
+    let refused = |overrides: Overrides| match loaded(&process, overrides) {
+        Err(Error::Invalid(message)) => message,
         Err(error) => panic!("expected an invalid listen address, got {error:?}"),
-        Ok(_) => panic!("accepted a non-loopback listen address without a token"),
-    }
+        Ok(_) => panic!("accepted a non-loopback listen address"),
+    };
+    assert_eq!(refused(overrides()), OFF_LOOPBACK);
     let token = root.path().join("token");
     std::fs::write(&token, "synthetic-token\n").unwrap();
     let mut options = overrides();
     options.auth_token_file = Some(token.clone());
+    // The token alone is not enough off loopback.
+    assert_eq!(refused(options.clone()), OFF_LOOPBACK);
+    let pair = tls_pair(root.path());
+    options.tls_cert = Some(pair.cert.clone());
+    options.tls_key = Some(pair.key.clone());
     let startup = loaded(&process, options).unwrap();
+    assert_eq!(startup.config.http.tls, Some(pair));
     std::fs::write(token, "changed-token").unwrap();
     assert_eq!(
         startup.config.http.token.as_ref().unwrap().expose(),
@@ -213,6 +232,72 @@ fn remote_listen_requires_a_loaded_token_and_never_reads_it_again() {
         format!("{:?}", startup.config.http.token.as_ref().unwrap()),
         "BearerToken([redacted])"
     );
+}
+/// The certificate and key come from the file, the flags and the
+/// environment like the token file; one without the other is refused by
+/// the key's name, and a pair that does not load is refused at start.
+#[test]
+fn tls_files_come_as_a_pair_and_must_load() {
+    let root = tempfile::tempdir().unwrap();
+    let pair = tls_pair(root.path());
+    deployment(
+        root.path(),
+        "archive='file-archive'\n[http]\ntls_cert='/elsewhere/cert.pem'\ntls_key='/elsewhere/key.pem'\n",
+    );
+    let mut process = process(root.path());
+    process
+        .environment
+        .values
+        .insert("POLYLOGUE_TLS_CERT".into(), pair.cert.clone().into());
+    let flags = Overrides {
+        tls_key: Some(pair.key.clone()),
+        ..Overrides::default()
+    };
+    let startup = loaded(&process, flags.clone()).unwrap();
+    assert_eq!(startup.config.http.tls, Some(pair.clone()));
+    // Loopback with TLS is accepted too.
+    assert!(startup.config.http.listen.ip().is_loopback());
+
+    let half = |overrides: Overrides, file: &str| {
+        let root = tempfile::tempdir().unwrap();
+        deployment(root.path(), file);
+        match loaded(&self::process(root.path()), overrides) {
+            Err(Error::Invalid(message)) => message,
+            Err(error) => panic!("expected a refusal, got {error:?}"),
+            Ok(_) => panic!("accepted half a TLS pair"),
+        }
+    };
+    assert!(
+        half(
+            Overrides::default(),
+            "archive='a'\n[http]\ntls_cert='/synthetic/cert.pem'\n"
+        )
+        .starts_with("tls_cert is set without tls_key"),
+    );
+    assert!(
+        half(
+            Overrides {
+                tls_key: Some("/synthetic/key.pem".into()),
+                ..Overrides::default()
+            },
+            "archive='a'\n"
+        )
+        .starts_with("tls_key is set without tls_cert"),
+    );
+    // A key that belongs to another certificate.
+    let other = tempfile::tempdir().unwrap();
+    let other = tls_pair(other.path());
+    let mismatched = Overrides {
+        tls_key: Some(other.key),
+        ..Overrides::default()
+    };
+    match loaded(&process, mismatched) {
+        Err(Error::Invalid(message)) => {
+            assert!(message.contains("does not serve certificate"), "{message}")
+        }
+        Err(error) => panic!("expected a refusal, got {error:?}"),
+        Ok(_) => panic!("accepted a mismatched TLS pair"),
+    }
 }
 #[test]
 fn output_and_grammar_inputs_need_no_deployment_or_machine_identity() {

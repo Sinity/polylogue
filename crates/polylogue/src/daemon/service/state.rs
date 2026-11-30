@@ -39,6 +39,8 @@ pub struct Daemon {
     pub(crate) state_dir: std::path::PathBuf,
     /// The signal rules in force and the ones refused, for `status`.
     pub(crate) notice_rules: Mutex<serde_json::Value>,
+    /// The web reader's listener while it serves, for `status`.
+    pub(crate) web: crate::web::Listening,
     pub(in crate::daemon) idle_gate: crate::daemon::idle::IdleGate,
 }
 

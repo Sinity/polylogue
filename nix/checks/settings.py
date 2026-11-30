@@ -17,6 +17,8 @@ assert files(sys.argv[1]) == {
         "http": {
             "listen": "127.0.0.1:7788",
             "auth_token_file": "/run/credentials/http",
+            "tls_cert": "/run/credentials/http-cert.pem",
+            "tls_key": "/run/credentials/http-key.pem",
         },
         "day": {"zone": "Europe/Warsaw", "start": "03:00:00"},
     },

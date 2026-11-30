@@ -2,7 +2,7 @@
 //! use ProcessInputs; loading deployment files happens after those early exits.
 //! Every client loads a `Client` (paths, the archive, output settings);
 //! only the daemon and the commands that run the engine in the calling
-//! process extend it into a `Startup` (identity, the token file,
+//! process extend it into a `Startup` (identity, the token and TLS files,
 //! `sinex.toml`, `notices.toml`).
 pub mod notices;
 pub use notices::NoticeDeployment;
@@ -67,6 +67,8 @@ impl EnvSnapshot {
             "POLYLOGUE_LISTEN",
             "POLYLOGUE_MCP_SOCKET",
             "POLYLOGUE_AUTH_TOKEN_FILE",
+            "POLYLOGUE_TLS_CERT",
+            "POLYLOGUE_TLS_KEY",
             "PAGER",
             "ZDOTDIR",
             "NO_COLOR",
@@ -262,6 +264,16 @@ impl Paths {
 pub struct HttpConfig {
     pub listen: SocketAddr,
     pub token: Option<BearerToken>,
+    /// The certificate and key the listener serves TLS with, on any bind;
+    /// required off loopback.
+    pub tls: Option<TlsFiles>,
+}
+/// The two PEM files of the web listener's TLS: the certificate chain
+/// and its private key. The listener rereads them when either changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsFiles {
+    pub cert: PathBuf,
+    pub key: PathBuf,
 }
 #[derive(Clone)]
 pub struct BearerToken(String);
@@ -309,6 +321,7 @@ impl Config {
         config.http = HttpConfig {
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             token: None,
+            tls: None,
         };
         config.notices = NoticeDeployment::default();
         config.notification_bus_address = None;
@@ -370,6 +383,8 @@ pub struct Overrides {
     pub archive: Option<PathBuf>,
     pub listen: Option<SocketAddr>,
     pub auth_token_file: Option<PathBuf>,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
 }
 impl Overrides {
     pub fn config_path(&self, paths: &Paths, cwd: &Path) -> PathBuf {
@@ -391,6 +406,8 @@ struct FileConfig {
 struct HttpFile {
     listen: Option<SocketAddr>,
     auth_token_file: Option<PathBuf>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -418,6 +435,10 @@ fn tool_setting(file: &Path, key: &str) -> Option<String> {
     let table = toml::from_str::<toml::Table>(&text).ok()?;
     table.get(key)?.as_str().map(str::to_owned)
 }
+
+/// Why the daemon refuses a listen address off loopback without both a
+/// token and TLS.
+pub const OFF_LOOPBACK: &str = "a non-loopback listen address requires an authentication token file (auth_token_file) and a TLS certificate and key (tls_cert and tls_key, PEM files); on a tailnet, `tailscale cert <name>` writes the two files";
 
 fn absolute(path: PathBuf, base: &Path) -> PathBuf {
     use std::path::Component;
@@ -577,12 +598,38 @@ impl Startup {
             .or(overrides.listen)
             .or(http.listen)
             .unwrap_or(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8765));
-        let token_file = process
-            .environment
-            .get_os("POLYLOGUE_AUTH_TOKEN_FILE")
-            .map(|path| absolute(path.into(), &cwd))
-            .or_else(|| overrides.auth_token_file.map(|path| absolute(path, &cwd)))
-            .or_else(|| http.auth_token_file.map(|path| absolute(path, &base)));
+        // A file setting: the environment, then the flag (both against the
+        // working directory), then the deployment file (against its folder).
+        let file_setting = |variable: &str, flag: Option<PathBuf>, file: Option<PathBuf>| {
+            process
+                .environment
+                .get_os(variable)
+                .map(|path| absolute(path.into(), &cwd))
+                .or_else(|| flag.map(|path| absolute(path, &cwd)))
+                .or_else(|| file.map(|path| absolute(path, &base)))
+        };
+        let token_file = file_setting(
+            "POLYLOGUE_AUTH_TOKEN_FILE",
+            overrides.auth_token_file,
+            http.auth_token_file,
+        );
+        let tls = match (
+            file_setting("POLYLOGUE_TLS_CERT", overrides.tls_cert, http.tls_cert),
+            file_setting("POLYLOGUE_TLS_KEY", overrides.tls_key, http.tls_key),
+        ) {
+            (Some(cert), Some(key)) => Some(TlsFiles { cert, key }),
+            (None, None) => None,
+            (Some(_), None) => {
+                return Err(Error::Invalid(
+                    "tls_cert is set without tls_key; the web listener needs both PEM files or neither".into(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(Error::Invalid(
+                    "tls_key is set without tls_cert; the web listener needs both PEM files or neither".into(),
+                ));
+            }
+        };
         let token = token_file
             .map(|path| {
                 let value = std::fs::read_to_string(&path).map_err(|source| Error::File {
@@ -599,10 +646,11 @@ impl Startup {
                 Ok(BearerToken(value.into()))
             })
             .transpose()?;
-        if !listen.ip().is_loopback() && token.is_none() {
-            return Err(Error::Invalid(
-                "a non-loopback listen address requires an authentication token file".into(),
-            ));
+        if !listen.ip().is_loopback() && (token.is_none() || tls.is_none()) {
+            return Err(Error::Invalid(OFF_LOOPBACK.into()));
+        }
+        if let Some(files) = &tls {
+            crate::web::tls::Pair::load(files).map_err(Error::Invalid)?;
         }
         let mode_path = if overrides.config_file.is_some() {
             base.join("sinex.toml")
@@ -648,7 +696,7 @@ impl Startup {
         let config = Arc::new(Config {
             paths: client.paths.clone(),
             archive: client.archive.clone(),
-            http: HttpConfig { listen, token },
+            http: HttpConfig { listen, token, tls },
             requests: polylogue_model::user::RequestMetadata::new(
                 identity.machine.clone(),
                 process.clock.clone(),
@@ -720,6 +768,7 @@ impl Config {
             http: HttpConfig {
                 listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
                 token: None,
+                tls: None,
             },
             identity: Identity {
                 machine: engine.machine.clone(),

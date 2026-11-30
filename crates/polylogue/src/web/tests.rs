@@ -254,7 +254,7 @@ fn rt() -> tokio::runtime::Runtime {
 }
 
 #[test]
-fn clean_http_stop_removes_its_token_and_port() {
+fn clean_http_stop_removes_its_access_files() {
     let daemon = test_daemon::start("Web shutdown");
     let directory = daemon
         .daemon
@@ -263,7 +263,7 @@ fn clean_http_stop_removes_its_token_and_port() {
         .runtime_dir(&daemon.daemon.archive.root);
     let runtime = directory.parent().unwrap();
     let mut server = start_on(Arc::clone(&daemon.daemon), 0).unwrap();
-    for name in ["token", "port"] {
+    for name in ["token", "port", "origin"] {
         assert_eq!(
             std::fs::symlink_metadata(directory.join(name))
                 .map(|metadata| metadata.is_file())
@@ -274,7 +274,7 @@ fn clean_http_stop_removes_its_token_and_port() {
     }
     server.shutdown().unwrap();
     assert!(runtime.is_dir());
-    for name in ["token", "port"] {
+    for name in ["token", "port", "origin"] {
         assert_eq!(
             std::fs::symlink_metadata(directory.join(name))
                 .map(|metadata| metadata.is_file())
@@ -714,8 +714,8 @@ fn owned_http_shutdown_closes_partial_peers_and_releases_daemon() {
     let daemon = test_daemon::start("HTTP lifecycle fixture");
     let weak = Arc::downgrade(&daemon.daemon);
     let mut server = start_on(Arc::clone(&daemon.daemon), 0).unwrap();
-    let _idle = std::net::TcpStream::connect(("127.0.0.1", server.port)).unwrap();
-    let mut partial = std::net::TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    let _idle = std::net::TcpStream::connect(("127.0.0.1", server.origin.port)).unwrap();
+    let mut partial = std::net::TcpStream::connect(("127.0.0.1", server.origin.port)).unwrap();
     partial
         .write_all(b"GET /api/v1/status HTTP/1.1\r\n")
         .unwrap();
@@ -746,11 +746,11 @@ fn application_shutdown_joins_http_handlers_while_all_reader_slots_remain_held()
     let reader = daemon.reads.reader().unwrap();
     assert_eq!(reader.query("SELECT 42 AS n", &[]).unwrap()[0]["n"], 42);
     let mut server = start_on(Arc::clone(&daemon), 0).unwrap();
-    let mut peer = std::net::TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    let mut peer = std::net::TcpStream::connect(("127.0.0.1", server.origin.port)).unwrap();
     write!(
         peer,
         "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n\r\n",
-        server.port, server.token
+        server.origin.port, server.token
     )
     .unwrap();
     runtime.stop_accepting();
@@ -773,9 +773,9 @@ fn shutdown_cancels_a_started_http_read_before_joining_its_transport() {
     let mut runtime =
         crate::test_daemon::start_runtime(&dir.path().join("archive"), config).unwrap();
     let mut server = start_on(Arc::clone(&runtime.daemon), 0).unwrap();
-    let mut peer = std::net::TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    let mut peer = std::net::TcpStream::connect(("127.0.0.1", server.origin.port)).unwrap();
     let sql = "WITH%20RECURSIVE%20n(x)%20AS%20(SELECT%201%20UNION%20ALL%20SELECT%20x%2B1%20FROM%20n%20WHERE%20x%3C2000000000)%20SELECT%20count(*)%20FROM%20n";
-    write!(peer, "GET /api/v1/dev/sql?statement={sql} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n\r\n", server.port, server.token).unwrap();
+    write!(peer, "GET /api/v1/dev/sql?statement={sql} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n\r\n", server.origin.port, server.token).unwrap();
     let started = std::time::Instant::now();
     while runtime.daemon.reads.checked_out() == 0 {
         assert!(
@@ -1029,8 +1029,8 @@ fn cost_is_served_through_the_owned_loopback_http_listener() {
     use std::io::{Read, Write};
     let r = reader();
     let mut server = start_on(Arc::clone(&r.web.daemon), 0).unwrap();
-    let mut peer = std::net::TcpStream::connect(("127.0.0.1", server.port)).unwrap();
-    write!(peer, "GET /cost?q=id%3Aclaude-code%3As1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n", server.port, server.token).unwrap();
+    let mut peer = std::net::TcpStream::connect(("127.0.0.1", server.origin.port)).unwrap();
+    write!(peer, "GET /cost?q=id%3Aclaude-code%3As1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n", server.origin.port, server.token).unwrap();
     let mut response = String::new();
     peer.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
@@ -1140,6 +1140,7 @@ mod authorship;
 mod notes;
 mod search_api;
 mod stops;
+mod tls;
 
 fn read_url(target: &str, extra: &[(&str, &str)]) -> String {
     let encode = polylogue_render::html::encode_path_segment;
@@ -1324,7 +1325,7 @@ fn reader_address_operation_requires_a_running_web_listener() {
     assert_eq!(
         answer["value"],
         serde_json::json!({
-            "url": format!("http://127.0.0.1:{}/auth#{}", server.port, token)
+            "url": format!("http://127.0.0.1:{}/auth#{}", server.origin.port, token)
         })
     );
     server.shutdown().unwrap();

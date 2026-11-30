@@ -304,6 +304,7 @@ pub fn start(
         started: Instant::now(),
         state_dir: settings.state_dir(),
         notice_rules: Mutex::new(serde_json::Value::Null),
+        web: crate::web::Listening::default(),
         idle_gate: crate::daemon::idle::IdleGate::default(),
     });
     let worker_events = tokio::sync::watch::channel(None).0;

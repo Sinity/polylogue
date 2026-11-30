@@ -24,7 +24,7 @@ fn post_note_from(server: &Server, id: &str, variables: &[(&str, &str)]) {
         .args([
             "-c",
             script,
-            &format!("http://127.0.0.1:{}/api/v1/rows", server.port),
+            &format!("http://127.0.0.1:{}/api/v1/rows", server.origin.port),
             &server.token,
             &body.to_string(),
         ])
