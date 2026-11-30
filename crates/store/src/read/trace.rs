@@ -20,10 +20,29 @@ row! {
         shown: bool,
     }
     statements {
-        const OF_MESSAGE = "SELECT i.id AS input, s.chain, s.source_start, s.source_start + s.source_length AS source_end, s.route,
-            (s.input_pk=m.input_pk AND s.chain=m.source_chain) AS shown
-            FROM message m JOIN composed_message_parse s ON s.message_pk=m.pk JOIN input_key i ON i.pk=s.input_pk
-            WHERE m.id=?1 ORDER BY 6 DESC, i.id, s.chain";
+        // Resolve the selected message's names before looking up its current
+        // parses. The archive-wide composition view can scan every parse.
+        const OF_MESSAGE = "WITH selected AS MATERIALIZED (
+                SELECT m.id, m.input_pk, m.source_chain, s.id AS session_id
+                FROM message m LEFT JOIN session s ON s.pk=m.session_pk WHERE m.id=?1
+            ), names AS MATERIALIZED (
+                SELECT m.id AS lookup, NULL AS stated_session, m.input_pk, m.source_chain
+                FROM selected m
+                UNION ALL
+                SELECT DISTINCT pl_renamed_message(m.id, m.session_id, a.alias),
+                    a.alias, m.input_pk, m.source_chain
+                FROM selected m CROSS JOIN session_alias a ON a.session_id=m.session_id
+                WHERE a.alias<>m.session_id AND NOT EXISTS (
+                    SELECT 1 FROM session_alias b
+                    WHERE b.alias=a.alias AND b.session_id<>b.alias AND b.session_id<>a.session_id
+                )
+            )
+            SELECT i.id AS input, r.chain, r.source_start, r.source_start + r.source_length AS source_end, r.route,
+                (r.input_pk=m.input_pk AND r.chain=m.source_chain) AS shown
+            FROM names m CROSS JOIN current_message_parse r ON r.message_id=m.lookup
+            JOIN input_key i ON i.pk=r.input_pk
+            WHERE m.stated_session IS NULL OR r.session_id=m.stated_session
+            ORDER BY shown DESC, i.id, r.chain";
     }
 }
 
