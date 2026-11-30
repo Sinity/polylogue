@@ -680,7 +680,7 @@ fn catching_up_with_status_estimating_the_time_left() {
                 520_000,
                 "messages",
                 Some([720, 1_080]),
-                "about 12 to 18 min left for parsing stored files (an estimated 520,000 messages in 34,800 files, 600/s)",
+                "about 12 to 18 min left for parsing conversation files (an estimated 520,000 messages in 34,800 files, 600/s)",
             ),
             kind(
                 WorkKind::Search,
@@ -702,7 +702,7 @@ fn catching_up_with_status_estimating_the_time_left() {
         text.contains(
             "\
 NOW        not enough yet to estimate the queued work
-           about 12 to 18 min left for parsing stored files (an estimated 520,000 messages in 34,800 files, 600/s)
+           about 12 to 18 min left for parsing conversation files (an estimated 520,000 messages in 34,800 files, 600/s)
            not enough yet to say how long search will take (more than 10,000 texts)
 "
         ),

@@ -229,17 +229,25 @@ pub(crate) fn with_time_left(
     use super::time_left::WorkKind;
     use polylogue_model::missing::MissingKind;
     for item in missing.iter_mut() {
-        let kind = match item.kind {
+        let estimate = match item.kind {
             MissingKind::FilesNotRead
             | MissingKind::FilesReadAgain
-            | MissingKind::NewLinesNotRead
-            | MissingKind::IndexBuilding => Some(WorkKind::Parsing),
-            MissingKind::SessionDetails => Some(WorkKind::SessionDetails),
-            MissingKind::SearchText => Some(WorkKind::Search),
-            MissingKind::SessionsRebuilt | MissingKind::LiveStates => Some(WorkKind::Recompute),
+            | MissingKind::NewLinesNotRead => left.of_kind(
+                if item.origin.as_deref() == Some(polylogue_sources::hook_spool::ORIGIN) {
+                    WorkKind::ParsingHooks
+                } else {
+                    WorkKind::Parsing
+                },
+            ),
+            MissingKind::IndexBuilding => left.left_seconds,
+            MissingKind::SessionDetails => left.of_kind(WorkKind::SessionDetails),
+            MissingKind::SearchText => left.of_kind(WorkKind::Search),
+            MissingKind::SessionsRebuilt | MissingKind::LiveStates => {
+                left.of_kind(WorkKind::Recompute)
+            }
             _ => None,
         };
-        if let Some(found) = kind.and_then(|kind| left.of_kind(kind)) {
+        if let Some(found) = estimate {
             item.left_seconds = Some(found);
         }
     }
