@@ -43,10 +43,16 @@ impl Drop for Release {
 
 #[test]
 fn an_expired_file_turn_leaves_room_for_later_notices() {
+    let directory = tempfile::tempdir().unwrap();
+    let create = |name: &str| {
+        let path = directory.path().join(name);
+        std::fs::File::create(&path).unwrap();
+        path
+    };
     let first: BTreeSet<PathBuf> = (0..LIVE_BURST)
-        .map(|number| format!("early-{number:02}").into())
+        .map(|number| create(&format!("early-{number:02}")))
         .collect();
-    let later = PathBuf::from("later");
+    let later = create("later");
     let mut notices = FileNotices::default();
     notices.paths.extend(first.iter().cloned());
     notices.paths.insert(later.clone());
@@ -318,6 +324,22 @@ fn a_notified_browser_file_commits_between_two_queued_imports() {
     let (tx, rx) = crossbeam_channel::unbounded();
     let (watch_tx, watch_rx) = crossbeam_channel::unbounded();
     engine.watcher = Some(watch::Roots::new(&engine.config, watch_tx).unwrap());
+    // A real burst of directory events sorts ahead of the browser spool.
+    // These paths need the ordinary walk and must not spend file slots.
+    let project = home.file("older.jsonl");
+    let noise: BTreeSet<_> = (0..120)
+        .map(|number| project.with_file_name(format!("directory-{number:03}")))
+        .collect();
+    for path in &noise {
+        assert!(path < &browser);
+        std::fs::create_dir(path).unwrap();
+    }
+    let mut observed = BTreeSet::new();
+    wait_for(|| {
+        observed.extend(engine.watcher.as_mut().unwrap().take_notices());
+        noise.is_subset(&observed)
+    });
+    while watch_rx.try_recv().is_ok() {}
     engine.wake = Some(tx.clone());
     engine.requests = Some(Requests::new(rx));
     let first = import(&tx, exports[0].clone());

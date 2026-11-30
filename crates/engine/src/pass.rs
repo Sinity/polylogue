@@ -107,22 +107,40 @@ struct FileNotices {
 
 impl FileNotices {
     fn take_turn(&mut self) -> BTreeSet<PathBuf> {
-        use std::ops::Bound::{Excluded, Unbounded};
+        use std::collections::btree_set::Range;
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        use std::ops::Bound::{Excluded, Included, Unbounded};
         // An unfinished file can return to the set. Advance past it so
         // the next turn also reaches later paths.
-        let mut selected = BTreeSet::new();
-        if let Some(last) = &self.last {
-            selected.extend(
-                self.paths
-                    .range::<PathBuf, _>((Excluded(last), Unbounded))
-                    .take(LIVE_BURST)
-                    .cloned(),
-            );
+        let mut skipped = Vec::new();
+        let mut take_files = |paths: Range<'_, PathBuf>| {
+            paths
+                .filter(|path| match path.symlink_metadata() {
+                    Ok(metadata) if metadata.is_file() => true,
+                    // Nonfiles and gone paths still belong to the ordinary
+                    // pass. Other stat failures can be retried in this queue.
+                    Ok(_) => {
+                        skipped.push((*path).clone());
+                        false
+                    }
+                    Err(error) if matches!(error.kind(), NotFound | NotADirectory) => {
+                        skipped.push((*path).clone());
+                        false
+                    }
+                    Err(_) => false,
+                })
+                .take(LIVE_BURST)
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        };
+        let after = self.last.as_ref().map_or(Unbounded, Excluded);
+        let mut selected = take_files(self.paths.range::<PathBuf, _>((after, Unbounded)));
+        if selected.is_empty()
+            && let Some(last) = &self.last
+        {
+            selected = take_files(self.paths.range::<PathBuf, _>((Unbounded, Included(last))));
         }
-        if selected.is_empty() {
-            selected.extend(self.paths.iter().take(LIVE_BURST).cloned());
-        }
-        for path in &selected {
+        for path in selected.iter().chain(&skipped) {
             self.paths.remove(path);
         }
         self.last = selected.last().cloned();
@@ -3178,8 +3196,7 @@ impl Engine {
                     .map(|path| collect::database_path(&self.config, &path).unwrap_or(path)),
             );
         }
-        let mut paths = notices.take_turn();
-        paths.retain(|path| path.is_file());
+        let paths = notices.take_turn();
         if paths.is_empty() || self.archive.stop().is_cancelled() {
             return;
         }
