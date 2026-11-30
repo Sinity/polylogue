@@ -20,8 +20,8 @@
     "772aeaf490963ed1d9ba12440682a9730f823105dc2a36129b8433e3fe71cd64"
   ],
   "browser-capture": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::browser_capture::VERSION=1,crate::chatgpt::VERSION=1,crate::claude_ai::VERSION=1,crate::codex_cloud::VERSION=1,crate::grok::VERSION=1,crate::inline_bytes::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1,polylogue_sources::browser_capture::files::VERSION=1,polylogue_sources::claude_ai::fields::VERSION=1,polylogue_sources::claude_ai::sidecars::VERSION=1,polylogue_sources::grok::identity::VERSION=1",
-    "3e5ecd895974d2c77a7f613096b41d9b5066ac2ea5a0e7765c374352dbe95d59"
+    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::browser_capture::VERSION=2,crate::chatgpt::VERSION=1,crate::claude_ai::VERSION=1,crate::codex_cloud::VERSION=1,crate::grok::VERSION=1,crate::inline_bytes::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1,polylogue_sources::browser_capture::files::VERSION=1,polylogue_sources::claude_ai::fields::VERSION=1,polylogue_sources::claude_ai::sidecars::VERSION=1,polylogue_sources::grok::identity::VERSION=1",
+    "c8aa95f5f0fa839b75c0d75fac25620afb3efd6c9892aba345c770e7fd8d9038"
   ],
   "chatgpt": [
     "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::chatgpt::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1",
