@@ -245,12 +245,17 @@ fn declared_registry_keeps_absent_raw_only_origins_valid_and_real_row_dump_versi
             Some(ParserContract::RawOnly { .. })
         ));
     }
-    for name in ["llm", "tool-database"] {
-        // The shared modules and the row-dump format, in declared order.
-        let expected = "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,crate::row_dump::VERSION=1";
-        assert!(
-            matches!(contracts.iter().find(|contract| contract.origin()==name), Some(ParserContract::Expected { version, .. }) if version == expected)
-        );
+    let shared =
+        "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,crate::row_dump::VERSION=1";
+    let llm = polylogue_sources::origin::by_name("llm")
+        .unwrap()
+        .parse_version();
+    assert!(llm.contains("crate::datasette_llm::VERSION="));
+    for (name, expected) in [("tool-database", shared), ("llm", llm.as_str())] {
+        assert!(matches!(
+            contracts.iter().find(|contract| contract.origin() == name),
+            Some(ParserContract::Expected { version, .. }) if version == expected
+        ));
     }
     assert!(matches!(
         contracts

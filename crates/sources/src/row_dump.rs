@@ -25,6 +25,10 @@ pub(crate) struct RowDump;
 pub(crate) const GONE_SKIPPED: &str =
     "row deleted in the tool; its last value stays in the stored row dump";
 
+pub(crate) fn key(value: &Json) -> Option<String> {
+    Some(format!("{}\0{}", value.str("t")?, value.get("k")?))
+}
+
 /// One line of a row dump.
 pub(crate) enum Line<'a> {
     /// The header the store writes when a database's schema changes: each

@@ -67,17 +67,15 @@ fn only_session_tools_resume_and_take_bare_ids() {
 
 #[test]
 fn capture_only_database_reading_tracks_metadata_parser_and_shared_readers() {
-    for name in ["llm", "tool-database"] {
-        let origin = by_name(name).unwrap();
-        assert_eq!(origin.support, Support::NoParser);
-        let version = origin.parse_version();
-        assert!(version.contains(&format!(
-            "crate::row_dump::VERSION={}",
-            crate::row_dump::VERSION
-        )));
-        assert!(version.contains(&format!("fields={}", crate::fields::VERSION)));
-        assert!(version.contains(&format!("parse={}", crate::parse::VERSION)));
-    }
+    let origin = by_name("tool-database").unwrap();
+    assert_eq!(origin.support, Support::NoParser);
+    let version = origin.parse_version();
+    assert!(version.contains(&format!(
+        "crate::row_dump::VERSION={}",
+        crate::row_dump::VERSION
+    )));
+    assert!(version.contains(&format!("fields={}", crate::fields::VERSION)));
+    assert!(version.contains(&format!("parse={}", crate::parse::VERSION)));
     assert!(by_name("tool-context").unwrap().parse_version().is_empty());
 }
 

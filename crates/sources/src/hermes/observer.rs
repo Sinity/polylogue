@@ -5,8 +5,9 @@ pub const VERSION: u32 = 1;
 
 parser_modules! {}
 
-use super::{Event, Json, Parse, Sink, lines};
+use super::{Event, Json, Parse, Sink};
 use crate::RecordOutcome;
+use crate::export::scan_row_dump;
 use crate::export::{ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats};
 use crate::fields::ExpectedType as T;
 use crate::fields::{Fields, Rule};
@@ -94,7 +95,7 @@ impl ExportParser for Atof {
         reader: &mut dyn Input,
         item: &mut dyn ItemSink,
     ) -> Result<ScanStats, ScanError> {
-        lines(reader, |range, _, raw| {
+        scan_row_dump(reader, |range, _, raw| {
             item.push(range, Vec::new(), None, raw)
         })
     }

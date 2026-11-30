@@ -939,15 +939,19 @@ pub static ORIGINS: &[OriginSpec] = &[
         ..LIVE
     },
     OriginSpec {
-        name: "llm",
-        support: Support::NoParser,
+        import: Import::NOT_IMPORTED,
+        name: crate::datasette_llm::ORIGIN,
+        modules: modules!(crate::datasette_llm, crate::row_dump),
         root: Root {
             env: None,
             default: ".config/io.datasette.llm",
         },
         locations: &["logs.db"],
-        capture: Capture::RowDump { is_input: |_| true },
-        recognize: recognizes_all,
+        capture: Capture::RowDump {
+            is_input: crate::datasette_llm::is_database,
+        },
+        recognize: crate::datasette_llm::recognize,
+        open: crate::datasette_llm::open,
         ..LIVE
     },
     OriginSpec {

@@ -12,6 +12,7 @@ parser_modules! {
 }
 
 use crate::document::{BYTE_ORDER_MARK, after_byte_order_mark};
+use polylogue_model::Json;
 use serde::Deserialize;
 use serde::de::{DeserializeSeed, SeqAccess, Visitor};
 use serde_json::value::RawValue;
@@ -398,6 +399,41 @@ where
     ) -> Result<(), String> {
         self(range, order, source_key, raw)
     }
+}
+
+/// Visits complete records and their original byte ranges, one line at a time.
+pub(crate) fn scan_row_dump(
+    reader: &mut dyn Input,
+    mut visit: impl FnMut(Range<u64>, &Json, &[u8]) -> Result<(), String>,
+) -> Result<ScanStats, ScanError> {
+    let mut bytes = Vec::new();
+    let mut offset = 0;
+    let mut stats = ScanStats::default();
+    if reader
+        .fill_buf()
+        .map_err(|error| ScanError::Input(serde_json::Error::io(error)))?
+        .starts_with(crate::document::SQLITE_MAGIC)
+    {
+        return Err(ScanError::Callback(crate::document::RAW_DATABASE.into()));
+    }
+    loop {
+        bytes.clear();
+        let size = reader
+            .read_until(b'\n', &mut bytes)
+            .map_err(|error| ScanError::Input(serde_json::Error::io(error)))?;
+        if size == 0 {
+            break;
+        }
+        if bytes.last() != Some(&b'\n') {
+            return Err(ScanError::Callback("incomplete row dump line".into()));
+        }
+        let value = serde_json::from_slice(&bytes).map_err(ScanError::Malformed)?;
+        stats.elements += 1;
+        stats.peak_element_bytes = stats.peak_element_bytes.max(bytes.len());
+        visit(offset..offset + size as u64, &value, &bytes).map_err(ScanError::Callback)?;
+        offset += size as u64;
+    }
+    Ok(stats)
 }
 
 /// A stored input that can reopen from its beginning. Rewinding does not

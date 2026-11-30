@@ -18,16 +18,17 @@ parser_modules! {
 use crate::fields::ExpectedType as T;
 
 use crate::document::{Sink, message_id, session_id};
-use crate::export::{ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats};
+use crate::export::{
+    ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats, scan_row_dump,
+};
 use crate::fields::{Fields, Rule};
 use crate::parse::{MessageRow, Output, Parse, ParseStep};
-use crate::row_dump::{GONE_SKIPPED, Line};
+use crate::row_dump::{GONE_SKIPPED, Line, key};
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
     Event, Json, Link, LinkKind, MessageId, Session, SessionId, SessionKind, TitleSource,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::Range;
 use std::path::Path;
 
 /// The database and observer formats, in the main home and named profiles.
@@ -174,44 +175,6 @@ static SESSION_FIELDS: Fields = Fields::new(
     ],
 );
 
-fn lines(
-    reader: &mut dyn Input,
-    mut visit: impl FnMut(Range<u64>, &Json, &[u8]) -> Result<(), String>,
-) -> Result<ScanStats, ScanError> {
-    let mut bytes = Vec::new();
-    let mut offset = 0;
-    let mut stats = ScanStats::default();
-    if reader
-        .fill_buf()
-        .map_err(|error| ScanError::Input(serde_json::Error::io(error)))?
-        .starts_with(crate::document::SQLITE_MAGIC)
-    {
-        return Err(ScanError::Callback(crate::document::RAW_DATABASE.into()));
-    }
-    loop {
-        bytes.clear();
-        let size = reader
-            .read_until(b'\n', &mut bytes)
-            .map_err(|error| ScanError::Input(serde_json::Error::io(error)))?;
-        if size == 0 {
-            break;
-        }
-        if bytes.last() != Some(&b'\n') {
-            return Err(ScanError::Callback(
-                "incomplete Hermes row dump line".into(),
-            ));
-        }
-        let value = serde_json::from_slice(&bytes).map_err(ScanError::Malformed)?;
-        stats.elements += 1;
-        stats.peak_element_bytes = stats.peak_element_bytes.max(bytes.len());
-        visit(offset..offset + size as u64, &value, &bytes).map_err(ScanError::Callback)?;
-        offset += size as u64;
-    }
-    Ok(stats)
-}
-fn key(value: &Json) -> Option<String> {
-    Some(format!("{}\0{}", value.str("t")?, value.get("k")?))
-}
 fn text(value: &Json, field: &str) -> Option<String> {
     value.str(field).map(str::to_owned)
 }
@@ -336,7 +299,7 @@ impl ExportParser for Database {
         items: &mut dyn ItemSink,
     ) -> Result<ScanStats, ScanError> {
         *self = Self::default();
-        let stats = lines(reader, |_, value, _| {
+        let stats = scan_row_dump(reader, |_, value, _| {
             self.rows_seen = true;
             let (table, row) = match Line::of(value) {
                 Ok(Line::Schema { .. }) => {
@@ -420,7 +383,7 @@ impl ExportParser for Database {
         reader
             .rewind()
             .map_err(|error| ScanError::Input(serde_json::Error::io(error)))?;
-        lines(reader, |range, value, raw| {
+        scan_row_dump(reader, |range, value, raw| {
             let row_key = key(value);
             let line = Line::of(value);
             let known = matches!(
