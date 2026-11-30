@@ -142,6 +142,47 @@ fn an_old_title_checkpoint_is_recomputed_without_a_new_message() {
 }
 
 #[test]
+fn an_old_settled_message_count_uses_the_rows_until_it_is_recomputed() {
+    let mut w = WriterArchive::new();
+    w.write("a", prose("a", 1, 1_000, "A prompt"));
+    w.writer.stop();
+    let mut index =
+        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
+    // A count from before marks had to commit before a fold ran. It was
+    // stored as current, so there is no pending mark for it.
+    index
+        .execute_batch(
+            "UPDATE session SET message_count=2;
+             UPDATE summary_state SET version='1' WHERE name='counts';
+             UPDATE meta SET value=json_set(value,'$.counts','1') WHERE key='summary_versions';",
+        )
+        .unwrap();
+    assert_eq!(
+        one(&w, "SELECT count(*) AS n FROM summary_pending"),
+        json!({"n": 0})
+    );
+    super::mark_moved_versions(&mut index).unwrap();
+    drop(index);
+    let query = format!(
+        "SELECT s.message_count AS stored, {} AS shown,
+                EXISTS(SELECT 1 FROM summary_pending d WHERE d.session_pk=s.pk) AS pending
+         FROM session s",
+        crate::session_sql::count("s", "message_count")
+    );
+    assert_eq!(
+        one(&w, &query),
+        json!({"stored": 2, "shown": 1, "pending": 1}),
+    );
+
+    w.restart();
+    w.writer.derive().unwrap();
+    assert_eq!(
+        one(&w, &query),
+        json!({"stored": 1, "shown": 1, "pending": 0}),
+    );
+}
+
+#[test]
 fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
