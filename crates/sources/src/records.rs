@@ -7,6 +7,7 @@ parser_modules! {}
 
 use crate::fields::{Fields, inspect};
 use polylogue_model::{CountMismatch, Json, RecordCounts, RecordOutcome};
+use std::borrow::Cow;
 
 /// A parse step's record counts. Parsers supply record outcomes and field
 /// declarations; only the framework can finish and expose the counts.
@@ -17,6 +18,7 @@ pub struct Records {
     /// their records while walking the document instead.
     line_count_supplied: bool,
     field_checks: u64,
+    wire_origin: Option<&'static str>,
 }
 
 impl Records {
@@ -28,6 +30,7 @@ impl Records {
             },
             line_count_supplied: true,
             field_checks: 0,
+            wire_origin: None,
         }
     }
 
@@ -52,6 +55,12 @@ impl Records {
         self.account(kind, value, declared, None, false);
     }
 
+    /// Distinguishes the fields of an embedded provider payload from the
+    /// enclosing format's declarations and its other providers.
+    pub(crate) fn set_wire_origin(&mut self, origin: Option<&'static str>) {
+        self.wire_origin = origin;
+    }
+
     fn account(
         &mut self,
         kind: &str,
@@ -66,17 +75,21 @@ impl Records {
             self.counts.unread(kind, &path);
         }
         let public_kind = declared.kind(kind);
+        let public_kind = match self.wire_origin {
+            Some(origin) => Cow::Owned(format!("{origin}:{public_kind}")),
+            None => Cow::Borrowed(public_kind),
+        };
         // The key is the JSON array `[kind, table?, path]`; its first members
         // are the same for every shape of this record, so they are written once.
         let mut prefix = match table {
-            Some(table) => serde_json::to_string(&(public_kind, table)),
-            None => serde_json::to_string(&(public_kind,)),
+            Some(table) => serde_json::to_string(&(public_kind.as_ref(), table)),
+            None => serde_json::to_string(&(public_kind.as_ref(),)),
         }
         .expect("string tuple");
         prefix.pop();
         prefix.push(',');
         for (path, mut shape) in accounting.shapes {
-            shape.record_kind = public_kind.to_owned();
+            shape.record_kind = public_kind.to_string();
             shape.table = table.map(str::to_owned);
             if unknown && path.is_empty() {
                 shape.unknown_table_count += 1;
