@@ -253,7 +253,9 @@ commit. `index.db` is rebuilt from those, so it commits with `NORMAL`; its log i
 copied into its file by a thread of its own, once the frames no copy has
 taken yet fill a window (512 MiB, or a sixteenth of the file when that is
 larger), so a page many transactions write is copied once per window and no
-commit waits for a copy or causes one. A
+commit waits for a copy; after a window's copy the frames each commit adds
+are copied as they come until the log starts over, which keeps the log near
+its window. A
 writer's sync happens after the commit is visible and outside the lock
 readers take to start a read, so a read never waits for a disk sync; a power
 loss during that sync loses only that commit, which nothing was written
