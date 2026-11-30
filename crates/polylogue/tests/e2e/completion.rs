@@ -2,65 +2,99 @@
 //! without it the grammar alone.
 use crate::{BIN, process};
 
-use polylogue_store::fixture::{CallFacts, Fixture, MessageFacts, SessionFacts};
+use polylogue_model::{
+    Block, MessageRow, Output, Role, Session, SessionId, SessionKind, Title, TitleSource,
+    ToolOutcome,
+};
+use polylogue_store::fixture::writer::{WriterArchive, message_in, result_block, shell_block};
 use std::{
     path::Path,
     time::{Duration, Instant},
 };
 
+/// Writes `sessions` with their messages through the real writer as one
+/// input in a format no parser reads, so a daemon serving the archive keeps
+/// these rows rather than parsing the synthetic bytes again.
+fn write_unparsed(
+    archive: &mut WriterArchive,
+    input: &str,
+    sessions: Vec<(Session, Vec<polylogue_model::Message>)>,
+) {
+    let mut output = Output::default();
+    let mut records = 0;
+    for (session, messages) in sessions {
+        output.sessions.push(session);
+        for message in messages {
+            output.messages.push(MessageRow {
+                response: None,
+                page_text: false,
+                id_kind: polylogue_model::IdKind::Native,
+                offset: records,
+                end: records + 1,
+                message,
+            });
+            records += 1;
+        }
+    }
+    archive.write_output(input, "synthetic", &format!("/p/{input}"), output, records);
+}
+
+fn session(id: &str, title: Option<&str>, repo: &str) -> Session {
+    Session {
+        title: title.map(|text| Title {
+            text: text.into(),
+            source: TitleSource::Generated,
+        }),
+        repo: Some(repo.into()),
+        ..Session::new(SessionId::parse(id).unwrap(), SessionKind::Main)
+    }
+}
+
 /// A synthetic archive: two sessions with titles, repositories, a model and
 /// a tool call, and the saved query `by-action`.
 fn seed(root: &Path, model: &str) {
-    let mut fixture = Fixture::new(root).unwrap();
-    let session = fixture
-        .session(SessionFacts {
-            id: "codex:abc123",
-            title: Some("A neutral title"),
-            repo: Some("two words"),
-            last: Some(100),
-            ..Default::default()
-        })
-        .unwrap();
-    fixture
-        .session(SessionFacts {
-            id: "codex:other",
-            repo: Some("żółw"),
-            last: Some(50),
-            ..Default::default()
-        })
-        .unwrap();
-    let message = fixture
-        .message(
-            session,
-            MessageFacts {
-                id: "codex:m1",
-                role: "assistant",
-                written_by: "model",
-                model: Some(model),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    fixture
-        .tool_call(
-            session,
-            message,
-            CallFacts {
-                tool: "Bash",
-                action: "shell",
-                outcome: "ok",
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    fixture.derive().unwrap();
-    let plan = polylogue_query::plan::prepare(
+    let mut fixture = WriterArchive::at(root);
+    let mut call = message_in(
+        "codex:abc123",
+        "codex:m1",
+        Role::Assistant,
+        100,
+        vec![shell_block("call-1", "true")],
+    );
+    call.model = Some(model.into());
+    let result = message_in(
+        "codex:abc123",
+        "codex:m2",
+        Role::User,
+        100,
+        vec![result_block("call-1", ToolOutcome::Ok, "")],
+    );
+    let other = message_in(
+        "codex:other",
+        "codex:o1",
+        Role::User,
+        50,
+        vec![Block::Text {
+            text: "synthetic".into(),
+        }],
+    );
+    write_unparsed(
+        &mut fixture,
+        "completion-seed",
+        vec![
+            (
+                session("codex:abc123", Some("A neutral title"), "two words"),
+                vec![call, result],
+            ),
+            (session("codex:other", None, "żółw"), vec![other]),
+        ],
+    );
+    // An aggregate is saved as a figure over its denominator query.
+    fixture.saved_figure(
+        "by-action",
         "tool_calls | group by action | count",
-        &polylogue_query::Bindings::default(),
-        |_| Ok(()),
-    )
-    .unwrap();
-    fixture.saved_query("by-action", &plan).unwrap();
+        "tool_calls",
+    );
 }
 
 /// The fixture's environment for an archive in `base`, its own home beside it.
@@ -392,14 +426,23 @@ fn named_wrappers_keep_their_registration_and_selected_archive() {
 fn completion_latency_reports_real_shell_callbacks_with_daemon_up_and_down() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("archive");
-    let mut source = Fixture::new(&root).unwrap();
-    source
-        .session(SessionFacts {
-            id: "codex:completion-latency",
-            repo: Some("neutral-repository"),
-            ..Default::default()
-        })
-        .unwrap();
+    let mut source = WriterArchive::at(&root);
+    write_unparsed(
+        &mut source,
+        "completion-latency",
+        vec![(
+            session("codex:completion-latency", None, "neutral-repository"),
+            vec![message_in(
+                "codex:completion-latency",
+                "codex:completion-latency-prompt",
+                Role::User,
+                1_000,
+                vec![Block::Text {
+                    text: "synthetic".into(),
+                }],
+            )],
+        )],
+    );
     drop(source);
     let environment = environment(directory.path(), &root);
     let mut daemon = Some(crate::cli::start_daemon(&environment));

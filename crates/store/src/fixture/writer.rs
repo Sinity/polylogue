@@ -840,27 +840,49 @@ impl WriterArchive {
     /// query objects are kept as a command keeps them; the request's ID.
     pub fn saved_query(&self, name: &str, plan: &polylogue_query::plan::Plan) -> String {
         use polylogue_model::annotation::{AnnotationKind, NewAnnotation, values::SavedQuery};
+        self.prepared_user(polylogue_model::user::UserWrite::Assert {
+            annotations: vec![NewAnnotation {
+                kind: AnnotationKind::SavedQuery,
+                key: Some(name.into()),
+                value: Some(
+                    serde_json::to_value(SavedQuery {
+                        text: plan.text().into(),
+                        hash: polylogue_model::BlobHash(plan.query_id().0),
+                        denominator: None,
+                    })
+                    .expect("a saved query value"),
+                ),
+                valid_until: None,
+                links: vec![],
+            }],
+        })
+    }
+
+    /// The figure `name`: the `| measure` or aggregate query `text` over the
+    /// denominator query `denominator`, saved by the operator under that
+    /// name through the writer as `save NAME --denominator` saves it; the
+    /// request's ID.
+    pub fn saved_figure(&self, name: &str, text: &str, denominator: &str) -> String {
+        self.prepared_user(polylogue_model::user::UserWrite::Save(Box::new(
+            polylogue_model::user::Save {
+                name: Some(name.into()),
+                query: text.into(),
+                denominator: Some(denominator.into()),
+                rows_json: r#"{"unit":"tool_calls","columns":[],"rows":[]}"#.into(),
+                read_position: "{}".into(),
+                watch: None,
+                outcomes: None,
+            },
+        )))
+    }
+
+    /// The operator's write `write` at the next request time, with the
+    /// daemon's catalog of origins for the queries it names; its ID.
+    fn prepared_user(&self, write: polylogue_model::user::UserWrite) -> String {
         let at = self.requests.get() + 1;
         self.requests.set(at);
-        let mut request = crate::fixture::authored::operator_request(
-            crate::user_writes::new_request_id(),
-            polylogue_model::user::UserWrite::Assert {
-                annotations: vec![NewAnnotation {
-                    kind: AnnotationKind::SavedQuery,
-                    key: Some(name.into()),
-                    value: Some(
-                        serde_json::to_value(SavedQuery {
-                            text: plan.text().into(),
-                            hash: polylogue_model::BlobHash(plan.query_id().0),
-                            denominator: None,
-                        })
-                        .expect("a saved query value"),
-                    ),
-                    valid_until: None,
-                    links: vec![],
-                }],
-            },
-        );
+        let mut request =
+            crate::fixture::authored::operator_request(crate::user_writes::new_request_id(), write);
         request.at = Timestamp::from_unix_ms(at).expect("a request time");
         self.writer
             .archive()
