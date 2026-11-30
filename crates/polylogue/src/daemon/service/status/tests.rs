@@ -198,6 +198,70 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
 }
 
 #[test]
+fn a_current_status_does_not_inherit_a_replaced_scope_read() {
+    use polylogue_store::completion::CommitEvents;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    use std::time::Duration;
+
+    let daemon = crate::test_daemon::start("synthetic source");
+    daemon.wait_for(|status| status["caught_up"] == true);
+    let d = &daemon.daemon;
+    let old = d.archive.scope_token().unwrap();
+    d.archive.advance_index_instance_for_test().unwrap();
+    d.status_snapshot
+        .refresh(d, &d.reads.reader().unwrap(), d.writes.commits_made());
+
+    let events = CommitEvents::default();
+    let subscription = events.subscribe();
+    let wake = subscription.wake_handle();
+    // The second attempt starts only after the follower has handled the
+    // old token's error. Hold it before it can report a successful read.
+    wake.try_send(()).unwrap();
+    let (retrying, retry) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let worker = std::thread::Builder::new()
+        .name("replaced scope read test".into())
+        .spawn(move || {
+            let mut first = true;
+            polylogue_store::activity::follow::follow(
+                "replaced scope read test",
+                Some(&subscription),
+                &stopped,
+                || polylogue_model::Timestamp::from_unix_ms(1_700_000_000_000).unwrap(),
+                || {},
+                || {
+                    if std::mem::take(&mut first) {
+                        old.check()
+                    } else {
+                        retrying.send(()).unwrap();
+                        let _ = released.recv();
+                        Ok(())
+                    }
+                },
+            )
+        })
+        .unwrap();
+    let reached = retry.recv_timeout(Duration::from_secs(10));
+    let reply = answer(d, None, false, false);
+    stop.store(true, Ordering::Release);
+    drop(release);
+    let _ = wake.try_send(());
+    assert!(worker.join().unwrap());
+    reached.unwrap();
+
+    assert_eq!(reply.exit_code(), 0, "{reply:?}");
+    let value = reply.value().unwrap();
+    assert!(value.caught_up);
+    assert_eq!(value.store.as_ref().map(|store| store.messages), Some(1));
+}
+
+#[test]
 fn cancelling_a_sleeping_status_wait_wakes_it() {
     use crate::test_daemon::Call;
     use polylogue_store::{cancellation::CancelOnDrop, read::limit::ReadLimit};
