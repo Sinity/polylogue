@@ -277,6 +277,15 @@ row! {
     }
 }
 
+/// Stored item kinds read by capture diagnostics. Writer invalidation uses
+/// the same predicate, including newly stored zero-count rows.
+macro_rules! capture_count_item {
+    () => {
+        "(item GLOB 'field:*' OR item GLOB 'unreadable:*' OR item GLOB 'fault:*')"
+    };
+}
+pub(crate) use capture_count_item;
+
 row! {
     /// A count kept under a name.
     struct NamedCount {
@@ -284,9 +293,11 @@ row! {
         n: u64,
     }
     statements {
-        const CAPTURE = "SELECT item AS name, sum(count) AS n FROM parse_unused
-            WHERE item GLOB 'field:*' OR item GLOB 'unreadable:*' OR item GLOB 'fault:*'
-            GROUP BY item HAVING sum(count) > 0 ORDER BY n DESC, item";
+        const CAPTURE = concat!(
+            "SELECT item AS name, sum(count) AS n FROM parse_unused WHERE ",
+            capture_count_item!(),
+            " GROUP BY item HAVING sum(count) > 0 ORDER BY n DESC, item"
+        );
     }
 }
 
@@ -482,7 +493,7 @@ fn search_pending(conn: &Connection, bound: u64) -> Result<(u64, bool)> {
     Ok((found.min(bound), found > bound))
 }
 
-/// The parse transaction that last changed canonical parse_unused rows.
+/// The parse transaction that last changed stored rows read by capture diagnostics.
 pub(crate) const CAPTURE_COUNTS_POSITION: &str = "capture_counts_position";
 
 /// The capture counts as status shows them.

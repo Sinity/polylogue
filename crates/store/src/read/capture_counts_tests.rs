@@ -48,6 +48,16 @@ fn commit(fixture: &WriterArchive, batch: Batch) {
 }
 
 fn append(fixture: &WriterArchive, input: &str, from: u64, counts: RecordCounts) -> (i64, u64) {
+    append_output(fixture, input, from, Output::default(), counts)
+}
+
+fn append_output(
+    fixture: &WriterArchive,
+    input: &str,
+    from: u64,
+    output: Output,
+    counts: RecordCounts,
+) -> (i64, u64) {
     let bytes = b"record\n";
     let length = from + bytes.len() as u64;
     let stored = fixture.store_step(SourceStep {
@@ -69,7 +79,7 @@ fn append(fixture: &WriterArchive, input: &str, from: u64, counts: RecordCounts)
             "synthetic",
             stored.chain,
             length,
-            ParsePart::new(Output::default(), counts, from..length, true),
+            ParsePart::new(output, counts, from..length, true),
         ),
     );
     (stored.chain, length)
@@ -95,16 +105,26 @@ fn replace(fixture: &WriterArchive, input: &str, chain: i64, length: u64, counts
         .unwrap();
 }
 
-/// The actual hook parser emits an event and a used record, while keeping
-/// the payload whole instead of reporting its leaves as unused fields.
+/// The actual hook parser keeps the payload whole. Without a session,
+/// it records a skipped outcome instead of emitting an event.
 fn hook(fixture: &WriterArchive, number: usize) {
+    hook_record(fixture, number, Some("synthetic-hooks"));
+}
+
+fn hook_record(fixture: &WriterArchive, number: usize, session: Option<&str>) {
     let input = format!("hook-{number}");
-    let bytes = format!(
-        "{{\"event_id\":\"e{number}\",\"event_type\":\"Stop\",\"provider\":\"codex\",\
-         \"session_id\":\"synthetic-hooks\",\"observed_at_ms\":{number},\
-         \"payload\":{{\"reason\":\"finished\"}}}}\n"
-    )
-    .into_bytes();
+    let mut record = serde_json::json!({
+        "event_id": format!("e{number}"),
+        "event_type": "Stop",
+        "provider": "codex",
+        "observed_at_ms": number,
+        "payload": {"reason": "finished"},
+    });
+    if let Some(session) = session {
+        record["session_id"] = serde_json::json!(session);
+    }
+    let mut bytes = serde_json::to_vec(&record).unwrap();
+    bytes.push(b'\n');
     let parsed = polylogue_sources::parse::run(
         &polylogue_sources::hook_spool::HookSpool::default(),
         &mut polylogue_sources::lines::NoState::default(),
@@ -112,10 +132,16 @@ fn hook(fixture: &WriterArchive, number: usize) {
         0,
     )
     .unwrap();
-    assert_eq!(parsed.output.events.len(), 1);
+    assert_eq!(parsed.output.events.len(), usize::from(session.is_some()));
     assert!(parsed.counts.unread_fields.is_empty());
     assert!(parsed.counts.unreadable.is_empty());
-    assert!(parsed.counts.skipped.is_empty());
+    assert_eq!(
+        parsed.counts.skipped,
+        session.map_or_else(
+            || BTreeMap::from([("Stop: event names no session".into(), 1)]),
+            |_| BTreeMap::new(),
+        )
+    );
     let length = bytes.len() as u64;
     let stored = fixture.store_step(SourceStep {
         input: &input,
@@ -399,4 +425,306 @@ fn capture_counts_keep_zero_row_semantics_without_recounting_zero_additions() {
     let after = counts(&pool.reader().unwrap());
     assert_eq!(after.0, 129);
     assert_eq!(after.1[0], ("field:hook.zero".into(), 2));
+}
+
+fn capture_position(fixture: &WriterArchive) -> i64 {
+    fixture.rows(
+        "SELECT coalesce((SELECT CAST(value AS INTEGER) FROM meta
+         WHERE key='capture_counts_position'), 0) AS n",
+    )[0]["n"]
+        .as_i64()
+        .unwrap()
+}
+
+fn skipped(n: u64) -> RecordCounts {
+    RecordCounts {
+        records: n,
+        skipped: BTreeMap::from([("Stop: event names no session".into(), n)]),
+        ..Default::default()
+    }
+}
+
+fn skipped_work(unrelated_fields: usize) -> usize {
+    let fixture = WriterArchive::new();
+    let mut evidence = fields(&[]);
+    evidence.unread_fields = (0..unrelated_fields)
+        .map(|n| (format!("seed.field-{n:06}"), 1))
+        .collect();
+    append(&fixture, "unrelated-evidence", 0, evidence);
+    let pool = fixture.reads().unwrap();
+    let (initial, cold_vm) = measured(&pool.reader().unwrap());
+    let position = capture_position(&fixture);
+    let mut unchanged_vm = Vec::new();
+    let mut unchanged = || {
+        assert_eq!(capture_position(&fixture), position);
+        let (after, work) = measured(&pool.reader().unwrap());
+        assert_eq!(after, initial);
+        assert!(work < 200, "skipped-only diagnostics rescanned: {work}");
+        unchanged_vm.push(work);
+    };
+    for number in 1..=3 {
+        hook_record(&fixture, number, None);
+        unchanged();
+    }
+    let (chain, length) = append(&fixture, "skip-counter", 0, skipped(1));
+    unchanged();
+    let (_, length) = append(&fixture, "skip-counter", length, skipped(2));
+    unchanged();
+    assert_eq!(
+        fixture.rows(
+            "SELECT count FROM parse_unused WHERE input_pk=
+            (SELECT pk FROM input_key WHERE id='skip-counter')"
+        )[0]["count"],
+        3
+    );
+    replace(&fixture, "skip-counter", chain, length, skipped(4));
+    unchanged();
+    assert_eq!(
+        fixture.rows(
+            "SELECT count FROM parse_unused WHERE input_pk=
+            (SELECT pk FROM input_key WHERE id='skip-counter')"
+        )[0]["count"],
+        4
+    );
+    replace(
+        &fixture,
+        "skip-counter",
+        chain,
+        length,
+        RecordCounts::default(),
+    );
+    unchanged();
+    assert_eq!(
+        fixture.rows(
+            "SELECT count(*) AS n FROM parse_unused WHERE input_pk=
+            (SELECT pk FROM input_key WHERE id='skip-counter')"
+        )[0]["n"],
+        0
+    );
+    // A new pool executes the full aggregate, independently of the warmed
+    // cache whose generation remained unchanged through these writes.
+    let oracle = fixture.reads().unwrap();
+    assert_eq!(counts(&oracle.reader().unwrap()), initial);
+    let hot = *unchanged_vm.iter().max().unwrap();
+    assert!(cold_vm > hot * 10, "cold={cold_vm}, skipped={hot}");
+    eprintln!(
+        "capture_counts_skipped_work {}",
+        serde_json::json!({
+            "unrelated_fields": unrelated_fields,
+            "cold_vm_steps": cold_vm,
+            "skipped_insert_update_replace_delete_vm_steps": unchanged_vm,
+            "normalized_blake3": blake3::hash(&serde_json::to_vec(&initial).unwrap())
+                .to_hex().to_string(),
+        })
+    );
+    hot
+}
+
+#[test]
+fn capture_counts_after_skipped_hooks_do_not_scan_unrelated_evidence() {
+    let small = skipped_work(32);
+    let large = skipped_work(4096);
+    assert!(
+        large <= small + 100,
+        "skipped-only diagnostics: 32 fields={small}, 4096 fields={large}"
+    );
+}
+
+#[test]
+fn capture_counts_follow_reportable_zero_unreadable_and_fault_replacements() {
+    use crate::fixture::writer::message;
+    use polylogue_model::{Attachment, AttachmentFailure, Block, IdKind, MessageRow, Role};
+
+    let fixture = WriterArchive::new();
+    let (chain, mut length) = append(&fixture, "changing-evidence", 0, skipped(1));
+    let pool = fixture.reads().unwrap();
+    let empty = (0, vec![], vec![]);
+    assert_eq!(counts(&pool.reader().unwrap()), empty);
+    let mut position = capture_position(&fixture);
+    let changed = |before: &mut i64, expected: &Counts| {
+        let after = capture_position(&fixture);
+        assert!(
+            after > *before,
+            "reportable evidence did not advance its generation"
+        );
+        *before = after;
+        assert_eq!(&counts(&pool.reader().unwrap()), expected);
+        let oracle = fixture.reads().unwrap();
+        assert_eq!(&counts(&oracle.reader().unwrap()), expected);
+    };
+
+    // Storing a reportable zero row remains a change to the stored evidence.
+    // Replacing it with only skipped rows must also retract that evidence.
+    replace(
+        &fixture,
+        "changing-evidence",
+        chain,
+        length,
+        fields(&[("zero", 0)]),
+    );
+    changed(&mut position, &empty);
+    replace(&fixture, "changing-evidence", chain, length, skipped(2));
+    changed(&mut position, &empty);
+
+    let unreadable = |n| RecordCounts {
+        records: n,
+        unreadable: BTreeMap::from([("hook: invalid JSON".into(), n)]),
+        ..Default::default()
+    };
+    for (addition, total) in [(2, 2), (3, 5)] {
+        (_, length) = append(&fixture, "changing-evidence", length, unreadable(addition));
+        changed(
+            &mut position,
+            &(
+                0,
+                vec![],
+                vec![CaptureFault {
+                    category: CaptureFaultCategory::UnreadableRecord,
+                    kind: "hook".into(),
+                    count: total,
+                    most_common_reason: "invalid JSON".into(),
+                }],
+            ),
+        );
+    }
+    replace(&fixture, "changing-evidence", chain, length, skipped(1));
+    changed(&mut position, &empty);
+
+    for total in 1..=2 {
+        let output = Output {
+            messages: vec![MessageRow {
+                offset: length,
+                end: length + 7,
+                id_kind: IdKind::Native,
+                page_text: false,
+                response: None,
+                message: message(
+                    &format!("fault-{total}"),
+                    "capture-faults",
+                    Role::User,
+                    total,
+                    vec![Block::Image(Attachment {
+                        failure: Some(AttachmentFailure::InvalidBase64),
+                        ..Default::default()
+                    })],
+                ),
+            }],
+            ..Default::default()
+        };
+        (_, length) = append_output(&fixture, "changing-evidence", length, output, fields(&[]));
+        changed(
+            &mut position,
+            &(
+                0,
+                vec![],
+                vec![CaptureFault {
+                    category: CaptureFaultCategory::FieldFault,
+                    kind: "attachment".into(),
+                    count: total as u64,
+                    most_common_reason: "invalid inline base64".into(),
+                }],
+            ),
+        );
+    }
+    replace(&fixture, "changing-evidence", chain, length, skipped(1));
+    changed(&mut position, &empty);
+    replace(
+        &fixture,
+        "changing-evidence",
+        chain,
+        length,
+        RecordCounts::default(),
+    );
+    assert_eq!(capture_position(&fixture), position);
+    assert_eq!(counts(&pool.reader().unwrap()), empty);
+}
+
+#[test]
+fn capture_counts_classify_retractions_by_item_instead_of_counted_only() {
+    let mut fixture = WriterArchive::new();
+    append(&fixture, "kept-evidence", 0, fields(&[("kept", 9)]));
+    let (chain, length) = append(&fixture, "opaque-evidence", 0, skipped(1));
+    fixture.writer.stop();
+    {
+        let index = Connection::open(fixture.archive.paths().index_db()).unwrap();
+        index
+            .execute(
+                "DELETE FROM parse_unused WHERE input_pk=
+             (SELECT pk FROM input_key WHERE id='opaque-evidence')",
+                [],
+            )
+            .unwrap();
+        // Future or unrecognized item kinds need not use skipped's current
+        // counted_only value. None of these prefixes feeds capture counts.
+        for item in [
+            "skipped:future",
+            "future:opaque",
+            "Field:case",
+            "fieldish:near",
+        ] {
+            index
+                .execute(
+                    "INSERT INTO parse_unused(input_pk, chain, origin, item, count, counted_only)
+                 SELECT pk, ?1, origin, ?2, 1, 0 FROM input_key WHERE id='opaque-evidence'",
+                    rusqlite::params![chain, item],
+                )
+                .unwrap();
+        }
+    }
+    fixture.restart();
+    let pool = fixture.reads().unwrap();
+    let expected = (1, vec![("field:kept".into(), 9)], vec![]);
+    assert_eq!(counts(&pool.reader().unwrap()), expected);
+    let position = capture_position(&fixture);
+    replace(
+        &fixture,
+        "opaque-evidence",
+        chain,
+        length,
+        RecordCounts::default(),
+    );
+    assert_eq!(capture_position(&fixture), position);
+    let (after, work) = measured(&pool.reader().unwrap());
+    assert_eq!(after, expected);
+    assert!(work < 200, "excluded kinds invalidated diagnostics: {work}");
+    assert_eq!(
+        fixture.rows(
+            "SELECT count(*) AS n FROM parse_unused WHERE input_pk=
+            (SELECT pk FROM input_key WHERE id='opaque-evidence')"
+        )[0]["n"],
+        0
+    );
+
+    let (chain, length) = append(&fixture, "flagged-field", 0, fields(&[("flagged", 7)]));
+    fixture.writer.stop();
+    {
+        let index = Connection::open(fixture.archive.paths().index_db()).unwrap();
+        index
+            .execute(
+                "UPDATE parse_unused SET counted_only=1 WHERE input_pk=
+             (SELECT pk FROM input_key WHERE id='flagged-field')",
+                [],
+            )
+            .unwrap();
+    }
+    fixture.restart();
+    let pool = fixture.reads().unwrap();
+    assert_eq!(
+        counts(&pool.reader().unwrap()),
+        (
+            2,
+            vec![("field:kept".into(), 9), ("field:flagged".into(), 7)],
+            vec![]
+        )
+    );
+    let position = capture_position(&fixture);
+    replace(
+        &fixture,
+        "flagged-field",
+        chain,
+        length,
+        RecordCounts::default(),
+    );
+    assert!(capture_position(&fixture) > position);
+    assert_eq!(counts(&pool.reader().unwrap()), expected);
 }
