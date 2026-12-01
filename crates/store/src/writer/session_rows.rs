@@ -1507,8 +1507,12 @@ impl<'c> CompositionWork<'_, 'c> {
         let time = crate::encoding::TimeColumns::of(winner.event.at, winner.event.time_accuracy());
         // A source range is stored as its start and length.
         let length = winner.end.zip(winner.start).map(|(end, start)| end - start);
+        let key: &dyn rusqlite::ToSql = match &stored {
+            Some((pk, ..)) => pk,
+            None => &shown,
+        };
         let values = params![
-            shown,
+            key,
             session_pk,
             seq,
             after,
@@ -1552,7 +1556,7 @@ impl<'c> CompositionWork<'_, 'c> {
                     "UPDATE event SET session_pk=?2,position=?3,after_message_id=?4,kind=?5,at=?6,input_pk=?7,
                          source_chain=?8,source_start=?9,source_length=?10,content_group=?11,content_start=?12,
                          content_length=?13,data_length=?14,session_order=?15,at_until=?16,at_precision=?17
-                     WHERE id=?1",
+                     WHERE pk=?1",
                 )?
                 .execute(values)?;
                 if moved_only {
