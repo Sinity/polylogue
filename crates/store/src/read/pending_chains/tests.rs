@@ -616,6 +616,14 @@ fn pages_follow_activity_then_input_and_go_on_past_inputs_with_nothing_pending()
             vec![],
         ]
     );
+    let all: Vec<_> = pages.into_iter().flatten().collect();
+    for size in [2, 3, 5, 10] {
+        let actual: Vec<_> = sweep(&reader, &versions, ALL, size)
+            .into_iter()
+            .map(|c| (c.input, c.chain, c.current, c.pending == ParseNeed::Whole))
+            .collect();
+        assert_eq!(actual, all, "page size {size}");
+    }
     assert_eq!(
         reader
             .pending_chains(
@@ -635,9 +643,9 @@ fn pages_follow_activity_then_input_and_go_on_past_inputs_with_nothing_pending()
     );
 }
 
-fn page_work(unrelated: usize) -> usize {
-    // Each input a file grown three times at one path, the newest input
-    // active after every other; all stored in one commit.
+fn page_work(unrelated: usize, after: bool) -> usize {
+    // Each input is a file grown three times at one path. For a later page,
+    // the unrelated inputs are ahead of the cursor, including ties.
     const NEWEST: i64 = 1_000_000;
     let fixture = WriterArchive::new();
     let inputs: Vec<String> = (0..=unrelated)
@@ -651,7 +659,13 @@ fn page_work(unrelated: usize) -> usize {
         .collect();
     let mut steps = Vec::new();
     for (n, input) in inputs.iter().enumerate() {
-        let seen_at = if n == 0 { NEWEST } else { n as i64 };
+        let seen_at = if n == 0 {
+            NEWEST
+        } else if after {
+            NEWEST + (n % 2) as i64
+        } else {
+            n as i64
+        };
         for length in 1..=4 {
             steps.push(SourceStep {
                 input: input.as_str(),
@@ -683,8 +697,12 @@ fn page_work(unrelated: usize) -> usize {
             }),
         )
         .unwrap();
+    let cursor = after.then(|| OrderKey {
+        observed_at: Some(NEWEST),
+        input: "other".into(),
+    });
     let found = reader
-        .pending_chains(&versions(&["native"]), None, ALL, 1)
+        .pending_chains(&versions(&["native"]), cursor.as_ref(), ALL, 1)
         .unwrap();
     reader
         .conn()
@@ -708,11 +726,21 @@ fn page_work(unrelated: usize) -> usize {
 
 #[test]
 fn a_page_does_not_scan_the_inputs_after_it() {
-    let small = page_work(32);
-    let large = page_work(512);
+    let small = page_work(32, false);
+    let large = page_work(512, false);
     assert!(
         large <= small * 2,
         "one page, 32 later inputs: {small} VM steps; 512 later inputs: {large}"
+    );
+}
+
+#[test]
+fn a_later_page_seeks_past_newer_inputs_and_ties() {
+    let small = page_work(32, true);
+    let large = page_work(512, true);
+    assert!(
+        large <= small * 2,
+        "one page, 32 earlier inputs: {small} VM steps; 512 earlier inputs: {large}"
     );
 }
 
