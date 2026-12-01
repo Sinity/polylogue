@@ -1071,3 +1071,402 @@ fn live_append_writes_one_packed_row() {
     assert_eq!(at(&report, "/a").types["string"].count, 2);
     assert_eq!(at(&report, "/b").types["number"].count, 1);
 }
+
+type DeclarationRow = (String, String, String, String, bool, String);
+
+// The previous declaration read is an independent catalog oracle and work baseline.
+fn declaration_rows(conn: &Connection, format: &str, version: &str) -> Vec<DeclarationRow> {
+    let mut statement = conn
+        .prepare(
+            "SELECT record_kind,path,table_key,expected,dynamic_map,known_kinds
+             FROM field_shape_declaration WHERE origin=?1 AND parser_version=?2",
+        )
+        .unwrap();
+    let mut rows = statement
+        .query_map(params![format, version], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<DeclarationRow>>>()
+        .unwrap();
+    rows.sort();
+    rows
+}
+
+fn declaration_work<T>(
+    conn: &mut Connection,
+    operation: impl FnOnce(&mut Connection) -> T,
+) -> (T, usize) {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let steps = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&steps);
+    conn.progress_handler(
+        1,
+        Some(move || {
+            observed.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    )
+    .unwrap();
+    let result = operation(conn);
+    conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+    (result, steps.load(Ordering::Relaxed))
+}
+
+#[test]
+fn wire_declaration_work_is_bounded_by_observed_keys() {
+    let mut work = Vec::new();
+    for unrelated in [32, 24_248] {
+        let mut conn = database();
+        {
+            let tx = conn.transaction().unwrap();
+            {
+                let mut insert = tx
+                    .prepare(
+                        "INSERT INTO field_shape_declaration
+                         (origin,parser_version,record_kind,path,table_key,expected,dynamic_map,known_kinds)
+                         VALUES('fixture','v1',?1,?2,?3,'[\"number\"]',1,'[\"catalog-kind\"]')",
+                    )
+                    .unwrap();
+                for index in 0..unrelated {
+                    let key = match index % 3 {
+                        0 => (
+                            "message".into(),
+                            format!("/unrelated-{index:05}"),
+                            "null".into(),
+                        ),
+                        1 => (format!("other-{index:05}"), "/body".into(), "null".into()),
+                        _ => (
+                            "message".into(),
+                            "/body".into(),
+                            serde_json::to_string(&format!("table-{index:05}")).unwrap(),
+                        ),
+                    };
+                    insert.execute(params![key.0, key.1, key.2]).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+        store(
+            &mut conn,
+            source(1, 1, 10, 1),
+            &step(
+                "v1",
+                0..10,
+                true,
+                vec![root(), shape("/body", "string", &["string"])],
+            ),
+        );
+        let (before, old_vm) =
+            declaration_work(&mut conn, |conn| declaration_rows(conn, "fixture", "v1"));
+        assert_eq!(before.len(), unrelated + 2);
+        let parsed = step(
+            "v1",
+            0..10,
+            true,
+            vec![
+                root(),
+                shape("/body", "string", &["string"]),
+                shape("/created", "number", &["number"]),
+            ],
+        );
+        let (_, new_vm) = declaration_work(&mut conn, |conn| {
+            store(conn, source(2, 1, 10, 2), &parsed);
+        });
+        let mut expected = before;
+        expected.push((
+            "message".into(),
+            "/created".into(),
+            "null".into(),
+            r#"["number"]"#.into(),
+            false,
+            "[]".into(),
+        ));
+        expected.sort();
+        let after = declaration_rows(&conn, "fixture", "v1");
+        assert_eq!(after, expected);
+        let (_, repeat_vm) = declaration_work(&mut conn, |conn| {
+            store(conn, source(2, 2, 10, 3), &parsed);
+        });
+        assert_eq!(declaration_rows(&conn, "fixture", "v1"), expected);
+        let digest = blake3::hash(&serde_json::to_vec(&after).unwrap())
+            .to_hex()
+            .to_string();
+        println!(
+            "{}",
+            serde_json::json!({
+                "unrelated_declarations": unrelated,
+                "observed_declarations": 3,
+                "old_full_catalog_vm_steps": old_vm,
+                "new_apply_vm_steps": new_vm,
+                "repeat_apply_vm_steps": repeat_vm,
+                "catalog_rows": after.len(),
+                "normalized_blake3": digest,
+            })
+        );
+        work.push((old_vm, new_vm, repeat_vm));
+    }
+    let (small, large) = (work[0], work[1]);
+    assert!(large.0 > small.0 * 100, "{work:?}");
+    assert!(large.1 <= small.1 * 2, "{work:?}");
+    assert!(large.2 <= small.2 * 2, "{work:?}");
+    assert!(large.1 < large.0 / 10, "{work:?}");
+    assert!(large.2 < large.0 / 10, "{work:?}");
+}
+
+#[test]
+fn wire_declarations_keep_all_key_components_distinct() {
+    let mut conn = database();
+    store(
+        &mut conn,
+        source(1, 1, 10, 1),
+        &step(
+            "v1",
+            0..10,
+            true,
+            vec![shape("/untouched", "null", &["null"])],
+        ),
+    );
+    let declared = [
+        ("message", "/value", None, "string"),
+        ("event", "/value", None, "number"),
+        ("message", "/other", None, "boolean"),
+        ("message", "/value", Some("null"), "object"),
+        ("message", "/value", Some(""), "null"),
+        (
+            "message",
+            "/quoted\"/nul\0tail",
+            Some("table\"\\name\0雪"),
+            "array",
+        ),
+    ];
+    let observed = || {
+        declared
+            .iter()
+            .map(|(kind, path, table, json_type)| {
+                let mut observed = shape(path, json_type, &[*json_type]);
+                observed.record_kind = (*kind).into();
+                observed.table = table.map(str::to_owned);
+                observed
+            })
+            .collect()
+    };
+    store(
+        &mut conn,
+        source(2, 1, 10, 2),
+        &step("v1", 0..10, true, observed()),
+    );
+    let mut expected: Vec<DeclarationRow> = [
+        ("message", "/untouched", "null", r#"["null"]"#),
+        ("message", "/value", "null", r#"["string"]"#),
+        ("event", "/value", "null", r#"["number"]"#),
+        ("message", "/other", "null", r#"["boolean"]"#),
+        ("message", "/value", r#""null""#, r#"["object"]"#),
+        ("message", "/value", r#""""#, r#"["null"]"#),
+        (
+            "message",
+            "/quoted\"/nul\0tail",
+            r#""table\"\\name\u0000雪""#,
+            r#"["array"]"#,
+        ),
+    ]
+    .into_iter()
+    .map(|(kind, path, table, expected)| {
+        (
+            kind.into(),
+            path.into(),
+            table.into(),
+            expected.into(),
+            false,
+            "[]".into(),
+        )
+    })
+    .collect();
+    expected.sort();
+    assert_eq!(declaration_rows(&conn, "fixture", "v1"), expected);
+
+    // Re-observation must find every exact tuple, including JSON text "null".
+    store(
+        &mut conn,
+        source(2, 2, 10, 3),
+        &step("v1", 0..10, true, observed()),
+    );
+    assert_eq!(declaration_rows(&conn, "fixture", "v1"), expected);
+    store(
+        &mut conn,
+        source(3, 1, 10, 4),
+        &step(
+            "v1",
+            0..10,
+            true,
+            vec![shape("/value", "boolean", &["boolean"])],
+        ),
+    );
+    store(
+        &mut conn,
+        source(1, 2, 10, 5),
+        &step(
+            "v2",
+            0..10,
+            true,
+            vec![shape("/value", "number", &["number"])],
+        ),
+    );
+    assert_eq!(declaration_rows(&conn, "fixture", "v1"), expected);
+    for (format, version, expected_type) in [
+        ("other", "v1", r#"["boolean"]"#),
+        ("fixture", "v2", r#"["number"]"#),
+    ] {
+        assert_eq!(
+            declaration_rows(&conn, format, version),
+            vec![(
+                "message".into(),
+                "/value".into(),
+                "null".into(),
+                expected_type.into(),
+                false,
+                "[]".into(),
+            )]
+        );
+    }
+}
+
+fn changed_contracts(original: &WireShape) -> [WireShape; 3] {
+    [
+        WireShape {
+            expected: vec!["number".into()],
+            ..original.clone()
+        },
+        WireShape {
+            dynamic_map: true,
+            ..original.clone()
+        },
+        WireShape {
+            known_kinds: vec!["message".into(), "tool".into()],
+            ..original.clone()
+        },
+    ]
+}
+
+fn declaration_conflict(error: StoreError) {
+    let StoreError::Internal(message) = error else {
+        panic!("expected declaration conflict, got {error:?}");
+    };
+    assert_eq!(
+        message,
+        "wire declarations changed without a parse version change: fixture v1 \
+         declares message /contract null otherwise"
+    );
+}
+
+#[test]
+fn wire_declarations_refuse_changed_contracts_in_one_version() {
+    let mut original = shape("/contract", "string", &["string"]);
+    original.known_kinds = vec!["message".into()];
+    for changed in changed_contracts(&original) {
+        let mut conn = database();
+        store(
+            &mut conn,
+            source(1, 1, 10, 1),
+            &step("v1", 0..10, true, vec![original.clone()]),
+        );
+        let before = read(&conn, Scope::current(None)).unwrap();
+        let before_rows = declaration_rows(&conn, "fixture", "v1");
+        {
+            let tx = conn.transaction().unwrap();
+            declaration_conflict(
+                apply(
+                    &tx,
+                    source(2, 1, 10, 2),
+                    &step("v1", 0..10, true, vec![changed.clone()]),
+                )
+                .unwrap_err(),
+            );
+        }
+        assert_eq!(read(&conn, Scope::current(None)).unwrap(), before);
+        assert_eq!(declaration_rows(&conn, "fixture", "v1"), before_rows);
+        store(
+            &mut conn,
+            source(2, 1, 10, 3),
+            &step("v2", 0..10, true, vec![changed.clone()]),
+        );
+        assert_eq!(declaration_rows(&conn, "fixture", "v1"), before_rows);
+        let row = &declaration_rows(&conn, "fixture", "v2")[0];
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(&row.3).unwrap(),
+            changed.expected
+        );
+        assert_eq!(row.4, changed.dynamic_map);
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(&row.5).unwrap(),
+            changed.known_kinds
+        );
+    }
+}
+
+#[test]
+fn wire_declarations_refuse_conflicting_duplicates_within_a_step() {
+    let mut original = shape("/contract", "string", &["string"]);
+    original.known_kinds = vec!["message".into()];
+    for existing in [false, true] {
+        for changed in changed_contracts(&original) {
+            let mut conn = database();
+            if existing {
+                store(
+                    &mut conn,
+                    source(1, 1, 10, 1),
+                    &step("v1", 0..10, true, vec![original.clone()]),
+                );
+            }
+            let before = read(&conn, Scope::current(None)).unwrap();
+            let before_rows = declaration_rows(&conn, "fixture", "v1");
+            let mut parsed = step("v1", 0..10, true, Vec::new());
+            parsed.counts.wire_shapes = BTreeMap::from([
+                (
+                    "0-new".into(),
+                    shape("/new-in-step", "boolean", &["boolean"]),
+                ),
+                ("1-first".into(), original.clone()),
+                ("2-conflict".into(), changed),
+            ]);
+            {
+                let tx = conn.transaction().unwrap();
+                declaration_conflict(apply(&tx, source(2, 1, 10, 2), &parsed).unwrap_err());
+            }
+            assert_eq!(read(&conn, Scope::current(None)).unwrap(), before);
+            assert_eq!(declaration_rows(&conn, "fixture", "v1"), before_rows);
+
+            // Equal duplicates agree on one declaration and both keep their observations.
+            parsed.counts.wire_shapes = BTreeMap::from([
+                ("first".into(), original.clone()),
+                ("second".into(), original.clone()),
+            ]);
+            store(&mut conn, source(2, 1, 10, 3), &parsed);
+            assert_eq!(
+                declaration_rows(&conn, "fixture", "v1"),
+                vec![(
+                    "message".into(),
+                    "/contract".into(),
+                    "null".into(),
+                    r#"["string"]"#.into(),
+                    false,
+                    r#"["message"]"#.into(),
+                )]
+            );
+            assert_eq!(
+                at(&read(&conn, Scope::current(None)).unwrap(), "/contract").types["string"].count,
+                if existing { 3 } else { 2 }
+            );
+        }
+    }
+}
