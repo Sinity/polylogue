@@ -166,8 +166,8 @@ impl BackgroundFailures {
 impl Worker {
     fn run(mut self, requests: &Receiver<DeriveWaiter>) {
         let mut queued = Vec::new();
-        // Sessions left waiting for a chain still being parsed: a pass
-        // nobody asked for runs once they have waited long enough.
+        // Sessions left waiting for changes to settle: a pass nobody
+        // asked for runs once they have waited long enough.
         let mut waiting_left = false;
         loop {
             if queued.is_empty() {
@@ -217,7 +217,7 @@ impl Worker {
                 asked
             };
             // A caller that waits takes every due session; a pass after a
-            // commit leaves those whose chain is still being parsed.
+            // commit leaves sessions whose changes are still settling.
             let every = waiting
                 .iter()
                 .any(|w| matches!(w, DeriveWaiter::Derive(_) | DeriveWaiter::Flush(..)));

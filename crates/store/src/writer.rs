@@ -31,7 +31,7 @@ use polylogue_model::{
     SessionId, Timestamp, ToolAction, ToolOutcome,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -360,6 +360,7 @@ impl Writer {
         let recent = Arc::new(plan::RecentWrites::start(&index)?);
         let mut inner = IndexWriterThread {
             recent,
+            foreground_summaries: HashSet::new(),
             batch: None,
             settles_open: Arc::clone(&queue.settles_open),
             log_copier: log_copy::LogCopier::start(installed.clone(), queue.clone())?,
@@ -701,6 +702,11 @@ struct IndexWriterThread {
     /// What the parse transactions wrote since the plans in flight were
     /// read ([`plan`]).
     recent: Arc<plan::RecentWrites>,
+    /// Sessions whose current pending summaries serve a foreground write.
+    /// Background arrivals keep their live deadline until the final summary
+    /// applies. Queue priority belongs to this writer; pending rows remain
+    /// the durable record after it stops.
+    foreground_summaries: HashSet<i64>,
     /// The index transaction the writer has open across turns.
     batch: Option<OpenBatch>,
     /// Search entries are settled in the open batch
@@ -756,6 +762,8 @@ type Owed = Box<dyn FnOnce(Option<&StoreError>) + Send>;
 /// transaction that takes parsed groups, summary writes and search settles,
 /// each as a unit of its own inside it ([`crate::unit::Unit`]).
 struct OpenBatch {
+    /// Priority before this transaction, restored if its units roll back.
+    foreground_before: HashSet<i64>,
     started: std::time::Instant,
     /// When a group was last written into it.
     written: std::time::Instant,
@@ -800,6 +808,7 @@ impl IndexWriterThread {
         if self.batch.is_none() {
             crate::unit::begin_on_main(&self.index)?;
             self.batch = Some(OpenBatch {
+                foreground_before: self.foreground_summaries.clone(),
                 started: std::time::Instant::now(),
                 written: std::time::Instant::now(),
                 rows: 0,
@@ -871,6 +880,7 @@ impl IndexWriterThread {
             let _ = self.index.execute_batch("ROLLBACK");
         }
         Arc::make_mut(&mut self.recent).forget();
+        self.foreground_summaries = batch.foreground_before;
         let failure = polylogue_model::Failure::new("an index batch did not commit", error);
         // A stop interrupts the statement in progress, and the batch with
         // it: that is the stop taking effect, not a failure.
@@ -1207,6 +1217,13 @@ impl IndexWriterThread {
                 let result = crate::summary::apply(&self.index, &write);
                 match &result {
                     Ok(applied) => {
+                        if !write.precedes_folds() {
+                            for (row, applied) in write.session_rows().zip(applied) {
+                                if *applied {
+                                    self.foreground_summaries.remove(&row);
+                                }
+                            }
+                        }
                         // A summary can change which replies of a message count
                         // (duplicate marks), which a plan reads.
                         Arc::make_mut(&mut self.recent).rows_changed(
@@ -1215,11 +1232,13 @@ impl IndexWriterThread {
                                 .zip(applied)
                                 .filter_map(|(row, applied)| applied.then_some(row)),
                         );
-                        self.after_commit(AfterCommit {
-                            content: true,
-                            wrote: record::Wrote::Summaries,
-                            ..AfterCommit::default()
-                        });
+                        if applied.iter().any(|&applied| applied) {
+                            self.after_commit(AfterCommit {
+                                content: true,
+                                wrote: record::Wrote::Summaries,
+                                ..AfterCommit::default()
+                            });
+                        }
                     }
                     Err(error) => self.after_failed_unit(error),
                 }
@@ -1678,9 +1697,13 @@ impl IndexWriterThread {
             // Every write below then fails on its own and is answered so.
             crate::log!(error, "writer: opening an index batch: {error}");
         }
-        let batches = || group.iter().flat_map(|parsed| &parsed.batches);
-        let replay =
-            group.iter().all(|parsed| parsed.replay) && batches().any(cancellable_catch_up);
+        let batches = || {
+            group
+                .iter()
+                .flat_map(|parsed| parsed.batches.iter().map(move |batch| (batch, parsed.held)))
+        };
+        let replay = group.iter().all(|parsed| parsed.replay)
+            && batches().any(|(batch, _)| cancellable_catch_up(batch));
         let mut together = if batches().count() > 1 {
             self.write(batches(), replay).ok().map(Vec::into_iter)
         } else {
@@ -1702,7 +1725,10 @@ impl IndexWriterThread {
                 );
             } else if parsed.atomic || parsed.batches.len() == 1 {
                 let replay = parsed.replay && parsed.batches.iter().all(cancellable_catch_up);
-                let answer = self.write(parsed.batches.iter(), replay);
+                let answer = self.write(
+                    parsed.batches.iter().map(|batch| (batch, parsed.held)),
+                    replay,
+                );
                 answers.push(match answer {
                     Ok(reports) => reports.into_iter().map(Ok).collect(),
                     Err(error) => {
@@ -1719,8 +1745,11 @@ impl IndexWriterThread {
                     .batches
                     .iter()
                     .map(|b| {
-                        self.write(std::iter::once(b), parsed.replay && cancellable_catch_up(b))
-                            .map(|mut reports| reports.pop().flatten())
+                        self.write(
+                            std::iter::once((b, parsed.held)),
+                            parsed.replay && cancellable_catch_up(b),
+                        )
+                        .map(|mut reports| reports.pop().flatten())
                     })
                     .collect();
                 answers.push(answer);
@@ -1816,7 +1845,7 @@ impl IndexWriterThread {
     /// committed (none for a batch whose steps were all applied before).
     fn write<'a>(
         &mut self,
-        batches: impl Iterator<Item = &'a Batch> + Clone,
+        batches: impl Iterator<Item = (&'a Batch, bool)> + Clone,
         replay: bool,
     ) -> Result<Vec<Option<ParseCommitted>>> {
         if replay {
@@ -1829,10 +1858,11 @@ impl IndexWriterThread {
 
     fn write_uninterrupted<'a>(
         &mut self,
-        batches: impl Iterator<Item = &'a Batch> + Clone,
+        batches: impl Iterator<Item = (&'a Batch, bool)> + Clone,
     ) -> Result<Vec<Option<ParseCommitted>>> {
+        let settling = Settling::of(batches.clone());
         let mut chains = Vec::new();
-        for b in batches.clone() {
+        for (b, _) in batches.clone() {
             if crate::container_members::container_of(b).is_some() {
                 return Err(StoreError::Invalid(
                     "a container member is stored with its container's group".into(),
@@ -1849,7 +1879,7 @@ impl IndexWriterThread {
             }
             chains.push(stored_parse_chain(&self.archive, b)?);
         }
-        let indexed = batches.collect::<Vec<_>>();
+        let indexed = batches.map(|(batch, _)| batch).collect::<Vec<_>>();
         let steps = indexed
             .iter()
             .zip(&chains)
@@ -1868,7 +1898,6 @@ impl IndexWriterThread {
         }
         let inputs: Vec<&str> = indexed.iter().map(|b| b.input.id.as_str()).collect();
         let mut reports = Vec::with_capacity(indexed.len());
-        let settling = Settling::of(indexed.iter().copied());
         let messages =
             self.commit_parse_rows(&inputs, None, &settling, |tx, archive, changes, touched| {
                 for (b, chain) in indexed.iter().zip(&chains) {
@@ -1993,13 +2022,20 @@ impl IndexWriterThread {
         let stated = touched.messages.len() as u64 + touched.planned;
         meter.parse_rows_written();
         let (messages, wrote) = rows::finish(&tx, touched, &changes, counter)?;
-        crate::summary::settle(&tx, &settling.settled, &settling.waiting)?;
+        let foreground = crate::summary::settle(
+            &tx,
+            &settling.settled,
+            &settling.waiting,
+            &settling.background,
+            &self.foreground_summaries,
+        )?;
         meter.composed();
         crate::fault::check("write.index_commit", "")?;
         if let Some(input) = reparsed {
             crate::fault::check("reparse.commit", input)?;
         }
         tx.commit()?;
+        self.foreground_summaries.extend(foreground);
         // Only a unit that took effect has its names remembered: a failed
         // one wrote nothing. Inside an open batch they are remembered
         // before the batch commits, under a commit number no plan can have
@@ -2010,23 +2046,27 @@ impl IndexWriterThread {
     }
 }
 
-/// The sessions a transaction's chains state, split by whether the chain's
-/// parse reached the end of its stored bytes ([`crate::summary::settle`]).
+/// The sessions a transaction's chains state, split by whether a caller
+/// waits for the rows and whether the parse reached its end
+/// ([`crate::summary::settle`]).
 #[derive(Default)]
 pub(super) struct Settling {
     settled: Vec<String>,
     waiting: Vec<String>,
+    background: Vec<String>,
 }
 
 impl Settling {
-    fn of<'a>(batches: impl Iterator<Item = &'a Batch>) -> Self {
+    fn of<'a>(batches: impl Iterator<Item = (&'a Batch, bool)>) -> Self {
         let mut settling = Self::default();
-        for b in batches {
+        for (b, held) in batches {
             let complete = b
                 .parse
                 .last()
                 .is_none_or(|step| step.at_end || step.failure.is_some());
-            let into = if complete {
+            let into = if held {
+                &mut settling.background
+            } else if complete {
                 &mut settling.settled
             } else {
                 &mut settling.waiting
@@ -2039,9 +2079,20 @@ impl Settling {
                         .iter()
                         .map(|row| row.message.session.to_string()),
                 );
+                into.extend(
+                    step.output
+                        .events
+                        .iter()
+                        .filter_map(|event| event.session.as_ref())
+                        .map(ToString::to_string),
+                );
             }
         }
-        for ids in [&mut settling.settled, &mut settling.waiting] {
+        for ids in [
+            &mut settling.settled,
+            &mut settling.waiting,
+            &mut settling.background,
+        ] {
             ids.sort();
             ids.dedup();
         }
