@@ -418,3 +418,133 @@ fn combined_live_and_background_groups_keep_each_sessions_summary_timing() {
     assert_eq!(summaries(&w, true), 2);
     pause.release();
 }
+
+fn foreground_rows(w: &TestArchive, input: Batch) {
+    for result in w
+        .writer
+        .store_group(vec![PreparedBatch {
+            batch: input,
+            files: Vec::new(),
+        }])
+        .unwrap()
+    {
+        result.unwrap();
+    }
+}
+
+#[test]
+fn background_hooks_do_not_restart_an_unfinished_live_sessions_wait() {
+    let w = test_archive();
+    let pause = w.writer.pause_derive_for_test();
+    opening(&w, 4);
+    pause.wait().unwrap();
+    assert_eq!(summaries(&w, true), 1);
+
+    let mut first = hooks("growing-live", [0]);
+    first.input.route = Route::Recorded;
+    first.parse[0].parsed_upto = 50;
+    first.parse[0].at_end = false;
+    foreground_rows(&w, w.commit_source(first, &SOURCE_RECORD).unwrap());
+    assert!(waiting_since(&w).is_some());
+    set_waiting_since(&w, -1);
+
+    background(&w, hooks("interleaved-background", [1]));
+    assert_eq!(
+        waiting_since(&w),
+        Some(-1),
+        "a later background transaction preserves the unfinished live chain's first deadline"
+    );
+
+    let mut next = hooks("growing-live", [2]);
+    next.input.route = Route::Recorded;
+    next.change = Change::Reparse { chain: 1 };
+    next.observation = None;
+    next.parse[0].start = 50;
+    next.parse[0].parsed_upto = 75;
+    next.parse[0].at_end = false;
+    next.parse[0].reset = false;
+    next.parse[0].output.events[0].range = Some((50, 51));
+    foreground_rows(&w, next);
+    assert_eq!(
+        waiting_since(&w),
+        Some(-1),
+        "another live part still uses the first deadline after the background write"
+    );
+
+    assert_eq!(summaries(&w, false), 1);
+    assert_counts(&w, 4, 3);
+    pause.release();
+}
+
+#[test]
+fn a_completed_live_change_stays_ready_through_later_background_and_live_parts() {
+    let w = test_archive();
+    let pause = w.writer.pause_derive_for_test();
+    opening(&w, 4);
+    pause.wait().unwrap();
+    assert_eq!(summaries(&w, true), 1);
+
+    let mut live = hooks("completed-live", [0]);
+    live.input.route = Route::Recorded;
+    w.store_reading(live, Some(&SOURCE_RECORD)).unwrap();
+    assert_eq!(waiting_since(&w), None);
+
+    background(&w, hooks("background-after-completion", [1]));
+    assert_eq!(
+        waiting_since(&w),
+        None,
+        "background work must not postpone a completed foreground change"
+    );
+
+    let mut growing = hooks("later-unfinished-live", [2]);
+    growing.input.route = Route::Recorded;
+    growing.parse[0].parsed_upto = 50;
+    growing.parse[0].at_end = false;
+    foreground_rows(&w, w.commit_source(growing, &SOURCE_RECORD).unwrap());
+    assert_eq!(
+        waiting_since(&w),
+        None,
+        "another unfinished live chain must not postpone the still-pending completed change"
+    );
+
+    assert_eq!(summaries(&w, false), 1);
+    assert_counts(&w, 4, 3);
+    pause.release();
+}
+
+#[test]
+fn a_finished_foreground_summary_releases_its_priority_for_background_hooks() {
+    let w = test_archive();
+    let pause = w.writer.pause_derive_for_test();
+    opening(&w, 4);
+    pause.wait().unwrap();
+    let mut names = batch("session-alias", Route::Live, 0, Vec::new(), &["s"]);
+    names.parse[0].output.sessions[0].aliases.push(sid("copy"));
+    w.store_reading(names, Some(&SOURCE_RECORD)).unwrap();
+    assert_eq!(summaries(&w, true), 1);
+
+    let mut live = hooks("live-under-alias", [0]);
+    live.input.route = Route::Recorded;
+    live.parse[0].output.events[0].session = Some(sid("copy"));
+    w.store_reading(live, Some(&SOURCE_RECORD)).unwrap();
+    assert_eq!(waiting_since(&w), None);
+
+    background(&w, hooks("background-under-canonical-name", [1]));
+    assert_eq!(
+        waiting_since(&w),
+        None,
+        "foreground priority belongs to the canonical session, including its aliases"
+    );
+    assert_eq!(summaries(&w, false), 1);
+
+    background(&w, hooks("background-after-final-summary", [2]));
+    assert!(
+        waiting_since(&w).is_some_and(|at| at >= 0),
+        "a successful final summary releases foreground priority for the next pending cycle"
+    );
+    set_waiting_since(&w, i64::MAX);
+    assert_eq!(summaries(&w, false), 0);
+    assert_eq!(summaries(&w, true), 1);
+    assert_counts(&w, 4, 3);
+    pause.release();
+}

@@ -35,7 +35,7 @@ use crate::ConnExt as _;
 use crate::{Result, StoreError};
 use polylogue_model::Catalog;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 mod active_path;
 pub(crate) mod ask;
@@ -256,34 +256,62 @@ pub(crate) fn mark(
 pub(crate) const SETTLE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Records when marked sessions are ready to summarize. Background changes
-/// wait for a quiet interval across input boundaries. Live completions wait
-/// no more; an incomplete live chain keeps its first waiting time so an
-/// ongoing live stream still gets summaries. Session IDs are as stated.
+/// wait for a quiet interval across input boundaries. Foreground priority
+/// lasts until that pending summary applies, including across later
+/// background writes. Resolve stated names before comparing priorities so
+/// aliases of one session share its deadline. Return the foreground rows
+/// to remember only after this unit commits.
 pub(crate) fn settle(
     conn: &Connection,
     settled: &[String],
     waiting: &[String],
     background: &[String],
-) -> Result<()> {
-    let now = polylogue_model::Timestamp::from(jiff::Timestamp::now()).unix_ms();
-    for id in background {
-        conn.prepare_cached(
-            "UPDATE summary_pending SET waiting_since = ?2
-             WHERE session_pk IN (SELECT session_pk FROM session_name WHERE stated_id = ?1)",
-        )?
-        .execute(params![id, now])?;
-    }
-    for (ids, value) in [(settled, None), (waiting, Some(now))] {
+    foreground: &HashSet<i64>,
+) -> Result<BTreeSet<i64>> {
+    let mut named = conn.prepare_cached(
+        "SELECT n.session_pk FROM session_name n
+         JOIN summary_pending p ON p.session_pk = n.session_pk
+         WHERE n.stated_id = ?1",
+    )?;
+    let mut resolve = |ids: &[String]| -> Result<BTreeSet<i64>> {
+        let mut rows = BTreeSet::new();
         for id in ids {
+            for row in named.query_map([id], |row| row.get::<_, i64>(0))? {
+                rows.insert(row?);
+            }
+        }
+        Ok(rows)
+    };
+    let settled = resolve(settled)?;
+    let waiting = resolve(waiting)?;
+    let background = resolve(background)?;
+    let now = polylogue_model::Timestamp::from(jiff::Timestamp::now()).unix_ms();
+    for row in background {
+        if !foreground.contains(&row) && !settled.contains(&row) && !waiting.contains(&row) {
             conn.prepare_cached(
-                "UPDATE summary_pending SET waiting_since = CASE WHEN ?2 IS NULL THEN NULL
-                     ELSE coalesce(waiting_since, ?2) END
-                 WHERE session_pk IN (SELECT session_pk FROM session_name WHERE stated_id = ?1)",
+                "UPDATE summary_pending SET waiting_since = ?2 WHERE session_pk = ?1",
             )?
-            .execute(params![id, value])?;
+            .execute(params![row, now])?;
         }
     }
-    Ok(())
+    for row in &settled {
+        conn.prepare_cached(
+            "UPDATE summary_pending SET waiting_since = NULL WHERE session_pk = ?1",
+        )?
+        .execute([row])?;
+    }
+    for row in &waiting {
+        // Once ready, a foreground summary stays ready. Otherwise its
+        // first waiting time survives every later input in this cycle.
+        if !foreground.contains(row) && !settled.contains(row) {
+            conn.prepare_cached(
+                "UPDATE summary_pending SET waiting_since = coalesce(waiting_since, ?2)
+                 WHERE session_pk = ?1",
+            )?
+            .execute(params![row, now])?;
+        }
+    }
+    Ok(settled.union(&waiting).copied().collect())
 }
 
 /// Whether a session waits for background changes or an unfinished live chain.
