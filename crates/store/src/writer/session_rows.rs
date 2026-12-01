@@ -385,6 +385,7 @@ impl<'c> CompositionWork<'_, 'c> {
             released_groups,
             planned,
             planning: _,
+            capture_counts_changed: _,
         } = touched;
         // The messages inserted as planned are written already; what
         // follows composes the other names from every parse present, those

@@ -38,6 +38,8 @@ pub(crate) struct ChangedNames {
     /// Messages inserted as their parts' plans composed them
     /// ([`super::session_rows::FreshPart`]); they are not among `messages`.
     pub planned: u64,
+    /// A stored unused-field or record-outcome row was inserted, changed or removed.
+    pub capture_counts_changed: bool,
     pub planning: Planning,
 }
 
@@ -285,10 +287,12 @@ pub(crate) fn delete(
     }
     crate::writer::fragment::retract(tx, input_pk, chain)?;
     for table in READING_TABLES {
-        tx.prepare_cached(&format!(
-            "DELETE FROM {table} WHERE input_pk=?1 AND chain=?2"
-        ))?
-        .execute(key)?;
+        let removed = tx
+            .prepare_cached(&format!(
+                "DELETE FROM {table} WHERE input_pk=?1 AND chain=?2"
+            ))?
+            .execute(key)?;
+        touched.capture_counts_changed |= *table == "parse_unused" && removed > 0;
     }
     Ok(())
 }

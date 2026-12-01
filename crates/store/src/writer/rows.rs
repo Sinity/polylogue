@@ -153,19 +153,22 @@ pub(crate) fn write_append(
     ];
     for (prefix, map, counted_only) in groups {
         for (what, count) in map {
-            tx.prepare_cached(
-                "INSERT INTO parse_unused(input_pk, chain, origin, item, count, counted_only)
+            let changed = tx
+                .prepare_cached(
+                    "INSERT INTO parse_unused(input_pk, chain, origin, item, count, counted_only)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(input_pk, chain, item) DO UPDATE SET count = count + excluded.count",
-            )?
-            .execute(params![
-                input_pk,
-                chain,
-                b.input.format,
-                format!("{prefix}{what}"),
-                *count as i64,
-                counted_only,
-            ])?;
+                 ON CONFLICT(input_pk, chain, item) DO UPDATE SET count = count + excluded.count
+                 WHERE excluded.count <> 0",
+                )?
+                .execute(params![
+                    input_pk,
+                    chain,
+                    b.input.format,
+                    format!("{prefix}{what}"),
+                    *count as i64,
+                    counted_only,
+                ])?;
+            touched.capture_counts_changed |= changed > 0;
         }
     }
     Ok(next)
@@ -180,6 +183,9 @@ pub(crate) fn finish(
     changes: &ChangeSummary,
     counter: i64,
 ) -> Result<(u64, super::plan::TxWrites)> {
+    if touched.capture_counts_changed {
+        crate::meta_set(tx, crate::read::CAPTURE_COUNTS_POSITION, counter)?;
+    }
     // The names the transaction wrote under beyond those its parts state
     // (a deleted parse's sessions and messages, another chain's messages,
     // sessions composed whole): a plan read before this commit was made
