@@ -1182,10 +1182,10 @@ fn a_run_from_the_first_row_keeps_states_flat_in_the_rows() {
 /// at doubling distances before it, and an end state over 64 KB is left for
 /// the next run to recompute from the last kept one.
 #[test]
-fn a_long_session_keeps_few_fold_states_and_no_large_end_state() {
+fn a_long_session_keeps_only_dense_and_power_of_two_fold_states() {
     let mut w = WriterArchive::new();
     let mut messages = Vec::new();
-    for n in 0..2_800u32 {
+    for n in 0..3_200u32 {
         messages.extend(bash(
             "long",
             n,
@@ -1195,7 +1195,33 @@ fn a_long_session_keeps_few_fold_states_and_no_large_end_state() {
             "1",
         ));
     }
-    w.write("long", messages);
+    w.write_underived("long", messages);
+    let index = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    crate::sql_functions::register(&index).unwrap();
+    let pk: i64 = index
+        .query_row(
+            "SELECT pk FROM session WHERE id = 'claude-code:long'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let run = super::ordered::OrderedSummaryDriver {
+        conn: &index,
+        end_states: None,
+    }
+    .session(pk, &super::Key::start())
+    .unwrap();
+    let expected = [
+        512, 1_024, 2_048, 2_560, 3_072, 3_584, 4_096, 4_608, 5_120, 5_632, 6_144,
+    ];
+    assert_eq!(run.read, 6_400);
+    assert_eq!(
+        run.kept.iter().map(|state| state.rows).collect::<Vec<_>>(),
+        expected
+    );
+    drop(run);
+    drop(index);
+    w.writer.derive().unwrap();
     let states: Vec<(u64, u64)> = w
         .rows("SELECT rows, length(state) AS bytes FROM summary_resume ORDER BY rows")
         .iter()
@@ -1206,26 +1232,16 @@ fn a_long_session_keeps_few_fold_states_and_no_large_end_state() {
             )
         })
         .collect();
-    let rows = 5_600;
-    let every = super::ordered::EVERY;
     // The end state is larger than the limit and was not kept.
     let largest = states.iter().map(|&(_, bytes)| bytes).max().unwrap();
     assert!(
         largest > 64 << 10,
         "the fixture's states are large: {largest}"
     );
-    let last = states.last().unwrap().0;
-    assert!(last < rows && last.is_multiple_of(every), "{states:?}");
-    // Every 512th state within the last 4,096 rows, powers of two before.
-    for &(kept, _) in &states {
-        assert_eq!(kept % every, 0, "{states:?}");
-        let multiple = kept / every;
-        assert!(
-            kept + 4_096 >= last || multiple.is_power_of_two(),
-            "{states:?}"
-        );
-    }
-    assert!(states.len() <= 12, "{states:?}");
+    assert_eq!(
+        states.iter().map(|&(rows, _)| rows).collect::<Vec<_>>(),
+        expected
+    );
 }
 
 /// A fold resumes from the session's saved state: ten messages appended to

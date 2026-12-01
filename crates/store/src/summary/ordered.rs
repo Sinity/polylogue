@@ -26,7 +26,7 @@ pub fn rows_summarized() -> u64 {
     ROWS_FOLDED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// A state is kept after every this many rows of a session.
+/// The interval between candidate checkpoints.
 pub(crate) const EVERY: u64 = 512;
 
 /// How many of the latest states a session keeps besides those at every
@@ -520,6 +520,7 @@ impl OrderedSummaryDriver<'_> {
         };
         let mut output = super::Output::default();
         let mut kept = Vec::new();
+        let mut dense_from = None;
         let mut last = None;
         let mut read = 0;
         let mut reader = Rows::after(self.conn, session_pk, &after)?;
@@ -555,11 +556,35 @@ impl OrderedSummaryDriver<'_> {
             #[cfg(any(test, feature = "fixture"))]
             ROWS_FOLDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if sparse && rows % EVERY == 0 {
-                kept.push(ResumeState {
-                    after: row.key().clone(),
-                    rows,
-                    state: rest(&mut states)?,
-                });
+                each_fold!(states, state, F::rest(state));
+                let keep = if (rows / EVERY).is_power_of_two() {
+                    true
+                } else {
+                    let first_dense = match dense_from {
+                        Some(first) => first,
+                        None => {
+                            let total: u64 = self.conn.query_row(
+                                "SELECT (SELECT count(*) FROM message WHERE session_pk = ?1)
+                                      + (SELECT count(*) FROM event WHERE session_pk = ?1)",
+                                [session_pk],
+                                |row| row.get(0),
+                            )?;
+                            // If no end state fits, the dense window ends at the
+                            // last periodic checkpoint. Keep that window here.
+                            let first = (total / EVERY * EVERY).saturating_sub(DENSE_ROWS as u64);
+                            dense_from = Some(first);
+                            first
+                        }
+                    };
+                    rows >= first_dense
+                };
+                if keep {
+                    kept.push(ResumeState {
+                        after: row.key().clone(),
+                        rows,
+                        state: serde_json::to_vec(&states)?,
+                    });
+                }
             }
             last = Some(row.key().clone());
         }
