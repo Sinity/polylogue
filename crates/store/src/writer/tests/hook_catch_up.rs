@@ -46,13 +46,30 @@ fn hooks(input: &str, ids: impl IntoIterator<Item = u64>) -> Batch {
             .output
             .event_ids
             .insert(position, format!("hook-{id}"));
+        input.parse[0].counts.add("hook_run", &RecordOutcome::Used);
     }
     input.parse[0].counts.records = input.parse[0].output.events.len() as u64;
     input
 }
 
+/// Each complete synthetic hook file has its own bytes. Imported input
+/// identities name those bytes, as they do in an ordinary capture commit.
+fn commit_hooks(w: &TestArchive, mut input: Batch) -> Batch {
+    let bytes: Vec<u8> = input
+        .input
+        .id
+        .bytes()
+        .cycle()
+        .take(input.length as usize)
+        .collect();
+    if input.input.route.is_imported() {
+        input.input.id = polylogue_model::BlobHash::of(&bytes).to_string();
+    }
+    w.commit_source(input, &bytes).unwrap()
+}
+
 fn background(w: &TestArchive, input: Batch) {
-    let stored = w.commit_source(input, &SOURCE_RECORD).unwrap();
+    let stored = commit_hooks(w, input);
     w.writer.send(stored).unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
 }
@@ -265,7 +282,7 @@ fn an_event_only_live_chain_keeps_its_first_wait_until_its_last_part() {
     first.input.route = Route::Recorded;
     first.parse[0].parsed_upto = 50;
     first.parse[0].at_end = false;
-    let first = w.commit_source(first, &SOURCE_RECORD).unwrap();
+    let first = commit_hooks(&w, first);
     for result in w
         .writer
         .store_group(vec![PreparedBatch {
@@ -338,16 +355,12 @@ fn combined_live_and_background_groups_keep_each_sessions_summary_timing() {
     assert_eq!(summaries(&w, true), 1);
     w.writer.finish_search().unwrap();
 
-    let blocker = w
-        .commit_source(hooks("first-background", [0]), &SOURCE_RECORD)
-        .unwrap();
-    let mut background = w
-        .commit_source(hooks("more-background", [1]), &SOURCE_RECORD)
-        .unwrap();
+    let blocker = commit_hooks(&w, hooks("first-background", [0]));
+    let mut background = commit_hooks(&w, hooks("more-background", [1]));
     let mut live = hooks("mixed-live", [2]);
     live.input.route = Route::Recorded;
     live.parse[0].output.events[0].session = Some(sid("other"));
-    let mut live = w.commit_source(live, &SOURCE_RECORD).unwrap();
+    let mut live = commit_hooks(&w, live);
     prepare_batches(&w.archive, &mut [&mut background, &mut live]).unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
 
