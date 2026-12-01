@@ -609,8 +609,8 @@ fn overflow() -> StoreError {
 }
 
 /// Records what a parse version declares about each observed path, once per
-/// format; the same version declaring otherwise is refused. One read of the
-/// version's declarations and one insert of the new ones per step.
+/// format; the same version declaring otherwise is refused. Reads only
+/// this step's keys and inserts newly observed declarations in batches.
 fn declare(
     tx: &Connection,
     format: &str,
@@ -619,11 +619,28 @@ fn declare(
 ) -> Result<()> {
     let mut stored = BTreeMap::<(String, String, String), (String, bool, String)>::new();
     {
+        let keys: Vec<_> = observed
+            .iter()
+            .map(|(observation, table_key)| {
+                (
+                    observation.record_kind.as_str(),
+                    observation.path.as_str(),
+                    table_key.as_str(),
+                )
+            })
+            .collect();
+        let requested = serde_json::to_string(&keys)?;
+        // Requested keys drive primary-key lookups, regardless of catalog size.
         let mut statement = tx.prepare_cached(
-            "SELECT record_kind,path,table_key,expected,dynamic_map,known_kinds
-             FROM field_shape_declaration WHERE origin=?1 AND parser_version=?2",
+            "SELECT d.record_kind,d.path,d.table_key,d.expected,d.dynamic_map,d.known_kinds
+             FROM json_each(?3) requested
+             CROSS JOIN field_shape_declaration d
+             WHERE d.origin=?1 AND d.parser_version=?2
+               AND d.record_kind=json_extract(requested.value,'$[0]')
+               AND d.path=json_extract(requested.value,'$[1]')
+               AND d.table_key=json_extract(requested.value,'$[2]')",
         )?;
-        let mut rows = statement.query(params![format, version])?;
+        let mut rows = statement.query(params![format, version, requested])?;
         while let Some(row) = rows.next()? {
             stored.insert(
                 (row.get(0)?, row.get(1)?, row.get(2)?),
