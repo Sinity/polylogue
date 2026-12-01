@@ -445,8 +445,6 @@ impl MeasuringCensus<'_> {
                 counts: measured.counts,
                 inputs: measured.inputs,
             });
-        } else {
-            return;
         }
     }
 }
