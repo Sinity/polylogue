@@ -482,6 +482,9 @@ fn search_pending(conn: &Connection, bound: u64) -> Result<(u64, bool)> {
     Ok((found.min(bound), found > bound))
 }
 
+/// The parse transaction that last changed canonical parse_unused rows.
+pub(crate) const CAPTURE_COUNTS_POSITION: &str = "capture_counts_position";
+
 /// The capture counts as status shows them.
 #[derive(Debug, Default)]
 struct CaptureCounts {
@@ -1623,16 +1626,24 @@ impl Reader<'_> {
         })
     }
 
-    /// Capture counts, read once for each read position.
+    /// Capture counts, read once for each change to their stored evidence.
     fn capture_counts_at_position(&self) -> Result<Arc<CaptureCounts>> {
-        let position = self.parsing_position()?;
+        let (index_instance, position): (String, i64) = self
+            .conn()?
+            .prepare_cached(
+                "SELECT (SELECT value FROM main.meta WHERE key='index_instance'),
+                    COALESCE((SELECT CAST(value AS INTEGER) FROM main.meta WHERE key=?1), 0)",
+            )?
+            .query_row([CAPTURE_COUNTS_POSITION], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
         let scope = self.scope_token();
-        if let Some(counts) =
-            self.pool
-                .capture_counts
-                .with(&scope, &position.index_instance, |held| {
-                    held.and_then(|(at, counts)| (*at == position.commit).then(|| counts.clone()))
-                })
+        if let Some(counts) = self
+            .pool
+            .capture_counts
+            .with(&scope, &index_instance, |held| {
+                held.and_then(|(at, counts)| (*at == position).then(|| counts.clone()))
+            })
         {
             return Ok(counts);
         }
@@ -1680,9 +1691,9 @@ impl Reader<'_> {
         let counts = Arc::new(counts);
         self.pool.capture_counts.store(
             scope,
-            position.index_instance,
-            (position.commit, counts.clone()),
-            |_| false,
+            index_instance,
+            (position, counts.clone()),
+            |(at, _)| *at >= position,
         );
         Ok(counts)
     }
@@ -2116,6 +2127,9 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod capture_counts_tests;
 
 impl Reader<'_> {
     /// Execute against one caller-supplied calendar, restoring any enclosing

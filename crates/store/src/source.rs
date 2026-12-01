@@ -147,20 +147,6 @@ pub(crate) const STATES_IMPORT_FORMAT: &str = "o.kind = 'imported' AND json_vali
 /// An input never has two recognized formats (`check_import_format`).
 pub(crate) const IMPORT_FORMAT_ORDER: &str = "(json_extract(o.details_json, '$.import_format') = 'export-file'), o.commit_number DESC, o.id DESC";
 
-/// The format the chains of `input` are parsed as: the one an import read it
-/// as, else `own`, the input's own format (SQL expressions).
-pub(crate) fn parse_format(input: &str, own: &str) -> String {
-    parse_format_from("inputs.observation", input, own)
-}
-
-pub(crate) fn parse_format_from(observations: &str, input: &str, own: &str) -> String {
-    format!(
-        "COALESCE((SELECT {IMPORT_FORMAT} FROM {observations} o
-            WHERE o.input = {input} AND {STATES_IMPORT_FORMAT}
-            ORDER BY {IMPORT_FORMAT_ORDER} LIMIT 1), {own})"
-    )
-}
-
 /// The source state a capture read samples before provider I/O: the stored
 /// observation at `source`. An inputs file with no commit yet leaves it
 /// unknown only when it already holds inputs.
