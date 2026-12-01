@@ -76,6 +76,7 @@ struct CensusCacheState {
 #[derive(Default)]
 struct ParseChanges {
     scope: Option<scope::ReadScopeToken>,
+    index_instance: String,
     from: i64,
     through: i64,
     /// Each affected input's most recent parse commit since `from`.
@@ -85,23 +86,25 @@ struct ParseChanges {
 impl ParseChanges {
     fn append<'a>(
         &mut self,
-        scope: scope::ReadScopeToken,
-        measured: i64,
-        measured_inputs: usize,
+        base: &CensusKey,
+        measured_inputs: Option<usize>,
         before: i64,
         through: i64,
         inputs: impl IntoIterator<Item = &'a str>,
     ) {
-        if self.through != before || !self.in_scope(&scope) {
+        if self.through != before || !self.for_key(base) {
             self.from = before;
             self.inputs.clear();
-            self.scope = Some(scope);
+            self.scope = Some(base.scope.clone());
+            self.index_instance
+                .clone_from(&base.position.parsing.index_instance);
         }
         self.through = through;
+        let measured = base.position.parsing.commit;
         if through > measured {
             for input in inputs {
                 self.inputs.insert(input.to_owned(), through);
-                if self.inputs.len() >= measured_inputs {
+                if measured_inputs.is_some_and(|count| self.inputs.len() >= count) {
                     // Once as many inputs are affected as in the measured
                     // archive, one full walk costs no more than the delta.
                     self.inputs.clear();
@@ -113,8 +116,11 @@ impl ParseChanges {
         self.discard_measured(measured);
     }
 
-    fn in_scope(&self, scope: &scope::ReadScopeToken) -> bool {
-        self.scope.as_ref().is_some_and(|held| held.same(scope))
+    fn for_key(&self, key: &CensusKey) -> bool {
+        self.scope
+            .as_ref()
+            .is_some_and(|held| held.same(&key.scope))
+            && self.index_instance == key.position.parsing.index_instance
     }
 
     fn discard_measured(&mut self, measured: i64) {
@@ -124,16 +130,11 @@ impl ParseChanges {
         }
     }
 
-    fn affected(
-        &self,
-        scope: &scope::ReadScopeToken,
-        from: i64,
-        through: i64,
-    ) -> Option<Vec<String>> {
+    fn affected(&self, key: &CensusKey, from: i64, through: i64) -> Option<Vec<String>> {
         if from == through {
             return Some(Vec::new());
         }
-        if !self.in_scope(scope) || from < self.from || through > self.through {
+        if !self.for_key(key) || from < self.from || through > self.through {
             return None;
         }
         // A writer can already be ahead of the reader. Including later
@@ -200,21 +201,12 @@ impl CensusCache {
         inputs: impl IntoIterator<Item = &'a str>,
     ) {
         let state = self.state.locked();
-        let Some(latest) = state
-            .latest
-            .as_ref()
-            .filter(|latest| latest.key.scope.same(&scope))
-        else {
+        let Some((base, measured_inputs)) = state.parsing_base(&scope) else {
             return;
         };
-        self.parse_changes.locked().append(
-            scope,
-            latest.key.position.parsing.commit,
-            latest.inputs.len(),
-            before,
-            through,
-            inputs,
-        );
+        self.parse_changes
+            .locked()
+            .append(base, measured_inputs, before, through, inputs);
     }
 
     fn measure(&self, reader: &Reader<'_>, next: &CensusKey) -> Result<Measured> {
@@ -248,7 +240,7 @@ impl CensusCache {
         next: &CensusKey,
     ) -> Result<Option<Measured>> {
         let affected = self.parse_changes.locked().affected(
-            &next.scope,
+            next,
             base.position.parsing.commit,
             next.position.parsing.commit,
         );
@@ -301,6 +293,25 @@ impl CensusCache {
 }
 
 impl CensusCacheState {
+    /// A cold census needs changes committed while its snapshot is being
+    /// counted. Its input count is unknown until it publishes; keep only
+    /// each input's latest change until then.
+    fn parsing_base(&self, scope: &scope::ReadScopeToken) -> Option<(&CensusKey, Option<usize>)> {
+        scope.check().ok()?;
+        if let Some(latest) = self
+            .latest
+            .as_ref()
+            .filter(|latest| latest.key.scope.same(scope))
+        {
+            return Some((&latest.key, Some(latest.inputs.len())));
+        }
+        self.measuring
+            .iter()
+            .filter(|active| active.key.scope.same(scope))
+            .min_by_key(|active| active.key.position.parsing.commit)
+            .map(|active| (active.key.as_ref(), None))
+    }
+
     fn cached(
         &self,
         scope: &scope::ReadScopeToken,
@@ -391,6 +402,17 @@ impl Drop for MeasuringCensus<'_> {
         } else {
             MeasurementResult::Abandoned
         };
+        let mut changes = self.cache.parse_changes.locked();
+        match changes
+            .scope
+            .as_ref()
+            .and_then(|scope| state.parsing_base(scope))
+            .filter(|(key, _)| changes.for_key(key))
+        {
+            Some((key, _)) => changes.discard_measured(key.position.parsing.commit),
+            None => *changes = ParseChanges::default(),
+        }
+        drop(changes);
         *measurement.result.locked() = result;
         measurement.ready.notify_all();
     }
@@ -425,10 +447,6 @@ impl MeasuringCensus<'_> {
             });
         } else {
             return;
-        }
-        let mut changes = self.cache.parse_changes.locked();
-        if changes.in_scope(&key.scope) {
-            changes.discard_measured(key.position.parsing.commit);
         }
     }
 }

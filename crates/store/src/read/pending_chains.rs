@@ -443,66 +443,126 @@ impl Reader<'_> {
         mut found: impl FnMut(String, String, ChainCount),
     ) -> Result<()> {
         let token = self.scope_token();
-        let state = crate::parse_state::PLANNED_COLUMNS;
-        let (sources, lengths) = if inputs.is_some() {
-            // Use point lookups before aggregation. A one-input change does
-            // not materialize the archive's other revisions or observations.
-            let format = crate::source::parse_format("i.id", "i.origin");
-            (
-                format!(
-                    "chosen AS MATERIALIZED (SELECT value AS input FROM json_each(?1)),
-                         formats AS MATERIALIZED (
-                             SELECT i.id AS input, {format} AS format
-                             FROM chosen CROSS JOIN inputs.input i ON i.id=chosen.input
-                         )"
-                ),
-                latest_lengths(
-                    "(SELECT r.* FROM chosen CROSS JOIN inputs.revision r ON r.input=chosen.input)",
-                ),
-            )
+        let mut parsers = HashMap::new();
+        for contract in contracts {
+            parsers.entry(contract.origin()).or_insert(match contract {
+                ParserContract::Expected { version, .. } => Some(version.as_str()),
+                _ => None,
+            });
+        }
+
+        // Both walks follow existing input indexes. Keeping revisions in
+        // number order lets one input's chains take their latest lengths
+        // without sorting every chain in the archive. CROSS JOIN keeps the
+        // selected-input walk on revision's (input, number) primary key.
+        let selected = inputs.map(serde_json::to_string).transpose()?;
+        let revisions_where = if selected.is_some() {
+            "WHERE r.input IN (SELECT value FROM json_each(?1))"
         } else {
-            // A cold read resolves format precedence once for the whole
-            // archive, avoiding repeated searches of each observation history.
-            let formats = import_formats("inputs.observation");
-            (
-                format!(
-                    "imported AS MATERIALIZED ({formats}),
-                         formats AS (
-                             SELECT i.id AS input, coalesce(f.format,i.origin) AS format
-                             FROM inputs.input i
-                             LEFT JOIN imported f ON f.input=i.id AND f.choice=1
-                         )"
-                ),
-                latest_lengths("inputs.revision"),
-            )
+            ""
         };
-        let sql = format!(
-            "WITH {sources}
-             SELECT c.input, c.length, f.format, {state}
-             FROM ({lengths}) c JOIN formats f ON f.input=c.input
-             LEFT JOIN input_key ir ON ir.id=c.input
-             LEFT JOIN parse_state p ON p.input_pk=ir.pk AND p.chain=c.chain"
+        let formats_where = if selected.is_some() {
+            "AND o.input IN (SELECT value FROM json_each(?1))"
+        } else {
+            ""
+        };
+        let state = crate::parse_state::PLANNED_COLUMNS;
+        let revisions_sql = format!(
+            "SELECT r.input, r.chain, r.length, i.origin, {state}
+             FROM inputs.revision r
+             CROSS JOIN inputs.input i ON i.id = r.input
+             LEFT JOIN input_key ir ON ir.id = r.input
+             LEFT JOIN parse_state p ON p.input_pk = ir.pk AND p.chain = r.chain
+             {revisions_where}
+             ORDER BY r.input, r.number"
+        );
+        let formats_sql = format!(
+            "SELECT o.input, {}, o.commit_number, o.id
+             FROM inputs.observation o
+             WHERE {} {formats_where}
+             ORDER BY o.input",
+            crate::source::IMPORT_FORMAT,
+            crate::source::STATES_IMPORT_FORMAT,
         );
         let conn = self.conn()?;
-        let mut statement = conn.prepare_cached(&sql)?;
-        let selected = inputs.map(serde_json::to_string).transpose()?;
+        let mut revisions = conn.prepare_cached(&revisions_sql)?;
+        let mut formats = conn.prepare_cached(&formats_sql)?;
         let mut rows = match &selected {
-            Some(ids) => statement.query([ids])?,
-            None => statement.query([])?,
+            Some(ids) => revisions.query([ids])?,
+            None => revisions.query([])?,
         };
+        let mut format_rows = match &selected {
+            Some(ids) => formats.query([ids])?,
+            None => formats.query([])?,
+        };
+        let mut next_format = format_rows.next()?.map(CensusFormat::read).transpose()?;
+        let mut current: Option<CensusInput> = None;
         while let Some(row) = rows.next()? {
             token.check()?;
-            let input = row.get(0)?;
-            let stored: u64 = row.get(1)?;
-            let origin: String = row.get(2)?;
-            let state = crate::parse_state::ParseStateRow::planned(row, 3)?;
-            let parser = contracts
-                .iter()
-                .find(|c| c.origin() == origin)
-                .and_then(|contract| match contract {
-                    ParserContract::Expected { version, .. } => Some(version.as_str()),
-                    _ => None,
+            let input: String = row.get(0)?;
+            if current.as_ref().is_none_or(|current| current.id != input) {
+                if let Some(previous) = current.take() {
+                    previous.count(&parsers, &mut found);
+                }
+                // Only the winning format is held. An input with a long
+                // observation history does not need a sort or a history map.
+                let mut preferred: Option<CensusFormat> = None;
+                while next_format
+                    .as_ref()
+                    .is_some_and(|format| format.input.as_str() <= input.as_str())
+                {
+                    token.check()?;
+                    let format = next_format.take().expect("format was present");
+                    if format.input == input
+                        && preferred.as_ref().is_none_or(|held| format.precedes(held))
+                    {
+                        preferred = Some(format);
+                    }
+                    next_format = format_rows.next()?.map(CensusFormat::read).transpose()?;
+                }
+                let own: String = row.get(3)?;
+                current = Some(CensusInput {
+                    id: input,
+                    origin: preferred.map_or(own, |format| format.origin),
+                    chains: BTreeMap::new(),
                 });
+            }
+            let current = current.as_mut().expect("a revision has an input");
+            let chain = row.get(1)?;
+            let stored = row.get(2)?;
+            match current.chains.entry(chain) {
+                std::collections::btree_map::Entry::Occupied(mut chain) => {
+                    // Revision numbers, not lengths or chain numbers, decide
+                    // which stored length a later rewrite leaves behind.
+                    chain.get_mut().0 = stored;
+                }
+                std::collections::btree_map::Entry::Vacant(chain) => {
+                    chain.insert((stored, crate::parse_state::ParseStateRow::planned(row, 4)?));
+                }
+            }
+        }
+        if let Some(current) = current {
+            current.count(&parsers, &mut found);
+        }
+        token.check()
+    }
+}
+
+/// One input's latest chain lengths and their states in the reader's snapshot.
+struct CensusInput {
+    id: String,
+    origin: String,
+    chains: BTreeMap<i64, (u64, ChainState)>,
+}
+
+impl CensusInput {
+    fn count(
+        self,
+        parsers: &HashMap<&str, Option<&str>>,
+        found: &mut impl FnMut(String, String, ChainCount),
+    ) {
+        let parser = parsers.get(self.origin.as_str()).copied().flatten();
+        for (stored, state) in self.chains.into_values() {
             let name = status(&state, &facts(stored, parser, false)).name();
             let pending = (name == ChainStatusName::Parsing).then(|| match state.version() {
                 None => MissingKind::FilesNotRead,
@@ -515,8 +575,8 @@ impl Reader<'_> {
                 stored
             };
             found(
-                input,
-                origin,
+                self.id.clone(),
+                self.origin.clone(),
                 ChainCount {
                     name,
                     pending,
@@ -524,7 +584,32 @@ impl Reader<'_> {
                 },
             );
         }
-        token.check()
+    }
+}
+
+/// A declared import format, read in input order from observation_imported.
+struct CensusFormat {
+    input: String,
+    origin: String,
+    commit: i64,
+    id: String,
+}
+
+impl CensusFormat {
+    fn read(row: &rusqlite::Row<'_>) -> Result<Self> {
+        Ok(Self {
+            input: row.get(0)?,
+            origin: row.get(1)?,
+            commit: row.get(2)?,
+            id: row.get(3)?,
+        })
+    }
+
+    /// The same precedence as source::IMPORT_FORMAT_ORDER: a parser format
+    /// before the kept export file, then the latest commit and observation.
+    fn precedes(&self, other: &Self) -> bool {
+        (self.origin != "export-file", self.commit, &self.id)
+            > (other.origin != "export-file", other.commit, &other.id)
     }
 }
 
@@ -566,3 +651,6 @@ impl ChainRow {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod census_tests;

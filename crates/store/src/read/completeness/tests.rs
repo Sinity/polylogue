@@ -597,6 +597,96 @@ fn refreshing_changed_inputs_has_bounded_work_at_both_archive_sizes() {
 }
 
 #[test]
+fn a_parse_during_the_first_census_refreshes_only_the_changed_input() {
+    let measure = |inputs: usize| {
+        let stored = WriterArchive::new();
+        let mut first_chain = None;
+        for n in 0..inputs {
+            let chain = stored_bytes(&stored, &format!("cold-{n}"), 0, 2);
+            first_chain.get_or_insert(chain);
+        }
+        let pool = stored.reads().unwrap();
+        let contracts = [expected("synthetic", "v1")];
+        let pinned = pool.reader().unwrap();
+        let mut patch = step("cold-0", "synthetic", "/p/cold-0", Default::default(), 0, 1);
+        patch.change = crate::Change::Reparse {
+            chain: first_chain.unwrap(),
+        };
+        patch.observation = None;
+        let mut part = parsed_to(2);
+        part.parse_version = "v1".into();
+        patch.parse = vec![part];
+
+        let (started, begin) = std::sync::mpsc::channel();
+        let (committed, done) = std::sync::mpsc::channel();
+        let sender = stored.writer.sender();
+        let writer = std::thread::spawn(move || {
+            begin.recv().unwrap();
+            sender.send(patch).unwrap();
+            assert!(sender.flush_rows().unwrap().errors.is_empty());
+            committed.send(()).unwrap();
+        });
+        let cache = Arc::clone(&pool.census);
+        let mut paused = false;
+        let conn = pinned.conn().unwrap();
+        conn.progress_handler(
+            1,
+            Some(move || {
+                // Synchronize at a real SQLite read after the cold census
+                // registers, before its pinned answer can be published.
+                let measuring = !cache.state.locked().measuring.is_empty();
+                if !paused && measuring {
+                    paused = true;
+                    started.send(()).unwrap();
+                    done.recv().unwrap();
+                }
+                false
+            }),
+        )
+        .unwrap();
+        let old = files(&pinned, &contracts);
+        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+        writer.join().unwrap();
+        assert_eq!(
+            old,
+            BTreeMap::from([(("synthetic".into(), FileState::NotRead), inputs as u64)])
+        );
+        assert_eq!(old, walked(&pinned, &contracts));
+
+        let fresh = pool.reader().unwrap();
+        let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&steps);
+        let conn = fresh.conn().unwrap();
+        conn.progress_handler(
+            1,
+            Some(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+        let updated = files(&fresh, &contracts);
+        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+        assert_eq!(
+            updated,
+            BTreeMap::from([
+                (("synthetic".into(), FileState::Read), 1),
+                (("synthetic".into(), FileState::NotRead), inputs as u64 - 1),
+            ])
+        );
+        assert_eq!(updated, walked(&fresh, &contracts));
+        assert_eq!(files(&pinned, &contracts), old);
+        steps.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let smaller = measure(12);
+    let larger = measure(180);
+    eprintln!(
+        "cold census refresh: 12 inputs = {smaller} VM steps; 180 inputs = {larger} VM steps"
+    );
+    assert!(larger <= 2 * smaller, "{smaller} steps and {larger} steps");
+}
+
+#[test]
 fn an_empty_chain_is_done_without_a_parse_state() {
     // An empty file seen once: a first revision of no bytes.
     let fixture = WriterArchive::new();
