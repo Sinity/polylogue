@@ -30,12 +30,12 @@ fn pending_counts_the_sessions_stored_before_their_summary_and_none_after() {
     );
 
     std::thread::scope(|scope| {
-        // The summary worker runs after every commit; it is held at its
-        // first wave after the import's first commit, and while it is held
-        // no summary is applied (nor answered to the import, which waits).
-        let pause = engine.writer().pause_derive_for_test();
+        // Either the background pass or the import receipt's explicit
+        // request can compute the first summary wave. Hold both paths so
+        // the query observes committed rows before any summary is applied.
+        let background = engine.writer().pause_derive_for_test();
+        let requested = engine.writer().pause_requested_summary_for_test();
         let import = scope.spawn(|| morrow.import_exports(&mut engine));
-        pause.wait().expect("the summary worker reached a wave");
         // #8's 4 messages and all 8 of #7's, once both exports are in:
         // which of them are on the active path is itself a summary, and a
         // message whose path is not known yet counts (docs/query.md,
@@ -54,7 +54,8 @@ fn pending_counts_the_sessions_stored_before_their_summary_and_none_after() {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        pause.release();
+        background.release();
+        requested.release();
         let report = import.join().unwrap().expect("the main set imports");
         assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
     });
