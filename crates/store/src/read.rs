@@ -36,6 +36,7 @@ pub use cursor_index_instance::{authenticate as authenticate_cursor, open_cursor
 mod chain_state;
 mod hook_fields;
 mod import_counts;
+mod input_totals;
 pub use import_counts::{ImportCounts, ImportRecordOutcomes};
 mod parents;
 mod revisions;
@@ -336,6 +337,7 @@ pub struct ReadPool {
     /// Capture counts change only when a chain is parsed: held with the
     /// parsing position they were read at.
     capture_counts: snapshot_cache::SnapshotCache<(i64, Arc<CaptureCounts>)>,
+    input_totals: snapshot_cache::SnapshotCache<input_totals::CachedTotals>,
     session_counts: snapshot_cache::SnapshotCache<session_counts::Count>,
     activity_counts: snapshot_cache::SnapshotCache<status_totals::CachedTotals>,
     /// Wakes waiting checkouts when the access scope changes.
@@ -618,6 +620,7 @@ impl ReadPool {
             counts: Mutex::default(),
             census: completeness::CensusCache::for_archive(&archive.root),
             capture_counts: Default::default(),
+            input_totals: Default::default(),
             session_counts: Default::default(),
             activity_counts: Default::default(),
             _scope_wake: scope_wake,
@@ -1694,6 +1697,7 @@ impl Reader<'_> {
         let (messages, tool_calls, transcripts) = self.visible_activity_counts()?;
         let (sessions, sessions_physical) = self.session_counts(transcripts)?;
         let capture = self.capture_counts_at_position()?;
+        let inputs = self.input_totals()?;
         let (search_pending, search_pending_is_minimum) = search_pending(c, SEARCH_PENDING_BOUND)?;
         Ok(Status {
             // Sessions (as the `sessions` unit lists them) and documents are
@@ -1705,9 +1709,9 @@ impl Reader<'_> {
             messages,
             documents: count("SELECT count(*) FROM main.document")?,
             tool_calls,
-            inputs: count("SELECT count(*) FROM inputs.input")?,
-            revisions: count("SELECT count(*) FROM inputs.revision")?,
-            stored_bytes: count("SELECT coalesce(sum(length), 0) FROM inputs.blob")?,
+            inputs: inputs.inputs,
+            revisions: inputs.revisions,
+            stored_bytes: inputs.stored_bytes,
             parse_states,
             unused: capture.top.clone(),
             unused_fields: capture.fields,

@@ -249,18 +249,30 @@ pub(crate) fn mark(
     Ok(())
 }
 
-/// How long a session whose chain is still being parsed waits for its
-/// summaries: a long input caught up in many parse batches is folded at
-/// most this often, not after every batch, and once when its parse reaches
-/// the end of what is stored (layout/WRITE-PATH.md 2.4).
+/// How long background changes to a session settle before it is summarized.
+/// Each background write starts this quiet interval again, including a
+/// complete one-event file. A live chain still being parsed waits at most
+/// this long; a live completion or a reader's request does not wait.
 pub(crate) const SETTLE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Records which marked sessions still have a chain mid-parse: those the
-/// transaction's complete chains state (`settled`) wait no more, then those
-/// its incomplete chains state (`waiting`) wait from now if they did not
-/// already. Session IDs are as the chains state them.
-pub(crate) fn settle(conn: &Connection, settled: &[String], waiting: &[String]) -> Result<()> {
+/// Records when marked sessions are ready to summarize. Background changes
+/// wait for a quiet interval across input boundaries. Live completions wait
+/// no more; an incomplete live chain keeps its first waiting time so an
+/// ongoing live stream still gets summaries. Session IDs are as stated.
+pub(crate) fn settle(
+    conn: &Connection,
+    settled: &[String],
+    waiting: &[String],
+    background: &[String],
+) -> Result<()> {
     let now = polylogue_model::Timestamp::from(jiff::Timestamp::now()).unix_ms();
+    for id in background {
+        conn.prepare_cached(
+            "UPDATE summary_pending SET waiting_since = ?2
+             WHERE session_pk IN (SELECT session_pk FROM session_name WHERE stated_id = ?1)",
+        )?
+        .execute(params![id, now])?;
+    }
     for (ids, value) in [(settled, None), (waiting, Some(now))] {
         for id in ids {
             conn.prepare_cached(
@@ -274,7 +286,7 @@ pub(crate) fn settle(conn: &Connection, settled: &[String], waiting: &[String]) 
     Ok(())
 }
 
-/// Whether a session waits for a chain still being parsed.
+/// Whether a session waits for background changes or an unfinished live chain.
 pub(crate) fn any_waiting(conn: &Connection) -> Result<bool> {
     conn.exists(
         "SELECT EXISTS(SELECT 1 FROM summary_pending WHERE waiting_since IS NOT NULL)",
@@ -458,9 +470,10 @@ impl<'a> Pass<'a> {
     /// once each, so one whose rows change while it is computed stays pending
     /// for the next pass instead of being retried here.
     /// Sessions readers wait for (`asked`) are computed before the next
-    /// session of a round. A session waiting for a chain still being parsed
-    /// ([`settle`]) is left for [`SETTLE_AFTER`] unless `waiting` says to
-    /// take it too (a caller that waits for every summary).
+    /// session of a round. Sessions whose background changes are still
+    /// settling, or whose live chain is unfinished ([`settle`]), wait for
+    /// [`SETTLE_AFTER`] unless `waiting` says to take them too (a caller
+    /// that waits for every summary).
     pub(crate) fn run(
         &self,
         read: &Connection,

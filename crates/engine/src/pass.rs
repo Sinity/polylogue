@@ -1523,11 +1523,15 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let mut replacements = Vec::new();
         let mut parse = Vec::new();
-        let watched: HashMap<String, PathBuf> = self
-            .inputs
-            .iter()
-            .map(|(path, st)| (st.input_id.clone(), path.clone()))
-            .collect();
+        let watched: HashMap<String, PathBuf> =
+            if self.config.reads_sources && pending.iter().any(|chain| !chain.imported) {
+                self.inputs
+                    .iter()
+                    .map(|(path, st)| (st.input_id.clone(), path.clone()))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
         for c in pending {
             if self.poll_request() {
                 break;

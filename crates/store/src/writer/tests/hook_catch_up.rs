@@ -1,0 +1,407 @@
+//! Historical hook files share a session's summary work while their rows
+//! continue to arrive. Live changes and an explicit read still get current
+//! summaries (docs/measures.md, convergence).
+use super::*;
+use crate::staging::PreparedBatch;
+use polylogue_model::read::{EntryKey, IndexEntry};
+
+fn opening(w: &TestArchive, messages: u64) {
+    let rows = (0..messages)
+        .map(|n| {
+            let id = format!("m{n}");
+            let mut message = text_message(
+                &id,
+                "s",
+                Role::Assistant,
+                &format!("earlier work {n}"),
+                None,
+            );
+            message.at = Timestamp::from_unix_ms(1_000 + n as i64 * 10);
+            row(n * 100 / messages, message)
+        })
+        .collect();
+    w.store_reading(
+        batch("messages", Route::Live, 0, rows, &["s"]),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+}
+
+fn hooks(input: &str, ids: impl IntoIterator<Item = u64>) -> Batch {
+    let mut input = batch(input, Route::Copy, 0, Vec::new(), &[]);
+    input.input.format = "hook-spool".into();
+    for (position, id) in ids.into_iter().enumerate() {
+        input.parse[0].output.events.push(Event {
+            session: Some(sid("s")),
+            kind: "hook_run".into(),
+            at: Timestamp::from_unix_ms(1_005 + id as i64 * 10),
+            at_quality: polylogue_model::TimeQuality::Captured,
+            at_precision: None,
+            at_until: None,
+            after: None,
+            range: Some((position as u64, position as u64 + 1)),
+            data: serde_json::json!({"hook": "synthetic"}),
+        });
+        input.parse[0]
+            .output
+            .event_ids
+            .insert(position, format!("hook-{id}"));
+    }
+    input.parse[0].counts.records = input.parse[0].output.events.len() as u64;
+    input
+}
+
+fn background(w: &TestArchive, input: Batch) {
+    let stored = w.commit_source(input, &SOURCE_RECORD).unwrap();
+    w.writer.send(stored).unwrap();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+}
+
+fn write_summary(sender: &WriterSender, write: crate::summary::Write) -> Result<Vec<bool>> {
+    sender
+        .0
+        .ask(|reply| IndexWriterMessage::DeriveWrite(Box::new(write), false, reply))
+}
+
+fn summaries(w: &TestArchive, waiting: bool) -> u64 {
+    let read = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let sender = w.writer.sender();
+    let done = crate::summary::Pass::active()
+        .unwrap()
+        .run(
+            &read,
+            &mut |write| write_summary(&sender, write),
+            &|| false,
+            &Vec::new,
+            waiting,
+        )
+        .unwrap();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    done
+}
+
+fn waiting_since(w: &TestArchive) -> Option<i64> {
+    let read = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    read.query_row(
+        "SELECT waiting_since FROM summary_pending
+         WHERE session_pk = (SELECT pk FROM session WHERE id = 'claude-code:s')",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+/// Put the scheduling clock at an exact boundary without sleeping. Only the
+/// paused worker's pending mark changes; the next input still goes through
+/// the real capture and index writers.
+fn set_waiting_since(w: &TestArchive, at: i64) {
+    let index = Connection::open(w.archive.index_db()).unwrap();
+    assert_eq!(
+        index
+            .execute(
+                "UPDATE summary_pending SET waiting_since = ?1
+                 WHERE session_pk = (SELECT pk FROM session WHERE id = 'claude-code:s')",
+                [at],
+            )
+            .unwrap(),
+        1
+    );
+}
+
+fn entries(w: &TestArchive) -> Vec<IndexEntry> {
+    let pool = ReadPool::open(&w.archive).unwrap();
+    pool.reader()
+        .unwrap()
+        .item_index(&sid("s"))
+        .unwrap()
+        .expect("the summarized session")
+        .entries
+}
+
+fn assert_counts(w: &TestArchive, messages: i64, events: i64) {
+    let read = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let counts: (i64, i64, i64) = read
+        .query_row(
+            "SELECT message_count,
+                    (SELECT count(*) FROM message WHERE session_pk = session.pk),
+                    (SELECT count(*) FROM event WHERE session_pk = session.pk)
+             FROM session WHERE id = 'claude-code:s'",
+            [],
+            |row| <(i64, i64, i64)>::try_from(row),
+        )
+        .unwrap();
+    assert_eq!(counts, (messages, messages, events));
+}
+
+#[test]
+fn historical_hook_files_share_a_summary_after_their_last_change() {
+    const MESSAGES: u64 = 1_024;
+    const HOOKS: u64 = 32;
+    let many = test_archive();
+    let sender = many.writer.sender();
+    let pause = sender.pause_derive_for_test();
+    opening(&many, MESSAGES);
+    pause.wait().unwrap();
+    assert_eq!(summaries(&many, true), 1);
+
+    for n in (0..HOOKS).rev() {
+        if n + 1 < HOOKS {
+            set_waiting_since(&many, -1);
+        }
+        background(&many, hooks(&format!("file-{n}"), [n]));
+        assert!(
+            waiting_since(&many).is_some_and(|at| at >= 0),
+            "a complete event-only file waits from its latest background write"
+        );
+        // The background worker leaves the session pending while that
+        // write is still inside the settling window. A future boundary
+        // makes this independent of how long the test machine takes.
+        set_waiting_since(&many, i64::MAX);
+        assert_eq!(summaries(&many, false), 0);
+    }
+    // A caller waiting for the result does not wait for the quiet window.
+    assert_eq!(summaries(&many, true), 1);
+    assert_counts(&many, MESSAGES as i64, HOOKS as i64);
+    let found = entries(&many);
+    let units: Vec<String> = found
+        .iter()
+        .filter_map(|entry| match &entry.key {
+            EntryKey::Message {
+                message,
+                block: None,
+            } => Some(message.native().to_string()),
+            EntryKey::Message { .. } => None,
+            EntryKey::Event { event } => Some(event.clone()),
+        })
+        .collect();
+    let mut expected = Vec::new();
+    for n in 0..MESSAGES {
+        expected.push(format!("m{n}"));
+        if n < HOOKS {
+            expected.push(format!("hook-{n}"));
+        }
+    }
+    assert_eq!(units, expected);
+    pause.release();
+
+    // The same hook records in one file must produce the same transcript
+    // as independently completed files, including counters and placement.
+    let together = test_archive();
+    let pause = together.writer.pause_derive_for_test();
+    opening(&together, MESSAGES);
+    pause.wait().unwrap();
+    assert_eq!(summaries(&together, true), 1);
+    background(&together, hooks("all-hooks", 0..HOOKS));
+    assert_eq!(summaries(&together, true), 1);
+    assert_counts(&together, MESSAGES as i64, HOOKS as i64);
+    assert_eq!(entries(&together), found);
+    pause.release();
+}
+
+#[test]
+fn requested_summaries_and_live_hooks_do_not_wait_for_background_hooks() {
+    let w = test_archive();
+    let sender = w.writer.sender();
+    let pause = sender.pause_derive_for_test();
+    opening(&w, 4);
+    pause.wait().unwrap();
+    assert_eq!(summaries(&w, true), 1);
+
+    background(&w, hooks("old-hook", [0]));
+    assert!(waiting_since(&w).is_some());
+    set_waiting_since(&w, i64::MAX);
+    assert_eq!(summaries(&w, false), 0);
+
+    let read = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let (reply, received) = sync_channel(1);
+    crate::summary::Pass::active()
+        .unwrap()
+        .answer(
+            &read,
+            &mut |write| write_summary(&sender, write),
+            &|| false,
+            vec![crate::summary::ask::SummaryRequest {
+                session: sid("s"),
+                reply,
+            }],
+        )
+        .unwrap();
+    assert!(received.try_recv().unwrap().unwrap());
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    assert_counts(&w, 4, 1);
+    assert_eq!(sender.summaries_pending().unwrap(), 0);
+
+    background(&w, hooks("another-old-hook", [1]));
+    set_waiting_since(&w, i64::MAX);
+    let mut live = hooks("live-hook", [2]);
+    live.input.route = Route::Recorded;
+    w.store_reading(live, Some(&SOURCE_RECORD)).unwrap();
+    assert_eq!(
+        waiting_since(&w),
+        None,
+        "a live completion makes the whole session eligible immediately"
+    );
+    assert_eq!(summaries(&w, false), 1);
+    assert_counts(&w, 4, 3);
+    assert_eq!(
+        entries(&w)
+            .iter()
+            .filter(|entry| matches!(entry.key, EntryKey::Event { .. }))
+            .count(),
+        3
+    );
+    pause.release();
+}
+
+#[test]
+fn an_event_only_live_chain_keeps_its_first_wait_until_its_last_part() {
+    let w = test_archive();
+    let pause = w.writer.pause_derive_for_test();
+    opening(&w, 4);
+    pause.wait().unwrap();
+    assert_eq!(summaries(&w, true), 1);
+
+    let mut first = hooks("growing-hook", [0]);
+    first.input.route = Route::Recorded;
+    first.parse[0].parsed_upto = 50;
+    first.parse[0].at_end = false;
+    let first = w.commit_source(first, &SOURCE_RECORD).unwrap();
+    for result in w
+        .writer
+        .store_group(vec![PreparedBatch {
+            batch: first,
+            files: Vec::new(),
+        }])
+        .unwrap()
+    {
+        result.unwrap();
+    }
+    assert!(waiting_since(&w).is_some());
+    set_waiting_since(&w, -1);
+
+    for (from, through, at_end, event) in [(50, 75, false, 1), (75, 100, true, 2)] {
+        let mut next = hooks("growing-hook", [event]);
+        next.input.route = Route::Recorded;
+        next.change = Change::Reparse { chain: 1 };
+        next.observation = None;
+        next.parse[0].start = from;
+        next.parse[0].parsed_upto = through;
+        next.parse[0].at_end = at_end;
+        next.parse[0].reset = false;
+        next.parse[0].output.events[0].range = Some((from, from + 1));
+        for result in w
+            .writer
+            .store_group(vec![PreparedBatch {
+                batch: next,
+                files: Vec::new(),
+            }])
+            .unwrap()
+        {
+            result.unwrap();
+        }
+        assert_eq!(
+            waiting_since(&w),
+            if at_end { None } else { Some(-1) },
+            "an unfinished live chain keeps its first wait, and completion clears it"
+        );
+    }
+    assert_eq!(summaries(&w, false), 1);
+    assert_counts(&w, 4, 3);
+    pause.release();
+}
+
+#[test]
+fn combined_live_and_background_groups_keep_each_sessions_summary_timing() {
+    use crate::fault::{self, Action};
+    use std::time::Duration;
+
+    let w = test_archive();
+    let sender = w.writer.sender();
+    let pause = sender.pause_derive_for_test();
+    opening(&w, 4);
+    pause.wait().unwrap();
+    assert_eq!(summaries(&w, true), 1);
+    w.store_reading(
+        batch(
+            "other-messages",
+            Route::Live,
+            0,
+            vec![row(
+                0,
+                text_message("other-message", "other", Role::User, "live work", None),
+            )],
+            &["other"],
+        ),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    assert_eq!(summaries(&w, true), 1);
+    w.writer.finish_search().unwrap();
+
+    let blocker = w
+        .commit_source(hooks("first-background", [0]), &SOURCE_RECORD)
+        .unwrap();
+    let mut background = w
+        .commit_source(hooks("more-background", [1]), &SOURCE_RECORD)
+        .unwrap();
+    let mut live = hooks("mixed-live", [2]);
+    live.input.route = Route::Recorded;
+    live.parse[0].output.events[0].session = Some(sid("other"));
+    let mut live = w.commit_source(live, &SOURCE_RECORD).unwrap();
+    prepare_batches(&w.archive, &mut [&mut background, &mut live]).unwrap();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            fault::release();
+        }
+    }
+    // Put both groups next to each other before the writer can take
+    // either. Their rows are combined, but their summary timing differs.
+    fault::arm("write.index_commit", "", Action::Hold, 0, 1);
+    let release = Release;
+    sender.send(blocker).unwrap();
+    assert!(fault::wait_held_within(Duration::from_secs(30)));
+    for (batch, held) in [(background, true), (live, false)] {
+        sender
+            .0
+            .send(IndexWriterMessage::Batch(capture::ParsedGroup {
+                batches: vec![batch],
+                atomic: false,
+                replay: true,
+                held,
+                sender_waits: false,
+                reply: capture::Reply::Nobody,
+                from_capture: None,
+            }))
+            .unwrap();
+    }
+    drop(release);
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    fault::clear();
+
+    let read = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let states: Vec<(String, Option<i64>, i64)> = read
+        .prepare(
+            "SELECT s.native_id, p.waiting_since, s.commit_number
+             FROM summary_pending p JOIN session s ON s.pk = p.session_pk
+             ORDER BY s.native_id",
+        )
+        .unwrap()
+        .query_map([], |row| <(String, Option<i64>, i64)>::try_from(row))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(states.len(), 2);
+    assert_eq!(states[0].0, "other");
+    assert_eq!(states[0].1, None);
+    assert_eq!(states[1].0, "s");
+    assert!(states[1].1.is_some());
+    assert_eq!(
+        states[0].2, states[1].2,
+        "the two groups were written in the same combined transaction"
+    );
+    assert_eq!(summaries(&w, true), 2);
+    pause.release();
+}
