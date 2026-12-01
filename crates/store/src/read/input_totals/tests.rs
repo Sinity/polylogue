@@ -294,13 +294,21 @@ fn stored_input_total_deltas_touch_only_new_rows() {
         continuation.parse.clear();
         continuation.continues = true;
         continuation.observation = None;
+        // The prepared-batch path accepts a continuation with no new
+        // observation; store_bytes requires an observed private file.
+        let (blob, file) = archive.archive.prepare_blob(&body[..]).unwrap();
+        continuation.new_blob = Some(blob);
         let continued = archive
             .writer
-            .store_bytes(
-                archive.archive.prepare_bytes(&body[..]).unwrap(),
-                continuation,
-            )
-            .unwrap();
+            .store_group(vec![PreparedBatch {
+                batch: continuation,
+                files: file.into_iter().collect(),
+            }])
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap()
+            .stored;
         let appended = b"a later revision\n";
         store(&archive, &first.input, continued.length, appended);
         store(&archive, "deduplicated", 0, b"hook 00000001\n");
