@@ -38,7 +38,7 @@ pub(crate) struct ChangedNames {
     /// Messages inserted as their parts' plans composed them
     /// ([`super::session_rows::FreshPart`]); they are not among `messages`.
     pub planned: u64,
-    /// A stored unused-field or record-outcome row was inserted, changed or removed.
+    /// A stored row read by capture diagnostics was inserted, changed or removed.
     pub capture_counts_changed: bool,
     pub planning: Planning,
 }
@@ -286,13 +286,22 @@ pub(crate) fn delete(
         changes.link_child(tx, &child)?;
     }
     crate::writer::fragment::retract(tx, input_pk, chain)?;
-    for table in READING_TABLES {
-        let removed = tx
-            .prepare_cached(&format!(
-                "DELETE FROM {table} WHERE input_pk=?1 AND chain=?2"
+    if !touched.capture_counts_changed {
+        // Skipped counts and other kinds outside capture diagnostics are
+        // still deleted below, but do not change the report's evidence.
+        touched.capture_counts_changed = tx
+            .prepare_cached(concat!(
+                "SELECT EXISTS(SELECT 1 FROM parse_unused WHERE input_pk=?1 AND chain=?2 AND ",
+                crate::read::capture_count_item!(),
+                ")"
             ))?
-            .execute(key)?;
-        touched.capture_counts_changed |= *table == "parse_unused" && removed > 0;
+            .query_row(key, |row| row.get(0))?;
+    }
+    for table in READING_TABLES {
+        tx.prepare_cached(&format!(
+            "DELETE FROM {table} WHERE input_pk=?1 AND chain=?2"
+        ))?
+        .execute(key)?;
     }
     Ok(())
 }

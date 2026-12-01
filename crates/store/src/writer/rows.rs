@@ -154,21 +154,27 @@ pub(crate) fn write_append(
     for (prefix, map, counted_only) in groups {
         for (what, count) in map {
             let changed = tx
-                .prepare_cached(
+                .prepare_cached(concat!(
                     "INSERT INTO parse_unused(input_pk, chain, origin, item, count, counted_only)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(input_pk, chain, item) DO UPDATE SET count = count + excluded.count
-                 WHERE excluded.count <> 0",
-                )?
-                .execute(params![
-                    input_pk,
-                    chain,
-                    b.input.format,
-                    format!("{prefix}{what}"),
-                    *count as i64,
-                    counted_only,
-                ])?;
-            touched.capture_counts_changed |= changed > 0;
+                 WHERE excluded.count <> 0 RETURNING ",
+                    crate::read::capture_count_item!()
+                ))?
+                .query_row(
+                    params![
+                        input_pk,
+                        chain,
+                        b.input.format,
+                        format!("{prefix}{what}"),
+                        *count as i64,
+                        counted_only,
+                    ],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()?
+                .unwrap_or(false);
+            touched.capture_counts_changed |= changed;
         }
     }
     Ok(next)
