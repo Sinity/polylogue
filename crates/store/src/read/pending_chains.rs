@@ -209,6 +209,55 @@ fn import_formats(observations: &str) -> String {
     )
 }
 
+/// Read the rest of the cursor's activity time, then seek to each earlier
+/// time. At one time the activity index can walk input IDs backwards,
+/// including within the final group of inputs with no recorded time.
+fn ordered_inputs(
+    conn: &Connection,
+    after: Option<&OrderKey>,
+    inputs: usize,
+) -> Result<Vec<(String, Option<i64>)>> {
+    let mut page = Vec::new();
+    if inputs == 0 {
+        return Ok(page);
+    }
+    let mut observed_at = match after {
+        Some(key) => key.observed_at,
+        None => conn.value(
+            "SELECT observed_at FROM catch_up_order WHERE observed_at IS NOT NULL
+             ORDER BY observed_at DESC LIMIT 1",
+            [],
+        )?,
+    };
+    let mut after_input = after.map(|key| key.input.as_str());
+    while page.len() < inputs {
+        let remaining = (inputs - page.len()) as u64;
+        let ids: Vec<String> = if let Some(input) = after_input.take() {
+            conn.values(
+                "SELECT input FROM catch_up_order WHERE observed_at IS ?1 AND input < ?2
+                 ORDER BY input DESC LIMIT ?3",
+                params![observed_at, input, remaining],
+            )?
+        } else {
+            conn.values(
+                "SELECT input FROM catch_up_order WHERE observed_at IS ?1
+                 ORDER BY input DESC LIMIT ?2",
+                params![observed_at, remaining],
+            )?
+        };
+        page.extend(ids.into_iter().map(|input| (input, observed_at)));
+        if page.len() == inputs || observed_at.is_none() {
+            break;
+        }
+        observed_at = conn.value(
+            "SELECT observed_at FROM catch_up_order WHERE observed_at < ?1
+             ORDER BY observed_at DESC LIMIT 1",
+            [observed_at],
+        )?;
+    }
+    Ok(page)
+}
+
 impl Reader<'_> {
     /// The next `inputs` inputs in catch-up order after `after` (newest
     /// activity first, then input, both descending), with every chain of
@@ -225,33 +274,7 @@ impl Reader<'_> {
         inputs: usize,
     ) -> Result<Page> {
         let token = self.scope_token();
-        // A NULL activity sorts after every known one; the keyset is
-        // spelled out so the order's index can seek to it.
-        let position = match after {
-            None => "1",
-            Some(OrderKey {
-                observed_at: Some(_),
-                ..
-            }) => "(observed_at < ?1 OR (observed_at = ?1 AND input < ?2) OR observed_at IS NULL)",
-            Some(OrderKey {
-                observed_at: None, ..
-            }) => "observed_at IS NULL AND input < ?2",
-        };
-        let page: Vec<(String, Option<i64>)> = self
-            .conn()?
-            .prepare_cached(&format!(
-                "SELECT input, observed_at FROM catch_up_order WHERE {position}
-                 ORDER BY observed_at DESC, input DESC LIMIT ?3"
-            ))?
-            .query_map(
-                params![
-                    after.and_then(|key| key.observed_at),
-                    after.map(|key| key.input.as_str()),
-                    inputs as u64
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?
-            .collect::<rusqlite::Result<_>>()?;
+        let page = ordered_inputs(self.conn()?, after, inputs)?;
         let next = (page.len() == inputs)
             .then(|| page.last().cloned())
             .flatten()

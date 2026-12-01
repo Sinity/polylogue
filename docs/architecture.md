@@ -436,10 +436,12 @@ and no private index file.
 
 - **Newest first.** Catch-up walks the archive's inputs in order of their
   activity time, newest first: a file's modification time, an export's newest
-  message time once its scan has found it. An input's older chains follow
-  right after its current one. At any moment, the sessions active after some
-  time are complete and older ones appear as they are parsed; `status` says
-  how far back the index reaches.
+  message time once its scan has found it. Each page resumes at the last
+  input and seeks to earlier times. Inputs with the same time are read in
+  descending ID order, and inputs with no recorded time come last. An input's
+  older chains follow right after its current one. At any moment, the sessions
+  active after some time are complete and older ones appear as they are parsed.
+  `status` says how far back the index reaches.
 - **Live files go first.** A file being written now is stored and parsed
   ahead of every chain catch-up has queued; catch-up never holds the last
   worker, so a live change waits at most for one task.
