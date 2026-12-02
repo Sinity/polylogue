@@ -113,6 +113,19 @@ impl DatabaseReader {
     pub fn stop_when(&mut self, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
         self.stop = Some(stop);
     }
+    /// Whether `db` (or its write-ahead log) has not been captured at its
+    /// current file facts: true for an unread, changed, settling, or
+    /// forgotten database, and false once captured at the current facts.
+    pub fn needs_check(&self, db: &Path) -> bool {
+        let facts = DbFacts::of(db);
+        if facts.db.is_none() {
+            return false;
+        }
+        self.dbs
+            .get(db)
+            .and_then(|st| st.read)
+            .is_none_or(|read| !read.unchanged_as(&facts))
+    }
     /// File facts decide whether any source or archive read is needed.
     pub fn observe(&mut self, db: &Path) -> Option<DatabaseRead> {
         let facts = DbFacts::of(db);

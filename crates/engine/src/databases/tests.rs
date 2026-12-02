@@ -399,3 +399,107 @@ fn a_database_pass_yields_when_its_waiting_parser_has_no_local_work() {
         before
     );
 }
+
+#[test]
+fn wal_only_change_settles_and_is_captured_without_stamp_suppression() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let db = home.home.join(".codex/state_5.sqlite");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE kept(id INTEGER PRIMARY KEY, body TEXT);
+         INSERT INTO kept VALUES (1, 'first');",
+    )
+    .unwrap();
+
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 64 << 10);
+    let first = engine.run_pass().unwrap();
+    assert!(first.errors.is_empty(), "{first:?}");
+    assert!(first.bytes_stored > 0);
+    // Once captured at current facts, DatabaseReader reports no check needed.
+    assert!(!engine.captures.needs_check(&db));
+
+    // Commit a WAL-only write (no checkpoint, so main file is unchanged).
+    conn.execute("INSERT INTO kept VALUES (2, 'second')", [])
+        .unwrap();
+    assert!(engine.captures.needs_check(&db));
+
+    // First observation records the new WAL facts as settling (defers read).
+    let settling = engine.run_pass().unwrap();
+    assert!(settling.errors.is_empty(), "{settling:?}");
+    assert_eq!(settling.bytes_stored, 0);
+    // DatabaseReader still knows the DB has not been captured at these facts.
+    assert!(engine.captures.needs_check(&db));
+
+    // Second observation sees the same quiet WAL facts and captures the row.
+    let captured = engine.run_pass().unwrap();
+    assert!(captured.errors.is_empty(), "{captured:?}");
+    assert!(captured.bytes_stored > 0);
+    assert!(!engine.captures.needs_check(&db));
+}
+
+#[test]
+fn newly_discovered_database_checks_only_itself_beside_unchanged_neighbor() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let db1 = home.home.join(".codex/state_5.sqlite");
+    std::fs::create_dir_all(db1.parent().unwrap()).unwrap();
+    rusqlite::Connection::open(&db1)
+        .unwrap()
+        .execute_batch("CREATE TABLE kept(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO kept VALUES (1, 'a');")
+        .unwrap();
+
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 64 << 10);
+    let first = engine.run_pass().unwrap();
+    assert!(first.errors.is_empty(), "{first:?}");
+    assert!(!engine.captures.needs_check(&db1));
+
+    // Add a second database beside the unchanged one.
+    let db2 = home.home.join(".codex/state_6.sqlite");
+    rusqlite::Connection::open(&db2)
+        .unwrap()
+        .execute_batch("CREATE TABLE kept(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO kept VALUES (1, 'b');")
+        .unwrap();
+    assert!(!engine.captures.needs_check(&db1));
+    assert!(engine.captures.needs_check(&db2));
+
+    let second = engine.run_pass().unwrap();
+    assert!(second.errors.is_empty(), "{second:?}");
+    // Only the new database was seen/read by the worker.
+    assert_eq!(second.inputs_seen, 1);
+    assert!(!engine.captures.needs_check(&db1));
+    assert!(!engine.captures.needs_check(&db2));
+}
+
+#[test]
+fn forgotten_failed_database_is_checked_again_without_another_edit() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let db = home.home.join(".codex/state_5.sqlite");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE kept(id INTEGER PRIMARY KEY, body TEXT);
+         INSERT INTO kept VALUES (1, 'a');",
+    )
+    .unwrap();
+
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 64 << 10);
+    let first = engine.run_pass().unwrap();
+    assert!(first.errors.is_empty(), "{first:?}");
+    assert!(!engine.captures.needs_check(&db));
+
+    // Edit the database, then simulate a failed write that called
+    // DatabaseReader::forget(&db) before any new observation committed.
+    conn.execute("INSERT INTO kept VALUES (2, 'b')", [])
+        .unwrap();
+    engine.captures.reader.as_mut().unwrap().0.forget(&db);
+    assert!(engine.captures.needs_check(&db));
+
+    // Without any further source edit, the next pass recalls the earlier
+    // committed facts, sees the newer file facts, and captures row 2.
+    let retry = engine.run_pass().unwrap();
+    assert!(retry.errors.is_empty(), "{retry:?}");
+    assert_eq!(retry.inputs_seen, 1);
+    assert!(retry.bytes_stored > 0);
+    assert!(!engine.captures.needs_check(&db));
+}

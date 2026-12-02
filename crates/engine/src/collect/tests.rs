@@ -727,3 +727,40 @@ fn codex_s_sqlite_home_is_classified_with_codex_s_ignored_list() {
         ]
     );
 }
+
+#[test]
+fn reconciliation_reuses_classification_for_unchanged_known_files() {
+    let home = tempfile::tempdir().unwrap();
+    let project = home.path().join(".claude/projects/-w");
+    std::fs::create_dir_all(&project).unwrap();
+    let tracked = project.join("tracked.jsonl");
+    // Unrecognized bytes: origin.claims() would decline this file if called.
+    std::fs::write(&tracked, b"not json\n").unwrap();
+    let facts = polylogue_store::FileFacts::of(&std::fs::metadata(&tracked).unwrap());
+    let cc = polylogue_sources::origin::by_name("claude-code").unwrap();
+    let mut state = crate::plan::InputState::new("known-id".into(), cc);
+    state.facts = Some(facts);
+    let mut known = std::collections::BTreeMap::new();
+    known.insert(tracked.clone(), state);
+
+    // Unchanged known file reuses classification without reading its header.
+    let first = scan_with_known(&config(home.path()), &known);
+    assert!(first.found.iter().any(|f| f.path == tracked));
+
+    // A newly added valid file beside it is still discovered normally.
+    let added = project.join("added.jsonl");
+    std::fs::write(
+        &added,
+        b"{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"s1\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+    )
+    .unwrap();
+    let second = scan_with_known(&config(home.path()), &known);
+    assert!(second.found.iter().any(|f| f.path == tracked));
+    assert!(second.found.iter().any(|f| f.path == added));
+
+    // Modifying the tracked file invalidates its facts and re-runs origin.claims().
+    std::fs::write(&tracked, b"still not json and longer\n").unwrap();
+    let third = scan_with_known(&config(home.path()), &known);
+    assert!(!third.found.iter().any(|f| f.path == tracked));
+    assert!(third.found.iter().any(|f| f.path == added));
+}

@@ -345,6 +345,13 @@ fn tool_roots(
 }
 
 pub fn scan_with_file_counts(config: &Config) -> Scan {
+    scan_with_known(config, &std::collections::BTreeMap::new())
+}
+
+pub(crate) fn scan_with_known(
+    config: &Config,
+    known: &std::collections::BTreeMap<PathBuf, crate::plan::InputState>,
+) -> Scan {
     use std::collections::{BTreeMap, BTreeSet};
     let mut areas = BTreeMap::new();
     for tool in polylogue_sources::locations::TOOLS {
@@ -450,8 +457,18 @@ pub fn scan_with_file_counts(config: &Config) -> Scan {
                 (Class::Ignored, pattern.to_owned(), Some(reason.to_owned()))
             } else if let Some((origin, pattern)) = matched {
                 // One decision per file: what capture tracks is what the
-                // walk counts as collected.
-                match origin.claims(&path) {
+                // walk counts as collected. Reuse the classification when the
+                // file's identity and facts are unchanged since it was tracked.
+                let unchanged_known = known.get(&path).is_some_and(|st| {
+                    st.origin.name == origin.name
+                        && st.facts == Some(polylogue_store::FileFacts::of(&meta))
+                });
+                let claim = if unchanged_known {
+                    Ok(true)
+                } else {
+                    origin.claims(&path)
+                };
+                match claim {
                     Ok(true) => {
                         scan.found.push(FoundFile {
                             path: path.clone(),
