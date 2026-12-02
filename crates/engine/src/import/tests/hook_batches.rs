@@ -119,16 +119,16 @@ fn individually_named_hook_files_share_a_commit_and_keep_path_receipts() {
     let mut paths = Vec::new();
     let mut hashes = Vec::new();
     for ordinal in 0..128 {
-        let path = home.dir.path().join(format!("{ordinal:032x}.json"));
+        let path = home.dir.path().join(format!("{ordinal:032x}.ndjson"));
         let bytes = format!(
-            r#"{{"event_id":"{ordinal:032x}","event_type":"PreToolUse","provider":"claude-code","session_id":"synthetic-hooks","observed_at_ms":{}}}"#,
-            1_789_815_097_000_u64 + ordinal
+            r#"{{"event_id":"{ordinal:032x}","event":"PreToolUse","provider":"claude-code","session_id":"synthetic-hooks","at_ns":"{}"}}"#,
+            1_789_815_097_000_000_000_u64 + ordinal
         );
         std::fs::write(&path, &bytes).unwrap();
         paths.push(path);
         hashes.push(polylogue_model::BlobHash::of(bytes.as_bytes()));
     }
-    let missing = home.dir.path().join("missing.json");
+    let missing = home.dir.path().join("missing.ndjson");
     paths.insert(17, missing.clone());
     let (mut engine, _lock) = engine(&home, 64);
     let options = ImportOptions {
@@ -167,14 +167,13 @@ fn spool_tree(root: &Path) {
         std::fs::write(path, text).unwrap();
     };
     write(
-        "hooks/carriers/codex/2026-09-19/4242.ndjson",
-        "{\"event_id\":\"0002\",\"event_type\":\"SessionStart\",\"observed_at_ms\":1789815097000,\"payload\":{\"session_id\":\"t1\",\"hook_event_name\":\"SessionStart\"}}\n",
+        "hooks/codex/2026-09-19.ndjson",
+        "{\"event_id\":\"0002\",\"event\":\"SessionStart\",\"provider\":\"codex\",\"at_ns\":\"1789815097000000000\",\"payload\":{\"session_id\":\"t1\",\"hook_event_name\":\"SessionStart\"}}\n",
     );
     write(
-        "hooks/claude-code-s1.jsonl",
-        "{\"event_type\":\"Stop\",\"session_id\":\"s1\",\"timestamp\":\"2026-08-14T00:00:00Z\"}\n",
+        "hooks/claude-code/2026-08-14.ndjson",
+        "{\"event_id\":\"0003\",\"event\":\"Stop\",\"provider\":\"claude-code\",\"session_id\":\"s1\",\"at_ns\":\"1786665600000000000\"}\n",
     );
-    write("hooks/.carrier-drain.lock", "");
     write(
         "browser-capture/gemini/files.json",
         &serde_json::json!({"polylogue_capture_kind":"browser_llm_session", "schema_version":1,
@@ -185,11 +184,10 @@ fn spool_tree(root: &Path) {
     );
 }
 
-/// Hook lines in the older shapes (dated carrier files with `event_id`,
-/// per-session files with `event_type`) and a `browser_llm_session` v1
-/// capture are record shapes of their parsers, read when named.
+/// Canonical hook spool files and a `browser_llm_session` v1 capture
+/// import when named with `--origin`.
 #[test]
-fn older_hook_lines_and_browser_captures_import_when_named() {
+fn hook_spool_and_browser_captures_import_when_named() {
     let options = |format: &str| ImportOptions {
         origin: Some(format.into()),
         ..Default::default()
@@ -201,21 +199,13 @@ fn older_hook_lines_and_browser_captures_import_when_named() {
     // Unnamed, a spool is no declared export structure: nothing is stored.
     let unnamed = engine.import(&[old.join("hooks")]).unwrap();
     assert!(unnamed.imported.is_empty(), "{unnamed:?}");
-    assert_eq!(unnamed.refused.len(), 3);
+    assert_eq!(unnamed.refused.len(), 2);
 
     let hooks = engine
         .import_with_options(&[old.join("hooks")], &options("hook-spool"))
         .unwrap();
-    // Every spool file is parsed; the lock file beside them is kept as a
-    // member of the named package, as any member no parser reads is.
-    assert_eq!(hooks.imported.len(), 3, "{hooks:?}");
+    assert_eq!(hooks.imported.len(), 2, "{hooks:?}");
     assert!(hooks.refused.is_empty(), "{hooks:?}");
-    let lock = hooks
-        .members
-        .iter()
-        .find(|member| member.path.ends_with(".carrier-drain.lock"))
-        .unwrap();
-    assert_eq!(lock.class, "asset");
     assert!(hooks.pass.errors.is_empty(), "{:?}", hooks.pass.errors);
     let captures = engine
         .import_with_options(&[old.join("browser-capture")], &options("browser-capture"))
@@ -240,5 +230,5 @@ fn older_hook_lines_and_browser_captures_import_when_named() {
         .unwrap();
     assert!(again.pass.errors.is_empty(), "{:?}", again.pass.errors);
     assert!(again.imported.is_empty(), "{again:?}");
-    assert_eq!(again.already_stored.len(), 3, "{again:?}");
+    assert_eq!(again.already_stored.len(), 2, "{again:?}");
 }

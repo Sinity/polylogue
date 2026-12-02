@@ -1,13 +1,8 @@
 //! The hook spool: one JSON line per harness hook event (session start,
 //! prompt submitted, tool about to run, tool finished, compaction, stop),
-//! appended without a sync. Two layouts share the format: a file
-//! per session (`<provider>-<session>.jsonl`) and dated files
-//! (`carriers/<provider>/<date>/*.ndjson`, each holding the hook lines one
-//! process wrote). The `polylogue hook` command writes a
-//! third: one file per harness process (`<pid>.ndjson`), lines
-//! `{"at_ns", "event", "harness_pid", "provider", "session_id", "payload"}`
-//! for Claude Code, Codex and Hermes; lines written before it named the
-//! harness carry no `provider` and are Claude Code's.
+//! written by `polylogue internal hook` as `.ndjson` under
+//! `$XDG_STATE_HOME/polylogue/hooks/` with lines carrying
+//! `{"event_id", "at_ns", "event", "provider", "harness_pid", "session_id", "payload"}`.
 //!
 //! Each line becomes an event on the session it names, kept whole: what
 //! the hook saw (tool input, permission mode, effort, working directory)
@@ -34,7 +29,7 @@
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 parser_modules! {}
 
@@ -67,94 +62,37 @@ const WRAPPER_FIELDS: &[&str] = &[
 ];
 
 pub const LOCATIONS: &[&str] = &[
-    "polylogue/hooks/*.jsonl",
-    "polylogue/hooks/carriers/*/*/*.ndjson",
     "polylogue/hooks/*.ndjson",
     "polylogue/hooks/process/*.ndjson",
     "polylogue/hooks/registry/*.ndjson",
     "polylogue/hooks/git/*.ndjson",
 ];
 
-/// Per-session and per-process spools are `.jsonl` or `.ndjson`.
 fn is_spool_file(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|e| e == "jsonl" || e == "ndjson")
+    path.extension().is_some_and(|e| e == "ndjson")
 }
 
-/// The Python predecessor's one-event files (`pending/<date>/<id>.json`,
-/// `acknowledged/…`): one dated-file line, newline included, alone in a
-/// `.json` file. No live location holds them; import reads them with
-/// `--origin hook-spool`.
-fn is_one_event_file(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e == "json")
-}
-
-/// A spool line starts `{"event_type"` (per-session files), `{"event_id"`
-/// (dated files and one-event files) or `{"at_ns"` (the hook command's
-/// files).
+/// A canonical spool line starts `{"event_id"` or `{"at_ns"`.
 pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
-    let head = head.bytes;
-    match first_key(head) {
-        Some("event_type" | "at_ns") => is_spool_file(path),
-        Some("event_id") => is_spool_file(path) || is_one_event_file(path),
-        _ => false,
-    }
+    is_spool_file(path) && matches!(first_key(head.bytes), Some("event_id" | "at_ns"))
 }
 
 pub fn open(path: &Path) -> Option<Parse> {
-    (is_spool_file(path) || is_one_event_file(path)).then(|| {
-        Parse::Lines(Box::new(HookSpool {
-            provider: provider_of(path),
-        }))
-    })
-}
-
-/// The harness a spool file's name gives: `<provider>-<session>.jsonl`
-/// directly under the spool, or `carriers/<provider>/<date>/…`. Lines
-/// that name their own provider keep it.
-fn provider_of(path: &Path) -> Option<String> {
-    fn name(path: Option<&Path>) -> Option<&str> {
-        path?.file_name()?.to_str()
-    }
-    let parent = path.parent();
-    let date_dir = parent.and_then(Path::parent);
-    if name(date_dir.and_then(Path::parent)) == Some("carriers") {
-        return name(date_dir).map(str::to_owned);
-    }
-    if name(parent) != Some("hooks") || path.extension().is_none_or(|e| e != "jsonl") {
-        return None;
-    }
-    let stem = path.file_stem()?.to_str()?;
-    crate::origin::ORIGINS
-        .iter()
-        .map(|origin| origin.name)
-        .filter(|origin| {
-            stem.strip_prefix(origin)
-                .and_then(|rest| rest.strip_prefix('-'))
-                .is_some_and(|session| !session.is_empty())
-        })
-        .max_by_key(|origin| origin.len())
-        .map(str::to_owned)
+    is_spool_file(path).then(|| Parse::Lines(Box::new(HookSpool)))
 }
 
 #[derive(Default)]
-pub struct HookSpool {
-    /// The provider the file's name gives, for lines that name none.
-    provider: Option<String>,
-}
+pub struct HookSpool;
 
 static FIELDS: Fields = Fields::new(
     "record",
     &[
         ("event_id", Rule::Read(T::String)),
-        ("event_type", Rule::Read(T::String)),
         ("event", Rule::Read(T::String)),
         ("at_ns", Rule::Read(T::Number)),
         ("harness_pid", Rule::Read(T::Number)),
         ("harness_start", Rule::Read(T::Number)),
         ("route", Rule::Read(T::String)),
-        ("observed_at_ms", Rule::Read(T::Number)),
-        ("timestamp", Rule::Read(T::StringOrNumber)),
         ("provider", Rule::Read(T::String)),
         ("session_id", Rule::Read(T::String)),
         ("git_identity", Rule::Kept("stated Git snapshot")),
@@ -219,20 +157,15 @@ pub(crate) fn snake_case(name: &str) -> String {
     snake
 }
 
-/// The hook event a line records: `event_type` in the per-session and dated
-/// files, `event` in the lines the hook command writes.
-fn event_type(value: &Json) -> Option<&str> {
-    value
-        .str("event_type")
-        .filter(|s| !s.is_empty())
-        .or_else(|| value.str("event").filter(|s| !s.is_empty()))
+fn event_name(value: &Json) -> Option<&str> {
+    value.str("event").filter(|s| !s.is_empty())
 }
 
 impl Parser for HookSpool {
     type ParserState = NoState;
 
     fn kind(&self, value: &Json) -> String {
-        event_type(value).unwrap_or("?").to_owned()
+        event_name(value).unwrap_or("?").to_owned()
     }
 
     fn parse_record(
@@ -252,11 +185,9 @@ impl Parser for HookSpool {
                     .unwrap_or("unreadable hook payload has no reason"),
             );
         }
-        let Some(event_type) = event_type(value) else {
-            return RecordOutcome::unreadable("no event_type");
+        let Some(event_name) = event_name(value) else {
+            return RecordOutcome::unreadable("no event");
         };
-        // The hook command's lines from before it named the harness are
-        // Claude Code's.
         let route = match value.get("route") {
             None | Some(Json::Null) => None,
             Some(Json::String(route)) => Some(route.as_str()).filter(|s| !s.is_empty()),
@@ -270,10 +201,8 @@ impl Parser for HookSpool {
             Some(Json::String(provider)) => Some(provider.as_str()).filter(|s| !s.is_empty()),
             Some(_) => return RecordOutcome::unreadable("provider is not a string"),
         };
-        let provider = match provider.or(self.provider.as_deref()) {
-            Some(p) => p,
-            None if value.get("at_ns").is_some() => "claude-code",
-            None => return RecordOutcome::unreadable("no provider"),
+        let Some(provider) = provider else {
+            return RecordOutcome::unreadable("no provider");
         };
         let native = value
             .str("session_id")
@@ -287,14 +216,8 @@ impl Parser for HookSpool {
             return RecordOutcome::unreadable("unusable provider or session ID");
         };
         let at = value
-            .get("timestamp")
-            .and_then(crate::time::rfc3339)
-            .or_else(|| {
-                value
-                    .get("observed_at_ms")
-                    .and_then(crate::time::epoch_millis)
-            })
-            .or_else(|| value.get("at_ns").and_then(crate::time::epoch_nanos))
+            .get("at_ns")
+            .and_then(crate::time::epoch_nanos)
             .map(crate::time::SourceTime::captured);
         let mut data = match value.get("payload") {
             Some(Json::Object(map)) => Json::Object(map.clone()),
@@ -312,7 +235,7 @@ impl Parser for HookSpool {
             let (at, time_accuracy) = crate::time::parts(at);
             Event {
                 session: Some(sid),
-                kind: routed_kind(prefix, event_type),
+                kind: routed_kind(prefix, event_name),
                 at,
                 at_quality: time_accuracy.quality,
                 at_precision: time_accuracy.precision,
