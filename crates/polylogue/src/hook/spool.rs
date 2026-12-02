@@ -1,26 +1,79 @@
-//! The hook command's per-process spool. Published paths retain their bytes
-//! and name even if the writer cursor is lost or the installation rolls back.
+//! The hook command's per-process-lifetime spool.
+//!
+//! Each harness process lifetime writes to one append-only `.ndjson` file named
+//! `{boot_id}-{pid}-{start}.ndjson` (falling back to `{pid}.ndjson` only when
+//! boot or process start identity is unavailable). Exclusive file locking
+//! serializes concurrent hook invocations for the same process; if a prior
+//! hook died mid-write leaving a non-newline-terminated tail, the next append
+//! writes a single `\n` before its line so the partial bytes are preserved
+//! verbatim and subsequent complete events remain readable.
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Seek, SeekFrom, Write},
     os::unix::fs::{FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
-/// Bound the prefix the archive checks before reusing it. A longer event
-/// gets its own segment and keeps its complete line.
-pub(super) const SEGMENT_BYTES: u64 = 64 << 10;
-
-fn writer_path(directory: &Path, process: u32) -> PathBuf {
-    directory.join(".writers").join(process.to_string())
+/// Identity of one harness process lifetime for hook-spool addressing.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ProcessKey {
+    Identified { boot: String, pid: u32, start: u64 },
+    Fallback(u32),
 }
 
-pub(super) fn path(directory: &Path, process: u32, segment: u64) -> PathBuf {
-    directory.join(format!("{process}-{segment:020}.ndjson"))
+impl ProcessKey {
+    pub(super) fn from_identity(
+        pid: u32,
+        identity: Option<&polylogue_model::live::ProcessIdentity>,
+    ) -> Self {
+        match identity {
+            Some(id) => Self::Identified {
+                boot: id.boot.clone(),
+                pid: id.pid,
+                start: id.start,
+            },
+            None => Self::Fallback(pid),
+        }
+    }
+
+    pub(super) fn for_pid(pid: u32) -> Self {
+        let identity = crate::live_events::identity(pid);
+        Self::from_identity(pid, identity.as_ref())
+    }
+
+    pub(super) fn pid(&self) -> u32 {
+        match self {
+            Self::Identified { pid, .. } | Self::Fallback(pid) => *pid,
+        }
+    }
+
+    pub(super) fn start(&self) -> Option<u64> {
+        match self {
+            Self::Identified { start, .. } => Some(*start),
+            Self::Fallback(_) => None,
+        }
+    }
 }
 
-pub(super) fn segments(directory: &Path, process: u32) -> io::Result<Vec<u64>> {
-    let prefix = format!("{process}-");
+pub(super) fn path(directory: &Path, key: &ProcessKey) -> PathBuf {
+    match key {
+        ProcessKey::Identified { boot, pid, start } => {
+            directory.join(format!("{boot}-{pid}-{start}.ndjson"))
+        }
+        ProcessKey::Fallback(pid) => directory.join(format!("{pid}.ndjson")),
+    }
+}
+
+/// Pre-upgrade 20-digit segment path, read-only for `OpenCalls` across
+/// activation while an older hook binary may still be finishing in flight.
+pub(super) fn legacy_segment_path(directory: &Path, pid: u32, segment: u64) -> PathBuf {
+    directory.join(format!("{pid}-{segment:020}.ndjson"))
+}
+
+/// Lists any pre-upgrade `{pid}-{segment:020}.ndjson` files present in
+/// `directory` for `pid`, in ascending segment order.
+pub(super) fn legacy_segments(directory: &Path, pid: u32) -> io::Result<Vec<u64>> {
+    let prefix = format!("{pid}-");
     let mut segments = Vec::new();
     for entry in fs::read_dir(directory)? {
         let name = entry?.file_name();
@@ -38,100 +91,36 @@ pub(super) fn segments(directory: &Path, process: u32) -> io::Result<Vec<u64>> {
     Ok(segments)
 }
 
-fn cursor(file: &File) -> Option<u64> {
-    let mut number = [0; 8];
-    let mut complement = [0; 8];
-    file.read_exact_at(&mut number, 0).ok()?;
-    file.read_exact_at(&mut complement, 8).ok()?;
-    let number = u64::from_le_bytes(number);
-    (u64::from_le_bytes(complement) == !number).then_some(number)
-}
-
-/// The writer publishes the cursor first. A reader can see the new number
-/// before its segment exists and can open it again on its next read.
-pub(super) fn current(directory: &Path, process: u32) -> Option<u64> {
-    cursor(&File::open(writer_path(directory, process)).ok()?)
-}
-
-pub(super) fn append(directory: &Path, process: u32, line: &[u8]) -> io::Result<()> {
-    let writer = writer_path(directory, process);
-    let writers = writer.parent().expect("writer state has a directory");
-    fs::create_dir_all(writers)?;
-    let head = OpenOptions::new()
+pub(super) fn append(directory: &Path, key: &ProcessKey, line: &[u8]) -> io::Result<()> {
+    fs::create_dir_all(directory)?;
+    let target = path(directory, key);
+    let mut file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(&writer)?;
-    head.lock()?;
-    // Only writers use the cursor lock. Readers observe complete lines.
-    let previous = cursor(&head);
-    let mut cursor_file_exists = false;
-    if let Some(number) = previous {
-        match OpenOptions::new()
-            .read(true)
-            .append(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path(directory, process, number))
-        {
-            Ok(mut file) => {
-                cursor_file_exists = true;
-                let length = file.metadata()?.len();
-                if length > 0 && length.saturating_add(line.len() as u64) <= SEGMENT_BYTES {
-                    let mut end = [0];
-                    file.read_exact_at(&mut end, length - 1)?;
-                    if end[0] == b'\n' {
-                        file.write_all(line)?;
-                        return file.sync_data();
-                    }
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-
-    // If the cursor was lost, find the last published name. Never rename or
-    // append to a recovered segment, and never reuse its source identity.
-    let latest = if cursor_file_exists {
-        previous
+        .open(&target)?;
+    file.lock()?;
+    let length = file.metadata()?.len();
+    let needs_separator = if length > 0 {
+        let mut end = [0u8; 1];
+        file.read_exact_at(&mut end, length - 1)?;
+        end[0] != b'\n'
     } else {
-        let retained = segments(directory, process)?;
-        previous.max(retained.last().copied())
+        false
     };
-    let mut number = latest.map_or(Ok(0), next)?;
-    loop {
-        // Sync the new cursor before publishing its file. A crash in between
-        // leaves a harmless gap in the sequence.
-        let mut state = [0; 16];
-        state[..8].copy_from_slice(&number.to_le_bytes());
-        state[8..].copy_from_slice(&(!number).to_le_bytes());
-        head.write_all_at(&state, 0)?;
-        head.set_len(state.len() as u64)?;
-        head.sync_data()?;
-        File::open(writers)?.sync_all()?;
-        match polylogue_sources::atomic_write::write_atomic_if_absent(
-            &path(directory, process, number),
-            line,
-        ) {
-            Ok(()) => break,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => number = next(number)?,
-            Err(error) => return Err(error),
-        }
+    file.seek(SeekFrom::End(0))?;
+    if needs_separator {
+        // Preserve any torn partial line verbatim and start the next complete
+        // record on its own line boundary.
+        file.write_all(b"\n")?;
     }
-    if let Some(parent) = directory
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-    {
-        File::open(parent)?.sync_all()?;
+    file.write_all(line)?;
+    file.sync_data()?;
+    if length == 0 {
+        File::open(directory)?.sync_all()?;
     }
     Ok(())
-}
-
-fn next(number: u64) -> io::Result<u64> {
-    number
-        .checked_add(1)
-        .ok_or_else(|| io::Error::other("hook spool sequence exhausted"))
 }

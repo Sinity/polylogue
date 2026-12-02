@@ -503,6 +503,11 @@ pub struct OriginSpec {
     /// The origin whose parser reads this origin's files once decoded, when
     /// they are its files compressed (a `.zst` Codex rollout).
     pub compressed_form_of: Option<&'static str>,
+    /// True when Polylogue itself is the sole append-only writer for this
+    /// origin's live spool directory, allowing same-inode appends under that
+    /// spool directory to verify continuity via the trailing boundary instead
+    /// of re-reading the whole prefix on every append.
+    pub owned_append_only: bool,
     /// What this origin's files are when they are side files (stored, not
     /// read as sessions), from the path they were found at.
     pub side_file: Option<SideFileOf>,
@@ -725,6 +730,7 @@ const LIVE: OriginSpec = OriginSpec {
     import: Import::LAYOUT,
     local_references: None,
     compressed_form_of: None,
+    owned_append_only: false,
     side_file: None,
 };
 
@@ -919,6 +925,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         locations: crate::hook_spool::LOCATIONS,
         recognize: crate::hook_spool::recognize,
         open: crate::hook_spool::open,
+        owned_append_only: true,
         ..LIVE
     },
     OriginSpec {

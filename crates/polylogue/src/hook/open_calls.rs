@@ -1,7 +1,7 @@
 //! The tool calls a harness has open, read incrementally from the hook
 //! spool capture writes: which session (and subagent) a calling tool call
 //! belongs to.
-use super::spool;
+use super::spool::{self, ProcessKey};
 use command_surface::{AgentSession, CallerEvidence, Harness, HookIdentity};
 use polylogue_model::LockExt as _;
 use serde::Deserialize;
@@ -15,14 +15,13 @@ use std::{
 
 pub struct OpenCalls {
     directory: PathBuf,
-    processes: Mutex<BTreeMap<u32, Process>>,
+    processes: Mutex<BTreeMap<ProcessKey, Process>>,
 }
 
 #[derive(Default)]
 struct Process {
     opened: bool,
-    active: Option<u64>,
-    files: BTreeMap<Option<u64>, Cursor>,
+    files: BTreeMap<PathBuf, Cursor>,
     calls: BTreeMap<String, HookIdentity>,
 }
 
@@ -31,12 +30,15 @@ struct Cursor {
     facts: Option<polylogue_store::FileFacts>,
     offset: u64,
 }
+
 #[derive(Deserialize)]
 struct Event {
     event: String,
     #[serde(default)]
     at_ns: Option<serde_json::Value>,
     harness_pid: u32,
+    #[serde(default)]
+    harness_start: Option<u64>,
     provider: String,
     #[serde(default)]
     session_id: Option<String>,
@@ -47,6 +49,7 @@ struct Event {
     #[serde(default)]
     payload: Payload,
 }
+
 #[derive(Default, Deserialize)]
 struct Payload {
     session_id: Option<String>,
@@ -61,16 +64,26 @@ impl OpenCalls {
             processes: Mutex::default(),
         }
     }
+
     pub fn identity(&self, caller: &CallerEvidence) -> Option<HookIdentity> {
         let pid = caller.harness_pid?;
+        let key = ProcessKey::for_pid(pid);
+        self.identity_for_key(&key, caller)
+    }
+
+    pub(super) fn identity_for_key(
+        &self,
+        key: &ProcessKey,
+        caller: &CallerEvidence,
+    ) -> Option<HookIdentity> {
         let tool = caller.tool_call_id.as_ref()?;
         let mut processes = self.processes.locked();
-        let process = processes.entry(pid).or_default();
-        if !process.read(&self.directory, pid).ok()? {
+        let process = processes.entry(key.clone()).or_default();
+        if !process.read(&self.directory, key).ok()? {
             // The active file was replaced or truncated. Rebuild the open
             // calls from the complete lines still present.
             *process = Process::default();
-            if !process.read(&self.directory, pid).ok()? {
+            if !process.read(&self.directory, key).ok()? {
                 return None;
             }
         }
@@ -85,41 +98,46 @@ impl OpenCalls {
 }
 
 impl Process {
-    fn read(&mut self, directory: &Path, pid: u32) -> io::Result<bool> {
-        let current = spool::current(directory, pid);
-        let mut segments = Vec::new();
-        if (!self.opened && current != Some(0))
-            || current
-                .zip(self.active)
-                .is_some_and(|(next, last)| next > last.saturating_add(1) || next < last)
-        {
-            match spool::segments(directory, pid) {
-                Ok(files) => segments = files,
+    fn read(&mut self, directory: &Path, key: &ProcessKey) -> io::Result<bool> {
+        let pid = key.pid();
+        let primary = spool::path(directory, key);
+        let mut paths = vec![primary.clone()];
+        // Include fallback `{pid}.ndjson` and any pre-upgrade `{pid}-{seg}.ndjson`
+        // files present during a live binary switch. When `key` carries a
+        // process start time, events from legacy files are accepted only when
+        // their recorded `harness_start` matches so PID reuse never leaks
+        // prior open calls.
+        let fallback = directory.join(format!("{pid}.ndjson"));
+        if fallback != primary && fallback.exists() {
+            paths.push(fallback);
+        }
+        if !self.opened {
+            match spool::legacy_segments(directory, pid) {
+                Ok(segments) => {
+                    for seg in segments {
+                        paths.push(spool::legacy_segment_path(directory, pid, seg));
+                    }
+                }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
+        } else {
+            for existing in self.files.keys() {
+                if !paths.contains(existing) {
+                    paths.push(existing.clone());
+                }
+            }
         }
-        segments.extend(self.active);
-        segments.extend(current);
-        segments.sort_unstable();
-        segments.dedup();
 
         let mut events = Vec::new();
-        for segment in std::iter::once(None).chain(segments.into_iter().map(Some)) {
-            let path = segment.map_or_else(
-                || directory.join(format!("{pid}.ndjson")),
-                |number| spool::path(directory, pid, number),
-            );
-            let cursor = self.files.entry(segment).or_default();
-            if !cursor.read(&path, pid, &mut events)? {
+        for path in paths {
+            let is_primary = path == primary;
+            let required_start = if is_primary { None } else { key.start() };
+            let cursor = self.files.entry(path.clone()).or_default();
+            if !cursor.read(&path, pid, required_start, &mut events)? {
                 return Ok(false);
             }
         }
-        self.active = self
-            .files
-            .iter()
-            .rev()
-            .find_map(|(segment, cursor)| cursor.facts.and(*segment));
         // Both installed hook versions can be in flight during a switch.
         // Their original records carry the observation time across layouts.
         events.sort_by_key(|event| {
@@ -170,8 +188,15 @@ impl Process {
         }
     }
 }
+
 impl Cursor {
-    fn read(&mut self, path: &Path, pid: u32, events: &mut Vec<Event>) -> io::Result<bool> {
+    fn read(
+        &mut self,
+        path: &Path,
+        pid: u32,
+        required_start: Option<u64>,
+        events: &mut Vec<Event>,
+    ) -> io::Result<bool> {
         let file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -200,6 +225,7 @@ impl Cursor {
             self.offset += bytes as u64;
             if let Ok(event) = serde_json::from_slice::<Event>(&line)
                 && event.harness_pid == pid
+                && required_start.is_none_or(|start| event.harness_start.is_none_or(|s| s == start))
             {
                 events.push(event);
             }

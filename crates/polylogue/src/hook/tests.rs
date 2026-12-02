@@ -86,7 +86,7 @@ fn hook_spool_files_get_one_line_per_event() {
 }
 
 #[test]
-fn the_next_hook_after_a_large_event_reads_only_its_new_segment() {
+fn the_next_hook_after_a_large_event_uses_one_spool_and_bounded_prefix_check() {
     let dir = tempfile::tempdir().unwrap();
     let archive_path = dir.path().join("archive");
     let config = crate::test_daemon::engine_config(dir.path().join("home"));
@@ -112,20 +112,21 @@ fn the_next_hook_after_a_large_event_reads_only_its_new_segment() {
     }));
     let original = one_spool_file(&spool);
     let original_bytes = std::fs::read(&original).unwrap();
-    assert!(original_bytes.len() > spool::SEGMENT_BYTES as usize);
+    assert!(original_bytes.len() > (64 << 10));
     assert!(engine.run_pass().unwrap().errors.is_empty());
 
     let next = record(json!({"session_id": "capture", "tool_use_id": "small"}));
-    let newer: Vec<_> = spool_files(&spool)
-        .into_iter()
-        .filter(|path| path != &original)
-        .collect();
-    assert_eq!(newer.len(), 1);
-    let new_bytes = std::fs::read(&newer[0]).unwrap();
-    assert_eq!(std::fs::read(&original).unwrap(), original_bytes);
+    assert_eq!(spool_files(&spool), vec![original.clone()]);
+    let grown_bytes = std::fs::read(&original).unwrap();
+    let new_bytes = grown_bytes.len() - original_bytes.len();
+    assert!(grown_bytes.starts_with(&original_bytes));
     let pass = engine.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
-    assert_eq!(pass.bytes_read, 2 * new_bytes.len() as u64, "{pass:?}");
+    assert_eq!(
+        pass.file_capture.prefix_bytes, 4096,
+        "owned hook spool append checks only the 4 KiB trailing boundary: {pass:?}"
+    );
+    assert_eq!(pass.bytes_stored, new_bytes as u64, "{pass:?}");
 
     let reads = polylogue_store::ReadPool::open(&engine.archive).unwrap();
     let reader = reads.reader().unwrap();
@@ -142,70 +143,125 @@ fn the_next_hook_after_a_large_event_reads_only_its_new_segment() {
 }
 
 #[test]
-fn concurrent_hooks_rotate_without_splitting_or_reordering_each_writers_lines() {
+fn concurrent_hooks_append_one_spool_without_splitting_or_reordering_each_writers_lines() {
     let dir = tempfile::tempdir().unwrap();
+    let key = spool::ProcessKey::Identified {
+        boot: "boot-test".into(),
+        pid: 42,
+        start: 1001,
+    };
     let record_count = 12;
     std::thread::scope(|scope| {
         for writer in 0..4 {
             let directory = dir.path();
+            let key = key.clone();
             scope.spawn(move || {
                 for sequence in 0..record_count {
                     let line = format!(
                         "{}\n",
                         json!({"writer": writer, "sequence": sequence, "body": "x".repeat(4096)})
                     );
-                    spool::append(directory, 42, line.as_bytes()).unwrap();
+                    spool::append(directory, &key, line.as_bytes()).unwrap();
                 }
             });
         }
     });
-    let mut files = spool_files(dir.path());
-    assert!(files.len() > 1);
-    files.sort();
+    let files = spool_files(dir.path());
+    assert_eq!(files.len(), 1);
+    let text = std::fs::read_to_string(&files[0]).unwrap();
+    assert!(text.ends_with('\n'));
     let mut count = [0; 4];
-    for path in files {
-        let text = std::fs::read_to_string(path).unwrap();
-        assert!(text.len() <= spool::SEGMENT_BYTES as usize);
-        assert!(text.ends_with('\n'));
-        for line in text.lines() {
-            let event: Value = serde_json::from_str(line).unwrap();
-            let writer = event["writer"].as_u64().unwrap() as usize;
-            assert_eq!(event["body"].as_str().unwrap().len(), 4096);
-            assert_eq!(event["sequence"].as_u64(), Some(count[writer]));
-            count[writer] += 1;
-        }
+    for line in text.lines() {
+        let event: Value = serde_json::from_str(line).unwrap();
+        let writer = event["writer"].as_u64().unwrap() as usize;
+        assert_eq!(event["body"].as_str().unwrap().len(), 4096);
+        assert_eq!(event["sequence"].as_u64(), Some(count[writer]));
+        count[writer] += 1;
     }
     assert_eq!(count, [record_count; 4]);
 }
 
 #[test]
-fn a_lost_writer_cursor_advances_past_retained_segments() {
+fn torn_last_line_is_preserved_and_next_event_recovers_in_archive() {
     let dir = tempfile::tempdir().unwrap();
-    for _ in 0..2 {
-        let mut oversized = vec![b'x'; spool::SEGMENT_BYTES as usize];
-        oversized.push(b'\n');
-        spool::append(dir.path(), 42, &oversized).unwrap();
+    let archive_path = dir.path().join("archive");
+    let config = crate::test_daemon::engine_config(dir.path().join("home"));
+    let spool_dir = config.spool_dir(polylogue_sources::hook_spool::ORIGIN);
+    let key = spool::ProcessKey::Identified {
+        boot: "boot-torn".into(),
+        pid: 99,
+        start: 555,
+    };
+    let first = format!(
+        "{}\n",
+        json!({
+            "event_id": "evt-first",
+            "at_ns": "100",
+            "event": "PreToolUse",
+            "harness_pid": 99,
+            "harness_start": 555,
+            "provider": "claude-code",
+            "session_id": "s-torn",
+            "payload": {"tool_use_id": "t1"}
+        })
+    );
+    spool::append(&spool_dir, &key, first.as_bytes()).unwrap();
+    let target = spool::path(&spool_dir, &key);
+    let torn = b"{\"event_id\":\"evt-torn\",\"provider\":\"claude-code\"";
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&target)
+            .unwrap();
+        f.write_all(torn).unwrap();
     }
-    std::fs::remove_file(spool::path(dir.path(), 42, 0)).unwrap();
-    let retained = std::fs::read(spool::path(dir.path(), 42, 1)).unwrap();
-    let cursor = dir.path().join(".writers/42");
-    for (state, next) in [(Some("torn state"), 2), (None, 3)] {
-        if let Some(state) = state {
-            std::fs::write(&cursor, state).unwrap();
-        } else {
-            std::fs::remove_file(&cursor).unwrap();
-        }
-        spool::append(dir.path(), 42, b"new line\n").unwrap();
-        assert_eq!(spool::current(dir.path(), 42), Some(next));
-        assert_eq!(
-            std::fs::read(spool::path(dir.path(), 42, next)).unwrap(),
-            b"new line\n"
-        );
-    }
-    assert!(!spool::path(dir.path(), 42, 0).exists());
+    let recovered = format!(
+        "{}\n",
+        json!({
+            "event_id": "evt-after",
+            "at_ns": "200",
+            "event": "PreToolUse",
+            "harness_pid": 99,
+            "harness_start": 555,
+            "provider": "claude-code",
+            "session_id": "s-torn",
+            "payload": {"tool_use_id": "t2"}
+        })
+    );
+    spool::append(&spool_dir, &key, recovered.as_bytes()).unwrap();
+
+    let raw = std::fs::read(&target).unwrap();
+    let mut expected = Vec::new();
+    expected.extend_from_slice(first.as_bytes());
+    expected.extend_from_slice(torn);
+    expected.push(b'\n');
+    expected.extend_from_slice(recovered.as_bytes());
     assert_eq!(
-        std::fs::read(spool::path(dir.path(), 42, 1)).unwrap(),
-        retained
+        raw, expected,
+        "torn bytes stay intact before separator newline"
+    );
+
+    let (archive, _lock) = Archive::open_or_create(&archive_path).unwrap();
+    let mut engine = polylogue_engine::Engine::new(config, archive).unwrap();
+    let pass = engine.run_pass().unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    let reads = polylogue_store::ReadPool::open(&engine.archive).unwrap();
+    let reader = reads.reader().unwrap();
+    let mut event_ids = std::collections::BTreeSet::new();
+    reader
+        .visit_events_by_kind("hook_pre_tool_use", |event| {
+            if let Some(id) = event.data.str("event_id") {
+                event_ids.insert(id.to_owned());
+            }
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert_eq!(
+        event_ids,
+        ["evt-first".to_owned(), "evt-after".to_owned()]
+            .into_iter()
+            .collect()
     );
 }
 
