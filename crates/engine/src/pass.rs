@@ -23,11 +23,6 @@ struct TurnOutcome {
     remaining: HashSet<PathBuf>,
     /// True once all watched files and unlinks for this turn were processed.
     watched_finished: bool,
-    /// True once the unseen-file unlink check has run (or did not apply).
-    unseen_reconciled: bool,
-    /// Paths observed on disk during a full walk before an early yield, used
-    /// only when `!watched_finished && !unseen_reconciled && pass.full_scans > 0`.
-    seen_before_yield: HashSet<PathBuf>,
 }
 
 impl TurnOutcome {
@@ -36,23 +31,14 @@ impl TurnOutcome {
             pass,
             remaining: HashSet::new(),
             watched_finished: true,
-            unseen_reconciled: true,
-            seen_before_yield: HashSet::new(),
         }
     }
 
-    fn yielded(
-        pass: Pass,
-        remaining: HashSet<PathBuf>,
-        seen_before_yield: HashSet<PathBuf>,
-        unseen_reconciled: bool,
-    ) -> Self {
+    fn yielded(pass: Pass, remaining: HashSet<PathBuf>) -> Self {
         Self {
             pass,
             remaining,
             watched_finished: false,
-            unseen_reconciled,
-            seen_before_yield,
         }
     }
 }
@@ -309,7 +295,7 @@ impl Engine {
                 || outcome != "completed")
         {
             polylogue_store::log::write_performance(format_args!(
-                "source pass: outcome={outcome} elapsed_s={:.3} inputs_seen={} inputs_changed={} bytes_read={} bytes_stored={} messages_written={} sessions_derived={} capture_pending={} errors={} phases_s={:?} archive_write={work:?}",
+                "source pass: outcome={outcome} elapsed_s={:.3} inputs_seen={} inputs_changed={} bytes_read={} bytes_stored={} messages_written={} sessions_derived={} more_work={} errors={} phases_s={:?} archive_write={work:?}",
                 pass.seconds,
                 pass.inputs_seen,
                 pass.inputs_changed,
@@ -317,7 +303,7 @@ impl Engine {
                 pass.bytes_stored,
                 pass.messages_written,
                 pass.sessions_derived,
-                pass.capture_pending,
+                pass.more_work,
                 pass.errors.len(),
                 pass.stages,
             ));
@@ -544,12 +530,12 @@ impl Engine {
         let mut progress = PassProgress::new();
         self.planned.clear();
         let result = (|| {
-            let outcome = self.read_pass(true, &Default::default(), &mut progress)?;
+            let outcome = self.read_pass(true, false, &Default::default(), &mut progress)?;
             let mut total = outcome.pass;
             let mut paths: std::collections::BTreeSet<_> = outcome.remaining.into_iter().collect();
             // A database capture can still be running after all other work ends:
             // pass again with what it wrote.
-            while total.capture_pending && self.captures.pending() {
+            while total.more_work && self.captures.pending() {
                 progress.enter("waiting for database capture");
                 let completed = self.captures.completed(true);
                 // What the capture stored is parsed by catch-up.
@@ -564,7 +550,7 @@ impl Engine {
                 if completed.finished && self.capture_checked.is_some() {
                     self.capture_checked = Some(Instant::now());
                 }
-                let next = self.read_pass(false, &paths, &mut progress)?;
+                let next = self.read_pass(false, true, &paths, &mut progress)?;
                 if next.watched_finished {
                     paths.clear();
                 } else {
@@ -577,7 +563,7 @@ impl Engine {
                 // marked are summarized and its texts searchable.
                 progress.enter("finishing summaries and search");
                 total.sessions_derived += self.writer.derive()?;
-                total.capture_pending = self.catch_up.running();
+                total.more_work = self.catch_up.running();
             }
             Ok(total)
         })();
@@ -633,12 +619,12 @@ impl Engine {
             state.discard_confirmed();
         }
         self.watched_loaded = false;
-        self.pass_open = true;
     }
 
     fn read_pass(
         &mut self,
         discover: bool,
+        continuing: bool,
         paths: &std::collections::BTreeSet<PathBuf>,
         progress: &mut PassProgress,
     ) -> Result<TurnOutcome, EngineError> {
@@ -652,12 +638,10 @@ impl Engine {
         if self.poll_request() {
             return Ok(TurnOutcome::yielded(
                 Pass {
-                    capture_pending: true,
+                    more_work: true,
                     ..Pass::default()
                 },
                 paths.iter().cloned().collect(),
-                HashSet::new(),
-                true,
             ));
         }
         let retries = std::mem::take(&mut self.source_retries);
@@ -666,6 +650,7 @@ impl Engine {
             let scope = self.cached_scope()?;
             let mut outcome = self.read_turn(
                 discover || (self.config.reads_sources && !self.watched_loaded),
+                continuing,
                 with_retries.as_ref().unwrap_or(paths),
                 progress,
             )?;
@@ -725,11 +710,11 @@ impl Engine {
     fn read_turn(
         &mut self,
         discover: bool,
+        continuing: bool,
         paths: &std::collections::BTreeSet<PathBuf>,
         progress: &mut PassProgress,
     ) -> Result<TurnOutcome, EngineError> {
         progress.enter("loading source state");
-        let continuing = self.pass_open;
         self.load()?;
         // A walk of every source (at the start, after a missed event, every
         // few minutes) also checks every stored chain once.
@@ -800,7 +785,7 @@ impl Engine {
             && !self.catch_up_pending()?
             && !continuing
             && paths.is_empty()
-            && !pass.capture_pending
+            && !pass.more_work
             && !database_changed
             && !deferred_database
             && !self.captures.pending()
@@ -853,9 +838,17 @@ impl Engine {
                 .collect();
             seen.extend(remaining.iter().cloned());
             remaining.extend(changed_paths_for_yield);
+            if pass.full_scans > 0 {
+                remaining.extend(
+                    self.inputs
+                        .iter()
+                        .filter(|(path, state)| state.facts.is_some() && !seen.contains(*path))
+                        .map(|(path, _)| path.clone()),
+                );
+            }
             pass.inputs_changed = changed_inputs;
-            pass.capture_pending = true;
-            return Ok(TurnOutcome::yielded(pass, remaining, seen, false));
+            pass.more_work = true;
+            return Ok(TurnOutcome::yielded(pass, remaining));
         }
         progress.enter("planning file reads");
         let mut fresh = self.plan_found(fresh, Priority::Bulk, &mut pass, &mut seen)?;
@@ -881,9 +874,17 @@ impl Engine {
             let mut remaining: HashSet<PathBuf> = found.into_iter().map(|f| f.path).collect();
             seen.extend(remaining.iter().cloned());
             remaining.extend(fresh_paths_for_yield);
+            if pass.full_scans > 0 {
+                remaining.extend(
+                    self.inputs
+                        .iter()
+                        .filter(|(path, state)| state.facts.is_some() && !seen.contains(*path))
+                        .map(|(path, _)| path.clone()),
+                );
+            }
             pass.inputs_changed = changed_inputs;
-            pass.capture_pending = true;
-            return Ok(TurnOutcome::yielded(pass, remaining, seen, false));
+            pass.more_work = true;
+            return Ok(TurnOutcome::yielded(pass, remaining));
         }
         progress.enter("planning file reads");
         let mut plans = self.plan_found(found, Priority::Bulk, &mut pass, &mut seen)?;
@@ -946,7 +947,7 @@ impl Engine {
         }
         let errors_before = pass.errors.len();
         let plan_paths: HashSet<PathBuf> = plans.iter().map(|plan| plan.path.clone()).collect();
-        self.execute_plans(plans, &mut pass)?;
+        self.capture_and_parse_watched(plans, &mut pass)?;
         // Chains this turn's file work failed on for something other than
         // their bytes are tried again in a later turn, not by this turn's
         // sweep.
@@ -957,8 +958,8 @@ impl Engine {
             self.catch_up.sweep_again();
         }
         if self.yielding() {
-            pass.capture_pending = true;
-            return Ok(TurnOutcome::yielded(pass, plan_paths, HashSet::new(), true));
+            pass.more_work = true;
+            return Ok(TurnOutcome::yielded(pass, plan_paths));
         }
         if self.archive.stop().is_cancelled() {
             return Ok(TurnOutcome::watched_done(pass));
@@ -977,11 +978,11 @@ impl Engine {
             self.recompute_groups(&mut pass)?
         };
         if self.yielding() || live_waiting {
-            pass.capture_pending = true;
+            pass.more_work = true;
             return Ok(TurnOutcome::watched_done(pass));
         }
         if self.poll_request() {
-            pass.capture_pending = true;
+            pass.more_work = true;
             return Ok(TurnOutcome::watched_done(pass));
         }
         if deferred_database && pass.errors.is_empty() && !self.captures.pending() {
@@ -992,8 +993,7 @@ impl Engine {
         }
         // Session summaries are drained by the writer's summary worker
         // beside the parses; the loop waits for them without running turns.
-        pass.capture_pending |= self.captures.pending() || self.catch_up.running();
-        self.pass_open = pass.capture_pending;
+        pass.more_work |= self.captures.pending() || self.catch_up.running();
         Ok(TurnOutcome::watched_done(pass))
     }
 
@@ -1199,6 +1199,9 @@ impl Engine {
             }
             if let Some(mut plan) = self.plan_observed_file(&f.path, now, pass)? {
                 plan.priority = Priority::Live;
+                if matches!(plan.source, pool::Bytes::File) && export_parser(&plan).is_none() {
+                    plan.storing_only = true;
+                }
                 plans.push(plan);
             }
         }
@@ -1353,7 +1356,7 @@ impl Engine {
 
     pub(crate) fn retry_source(&mut self, path: PathBuf, pass: &mut Pass) {
         self.source_retries.insert(path);
-        pass.capture_pending = true;
+        pass.more_work = true;
     }
 
     /// Decides what to read for one tracked path.
@@ -1533,7 +1536,7 @@ impl Engine {
         let mut stage: Option<polylogue_store::activity::StageHandle> = None;
         loop {
             if self.archive.stop().is_cancelled() || self.poll_request() {
-                pass.capture_pending = true;
+                pass.more_work = true;
                 return Ok(false);
             }
             let Some(step) = self.writer.recompute_step(STEP_ROWS)? else {
@@ -1556,7 +1559,7 @@ impl Engine {
                 stage.total(total);
             }
             if self.source_changes_waiting() {
-                pass.capture_pending = true;
+                pass.more_work = true;
                 return Ok(true);
             }
         }
@@ -1691,16 +1694,11 @@ impl Engine {
         if self.yielding() {
             return Ok(());
         }
-        self.execute_by_path(parse, pass)
-    }
-
-    /// Runs plans of stored chains on the parse pool together, in rounds that
-    /// hold one chain per path, since the pool runs one plan per path at a
-    /// time; within a path, plans keep their order.
-    fn execute_by_path(&mut self, plans: Vec<Plan>, pass: &mut Pass) -> Result<(), EngineError> {
+        // Group stored chains into rounds with at most one chain per path,
+        // preserving order within each path for the parse pool.
         let mut rounds: Vec<Vec<Plan>> = Vec::new();
         let mut chains_per_path: HashMap<PathBuf, usize> = HashMap::new();
-        for plan in plans {
+        for plan in parse {
             let round = chains_per_path.entry(plan.path.clone()).or_default();
             if *round == rounds.len() {
                 rounds.push(Vec::new());
@@ -2868,6 +2866,7 @@ impl Engine {
         let mut changed = std::collections::BTreeSet::new();
         let mut notices = FileNotices::default();
         let mut watch_errors = Vec::new();
+        let mut pending = false;
         loop {
             if self.archive.stop().is_cancelled() {
                 return Ok(self.stopped(summary));
@@ -2876,12 +2875,11 @@ impl Engine {
             changed.extend(notices.paths.iter().cloned());
             discover |= self.source_walk_pending();
             busy(true);
-            let pending;
             self.planned.clear();
             let mut completed = false;
             let doing = activity::doing("running a pass");
             let mut progress = PassProgress::new();
-            let mut finished = match self.read_pass(discover, &changed, &mut progress) {
+            let mut finished = match self.read_pass(discover, pending, &changed, &mut progress) {
                 Err(EngineError::Stopped) => {
                     // Writes the pass queued before stopping are committed.
                     progress.enter("committing changes");
@@ -2902,33 +2900,17 @@ impl Engine {
                     // Imports a build answered while it ran.
                     let yielded = self.yielding();
                     let pass = outcome.pass;
-                    pending = pass.capture_pending
+                    pending = pass.more_work
                         || yielded
                         || self
                             .watcher
                             .as_ref()
                             .is_some_and(watch::Roots::has_deferred);
-                    if yielded {
-                        self.pass_open = true;
-                    }
                     completed = true;
                     if outcome.watched_finished {
                         changed.clear();
                         notices = FileNotices::default();
                     } else {
-                        if yielded && pass.full_scans > 0 && !outcome.unseen_reconciled {
-                            // A completed walk can yield before reconciling
-                            // paths it did not find, including a missed unlink.
-                            changed.extend(
-                                self.inputs
-                                    .iter()
-                                    .filter(|(path, state)| {
-                                        state.facts.is_some()
-                                            && !outcome.seen_before_yield.contains(*path)
-                                    })
-                                    .map(|(path, _)| path.clone()),
-                            );
-                        }
                         changed.extend(outcome.remaining);
                     }
                     // A request can arrive before a requested walk starts.
@@ -2941,7 +2923,7 @@ impl Engine {
                 Err(e) => {
                     // A failed turn cannot show that bytes previously held in the
                     // spool were confirmed. Only a completed pass updates it.
-                    pending = self.pass_open
+                    pending = pending
                         || self.captures.pending()
                         || !self.source_retries.is_empty()
                         || discover
@@ -2957,7 +2939,7 @@ impl Engine {
                     let mut failed = Pass {
                         full_scans: u64::from(discover && self.config.reads_sources),
                         errors,
-                        capture_pending: pending,
+                        more_work: pending,
                         ..Pass::default()
                     };
                     progress.enter("committing changes");
@@ -3013,8 +2995,8 @@ impl Engine {
                 if finished.full_scans > 0
                     || finished.inputs_seen > 0
                     || finished.inputs_changed > 0
-                    || s.last_pass.capture_pending
-                    || finished.capture_pending
+                    || s.last_pass.more_work
+                    || finished.more_work
                     || !finished.errors.is_empty()
                     || !s.last_pass.errors.is_empty()
                     || !finished.archive_write.is_empty()
@@ -3324,7 +3306,7 @@ impl Engine {
             }
             let result = self
                 .plan_live_paths(&paths, &HashSet::new(), &mut pass)
-                .and_then(|plans| self.execute_plans(plans, &mut pass));
+                .and_then(|plans| self.capture_and_parse_watched(plans, &mut pass));
             self.requests.as_mut().expect("running inbox").live_until = None;
             pass.record_writes(self.flush_writes()?);
             scope.check()?;
@@ -3344,7 +3326,7 @@ impl Engine {
             notices.paths.extend(paths);
         }
         pass.seconds = started.elapsed().as_secs_f64();
-        pass.capture_pending = summary.work.capture_pending || !notices.paths.is_empty();
+        pass.more_work = summary.work.more_work || !notices.paths.is_empty();
         summary.work.add(pass);
     }
 
@@ -3353,7 +3335,6 @@ impl Engine {
         self.wake = None;
         self.requests = None;
         self.watcher = None;
-        self.pass_open = false;
         summary
     }
 }

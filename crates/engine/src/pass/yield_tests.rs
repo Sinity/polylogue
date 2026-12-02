@@ -196,7 +196,7 @@ fn a_walk_error_before_an_import_keeps_watched_checkpoints_and_schedules() {
     fault::arm("capture.after_commit", "", Action::Hold, 0, 1);
     let release = Release;
     let run = std::thread::spawn(move || {
-        let result = engine.read_pass(true, &BTreeSet::new(), &mut PassProgress::new());
+        let result = engine.read_pass(true, false, &BTreeSet::new(), &mut PassProgress::new());
         (engine, result.unwrap())
     });
     wait_for(fault::held);
@@ -207,7 +207,7 @@ fn a_walk_error_before_an_import_keeps_watched_checkpoints_and_schedules() {
     let (mut engine, paused_outcome) = run.join().unwrap();
     let paused = paused_outcome.pass;
     let seen = paused_outcome.remaining;
-    assert!(paused.capture_pending);
+    assert!(paused.more_work);
     assert_eq!(paused.full_scans, 1);
     assert_eq!(paused.errors.len(), 1, "{paused:?}");
     assert!(
@@ -230,7 +230,12 @@ fn a_walk_error_before_an_import_keeps_watched_checkpoints_and_schedules() {
     );
     assert_eq!(reply.try_recv().unwrap().unwrap().imported, [exported]);
     let resumed = engine
-        .read_pass(false, &seen.into_iter().collect(), &mut PassProgress::new())
+        .read_pass(
+            false,
+            true,
+            &seen.into_iter().collect(),
+            &mut PassProgress::new(),
+        )
         .unwrap()
         .pass;
     assert_eq!(resumed.full_scans, 0);
@@ -250,6 +255,7 @@ fn a_rejected_disappearance_is_retried_after_the_writer_flush() {
     fault::arm("write.archive_commit", "", Action::Fail, 0, u32::MAX);
     let failed = engine
         .read_pass(
+            false,
             false,
             &BTreeSet::from([gone.clone()]),
             &mut PassProgress::new(),
@@ -281,7 +287,7 @@ fn a_rejected_disappearance_is_retried_after_the_writer_flush() {
     // ordinary pass. No second notice of the disappearance arrives.
     engine.load().unwrap();
     let retry = engine
-        .read_pass(false, &BTreeSet::new(), &mut PassProgress::new())
+        .read_pass(false, false, &BTreeSet::new(), &mut PassProgress::new())
         .unwrap()
         .pass;
     assert!(retry.errors.is_empty(), "{retry:?}");
@@ -467,8 +473,10 @@ fn catch_up_pause_does_not_requeue_unchanged_watched_files() {
     engine.catch_up.restart();
     engine.last_source_walk = Some(Instant::now() - SOURCE_RECONCILE_EVERY);
     let mut progress = PassProgress::new();
-    let outcome = engine.read_pass(false, &all_paths, &mut progress).unwrap();
-    assert!(outcome.pass.capture_pending);
+    let outcome = engine
+        .read_pass(false, false, &all_paths, &mut progress)
+        .unwrap();
+    assert!(outcome.pass.more_work);
     assert!(engine.catch_up.running());
     assert!(outcome.watched_finished);
     assert!(
@@ -481,9 +489,9 @@ fn catch_up_pause_does_not_requeue_unchanged_watched_files() {
     // new archive commits finishes immediately without starting another sweep.
     engine.last_source_walk = Some(Instant::now());
     let finished = engine
-        .read_pass(false, &BTreeSet::new(), &mut PassProgress::new())
+        .read_pass(false, true, &BTreeSet::new(), &mut PassProgress::new())
         .unwrap();
-    assert!(!finished.pass.capture_pending);
+    assert!(!finished.pass.more_work);
     assert!(!engine.catch_up.running());
 
     engine.catch_up.sweep_again();

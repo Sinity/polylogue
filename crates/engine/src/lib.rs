@@ -417,8 +417,10 @@ pub struct Pass {
     pub unreadable_roots: Vec<PathBuf>,
     /// What failed in the pass, each with what it happened to and its cause.
     pub errors: Vec<polylogue_model::Failure>,
-    /// Capture work is still queued.
-    pub capture_pending: bool,
+    /// True when the pass left unfinished work (pending catch-up, database
+    /// capture, source retries, or a yielded turn).
+    #[serde(default)]
+    pub more_work: bool,
 }
 
 impl Pass {
@@ -448,7 +450,7 @@ impl Pass {
             }
         }
         self.errors.extend(next.errors);
-        self.capture_pending = next.capture_pending;
+        self.more_work = next.more_work;
     }
 
     fn record_writes(&mut self, report: WriteReport) {
@@ -784,7 +786,6 @@ pub struct Engine {
     watcher: Option<watch::Roots>,
     databases: BTreeMap<PathBuf, &'static OriginSpec>,
     last_source_walk: Option<Instant>,
-    pass_open: bool,
     collectors_at: Option<Instant>,
     capture_checked: Option<Instant>,
     lookups: repo_lookup::Background,
@@ -859,7 +860,6 @@ impl Engine {
             watcher: None,
             databases: BTreeMap::new(),
             last_source_walk: None,
-            pass_open: false,
             collectors_at: None,
             capture_checked: None,
             lookups: repo_lookup::Background::default(),

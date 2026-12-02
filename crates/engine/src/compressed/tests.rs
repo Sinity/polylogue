@@ -879,7 +879,7 @@ fn a_moving_rollout_retries_after_other_queued_rollouts() {
         .map(|capture| &capture.path)
         .collect::<Vec<_>>();
     assert_eq!(paths, [&other.path]);
-    assert!(pass.capture_pending);
+    assert!(pass.more_work);
     // Change the file before retrying so the next pass must sample it again.
     std::fs::write(&moving.path, &moving_bytes).unwrap();
     engine.execute_plans(vec![], &mut pass).unwrap();
