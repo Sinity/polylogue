@@ -45,6 +45,8 @@ pub(crate) struct CatchUp {
 #[derive(Debug)]
 struct FinishedSweep {
     through: u64,
+    index_instance: String,
+    parsing_position: i64,
     versions: Vec<(String, String)>,
 }
 
@@ -118,13 +120,19 @@ impl Engine {
         if self.catch_up.running.is_none() {
             let reader = self.reads.reader()?;
             let through = inputs_commit(&reader)?;
+            let (index_instance, parsing_position) = reader.parsing_position_mark()?;
             self.catch_up.retry_at = None;
             self.catch_up.again = false;
             let incremental = self
                 .catch_up
                 .finished
                 .as_ref()
-                .filter(|done| done.versions == versions && done.through <= through)
+                .filter(|done| {
+                    done.versions == versions
+                        && done.index_instance == index_instance
+                        && done.through <= through
+                        && (done.through < through || done.parsing_position == parsing_position)
+                })
                 .map(|done| done.through);
             let kind = match incremental {
                 Some(after) if after == through => {
@@ -135,6 +143,7 @@ impl Engine {
                     if remaining.is_empty() {
                         if let Some(done) = self.catch_up.finished.as_mut() {
                             done.through = through;
+                            done.parsing_position = parsing_position;
                         }
                         return Ok(false);
                     }
@@ -241,8 +250,12 @@ impl Engine {
                 if sweep.failed {
                     self.catch_up.retry_at = Some(Instant::now() + RETRY_AFTER);
                 } else {
+                    let (index_instance, parsing_position) =
+                        self.reads.reader()?.parsing_position_mark()?;
                     self.catch_up.finished = Some(FinishedSweep {
                         through: sweep.through,
+                        index_instance,
+                        parsing_position,
                         versions: sweep.versions,
                     });
                 }
