@@ -305,7 +305,7 @@ proptest! {
             0
         };
         let added = lines[k..].iter().map(String::len).sum::<usize>() as u64;
-        prop_assert_eq!(pass.bytes_read, checked);
+        prop_assert_eq!(pass.bytes_read, checked + added);
         prop_assert_eq!(pass.bytes_stored, added);
         prop_assert_eq!(&view(&w), &whole);
         drop((e, _lock));

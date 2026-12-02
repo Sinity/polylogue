@@ -43,7 +43,11 @@ fn restart_resumes_response_assembly_after_checking_the_stored_prefix() {
     let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
     let pass = engine.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
-    assert_eq!(pass.bytes_read, prefix + suffix.len() as u64, "{pass:?}");
+    assert_eq!(
+        pass.bytes_read,
+        prefix + 2 * suffix.len() as u64,
+        "{pass:?}"
+    );
     assert_eq!(pass.bytes_stored, suffix.len() as u64, "{pass:?}");
     let session = polylogue_model::SessionId::parse("claude-code:continuation").unwrap();
     let reader = engine.reads.reader().unwrap();
@@ -110,7 +114,7 @@ fn missing_parser_state_reads_the_chain_again_from_its_start() {
         let first = job(&engine, &path, origin, prefix);
         input = first.input.id.clone();
         let (batch, done) = crate::pool::run(first, &engine.archive, &engine.blobs, true, None);
-        assert!(done.error.is_none());
+        assert!(done.outcome.is_ok());
         let mut batch = batch.unwrap();
         // A stored source parse whose parser control is unavailable.
         batch.batch.parse.last_mut().unwrap().resume = None;
@@ -175,7 +179,7 @@ fn one_call_multiple_capture_steps_only_checkpoints_its_final_cursor() {
         false,
         None,
     );
-    assert!(done.error.is_none(), "{done:?}");
+    assert!(done.outcome.is_ok(), "{done:?}");
     let steps = batch.unwrap().batch.parse;
     assert_eq!(steps.len(), 2);
     assert!(steps[0].resume.is_none());
@@ -401,7 +405,11 @@ fn a_response_growing_across_appends_is_joined_from_the_chains_rows() {
         let pass = engine.run_pass().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");
         if length > 0 {
-            assert_eq!(pass.bytes_read, length + suffix.len() as u64, "{pass:?}");
+            assert_eq!(
+                pass.bytes_read,
+                length + 2 * suffix.len() as u64,
+                "{pass:?}"
+            );
             assert_eq!(pass.bytes_stored, suffix.len() as u64, "{pass:?}");
         }
         length += suffix.len() as u64;
@@ -488,8 +496,8 @@ fn an_append_continues_an_earlier_response_and_resolves_its_alias() {
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(
         pass.bytes_read,
-        prefix + chunk + suffix.len() as u64,
-        "one prefix comparison and two reads of the split record"
+        prefix + chunk + 2 * suffix.len() as u64,
+        "one prefix comparison, one capture read, and two stored-parse reads of the split record"
     );
     assert_eq!(pass.bytes_stored, suffix.len() as u64, "{pass:?}");
     let reader = engine.reads.reader().unwrap();

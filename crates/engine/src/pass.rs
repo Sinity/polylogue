@@ -842,23 +842,8 @@ impl Engine {
         let mut changed_paths_for_yield = Vec::new();
         if !changed_plans.is_empty() || !self.rollout_captures.is_empty() {
             progress.enter("storing and reading changed files");
-            let changed_paths: Vec<PathBuf> =
-                changed_plans.iter().map(|plan| plan.path.clone()).collect();
-            changed_paths_for_yield = changed_paths.clone();
-            self.execute_plans(changed_plans, &mut pass)?;
-            // A changed file whose new bytes were stored with its chain
-            // still behind (a chain catch-up had not parsed yet) is read now,
-            // from its stored bytes, ahead of catch-up.
-            let mut pending = Vec::new();
-            for path in changed_paths {
-                if let Some(mut plan) = self.stored_plan(&path)? {
-                    plan.priority = Priority::Live;
-                    pending.push(plan);
-                }
-            }
-            if !pending.is_empty() {
-                self.execute_plans(pending, &mut pass)?;
-            }
+            changed_paths_for_yield = changed_plans.iter().map(|plan| plan.path.clone()).collect();
+            self.capture_and_parse_watched(changed_plans, &mut pass)?;
         }
         if self.poll_request() {
             let mut remaining: HashSet<PathBuf> = fresh
@@ -889,7 +874,7 @@ impl Engine {
             fresh.iter().map(|plan| plan.path.clone()).collect();
         if !fresh.is_empty() || !self.rollout_captures.is_empty() {
             progress.enter("storing and reading new files");
-            self.execute_plans(fresh, &mut pass)?;
+            self.capture_and_parse_watched(fresh, &mut pass)?;
         }
         if self.poll_request() {
             // The files found and not yet planned go to the next pass.
@@ -1735,6 +1720,25 @@ impl Engine {
         Ok(())
     }
 
+    /// Captures watched-file bytes to `inputs.db` first; as each file's capture
+    /// completes in [`Self::execute_pool`], its committed chain is handed off to
+    /// the single stored-bytes parse driver with the same priority and turn.
+    /// A notification that a chain changed is disposable once its bytes and
+    /// observation are durable in `inputs.db`: if stopped before parsing,
+    /// catch-up finds and parses the chain on restart.
+    fn capture_and_parse_watched(
+        &mut self,
+        mut plans: Vec<Plan>,
+        pass: &mut Pass,
+    ) -> Result<(), EngineError> {
+        for plan in &mut plans {
+            if matches!(plan.source, pool::Bytes::File) && export_parser(plan).is_none() {
+                plan.storing_only = true;
+            }
+        }
+        self.execute_plans(plans, pass)
+    }
+
     /// The plan for a watched location whose current chain the index is
     /// behind while its file is gone, moved or unchanged.
     pub(crate) fn stored_plan(&mut self, path: &Path) -> Result<Option<Plan>, EngineError> {
@@ -2528,58 +2532,86 @@ impl Engine {
                 };
                 pass.bytes_read += d.capture.prefix_bytes;
                 pass.file_capture.add(d.capture);
-                if d.cancelled {
-                    pass.bytes_stored += d.stored;
-                    if let Some(error) = &d.error {
-                        pass.errors
-                            .push(polylogue_model::Failure::new(d.path.display(), error));
+                match &d.outcome {
+                    pool::JobOutcome::Cancelled(error) => {
+                        pass.bytes_stored += d.stored;
+                        if let Some(error) = error {
+                            pass.errors
+                                .push(polylogue_model::Failure::new(d.path.display(), error));
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                if d.write_failed && d.content_refused {
-                    // Reading this range again is refused again: the chain stops
-                    // at its cursor, failed with the writer's reason, until the
-                    // bytes or the parse change.
-                    if let Some(chain) = d.chain {
-                        plan.parser_chain = Some(chain);
-                        if d.end > plan.stored_upto {
-                            plan.stored_upto = d.end;
-                            plan.storing_started = true;
+                    pool::JobOutcome::Refused(error) => {
+                        // Reading this range again is refused again: the chain stops
+                        // at its cursor, failed with the writer's reason, until the
+                        // bytes or the parse change.
+                        if let Some(chain) = d.chain {
+                            plan.parser_chain = Some(chain);
+                            if d.end > plan.stored_upto {
+                                plan.stored_upto = d.end;
+                                plan.storing_started = true;
+                            }
+                        }
+                        let failure = polylogue_model::ChainFailure::malformed(match error {
+                            Some(error) => format!("the writer refused its rows: {error}"),
+                            None => "the writer refused its rows".to_owned(),
+                        });
+                        refused.push((plan, failure));
+                        continue;
+                    }
+                    pool::JobOutcome::WriteFailed(error) => {
+                        if let Some(error) = error {
+                            pass.errors
+                                .push(polylogue_model::Failure::new(d.path.display(), error));
+                        }
+                        if plan.tracked {
+                            self.refresh_confirmed_input(&plan.path)?;
+                        }
+                        continue;
+                    }
+                    pool::JobOutcome::Failed { error, .. } => {
+                        pass.bytes_stored += d.stored;
+                        pass.bytes_read += d.extra_source_read;
+                        // Replaced or rewritten since it was planned: the file is
+                        // planned again, from what it then holds, by the next
+                        // pass, which starts at once.
+                        if error.source_changed() {
+                            self.retry_source(d.path.clone(), pass);
+                        } else {
+                            pass.errors
+                                .push(polylogue_model::Failure::new(d.path.display(), error));
                         }
                     }
-                    let failure = polylogue_model::ChainFailure::malformed(match &d.error {
-                        Some(error) => format!("the writer refused its rows: {error}"),
-                        None => "the writer refused its rows".to_owned(),
-                    });
-                    refused.push((plan, failure));
-                    continue;
-                }
-                if d.write_failed {
-                    if let Some(error) = &d.error {
-                        pass.errors
-                            .push(polylogue_model::Failure::new(d.path.display(), error));
+                    pool::JobOutcome::Ok | pool::JobOutcome::Restart => {
+                        pass.bytes_stored += d.stored;
+                        pass.bytes_read += d.extra_source_read;
                     }
-                    if plan.tracked {
-                        self.refresh_confirmed_input(&plan.path)?;
-                    }
-                    continue;
-                }
-                pass.bytes_stored += d.stored;
-                pass.bytes_read += d.extra_source_read;
-                match &d.error {
-                    // Replaced or rewritten since it was planned: the file is
-                    // planned again, from what it then holds, by the next
-                    // pass, which starts at once.
-                    Some(e) if e.source_changed() => self.retry_source(d.path.clone(), pass),
-                    Some(e) => pass
-                        .errors
-                        .push(polylogue_model::Failure::new(d.path.display(), e)),
-                    None => {}
                 }
                 let parsed = has_parse(plan.origin);
                 plan.apply(d, parsed);
                 if plan.finished() {
+                    let handoff = plan.storing_only
+                        && plan.tracked
+                        && !plan.failed
+                        && matches!(plan.source, pool::Bytes::File)
+                        && parsed;
+                    let handoff_path = handoff.then(|| plan.path.clone());
+                    let handoff_priority = plan.priority;
+                    let handoff_turn = plan.turn;
                     self.finish_plan(plan, pass);
+                    if let Some(path) = handoff_path
+                        && !stopping
+                        && !yielding
+                        && let Some(mut stored) = self.stored_plan(&path)?
+                    {
+                        stored.priority = handoff_priority;
+                        stored.turn = handoff_turn;
+                        if stored.replace {
+                            chains.push_front(stored);
+                        } else {
+                            waiting.push_front(stored);
+                        }
+                    }
                 } else {
                     // The next part of the same input keeps its place.
                     waiting.push_front(plan);

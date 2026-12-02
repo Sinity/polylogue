@@ -273,7 +273,7 @@ fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
         .collect();
     assert_eq!(completed.len(), INPUTS);
     for result in completed {
-        assert!(result.error.is_none(), "{:?}", result.error);
+        assert!(result.outcome.is_ok(), "{:?}", result.outcome);
         let plan = plans.iter_mut().find(|p| p.path == result.path).unwrap();
         let Change::Reparse { chain } = plan.change else {
             unreachable!()
@@ -310,7 +310,7 @@ fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
             panic!("expected a range");
         };
         let result = *result;
-        assert!(result.error.is_none(), "{:?}", result.error);
+        assert!(result.outcome.is_ok(), "{:?}", result.outcome);
         let plan = plans.iter_mut().find(|p| p.path == result.path).unwrap();
         let Change::Reparse { chain } = plan.change else {
             unreachable!()
@@ -462,11 +462,14 @@ fn a_submit_waiting_for_room_returns_when_a_stop_is_requested() {
         })
         .collect();
     assert_eq!(completed.len(), 1, "only the started parse reports");
-    assert!(completed[0].error.is_none(), "{:?}", completed[0].error);
     assert_eq!(completed[0].path, paths[0]);
     assert!(
-        completed[0].cancelled,
-        "the started private parse is cancelled"
+        matches!(
+            completed[0].outcome,
+            crate::pool::JobOutcome::Cancelled(None)
+        ),
+        "the started private parse is cancelled: {:?}",
+        completed[0].outcome
     );
     assert!(
         completed[0].chain.is_none(),
@@ -605,7 +608,7 @@ fn new_empty_file_has_body_and_eof_without_progress() {
     context.facts = Some(facts);
     job.source_read = Some(context);
     let (prepared, done) = crate::pool::run(job, &engine.archive, &engine.blobs, true, None);
-    assert!(done.error.is_none(), "{:?}", done.error);
+    assert!(done.outcome.is_ok(), "{:?}", done.outcome);
     let prepared = prepared.unwrap();
     assert!(prepared.batch.parse.is_empty());
     assert_eq!(prepared.batch.new_blob.as_ref().unwrap().size, 0);

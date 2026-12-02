@@ -162,7 +162,7 @@ fn commit_import_prefix(
     let job = plan.next_job();
     assert_eq!((job.start, job.end), (0, cursor));
     let (batch, done) = pool::run(job, &engine.archive, &engine.blobs, true, None);
-    assert!(done.error.is_none(), "{done:?}");
+    assert!(done.outcome.is_ok(), "{done:?}");
     assert_eq!(done.parsed_upto, cursor);
     for result in engine.writer.store_group(vec![batch.unwrap()]).unwrap() {
         result.unwrap();

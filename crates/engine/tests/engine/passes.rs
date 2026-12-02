@@ -10,6 +10,8 @@ use polylogue_testkit::{
 use std::fs;
 use std::path::Path;
 
+#[cfg(feature = "faults")]
+mod capture_handoff;
 mod catch_up_order;
 mod compaction;
 mod export_round_trip;
@@ -96,15 +98,15 @@ fn appends_verify_the_prefix_and_a_partial_line_waits() {
     let (head, rest) = second.split_at(10);
     w.append("s1.jsonl", head);
     let pass = e.run_pass().unwrap();
-    assert_eq!(pass.bytes_read, (first.len() + head.len()) as u64);
+    assert_eq!(pass.bytes_read, (first.len() + 2 * head.len()) as u64);
     assert_eq!(pass.bytes_stored, head.len() as u64);
     assert_eq!(w.texts("s1"), ["one"]);
     w.append("s1.jsonl", rest);
     let pass = e.run_pass().unwrap();
     assert_eq!(
         pass.bytes_read,
-        (first.len() + head.len() + second.len()) as u64,
-        "the verified prefix, then the complete waiting line"
+        (first.len() + head.len() + rest.len() + second.len()) as u64,
+        "the verified prefix, the captured tail, then the complete waiting line parsed from stored bytes"
     );
     assert_eq!(pass.bytes_stored, rest.len() as u64);
     assert_eq!(w.texts("s1"), ["one", "two"]);
@@ -166,8 +168,8 @@ fn after_restart_only_the_changed_input_resumes() {
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(
         pass.bytes_read,
-        (first.len() + line.len()) as u64,
-        "one prefix comparison and one new parser range"
+        (first.len() + 2 * line.len()) as u64,
+        "one prefix comparison, one capture read, and one stored-parse range"
     );
     assert_eq!(pass.bytes_stored, line.len() as u64);
     let after_changed = checkpoint(&e, &w.file("s1.jsonl"));
