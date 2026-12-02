@@ -382,15 +382,16 @@ fn status_carries_the_recent_log_and_log_returns_every_kept_record() {
 /// docs/latency.md#warm-state).
 #[test]
 fn status_answers_within_its_default_deadline_while_a_pass_ingests_a_large_corpus() {
+    use polylogue_store::fault::{self, Action};
     use std::sync::Arc;
+    use std::time::Duration;
     const SESSIONS: usize = 200;
     const TURNS: usize = 60;
     /// Status requests sent while every read connection is held.
     const WHILE_HELD: usize = 20;
     let daemon = crate::test_daemon::start("synthetic source");
-    // Neutral generated text, about 20 MB in all, written beside the
-    // session the daemon has already read so its next pass ingests it.
-    let project = daemon.home.join(".claude/projects/-corpus");
+    // Prepare the whole corpus before making it visible to the watcher.
+    let project = daemon.dir.path().join("corpus");
     std::fs::create_dir_all(&project).unwrap();
     let words = [
         "parse", "index", "archive", "record", "stream", "column", "window",
@@ -427,79 +428,81 @@ fn status_answers_within_its_default_deadline_while_a_pass_ingests_a_large_corpu
         assert_eq!(request.deadline, command_surface::Deadline::Default);
         crate::client::call(&socket, &request).unwrap()
     };
-    let mut late = Vec::new();
-    let mut during_ingest = 0;
-    let mut held_replies = 0;
-    loop {
-        let answer = status();
-        let Some(value) = answer.value() else {
-            late.push(format!("{:?}", answer.outcome));
-            continue;
-        };
-        let messages = value["store"]["messages"].as_u64();
-        // Sessions are counted with each commit; the message total follows
-        // the session summaries, which may fold the corpus in one run.
-        let sessions = value["store"]["sessions"].as_u64();
-        if value["caught_up"] == false && sessions.is_some_and(|n| n > 1 && n < 1 + SESSIONS as u64)
-        {
-            during_ingest += 1;
-        }
-        if messages == Some(total) && value["caught_up"] == true {
-            break;
-        }
-        if during_ingest != 1 || held_replies > 0 {
-            continue;
-        }
-        // Every connection, the interactive one included, held by a read
-        // that does not end until released.
-        let readers = daemon.daemon.reads.max_readers() + 1;
-        let (held, acquired) = std::sync::mpsc::channel();
-        let holders: Vec<_> = (0..readers)
-            .map(|_| {
-                let d = Arc::clone(&daemon.daemon);
-                let held = held.clone();
-                let (release, released) = std::sync::mpsc::sync_channel::<()>(0);
-                let thread = std::thread::spawn(move || {
-                    let reader = d
-                        .reads
-                        .checkout(
-                            polylogue_store::ConnectionClass::Interactive,
-                            &polylogue_store::read::limit::ReadLimit::without_deadline(
-                                Default::default(),
-                            ),
-                        )
-                        .unwrap();
-                    reader.query("SELECT 1 AS n", &[]).unwrap();
-                    held.send(()).unwrap();
-                    released.recv().unwrap();
-                });
-                (release, thread)
-            })
-            .collect();
-        for _ in 0..readers {
-            acquired.recv().unwrap();
-        }
-        for _ in 0..WHILE_HELD {
-            let answer = status();
-            if answer.value().is_none() {
-                late.push(format!("while held: {:?}", answer.outcome));
-            }
-            held_replies += 1;
-        }
-        for (release, thread) in holders {
-            release.send(()).unwrap();
-            thread.join().unwrap();
+    // Keep a real parsed-row write open while the requests run. The
+    // published status can skip intermediate counts when commits coalesce.
+    struct ReleaseWrite;
+    impl Drop for ReleaseWrite {
+        fn drop(&mut self) {
+            fault::release();
         }
     }
-    assert_eq!(
-        late,
-        Vec::<String>::new(),
-        "status replies past the deadline"
-    );
+    fault::clear();
+    let release_write = ReleaseWrite;
+    fault::arm("write.index_commit", "", Action::Hold, 0, 1);
+    std::fs::rename(&project, daemon.home.join(".claude/projects/-corpus")).unwrap();
     assert!(
-        during_ingest > 0 && held_replies == WHILE_HELD,
-        "status replies while the pass was ingesting: {during_ingest}, while reads were held: {held_replies}"
+        fault::wait_held_within(Duration::from_secs(30)),
+        "the corpus reached a parsed-row commit"
     );
+
+    let during_write = status();
+    // Every connection, including the interactive one, stays checked out
+    // while the writer's transaction is open and status answers.
+    let readers = daemon.daemon.reads.max_readers() + 1;
+    let (held, acquired) = std::sync::mpsc::channel();
+    let holders: Vec<_> = (0..readers)
+        .map(|_| {
+            let d = Arc::clone(&daemon.daemon);
+            let held = held.clone();
+            let (release, released) = std::sync::mpsc::sync_channel::<()>(0);
+            let thread = std::thread::spawn(move || {
+                let reader = d
+                    .reads
+                    .checkout(
+                        polylogue_store::ConnectionClass::Interactive,
+                        &polylogue_store::read::limit::ReadLimit::without_deadline(
+                            Default::default(),
+                        ),
+                    )
+                    .unwrap();
+                reader.query("SELECT 1 AS n", &[]).unwrap();
+                held.send(()).unwrap();
+                let _ = released.recv();
+            });
+            (release, thread)
+        })
+        .collect();
+    for _ in 0..readers {
+        acquired
+            .recv_timeout(Duration::from_secs(10))
+            .expect("every reader is held");
+    }
+    let during_write_and_reads: Vec<_> = (0..WHILE_HELD).map(|_| status()).collect();
+    for (release, thread) in holders {
+        drop(release);
+        thread.join().unwrap();
+    }
+    drop(release_write);
+
+    assert!(
+        during_write.value().is_some(),
+        "status while writing: {:?}",
+        during_write.outcome
+    );
+    for answer in during_write_and_reads {
+        assert!(
+            answer.value().is_some(),
+            "status while writing and all readers are held: {:?}",
+            answer.outcome
+        );
+    }
+    daemon.wait_for(|status| status["store"]["messages"].as_u64() == Some(total));
+    fault::clear();
+    let caught_up = status();
+    let value = caught_up.value().expect("status answers after ingestion");
+    assert_eq!(value["caught_up"], true);
+    assert_eq!(value["store"]["messages"], total);
+    assert_eq!(value["store"]["sessions"], 1 + SESSIONS as u64);
 }
 
 /// Status takes no reader (docs/operations.md, interactive work): with
