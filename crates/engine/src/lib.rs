@@ -388,7 +388,7 @@ pub struct Pass {
     /// Input visits, summed across turns by run_pass.
     pub inputs_seen: u64,
     pub inputs_changed: u64,
-    /// Bytes read from input files (new bytes plus any parsed again).
+    /// Bytes read from input files and stored chains (captured bytes plus parsed bytes).
     pub bytes_read: u64,
     #[serde(default, skip_serializing_if = "FileCaptureWork::is_empty")]
     pub file_capture: FileCaptureWork,

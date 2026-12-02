@@ -293,38 +293,45 @@ impl Plan {
         // Parsing can fail after new source bytes were sent to the writer.
         // Its rejected writes reload their checkpoints through the existing
         // write report; a parse failure must still remember the stored prefix.
-        if (d.error.is_none() || d.stored > 0) && d.end > self.stored_upto {
+        if (d.outcome.is_ok() || d.stored > 0) && d.end > self.stored_upto {
             self.stored_upto = d.end;
             self.storing_started = true;
         }
-        if d.restart {
-            // Without the parse it continues, the chain is read again
-            // from its first byte, which gives the same parse.
-            self.parse_pos = 0;
-            self.read_to = 0;
-            self.parser_state = None;
-            self.names = None;
-            self.replace = true;
-            return;
-        }
-        if d.error.is_some() {
-            if d.failure_recorded
-                && !d.write_failed
-                && let Some(crate::EngineError::Chain(failure)) = &d.error
-            {
-                self.failed_at = Some((failure.clone(), d.end));
+        match d.outcome {
+            pool::JobOutcome::Restart => {
+                // Without the parse it continues, the chain is read again
+                // from its first byte, which gives the same parse.
+                self.parse_pos = 0;
+                self.read_to = 0;
+                self.parser_state = None;
+                self.names = None;
+                self.replace = true;
+                return;
             }
-            self.failure_recorded |= d.failure_recorded && !d.write_failed;
-            if d.stored > 0 && !d.write_failed {
-                // The parser failed after its bytes were stored. Keep its last
-                // valid cursor while continuing byte cursor through EOF.
-                self.storing_only = true;
+            pool::JobOutcome::Failed { error, recorded } => {
+                if recorded && let crate::EngineError::Chain(failure) = &error {
+                    self.failed_at = Some((failure.clone(), d.end));
+                }
+                self.failure_recorded |= recorded;
+                if d.stored > 0 {
+                    // The parser failed after its bytes were stored. Keep its last
+                    // valid cursor while continuing byte cursor through EOF.
+                    self.storing_only = true;
+                    self.parser_state = d.parser_state;
+                    return;
+                }
+                self.failed = true;
                 self.parser_state = d.parser_state;
                 return;
             }
-            self.failed = true;
-            self.parser_state = d.parser_state;
-            return;
+            pool::JobOutcome::Cancelled(_)
+            | pool::JobOutcome::Refused(_)
+            | pool::JobOutcome::WriteFailed(_) => {
+                self.failed = true;
+                self.parser_state = d.parser_state;
+                return;
+            }
+            pool::JobOutcome::Ok => {}
         }
         self.parser_state = d.parser_state;
         self.names = d.names;

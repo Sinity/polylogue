@@ -98,6 +98,40 @@ impl Job {
     }
 }
 
+/// The terminal outcome of one range job.
+#[derive(Debug)]
+pub enum JobOutcome {
+    /// Range completed normally (parsed or stored-only).
+    Ok,
+    /// Stopped before completing.
+    Cancelled(Option<EngineError>),
+    /// The chain's committed parse does not stand at this job's start,
+    /// or its carried parser state is gone: read from its first byte.
+    Restart,
+    /// Reading or parsing failed; `recorded` is true when the batch carries
+    /// a step that records the parser's failure as the chain's parse state.
+    Failed { error: EngineError, recorded: bool },
+    /// The writer refused the batch for its bytes' content under this
+    /// parser version, so the chain fails until either changes.
+    Refused(Option<EngineError>),
+    /// The writer failed for a non-content reason (retryable / transient / stale).
+    WriteFailed(Option<EngineError>),
+}
+
+impl JobOutcome {
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled(_))
+    }
+
+    pub fn is_ok(&self) -> bool {
+        matches!(self, Self::Ok)
+    }
+
+    pub fn is_restart(&self) -> bool {
+        matches!(self, Self::Restart)
+    }
+}
+
 /// What a finished job tells the loop.
 #[derive(Debug)]
 pub struct JobResult {
@@ -118,21 +152,7 @@ pub struct JobResult {
     native_file: bool,
     /// Bytes the job added to the archive, as the writer reports them.
     pub stored: u64,
-    pub error: Option<EngineError>,
-    pub cancelled: bool,
-    pub write_failed: bool,
-    /// The writer refused the batch for its bytes' content under this
-    /// parser version, so the chain fails until either changes; any other
-    /// failed write, a stale or inconsistent step among them, leaves the
-    /// chain pending and it is planned again from the record. When the bytes
-    /// were stored before the rows were refused, `chain` names where they
-    /// are.
-    pub content_refused: bool,
-    /// The batch carries a step that records the parser's failure.
-    pub failure_recorded: bool,
-    /// The chain's committed parse does not stand at this job's start,
-    /// or its carried parser state is gone: it is read from its first byte.
-    pub restart: bool,
+    pub outcome: JobOutcome,
 }
 
 pub(crate) enum Task {
@@ -771,12 +791,13 @@ fn acknowledge_groups(pending: Receiver<PendingJob>, done: Sender<FinishedJob>) 
                     if *queued {
                         match results.next() {
                             Some(Err(polylogue_store::StoreError::Stopped)) => {
-                                result.write_failed = true;
+                                if !result.outcome.is_cancelled() {
+                                    result.outcome = JobOutcome::WriteFailed(None);
+                                }
                                 result.stored = 0;
                             }
                             Some(Err(error)) => {
-                                result.write_failed = true;
-                                result.content_refused =
+                                let content_refused =
                                     error.cause() == polylogue_model::Cause::Content;
                                 result.stored = 0;
                                 if let polylogue_store::StoreError::RowsRefused { stored, .. } =
@@ -785,16 +806,26 @@ fn acknowledge_groups(pending: Receiver<PendingJob>, done: Sender<FinishedJob>) 
                                     result.chain = Some(stored.chain);
                                     result.stored = stored.bytes_written;
                                 }
-                                result.error = Some(error.into());
+                                let err: EngineError = error.into();
+                                if result.outcome.is_cancelled() {
+                                    result.outcome = JobOutcome::Cancelled(Some(err));
+                                } else if content_refused {
+                                    result.outcome = JobOutcome::Refused(Some(err));
+                                } else {
+                                    result.outcome = JobOutcome::WriteFailed(Some(err));
+                                }
                             }
                             Some(Ok(committed)) => {
                                 result.chain = Some(committed.stored.chain);
                                 result.stored = committed.stored.bytes_written;
                             }
                             None => {
-                                result.error =
-                                    Some(EngineError::internal("the writer returned no result"));
-                                result.write_failed = true;
+                                let err = EngineError::internal("the writer returned no result");
+                                if result.outcome.is_cancelled() {
+                                    result.outcome = JobOutcome::Cancelled(Some(err));
+                                } else {
+                                    result.outcome = JobOutcome::WriteFailed(Some(err));
+                                }
                                 result.stored = 0;
                             }
                         }
@@ -803,15 +834,16 @@ fn acknowledge_groups(pending: Receiver<PendingJob>, done: Sender<FinishedJob>) 
             }
             Err(error) => {
                 for result in &mut group.waiting {
-                    if result.error.is_none() {
-                        result.error = Some(
-                            polylogue_store::StoreError::Failed(polylogue_model::Failure::of(
-                                &error,
-                            ))
-                            .into(),
-                        );
+                    let err: EngineError =
+                        polylogue_store::StoreError::Failed(polylogue_model::Failure::of(&error))
+                            .into();
+                    if result.outcome.is_cancelled() {
+                        if matches!(result.outcome, JobOutcome::Cancelled(None)) {
+                            result.outcome = JobOutcome::Cancelled(Some(err));
+                        }
+                    } else {
+                        result.outcome = JobOutcome::WriteFailed(Some(err));
                     }
-                    result.write_failed = true;
                     result.stored = 0;
                 }
             }
@@ -1037,17 +1069,22 @@ pub(crate) fn read_chain<S: polylogue_store::parse::ParseSink>(
             let bytes = job.end - job.start;
             *bytes_read += bytes;
             let (batch, done) = run(job, archive, blobs, false, names.as_mut());
-            if done.cancelled {
-                return Err(EngineError::Stopped);
-            }
-            if done.restart {
-                // Nothing was staged yet: the parse starts again at byte 0.
-                names = None;
-                plan.apply(done, true);
-                continue;
-            }
-            if let Some(error) = done.error {
-                return Err(error);
+            match done.outcome {
+                JobOutcome::Cancelled(_) => return Err(EngineError::Stopped),
+                JobOutcome::Restart => {
+                    // Nothing was staged yet: the parse starts again at byte 0.
+                    names = None;
+                    plan.apply(done, true);
+                    continue;
+                }
+                JobOutcome::Failed { error, .. } => return Err(error),
+                JobOutcome::Refused(Some(error)) | JobOutcome::WriteFailed(Some(error)) => {
+                    return Err(error);
+                }
+                JobOutcome::Refused(None) | JobOutcome::WriteFailed(None) => {
+                    return Err(EngineError::Stopped);
+                }
+                JobOutcome::Ok => {}
             }
             let Some(mut batch) = batch else {
                 return Err(EngineError::internal("a replacement returned no rows"));
@@ -1097,8 +1134,10 @@ fn failed(
     failure: polylogue_model::ChainFailure,
 ) -> Vec<ParsePart> {
     let step = failed_step(job, failure.clone(), prepare);
-    out.error = Some(failure.into());
-    out.failure_recorded = true;
+    out.outcome = JobOutcome::Failed {
+        error: failure.into(),
+        recorded: true,
+    };
     vec![step]
 }
 
@@ -1194,15 +1233,10 @@ pub(crate) fn run(
         capture: FileCaptureWork::default(),
         native_file: job.source_read.is_some() || job.capture_followup,
         stored: 0,
-        error: None,
-        cancelled: false,
-        write_failed: false,
-        content_refused: false,
-        failure_recorded: false,
-        restart: false,
+        outcome: JobOutcome::Ok,
     };
     if stop.is_cancelled() {
-        out.cancelled = true;
+        out.outcome = JobOutcome::Cancelled(None);
         return (None, out);
     }
     let started = std::time::Instant::now();
@@ -1238,10 +1272,13 @@ pub(crate) fn run(
         Ok(b) => b,
         Err(e) => {
             if e.cause() == polylogue_model::Cause::Stopping {
-                out.cancelled = true;
+                out.outcome = JobOutcome::Cancelled(None);
                 return (None, out);
             }
-            out.error = Some(e);
+            out.outcome = JobOutcome::Failed {
+                error: e,
+                recorded: false,
+            };
             return (None, out);
         }
     };
@@ -1270,7 +1307,10 @@ pub(crate) fn run(
                 Some(p)
             }
             Err(e) => {
-                out.error = Some(e.into());
+                out.outcome = JobOutcome::Failed {
+                    error: e.into(),
+                    recorded: false,
+                };
                 return (None, out);
             }
         },
@@ -1306,12 +1346,14 @@ pub(crate) fn run(
             record.chunks = blob.chunks.clone();
             record
         });
-    out.cancelled = stop.is_cancelled();
+    if stop.is_cancelled() {
+        out.outcome = JobOutcome::Cancelled(None);
+    }
     let parsed = job.origin.support == polylogue_sources::Support::Parsed;
     let mut own_names = job.names.take().map(|carried| carried.0);
     let names = match names {
         Some(names) => Some(names),
-        None if out.cancelled || job.store_only || !parsed => None,
+        None if out.outcome.is_cancelled() || job.store_only || !parsed => None,
         None if own_names.is_some() => own_names.as_mut(),
         None => match crate::chain_names::open(
             archive,
@@ -1328,21 +1370,24 @@ pub(crate) fn run(
                 own_names.as_mut()
             }
             Err(polylogue_store::StoreError::Stopped) => {
-                out.cancelled = true;
+                out.outcome = JobOutcome::Cancelled(None);
                 None
             }
             Err(error) => {
-                out.error = Some(error.into());
+                out.outcome = JobOutcome::Failed {
+                    error: error.into(),
+                    recorded: false,
+                };
                 return (None, out);
             }
         },
     };
     if parsed
-        && !out.cancelled
+        && !out.outcome.is_cancelled()
         && !job.store_only
         && (names.is_none() || job.start > 0 && out.parser_state.is_none())
     {
-        out.restart = true;
+        out.outcome = JobOutcome::Restart;
     }
     let mut names = names;
     let mut extra = Vec::new();
@@ -1353,11 +1398,11 @@ pub(crate) fn run(
     });
     let mut parse = parser
         .map(|parser| {
-            if out.cancelled || stop.is_cancelled() && out.error.is_none() {
-                out.cancelled = true;
+            if out.outcome.is_cancelled() || stop.is_cancelled() && out.outcome.is_ok() {
+                out.outcome = JobOutcome::Cancelled(None);
                 return Vec::new();
             }
-            if parsed && (job.store_only || out.restart) {
+            if parsed && (job.store_only || out.outcome.is_restart()) {
                 return Vec::new();
             }
             // A parser that panics loses only its own input: the panic
@@ -1381,7 +1426,10 @@ pub(crate) fn run(
                 // and the chain is read again.
                 Ok(Err(error)) => {
                     let error: polylogue_store::StoreError = error;
-                    out.error = Some(error.into());
+                    out.outcome = JobOutcome::Failed {
+                        error: error.into(),
+                        recorded: false,
+                    };
                     out.parser_state = None;
                     return Vec::new();
                 }
@@ -1392,8 +1440,8 @@ pub(crate) fn run(
                     out.parser_state = Some(parser_state);
                     let mut parsed = Vec::new();
                     for mut step in steps {
-                        if stop.is_cancelled() && out.error.is_none() {
-                            out.cancelled = true;
+                        if stop.is_cancelled() && out.outcome.is_ok() {
+                            out.outcome = JobOutcome::Cancelled(None);
                             return Vec::new();
                         }
                         if step.consumed == step.start && !job.at_end {
@@ -1418,7 +1466,10 @@ pub(crate) fn run(
                                     // not carry; the bytes stay unparsed, the
                                     // position stays behind, and the parser state
                                     // that read past it is dropped.
-                                    out.error = Some(e.into());
+                                    out.outcome = JobOutcome::Failed {
+                                        error: e.into(),
+                                        recorded: false,
+                                    };
                                     out.parser_state = None;
                                     return Vec::new();
                                 }
@@ -1450,7 +1501,10 @@ pub(crate) fn run(
                             // The chain's earlier rows could not be read: the
                             // bytes stay unparsed and are read again.
                             Err(SettleError::Lookup(error)) => {
-                                out.error = Some(error.into());
+                                out.outcome = JobOutcome::Failed {
+                                    error: error.into(),
+                                    recorded: false,
+                                };
                                 out.parser_state = None;
                                 return Vec::new();
                             }
@@ -1519,7 +1573,7 @@ pub(crate) fn run(
             }
             vec![step]
         });
-    if !out.cancelled
+    if !out.outcome.is_cancelled()
         && let Bytes::Import(source) = &job.source
     {
         let upto = if job.origin.support != polylogue_sources::Support::Kept {
@@ -1529,18 +1583,16 @@ pub(crate) fn run(
         };
         source.locked().consume(upto);
     }
-    if out.cancelled {
+    if out.outcome.is_cancelled() {
         parse.clear();
         out.parsed_upto = job.start;
         out.parser_state = None;
-        out.failure_recorded = false;
-        out.restart = false;
         if new_blob.is_none() && extra.is_empty() {
             return (None, out);
         }
     }
     // The input's next range of this pass settles its names against these.
-    if out.error.is_none() && !out.restart && !job.store_only {
+    if out.outcome.is_ok() && !job.store_only {
         out.names = own_names.map(crate::chain_names::CarriedNames);
     }
     let batch = Batch {
