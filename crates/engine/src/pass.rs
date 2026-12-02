@@ -13,6 +13,50 @@ use polylogue_store::{
 };
 use std::collections::BTreeSet;
 
+/// Result of one watched-source and catch-up turn.
+struct TurnOutcome {
+    pass: Pass,
+    /// Watched paths still needing a turn (populated only when the watched-file
+    /// phase yielded before finishing). Empty once all watched files and
+    /// unlinks have been handled, even if catch-up or group recomputation still
+    /// has pending work.
+    remaining: HashSet<PathBuf>,
+    /// True once all watched files and unlinks for this turn were processed.
+    watched_finished: bool,
+    /// True once the unseen-file unlink check has run (or did not apply).
+    unseen_reconciled: bool,
+    /// Paths observed on disk during a full walk before an early yield, used
+    /// only when `!watched_finished && !unseen_reconciled && pass.full_scans > 0`.
+    seen_before_yield: HashSet<PathBuf>,
+}
+
+impl TurnOutcome {
+    fn watched_done(pass: Pass) -> Self {
+        Self {
+            pass,
+            remaining: HashSet::new(),
+            watched_finished: true,
+            unseen_reconciled: true,
+            seen_before_yield: HashSet::new(),
+        }
+    }
+
+    fn yielded(
+        pass: Pass,
+        remaining: HashSet<PathBuf>,
+        seen_before_yield: HashSet<PathBuf>,
+        unseen_reconciled: bool,
+    ) -> Self {
+        Self {
+            pass,
+            remaining,
+            watched_finished: false,
+            unseen_reconciled,
+            seen_before_yield,
+        }
+    }
+}
+
 /// The loop has one current phase. Worker and per-root work can report
 /// nested activity without counting the same time twice.
 struct PassProgress {
@@ -500,8 +544,9 @@ impl Engine {
         let mut progress = PassProgress::new();
         self.planned.clear();
         let result = (|| {
-            let (mut total, seen) = self.read_pass(true, &Default::default(), &mut progress)?;
-            let mut paths: std::collections::BTreeSet<_> = seen.into_iter().collect();
+            let outcome = self.read_pass(true, &Default::default(), &mut progress)?;
+            let mut total = outcome.pass;
+            let mut paths: std::collections::BTreeSet<_> = outcome.remaining.into_iter().collect();
             // A database capture can still be running after all other work ends:
             // pass again with what it wrote.
             while total.capture_pending && self.captures.pending() {
@@ -519,9 +564,13 @@ impl Engine {
                 if completed.finished && self.capture_checked.is_some() {
                     self.capture_checked = Some(Instant::now());
                 }
-                let (next, seen) = self.read_pass(false, &paths, &mut progress)?;
-                paths.extend(seen);
-                total.add(next);
+                let next = self.read_pass(false, &paths, &mut progress)?;
+                if next.watched_finished {
+                    paths.clear();
+                } else {
+                    paths.extend(next.remaining);
+                }
+                total.add(next.pass);
             }
             if !self.captures.pending() {
                 // A caller of one pass sees its result: the sessions it
@@ -592,7 +641,7 @@ impl Engine {
         discover: bool,
         paths: &std::collections::BTreeSet<PathBuf>,
         progress: &mut PassProgress,
-    ) -> Result<(Pass, HashSet<PathBuf>), EngineError> {
+    ) -> Result<TurnOutcome, EngineError> {
         if self
             .read_scope
             .as_ref()
@@ -601,19 +650,21 @@ impl Engine {
             self.discard_confirmed_state();
         }
         if self.poll_request() {
-            return Ok((
+            return Ok(TurnOutcome::yielded(
                 Pass {
                     capture_pending: true,
                     ..Pass::default()
                 },
+                paths.iter().cloned().collect(),
                 HashSet::new(),
+                true,
             ));
         }
         let retries = std::mem::take(&mut self.source_retries);
         let with_retries = (!retries.is_empty()).then(|| paths.union(&retries).cloned().collect());
         let result = (|| {
             let scope = self.cached_scope()?;
-            let mut result = self.read_turn(
+            let mut outcome = self.read_turn(
                 discover || (self.config.reads_sources && !self.watched_loaded),
                 with_retries.as_ref().unwrap_or(paths),
                 progress,
@@ -621,18 +672,21 @@ impl Engine {
             if self.yielding() {
                 // A plan can also queue an observation without any byte
                 // jobs. Confirm it before retaining the watched state.
-                result.0.record_writes(self.flush_writes()?);
-                result.1.extend(retries.iter().cloned());
+                outcome.pass.record_writes(self.flush_writes()?);
+                if !retries.is_empty() {
+                    outcome.remaining.extend(retries.iter().cloned());
+                    outcome.watched_finished = false;
+                }
             }
             // A completed reset can race the last SQL read. Its cached progress
             // cannot establish completion in the new scope.
             if let Err(error) = scope.check() {
-                if let Some(failure) = polylogue_model::Failure::joined(&result.0.errors) {
+                if let Some(failure) = polylogue_model::Failure::joined(&outcome.pass.errors) {
                     return Err(polylogue_store::StoreError::Failed(failure).into());
                 }
                 return Err(error.into());
             }
-            Ok(result)
+            Ok(outcome)
         })();
         result.map_err(|error| match error {
             EngineError::Stopped => EngineError::Stopped,
@@ -673,7 +727,7 @@ impl Engine {
         discover: bool,
         paths: &std::collections::BTreeSet<PathBuf>,
         progress: &mut PassProgress,
-    ) -> Result<(Pass, HashSet<PathBuf>), EngineError> {
+    ) -> Result<TurnOutcome, EngineError> {
         progress.enter("loading source state");
         let continuing = self.pass_open;
         self.load()?;
@@ -756,7 +810,7 @@ impl Engine {
                 })
             })
         {
-            return Ok((pass, HashSet::new()));
+            return Ok(TurnOutcome::watched_done(pass));
         }
         // The asset lookup comes from stored observations and sidecars, so
         // after an index rebuild it is in place before any message that
@@ -785,10 +839,12 @@ impl Engine {
         let mut planned = HashSet::new();
         changed_plans.retain(|plan| planned.insert(plan.input.id.clone()));
         let mut changed_inputs = (changed_plans.len() + self.rollout_captures.len()) as u64;
+        let mut changed_paths_for_yield = Vec::new();
         if !changed_plans.is_empty() || !self.rollout_captures.is_empty() {
             progress.enter("storing and reading changed files");
             let changed_paths: Vec<PathBuf> =
                 changed_plans.iter().map(|plan| plan.path.clone()).collect();
+            changed_paths_for_yield = changed_paths.clone();
             self.execute_plans(changed_plans, &mut pass)?;
             // A changed file whose new bytes were stored with its chain
             // still behind (a chain catch-up had not parsed yet) is read now,
@@ -805,10 +861,16 @@ impl Engine {
             }
         }
         if self.poll_request() {
-            seen.extend(fresh.into_iter().chain(found).map(|file| file.path));
+            let mut remaining: HashSet<PathBuf> = fresh
+                .into_iter()
+                .chain(found)
+                .map(|file| file.path)
+                .collect();
+            seen.extend(remaining.iter().cloned());
+            remaining.extend(changed_paths_for_yield);
             pass.inputs_changed = changed_inputs;
             pass.capture_pending = true;
-            return Ok((pass, seen));
+            return Ok(TurnOutcome::yielded(pass, remaining, seen, false));
         }
         progress.enter("planning file reads");
         let mut fresh = self.plan_found(fresh, Priority::Bulk, &mut pass, &mut seen)?;
@@ -823,16 +885,20 @@ impl Engine {
         fresh = collect::interleave_origins(fresh, |plan| plan.origin.name);
         self.order_new_work(&mut fresh);
         changed_inputs += (fresh.len() + self.rollout_captures.len()) as u64;
+        let fresh_paths_for_yield: Vec<PathBuf> =
+            fresh.iter().map(|plan| plan.path.clone()).collect();
         if !fresh.is_empty() || !self.rollout_captures.is_empty() {
             progress.enter("storing and reading new files");
             self.execute_plans(fresh, &mut pass)?;
         }
         if self.poll_request() {
             // The files found and not yet planned go to the next pass.
-            seen.extend(found.into_iter().map(|f| f.path));
+            let mut remaining: HashSet<PathBuf> = found.into_iter().map(|f| f.path).collect();
+            seen.extend(remaining.iter().cloned());
+            remaining.extend(fresh_paths_for_yield);
             pass.inputs_changed = changed_inputs;
             pass.capture_pending = true;
-            return Ok((pass, seen));
+            return Ok(TurnOutcome::yielded(pass, remaining, seen, false));
         }
         progress.enter("planning file reads");
         let mut plans = self.plan_found(found, Priority::Bulk, &mut pass, &mut seen)?;
@@ -894,6 +960,7 @@ impl Engine {
             progress.enter("storing and reading changed files");
         }
         let errors_before = pass.errors.len();
+        let plan_paths: HashSet<PathBuf> = plans.iter().map(|plan| plan.path.clone()).collect();
         self.execute_plans(plans, &mut pass)?;
         // Chains this turn's file work failed on for something other than
         // their bytes are tried again in a later turn, not by this turn's
@@ -906,10 +973,10 @@ impl Engine {
         }
         if self.yielding() {
             pass.capture_pending = true;
-            return Ok((pass, seen));
+            return Ok(TurnOutcome::yielded(pass, plan_paths, HashSet::new(), true));
         }
         if self.archive.stop().is_cancelled() {
-            return Ok((pass, seen));
+            return Ok(TurnOutcome::watched_done(pass));
         }
         // Stored chains pending a parse, newest first, until a watched
         // source changes or a request needs the loop.
@@ -926,11 +993,11 @@ impl Engine {
         };
         if self.yielding() || live_waiting {
             pass.capture_pending = true;
-            return Ok((pass, seen));
+            return Ok(TurnOutcome::watched_done(pass));
         }
         if self.poll_request() {
             pass.capture_pending = true;
-            return Ok((pass, seen));
+            return Ok(TurnOutcome::watched_done(pass));
         }
         if deferred_database && pass.errors.is_empty() && !self.captures.pending() {
             // Local parsing may have made a deferred database runnable. Start
@@ -939,12 +1006,10 @@ impl Engine {
             self.capture_databases(&[], false, &mut pass)?;
         }
         // Session summaries are drained by the writer's summary worker
-        // beside the parses, newest first; the loop is idle only once they are.
-        // Session summaries are drained by the writer's summary worker
         // beside the parses; the loop waits for them without running turns.
         pass.capture_pending |= self.captures.pending() || self.catch_up.running();
         self.pass_open = pass.capture_pending;
-        Ok((pass, seen))
+        Ok(TurnOutcome::watched_done(pass))
     }
 
     /// Numbers the bulk work of a turn's new files in the order it is read:
@@ -2793,9 +2858,10 @@ impl Engine {
                     summary.work.archive_write.add(stopped.archive_write);
                     return Ok(self.stopped(summary));
                 }
-                Ok((pass, seen)) => {
+                Ok(outcome) => {
                     // Imports a build answered while it ran.
                     let yielded = self.yielding();
+                    let pass = outcome.pass;
                     pending = pass.capture_pending
                         || yielded
                         || self
@@ -2804,25 +2870,26 @@ impl Engine {
                             .is_some_and(watch::Roots::has_deferred);
                     if yielded {
                         self.pass_open = true;
-                        if pass.full_scans > 0 {
+                    }
+                    completed = true;
+                    if outcome.watched_finished {
+                        changed.clear();
+                        notices = FileNotices::default();
+                    } else {
+                        if yielded && pass.full_scans > 0 && !outcome.unseen_reconciled {
                             // A completed walk can yield before reconciling
                             // paths it did not find, including a missed unlink.
                             changed.extend(
                                 self.inputs
                                     .iter()
                                     .filter(|(path, state)| {
-                                        state.facts.is_some() && !seen.contains(*path)
+                                        state.facts.is_some()
+                                            && !outcome.seen_before_yield.contains(*path)
                                     })
                                     .map(|(path, _)| path.clone()),
                             );
                         }
-                    }
-                    completed = true;
-                    if pass.capture_pending || yielded {
-                        changed.extend(seen);
-                    } else {
-                        changed.clear();
-                        notices = FileNotices::default();
+                        changed.extend(outcome.remaining);
                     }
                     // A request can arrive before a requested walk starts.
                     discover &= yielded && pass.full_scans == 0;
@@ -3139,7 +3206,7 @@ impl Engine {
         notices: &mut FileNotices,
     ) {
         if let LoopMsg::Sweep = message {
-            self.catch_up.sweep_again();
+            self.catch_up.restart();
             return;
         }
         let LoopMsg::Import {

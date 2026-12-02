@@ -107,3 +107,81 @@ fn highlight_offsets_are_characters() {
     // "zażółć gęślą jaźń " is 18 characters and 26 bytes.
     assert_eq!(snippet["marks"], serde_json::json!([[18, 24]]));
 }
+
+#[test]
+fn word_search_isolates_why_ctes_and_hydrates_without_search_ctes() {
+    let fixture = fixture();
+    let program = compile("alpha", &opts(&[])).unwrap();
+    let crate::query::compile::Statements::Keyed(keyed) = &program.statements else {
+        panic!("expected keyed statements for word search");
+    };
+    let search = keyed.search.as_ref().expect("expected text search plans");
+    assert_eq!(
+        keyed.keys.matches("_sessions AS MATERIALIZED").count(),
+        1,
+        "keys SQL leaked why-clause CTE: {}",
+        keyed.keys
+    );
+    assert_eq!(
+        search.by_index.matches("_sessions AS MATERIALIZED").count(),
+        1,
+        "by_index SQL leaked unbounded why-clause CTE: {}",
+        search.by_index
+    );
+    assert_eq!(
+        keyed.count.matches("_sessions AS MATERIALIZED").count(),
+        1,
+        "count SQL leaked why-clause CTE: {}",
+        keyed.count
+    );
+    assert!(
+        !keyed.rows.starts_with("WITH "),
+        "hydration SQL must not materialize search CTEs: {}",
+        keyed.rows
+    );
+    assert_eq!(program.why.len(), 1);
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let rows = reader.query_rows(&program).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], "claude-code:snippets");
+    // Empty-result explanation query for the clause remains executable.
+    let empty = compile("alpha nonexistentwordxyz", &opts(&[])).unwrap();
+    let params = crate::selection::values(&empty.params);
+    let report = crate::query::execute::why(&reader, &empty, &params).unwrap();
+    let alpha = report.iter().find(|e| e.clause == "alpha").unwrap();
+    let missing = report
+        .iter()
+        .find(|e| e.clause == "nonexistentwordxyz")
+        .unwrap();
+    assert_eq!(alpha.matches, 1);
+    assert_eq!(missing.matches, 0);
+}
+
+#[test]
+fn session_since_uses_last_active_index_with_period_bound() {
+    let fixture = fixture();
+    let program = compile("since:1970-01-01T00:00:01Z", &opts(&[])).unwrap();
+    let crate::query::compile::Statements::Keyed(keyed) = &program.statements else {
+        panic!("expected keyed statements for session listing");
+    };
+    assert!(
+        keyed.keys.contains("session_last_active_period"),
+        "session since: must bound last_active_at with session_last_active_period: {}",
+        keyed.keys
+    );
+    assert!(
+        keyed.keys.contains("s.last_active_at >="),
+        "session since: must emit indexable s.last_active_at lower bound: {}",
+        keyed.keys
+    );
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let rows = reader.query_rows(&program).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], "claude-code:snippets");
+
+    let later = compile("since:1970-01-01T00:00:10Z", &opts(&[])).unwrap();
+    let rows = reader.query_rows(&later).unwrap();
+    assert!(rows.is_empty());
+}

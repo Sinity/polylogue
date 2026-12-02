@@ -27,4 +27,10 @@ pub const STEPS: &[InPlaceStep] = &[
               ALTER TABLE import_asset_metadata ADD COLUMN blob BLOB;
               CREATE INDEX import_asset_metadata_container ON import_asset_metadata(container, source_id) WHERE container IS NOT NULL;",
     },
+    InPlaceStep {
+        name: "index session period lengths for time bounds",
+        group: "session",
+        sql: "CREATE INDEX session_started_period ON session(started_until - started_at) WHERE started_until IS NOT NULL;
+              CREATE INDEX session_last_active_period ON session(last_active_until - last_active_at) WHERE last_active_until IS NOT NULL;",
+    },
 ];

@@ -697,6 +697,12 @@ impl Reader<'_> {
         Ok(position)
     }
 
+    /// Current `(index_instance, parsing_position)` from `index.db` metadata.
+    pub fn parsing_position_mark(&self) -> Result<(String, i64)> {
+        let position = self.parsing_position()?;
+        Ok((position.index_instance, position.commit))
+    }
+
     fn census_position(&self) -> Result<CensusPosition> {
         Ok(CensusPosition {
             parsing: self.parsing_position()?,

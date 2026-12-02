@@ -204,7 +204,9 @@ fn a_walk_error_before_an_import_keeps_watched_checkpoints_and_schedules() {
     wait_for(|| yielding.load(std::sync::atomic::Ordering::Acquire));
     drop(release);
 
-    let (mut engine, (paused, seen)) = run.join().unwrap();
+    let (mut engine, paused_outcome) = run.join().unwrap();
+    let paused = paused_outcome.pass;
+    let seen = paused_outcome.remaining;
     assert!(paused.capture_pending);
     assert_eq!(paused.full_scans, 1);
     assert_eq!(paused.errors.len(), 1, "{paused:?}");
@@ -227,9 +229,10 @@ fn a_walk_error_before_an_import_keeps_watched_checkpoints_and_schedules() {
         &mut FileNotices::default(),
     );
     assert_eq!(reply.try_recv().unwrap().unwrap().imported, [exported]);
-    let (resumed, _) = engine
+    let resumed = engine
         .read_pass(false, &seen.into_iter().collect(), &mut PassProgress::new())
-        .unwrap();
+        .unwrap()
+        .pass;
     assert_eq!(resumed.full_scans, 0);
     assert_eq!(engine.collectors_at, Some(collectors_at));
     assert_eq!(home.texts("watched"), ["stored"]);
@@ -245,13 +248,14 @@ fn a_rejected_disappearance_is_retried_after_the_writer_flush() {
     std::fs::remove_file(&gone).unwrap();
 
     fault::arm("write.archive_commit", "", Action::Fail, 0, u32::MAX);
-    let (failed, _) = engine
+    let failed = engine
         .read_pass(
             false,
             &BTreeSet::from([gone.clone()]),
             &mut PassProgress::new(),
         )
-        .unwrap();
+        .unwrap()
+        .pass;
     fault::clear();
     assert!(
         failed.errors.iter().any(|error| error
@@ -276,9 +280,10 @@ fn a_rejected_disappearance_is_retried_after_the_writer_flush() {
     // A notified-file turn can load the checkpoint cache before the next
     // ordinary pass. No second notice of the disappearance arrives.
     engine.load().unwrap();
-    let (retry, _) = engine
+    let retry = engine
         .read_pass(false, &BTreeSet::new(), &mut PassProgress::new())
-        .unwrap();
+        .unwrap()
+        .pass;
     assert!(retry.errors.is_empty(), "{retry:?}");
     assert_eq!(retry.full_scans, 0);
     assert!(observed().is_none());
@@ -437,4 +442,53 @@ fn an_import_already_queued_does_not_consume_the_requested_source_walk() {
     assert_eq!(report.imported, [exported]);
     assert_eq!(summary.work.full_scans, 1);
     assert_eq!(home.texts("missed"), ["missing before the walk"]);
+}
+
+#[test]
+fn catch_up_pause_does_not_requeue_unchanged_watched_files() {
+    let home = ClaudeHome::new();
+    let mut all_paths = BTreeSet::new();
+    for i in 0..8 {
+        let path = home.file(&format!("unchanged-{i}.jsonl"));
+        std::fs::write(
+            &path,
+            claude_user(&format!("u-{i}"), &format!("sess-{i}"), "steady"),
+        )
+        .unwrap();
+        all_paths.insert(path);
+    }
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 1 << 20);
+    assert!(engine.run_pass().unwrap().errors.is_empty());
+
+    // Force a fresh full catch-up sweep whose page size (4 inputs at 1 worker)
+    // is smaller than the 8 stored inputs, and age last_source_walk so
+    // catch_up pauses between pages with live_waiting=true.
+    engine.config.workers = 1;
+    engine.catch_up.restart();
+    engine.last_source_walk = Some(Instant::now() - SOURCE_RECONCILE_EVERY);
+    let mut progress = PassProgress::new();
+    let outcome = engine.read_pass(false, &all_paths, &mut progress).unwrap();
+    assert!(outcome.pass.capture_pending);
+    assert!(engine.catch_up.running());
+    assert!(outcome.watched_finished);
+    assert!(
+        outcome.remaining.is_empty(),
+        "unchanged watched files must not be re-queued when catch-up pauses: {:?}",
+        outcome.remaining
+    );
+
+    // Finish the sweep cleanly, then verify a periodic discover check with no
+    // new archive commits finishes immediately without starting another sweep.
+    engine.last_source_walk = Some(Instant::now());
+    let finished = engine
+        .read_pass(false, &BTreeSet::new(), &mut PassProgress::new())
+        .unwrap();
+    assert!(!finished.pass.capture_pending);
+    assert!(!engine.catch_up.running());
+
+    engine.catch_up.sweep_again();
+    let mut pass = Pass::default();
+    assert!(!engine.catch_up(&mut pass).unwrap());
+    assert!(!engine.catch_up.running());
+    assert!(!engine.catch_up_pending().unwrap());
 }
