@@ -145,12 +145,13 @@ fn append_record(
     let at = startup.client.clock.now();
     let ns = at.as_nanosecond();
     let event_id = request_id(at)?;
+    let proc_identity = crate::live_events::identity(process);
     let mut line = json!({
         "event_id": event_id,
         "at_ns": ns.to_string(),
         "event": event,
         "harness_pid": process,
-        "harness_start": crate::live_events::identity(process).map(|i| i.start),
+        "harness_start": proc_identity.as_ref().map(|i| i.start),
         "provider": harness.origin(),
     });
     match payload {
@@ -180,7 +181,8 @@ fn append_record(
     }
     let mut line = serde_json::to_vec(&line)?;
     line.push(b'\n');
-    spool::append(dir, process, &line)?;
+    let key = spool::ProcessKey::from_identity(process, proc_identity.as_ref());
+    spool::append(dir, &key, &line)?;
     Ok(event_id)
 }
 

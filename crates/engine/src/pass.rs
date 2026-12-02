@@ -1403,6 +1403,9 @@ impl Engine {
         let st = self.inputs.get_mut(path).expect("tracked input");
         let mut frozen_file = None;
         if may_rejoin || was_grown {
+            let owned_append = was_grown
+                && st.origin.owned_append_only
+                && path.starts_with(self.config.spool_dir(st.origin.name));
             let reader = self.reads.reader()?;
             let progress = reader.latest_chain(&st.input_id)?.filter(|progress| {
                 progress.stored > 0
@@ -1411,13 +1414,45 @@ impl Engine {
                     // prove the bytes the engine would reuse.
                     && progress.stored >= st.stored
             });
-            let prefix = progress.as_ref().and_then(|progress| {
-                reader
-                    .stored_chain(&st.input_id, progress.chain, progress.stored)
-                    .ok()
-            });
+            let owned_tail = if owned_append {
+                progress.as_ref().and_then(|progress| {
+                    let tail_len = progress.stored.min(read::OWNED_APPEND_TAIL_BYTES);
+                    let start = progress.stored - tail_len;
+                    reader
+                        .stored_range(
+                            &st.input_id,
+                            progress.chain,
+                            start,
+                            progress.stored,
+                            &self.blobs,
+                        )
+                        .ok()
+                })
+            } else {
+                None
+            };
+            let prefix = if owned_tail.is_none() {
+                progress.as_ref().and_then(|progress| {
+                    reader
+                        .stored_chain(&st.input_id, progress.chain, progress.stored)
+                        .ok()
+                })
+            } else {
+                None
+            };
             drop(reader);
-            let matches = if let Some(prefix) = prefix {
+            let matches = if let (Some(progress), Some(tail)) = (progress.as_ref(), owned_tail) {
+                let (equal, frozen) = read::stored_tail_intact(
+                    path,
+                    now,
+                    progress.stored,
+                    &tail,
+                    &self.archive.staging_dir(),
+                    work,
+                )?;
+                frozen_file = frozen;
+                equal
+            } else if let Some(prefix) = prefix {
                 let (equal, frozen) = read::stored_prefix_intact(
                     path,
                     now,

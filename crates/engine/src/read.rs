@@ -172,6 +172,73 @@ pub(crate) fn stored_prefix_intact(
     }
 }
 
+/// Trailing window verified on same-inode appends to Polylogue's own
+/// append-only spool files.
+pub(crate) const OWNED_APPEND_TAIL_BYTES: u64 = 4096;
+
+fn compare_tail(file: &mut File, offset: u64, expected_tail: &[u8]) -> io::Result<bool> {
+    file.seek(SeekFrom::Start(offset))?;
+    let mut actual = vec![0u8; expected_tail.len()];
+    read_exact_checked(file, &mut actual)?;
+    Ok(actual == expected_tail)
+}
+
+/// Verifies continuity for a live owned append-only spool file by checking
+/// only the trailing window of the stored prefix at its exact offset.
+/// External transcripts and imported files never call this; they always use
+/// [`stored_prefix_intact`].
+pub(crate) fn stored_tail_intact(
+    path: &Path,
+    expected: FileFacts,
+    stored_length: u64,
+    tail: &[u8],
+    staging: &Path,
+    work: &mut FileCaptureWork,
+) -> io::Result<(bool, Option<FrozenFile>)> {
+    let _doing =
+        polylogue_store::activity::doing_on("comparing a spool tail", path.display().to_string());
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok((false, None)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(source_changed(
+                "source file disappeared before comparing its tail",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    let tail_len = tail.len() as u64;
+    let offset = stored_length.saturating_sub(tail_len);
+    let started = Instant::now();
+    let compare = (|| {
+        if FileFacts::of(&file.metadata()?) != expected || stored_length > expected.size {
+            return Err(source_changed(
+                "source file changed before comparing its tail",
+            ));
+        }
+        let equal = compare_tail(&mut file, offset, tail)?;
+        work.prefix_bytes += tail_len;
+        check_source(&file, path, expected)?;
+        Ok(equal)
+    })();
+    work.prefix_seconds += started.elapsed().as_secs_f64();
+    match compare {
+        Ok(equal) => Ok((equal, None)),
+        Err(error) if changed(&error) => {
+            let Some(mut source) = GrowingFile::open(path, expected, staging)? else {
+                return Err(error);
+            };
+            let started = Instant::now();
+            let compared = compare_tail(&mut source.file, offset, tail);
+            work.prefix_bytes += tail_len;
+            work.prefix_seconds += started.elapsed().as_secs_f64();
+            let snapshot = source.finish(path)?;
+            Ok((compared?, snapshot))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn changed(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|error| {
         matches!(

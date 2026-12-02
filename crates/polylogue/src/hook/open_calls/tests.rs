@@ -138,39 +138,133 @@ fn a_reused_pid_never_applies_another_harnesses_hook_identity() {
 }
 
 #[test]
-fn rollback_and_rotation_preserve_open_call_attribution() {
+fn upgrade_across_activation_and_torn_last_line_preserve_open_call_attribution() {
     let directory = tempfile::tempdir().unwrap();
-    let legacy = directory.path().join("17.ndjson");
+    let legacy_seg = spool::legacy_segment_path(directory.path(), 17, 0);
+    let key = spool::ProcessKey::Identified {
+        boot: "boot-upgrade".into(),
+        pid: 17,
+        start: 100,
+    };
     let registry = OpenCalls::new(directory.path().into());
     let caller = caller_details(Some("call"));
+
+    // Pre-upgrade hook wrote to a legacy 20-digit segment with matching start time.
     let mut start = event("PreToolUse", "old", Some("call"), Some("old-worker"));
     start["at_ns"] = json!("100");
-    append(&legacy, start);
-
-    let mut large = event("Notification", "old", None, None);
-    large["at_ns"] = json!("200");
-    large["payload"]["body"] = json!("x".repeat(spool::SEGMENT_BYTES as usize));
-    spool::append(directory.path(), 17, format!("{large}\n").as_bytes()).unwrap();
+    start["harness_start"] = json!(100);
+    append(&legacy_seg, start);
     assert_eq!(
-        registry.identity(&caller).unwrap().agent_id.as_deref(),
+        registry
+            .identity_for_key(&key, &caller)
+            .unwrap()
+            .agent_id
+            .as_deref(),
         Some("old-worker")
     );
 
+    // New hook writes to the per-process-lifetime file, including a large event
+    // (> 64 KiB) without creating a second file.
+    let mut large = event("Notification", "old", None, None);
+    large["at_ns"] = json!("200");
+    large["harness_start"] = json!(100);
+    large["payload"]["body"] = json!("x".repeat(80 << 10));
+    spool::append(directory.path(), &key, format!("{large}\n").as_bytes()).unwrap();
+    assert_eq!(
+        registry
+            .identity_for_key(&key, &caller)
+            .unwrap()
+            .agent_id
+            .as_deref(),
+        Some("old-worker")
+    );
+
+    // Simulate a torn last line in the new spool, followed by a clean PostToolUse.
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(spool::path(directory.path(), &key))
+            .unwrap();
+        f.write_all(b"{\"event\":\"Notification\",\"torn\":")
+            .unwrap();
+    }
     let mut finished = event("PostToolUse", "old", Some("call"), None);
     finished["at_ns"] = json!("300");
-    spool::append(directory.path(), 17, format!("{finished}\n").as_bytes()).unwrap();
-    assert!(registry.identity(&caller).is_none());
-    assert_eq!(spool::segments(directory.path(), 17).unwrap(), [0, 1]);
+    finished["harness_start"] = json!(100);
+    spool::append(directory.path(), &key, format!("{finished}\n").as_bytes()).unwrap();
+    assert!(registry.identity_for_key(&key, &caller).is_none());
 
-    // A rolled-back hook can still write its old file. A new daemon reading
-    // both layouts should keep the later open call, even on a cold start.
+    // A new call opened after recovery is visible on both warm and cold readers.
     let mut reopened = event("PreToolUse", "new", Some("call"), Some("new-worker"));
     reopened["at_ns"] = json!("400");
-    append(&legacy, reopened);
+    reopened["harness_start"] = json!(100);
+    spool::append(directory.path(), &key, format!("{reopened}\n").as_bytes()).unwrap();
     for installed in [registry, OpenCalls::new(directory.path().into())] {
         assert_eq!(
-            installed.identity(&caller).unwrap().agent_id.as_deref(),
+            installed
+                .identity_for_key(&key, &caller)
+                .unwrap()
+                .agent_id
+                .as_deref(),
             Some("new-worker")
         );
     }
+}
+
+#[test]
+fn pid_reuse_with_different_start_time_never_inherits_prior_open_calls() {
+    let directory = tempfile::tempdir().unwrap();
+    let old_key = spool::ProcessKey::Identified {
+        boot: "boot-reuse".into(),
+        pid: 17,
+        start: 100,
+    };
+    let new_key = spool::ProcessKey::Identified {
+        boot: "boot-reuse".into(),
+        pid: 17,
+        start: 200,
+    };
+    let registry = OpenCalls::new(directory.path().into());
+    let caller = caller_details(Some("call"));
+
+    // Prior process lifetime wrote to both a legacy segment and its own spool.
+    let mut old_legacy = event("PreToolUse", "old-sess", Some("call"), Some("old-agent"));
+    old_legacy["at_ns"] = json!("100");
+    old_legacy["harness_start"] = json!(100);
+    append(
+        &spool::legacy_segment_path(directory.path(), 17, 0),
+        old_legacy.clone(),
+    );
+    spool::append(
+        directory.path(),
+        &old_key,
+        format!("{old_legacy}\n").as_bytes(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        registry
+            .identity_for_key(&old_key, &caller)
+            .unwrap()
+            .agent_id
+            .as_deref(),
+        Some("old-agent")
+    );
+    // Reused PID with a new start time must not see the prior process's open call.
+    assert!(registry.identity_for_key(&new_key, &caller).is_none());
+
+    // Once the new process opens its own call, it resolves only its own session.
+    let mut fresh = event("PreToolUse", "new-sess", Some("call"), Some("new-agent"));
+    fresh["at_ns"] = json!("200");
+    fresh["harness_start"] = json!(200);
+    spool::append(directory.path(), &new_key, format!("{fresh}\n").as_bytes()).unwrap();
+    assert_eq!(
+        registry
+            .identity_for_key(&new_key, &caller)
+            .unwrap()
+            .agent_id
+            .as_deref(),
+        Some("new-agent")
+    );
 }
