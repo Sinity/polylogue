@@ -36,6 +36,9 @@ fn stop_during_a_pass_keeps_committed_rows() {
         fault::wait_held_within(std::time::Duration::from_secs(30)),
         "no thread reached the held point"
     );
+    // What the worker handed over before the held parse is committed by the
+    // writer's own threads; wait for that commit before cancelling.
+    daemon.daemon.writes.flush_rows().unwrap();
     // The held parser returns once the stop is made; the stop does not wait
     // for the queued sessions.
     let _release = daemon.daemon.archive.stop().on_cancel(fault::release);
