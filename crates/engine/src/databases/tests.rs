@@ -363,7 +363,7 @@ fn a_database_pass_yields_when_its_waiting_parser_has_no_local_work() {
         .unwrap();
     assert!(deferred);
     assert!(!changed);
-    assert!(!discovering.capture_pending);
+    assert!(!discovering.more_work);
     assert!(
         !engine.captures.pending(),
         "confirmed bytes need their first parse"
@@ -385,7 +385,7 @@ fn a_database_pass_yields_when_its_waiting_parser_has_no_local_work() {
     std::fs::remove_file(&db).unwrap();
     let pass = engine.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
-    assert!(!pass.capture_pending);
+    assert!(!pass.more_work);
     assert_eq!(pass.bytes_read, 0);
     assert!(!engine.captures.pending());
     assert_eq!(

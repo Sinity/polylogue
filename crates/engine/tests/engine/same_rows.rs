@@ -334,7 +334,7 @@ impl Measured {
             let pass = engine.run_pass().expect("a pass");
             assert!(pass.errors.is_empty(), "{:?}", pass.errors);
             segment_syncs += pass.segment_syncs;
-            if pass.inputs_changed == 0 && !pass.capture_pending {
+            if pass.inputs_changed == 0 && !pass.more_work {
                 break;
             }
         }
