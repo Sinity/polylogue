@@ -438,7 +438,7 @@ fn paths_outside_the_declarations_are_no_side_files() {
         ("pi", "/home/op/.pi/agent/sessions/a.jsonl"),
         (
             "hook-spool",
-            "/home/op/.local/state/polylogue/hooks/a.jsonl",
+            "/home/op/.local/state/polylogue/hooks/a.ndjson",
         ),
         ("no-such-origin", "/home/op/.claude/debug/a.txt"),
         // Places no tool declares.

@@ -203,7 +203,6 @@ A mistyped `--origin` gives one `bad_value` error listing the importable origins
 | OpenAI chat array | only with `--origin openai-chat`, since the shape has no reliable structure | `openai-chat` |
 | aider | `.aider.llm.history` and `.aider.chat.history.md`, together or each on its own (by name and first line) | `aider`: the LLM history is the session, the Markdown a companion document |
 | Polylogue bundle | the bundle manifest ([reading.md](reading.md#writing-out)) | the bundle's own records |
-| Hook spool lines in the older line shapes | only with `--origin hook-spool`: per-session `.jsonl`, `carriers/<harness>/<date>/<pid>.ndjson` | the payload's origin |
 | Browser captures in the older envelope | only with `--origin browser-capture`: `browser_llm_session` v1 envelopes | the payload's origin |
 | Python Polylogue's vector stores | only with `--origin python-vectors`: a sqlite-vec `message_embeddings` store, read through its backing tables | vectors ([search.md](search.md#what-is-embedded)) |
 | A live-origin file outside its root | only with `--origin NAME`, or when the path keeps the harness's own layout; an origin with no parser yet is stored and waits for one | that origin |

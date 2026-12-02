@@ -115,9 +115,9 @@ fn hook_record(fixture: &WriterArchive, number: usize, session: Option<&str>) {
     let input = format!("hook-{number}");
     let mut record = serde_json::json!({
         "event_id": format!("e{number}"),
-        "event_type": "Stop",
+        "event": "Stop",
         "provider": "codex",
-        "observed_at_ms": number,
+        "at_ns": (1_790_531_444_000_000_000_u64 + number as u64).to_string(),
         "payload": {"reason": "finished"},
     });
     if let Some(session) = session {
@@ -126,7 +126,7 @@ fn hook_record(fixture: &WriterArchive, number: usize, session: Option<&str>) {
     let mut bytes = serde_json::to_vec(&record).unwrap();
     bytes.push(b'\n');
     let parsed = polylogue_sources::parse::run(
-        &polylogue_sources::hook_spool::HookSpool::default(),
+        &polylogue_sources::hook_spool::HookSpool,
         &mut polylogue_sources::lines::NoState::default(),
         &bytes,
         0,
