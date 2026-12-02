@@ -64,6 +64,8 @@ CREATE INDEX session_repo_root ON session(repo_root) WHERE repo_root IS NOT NULL
 CREATE INDEX session_live_commit_number ON session(live_commit_number) WHERE live_commit_number IS NOT NULL;
 CREATE INDEX session_summary_commit_number ON session(summary_commit_number) WHERE summary_commit_number IS NOT NULL;
 CREATE INDEX session_last_active ON session(last_active_at, id);
+CREATE INDEX session_started_period ON session(started_until - started_at) WHERE started_until IS NOT NULL;
+CREATE INDEX session_last_active_period ON session(last_active_until - last_active_at) WHERE last_active_until IS NOT NULL;
 
 -- One working directory a session recorded, kept equal to the session row
 -- by the triggers below so `cwd:` is a key range.

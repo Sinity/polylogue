@@ -306,6 +306,56 @@ impl Reader<'_> {
             .and_then(|row| row.into_pending(versions)))
     }
 
+    /// Inputs whose revisions or observations committed in `(after, through]`,
+    /// ordered newest first by `catch_up_order`. An incremental catch-up sweep
+    /// checks only these inputs instead of walking the whole archive.
+    pub fn captured_inputs_between(&self, after: u64, through: u64) -> Result<Vec<String>> {
+        if after >= through {
+            return Ok(Vec::new());
+        }
+        let after = i64::try_from(after)
+            .map_err(|_| StoreError::internal("inputs commit exceeds SQLite's integer range"))?;
+        let through = i64::try_from(through)
+            .map_err(|_| StoreError::internal("inputs commit exceeds SQLite's integer range"))?;
+        let token = self.scope_token();
+        let inputs = self.conn()?.values(
+            "WITH touched AS (
+                 SELECT r.input FROM inputs.revision r WHERE r.commit_number > ?1 AND r.commit_number <= ?2
+                 UNION
+                 SELECT o.input FROM inputs.observation o WHERE o.commit_number > ?1 AND o.commit_number <= ?2
+             )
+             SELECT t.input FROM touched t
+             LEFT JOIN catch_up_order w ON w.input = t.input
+             ORDER BY w.observed_at DESC, t.input DESC",
+            params![after, through],
+        )?;
+        token.check()?;
+        Ok(inputs)
+    }
+
+    /// Pending chains of `selected` inputs through `through`, under `versions`,
+    /// in catch-up order.
+    pub fn pending_chains_for(
+        &self,
+        selected: &[&str],
+        versions: &[(String, String)],
+        through: u64,
+    ) -> Result<Vec<PendingChain>> {
+        if selected.is_empty() {
+            return Ok(Vec::new());
+        }
+        let token = self.scope_token();
+        let through = i64::try_from(through)
+            .map_err(|_| StoreError::internal("inputs commit exceeds SQLite's integer range"))?;
+        let chains = self
+            .chain_rows(selected, Some(through))?
+            .into_iter()
+            .filter_map(|row| row.into_pending(versions))
+            .collect();
+        token.check()?;
+        Ok(chains)
+    }
+
     /// Every chain of `selected` with its parse state, in catch-up order;
     /// with `through`, only archive rows committed through that inputs
     /// commit.

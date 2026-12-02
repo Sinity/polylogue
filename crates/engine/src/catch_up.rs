@@ -13,6 +13,7 @@
 
 use crate::*;
 use polylogue_store::read::OrderKey;
+use std::collections::VecDeque;
 
 /// Inputs whose pending chains one page plans, per parse worker. A watched
 /// change is taken up between pages, so a page is kept to a few tasks per
@@ -24,55 +25,72 @@ const RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// Where the sweep stands. Kept in memory only: a restarted daemon begins a
 /// new sweep at the newest input, and the index's parse states make every
-/// chain parsed already cost one read.
+/// chain parsed already cost one read. Once a sweep finishes cleanly through
+/// an inputs commit, later checks inspect only inputs committed after it
+/// unless parser versions change or a full restart is requested.
 #[derive(Debug, Default)]
 pub(crate) struct CatchUp {
     /// The sweep in progress: its bound, the parser versions it plans for,
-    /// and the key of the last input it planned.
+    /// and its progress cursor.
     running: Option<Sweep>,
-    /// The parser versions of the last sweep that reached the end of the
-    /// order.
-    finished: Option<Vec<(String, String)>>,
+    /// The bound and parser versions of the last sweep that finished cleanly.
+    finished: Option<FinishedSweep>,
     /// When a sweep that met a failure not of a chain's bytes may run again.
     retry_at: Option<Instant>,
-    /// Chains were left pending after the running sweep took its bound:
-    /// another sweep follows it.
+    /// Another check is requested once the running sweep ends (or now if none
+    /// runs): inspects inputs committed after `finished.through`.
     again: bool,
+}
+
+#[derive(Debug)]
+struct FinishedSweep {
+    through: u64,
+    versions: Vec<(String, String)>,
 }
 
 #[derive(Debug)]
 struct Sweep {
     through: u64,
     versions: Vec<(String, String)>,
-    after: Option<OrderKey>,
+    kind: SweepKind,
     failed: bool,
 }
 
+#[derive(Debug)]
+enum SweepKind {
+    /// Walk every input in `catch_up_order`, newest first.
+    Full { after: Option<OrderKey> },
+    /// Check only inputs whose revisions or observations committed after the
+    /// last clean sweep's bound.
+    Since { remaining: VecDeque<String> },
+}
+
 impl CatchUp {
-    /// Forget the sweep: the next one starts at the newest input.
+    /// Forget the sweep: the next one starts at the newest input and walks the
+    /// whole archive.
     pub(crate) fn restart(&mut self) {
         *self = Self::default();
     }
 
-    /// A sweep is under way and has not reached the end of the order.
+    /// A sweep is under way and has not reached the end of its scope.
     pub(crate) fn running(&self) -> bool {
         self.running.is_some()
     }
 
-    /// Another sweep is pending once the running one ends: chains were left
-    /// pending that no live plan reads (an import's, past its wait).
+    /// Another sweep is pending once the running one ends: checks inputs
+    /// committed since the last clean sweep without re-walking older ones.
     pub(crate) fn sweep_again(&mut self) {
-        self.finished = None;
-        self.again = self.running.is_some();
+        self.again = true;
     }
 
     fn has_pending(&self, versions: &[(String, String)]) -> bool {
         self.running.is_some()
+            || self.again
             || self.retry_at.is_some_and(|at| Instant::now() >= at)
             || self
                 .finished
                 .as_ref()
-                .is_none_or(|done| done.as_slice() != versions)
+                .is_none_or(|done| done.versions.as_slice() != versions)
     }
 }
 
@@ -98,12 +116,39 @@ impl Engine {
             return Ok(false);
         }
         if self.catch_up.running.is_none() {
-            let through = inputs_commit(&self.reads.reader()?)?;
+            let reader = self.reads.reader()?;
+            let through = inputs_commit(&reader)?;
             self.catch_up.retry_at = None;
+            self.catch_up.again = false;
+            let incremental = self
+                .catch_up
+                .finished
+                .as_ref()
+                .filter(|done| done.versions == versions && done.through <= through)
+                .map(|done| done.through);
+            let kind = match incremental {
+                Some(after) if after == through => {
+                    return Ok(false);
+                }
+                Some(after) => {
+                    let remaining = reader.captured_inputs_between(after, through)?;
+                    if remaining.is_empty() {
+                        if let Some(done) = self.catch_up.finished.as_mut() {
+                            done.through = through;
+                        }
+                        return Ok(false);
+                    }
+                    SweepKind::Since {
+                        remaining: remaining.into(),
+                    }
+                }
+                None => SweepKind::Full { after: None },
+            };
+            drop(reader);
             self.catch_up.running = Some(Sweep {
                 through,
                 versions: versions.clone(),
-                after: None,
+                kind,
                 failed: false,
             });
         }
@@ -112,25 +157,50 @@ impl Engine {
         )
         .unit(polylogue_store::activity::Unit::Files)
         .newest_first();
+        let page_inputs =
+            (self.config.workers * PAGE_INPUTS_PER_WORKER).max(PAGE_INPUTS_PER_WORKER);
         loop {
             if self.archive.stop().is_cancelled() || self.poll_request() {
                 return Ok(false);
             }
-            let sweep = self.catch_up.running.as_ref().expect("a sweep runs");
-            let sweep_versions = sweep.versions.clone();
-            let page = self.reads.reader()?.pending_chains(
-                &sweep.versions,
-                sweep.after.as_ref(),
-                sweep.through,
-                (self.config.workers * PAGE_INPUTS_PER_WORKER).max(PAGE_INPUTS_PER_WORKER),
-            )?;
+            let (page_chains, done_after_page, next_full_after) = {
+                let sweep = self.catch_up.running.as_mut().expect("a sweep runs");
+                let reader = self.reads.reader()?;
+                match &mut sweep.kind {
+                    SweepKind::Full { after } => {
+                        let page = reader.pending_chains(
+                            &sweep.versions,
+                            after.as_ref(),
+                            sweep.through,
+                            page_inputs,
+                        )?;
+                        let done = page.next.is_none();
+                        (page.chains, done, page.next)
+                    }
+                    SweepKind::Since { remaining } => {
+                        let take = remaining.len().min(page_inputs);
+                        let batch: Vec<String> = remaining.drain(..take).collect();
+                        let refs: Vec<&str> = batch.iter().map(String::as_str).collect();
+                        let chains =
+                            reader.pending_chains_for(&refs, &sweep.versions, sweep.through)?;
+                        let done = remaining.is_empty();
+                        (chains, done, None)
+                    }
+                }
+            };
+            let sweep_versions = self
+                .catch_up
+                .running
+                .as_ref()
+                .expect("a sweep runs")
+                .versions
+                .clone();
             let errors_before = pass.errors.len();
-            let reached = page
-                .chains
+            let reached = page_chains
                 .last()
                 .and_then(|chain| chain.observed_at)
                 .and_then(polylogue_model::Timestamp::from_unix_ms);
-            stage.add(page.chains.len() as u64);
+            stage.add(page_chains.len() as u64);
             // The page names the chains the sweep's bound admits; each is
             // planned from its state now. A chain the live path read further
             // meanwhile is planned from there, or not at all once it is
@@ -138,8 +208,8 @@ impl Engine {
             // shorter one.
             let chains = {
                 let reader = self.reads.reader()?;
-                let mut chains = Vec::with_capacity(page.chains.len());
-                for chain in page.chains {
+                let mut chains = Vec::with_capacity(page_chains.len());
+                for chain in page_chains {
                     chains.extend(reader.pending_chain(
                         &chain.input,
                         chain.chain,
@@ -159,19 +229,24 @@ impl Engine {
             if self.yielding() || self.archive.stop().is_cancelled() {
                 return Ok(false);
             }
-            match page.next {
-                Some(next) => {
-                    self.catch_up.running.as_mut().expect("a sweep runs").after = Some(next);
+            if !done_after_page {
+                if let Some(next) = next_full_after
+                    && let SweepKind::Full { after } =
+                        &mut self.catch_up.running.as_mut().expect("a sweep runs").kind
+                {
+                    *after = Some(next);
                 }
-                None => {
-                    let sweep = self.catch_up.running.take().expect("a sweep runs");
-                    if sweep.failed {
-                        self.catch_up.retry_at = Some(Instant::now() + RETRY_AFTER);
-                    }
-                    self.catch_up.finished =
-                        (!std::mem::take(&mut self.catch_up.again)).then_some(sweep.versions);
-                    return Ok(false);
+            } else {
+                let sweep = self.catch_up.running.take().expect("a sweep runs");
+                if sweep.failed {
+                    self.catch_up.retry_at = Some(Instant::now() + RETRY_AFTER);
+                } else {
+                    self.catch_up.finished = Some(FinishedSweep {
+                        through: sweep.through,
+                        versions: sweep.versions,
+                    });
                 }
+                return Ok(false);
             }
             if self.source_changes_waiting() {
                 return Ok(true);

@@ -12,7 +12,7 @@ struct SelectionSql<'s> {
     applied: Vec<(units::DefaultId, String)>,
     defaults_only: Vec<String>,
     where_sql: Vec<String>,
-    why: Vec<(String, String)>,
+    why: Vec<(String, String, Vec<String>)>,
     matched: Option<MatchRel>,
     measure: Option<Measure>,
     explicit_order: Option<Vec<String>>,
@@ -100,8 +100,7 @@ impl<'a> Compiler<'a> {
             }
         }
 
-        let from = self.from(&parts.scope, parts.ranking.as_ref());
-        let why = self.explanations(&parts, &ctes, &from);
+        let why = self.explanations(&parts);
         Ok(self.into_program(parts, rows, attach, why))
     }
 
@@ -193,8 +192,11 @@ impl<'a> Compiler<'a> {
         }
         self.snippet_terms.extend(selection.search.terms.clone());
         for clause in &selection.clauses {
-            let alone = self.lower(&clause.filter, &scope, cx.inner())?;
-            why.push((clause.text.clone(), alone));
+            let saved_ctes = std::mem::take(&mut self.ctes);
+            let result = self.lower(&clause.filter, &scope, cx.inner());
+            let clause_ctes = std::mem::replace(&mut self.ctes, saved_ctes);
+            let alone = result?;
+            why.push((clause.text.clone(), alone, clause_ctes));
         }
         let ranking = top_level.take().map(Ranking::Text);
         Ok(SelectionSql {
@@ -412,7 +414,9 @@ impl<'a> Compiler<'a> {
             .explicit_order
             .clone()
             .unwrap_or_else(|| self.default_order(scope, ranking));
+        let row_ctes_start = self.ctes.len();
         let (pk, cols, mut columns) = self.shown_columns(selection, scope)?;
+        let row_ctes = super::search::with(&self.ctes[row_ctes_start..]);
         let (row_select, mut select) = self.selected_columns(scope, &pk, &cols, ranking);
         if ranking.is_some() {
             columns.push(Column {
@@ -450,7 +454,7 @@ impl<'a> Compiler<'a> {
             (
                 self.keys_statement(ctes, (&from, &wh), &pk, &hidden, ranking),
                 format!(
-                    "{ctes}SELECT {} FROM {}",
+                    "{row_ctes}SELECT {} FROM {}",
                     row_select.join(", "),
                     base_from(scope.unit, &scope.a)
                 ),
@@ -639,32 +643,30 @@ impl<'a> Compiler<'a> {
         Ok((pk, cols, columns))
     }
 
-    fn explanations(
-        &self,
-        parts: &SelectionSql<'_>,
-        ctes: &str,
-        from: &str,
-    ) -> (Vec<WhyClause>, String, Vec<WhyClause>) {
+    fn explanations(&self, parts: &SelectionSql<'_>) -> (Vec<WhyClause>, String, Vec<WhyClause>) {
         let SelectionSql {
             defaults_only,
             applied,
             ..
         } = parts;
+        let from = base_from(parts.scope.unit, &parts.scope.a);
         let why = parts
             .why
             .iter()
-            .cloned()
-            .map(|(clause, cond)| WhyClause {
-                matches_sql: None,
-                sql: format!(
-                    "{ctes}SELECT count(*) FROM {from} WHERE {}",
-                    and_all(&[defaults_only.clone(), vec![cond]].concat())
-                ),
-                clause,
+            .map(|(clause, cond, clause_ctes)| {
+                let ctes = super::search::with(clause_ctes);
+                WhyClause {
+                    matches_sql: None,
+                    sql: format!(
+                        "{ctes}SELECT count(*) FROM {from} WHERE {}",
+                        and_all(&[defaults_only.clone(), vec![cond.clone()]].concat())
+                    ),
+                    clause: clause.clone(),
+                }
             })
             .collect();
         let why_of = format!(
-            "{ctes}SELECT count(*) FROM {from} WHERE {}",
+            "SELECT count(*) FROM {from} WHERE {}",
             and_all(defaults_only)
         );
         let why_defaults = applied
@@ -681,17 +683,11 @@ impl<'a> Compiler<'a> {
                     matches_sql: (*describe == units::DefaultId::LogicalSessions).then(|| {
                         let ids: Vec<_> = applied.iter().map(|(id, _)| *id).collect();
                         let folded =
-                            merged_sessions(&parts.scope, from, defaults_only, &ids, false);
-                        format!(
-                            "{ctes}SELECT count(*) FROM {from} WHERE {}",
-                            and_all(&folded)
-                        )
+                            merged_sessions(&parts.scope, &from, defaults_only, &ids, false);
+                        format!("SELECT count(*) FROM {from} WHERE {}", and_all(&folded))
                     }),
                     clause: describe.describe(),
-                    sql: format!(
-                        "{ctes}SELECT count(*) FROM {from} WHERE {}",
-                        and_all(&others)
-                    ),
+                    sql: format!("SELECT count(*) FROM {from} WHERE {}", and_all(&others)),
                 }
             })
             .collect();

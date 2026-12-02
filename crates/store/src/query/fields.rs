@@ -106,6 +106,17 @@ polylogue_model::stored_names! {
         Precision => "precision",
     }
 }
+/// Partial index recording stored period lengths (`until - start`) for one
+/// table and time column, so a lower bound on a period's end seeks the start
+/// index instead of scanning the table.
+#[derive(Clone, Copy)]
+pub(crate) struct PeriodIndex {
+    pub table: &'static str,
+    pub index: &'static str,
+    pub start: &'static str,
+    pub until: &'static str,
+}
+
 /// A time a condition tests, as the columns that hold it (docs/query.md,
 /// times): its start, the exclusive end of its period (NULL for an
 /// instant, for an unknown time and for a calendar grain without a bound)
@@ -115,10 +126,10 @@ pub(crate) struct StoredTime {
     pub at: String,
     pub until: String,
     pub precision: String,
-    /// The table whose `<table>_period` index gives its longest stored
-    /// period, so a lower bound on the end of a period reads a range of
-    /// starts; `None` for a table small enough to read whole.
-    pub periods: Option<&'static str>,
+    /// The partial index that gives this column's longest stored period, so a
+    /// lower bound on the end of a period reads a range of starts; `None` for
+    /// a table small enough to read whole.
+    pub periods: Option<PeriodIndex>,
     pub bytes: String,
     pub storage: TimeStorage,
 }
@@ -147,10 +158,14 @@ impl StoredTime {
 
     /// The longest stored period, read by one seek in its index.
     pub(crate) fn longest(&self) -> Option<String> {
-        self.periods.map(|table| {
+        self.periods.map(|p| {
             format!(
-                "(SELECT coalesce(max(at_until - at), 0) FROM {table} \
-                 INDEXED BY {table}_period WHERE at_until IS NOT NULL)"
+                "(SELECT coalesce(max({until} - {start}), 0) FROM {table} \
+                 INDEXED BY {index} WHERE {until} IS NOT NULL)",
+                table = p.table,
+                index = p.index,
+                start = p.start,
+                until = p.until,
             )
         })
     }
@@ -161,7 +176,12 @@ pub(crate) fn stored_time(unit: Unit, field: &str, a: &Aliases) -> Option<Stored
             "{m}.at",
             "{m}.at_until",
             "{m}.at_precision",
-            Some("message"),
+            Some(PeriodIndex {
+                table: "message",
+                index: "message_period",
+                start: "at",
+                until: "at_until",
+            }),
             "{m}.at_time".to_owned(),
             TimeStorage::Tuple,
         ),
@@ -169,7 +189,12 @@ pub(crate) fn stored_time(unit: Unit, field: &str, a: &Aliases) -> Option<Stored
             "{s}.started_at",
             "{s}.started_until",
             "{s}.started_precision",
-            None,
+            Some(PeriodIndex {
+                table: "session",
+                index: "session_started_period",
+                start: "started_at",
+                until: "started_until",
+            }),
             "{s}.started_time".to_owned(),
             TimeStorage::Tuple,
         ),
@@ -179,7 +204,12 @@ pub(crate) fn stored_time(unit: Unit, field: &str, a: &Aliases) -> Option<Stored
             "{s}.last_active_at",
             "{s}.last_active_until",
             "{s}.last_active_precision",
-            None,
+            Some(PeriodIndex {
+                table: "session",
+                index: "session_last_active_period",
+                start: "last_active_at",
+                until: "last_active_until",
+            }),
             "(SELECT pl_time_latest({s}_activity.at_time) FROM message {s}_activity \
               WHERE {s}_activity.session_pk={s}.pk AND {s}_activity.at IS NOT NULL)"
                 .to_owned(),
@@ -189,7 +219,12 @@ pub(crate) fn stored_time(unit: Unit, field: &str, a: &Aliases) -> Option<Stored
             "{r}.at",
             "{r}.at_until",
             "{r}.at_precision",
-            Some("event"),
+            Some(PeriodIndex {
+                table: "event",
+                index: "event_period",
+                start: "at",
+                until: "at_until",
+            }),
             crate::content::BODY_BYTES_SQL.to_owned(),
             TimeStorage::Event,
         ),
