@@ -2607,7 +2607,23 @@ impl Engine {
                         if stored.replace {
                             chains.push_front(stored);
                         } else {
-                            waiting.push_front(stored);
+                            let order = |plan: &Plan| {
+                                let mtime = plan.facts.map(|facts| facts.mtime_ns);
+                                (
+                                    plan.priority == Priority::Bulk,
+                                    plan.turn.unwrap_or(usize::MAX),
+                                    std::cmp::Reverse(mtime),
+                                )
+                            };
+                            let stored_order = order(&stored);
+                            let pos = waiting
+                                .iter()
+                                .position(|other| {
+                                    matches!(other.source, pool::Bytes::File)
+                                        || order(other) > stored_order
+                                })
+                                .unwrap_or(waiting.len());
+                            waiting.insert(pos, stored);
                         }
                     }
                 } else {
