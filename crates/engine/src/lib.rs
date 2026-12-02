@@ -787,10 +787,6 @@ pub struct Engine {
     pass_open: bool,
     collectors_at: Option<Instant>,
     capture_checked: Option<Instant>,
-    /// Each tool database's size and modification time, with its write-ahead
-    /// log's, when it was last captured: an unchanged database is not read
-    /// again until the reconciliation backstop.
-    database_stamps: HashMap<PathBuf, databases::Stamp>,
     lookups: repo_lookup::Background,
     /// When repository lookups were last refreshed; at most once a minute.
     lookups_at: Option<Instant>,
@@ -866,7 +862,6 @@ impl Engine {
             pass_open: false,
             collectors_at: None,
             capture_checked: None,
-            database_stamps: HashMap::new(),
             lookups: repo_lookup::Background::default(),
             lookups_at: None,
             collectors: collectors::Collectors::default(),

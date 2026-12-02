@@ -754,7 +754,7 @@ impl Engine {
         let (found, unreadable) = if !sources {
             (Vec::new(), Vec::new())
         } else if discover {
-            let scan = collect::scan_with_file_counts(&self.config);
+            let scan = collect::scan_with_known(&self.config, &self.inputs);
             self.last_source_walk = Some(Instant::now());
             // Coverage reports the walk; a refused report is this pass's
             // error and the walk's files are still read.
@@ -1378,7 +1378,23 @@ impl Engine {
         now: FileFacts,
         work: &mut FileCaptureWork,
     ) -> Result<Option<Plan>, EngineError> {
-        let origin = self.inputs[path].origin;
+        let st = self.inputs.get_mut(path).expect("tracked input");
+        if st.unread == Some(now) {
+            return Ok(None);
+        }
+        let mut change = polylogue_store::blobs::classify(st.facts, Some(now));
+        if change == Change::Unchanged && st.stored < now.size {
+            // A previous pass stored only part of the file.
+            change = Change::Appended { from: st.stored };
+        }
+        // Unchanged bytes are parsed by catch-up, in its order.
+        if matches!(change, Change::Unchanged | Change::Disappeared) {
+            if change == Change::Unchanged && st.facts != Some(now) {
+                st.facts = Some(now);
+            }
+            return Ok(None);
+        }
+        let origin = st.origin;
         let source = self
             .source_read_context(
                 path,
@@ -1390,15 +1406,7 @@ impl Engine {
         let source_uncertain = snapshot.status != polylogue_store::source_read::SourceStatus::Ready;
         let obs = self.observation(path, Some(now));
         let st = self.inputs.get_mut(path).expect("tracked input");
-        if st.unread == Some(now) {
-            return Ok(None);
-        }
         let parsed = has_parse(st.origin);
-        let mut change = polylogue_store::blobs::classify(st.facts, Some(now));
-        if change == Change::Unchanged && st.stored < now.size {
-            // A previous pass stored only part of the file.
-            change = Change::Appended { from: st.stored };
-        }
         let was_grown = matches!(change, Change::Appended { .. });
         let may_rejoin = matches!(change, Change::First | Change::Rewritten) && !source_uncertain;
         if may_rejoin && let Some(chain) = self.shorter_prefix(path, now, work)? {

@@ -38,6 +38,15 @@ impl Databases {
     pub fn pending(&self) -> bool {
         self.worker.is_some()
     }
+    pub fn needs_check(&self, path: &Path) -> bool {
+        let Some((reader, scope)) = &self.reader else {
+            return true;
+        };
+        if scope.check().is_err() {
+            return true;
+        }
+        reader.needs_check(path)
+    }
     pub fn start(
         &mut self,
         inputs: Vec<DatabaseInput>,
@@ -390,24 +399,6 @@ impl<'a> InputWriter<'a> {
     }
 }
 
-/// A database's size and modification time with its write-ahead log's;
-/// missing files read as absent.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Stamp([Option<(u64, std::time::SystemTime)>; 2]);
-
-impl Stamp {
-    fn of(path: &Path) -> Self {
-        let stat = |path: &Path| {
-            std::fs::metadata(path)
-                .ok()
-                .and_then(|meta| Some((meta.len(), meta.modified().ok()?)))
-        };
-        let mut wal = path.as_os_str().to_owned();
-        wal.push("-wal");
-        Self([stat(path), stat(Path::new(&wal))])
-    }
-}
-
 impl Engine {
     /// The stored input ID of a database file, or its location ID before
     /// the first capture.
@@ -468,15 +459,9 @@ impl Engine {
                 .is_none_or(|at| at.elapsed() >= self.config.live_every);
         let mut deferred_database = false;
         if capture_due && !self.captures.pending() {
-            // An unchanged database is read again only at the reconciliation
-            // backstop: polling every `live_every` kept an idle daemon busy.
-            let backstop = force
-                || new_database
-                || self
-                    .capture_checked
-                    .is_none_or(|at| at.elapsed() >= crate::pass::SOURCE_RECONCILE_EVERY);
             // A database whose stored rows wait for their parse is read again
-            // only after that parse.
+            // only after that parse. DatabaseReader owns unchanged vs. settling
+            // vs. captured state (including WAL-only changes and retries).
             let mut sources = Vec::new();
             let databases: Vec<_> = self
                 .databases
@@ -484,14 +469,12 @@ impl Engine {
                 .map(|(p, o)| (p.clone(), *o))
                 .collect();
             for (path, origin) in databases {
-                let stamp = Stamp::of(&path);
-                if !backstop && self.database_stamps.get(&path) == Some(&stamp) {
+                if !self.captures.needs_check(&path) {
                     continue;
                 }
                 if self.watched_pending(&path)? {
                     deferred_database = true;
                 } else {
-                    self.database_stamps.insert(path.clone(), stamp);
                     sources.push((path, origin));
                 }
             }
