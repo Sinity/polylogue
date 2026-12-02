@@ -44,7 +44,7 @@ jobs:
         run: |
           ref="github:${GITHUB_REPOSITORY}/${REV}"
           nix flake metadata --json "$ref"
-          outputs=$(nix build --no-link --print-build-logs --json "$ref#default^out,debug")
+          outputs=$(nix build --fallback --no-link --print-build-logs --json "$ref#default^out,debug")
           out=$(jq -er '.[0].outputs.out' <<< "$outputs")
           debug=$(jq -er '.[0].outputs.debug' <<< "$outputs")
           binary="$out/bin/polylogue"
@@ -70,6 +70,6 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: Publish the package, debug output and compiler dependencies to sinity.cachix.org
         run: |
-          dependencies=$(nix build --no-link --print-out-paths "github:${GITHUB_REPOSITORY}/${REV}#polylogue-dependencies")
+          dependencies=$(nix build --fallback --no-link --print-out-paths "github:${GITHUB_REPOSITORY}/${REV}#polylogue-dependencies")
           cachix push sinity "$out" "$debug" "$dependencies"
           nix path-info --closure-size --human-readable "$out"
