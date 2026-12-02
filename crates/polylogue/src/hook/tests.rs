@@ -125,7 +125,7 @@ fn the_next_hook_after_a_large_event_reads_only_its_new_segment() {
     assert_eq!(std::fs::read(&original).unwrap(), original_bytes);
     let pass = engine.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
-    assert_eq!(pass.bytes_read, new_bytes.len() as u64, "{pass:?}");
+    assert_eq!(pass.bytes_read, 2 * new_bytes.len() as u64, "{pass:?}");
 
     let reads = polylogue_store::ReadPool::open(&engine.archive).unwrap();
     let reader = reads.reader().unwrap();

@@ -843,7 +843,7 @@ impl Engine {
         if !changed_plans.is_empty() || !self.rollout_captures.is_empty() {
             progress.enter("storing and reading changed files");
             changed_paths_for_yield = changed_plans.iter().map(|plan| plan.path.clone()).collect();
-            self.capture_and_parse_watched(changed_plans, Priority::Live, &mut pass)?;
+            self.capture_and_parse_watched(changed_plans, &mut pass)?;
         }
         if self.poll_request() {
             let mut remaining: HashSet<PathBuf> = fresh
@@ -874,7 +874,7 @@ impl Engine {
             fresh.iter().map(|plan| plan.path.clone()).collect();
         if !fresh.is_empty() || !self.rollout_captures.is_empty() {
             progress.enter("storing and reading new files");
-            self.capture_and_parse_watched(fresh, Priority::Bulk, &mut pass)?;
+            self.capture_and_parse_watched(fresh, &mut pass)?;
         }
         if self.poll_request() {
             // The files found and not yet planned go to the next pass.
@@ -1720,38 +1720,23 @@ impl Engine {
         Ok(())
     }
 
-    /// Captures watched-file bytes to `inputs.db` first, then parses every
-    /// committed chain from its stored bytes through the single parse driver.
+    /// Captures watched-file bytes to `inputs.db` first; as each file's capture
+    /// completes in [`Self::execute_pool`], its committed chain is handed off to
+    /// the single stored-bytes parse driver with the same priority and turn.
     /// A notification that a chain changed is disposable once its bytes and
     /// observation are durable in `inputs.db`: if stopped before parsing,
     /// catch-up finds and parses the chain on restart.
     fn capture_and_parse_watched(
         &mut self,
         mut plans: Vec<Plan>,
-        priority: Priority,
         pass: &mut Pass,
     ) -> Result<(), EngineError> {
-        let paths: Vec<PathBuf> = plans.iter().map(|plan| plan.path.clone()).collect();
         for plan in &mut plans {
             if matches!(plan.source, pool::Bytes::File) && export_parser(plan).is_none() {
                 plan.storing_only = true;
             }
         }
-        self.execute_plans(plans, pass)?;
-        if self.archive.stop().is_cancelled() || self.poll_request() {
-            return Ok(());
-        }
-        let mut pending = Vec::new();
-        for path in paths {
-            if let Some(mut plan) = self.stored_plan(&path)? {
-                plan.priority = priority;
-                pending.push(plan);
-            }
-        }
-        if !pending.is_empty() {
-            self.execute_plans(pending, pass)?;
-        }
-        Ok(())
+        self.execute_plans(plans, pass)
     }
 
     /// The plan for a watched location whose current chain the index is
@@ -2605,7 +2590,28 @@ impl Engine {
                 let parsed = has_parse(plan.origin);
                 plan.apply(d, parsed);
                 if plan.finished() {
+                    let handoff = plan.storing_only
+                        && plan.tracked
+                        && !plan.failed
+                        && matches!(plan.source, pool::Bytes::File)
+                        && parsed;
+                    let handoff_path = handoff.then(|| plan.path.clone());
+                    let handoff_priority = plan.priority;
+                    let handoff_turn = plan.turn;
                     self.finish_plan(plan, pass);
+                    if let Some(path) = handoff_path
+                        && !stopping
+                        && !yielding
+                        && let Some(mut stored) = self.stored_plan(&path)?
+                    {
+                        stored.priority = handoff_priority;
+                        stored.turn = handoff_turn;
+                        if stored.replace {
+                            chains.push_front(stored);
+                        } else {
+                            waiting.push_front(stored);
+                        }
+                    }
                 } else {
                     // The next part of the same input keeps its place.
                     waiting.push_front(plan);
