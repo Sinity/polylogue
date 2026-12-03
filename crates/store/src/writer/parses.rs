@@ -1743,11 +1743,12 @@ pub(crate) fn merge_link(mut link: Link, other: Link) -> Link {
 }
 
 /// A message parse as stored: its value with texts and structured values
-/// restored, its block layout, and where each block's piece lies.
+/// restored, its block layout, and where each block's piece and text lie.
 pub(crate) struct StoredParse {
     pub message: Message,
     pub selection: polylogue_model::bundle::ShownBlocks,
     pub pieces: Vec<crate::content::ContentPiece>,
+    pub text_ids: Vec<Option<i64>>,
 }
 
 /// A message parse's value and block layout, with its texts restored.
@@ -1795,18 +1796,47 @@ pub(crate) fn read_parse(
     let Some((layout, hash, content)) = stored else {
         return Ok(None);
     };
-    let id = message;
+    read_known_parse(
+        conn,
+        reader,
+        (input_pk, chain, message),
+        &layout,
+        &hash,
+        content,
+    )
+    .map(Some)
+}
+
+/// Reads a parse whose layout, version and content location are known.
+pub(crate) fn read_known_parse(
+    conn: &Connection,
+    reader: &mut crate::content::Reader,
+    (input_pk, chain, id): (i64, i64, &str),
+    layout: &[u8],
+    hash: &[u8],
+    content: crate::content::ContentRange,
+) -> Result<StoredParse> {
     let (mut message, pieces) =
         crate::encoding::read_message_content(reader.bytes(conn, content)?, true)?;
-    restore_texts(conn, input_pk, chain, false, id, &mut message.blocks)?;
+    let mut text_ids = vec![None; message.blocks.len()];
+    restore_texts(
+        conn,
+        input_pk,
+        chain,
+        false,
+        id,
+        &mut message.blocks,
+        Some(&mut text_ids),
+    )?;
     let selection =
-        crate::encoding::message_block_selection(&hash, Some(&layout), message.blocks.len())?;
+        crate::encoding::message_block_selection(hash, Some(layout), message.blocks.len())?;
     selection.validate(message.blocks.len())?;
-    Ok(Some(StoredParse {
+    Ok(StoredParse {
         message,
         selection,
         pieces: placed(content, &pieces),
-    }))
+        text_ids,
+    })
 }
 
 /// Where each block's piece lies in the content group of `content`.
@@ -1838,7 +1868,15 @@ pub(crate) fn read_document(
     )?;
     body.map(|body| {
         let mut read: polylogue_model::Document = crate::encoding::unpack_json(&body)?;
-        restore_texts(conn, input_pk, chain, true, document, &mut read.blocks)?;
+        restore_texts(
+            conn,
+            input_pk,
+            chain,
+            true,
+            document,
+            &mut read.blocks,
+            None,
+        )?;
         Ok(read)
     })
     .transpose()
@@ -1869,21 +1907,26 @@ fn restore_texts(
     document: bool,
     item: &str,
     blocks: &mut [Block],
+    mut text_ids: Option<&mut [Option<i64>]>,
 ) -> Result<()> {
     let mut statement = conn.prepare_cached(
-        "SELECT r.position,pl_group_body(g.body,g.at,g.length),t.start,t.length FROM parse_text r JOIN text t ON t.id=r.text_id
+        "SELECT r.position,r.text_id,pl_group_body(g.body,g.at,g.length),t.start,t.length FROM parse_text r JOIN text t ON t.id=r.text_id
          JOIN content_group g ON g.id=t.group_id
          WHERE r.input_pk=?1 AND r.chain=?2 AND r.document=?3 AND r.item=?4 ORDER BY r.position",
     )?;
     let mut rows = statement.query(params![input_pk, chain, document, item])?;
     while let Some(row) = rows.next()? {
-        let idx: i64 = row.get(0)?;
-        let text = crate::text_rows::joined(row, 1)?;
-        let block = usize::try_from(idx)
-            .ok()
-            .and_then(|idx| blocks.get_mut(idx))
+        let idx: usize = row.get(0)?;
+        let text = crate::text_rows::joined(row, 2)?;
+        let block = blocks
+            .get_mut(idx)
             .ok_or_else(|| StoreError::stored(0, "a stored text names a block the body lacks"))?;
         crate::encoding::restore_text(block, text);
+        if let Some(ids) = &mut text_ids
+            && crate::encoding::block_text(block).is_some()
+        {
+            ids[idx] = Some(row.get(1)?);
+        }
     }
     Ok(())
 }
@@ -1989,13 +2032,19 @@ pub(crate) fn read_version_parse(
     }
     found.sort();
     let mut merged: Option<(Message, polylogue_model::bundle::ShownBlocks)> = None;
-    let mut pieces = HashMap::<u64, crate::content::ContentPiece>::new();
+    let mut blocks = HashMap::new();
     for (_, chain, input_pk, id) in found {
         let Some(stored) = read_parse(conn, reader, input_pk, chain, &id)? else {
             continue;
         };
-        for (ordinal, piece) in stored.selection.block_ordinals.iter().zip(&stored.pieces) {
-            pieces.entry(*ordinal).or_insert(*piece);
+        for ((&ordinal, piece), text_id) in stored
+            .selection
+            .block_ordinals
+            .iter()
+            .zip(stored.pieces)
+            .zip(stored.text_ids)
+        {
+            blocks.entry(ordinal).or_insert((piece, text_id));
         }
         let (message, selection) = (stored.message, stored.selection);
         let complete = selection.block_count == message.blocks.len() as u64;
@@ -2020,19 +2069,20 @@ pub(crate) fn read_version_parse(
     }
     merged
         .map(|(message, selection)| {
-            let pieces = selection
-                .block_ordinals
-                .iter()
-                .map(|ordinal| {
-                    pieces.get(ordinal).copied().ok_or_else(|| {
-                        StoreError::Invalid("a merged block has no stored piece".into())
-                    })
-                })
-                .collect::<Result<_>>()?;
+            let mut pieces = Vec::with_capacity(selection.block_ordinals.len());
+            let mut text_ids = Vec::with_capacity(selection.block_ordinals.len());
+            for ordinal in &selection.block_ordinals {
+                let (piece, text_id) = blocks.get(ordinal).ok_or_else(|| {
+                    StoreError::Invalid("a merged block has no stored piece".into())
+                })?;
+                pieces.push(*piece);
+                text_ids.push(*text_id);
+            }
             Ok(StoredParse {
                 message,
                 selection,
                 pieces,
+                text_ids,
             })
         })
         .transpose()

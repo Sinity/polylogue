@@ -65,8 +65,8 @@ pub(crate) struct ParsedMessage {
     pub selection: polylogue_model::bundle::ShownBlocks,
     /// Each block's piece, in the content of a parse that holds it.
     pub pieces: Vec<crate::content::ContentPiece>,
-    /// Each block's text hash, for a block that keeps its text in `text`.
-    pub texts: Vec<Option<[u8; 32]>>,
+    /// Each block's text row, as the parse already names it.
+    pub text_ids: Vec<Option<i64>>,
 }
 
 enum MessageCandidate {
@@ -81,11 +81,12 @@ impl ParsedMessage {
             message,
             selection,
             pieces,
+            text_ids,
         } = stored;
         selection.validate(message.blocks.len())?;
         Ok(Self {
             words: text_words(&message),
-            texts: crate::encoding::text_hashes(&message.blocks),
+            text_ids,
             message,
             selection,
             pieces,
@@ -741,14 +742,14 @@ impl<'c> CompositionWork<'_, 'c> {
     /// A parse's value; a parse holding some of its version's blocks
     /// shows every block the parses of that version hold.
     fn value(&mut self, r: &SessionMessageParse) -> Result<ParsedMessage> {
-        let stored = parses::read_parse(
+        let stored = parses::read_known_parse(
             self.context.tx,
             &mut self.reader,
-            r.input_pk,
-            r.chain,
-            &r.message,
-        )?
-        .ok_or_else(|| StoreError::Invalid("a message parse has no body".into()))?;
+            (r.input_pk, r.chain, &r.message),
+            &r.layout,
+            &r.hash,
+            r.stored,
+        )?;
         let stored = if stored.selection.block_count == stored.message.blocks.len() as u64 {
             stored
         } else {
@@ -991,13 +992,7 @@ impl<'c> CompositionWork<'_, 'c> {
         if self.session_pk(&session)? != Some(session_pk) {
             return Ok(false);
         }
-        let layout: Vec<u8> = self
-            .tx()
-            .prepare_cached(
-                "SELECT layout FROM message_parse WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
-            )?
-            .query_row(params![r.input_pk, r.chain, r.message], |row| row.get(0))?;
-        let selection = crate::encoding::message_block_selection(&r.hash, Some(&layout), 0)?;
+        let selection = crate::encoding::message_block_selection(&r.hash, Some(&r.layout), 0)?;
         // A parse holding some blocks shows blocks other parses hold.
         if selection.block_count != selection.block_ordinals.len() as u64 {
             return Ok(false);
@@ -1158,7 +1153,7 @@ impl<'c> CompositionWork<'_, 'c> {
         value: &ParsedMessage,
     ) -> Result<()> {
         let m = &value.message;
-        if value.pieces.len() != m.blocks.len() || value.texts.len() != m.blocks.len() {
+        if value.pieces.len() != m.blocks.len() || value.text_ids.len() != m.blocks.len() {
             return Err(StoreError::Invalid(
                 "prepared message differs from its parsed blocks".into(),
             ));
@@ -1173,10 +1168,6 @@ impl<'c> CompositionWork<'_, 'c> {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         )?;
         for (idx, (block, piece)) in m.blocks.iter().zip(&value.pieces).enumerate() {
-            let text_id = value.texts[idx]
-                .as_ref()
-                .map(|hash| crate::text_rows::resolve(self.tx(), hash, None))
-                .transpose()?;
             let facts = block_facts(block);
             let call_id = facts
                 .call_id
@@ -1198,7 +1189,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 session_pk,
                 idx as i64,
                 facts.kind,
-                text_id,
+                value.text_ids[idx],
                 piece.group,
                 piece.start,
                 piece.length,
