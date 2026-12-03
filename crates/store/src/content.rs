@@ -17,7 +17,6 @@
 //! transaction's) are named by nothing. SQL reads a group's bytes as
 //! `pl_group_body(body, at, length)` ([`register_group_body`]). A removed
 //! group's bytes stay in the file until the index is built again.
-use crate::row::Rows as _;
 use crate::{Result, StoreError};
 use rusqlite::Connection;
 use std::cell::RefCell;
@@ -285,6 +284,13 @@ struct ReadFile {
 }
 
 impl ReadFile {
+    fn of(conn: &Connection) -> Self {
+        Self {
+            path: file_of(conn),
+            file: std::sync::Mutex::new(None),
+        }
+    }
+
     fn read(&self, at: i64, length: i64) -> Result<Vec<u8>> {
         use std::os::unix::fs::FileExt as _;
         let missing =
@@ -316,10 +322,7 @@ impl ReadFile {
 /// bytes, from its row where the row holds them, else from the content file
 /// of `conn`'s index.
 pub(crate) fn register_group_body(conn: &Connection) -> rusqlite::Result<()> {
-    let file = ReadFile {
-        path: file_of(conn),
-        file: std::sync::Mutex::new(None),
-    };
+    let file = ReadFile::of(conn);
     conn.create_scalar_function(
         "pl_group_body",
         3,
@@ -570,6 +573,7 @@ fn matching(
 #[derive(Default)]
 pub(crate) struct Reader {
     last: Option<(i64, Vec<u8>)>,
+    file: Option<ReadFile>,
 }
 
 impl Reader {
@@ -579,12 +583,22 @@ impl Reader {
             .as_ref()
             .is_none_or(|(id, _)| *id != stretch.group)
         {
-            let body: Vec<u8> = conn
-                .value(
-                    "SELECT pl_group_body(body,at,length) FROM content_group WHERE id=?1",
-                    [stretch.group],
-                )?
+            let mut lookup =
+                conn.prepare_cached("SELECT body, at, length FROM content_group WHERE id=?1")?;
+            let mut rows = lookup.query([stretch.group])?;
+            let row = rows
+                .next()?
                 .ok_or_else(|| StoreError::stored(0, "a stored piece names no group"))?;
+            // SQL finds the location in the same snapshot as the piece.
+            // Read external bytes into the decoder's input without binding
+            // them as a SQLite blob and copying them back out of the row.
+            let body: Vec<u8> = if let Some(body) = row.get::<_, Option<Vec<u8>>>(0)? {
+                body
+            } else {
+                self.file
+                    .get_or_insert_with(|| ReadFile::of(conn))
+                    .read(row.get(1)?, row.get(2)?)?
+            };
             self.last = Some((stretch.group, decode(&body)?));
         }
         let decoded = &self.last.as_ref().expect("just read").1;

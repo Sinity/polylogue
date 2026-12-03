@@ -98,3 +98,30 @@ fn a_stored_group_is_one_row_per_body_and_leaves_once_nothing_names_it() {
     let second = StoredGroupRows::new(&groups).place(&conn, placed).unwrap();
     assert!(second.group > first.group);
 }
+
+#[test]
+fn a_reader_reopens_a_group_stored_in_the_content_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("index.db");
+    let conn = Connection::open(&path).unwrap();
+    crate::schema::create_index(&conn).unwrap();
+    let mut packer = Packer::default();
+    let placed = packer.add(b"an external content group").unwrap();
+    let groups = packer.finish().unwrap();
+    let piece = StoredGroupRows::new(&groups).place(&conn, placed).unwrap();
+    let external = conn
+        .query_row(
+            "SELECT body IS NULL FROM content_group WHERE id=?1",
+            [piece.group],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap();
+    assert!(external);
+    drop(conn);
+
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(
+        Reader::default().bytes(&conn, piece).unwrap(),
+        b"an external content group"
+    );
+}
