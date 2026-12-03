@@ -119,7 +119,7 @@ fn a_new_spelling_of_a_watched_path_reuses_only_unchanged_file_facts() {
         config
             .tool_dirs
             .insert("CLAUDE_CONFIG_DIR".into(), alias.clone());
-        let (archive, _lock) = Archive::open_or_create(&w.root).unwrap();
+        let (archive, lock) = Archive::open_or_create(&w.root).unwrap();
         let mut engine = Engine::new(config, archive).unwrap();
         let pass = engine.run_pass().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
@@ -148,6 +148,18 @@ fn a_new_spelling_of_a_watched_path_reuses_only_unchanged_file_facts() {
         assert_eq!(paths[1]["kind"], kind);
         assert_eq!(paths[1]["revision"], chain);
         assert_eq!(w.texts("alias"), [body]);
+
+        if replacement == Some(&first) {
+            // The original spelling still has facts for the replaced inode.
+            drop(engine);
+            drop(lock);
+            let (mut engine, _lock) = w.engine(64 << 20);
+            let pass = engine.run_pass().unwrap();
+            assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+            assert_eq!(pass.file_capture.prefix_bytes, 0);
+            assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), 1);
+            assert_eq!(observed(&w).last().unwrap(), &("back".into(), Some(1)),);
+        }
     }
 }
 

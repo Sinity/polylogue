@@ -1395,29 +1395,31 @@ impl Engine {
                 polylogue_store::source_read::ReadRoute::NativeCapture,
             )
             .source;
-        if st.never_read()
+        let alias = if matches!(change, Change::First | Change::Rewritten)
             && matches!(
                 origin.input_identity,
                 polylogue_sources::InputIdentity::Location
-            )
-        {
-            let point = self
-                .reads
+            ) {
+            self.reads
                 .reader()?
-                .unchanged_watched_alias(&st.input_id, &source, now)?;
-            if let Some(point) = point {
-                let st = self.inputs.get_mut(path).expect("tracked input");
-                st.stored = point.length;
-                st.chain = Some(point.chain);
-                return self.observe_back(
-                    path,
-                    now,
-                    Change::Observed {
-                        revision: point.number,
-                        chain: point.chain,
-                    },
-                );
-            }
+                .unchanged_watched_alias(&st.input_id, &source, now)?
+        } else {
+            None
+        };
+        if let Some(point) = alias
+            && self.location_id(path) == st.input_id
+        {
+            let st = self.inputs.get_mut(path).expect("tracked input");
+            st.stored = point.length;
+            st.chain = Some(point.chain);
+            return self.observe_back(
+                path,
+                now,
+                Change::Observed {
+                    revision: point.number,
+                    chain: point.chain,
+                },
+            );
         }
         let snapshot = self.source_snapshot(source)?;
         let source_uncertain = snapshot.status != polylogue_store::source_read::SourceStatus::Ready;
