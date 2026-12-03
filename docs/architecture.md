@@ -405,6 +405,8 @@ store's module documentation, not of this page.
   Sparse parses merge their version's contributed blocks before selection.
   Composition visits nearby stored pieces together and shares a small set
   of decoded groups when the parses of neighboring messages overlap.
+  It reads the chain's recency and the session's kind once for the items that
+  share them in one unit.
 - **A message only one parse states is composed before the writer takes
   it.** The thread that hands a part to the index writer reads the index
   once for the part: which of its texts are stored, which of its messages
