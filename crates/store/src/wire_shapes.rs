@@ -230,6 +230,9 @@ struct ChainParse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     completed_before_reset: Option<Occurrence>,
 }
+const FIND_OCCURRENCE: &str = "SELECT position FROM field_shape_occurrence
+    WHERE input_pk=?1 AND chain=?2 AND parser_version=?3 AND occurrence=?4";
+
 /// The number of an occurrence among its parse's occurrences, numbered from 1 in
 /// the order they were first cited.
 fn occurrence_number(
@@ -241,7 +244,7 @@ fn occurrence_number(
     let json = serde_json::to_string(occurrence)?;
     let key = params![source.input_pk, source.chain, version, json];
     if let Some(number) = tx
-        .prepare_cached("SELECT position FROM field_shape_occurrence WHERE input_pk=?1 AND chain=?2 AND parser_version=?3 AND occurrence=?4")?
+        .prepare_cached(FIND_OCCURRENCE)?
         .query_row(key, |row| row.get(0))
         .optional()?
     {

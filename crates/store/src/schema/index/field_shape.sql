@@ -30,6 +30,9 @@ CREATE TABLE field_shape_occurrence (
   FOREIGN KEY (input_pk, chain, parser_version)
     REFERENCES field_shape_parse(input_pk, chain, parser_version)
 ) STRICT, WITHOUT ROWID;
+-- An export can add thousands of distinct occurrences to one chain.
+CREATE INDEX field_shape_occurrence_lookup
+  ON field_shape_occurrence(input_pk, chain, parser_version, occurrence);
 
 -- One path a parser version declares for one record kind of an origin.
 CREATE TABLE field_shape_declaration (

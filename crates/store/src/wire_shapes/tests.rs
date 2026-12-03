@@ -27,6 +27,45 @@ fn source(input_pk: i64, chain: i64, length: u64, occurrence: i64) -> Source<'st
         observed_at_ms: Some(1000 - occurrence),
     }
 }
+
+#[test]
+fn occurrence_lookup_does_not_scan_earlier_positions() {
+    use rusqlite::StatementStatus::VmStep;
+
+    let conn = database();
+    let from = source(1, 1, 100, 1);
+    apply(&conn, from, &step("v1", 0..50, false, vec![root()])).unwrap();
+    conn.execute_batch(
+        "WITH RECURSIVE positions(n) AS (
+            SELECT 2 UNION ALL SELECT n+1 FROM positions WHERE n<4096
+         )
+         INSERT INTO field_shape_occurrence
+         SELECT 1,1,'v1',n,json_object('fixture_position',n) FROM positions;",
+    )
+    .unwrap();
+
+    conn.prepare_cached(FIND_OCCURRENCE)
+        .unwrap()
+        .reset_status(VmStep);
+    let occurrence = Occurrence::from(source(1, 1, 100, 2));
+    assert_eq!(
+        occurrence_number(&conn, from, "v1", &occurrence).unwrap(),
+        4097
+    );
+    assert_eq!(
+        occurrence_number(&conn, from, "v1", &occurrence).unwrap(),
+        4097
+    );
+    let instructions = conn
+        .prepare_cached(FIND_OCCURRENCE)
+        .unwrap()
+        .get_status(VmStep);
+    assert!(
+        instructions < 100,
+        "two lookups took {instructions} SQLite instructions"
+    );
+}
+
 fn shape(path: &str, kind: &str, expected: &[&str]) -> WireShape {
     WireShape {
         record_kind: "message".into(),
