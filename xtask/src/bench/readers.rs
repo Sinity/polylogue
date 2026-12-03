@@ -470,60 +470,6 @@ fn compare_sql_rows(
     Ok((counts, difference))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stable_view_comparison_reaches_a_difference_after_the_first_page() {
-        let mut offsets = Vec::new();
-        let mut left = Vec::new();
-        let (counts, difference) = compare_sql_rows(
-            "SELECT * FROM v1_tool_calls ORDER BY call_id",
-            |side, query| {
-                let offset = query
-                    .rsplit_once(" OFFSET ")
-                    .unwrap()
-                    .1
-                    .parse::<usize>()
-                    .unwrap();
-                offsets.push((side, offset));
-                let size = [128, 129][side];
-                Ok((offset..size)
-                    .take(VIEW_PAGE_ROWS)
-                    .map(|_| json!({"call_id": "same"}))
-                    .collect())
-            },
-            |rows| left.extend_from_slice(rows),
-        )
-        .unwrap();
-        assert_eq!(offsets, [(0, 0), (1, 0), (0, 128), (1, 128)]);
-        assert_eq!(counts, [128, 129]);
-        assert_eq!(left.len(), 128);
-        assert_eq!(difference.as_deref(), Some("128 rows against 129"));
-    }
-
-    #[test]
-    fn stable_view_failure_reports_the_page_and_side() {
-        let error = compare_sql_rows(
-            "SELECT * FROM v1_links ORDER BY parent",
-            |side, _| {
-                if side == 0 {
-                    Ok(Vec::new())
-                } else {
-                    Err("candidate: reply ended".to_owned())
-                }
-            },
-            |_| {},
-        )
-        .unwrap_err();
-        assert_eq!(
-            error,
-            "SELECT * FROM v1_links ORDER BY parent LIMIT 128 OFFSET 0: candidate: reply ended"
-        );
-    }
-}
-
 /// A session read to its end in large pages: each page's content digest,
 /// and the cursor each page was asked with.
 struct Walk {
@@ -862,5 +808,59 @@ pub(super) fn run(
         Ok(())
     } else {
         Err(format!("{different} reader answers differ"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stable_view_comparison_reaches_a_difference_after_the_first_page() {
+        let mut offsets = Vec::new();
+        let mut left = Vec::new();
+        let (counts, difference) = compare_sql_rows(
+            "SELECT * FROM v1_tool_calls ORDER BY call_id",
+            |side, query| {
+                let offset = query
+                    .rsplit_once(" OFFSET ")
+                    .unwrap()
+                    .1
+                    .parse::<usize>()
+                    .unwrap();
+                offsets.push((side, offset));
+                let size = [128, 129][side];
+                Ok((offset..size)
+                    .take(VIEW_PAGE_ROWS)
+                    .map(|_| json!({"call_id": "same"}))
+                    .collect())
+            },
+            |rows| left.extend_from_slice(rows),
+        )
+        .unwrap();
+        assert_eq!(offsets, [(0, 0), (1, 0), (0, 128), (1, 128)]);
+        assert_eq!(counts, [128, 129]);
+        assert_eq!(left.len(), 128);
+        assert_eq!(difference.as_deref(), Some("128 rows against 129"));
+    }
+
+    #[test]
+    fn stable_view_failure_reports_the_page_and_side() {
+        let error = compare_sql_rows(
+            "SELECT * FROM v1_links ORDER BY parent",
+            |side, _| {
+                if side == 0 {
+                    Ok(Vec::new())
+                } else {
+                    Err("candidate: reply ended".to_owned())
+                }
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "SELECT * FROM v1_links ORDER BY parent LIMIT 128 OFFSET 0: candidate: reply ended"
+        );
     }
 }
