@@ -14,6 +14,7 @@
 //! (docs/operations.md, latency classes) is printed beside the times.
 
 use super::*;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::{Child, Stdio};
 use std::time::Instant;
 
@@ -24,6 +25,8 @@ const PAGE_BUDGET: &str = "4000";
 const WARM_RUNS: usize = 3;
 /// How long a daemon may take to answer after it starts.
 const START_SECONDS: u64 = 600;
+/// How many rows to return in one stable-view reply.
+const VIEW_PAGE_ROWS: usize = 128;
 
 /// One build and the archive it converged.
 #[derive(Debug, Clone)]
@@ -196,12 +199,17 @@ impl Served {
         let reply = self.client.request(&line);
         let steps = sqlite_steps(&daemon::log_after(&self.log, before));
         let envelope = reply.value.unwrap_or(Value::Null);
-        let failure =
-            (envelope["outcome"] != "ok" && envelope["outcome"] != "degraded").then(|| {
-                envelope["error"]["message"]
-                    .as_str()
-                    .map_or_else(|| reply.error.clone(), str::to_owned)
-            });
+        let failure = (!matches!(
+            envelope["outcome"].as_str(),
+            Some("ok" | "empty" | "degraded")
+        ))
+        .then(|| match envelope["error"]["message"].as_str() {
+            Some(message) => message.to_owned(),
+            None => format!(
+                "client exit {:?} without an answer: {}",
+                reply.code, reply.error
+            ),
+        });
         Call {
             content: envelope.get("value").map(content),
             seconds: reply.seconds,
@@ -412,32 +420,54 @@ fn fixed_probes() -> Vec<Probe> {
     probes
 }
 
-/// The rows of a `dev sql` statement, sorted, so two answers compare
-/// whatever order each index returns them in.
-fn sql_rows(served: &Served, statement: &str) -> Result<Vec<String>, String> {
+fn sql_rows(served: &Served, statement: &str) -> Result<Vec<Value>, String> {
     let call = served.call(&["dev".into(), "sql".into(), statement.to_owned()]);
     if let Some(failure) = call.failure {
-        return Err(format!("{statement}: {failure}"));
+        return Err(failure);
     }
-    let mut rows: Vec<String> = call
-        .content
-        .as_ref()
-        .and_then(Value::as_array)
-        .ok_or_else(|| format!("{statement}: no rows"))?
-        .iter()
-        .map(Value::to_string)
-        .collect();
-    rows.sort();
-    Ok(rows)
+    match call.content {
+        Some(Value::Array(rows)) => Ok(rows),
+        _ => Err("the client returned no row array".to_owned()),
+    }
 }
 
-fn rows_digest(rows: &[String]) -> String {
-    let mut hasher = blake3::Hasher::new();
-    for row in rows {
-        hasher.update(row.as_bytes());
-        hasher.update(b"\n");
+/// Walks an ordered statement on both sides. Rows that tie in the order
+/// have identical visible values, so a tie can cross a page boundary.
+fn compare_sql_rows(
+    statement: &str,
+    mut read: impl FnMut(usize, &str) -> Result<Vec<Value>, String>,
+    mut visit_left: impl FnMut(&[Value]),
+) -> Result<([usize; 2], Option<String>), String> {
+    let mut counts = [0; 2];
+    let mut finished = [false; 2];
+    let mut difference = None;
+    for offset in (0..).step_by(VIEW_PAGE_ROWS) {
+        let query = format!("{statement} LIMIT {VIEW_PAGE_ROWS} OFFSET {offset}");
+        let mut rows = [Vec::new(), Vec::new()];
+        for side in 0..2 {
+            if !finished[side] {
+                rows[side] = read(side, &query).map_err(|error| format!("{query}: {error}"))?;
+                counts[side] += rows[side].len();
+                finished[side] = rows[side].len() < VIEW_PAGE_ROWS;
+            }
+        }
+        visit_left(&rows[0]);
+        if difference.is_none() {
+            difference = rows[0]
+                .iter()
+                .zip(&rows[1])
+                .enumerate()
+                .find(|(_, (a, b))| a != b)
+                .and_then(|(n, (a, b))| first_difference(a, b, &format!("row {}", offset + n + 1)));
+        }
+        if finished == [true, true] {
+            break;
+        }
     }
-    hasher.finalize().to_hex()[..16].to_owned()
+    if counts[0] != counts[1] && difference.is_none() {
+        difference = Some(format!("{} rows against {}", counts[0], counts[1]));
+    }
+    Ok((counts, difference))
 }
 
 /// A session read to its end in large pages: each page's content digest,
@@ -558,24 +588,29 @@ pub(super) fn run(
             .filter_map(|row| row["id"].as_str().map(str::to_owned))
             .collect())
     };
-    let total = served[0]
-        .call(&["sessions | count".into()])
-        .content
-        .as_ref()
-        .and_then(|value| value.pointer("/reply/rows/0/count"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let mut chosen = listed(
-        &served[0],
-        format!("sessions | sort by messages desc | limit {sessions}"),
-    )?;
-    chosen.extend(listed(
-        &served[0],
-        format!(
-            "sessions | sort by messages desc | offset {} | limit {sessions}",
-            total / 2
-        ),
-    )?);
+    let mut chosen = Vec::new();
+    if sessions > 0 {
+        let total = served[0]
+            .call(&["sessions | count".into()])
+            .content
+            .as_ref()
+            .and_then(|value| value.pointer("/reply/rows/0/count"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        chosen = listed(
+            &served[0],
+            format!("sessions | sort by messages desc | limit {sessions}"),
+        )?;
+        chosen.extend(listed(
+            &served[0],
+            format!(
+                "sessions | sort by messages desc | offset {} | limit {sessions}",
+                total / 2
+            ),
+        )?);
+    }
+    let mut seen = BTreeSet::new();
+    chosen.retain(|id| seen.insert(id.clone()));
 
     // Whole sessions, page by page, and their rows in the stable views.
     let mut probes = fixed_probes();
@@ -618,68 +653,52 @@ pub(super) fn run(
             at(pages - 1),
         ));
     }
-    let views = |served: &Served, statement: &str| sql_rows(served, statement);
-    let sessions_view = [
-        views(&served[0], "SELECT * FROM v1_sessions")?,
-        views(&served[1], "SELECT * FROM v1_sessions")?,
-    ];
-    let whole =
-        |differs: &mut dyn FnMut(String, Option<String>), what: String, rows: &[Vec<String>; 2]| {
-            differs(
-                what,
-                (rows[0] != rows[1]).then(|| {
-                    let at = rows[0]
-                        .iter()
-                        .zip(&rows[1])
-                        .position(|(x, y)| x != y)
-                        .unwrap_or(rows[0].len().min(rows[1].len()));
-                    let row = |rows: &Vec<String>| {
-                        rows.get(at).map_or("nothing".to_owned(), |row| {
-                            row.chars().take(300).collect::<String>()
-                        })
-                    };
-                    format!(
-                        "{} rows against {}; first differing row: {} against {}",
-                        rows[0].len(),
-                        rows[1].len(),
-                        row(&rows[0]),
-                        row(&rows[1])
-                    )
-                }),
-            );
-        };
-    whole(&mut differs, "v1_sessions".into(), &sessions_view);
-    let links = [
-        views(&served[0], "SELECT * FROM v1_links")?,
-        views(&served[1], "SELECT * FROM v1_links")?,
-    ];
-    whole(&mut differs, "v1_links".into(), &links);
-    let every: Vec<String> = if every_session {
-        sessions_view[0]
-            .iter()
-            .filter_map(|row| serde_json::from_str::<Value>(row).ok())
-            .filter_map(|row| row["id"].as_str().map(str::to_owned))
-            .collect()
+    let read = |side: usize, statement: &str| {
+        sql_rows(&served[side], statement).map_err(|error| format!("{}: {error}", labels[side]))
+    };
+    let mut every = if every_session {
+        Vec::new()
     } else {
         chosen.clone()
     };
-    let mut rows_compared = [0_u64; 2];
+    let (sessions_rows, difference) =
+        compare_sql_rows("SELECT * FROM v1_sessions ORDER BY id", read, |rows| {
+            if every_session {
+                every.extend(
+                    rows.iter()
+                        .filter_map(|row| row["id"].as_str().map(str::to_owned)),
+                );
+            }
+        })?;
+    differs("v1_sessions".into(), difference);
+    let (links_rows, difference) = compare_sql_rows(
+        "SELECT * FROM v1_links ORDER BY parent, child, kind, reason",
+        read,
+        |_| {},
+    )?;
+    differs("v1_links".into(), difference);
+    let mut stable_view_rows = BTreeMap::from([
+        ("v1_sessions", sessions_rows),
+        ("v1_links", links_rows),
+        ("v1_messages", [0; 2]),
+        ("v1_tool_calls", [0; 2]),
+    ]);
     for session in &every {
         let quoted = session.replace('\'', "''");
-        for (view, column) in [("v1_messages", "session"), ("v1_tool_calls", "session")] {
-            let statement = format!("SELECT * FROM {view} WHERE {column} = '{quoted}'");
-            let rows = [
-                views(&served[0], &statement)?,
-                views(&served[1], &statement)?,
-            ];
-            rows_compared[0] += rows[0].len() as u64;
-            rows_compared[1] += rows[1].len() as u64;
-            let digests = [rows_digest(&rows[0]), rows_digest(&rows[1])];
-            if digests[0] == digests[1] {
-                differs(format!("{view} of {session}"), None);
-            } else {
-                whole(&mut differs, format!("{view} of {session}"), &rows);
-            }
+        for (view, order) in [
+            ("v1_messages", "id"),
+            (
+                "v1_tool_calls",
+                "call_id, at, tool, action, command, path, outcome, exit_code",
+            ),
+        ] {
+            let statement =
+                format!("SELECT * FROM {view} WHERE session = '{quoted}' ORDER BY {order}");
+            let (rows, difference) = compare_sql_rows(&statement, read, |_| {})?;
+            let total = stable_view_rows.get_mut(view).expect("a compared view");
+            total[0] += rows[0];
+            total[1] += rows[1];
+            differs(format!("{view} of {session}"), difference);
         }
     }
 
@@ -758,6 +777,9 @@ pub(super) fn run(
         );
     }
     let different = differences.len();
+    let rows_compared = [0, 1].map(|side| {
+        stable_view_rows["v1_messages"][side] + stable_view_rows["v1_tool_calls"][side]
+    });
     println!(
         "{compared} comparisons, {different} different; {} sessions' rows in the stable views ({} and {} rows)",
         every.len(),
@@ -770,6 +792,7 @@ pub(super) fn run(
             "label": side.label, "binary": side.binary, "archive": side.archive,
         })).collect::<Vec<_>>(),
         "sessions_read_whole": chosen,
+        "stable_view_rows": stable_view_rows,
         "comparisons": compared,
         "differences": differences,
         "calls": timings,
@@ -785,5 +808,59 @@ pub(super) fn run(
         Ok(())
     } else {
         Err(format!("{different} reader answers differ"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stable_view_comparison_reaches_a_difference_after_the_first_page() {
+        let mut offsets = Vec::new();
+        let mut left = Vec::new();
+        let (counts, difference) = compare_sql_rows(
+            "SELECT * FROM v1_tool_calls ORDER BY call_id",
+            |side, query| {
+                let offset = query
+                    .rsplit_once(" OFFSET ")
+                    .unwrap()
+                    .1
+                    .parse::<usize>()
+                    .unwrap();
+                offsets.push((side, offset));
+                let size = [128, 129][side];
+                Ok((offset..size)
+                    .take(VIEW_PAGE_ROWS)
+                    .map(|_| json!({"call_id": "same"}))
+                    .collect())
+            },
+            |rows| left.extend_from_slice(rows),
+        )
+        .unwrap();
+        assert_eq!(offsets, [(0, 0), (1, 0), (0, 128), (1, 128)]);
+        assert_eq!(counts, [128, 129]);
+        assert_eq!(left.len(), 128);
+        assert_eq!(difference.as_deref(), Some("128 rows against 129"));
+    }
+
+    #[test]
+    fn stable_view_failure_reports_the_page_and_side() {
+        let error = compare_sql_rows(
+            "SELECT * FROM v1_links ORDER BY parent",
+            |side, _| {
+                if side == 0 {
+                    Ok(Vec::new())
+                } else {
+                    Err("candidate: reply ended".to_owned())
+                }
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "SELECT * FROM v1_links ORDER BY parent LIMIT 128 OFFSET 0: candidate: reply ended"
+        );
     }
 }

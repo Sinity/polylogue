@@ -268,7 +268,7 @@ pub enum BenchCommand {
         #[arg(long)]
         out: PathBuf,
         /// Sessions read whole, taken from the largest and from the middle
-        /// by size.
+        /// by size. Set to zero to skip whole-session reads.
         #[arg(long, default_value_t = 3)]
         sessions: usize,
         /// Compare every session's rows in the stable views, not only the
