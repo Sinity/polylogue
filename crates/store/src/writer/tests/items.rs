@@ -1214,8 +1214,11 @@ fn an_untimed_event_is_placed_with_the_message_it_follows_in_either_arrival_orde
 /// the event joins the session at its end.
 #[test]
 fn appending_to_a_long_session_folds_each_row_once() {
-    const BATCHES: u64 = 40;
-    const PER_BATCH: u64 = 500;
+    const BATCHES: u64 = 8;
+    const PER_BATCH: u64 = 128;
+    // Use distinct programs with long names to reach the saved-state
+    // size limit in a small fixture. Arguments to one program share a key.
+    let prefix = "test-program-".repeat(11);
     let w = test_archive();
     let before = crate::summary::rows_summarized();
     for b in 0..BATCHES {
@@ -1240,7 +1243,7 @@ fn appending_to_a_long_session_folds_each_row_once() {
                     action: polylogue_model::ToolAction::Shell,
                     input: Json::Null,
                     written_text: None,
-                    command: Some(format!("run step-{n}")),
+                    command: Some(format!("{prefix}{n} run")),
                     path: None,
                     run_by_script: false,
                 });
@@ -1263,13 +1266,24 @@ fn appending_to_a_long_session_folds_each_row_once() {
         w.store_reading(part, Some(&SOURCE_RECORD)).unwrap();
         let report = w.writer.flush().unwrap();
         assert!(report.errors.is_empty(), "{report:?}");
+        if b == BATCHES - 2 {
+            let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
+            let last_saved: u64 = conn
+                .query_row("SELECT max(rows) FROM summary_resume", [], |row| row.get(0))
+                .unwrap();
+            let end = (b + 1) * (PER_BATCH + 1);
+            assert!(
+                last_saved + 2 * BATCHES < end,
+                "the last append must resume past the last saved state ({last_saved} of {end} rows)"
+            );
+        }
     }
     let rows = BATCHES * (PER_BATCH + 1);
     let read = crate::summary::rows_summarized() - before;
     // Besides its own rows, a batch reads again the message whose call its
     // first message answers and the event after it.
     assert!(
-        read <= rows + 2 * BATCHES,
+        (rows..=rows + 2 * BATCHES).contains(&read),
         "{read} session rows folded for {rows} rows appended in {BATCHES} batches"
     );
     let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
