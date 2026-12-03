@@ -199,7 +199,7 @@ pub(crate) fn finish(
     // its own ID is what another statement of it meets.
     let mut wrote = std::mem::take(&mut touched.planning).tx;
     wrote.sessions.extend(touched.whole.iter().cloned());
-    for (session, message) in &touched.messages {
+    for (session, message) in touched.messages.keys() {
         wrote.sessions.insert(session.clone());
         wrote.messages.insert(message.clone());
     }

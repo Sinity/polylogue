@@ -403,6 +403,8 @@ store's module documentation, not of this page.
   block presence, then loads the chosen blocks and texts. The stored
   layout gives the original block count and the ordinals each parse holds.
   Sparse parses merge their version's contributed blocks before selection.
+  Composition visits nearby stored pieces together and shares a small set
+  of decoded groups when the parses of neighboring messages overlap.
 - **A message only one parse states is composed before the writer takes
   it.** The thread that hands a part to the index writer reads the index
   once for the part: which of its texts are stored, which of its messages

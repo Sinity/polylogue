@@ -564,30 +564,50 @@ fn matching(
     conn.values(&format!("SELECT pk FROM {table} WHERE {condition}"), params)
 }
 
-/// Reads stored pieces by their group's key on one connection, decoding a
-/// group once for consecutive pieces of it. Groups never change and keys are
-/// never reused, so the decoded group stays right across transactions.
+/// Reads stored pieces by their group's key on one connection. Groups never
+/// change, so pieces read in turn can share their decoded group.
 #[derive(Default)]
 pub(crate) struct Reader {
     last: Option<(i64, Vec<u8>)>,
+    groups: Vec<Option<(i64, Vec<u8>)>>,
 }
 
 impl Reader {
+    /// Composition reads overlapping parses in turn. Keep several small
+    /// groups available, at most 4 MiB besides the current large piece.
+    pub(crate) fn with_group_cache() -> Self {
+        Self {
+            groups: vec![None; 64],
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn bytes(&mut self, conn: &Connection, stretch: ContentRange) -> Result<&[u8]> {
-        if self
-            .last
-            .as_ref()
-            .is_none_or(|(id, _)| *id != stretch.group)
+        let slot = (!self.groups.is_empty())
+            .then(|| stretch.group.rem_euclid(self.groups.len() as i64) as usize);
+        let holds = |entry: &Option<(i64, Vec<u8>)>| {
+            entry.as_ref().is_some_and(|(id, _)| *id == stretch.group)
+        };
+        let decoded = if let Some(slot) = slot
+            && holds(&self.groups[slot])
         {
+            &self.groups[slot].as_ref().expect("cached group").1
+        } else if holds(&self.last) {
+            &self.last.as_ref().expect("last group").1
+        } else {
             let body: Vec<u8> = conn
                 .value(
                     "SELECT pl_group_body(body,at,length) FROM content_group WHERE id=?1",
                     [stretch.group],
                 )?
                 .ok_or_else(|| StoreError::stored(0, "a stored piece names no group"))?;
-            self.last = Some((stretch.group, decode(&body)?));
-        }
-        let decoded = &self.last.as_ref().expect("just read").1;
+            let decoded = decode(&body)?;
+            let entry = match slot {
+                Some(slot) if decoded.len() <= GROUP_BYTES => &mut self.groups[slot],
+                _ => &mut self.last,
+            };
+            &entry.insert((stretch.group, decoded)).1
+        };
         decoded
             .get(range(stretch.start, stretch.length)?)
             .ok_or_else(|| StoreError::stored(0, "a stored piece lies outside its group"))

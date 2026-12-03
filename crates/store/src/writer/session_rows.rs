@@ -369,7 +369,7 @@ impl<'a, 'c> CompositionWork<'a, 'c> {
             calls: BTreeSet::new(),
             events: BTreeSet::new(),
             written: 0,
-            reader: crate::content::Reader::default(),
+            reader: crate::content::Reader::with_group_cache(),
         }
     }
 }
@@ -411,8 +411,11 @@ impl<'c> CompositionWork<'_, 'c> {
             .map(|event| (event, WithContentPlace::default()))
             .collect();
         let mut link_work = links;
-        for (_, message) in &messages {
-            message_ids.entry(self.ids.message(message)?).or_default();
+        for ((_, message), place) in messages {
+            let work = message_ids.entry(self.ids.message(&message)?).or_default();
+            if let Some(place) = place {
+                work.record(place);
+            }
         }
         let mut whole_sessions = Vec::new();
         for session in &shown_whole {
@@ -472,7 +475,7 @@ impl<'c> CompositionWork<'_, 'c> {
             session_work.insert(self.ids.session(stated)?);
             session_work.insert(stated.clone());
         }
-        for (message, ()) in in_content_order(message_ids, !whole.is_empty()) {
+        for (message, ()) in in_content_order(message_ids, true) {
             if let Some(session) = self.compose_message(&message)? {
                 session_work.insert(session);
             }

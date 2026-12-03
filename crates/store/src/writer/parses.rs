@@ -19,8 +19,9 @@ pub(crate) struct ChangedNames {
     /// Sessions to compose whole: a parse of theirs was replaced, or which
     /// session a copy's name names may have changed.
     pub whole: BTreeSet<String>,
-    /// Messages, as (stated session, stated message ID).
-    pub messages: BTreeSet<(String, String)>,
+    /// Messages by (stated session, stated message ID), with a stored piece
+    /// to visit in content order when the change wrote one.
+    pub messages: BTreeMap<(String, String), Option<(i64, i64)>>,
     /// Events, as (stated session, stated event ID).
     pub events: BTreeSet<(Option<String>, String)>,
     /// Link statements, as stated.
@@ -41,6 +42,19 @@ pub(crate) struct ChangedNames {
     /// A stored row read by capture diagnostics was inserted, changed or removed.
     pub capture_counts_changed: bool,
     pub planning: Planning,
+}
+
+impl ChangedNames {
+    fn wrote_message(
+        &mut self,
+        session: String,
+        id: String,
+        content: crate::content::ContentRange,
+    ) {
+        let place = self.messages.entry((session, id)).or_default();
+        let written = (content.group, content.start);
+        *place = Some(place.map_or(written, |before| before.min(written)));
+    }
 }
 
 /// What a transaction takes plans with ([`super::plan`]).
@@ -229,7 +243,7 @@ pub(crate) fn delete(
         )?
         .query_map(key, |row| <(String, String)>::try_from(row))?
     {
-        touched.messages.insert(row?);
+        touched.messages.entry(row?).or_default();
     }
     if !compare_events {
         for row in tx
@@ -621,7 +635,7 @@ pub(crate) fn write(
             )?
             .query_map(key, |row| <(String, String)>::try_from(row))?
         {
-            touched.messages.insert(row?);
+            touched.messages.entry(row?).or_default();
         }
     }
     Ok(())
@@ -702,7 +716,7 @@ fn write_sessions(
                 )?
                 .query_map(params![chain.input_pk, chain.chain, id], |row| row.get::<_, String>(0))?
             {
-                touched.messages.insert((id.clone(), row?));
+                touched.messages.entry((id.clone(), row?)).or_default();
             }
         }
         touched.sessions.insert(id);
@@ -930,7 +944,7 @@ fn write_new_messages(
     // parse of it was deleted or replaced before this step) still shows its
     // earlier row: composition writes it from the parses present.
     let named: std::collections::HashSet<String> = if plan.is_some() {
-        touched.messages.iter().map(|(_, id)| id.clone()).collect()
+        touched.messages.keys().map(|(_, id)| id.clone()).collect()
     } else {
         Default::default()
     };
@@ -1021,7 +1035,7 @@ fn write_new_messages(
                 });
             }
             _ => {
-                touched.messages.insert((session, id));
+                touched.wrote_message(session, id, content);
             }
         }
     }
@@ -1313,7 +1327,7 @@ fn write_messages(
             .execute(params![chain.input_pk, chain.chain, id, layout, content.group, content.start, content.length])?;
         }
         write_injection_fields(tx, chain, step, i, &id, true)?;
-        touched.messages.insert((session, id));
+        touched.wrote_message(session, id, content);
     }
     for (session, mut places) in kept {
         places.sort();
@@ -1371,7 +1385,10 @@ fn message_order_times(
                 "UPDATE message_parse SET order_time=?4 WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
             )?
             .execute(params![chain.input_pk, chain.chain, id, running])?;
-            touched.messages.insert((session.to_owned(), id));
+            touched
+                .messages
+                .entry((session.to_owned(), id))
+                .or_default();
         }
     }
     Ok(())
