@@ -738,10 +738,19 @@ impl Wrapper {
                 prefix
             }
             Wrapper::PerfRecord => {
-                let mut prefix =
-                    // User-space cycles, which `perf_event_paranoid` 2 allows
-                    // for one's own processes (samply needs 1 or lower).
-                    words(&["perf", "record", "-e", "cycles:u", "-F", "999", "--call-graph", "fp", "-o"]);
+                // Keep both the event and its call chains in user space.
+                let mut prefix = words(&[
+                    "perf",
+                    "record",
+                    "-e",
+                    "cycles:u",
+                    "-F",
+                    "999",
+                    "--user-callchains",
+                    "--call-graph",
+                    "fp",
+                    "-o",
+                ]);
                 prefix.push(file("perf.data"));
                 prefix.push("--".into());
                 prefix
