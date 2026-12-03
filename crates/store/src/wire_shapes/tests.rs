@@ -34,17 +34,7 @@ fn occurrence_lookup_does_not_scan_earlier_positions() {
 
     let conn = database();
     let from = source(1, 1, 100, 1);
-    apply(
-        &conn,
-        from,
-        &step(
-            "v1",
-            0..50,
-            false,
-            vec![shape("body", "string", &["string"])],
-        ),
-    )
-    .unwrap();
+    apply(&conn, from, &step("v1", 0..50, false, vec![root()])).unwrap();
     conn.execute_batch(
         "WITH RECURSIVE positions(n) AS (
             SELECT 2 UNION ALL SELECT n+1 FROM positions WHERE n<4096
