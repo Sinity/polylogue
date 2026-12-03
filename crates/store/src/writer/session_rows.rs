@@ -16,9 +16,9 @@ use super::parses::{self, ChangedNames};
 use super::*;
 use crate::change_summary::ChangeSummary;
 use crate::row::Columns as _;
-use polylogue_model::{Document, FieldGroup, FinishState, MessageId, Route};
+use polylogue_model::{Document, FieldGroup, FinishState, MessageId, Route, SessionKind};
 use rusqlite::types::{ToSqlOutput, Value, ValueRef};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod fresh;
 pub(crate) use fresh::{
@@ -163,75 +163,94 @@ fn in_content_order<T>(
         .map(|(id, row)| (id, row.value))
 }
 
-/// How recent a chain of an input is: the number of its latest revision
-/// the index has taken in (`parse_state.latest_revision`). A rewrite back to
-/// an earlier chain's bytes continues that chain, so chain numbers do not
-/// follow recency; a chain the index holds no revision of yet ranks by the
-/// revision that started it.
-pub(crate) fn chain_recency(tx: &Connection, input_pk: i64, chain: i64) -> Result<i64> {
-    Ok(tx
-        .prepare_cached(
-            "SELECT coalesce(latest_revision, chain) FROM parse_state WHERE input_pk = ?1 AND chain = ?2",
-        )?
-        .query_row(params![input_pk, chain], |row| row.get(0))
-        .optional()?
-        .unwrap_or(chain))
+/// Source facts are stable while composing one unit: only its shown rows
+/// change. Read each chain's and session's facts once for all their items.
+#[derive(Default)]
+struct ParseFacts {
+    recency: HashMap<(i64, i64), i64>,
+    newest_complete: HashMap<i64, Option<i64>>,
+    kinds: HashMap<(i64, i64), HashMap<String, Option<SessionKind>>>,
 }
 
-/// Keeps, of each input's parses of one item, those of the most recent of
-/// its chains holding it ([`chain_recency`]); `key` gives a parse's input
-/// key and chain.
-fn keep_newest_chains<T>(
-    tx: &Connection,
-    parses: &mut Vec<T>,
-    key: impl Fn(&T) -> (i64, i64),
-) -> Result<()> {
-    let mut recency = BTreeMap::<(i64, i64), i64>::new();
-    let mut newest = BTreeMap::<i64, i64>::new();
-    for r in parses.iter() {
-        let (input, chain) = key(r);
-        let rank = match recency.get(&(input, chain)) {
-            Some(rank) => *rank,
-            None => {
-                let rank = chain_recency(tx, input, chain)?;
-                recency.insert((input, chain), rank);
-                rank
-            }
-        };
-        let n = newest.entry(input).or_insert(rank);
-        *n = (*n).max(rank);
-    }
-    parses.retain(|r| {
-        let (input, chain) = key(r);
-        newest.get(&input) == recency.get(&(input, chain))
-    });
-    Ok(())
-}
-
-/// Each input's parse of a shown message: that of the newest of its
-/// chains holding it, without a content-named message an input's newer
-/// chain, read to its end, no longer holds (`gone` says whether it does).
-fn latest_parses(
-    tx: &Connection,
-    mut all: Vec<SessionMessageParse>,
-    mut gone: impl FnMut(&SessionMessageParse) -> Result<bool>,
-) -> Result<Vec<SessionMessageParse>> {
-    keep_newest_chains(tx, &mut all, |r| (r.input_pk, r.chain))?;
-    let mut kept = Vec::with_capacity(all.len());
-    for r in all {
-        if r.content && gone(&r)? {
-            continue;
+impl ParseFacts {
+    fn recency(&mut self, tx: &Connection, input: i64, chain: i64) -> Result<i64> {
+        if let Some(&rank) = self.recency.get(&(input, chain)) {
+            return Ok(rank);
         }
-        kept.push(r);
+        // A rewrite back to an earlier chain's bytes continues that chain.
+        // Rank by the latest revision the index has taken in, if any.
+        let rank = tx
+            .prepare_cached(
+                "SELECT coalesce(latest_revision, chain) FROM parse_state WHERE input_pk=?1 AND chain=?2",
+            )?
+            .query_row(params![input, chain], |row| row.get(0))
+            .optional()?
+            .unwrap_or(chain);
+        self.recency.insert((input, chain), rank);
+        Ok(rank)
     }
-    // A stable order, so that ties in composition fall the same way.
-    kept.sort_by(|a, b| (&a.input, a.chain).cmp(&(&b.input, b.chain)));
-    Ok(kept)
+
+    fn newer_complete(&mut self, tx: &Connection, input: i64, chain: i64) -> Result<bool> {
+        let rank = self.recency(tx, input, chain)?;
+        let newest = match self.newest_complete.entry(input) {
+            std::collections::hash_map::Entry::Occupied(known) => *known.get(),
+            std::collections::hash_map::Entry::Vacant(unknown) => *unknown.insert(tx.scalar(
+                "SELECT max(coalesce(latest_revision, chain)) FROM parse_state
+                 WHERE input_pk=?1 AND state='parsed'",
+                [input],
+            )?),
+        };
+        Ok(newest.is_some_and(|newest| newest > rank))
+    }
+
+    fn kind(&mut self, tx: &Connection, r: &SessionMessageParse) -> Result<Option<SessionKind>> {
+        let kinds = self.kinds.entry((r.input_pk, r.chain)).or_default();
+        if let Some(&kind) = kinds.get(&r.session) {
+            return Ok(kind);
+        }
+        let kind: Option<Option<String>> = tx
+            .prepare_cached(
+                "SELECT json_extract(session_json,'$.kind') FROM session_parse WHERE input_pk=?1 AND chain=?2 AND session_id=?3",
+            )?
+            .query_row(params![r.input_pk, r.chain, r.session], |row| row.get(0))
+            .optional()?;
+        let kind = kind
+            .flatten()
+            .map(|kind| {
+                SessionKind::from_name(&kind)
+                    .ok_or_else(|| StoreError::stored(0, "unknown stored session kind"))
+            })
+            .transpose()?;
+        kinds.insert(r.session.clone(), kind);
+        Ok(kind)
+    }
+
+    /// Keeps each input's parses of an item from its newest chain stating it.
+    fn keep_newest_chains<T>(
+        &mut self,
+        tx: &Connection,
+        parses: &mut Vec<T>,
+        key: impl Fn(&T) -> (i64, i64),
+    ) -> Result<()> {
+        let mut newest = BTreeMap::<i64, i64>::new();
+        for r in parses.iter() {
+            let (input, chain) = key(r);
+            let rank = self.recency(tx, input, chain)?;
+            let current = newest.entry(input).or_insert(rank);
+            *current = (*current).max(rank);
+        }
+        parses.retain(|r| {
+            let (input, chain) = key(r);
+            newest.get(&input) == self.recency.get(&(input, chain))
+        });
+        Ok(())
+    }
 }
 
 struct CompositionWork<'a, 'c> {
     context: &'a Context<'c>,
     ids: Identities<'c>,
+    facts: ParseFacts,
     /// Session rows by shown ID, created as needed.
     sessions: BTreeMap<String, i64>,
     /// Calls whose pairing with a result is computed again: (session row,
@@ -365,6 +384,7 @@ impl<'a, 'c> CompositionWork<'a, 'c> {
         Self {
             context,
             ids,
+            facts: ParseFacts::default(),
             sessions: BTreeMap::new(),
             calls: BTreeSet::new(),
             events: BTreeSet::new(),
@@ -659,7 +679,7 @@ impl<'c> CompositionWork<'_, 'c> {
         Ok(())
     }
 
-    /// Each input's parse of a shown message (see [`latest_parses`]).
+    /// Each input's latest parse of a shown message it still states.
     fn session_message_parses(&mut self, shown: &str) -> Result<Vec<SessionMessageParse>> {
         let mut all = Vec::new();
         for stated in self.ids.stated_messages(shown)? {
@@ -702,31 +722,20 @@ impl<'c> CompositionWork<'_, 'c> {
                 }
             }
         }
-        let tx = self.tx();
-        latest_parses(tx, all, |r| {
-            tx.exists(
-                "SELECT EXISTS(SELECT 1 FROM parse_state WHERE input_pk=?1 AND state='parsed'
-                     AND coalesce(latest_revision, chain) > ?2)",
-                params![r.input_pk, chain_recency(tx, r.input_pk, r.chain)?],
-            )
-        })
-    }
-
-    /// The kind its own chain states for a parse's session.
-    fn parse_kind(&self, r: &SessionMessageParse) -> Result<Option<polylogue_model::SessionKind>> {
-        let kind: Option<Option<String>> = self
-            .tx()
-            .prepare_cached(
-                "SELECT json_extract(session_json,'$.kind') FROM session_parse WHERE input_pk=?1 AND chain=?2 AND session_id=?3",
-            )?
-            .query_row(params![r.input_pk, r.chain, r.session], |row| row.get(0))
-            .optional()?;
-        kind.flatten()
-            .map(|kind| {
-                polylogue_model::SessionKind::from_name(&kind)
-                    .ok_or_else(|| StoreError::stored(0, "unknown stored session kind"))
-            })
-            .transpose()
+        let tx = self.context.tx;
+        self.facts
+            .keep_newest_chains(tx, &mut all, |r| (r.input_pk, r.chain))?;
+        let mut kept = Vec::with_capacity(all.len());
+        for r in all {
+            // An input's newer complete chain can stop stating a content-named
+            // message. Until that chain finishes, the earlier one still holds it.
+            if r.content && self.facts.newer_complete(tx, r.input_pk, r.chain)? {
+                continue;
+            }
+            kept.push(r);
+        }
+        kept.sort_by(|a, b| (&a.input, a.chain).cmp(&(&b.input, b.chain)));
+        Ok(kept)
     }
 
     /// A parse's value; a parse holding some of its version's blocks
@@ -777,7 +786,7 @@ impl<'c> CompositionWork<'_, 'c> {
         } else {
             let mut kinds = Vec::with_capacity(parses.len());
             for r in &parses {
-                kinds.push(self.parse_kind(r)?);
+                kinds.push(self.facts.kind(self.context.tx, r)?);
             }
             let mut candidates = Vec::with_capacity(parses.len());
             for r in &parses {
@@ -811,8 +820,7 @@ impl<'c> CompositionWork<'_, 'c> {
                         compose::ComposeMessageParse {
                             input: &r.input,
                             route: r.route,
-                            main: kind
-                                .is_none_or(|kind| kind == polylogue_model::SessionKind::Main),
+                            main: kind.is_none_or(|kind| kind == SessionKind::Main),
                             completion: r.completion,
                             hash: &r.hash,
                             has_content,
@@ -821,8 +829,7 @@ impl<'c> CompositionWork<'_, 'c> {
                     })
                     .collect();
                 compose::message(&inputs, |n| {
-                    Ok(kinds[n]
-                        .is_some_and(|kind| kind != polylogue_model::SessionKind::Compaction))
+                    Ok(kinds[n].is_some_and(|kind| kind != SessionKind::Compaction))
                 })?
                 .expect("parses are not empty")
             };
@@ -1368,7 +1375,8 @@ impl<'c> CompositionWork<'_, 'c> {
                     .collect::<rusqlite::Result<Vec<_>>>()?;
             found.extend(rows);
         }
-        keep_newest_chains(self.tx(), &mut found, |o| (o.0, o.1))?;
+        self.facts
+            .keep_newest_chains(self.context.tx, &mut found, |o| (o.0, o.1))?;
         let best = found.into_iter().min_by(|a, b| {
             (FieldGroup::Content.rank(a.4), &a.3, std::cmp::Reverse(a.2)).cmp(&(
                 FieldGroup::Content.rank(b.4),
@@ -1481,7 +1489,8 @@ impl<'c> CompositionWork<'_, 'c> {
                 });
             }
         }
-        keep_newest_chains(self.tx(), &mut found, |r| (r.input_pk, r.chain))?;
+        self.facts
+            .keep_newest_chains(self.context.tx, &mut found, |r| (r.input_pk, r.chain))?;
         found.sort_by(|a, b| (&a.input, a.chain).cmp(&(&b.input, b.chain)));
         let shown_rows =
             crate::row_keys::written_rows(self.tx(), crate::row_keys::Keyed::Event, shown)?;
@@ -1720,7 +1729,8 @@ impl<'c> CompositionWork<'_, 'c> {
                 }
             }
         }
-        keep_newest_chains(self.tx(), &mut found, |r| (r.1, r.2))?;
+        self.facts
+            .keep_newest_chains(self.context.tx, &mut found, |r| (r.1, r.2))?;
         found.sort_by(|a, b| (&a.0, a.2).cmp(&(&b.0, b.2)));
         let (parent, child, kind, reason, at, call): (
             String,
@@ -1897,7 +1907,8 @@ impl<'c> CompositionWork<'_, 'c> {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        keep_newest_chains(self.tx(), &mut found, |r| (r.1, r.2))?;
+        self.facts
+            .keep_newest_chains(self.context.tx, &mut found, |r| (r.1, r.2))?;
         let stored: Option<(i64, Vec<u8>)> = self
             .tx()
             .prepare_cached("SELECT pk,version_hash FROM document WHERE id=?1")?
