@@ -99,7 +99,7 @@ impl HomePaths {
 
     /// An empty index being prepared before it is renamed to `index/index.db`.
     pub fn catch_up_db(&self) -> PathBuf {
-        self.scratch_dir().join("catch-up.db")
+        self.index_dir().join("catch-up.db")
     }
 
     /// A file of the earlier layout at the top of the home, which the open
@@ -151,7 +151,7 @@ mod tests {
         assert!(paths.inputs_db().starts_with(paths.archive_dir()));
         assert!(paths.segment(1).starts_with(paths.archive_dir()));
         assert!(paths.search_file("s", 3).starts_with(paths.index_dir()));
-        assert!(paths.catch_up_db().starts_with(paths.scratch_dir()));
+        assert_eq!(paths.catch_up_db().parent(), paths.index_db().parent());
         assert_eq!(paths.lock().parent(), Some(paths.home()));
     }
 }
