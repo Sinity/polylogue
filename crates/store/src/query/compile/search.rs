@@ -124,15 +124,29 @@ impl Compiler<'_> {
         scope: &RowContext,
         leg: &ranking::FullTextPart,
         search_scope: Option<&SearchScope>,
-        keys: impl Fn(&str, Option<&str>) -> String,
+        keys: impl Fn(&str, Option<&str>, Option<&str>) -> String,
     ) -> TextSearch {
         let input = format!("?{}", self.params.len() + 1);
         let mut indexed = self.ctes.clone();
-        indexed[leg.ctes.start] = leg.indexed(Some(&input));
+        // Rank through one extra text so the page can prove its score
+        // boundary without a second ranked scan.
+        let prefix = format!("{}_prefix", leg.name);
+        let with_boundary = format!("CASE WHEN {input}<0 THEN -1 ELSE {input}+1 END");
+        let ranked =
+            crate::search::ranked_texts(leg.index, &leg.parameter, None, Some(&with_boundary));
+        indexed[leg.ctes.start] = format!(
+            "{prefix} AS MATERIALIZED ({ranked}), {} AS MATERIALIZED (\
+             SELECT text_id,rank FROM {prefix} ORDER BY rank,text_id LIMIT {input})",
+            leg.name,
+        );
+        let boundary = format!(
+            "CASE WHEN {input}>=0 THEN (SELECT rank FROM {prefix} \
+             ORDER BY rank,text_id LIMIT 1 OFFSET {input}) END AS _next_rank"
+        );
         TextSearch {
             index: leg.index,
             expression: leg.expression.clone(),
-            by_index: keys(&with(&indexed), None),
+            by_index: keys(&with(&indexed), None, Some(&boundary)),
             scope: search_scope.map(|search_scope| {
                 let scoped = |rows| self.scoped_ctes(scope, leg, search_scope, rows);
                 ScopedSearch {
@@ -141,7 +155,7 @@ impl Compiler<'_> {
                         with(&scoped(ScopeRows::Probe)),
                         leg.name
                     ),
-                    by_scope: keys(&with(&scoped(ScopeRows::All)), None),
+                    by_scope: keys(&with(&scoped(ScopeRows::All)), None, None),
                     recent: search_scope.recent.as_ref().map(|hidden| RecentSearch {
                         candidates: format!(
                             "{}SELECT {} AS _pk,{} FROM {} WHERE {}",
@@ -157,6 +171,7 @@ impl Compiler<'_> {
                                 "{} IN (SELECT value FROM json_each({input}))",
                                 search_scope.key
                             )),
+                            None,
                         ),
                     }),
                 }

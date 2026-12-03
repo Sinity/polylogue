@@ -830,6 +830,10 @@ fn a_search_runs_each_plan_as_its_own_statement() {
             .query(&rows.keys, &crate::selection::values(&program.params))
             .unwrap();
         whole.sort_by(|a, b| a["_pk"].as_i64().cmp(&b["_pk"].as_i64()));
+        // A full ranking has no unseen text at its boundary.
+        for row in &mut whole {
+            row["_next_rank"] = serde_json::Value::Null;
+        }
         assert_eq!(by_index, whole, "{query}");
     }
 }

@@ -481,9 +481,9 @@ impl Reader<'_> {
             false,
             PageColumns::All,
         );
-        let boundary = format!(
-            "SELECT rank AS score FROM ({}) ORDER BY rank LIMIT 1 OFFSET ?2",
-            crate::search::ranked_texts(search.index, "?1", None, None)
+        let has_more = format!(
+            "SELECT 1 FROM ({}) LIMIT 1 OFFSET ?2",
+            crate::search::matching_texts(search.index, "?1")
         );
         let mut prefix = limit.max(1);
         loop {
@@ -497,21 +497,24 @@ impl Reader<'_> {
             if prefix < 0 {
                 return Ok(rows);
             }
-            let next = self.query(
-                &boundary,
-                &[
-                    SqlValue::Text(search.expression.clone()),
-                    SqlValue::Int(prefix),
-                ],
-            )?;
-            let Some(next_score) = next.first().and_then(|row| row["score"].as_f64()) else {
-                return Ok(rows);
-            };
-            if rows.len() as u64 >= limit as u64
-                && rows
-                    .last()
-                    .and_then(|row| row["_rank"].as_f64())
-                    .is_some_and(|score| next_score > score)
+            if let Some(last) = rows.last() {
+                let Some(next_rank) = last["_next_rank"].as_f64() else {
+                    return Ok(rows);
+                };
+                if rows.len() as u64 >= limit as u64
+                    && last["_rank"].as_f64().is_some_and(|rank| next_rank > rank)
+                {
+                    return Ok(rows);
+                }
+            } else if self
+                .query(
+                    &has_more,
+                    &[
+                        SqlValue::Text(search.expression.clone()),
+                        SqlValue::Int(prefix),
+                    ],
+                )?
+                .is_empty()
             {
                 return Ok(rows);
             }
