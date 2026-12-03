@@ -18,6 +18,10 @@ let
   # checkout through CARGO_TARGET_DIR would make every checkout miss the
   # others' entries; the compiler never reads it.
   sccacheRustc = pkgs.writeShellScript "sccache-rustc" ''
+    # Explicit incremental builds use the checkout's own compiler state.
+    if [ "''${CARGO_INCREMENTAL:-}" = 1 ]; then
+      exec "$@"
+    fi
     unset CARGO_TARGET_DIR
     exec "''${SCCACHE_CLIENT:-${lib.getExe pkgs.sccache}}" "$@"
   '';

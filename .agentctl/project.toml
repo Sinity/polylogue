@@ -18,8 +18,7 @@ CARGO_BUILD_JOBS = "2"
 # Incremental compilation is on in the dev profile and stays on for
 # `compile`, which re-checks the same packages after small edits. Every
 # other building operation sets CARGO_INCREMENTAL=0 itself: it follows many
-# changes at once and would only write incremental state to the drive. The
-# variable is never set to 1: the compiler cache refuses such a build.
+# changes at once and would only write incremental state to the drive.
 
 [operations.fast]
 description = "Formatting and strict Clippy"
