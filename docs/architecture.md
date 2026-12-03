@@ -398,11 +398,6 @@ store's module documentation, not of this page.
   which the rows depend on the order of the steps. Recomputing may be
   confined to the part of a session a step can have changed, on the
   condition that the result is that of recomputing all of it.
-- **Message composition reads the chosen content.** When several parses
-  state a message, the writer chooses the routes from their fields and
-  block presence, then loads the chosen blocks and texts. Sparse parses
-  merge their version's contributed blocks to establish their fields and
-  block presence.
 - **A message only one parse states is composed before the writer takes
   it.** The thread that hands a part to the index writer reads the index
   once for the part: which of its texts are stored, which of its messages
@@ -416,9 +411,12 @@ store's module documentation, not of this page.
   otherwise makes it again on its own transaction, by the same function,
   before the part's rows go in. Planned rows go in with their part, so a
   plan made for a later part of the same transaction reads them. Every
-  other message is composed from the parses present. The rows are the same
-  either way: with every message composed from its parses, the same inputs
-  give the same index, row for row ([testing](testing.md#properties)).
+  other message is composed from the parses present. Composition keeps up
+  to 16 MiB of recently used content groups decoded so it can alternate
+  between sources without decoding the same groups for every message.
+  The rows are the same either way: with every message composed from its
+  parses, the same inputs give the same index, row for row
+  ([testing](testing.md#properties)).
 - **Composition writes the session rows and nothing else.** What follows
   from them (search membership, the trigram index on tool calls) is kept by
   the index schema as they change ([search](search.md#index-maintenance));

@@ -32,7 +32,6 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
             main: true,
             completion: FinishState::Finished,
             hash: &[0; 32],
-            has_content: true,
             message: &capture,
         },
         ComposeMessageParse {
@@ -41,7 +40,6 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
             main: true,
             completion: FinishState::Finished,
             hash: &[1; 32],
-            has_content: true,
             message: &live,
         },
         ComposeMessageParse {
@@ -50,19 +48,9 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
             main: false,
             completion: FinishState::InProgress,
             hash: &[2; 32],
-            has_content: false,
             message: &empty,
         },
     ];
-    let fields = [&capture, &live, &empty].map(|message| {
-        let mut header = message.clone();
-        header.blocks.clear();
-        header
-    });
-    let headers: [_; 3] = std::array::from_fn(|n| ComposeMessageParse {
-        message: &fields[n],
-        ..parses[n]
-    });
     // Explicit content outranks even an empty content group. Without any
     // explicit source, populated/main/live wins. Time and model are independent.
     let winners = [1, 0, 1, 1, 2, 0, 1, 1];
@@ -78,11 +66,6 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
         assert_eq!(result.message.blocks, parses[expected].message.blocks);
         assert_eq!(result.message.model.as_deref(), Some("captured-model"));
         assert_eq!(result.message.at, Timestamp::from_unix_ms(30));
-        let from_headers = message(&headers, |n| Ok(mask & (1 << n) != 0))
-            .unwrap()
-            .unwrap();
-        assert_eq!(from_headers.main, result.main);
-        assert_eq!(from_headers.groups, result.groups);
         let expected_reads = if mask & 2 != 0 {
             vec![1]
         } else if mask & 1 != 0 {
@@ -112,7 +95,6 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
             main: true,
             completion: FinishState::Finished,
             hash: &[0; 32],
-            has_content: true,
             message: &body,
         },
         ComposeMessageParse {
@@ -121,7 +103,6 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
             main: true,
             completion: FinishState::Finished,
             hash: &[0; 32],
-            has_content: true,
             message: &body,
         },
     ];
