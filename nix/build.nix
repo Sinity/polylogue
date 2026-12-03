@@ -19,7 +19,7 @@ let
   # others' entries; the compiler never reads it.
   sccacheRustc = pkgs.writeShellScript "sccache-rustc" ''
     unset CARGO_TARGET_DIR
-    exec ${pkgs.sccache}/bin/sccache "$@"
+    exec "''${SCCACHE_CLIENT:-${lib.getExe pkgs.sccache}}" "$@"
   '';
 
   workspace = (builtins.fromTOML (builtins.readFile ../Cargo.toml)).workspace.package;
@@ -183,10 +183,11 @@ in
       # started by a job's compilation would end with that job. Without it,
       # builds run uncached.
       if [ -n "''${SCCACHE_DIR:-}" ] && [ -S "''${SCCACHE_SERVER_UDS:-}" ] && [ -z "''${RUSTC_WRAPPER:-}" ]; then
-        export RUSTC_WRAPPER=${sccacheRustc}
-        # A server lost mid-run costs a compilation its lookup, not a failure;
-        # xtask reports a run the cache did not serve.
-        export SCCACHE_IGNORE_SERVER_IO_ERROR=1
+        if [ -x "''${SCCACHE_CLIENT:-${lib.getExe pkgs.sccache}}" ]; then
+          export RUSTC_WRAPPER=${sccacheRustc}
+          # A server lost mid-run falls back to a local compilation.
+          export SCCACHE_IGNORE_SERVER_IO_ERROR=1
+        fi
       fi
     ''
     + installGitHooks;

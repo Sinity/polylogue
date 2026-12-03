@@ -296,7 +296,10 @@ struct CacheCounts {
 impl CacheCounts {
     /// The server's counters, or `None` when it does not answer.
     fn read() -> Option<Self> {
-        let output = std::process::Command::new("sccache")
+        let client = std::env::var_os("SCCACHE_CLIENT")
+            .filter(|client| !client.is_empty())
+            .unwrap_or_else(|| "sccache".into());
+        let output = std::process::Command::new(client)
             .args(["--show-stats", "--stats-format", "json"])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
