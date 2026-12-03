@@ -104,6 +104,8 @@ The development shell provides `perf`, `samply` and `sqlite3_analyzer` (table an
 
 Normal journal priorities are error, warning and information. Set `POLYLOGUE_LOG_PERFORMANCE=1` on the process to add debug-priority pass timings for captures, slow passes and failures. The record gives the outcome, phase times, work counts and archive writes. It stays out of the recent events returned by `status` and includes no file names or conversation text. With it on, the daemon also records every finite read it answers, not only the slow ones ([operations](operations.md#latency-classes-and-deadlines)): the operation, the time and the SQLite steps, which `cargo xtask bench readers` reads to give each reader call its cost.
 
+The reader benchmark compares stable SQL views in ordered pages and records each view's row counts. Use `bench readers --sessions 0 --every-session` when checking stable views and the standard reader probes without reading full transcripts. This uses two already settled archive copies.
+
 Set `POLYLOGUE_TIMING_WORKERS` to print pipeline stage and worker CPU times at daemon exit; `bench` sets it and copies those lines into the results. On GNU/Linux this also prints C allocator statistics.
 
 ## Shared crates
