@@ -465,13 +465,20 @@ impl<'a> Compiler<'a> {
             .and_then(Ranking::leg)
             .filter(|_| parts.purpose.answer && parts.measure.is_none())
             .map(|leg| {
-                self.search_plans(scope, leg, parts.search_scope.as_ref(), |with, batch| {
-                    let wh = match batch {
-                        Some(batch) => format!("{wh} AND {batch}"),
-                        None => wh.clone(),
-                    };
-                    self.keys_statement(with, (&from, &wh), &pk, &hidden, ranking)
-                })
+                self.search_plans(
+                    scope,
+                    leg,
+                    parts.search_scope.as_ref(),
+                    |with, batch, extra| {
+                        let wh = match batch {
+                            Some(batch) => format!("{wh} AND {batch}"),
+                            None => wh.clone(),
+                        };
+                        let mut hidden = hidden.clone();
+                        hidden.extend(extra.map(str::to_owned));
+                        self.keys_statement(with, (&from, &wh), &pk, &hidden, ranking)
+                    },
+                )
             });
         select.extend(hidden);
         let sql = format!(
