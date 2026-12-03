@@ -519,6 +519,9 @@ the batch covers 200,000 rows, 512 MB of input or 20 seconds. A live change
 arriving while a catch-up batch is open is written into it and commits it,
 so it is readable as fast as with no catch-up running.
 
+Stored parsing keeps live commit priority for a current chain the daemon
+is watching. A rebuild from stored inputs groups those parses as catch-up.
+
 **What catch-up is told.** A group of catch-up rows is answered once its
 rows are in the open batch, not at the commit: the parse pool goes on to an
 input's next range at once, with the parser state and the chain's names it

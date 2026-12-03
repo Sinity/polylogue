@@ -173,8 +173,15 @@ fn a_loop_without_sources_reads_no_referenced_file() {
     }
     let (mut e, _lock) = engine(&w, 64);
     e.config.reads_sources = false;
+    let before = polylogue_store::writer::record();
     let p = e.run_pass().unwrap();
     assert!(p.errors.is_empty(), "{p:?}");
+    let after = polylogue_store::writer::record();
+    assert!(after.batches > before.batches, "the rollout was parsed");
+    assert_eq!(
+        after.batches_ended[0], before.batches_ended[0],
+        "stored catch-up did not request a foreground commit"
+    );
     assert_eq!(
         w.count("SELECT count(*) AS n FROM inputs.input WHERE id='codex:rollout:no-sources-native@test-machine'"),
         1

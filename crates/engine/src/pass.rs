@@ -1746,7 +1746,8 @@ impl Engine {
                 tracked,
             )?;
             plan.input_finished = c.imported;
-            if c.current && origin.arrival == polylogue_sources::Arrival::Live {
+            // Replaying an unwatched chain is catch-up, even for a live source.
+            if tracked && origin.arrival == polylogue_sources::Arrival::Live {
                 plan.priority = Priority::Live;
             }
             if from.is_none() && replaces(&c.state, origin) {
