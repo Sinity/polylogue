@@ -107,6 +107,11 @@ fn row_frames_and_message_content_read_back_across_sizes() {
         let content = message_content(&mut message, &[]).unwrap();
         assert_eq!(message, before);
         assert_eq!(read_message_content(&content, true).unwrap().0, message);
+        let (mut header, block_count) = read_message_fields(&content).unwrap();
+        assert!(header.blocks.is_empty());
+        assert_eq!(block_count, message.blocks.len());
+        header.blocks = message.blocks.clone();
+        assert_eq!(header, message);
     }
 }
 

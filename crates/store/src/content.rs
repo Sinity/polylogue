@@ -21,7 +21,6 @@ use crate::row::Rows as _;
 use crate::{Result, StoreError};
 use rusqlite::Connection;
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::ops::Range;
 
 /// Uncompressed bytes a group collects before it is closed. A piece longer
@@ -565,62 +564,33 @@ fn matching(
     conn.values(&format!("SELECT pk FROM {table} WHERE {condition}"), params)
 }
 
-/// Reads stored pieces by their group's key on one connection. Groups never
-/// change and keys are never reused, so decoded groups stay right across
-/// transactions.
+/// Reads stored pieces by their group's key on one connection, decoding a
+/// group once for consecutive pieces of it. Groups never change and keys are
+/// never reused, so the decoded group stays right across transactions.
 #[derive(Default)]
 pub(crate) struct Reader {
     last: Option<(i64, Vec<u8>)>,
-    recent: Option<VecDeque<(i64, Vec<u8>)>>,
 }
 
 impl Reader {
-    /// Composition alternates between sources for the same messages. Keep up
-    /// to 16 MiB of ordinary groups from those sources for the next messages.
-    pub(crate) fn for_composition() -> Self {
-        Self {
-            recent: Some(VecDeque::new()),
-            ..Self::default()
-        }
-    }
-
     pub(crate) fn bytes(&mut self, conn: &Connection, stretch: ContentRange) -> Result<&[u8]> {
         if self
             .last
             .as_ref()
             .is_none_or(|(id, _)| *id != stretch.group)
         {
-            let decoded = self.group(conn, stretch.group)?;
-            if let Some(previous) = self.last.replace((stretch.group, decoded))
-                && let Some(recent) = self.recent.as_mut()
-                && previous.1.len() <= GROUP_BYTES
-            {
-                const RECENT_GROUPS: usize = 256;
-                if recent.len() == RECENT_GROUPS {
-                    recent.pop_back();
-                }
-                recent.push_front(previous);
-            }
+            let body: Vec<u8> = conn
+                .value(
+                    "SELECT pl_group_body(body,at,length) FROM content_group WHERE id=?1",
+                    [stretch.group],
+                )?
+                .ok_or_else(|| StoreError::stored(0, "a stored piece names no group"))?;
+            self.last = Some((stretch.group, decode(&body)?));
         }
         let decoded = &self.last.as_ref().expect("just read").1;
         decoded
             .get(range(stretch.start, stretch.length)?)
             .ok_or_else(|| StoreError::stored(0, "a stored piece lies outside its group"))
-    }
-
-    fn group(&mut self, conn: &Connection, id: i64) -> Result<Vec<u8>> {
-        if let Some(recent) = self.recent.as_mut()
-            && let Some(position) = recent.iter().position(|(group, _)| *group == id)
-        {
-            return Ok(recent.remove(position).expect("group found").1);
-        }
-        let body: Vec<u8> = conn
-            .value(
-                "SELECT pl_group_body(body,at,length) FROM content_group WHERE id=?1",
-                [id],
-            )?
-            .ok_or_else(|| StoreError::stored(0, "a stored piece names no group"))?;
-        decode(&body)
     }
 
     /// A stored piece read as JSON.

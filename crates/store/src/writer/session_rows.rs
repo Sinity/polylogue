@@ -52,6 +52,8 @@ pub(crate) struct SessionMessageParse {
     pub hash: Vec<u8>,
     /// Where the parse's content is stored.
     pub stored: crate::content::ContentRange,
+    /// The original block count and the ordinals stored by this parse.
+    pub layout: Vec<u8>,
 }
 
 /// What composition takes from a parse's value: its message and where its
@@ -65,6 +67,11 @@ pub(crate) struct ParsedMessage {
     pub pieces: Vec<crate::content::ContentPiece>,
     /// Each block's text hash, for a block that keeps its text in `text`.
     pub texts: Vec<Option<[u8; 32]>>,
+}
+
+enum MessageCandidate {
+    Fields(Message, bool),
+    Sparse(ParsedMessage),
 }
 
 impl ParsedMessage {
@@ -362,7 +369,7 @@ impl<'a, 'c> CompositionWork<'a, 'c> {
             calls: BTreeSet::new(),
             events: BTreeSet::new(),
             written: 0,
-            reader: crate::content::Reader::for_composition(),
+            reader: crate::content::Reader::default(),
         }
     }
 }
@@ -658,7 +665,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 .prepare_cached(
                     "SELECT r.input_pk,i.id,r.chain,r.message_id,r.session_id,r.source_start,r.source_start+r.source_length,r.position,
                          r.record_position,r.order_time,r.route,r.finish_state,r.id_kind='content',r.hash,
-                         r.content_group,r.content_start,r.content_length
+                         r.content_group,r.content_start,r.content_length,r.layout
                      FROM message_parse r JOIN input_key i ON i.pk=r.input_pk WHERE r.message_id=?1",
                 )?
                 .query_map([&stated], |r| {
@@ -682,6 +689,7 @@ impl<'c> CompositionWork<'_, 'c> {
                             start: r.get(15)?,
                             length: r.get(16)?,
                         },
+                        layout: r.get(17)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -768,22 +776,45 @@ impl<'c> CompositionWork<'_, 'c> {
             for r in &parses {
                 kinds.push(self.parse_kind(r)?);
             }
-            let mut values = Vec::with_capacity(parses.len());
+            let mut candidates = Vec::with_capacity(parses.len());
             for r in &parses {
-                values.push(Some(self.value(r)?));
+                let selection =
+                    crate::encoding::message_block_selection(&r.hash, Some(&r.layout), 0)?;
+                let candidate = if selection.block_count == selection.block_ordinals.len() as u64 {
+                    let (message, blocks) = crate::encoding::read_message_fields(
+                        self.reader.bytes(self.context.tx, r.stored)?,
+                    )?;
+                    selection.validate(blocks)?;
+                    MessageCandidate::Fields(message, blocks > 0)
+                } else {
+                    MessageCandidate::Sparse(self.value(r)?)
+                };
+                candidates.push(candidate);
             }
-            let composed = {
+            let mut composed = {
                 let inputs: Vec<_> = parses
                     .iter()
-                    .zip(&values)
+                    .zip(&candidates)
                     .zip(&kinds)
-                    .map(|((r, value), kind)| compose::ComposeMessageParse {
-                        input: &r.input,
-                        route: r.route,
-                        main: kind.is_none_or(|kind| kind == polylogue_model::SessionKind::Main),
-                        completion: r.completion,
-                        hash: &r.hash,
-                        message: &value.as_ref().expect("loaded").message,
+                    .map(|((r, candidate), kind)| {
+                        let (message, has_content) = match candidate {
+                            MessageCandidate::Fields(message, has_content) => {
+                                (message, *has_content)
+                            }
+                            MessageCandidate::Sparse(value) => {
+                                (&value.message, !value.message.blocks.is_empty())
+                            }
+                        };
+                        compose::ComposeMessageParse {
+                            input: &r.input,
+                            route: r.route,
+                            main: kind
+                                .is_none_or(|kind| kind == polylogue_model::SessionKind::Main),
+                            completion: r.completion,
+                            hash: &r.hash,
+                            has_content,
+                            message,
+                        }
                     })
                     .collect();
                 compose::message(&inputs, |n| {
@@ -793,7 +824,11 @@ impl<'c> CompositionWork<'_, 'c> {
                 .expect("parses are not empty")
             };
             // The content and its word count are the main parse's.
-            let mut value = values[composed.main].take().expect("loaded");
+            let mut value = match candidates.swap_remove(composed.main) {
+                MessageCandidate::Fields(..) => self.value(&parses[composed.main])?,
+                MessageCandidate::Sparse(value) => value,
+            };
+            composed.message.blocks = std::mem::take(&mut value.message.blocks);
             value.message = composed.message;
             (composed.main, composed.groups, value)
         };

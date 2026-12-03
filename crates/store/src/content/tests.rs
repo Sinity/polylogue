@@ -98,30 +98,3 @@ fn a_stored_group_is_one_row_per_body_and_leaves_once_nothing_names_it() {
     let second = StoredGroupRows::new(&groups).place(&conn, placed).unwrap();
     assert!(second.group > first.group);
 }
-
-#[test]
-fn composition_reuses_interleaved_groups_and_releases_large_groups() {
-    let conn = index();
-    let place = |bytes: &[u8]| {
-        let mut packer = Packer::default();
-        let placed = packer.add(bytes).unwrap();
-        let groups = packer.finish().unwrap();
-        StoredGroupRows::new(&groups).place(&conn, placed).unwrap()
-    };
-    let first = place(b"first");
-    let second = place(b"second");
-    let large_bytes = vec![b'x'; GROUP_BYTES + 1];
-    let large = place(&large_bytes);
-
-    let mut reader = Reader::for_composition();
-    assert_eq!(reader.bytes(&conn, first).unwrap(), b"first");
-    assert_eq!(reader.bytes(&conn, second).unwrap(), b"second");
-    assert_eq!(reader.bytes(&conn, large).unwrap(), large_bytes);
-    assert_eq!(reader.bytes(&conn, first).unwrap(), b"first");
-    let recent = reader.recent.as_ref().unwrap();
-    assert_eq!(
-        recent.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-        [second.group]
-    );
-    assert_eq!(reader.bytes(&conn, second).unwrap(), b"second");
-}
