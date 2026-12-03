@@ -480,6 +480,10 @@ fn a_claimed_message_stays_unknown_and_unoffered_after_a_kill_before_its_receipt
         json(&out)["deliveries"].clone()
     };
     let outcome = || {
+        wait_status(&env, |status| {
+            status["pending_writes"]["delivery_outcomes"] == 0
+                && status["store"]["summaries_pending"] == 0
+        });
         let out = cli(
             &env,
             &[
@@ -516,8 +520,5 @@ fn a_claimed_message_stays_unknown_and_unoffered_after_a_kill_before_its_receipt
         ],
     );
     assert_eq!(receipt.status.code(), Some(0), "{receipt:?}");
-    wait_status(&env, |status| {
-        status["pending_writes"]["delivery_outcomes"] == 0
-    });
     assert_eq!(outcome(), json!([{"id": delivery, "outcome": "delivered"}]));
 }
