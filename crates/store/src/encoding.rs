@@ -289,10 +289,7 @@ pub(crate) fn read_message_content(
     content: &[u8],
     data: bool,
 ) -> Result<(Message, Vec<BlockPiece>)> {
-    let parts = crate::content::parts(content)?;
-    if parts.len() % 2 != 1 {
-        return Err(StoreError::stored(0, "a message's content has no fields"));
-    }
+    let parts = message_parts(content)?;
     let mut message: Message = read_json(&content[parts[0].clone()])?;
     let mut pieces = Vec::with_capacity(parts.len() / 2);
     message.blocks = Vec::with_capacity(parts.len() / 2);
@@ -310,6 +307,20 @@ pub(crate) fn read_message_content(
         });
     }
     Ok((message, pieces))
+}
+
+/// The fields and block presence of a complete message parse.
+pub(crate) fn read_message_fields(content: &[u8]) -> Result<(Message, bool)> {
+    let parts = message_parts(content)?;
+    Ok((read_json(&content[parts[0].clone()])?, parts.len() > 1))
+}
+
+fn message_parts(content: &[u8]) -> Result<Vec<std::ops::Range<usize>>> {
+    let parts = crate::content::parts(content)?;
+    if parts.len() % 2 != 1 {
+        return Err(StoreError::stored(0, "a message's content has no fields"));
+    }
+    Ok(parts)
 }
 
 /// One event's content and value hash, prepared before its parsed payload is

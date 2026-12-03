@@ -16,6 +16,7 @@ pub(super) struct ComposeMessageParse<'a> {
     pub main: bool,
     pub completion: FinishState,
     pub hash: &'a [u8],
+    pub has_content: bool,
     pub message: &'a Message,
 }
 
@@ -33,8 +34,12 @@ type FieldOrder<'a> = (bool, Reverse<bool>, u8, FinishState, &'a [u8], &'a str);
 
 /// Source precedence after the content's explicit-session preference.
 fn field_order<'a>(parse: &ComposeMessageParse<'a>, group: FieldGroup) -> FieldOrder<'a> {
+    let present = match group {
+        FieldGroup::Content => parse.has_content,
+        _ => group.present(parse.message),
+    };
     (
-        !group.present(parse.message),
+        !present,
         Reverse(parse.main),
         group.rank(parse.route),
         parse.completion,

@@ -398,6 +398,11 @@ store's module documentation, not of this page.
   which the rows depend on the order of the steps. Recomputing may be
   confined to the part of a session a step can have changed, on the
   condition that the result is that of recomputing all of it.
+- **Message composition reads the chosen content.** When several parses
+  state a message, the writer chooses the routes from their fields and
+  block presence, then loads the chosen blocks and texts. Sparse parses
+  merge their version's contributed blocks to establish their fields and
+  block presence.
 - **A message only one parse states is composed before the writer takes
   it.** The thread that hands a part to the index writer reads the index
   once for the part: which of its texts are stored, which of its messages
