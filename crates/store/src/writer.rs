@@ -255,6 +255,11 @@ const QUEUE: usize = 256;
 /// keep parsing while the writer commits, instead of the two alternating.
 const BYTES_PER_TRANSACTION: u64 = 128 << 20;
 
+/// How long an already-started group can take in more background replay parts
+/// after first finding the queue empty. Several parsers can finish nearby
+/// ranges at almost the same time.
+const REPLAY_GROUP_WAIT: std::time::Duration = std::time::Duration::from_millis(75);
+
 /// What the writer's open batch covers before it commits: rows of parsed
 /// groups, their input bytes, and how long its first group has waited. A
 /// batch is one index transaction and, past
@@ -1187,28 +1192,41 @@ impl IndexWriterThread {
                 }
             };
             if push(first, &mut held_back, &mut group, &mut rows, &mut bytes) {
+                let mut replay_deadline = None;
                 while rows < ROWS_PER_TRANSACTION && bytes < BYTES_PER_TRANSACTION {
-                    let next = match (!copying).then(|| held_back.pop_front()).flatten() {
-                        Some(next) => next,
-                        None => match rx.try_recv() {
-                            Ok(next) => next,
-                            Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
-                                drained = true;
-                                break;
-                            }
-                        },
-                    };
-                    // These background results are applied after the rows.
-                    // Keep collecting ready replay parts across them so their
-                    // overlapping messages can be composed together.
-                    let keep_collecting = matches!(
-                        &next,
-                        IndexWriterMessage::Wake
-                            | IndexWriterMessage::DeriveWrite(_, false, _)
-                            | IndexWriterMessage::SearchSettle(..)
-                    ) && group
+                    let replay = group
                         .iter()
                         .all(|part| part.replay && part.held && !part.sender_waits);
+                    let next = (!copying)
+                        .then(|| held_back.pop_front())
+                        .flatten()
+                        .or_else(|| match rx.try_recv() {
+                            Ok(next) => Some(next),
+                            Err(TryRecvError::Empty) if replay => {
+                                let until = *replay_deadline.get_or_insert_with(|| {
+                                    std::time::Instant::now() + REPLAY_GROUP_WAIT
+                                });
+                                rx.recv_timeout(
+                                    until.saturating_duration_since(std::time::Instant::now()),
+                                )
+                                .ok()
+                            }
+                            Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
+                        });
+                    let Some(next) = next else {
+                        drained = true;
+                        break;
+                    };
+                    // These background results are applied after the rows.
+                    // Collect replay parts across them so their overlapping
+                    // messages can be composed together.
+                    let keep_collecting = replay
+                        && matches!(
+                            &next,
+                            IndexWriterMessage::Wake
+                                | IndexWriterMessage::DeriveWrite(_, false, _)
+                                | IndexWriterMessage::SearchSettle(..)
+                        );
                     if !push(next, &mut held_back, &mut group, &mut rows, &mut bytes)
                         && !keep_collecting
                     {
