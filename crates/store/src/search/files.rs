@@ -1,6 +1,6 @@
 //! The full-text files of an index (docs/search.md: Index maintenance).
 //! An index's entries are split among [`FILES`] SQLite files by text key.
-//! They live in `index/search/<id>/` ([`crate::paths::HomePaths::search_dir`]),
+//! They live in `search/<id>/` beside the index database,
 //! named by the index's meta `search_files`: moving the index file never
 //! moves them, and the name commits with the index. Opening an index checks
 //! that each file has its search set's identity and the number matching its
@@ -43,12 +43,6 @@ pub(crate) fn schema(n: usize) -> String {
     format!("search_{n}")
 }
 
-/// The archive home of an index file: index files live one directory below
-/// it (`index/index.db`, `index/catch-up.db`).
-fn home_of(index: &Path) -> Option<HomePaths> {
-    Some(HomePaths::of(index.parent()?.parent()?))
-}
-
 /// The path of the main database `conn` has open, or `None` in memory.
 fn main_path(conn: &Connection) -> Option<PathBuf> {
     conn.path()
@@ -89,9 +83,12 @@ fn paths_in(index: &Path, name: &str) -> Result<Vec<PathBuf>> {
             "the index names an invalid full-text set",
         ));
     }
-    let home =
-        home_of(index).ok_or_else(|| StoreError::Invalid("an index file has no home".into()))?;
-    Ok((0..FILES).map(|n| home.search_file(name, n)).collect())
+    let directory = index
+        .parent()
+        .ok_or_else(|| StoreError::Invalid("an index file has no directory".into()))?;
+    Ok((0..FILES)
+        .map(|n| HomePaths::search_file(directory, name, n))
+        .collect())
 }
 
 /// A set's name: 32 hex digits.
