@@ -121,9 +121,9 @@ fn an_old_title_checkpoint_is_recomputed_without_a_new_message() {
     let conn =
         crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
     // A checkpoint from an older title rule that lost the untitled prompt.
+    write_plain_checkpoints(&conn, |state| state["title"] = Json::Null);
     conn.execute_batch(
-        "UPDATE summary_resume SET state=CAST(json_set(CAST(state AS TEXT),'$.title',NULL) AS BLOB);
-         UPDATE summary_state SET version='7' WHERE name='title';
+        "UPDATE summary_state SET version='7' WHERE name='title';
          UPDATE meta SET value=json_set(value,'$.title','7') WHERE key='summary_versions';
          UPDATE session SET prompt_title='A later prompt';",
     )
@@ -139,6 +139,28 @@ fn an_old_title_checkpoint_is_recomputed_without_a_new_message() {
         json!({"prompt_title": null})
     );
     assert_eq!(w.writer.derive().unwrap(), 0);
+}
+
+/// Converts the saved states to the plain JSON checkpoints of an earlier build.
+fn write_plain_checkpoints(conn: &rusqlite::Connection, edit: impl Fn(&mut Json)) {
+    let checkpoints: Vec<(i64, Vec<u8>, Vec<u8>)> = conn
+        .prepare("SELECT session_pk, after, state FROM summary_resume")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(!checkpoints.is_empty());
+    for (session, after, packed) in checkpoints {
+        let mut state: Json = crate::encoding::unpack_json(&packed).unwrap();
+        edit(&mut state);
+        let raw = serde_json::to_vec(&state).unwrap();
+        conn.execute(
+            "UPDATE summary_resume SET state=?3 WHERE session_pk=?1 AND after=?2",
+            rusqlite::params![session, after, raw],
+        )
+        .unwrap();
+    }
 }
 
 #[test]
@@ -199,10 +221,10 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
     let root = w.archive.index_db();
     let open = || crate::archive::open_write(&root, crate::archive::cache::SETUP).unwrap();
     let mut index = open();
+    write_plain_checkpoints(&index, |state| state["title"] = Json::Null);
     index
         .execute_batch(
-            "UPDATE summary_resume SET state=CAST(json_set(CAST(state AS TEXT),'$.title',NULL) AS BLOB);
-             UPDATE summary_state SET version='7' WHERE name='title';
+            "UPDATE summary_state SET version='7' WHERE name='title';
              UPDATE summary_state SET version='0' WHERE name='transcript_lines';
              UPDATE meta SET value=json_set(value,'$.title','7','$.transcript_lines','0')
                  WHERE key='summary_versions';
@@ -1222,14 +1244,19 @@ fn a_long_session_keeps_only_dense_and_power_of_two_fold_states() {
     drop(run);
     drop(index);
     w.writer.derive().unwrap();
-    let states: Vec<(u64, u64)> = w
-        .rows("SELECT rows, length(state) AS bytes FROM summary_resume ORDER BY rows")
-        .iter()
+    let index = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let states: Vec<(u64, usize)> = index
+        .prepare("SELECT rows, state FROM summary_resume ORDER BY rows")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get::<_, u64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .unwrap()
         .map(|row| {
-            (
-                row["rows"].as_u64().unwrap(),
-                row["bytes"].as_u64().unwrap(),
-            )
+            let (rows, packed) = row.unwrap();
+            let raw = crate::encoding::unpack_bytes(&packed).unwrap();
+            assert!(packed.len() < raw.len());
+            (rows, raw.len())
         })
         .collect();
     // The end state is larger than the limit and was not kept.
@@ -1254,6 +1281,12 @@ fn appending_ten_messages_to_a_session_of_20000_rows_folds_ten_rows() {
         .flat_map(|n| prose("s", n, 1_000 + i64::from(n) * 20, "a question"))
         .collect();
     w.write("s", messages);
+    w.writer.stop();
+    let index =
+        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
+    write_plain_checkpoints(&index, |_| {});
+    drop(index);
+    w.restart();
     let before = crate::writer::record();
     let more = (20_000..20_010u32)
         .flat_map(|n| prose("s", n, 1_000 + i64::from(n) * 20, "one more question"))

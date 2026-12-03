@@ -376,7 +376,17 @@ macro_rules! each_fold {
 pub(crate) struct ResumeState {
     pub after: Key,
     pub rows: u64,
+    /// Packed on disk. The summary thread keeps its own states as JSON.
     pub state: Vec<u8>,
+}
+
+fn read_state(bytes: &[u8]) -> Result<States> {
+    if bytes.first() == Some(&b'{') {
+        // The in-memory state and checkpoints stored before row compression.
+        Ok(serde_json::from_slice(bytes)?)
+    } else {
+        crate::encoding::unpack_json(bytes)
+    }
 }
 
 /// Where a run started, as its log line says.
@@ -511,7 +521,7 @@ impl OrderedSummaryDriver<'_> {
             None => RunStart::First(RecomputeCause::NoState),
         };
         let (mut states, after, mut rows) = match resumed {
-            Some((after, rows, state)) => (serde_json::from_slice::<States>(&state)?, after, rows),
+            Some((after, rows, state)) => (read_state(&state)?, after, rows),
             None => (States::default(), Key::start(), 0),
         };
         let cx = Context {
@@ -582,7 +592,7 @@ impl OrderedSummaryDriver<'_> {
                     kept.push(ResumeState {
                         after: row.key().clone(),
                         rows,
-                        state: serde_json::to_vec(&states)?,
+                        state: crate::encoding::pack_json(&states)?,
                     });
                 }
             }
@@ -609,7 +619,7 @@ impl OrderedSummaryDriver<'_> {
                 kept.push(ResumeState {
                     after: last,
                     rows,
-                    state,
+                    state: crate::encoding::pack_bytes(&state)?,
                 });
             }
         }
