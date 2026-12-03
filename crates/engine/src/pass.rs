@@ -1280,13 +1280,17 @@ impl Engine {
         Ok(None)
     }
 
-    /// Records that a file came back holding exactly its stored chain (after
-    /// it was gone, or under another inode): an observation, no revision.
-    fn observe_back(&mut self, path: &Path, now: FileFacts) -> Result<Option<Plan>, EngineError> {
+    /// Records the path and facts of a file found holding a stored revision.
+    fn observe_back(
+        &mut self,
+        path: &Path,
+        now: FileFacts,
+        change: Change,
+    ) -> Result<Option<Plan>, EngineError> {
         let state = &self.inputs[path];
         let mut batch = batch(
             input_key(state.input_id.clone(), state.origin, false),
-            Change::Unchanged,
+            change,
             state.stored,
         );
         batch.observation = Some(self.observation(path, Some(now)));
@@ -1382,6 +1386,7 @@ impl Engine {
             }
             return Ok(None);
         }
+        let st = &self.inputs[path];
         let origin = st.origin;
         let source = self
             .source_read_context(
@@ -1390,6 +1395,30 @@ impl Engine {
                 polylogue_store::source_read::ReadRoute::NativeCapture,
             )
             .source;
+        if st.never_read()
+            && matches!(
+                origin.input_identity,
+                polylogue_sources::InputIdentity::Location
+            )
+        {
+            let point = self
+                .reads
+                .reader()?
+                .unchanged_watched_alias(&st.input_id, &source, now)?;
+            if let Some(point) = point {
+                let st = self.inputs.get_mut(path).expect("tracked input");
+                st.stored = point.length;
+                st.chain = Some(point.chain);
+                return self.observe_back(
+                    path,
+                    now,
+                    Change::Observed {
+                        revision: point.number,
+                        chain: point.chain,
+                    },
+                );
+            }
+        }
         let snapshot = self.source_snapshot(source)?;
         let source_uncertain = snapshot.status != polylogue_store::source_read::SourceStatus::Ready;
         let obs = self.observation(path, Some(now));
@@ -1472,7 +1501,7 @@ impl Engine {
                 st.stored = progress.stored;
                 st.chain = Some(progress.chain);
                 if progress.stored == now.size {
-                    return self.observe_back(path, now);
+                    return self.observe_back(path, now, Change::Unchanged);
                 }
                 change = Change::Appended {
                     from: progress.stored,

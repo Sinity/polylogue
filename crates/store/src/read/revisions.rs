@@ -1,4 +1,4 @@
-//! Recorded revision points used to confirm immutable source copies.
+//! Recorded revision points used to confirm source copies and aliases.
 use super::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RevisionPoint {
@@ -15,10 +15,54 @@ row! {
     statements {
         const LATEST = "SELECT max(number) AS number, chain FROM inputs.revision
             WHERE input=?1 AND length=?2 GROUP BY chain ORDER BY max(number) DESC";
+        // Probe observations for this input. The machine/path index would
+        // scan every file on the machine for each new path.
+        const WATCHED_ALIAS = "SELECT r.number, r.chain FROM inputs.revision r
+            JOIN inputs.input i ON i.id = r.input
+            WHERE r.input = ?1 AND i.origin = ?2
+              AND r.number = (SELECT max(number) FROM inputs.revision WHERE input = ?1)
+              AND r.kind <> 'imported' AND r.length = ?7
+              AND EXISTS (
+                  SELECT 1 FROM inputs.observation o INDEXED BY observation_input
+                  WHERE o.input = r.input AND o.revision = r.number
+                    AND o.machine = ?3 AND o.path_bytes <> ?4
+                    AND o.file_device = ?5 AND o.file_inode = ?6 AND o.file_length = ?7
+                    AND o.file_mtime_ns = ?8 AND o.file_ctime_ns = ?9
+              )";
     }
 }
 
 impl Reader<'_> {
+    /// The current stored revision, if observed through another spelling of
+    /// this location with all of the same file facts. The caller supplies the
+    /// input ID resolved from the machine and real path.
+    pub fn unchanged_watched_alias(
+        &self,
+        input: &str,
+        source: &crate::source_read::SourceSelector,
+        facts: FileFacts,
+    ) -> Result<Option<RevisionPoint>> {
+        let point = self.conn()?.maybe(
+            &ChainAtLength::WATCHED_ALIAS,
+            params![
+                input,
+                source.origin,
+                source.machine,
+                source.path_bytes,
+                facts.device as i64,
+                facts.inode as i64,
+                facts.size as i64,
+                facts.mtime_ns as i64,
+                facts.ctime_ns as i64,
+            ],
+        )?;
+        Ok(point.map(|point| RevisionPoint {
+            number: point.number,
+            chain: point.chain,
+            length: facts.size,
+        }))
+    }
+
     /// Visits known points at exactly this length, at most once per byte chain.
     /// Returning true stops the stream once the caller confirms a byte-for-byte copy.
     pub fn visit_revisions_at_length(
