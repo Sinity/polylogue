@@ -166,7 +166,7 @@ fn pair_and_profile_take_a_workload_with_its_own_options() {
 }
 
 #[test]
-fn a_reindex_removes_only_the_index_entries() {
+fn a_reindex_copies_only_the_record_and_other_non_index_files() {
     let dir = tempfile::tempdir().unwrap();
     for name in ["archive.db", "index.db", "index.db-wal", "blobs"] {
         fs::write(dir.path().join(name), b"x").unwrap();
@@ -176,12 +176,20 @@ fn a_reindex_removes_only_the_index_entries() {
     let patterns: Vec<String> = ["index", "index.db*", "search-*"]
         .map(String::from)
         .to_vec();
+    let tmp = tempfile::tempdir().unwrap();
+    let copy = tmp.path().join("archive");
     assert_eq!(
-        cold::remove_index(dir.path(), &patterns).unwrap(),
+        cold::copy_without_index(dir.path(), &copy, &patterns).unwrap(),
         ["index.db", "index.db-wal", "search-0"]
     );
-    assert!(dir.path().join("archive.db").exists() && dir.path().join("blobs").exists());
-    assert!(cold::remove_index(dir.path(), &patterns).is_err());
+    for name in ["archive.db", "blobs"] {
+        assert_eq!(fs::read(copy.join(name)).unwrap(), b"x");
+    }
+    for name in ["index.db", "index.db-wal", "search-0"] {
+        assert!(dir.path().join(name).exists());
+        assert!(!copy.join(name).exists());
+    }
+    assert!(cold::copy_without_index(&copy, &tmp.path().join("missing"), &patterns).is_err());
     assert!(cold::index_entry("index", "index") && !cold::index_entry("indexes", "index"));
 }
 
