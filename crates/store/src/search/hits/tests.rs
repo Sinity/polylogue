@@ -140,18 +140,21 @@ fn shared_text_reference_fanout_and_rare_text_choose_different_plans() {
     own.push(said(id, "claude-code:rare", 1_000, "actuallyrare body"));
     fixture.write_session(session(id), own);
     let root = fixture.session_pk(id);
-    // Other sessions whose one message holds the same text: one stored text
-    // that many blocks name.
+    // Other sessions whose messages all hold the same text: one stored
+    // text that many blocks name. The planner counts blocks, so group them
+    // into sessions of 1,000 instead of building one session per reference.
     let shared = |sessions: std::ops::Range<usize>| {
         sessions
             .map(|n| {
                 let id = format!("claude-code:many-{n}");
-                let message = said(&id, &format!("{id}-m"), 1_000, "needle shared");
-                (session(&id), vec![message])
+                let messages = (0..1_000)
+                    .map(|i| said(&id, &format!("{id}-m{i}"), 1_000, "needle shared"))
+                    .collect();
+                (session(&id), messages)
             })
             .collect::<Vec<_>>()
     };
-    fixture.write_many(shared(0..1000));
+    fixture.write_many(shared(0..1));
     let text: i64 = fixture.rows(
         "SELECT text_id FROM block b JOIN message m ON m.pk=b.message_pk WHERE m.id='claude-code:own-0'",
     )[0]["text_id"]
@@ -163,7 +166,7 @@ fn shared_text_reference_fanout_and_rare_text_choose_different_plans() {
         let reader = pool.reader().unwrap();
         assert!(!scope_drives(&reader, "needle", &wanted));
     }
-    fixture.write_many(shared(1000..20_000));
+    fixture.write_many(shared(1..20));
     let write = crate::archive::open_write(&fixture.archive.index_db(), 1024).unwrap();
     for analyzed in [false, true] {
         if analyzed {
