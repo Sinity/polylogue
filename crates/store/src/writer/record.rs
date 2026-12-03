@@ -24,7 +24,7 @@ pub struct WriterRecord {
     /// Transactions of each kind.
     pub commits_by: [u64; 5],
     /// Batches by what ended them ([`Ended`]).
-    pub batches_ended: [u64; 7],
+    pub batches_ended: [u64; 9],
     /// Groups of parsed rows written, each a unit inside a transaction.
     pub units: u64,
     /// Messages the transactions stated.
@@ -89,7 +89,7 @@ static RECORD: Mutex<WriterRecord> = Mutex::new(WriterRecord {
     batches: 0,
     pages_by: [0; 5],
     commits_by: [0; 5],
-    batches_ended: [0; 7],
+    batches_ended: [0; 9],
     units: 0,
     messages: 0,
     composed_messages: 0,
@@ -139,7 +139,8 @@ impl WriterRecord {
              pages by transaction: {} in {} batches, {} in {} of summaries alone, \
              {} in {} of search settles alone, {} in {} following the archive, {} in {} others; \
              batches ended by: {} a reader, {} a request, {} a sender, {} nothing coming, \
-             {} no catch-up in them, {} their size or age, {} no group arriving",
+             {} no catch-up in them, {} their size or age, {} no group arriving, \
+             {} a background summary wave, {} a stop",
             self.transactions,
             self.batches,
             self.units,
@@ -188,6 +189,8 @@ impl WriterRecord {
             self.batches_ended[4],
             self.batches_ended[5],
             self.batches_ended[6],
+            self.batches_ended[7],
+            self.batches_ended[8],
         )
     }
 }
@@ -287,7 +290,7 @@ pub(super) enum Wrote {
 /// What ended a batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Ended {
-    /// Somebody waits to read its rows, or the writer stops.
+    /// Somebody waits to read its parsed rows or summaries.
     Reader = 0,
     /// A message that needs committed rows or writes a transaction of its
     /// own (a flush, a summary pass a caller waits for, a recompute step).
@@ -303,6 +306,10 @@ pub(super) enum Ended {
     Full = 5,
     /// No group had come for a while.
     Idle = 6,
+    /// A background fold needs the marks its first wave wrote.
+    SummaryWave = 7,
+    /// The writer was stopping.
+    Stop = 8,
 }
 
 pub(super) fn batch_ended(by: Ended) {

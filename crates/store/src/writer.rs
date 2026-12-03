@@ -772,7 +772,8 @@ struct OpenBatch {
     /// A group nobody waits to read is in it (catch-up): the batch stays
     /// open for more, unless one somebody waits for is in it too.
     held: bool,
-    waited_for: bool,
+    /// Work that needs the batch's committed rows before it can proceed.
+    commit_for: Option<record::Ended>,
     /// A group in it has a sender that waits for this commit before its
     /// next group ([`capture::Waits::Sender`]), or brought no rows and is
     /// answered once the archive is followed after this commit: the batch
@@ -814,7 +815,7 @@ impl IndexWriterThread {
                 rows: 0,
                 bytes: 0,
                 held: false,
-                waited_for: false,
+                commit_for: None,
                 continues: false,
                 after: AfterCommit::default(),
                 owed: Vec::new(),
@@ -1210,11 +1211,14 @@ impl IndexWriterThread {
             if !group.is_empty() {
                 crate::timing::time(crate::timing::PassStage::Rows, || self.write_group(group));
             }
-            // A fold reads the first wave's marks on another connection.
-            // Its acknowledgement, like a reader's, needs the outer commit.
+            // A fold reads accepted first-wave marks on another connection.
+            // A rejected wave has no marks to publish and no folds to start.
             for (write, waited_for, reply) in derive_writes.drain(..) {
                 let _doing = crate::activity::doing("writing session summaries");
                 let result = crate::summary::apply(&self.index, &write);
+                let applied_any = result
+                    .as_ref()
+                    .is_ok_and(|applied| applied.iter().any(|&applied| applied));
                 match &result {
                     Ok(applied) => {
                         if !write.precedes_folds() {
@@ -1232,7 +1236,7 @@ impl IndexWriterThread {
                                 .zip(applied)
                                 .filter_map(|(row, applied)| applied.then_some(row)),
                         );
-                        if applied.iter().any(|&applied| applied) {
+                        if applied_any {
                             self.after_commit(AfterCommit {
                                 content: true,
                                 wrote: record::Wrote::Summaries,
@@ -1242,11 +1246,15 @@ impl IndexWriterThread {
                     }
                     Err(error) => self.after_failed_unit(error),
                 }
-                if (waited_for || write.precedes_folds())
+                if (waited_for || (write.precedes_folds() && applied_any))
                     && result.is_ok()
                     && let Some(batch) = &mut self.batch
                 {
-                    batch.waited_for = true;
+                    if waited_for {
+                        batch.commit_for = Some(record::Ended::Reader);
+                    } else {
+                        batch.commit_for.get_or_insert(record::Ended::SummaryWave);
+                    }
                     batch.owed.push(Box::new(move |lost| {
                         let result = match lost {
                             Some(error) => Err(error.for_group_member()),
@@ -1298,8 +1306,10 @@ impl IndexWriterThread {
                     && flushes.is_empty());
             let ended = self.batch.as_ref().and_then(|batch| {
                 use record::Ended;
-                if stopping || batch.waited_for {
-                    Some(Ended::Reader)
+                if stopping {
+                    Some(Ended::Stop)
+                } else if let Some(reason) = batch.commit_for {
+                    Some(reason)
                 } else if nothing_coming {
                     Some(Ended::NothingComing)
                 } else if waits {
@@ -1433,7 +1443,7 @@ impl IndexWriterThread {
                 break;
             }
         }
-        self.commit_batch(record::Ended::Reader);
+        self.commit_batch(record::Ended::Stop);
         self.log_copier.stop();
         // A derive pass waiting for a write this loop will not apply ends.
         drop(held_back);
@@ -1791,7 +1801,9 @@ impl IndexWriterThread {
                 open.rows += rows;
                 open.bytes += bytes;
                 open.held |= held;
-                open.waited_for |= !held;
+                if !held {
+                    open.commit_for = Some(record::Ended::Reader);
+                }
                 open.continues |= continues;
                 open.written = std::time::Instant::now();
             }

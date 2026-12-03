@@ -241,6 +241,70 @@ fn background_counts_read_committed_branch_marks() {
 }
 
 #[test]
+fn a_rejected_background_wave_returns_before_the_batch_commits() {
+    let w = test_archive();
+    let sender = w.writer.sender();
+    let pause = sender.pause_derive_for_test();
+    for result in sender.store_group(group(&w, &["first"])).unwrap() {
+        result.unwrap();
+    }
+    pause.wait().unwrap();
+    let next = batch(
+        "second-input",
+        Route::Live,
+        0,
+        vec![row(
+            0,
+            text_message("second", "first", Role::User, "catch-up", None),
+        )],
+        &["first"],
+    );
+    let mut next = Some(w.commit_source(next, &SOURCE_RECORD).unwrap());
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let reader = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let mut rejected = false;
+    crate::summary::Pass::active()
+        .unwrap()
+        .run(
+            &reader,
+            &mut |write| {
+                assert!(write.precedes_folds());
+                // The wave was computed before the new row. Give the row
+                // to the writer first so the wave is stale at apply time.
+                fault::arm("write.index_commit", "", Action::Hold, 0, 1);
+                sender.send(next.take().expect("one wave"))?;
+                let held = fault::wait_held_within(Duration::from_secs(30));
+                let (reply, received) = std::sync::mpsc::sync_channel(1);
+                let sent = sender.0.send(IndexWriterMessage::DeriveWrite(
+                    Box::new(write),
+                    false,
+                    reply,
+                ));
+                // The wave has no applied marks, so its result cannot
+                // depend on whether the pending parse rows commit.
+                fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
+                fault::release();
+                assert!(held);
+                sent.unwrap();
+                let result = received.recv_timeout(Duration::from_secs(30)).unwrap()?;
+                assert_eq!(result, [false]);
+                rejected = true;
+                Ok(result)
+            },
+            &|| false,
+            &Vec::new,
+            false,
+        )
+        .unwrap();
+    assert!(rejected);
+    let report = w.writer.flush_rows().unwrap();
+    fault::clear();
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(read(&w)["first"], ["claude-code:first"]);
+    pause.release();
+}
+
+#[test]
 fn a_batch_that_does_not_commit_leaves_the_index_at_the_commit_before_it() {
     let w = test_archive();
     let sender = w.writer.sender();
