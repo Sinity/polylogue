@@ -327,7 +327,7 @@ pub fn run(
         cpus: args.cpus.clone(),
         priority: args.priority.clone(),
     };
-    let mut run = Run::prepare("appends", &sample, &out, binary, limits, wrapper)?;
+    let mut run = Run::prepare("appends", Some(&sample), &out, binary, limits, wrapper)?;
     for (path, size) in &plan.start_sizes {
         let file = run.home.join(path);
         fs::OpenOptions::new()

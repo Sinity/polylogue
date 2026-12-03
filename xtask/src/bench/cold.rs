@@ -106,33 +106,46 @@ pub fn index_entry(name: &str, pattern: &str) -> bool {
     }
 }
 
-/// Removes the index entries of `archive`; their names, or an error when
-/// none matched.
-pub fn remove_index(archive: &Path, patterns: &[String]) -> Result<Vec<String>, String> {
-    let mut removed = Vec::new();
-    for entry in fs::read_dir(archive).map_err(|e| format!("{}: {e}", archive.display()))? {
+/// Copies the archive without its derived index, returning the omitted names.
+pub fn copy_without_index(
+    source: &Path,
+    destination: &Path,
+    patterns: &[String],
+) -> Result<Vec<String>, String> {
+    let mut omitted = Vec::new();
+    let mut retained = Vec::new();
+    for entry in fs::read_dir(source).map_err(|e| format!("{}: {e}", source.display()))? {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !patterns.iter().any(|p| index_entry(&name, p)) {
-            continue;
-        }
-        let path = entry.path();
-        if path.is_dir() {
-            fs::remove_dir_all(&path)
+        if patterns.iter().any(|p| index_entry(&name, p)) {
+            omitted.push(name);
         } else {
-            fs::remove_file(&path)
+            retained.push(entry.path());
         }
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-        removed.push(name);
     }
-    if removed.is_empty() {
+    if omitted.is_empty() {
         return Err(format!(
             "nothing in {} matched the index patterns {patterns:?}",
-            archive.display()
+            source.display(),
         ));
     }
-    removed.sort();
-    Ok(removed)
+    fs::create_dir(destination).map_err(|e| format!("{}: {e}", destination.display()))?;
+    let output = Command::new("cp")
+        .args(["-a", "--reflink=auto", "--"])
+        .args(retained)
+        .arg(destination)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "copy of {} into {} failed: {}",
+            source.display(),
+            destination.display(),
+            String::from_utf8_lossy(&output.stderr).trim(),
+        ));
+    }
+    omitted.sort();
+    Ok(omitted)
 }
 
 /// A point at which `bench restart` kills the daemon, read from its status.
@@ -541,7 +554,7 @@ pub fn copy_archive(source: &Path, destination: &Path) -> Result<(), String> {
 impl Run {
     pub fn prepare(
         workload: &str,
-        sample: &Sample,
+        sample: Option<&Sample>,
         out: &Path,
         binary: &Path,
         limits: Limits,
@@ -558,17 +571,19 @@ impl Run {
                 .map_err(|e| format!("{}: {e}", private.display()))?;
         }
         let home = dir.join("home");
-        let source_home = sample.dir.join("home");
-        if source_home.is_dir() {
+        let source_home = sample.map(|sample| sample.dir.join("home"));
+        if let Some(source_home) = source_home.filter(|path| path.is_dir()) {
             reflink(&source_home, &home)?;
         } else {
             fs::create_dir_all(&home).map_err(|e| e.to_string())?;
         }
-        for rel in &sample.exports {
-            let destination = dir.join(rel);
-            fs::create_dir_all(destination.parent().expect("an export has a directory"))
-                .map_err(|e| e.to_string())?;
-            reflink(&sample.dir.join(rel), &destination)?;
+        if let Some(sample) = sample {
+            for rel in &sample.exports {
+                let destination = dir.join(rel);
+                fs::create_dir_all(destination.parent().expect("an export has a directory"))
+                    .map_err(|e| e.to_string())?;
+                reflink(&sample.dir.join(rel), &destination)?;
+            }
         }
         let archive = dir.join("archive");
         let mut environment = daemon::environment(&dir, &home)?;
@@ -898,9 +913,21 @@ pub fn accounting_figures(
     figures: &mut Figures,
     accounting: Accounting,
     instructions: Option<f64>,
-    input_bytes: u64,
+    input_bytes: Option<u64>,
 ) {
-    let per_input = |bytes: Option<u64>| bytes.map(|b| b as f64 / input_bytes.max(1) as f64);
+    let per_input = |bytes: Option<u64>| {
+        bytes
+            .zip(input_bytes)
+            .map(|(b, input)| b as f64 / input as f64)
+    };
+    figures.work(
+        "read_bytes",
+        accounting.read_bytes.map(|bytes| bytes as f64),
+    );
+    figures.work(
+        "written_bytes",
+        accounting.written_bytes.map(|bytes| bytes as f64),
+    );
     figures.work("cpu_seconds", accounting.cpu_seconds);
     figures.work("instructions", instructions);
     figures.work("read_per_input_byte", per_input(accounting.read_bytes));
@@ -992,14 +1019,16 @@ pub fn run(
         (None, true) => "cold",
         (None, false) => "restart",
     };
-    let mut run = Run::prepare(workload, &sample, &out, binary, limits, wrapper)?;
-    // A reindex starts from stored originals, exports included: nothing is
-    // imported again.
+    let capture_sample = from.is_none().then_some(&sample);
+    let mut run = Run::prepare(workload, capture_sample, &out, binary, limits, wrapper)?;
+    // A reindex starts from stored originals alone, including stored exports.
     let mut removed_index = Vec::new();
-    if let Some(from) = from {
-        copy_archive(&from.archive, &run.archive)?;
-        removed_index = remove_index(&run.archive, &from.index)?;
-    }
+    let daemon_args: &[&str] = if let Some(from) = from {
+        removed_index = copy_without_index(&from.archive, &run.archive, &from.index)?;
+        &["--no-sources"]
+    } else {
+        &[]
+    };
     let exports: Vec<String> = if from.is_some() {
         Vec::new()
     } else {
@@ -1010,7 +1039,7 @@ pub fn run(
     let (host_before, host_pressure_before) = (daemon::Host::now(), daemon::Pressure::host());
     let mut unit_pressure = daemon::Pressure::default();
     let started = Instant::now();
-    let mut unit = run.launch(&[])?;
+    let mut unit = run.launch(daemon_args)?;
     let (first, first_status_seconds) = run.wait_ready(&unit, started, Duration::from_secs(600))?;
     let mut pid = pid_of(&first);
     let stop = Arc::new(AtomicBool::new(false));
@@ -1081,7 +1110,7 @@ pub fn run(
             unit_pressure = unit_pressure.add(unit.pressure().unwrap_or_default());
             accounting = accounting.add(unit.finish(None, Duration::from_secs(5)));
             let launched = started.elapsed().as_secs_f64();
-            unit = run.launch(&[])?;
+            unit = run.launch(daemon_args)?;
             let (after, ready) = run.wait_ready(&unit, started, Duration::from_secs(600))?;
             pid = pid_of(&after);
             let mut restart = json!({
@@ -1158,12 +1187,22 @@ pub fn run(
         .find_map(|o| o.status.clone())
         .unwrap_or(Value::Null);
     let mut figures = Figures::default();
-    accounting_figures(&mut figures, accounting, instructions, sample.bytes);
-    if let Some(files) = observations.last().map(|o| &o.archive_files) {
+    let input_bytes = if from.is_some() {
+        store_number(&last_status, "stored_bytes")
+    } else {
+        Some(sample.bytes)
+    }
+    .filter(|bytes| *bytes > 0);
+    accounting_figures(&mut figures, accounting, instructions, input_bytes);
+    if let Some((files, input)) = observations
+        .last()
+        .map(|o| &o.archive_files)
+        .zip(input_bytes)
+    {
         for (name, bytes) in files {
             figures.work(
                 format!("files.{name}_per_input_byte"),
-                Some(*bytes as f64 / sample.bytes.max(1) as f64),
+                Some(*bytes as f64 / input as f64),
             );
         }
     }
@@ -1208,7 +1247,7 @@ pub fn run(
     }
     figures.work(
         "archive_bytes_per_input_byte",
-        Some(dir_size(&run.archive) as f64 / sample.bytes.max(1) as f64),
+        input_bytes.map(|bytes| dir_size(&run.archive) as f64 / bytes as f64),
     );
     figures.work(
         "sessions",
@@ -1292,6 +1331,8 @@ pub fn run(
         detail: json!({
             "run_directory": run.dir,
             "index_removed": removed_index,
+            "input_bytes": input_bytes,
+            "input_basis": if from.is_some() { "stored originals" } else { "sample files" },
             "imports": imports,
             "imports_returned_seconds": imports_done,
             "incomplete_imports": incomplete_imports,
