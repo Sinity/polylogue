@@ -78,13 +78,12 @@ impl HomePaths {
         self.index_dir().join("index.db")
     }
 
-    /// The directory of one full-text file set, named by index meta `search_files`.
-    pub fn search_dir(&self, set: &str) -> PathBuf {
-        self.index_dir().join("search").join(set)
-    }
-
-    pub fn search_file(&self, set: &str, number: usize) -> PathBuf {
-        self.search_dir(set).join(format!("{number}.db"))
+    /// One full-text file beside the index that names its set.
+    pub(crate) fn search_file(index_dir: &Path, set: &str, number: usize) -> PathBuf {
+        index_dir
+            .join("search")
+            .join(set)
+            .join(format!("{number}.db"))
     }
 
     /// Work files, all deleted at open after the lock is taken.
@@ -150,7 +149,7 @@ mod tests {
         let paths = HomePaths::of(Path::new("/synthetic/home"));
         assert!(paths.inputs_db().starts_with(paths.archive_dir()));
         assert!(paths.segment(1).starts_with(paths.archive_dir()));
-        assert!(paths.search_file("s", 3).starts_with(paths.index_dir()));
+        assert!(HomePaths::search_file(&paths.index_dir(), "s", 3).starts_with(paths.index_dir()));
         assert_eq!(paths.catch_up_db().parent(), paths.index_db().parent());
         assert_eq!(paths.lock().parent(), Some(paths.home()));
     }

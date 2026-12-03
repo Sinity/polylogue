@@ -164,6 +164,27 @@ fn a_second_process_sees_the_index_the_open_made() {
     );
 }
 
+#[test]
+fn a_linked_index_keeps_its_existing_search_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("archive");
+    let separate = dir.path().join("derived");
+    let (archive, lock) = Archive::open_or_create(&root).unwrap();
+    let db = archive.paths.index_db();
+    let set = crate::meta_get(&crate::archive::open_read(&db).unwrap(), "search_files")
+        .unwrap()
+        .unwrap();
+    let original = archive.paths.index_dir();
+    drop(lock);
+    std::fs::rename(&original, &separate).unwrap();
+    std::os::unix::fs::symlink(&separate, &original).unwrap();
+
+    let (archive, _lock) = Archive::open_or_create(&root).unwrap();
+    let db = crate::archive::open_read(&archive.paths.index_db()).unwrap();
+    assert_eq!(crate::meta_get(&db, "search_files").unwrap(), Some(set));
+    assert!(!dir.path().join("index").exists());
+}
+
 /// Full-text files that are missing or belong to another set keep the
 /// index: the open names a new set and queues the `search` group, and every
 /// other row stays.
@@ -180,7 +201,7 @@ fn invalid_search_files_queue_the_search_group_and_keep_the_index() {
         let set = crate::meta_get(&index, "search_files").unwrap().unwrap();
         drop(index);
         drop(lock);
-        let file = archive.paths.search_file(&set, 1);
+        let file = HomePaths::search_file(&archive.paths.index_dir(), &set, 1);
         match damage {
             "missing" => {
                 for suffix in ["", "-wal", "-shm"] {
