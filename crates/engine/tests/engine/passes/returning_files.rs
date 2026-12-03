@@ -92,6 +92,77 @@ fn a_returning_file_continues_its_chain_while_its_stored_bytes_remain() {
     }
 }
 
+#[test]
+fn a_new_spelling_of_a_watched_path_reuses_only_unchanged_file_facts() {
+    let first = user("u1", "alias", "first body");
+    let rewritten = user("u1", "alias", "other body");
+    for (replacement, body, kind, chain) in [
+        (None, "first body", "back", 1),
+        (Some(&first), "first body", "back", 1),
+        (Some(&rewritten), "other body", "first", 2),
+    ] {
+        let w = ClaudeHome::new();
+        w.append("alias.jsonl", &first);
+        {
+            let (mut engine, _lock) = w.engine(64 << 20);
+            assert!(engine.run_pass().unwrap().errors.is_empty());
+        }
+
+        if let Some(bytes) = replacement {
+            let copy = w.file("replacement.copy");
+            fs::write(&copy, bytes).unwrap();
+            fs::rename(&copy, w.file("alias.jsonl")).unwrap();
+        }
+        let alias = w.home.join("claude-alias");
+        std::os::unix::fs::symlink(w.home.join(".claude"), &alias).unwrap();
+        let mut config = w.config(64 << 20);
+        config
+            .tool_dirs
+            .insert("CLAUDE_CONFIG_DIR".into(), alias.clone());
+        let (archive, lock) = Archive::open_or_create(&w.root).unwrap();
+        let mut engine = Engine::new(config, archive).unwrap();
+        let pass = engine.run_pass().unwrap();
+        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+        assert_eq!(
+            pass.file_capture.prefix_bytes,
+            if replacement.is_none() {
+                0
+            } else {
+                first.len() as u64
+            },
+        );
+        assert_eq!(w.count("SELECT count(*) AS n FROM inputs.input"), 1);
+        assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), chain);
+        let paths = w.read(|reader| {
+            reader.query(
+                "SELECT CAST(path_bytes AS TEXT) AS path, kind, revision
+                 FROM inputs.observation WHERE kind <> 'deleted' ORDER BY id",
+                &[],
+            )
+        });
+        assert_eq!(paths.len(), 2);
+        assert_eq!(
+            paths[1]["path"],
+            alias.join("projects/-proj/alias.jsonl").to_str().unwrap()
+        );
+        assert_eq!(paths[1]["kind"], kind);
+        assert_eq!(paths[1]["revision"], chain);
+        assert_eq!(w.texts("alias"), [body]);
+
+        if replacement == Some(&first) {
+            // The original spelling still has facts for the replaced inode.
+            drop(engine);
+            drop(lock);
+            let (mut engine, _lock) = w.engine(64 << 20);
+            let pass = engine.run_pass().unwrap();
+            assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+            assert_eq!(pass.file_capture.prefix_bytes, 0);
+            assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), 1);
+            assert_eq!(observed(&w).last().unwrap(), &("back".into(), Some(1)),);
+        }
+    }
+}
+
 fn frame(payload: &serde_json::Value) -> Vec<u8> {
     let payload = serde_json::to_vec(payload).unwrap();
     let mut bytes = capture_log::Header::of(&payload).encode();
