@@ -9,6 +9,8 @@
 pub struct InPlaceStep {
     pub name: &'static str,
     pub group: &'static str,
+    /// A fresh index already has the step's changes without a step receipt.
+    pub unless_index: Option<&'static str>,
     pub sql: &'static str,
 }
 
@@ -18,11 +20,13 @@ pub const STEPS: &[InPlaceStep] = &[
     InPlaceStep {
         name: "drop message_parse_hash",
         group: "parse",
+        unless_index: None,
         sql: "DROP INDEX IF EXISTS message_parse_hash;",
     },
     InPlaceStep {
         name: "identify asset sidecars by original container and blob",
         group: "parse",
+        unless_index: Some("import_asset_metadata_container"),
         sql: "ALTER TABLE import_asset_metadata ADD COLUMN container BLOB;
               ALTER TABLE import_asset_metadata ADD COLUMN blob BLOB;
               CREATE INDEX import_asset_metadata_container ON import_asset_metadata(container, source_id) WHERE container IS NOT NULL;",
@@ -30,7 +34,14 @@ pub const STEPS: &[InPlaceStep] = &[
     InPlaceStep {
         name: "index session period lengths for time bounds",
         group: "session",
+        unless_index: Some("session_last_active_period"),
         sql: "CREATE INDEX session_started_period ON session(started_until - started_at) WHERE started_until IS NOT NULL;
               CREATE INDEX session_last_active_period ON session(last_active_until - last_active_at) WHERE last_active_until IS NOT NULL;",
+    },
+    InPlaceStep {
+        name: "index exact field shape occurrences",
+        group: "parse",
+        unless_index: Some("field_shape_occurrence_lookup"),
+        sql: "CREATE INDEX field_shape_occurrence_lookup ON field_shape_occurrence(input_pk, chain, parser_version, occurrence);",
     },
 ];

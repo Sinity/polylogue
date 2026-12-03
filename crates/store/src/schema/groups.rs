@@ -197,7 +197,17 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
                     .filter(|s| s.group == group.name && !applied.iter().any(|a| a == s.name))
                     .collect();
                 for step in pending {
-                    tx.execute_batch(step.sql)?;
+                    let already_present = match step.unless_index {
+                        Some(index) => tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='index' AND name=?1)",
+                            [index],
+                            |row| row.get(0),
+                        )?,
+                        None => false,
+                    };
+                    if !already_present {
+                        tx.execute_batch(step.sql)?;
+                    }
                     applied.push(step.name.to_owned());
                 }
                 !group_matches(&tx, group)?
