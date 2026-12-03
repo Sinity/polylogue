@@ -108,7 +108,7 @@ Runtime files use `$XDG_RUNTIME_DIR/polylogue/<archive key>/`. When `XDG_RUNTIME
 - **The Home Manager module installs** one wrapper and user service per archive, with explicit archive and XDG paths. The aliases `polylogue`, `plg` and `plog` select the default archive. The service uses readiness notification, a watchdog, delayed restart and lower I/O and CPU priority than interactive work. Register harness hooks, MCP and shell completion with [`polylogue install TARGET`](#installing).
 - Set `services.polylogue.browser.enable = true` to install the browser host for the selected archive and link the unpacked extension at `$XDG_DATA_HOME/polylogue/extension`. `services.polylogue.browser.userDataDirectories` lists the Chrome user-data directories that receive the manifest and defaults to `$XDG_CONFIG_HOME/google-chrome`. Load the linked directory once using **Load unpacked** in `chrome://extensions`.
 - **The daemon restarts only when its binary changes;** activating unrelated changes leaves it running.
-- **Placement of stores on the host** (separate volumes, snapshot schedules, copy-on-write settings) is deployment configuration. Whatever the placement, the archive stays covered by a backup.
+- **Placement of stores on the host** (separate volumes, snapshot schedules, copy-on-write settings) is deployment configuration. The empty index is prepared alongside the installed index so publication can use an atomic rename. Whatever the placement, the archive stays covered by a backup.
 
 ## Upgrades
 

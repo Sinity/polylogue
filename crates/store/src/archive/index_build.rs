@@ -224,7 +224,7 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
     Ok(())
 }
 
-/// Creates the empty current index in `scratch/catch-up.db`, switches it to
+/// Creates the empty current index in `index/catch-up.db`, switches it to
 /// WAL and renames it over `index/index.db`; returns the writer's connection.
 fn install_empty(
     archive: &Archive,

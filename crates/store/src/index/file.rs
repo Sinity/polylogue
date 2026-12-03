@@ -12,7 +12,7 @@
 //! started empty is kept in its meta (`index_start`) for `status`.
 //!
 //! A crash while the open installs an empty index leaves either the earlier
-//! file (installed again at the next open), or `scratch/catch-up.db`
+//! file (installed again at the next open), or `index/catch-up.db`
 //! (cleared with the rest of `scratch/`), or the new empty index.
 
 use crate::archive::writer::Position;

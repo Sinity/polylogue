@@ -44,7 +44,7 @@ pub(crate) fn schema(n: usize) -> String {
 }
 
 /// The archive home of an index file: index files live one directory below
-/// it (`index/index.db`, `scratch/catch-up.db`).
+/// it (`index/index.db`, `index/catch-up.db`).
 fn home_of(index: &Path) -> Option<HomePaths> {
     Some(HomePaths::of(index.parent()?.parent()?))
 }
