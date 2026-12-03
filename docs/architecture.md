@@ -407,6 +407,9 @@ store's module documentation, not of this page.
   of decoded groups when the parses of neighboring messages overlap.
   It reads the chain's recency and the session's kind once for the items that
   share them in one unit.
+  Already queued parts of stored inputs can share a composition unit
+  across background summary results, search settlements and archive wakes.
+  The writer validates those results after writing the group.
 - **A message only one parse states is composed before the writer takes
   it.** The thread that hands a part to the index writer reads the index
   once for the part: which of its texts are stored, which of its messages

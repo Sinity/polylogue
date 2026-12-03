@@ -1198,7 +1198,20 @@ impl IndexWriterThread {
                             }
                         },
                     };
-                    if !push(next, &mut held_back, &mut group, &mut rows, &mut bytes) {
+                    // These background results are applied after the rows.
+                    // Keep collecting ready replay parts across them so their
+                    // overlapping messages can be composed together.
+                    let keep_collecting = matches!(
+                        &next,
+                        IndexWriterMessage::Wake
+                            | IndexWriterMessage::DeriveWrite(_, false, _)
+                            | IndexWriterMessage::SearchSettle(..)
+                    ) && group
+                        .iter()
+                        .all(|part| part.replay && part.held && !part.sender_waits);
+                    if !push(next, &mut held_back, &mut group, &mut rows, &mut bytes)
+                        && !keep_collecting
+                    {
                         break;
                     }
                 }
