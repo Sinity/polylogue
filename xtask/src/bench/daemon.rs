@@ -746,9 +746,10 @@ impl Wrapper {
                     "cycles:u",
                     "-F",
                     "999",
-                    "--user-callchains",
                     "--call-graph",
                     "fp",
+                    // Selecting a call graph resets its kernel setting.
+                    "--user-callchains",
                     "-o",
                 ]);
                 prefix.push(file("perf.data"));
