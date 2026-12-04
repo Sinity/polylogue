@@ -591,6 +591,83 @@ fn a_later_complete_conversation_updates_its_shown_message_body() {
 }
 
 #[test]
+fn appending_uses_the_last_parse_time_and_inserting_before_it_updates_later_rows() {
+    let w = test_archive();
+    let part = |from, entries: &[(&str, &str, u64, Option<i64>)]| {
+        let messages = entries
+            .iter()
+            .enumerate()
+            .map(|(index, &(id, session, _, at))| {
+                let mut message = text_message(id, session, Role::User, id, None);
+                message.at = at.and_then(Timestamp::from_unix_ms);
+                row(from + 10 * (index as u64 + 1), message)
+            })
+            .collect();
+        let mut batch = batch("ordered", Route::Live, from, messages, &["s", "other"]);
+        batch.parse[0].output.message_order = entries
+            .iter()
+            .enumerate()
+            .map(|(index, &(_, _, position, _))| (index, position))
+            .collect();
+        batch
+    };
+    let times = || {
+        ReadPool::open(&w.archive)
+            .unwrap()
+            .reader()
+            .unwrap()
+            .query(
+                "SELECT message_id,order_time FROM message_parse ORDER BY position,message_id",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["message_id"].as_str().unwrap().to_owned(),
+                    row["order_time"].as_i64(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let named = |id, at| (format!("claude-code:{id}"), at);
+    write(
+        &w,
+        [
+            part(
+                0,
+                &[("first", "s", 10, Some(1_000)), ("tail", "s", 30, None)],
+            ),
+            part(
+                100,
+                &[("append", "s", 40, None), ("another", "other", 50, None)],
+            ),
+        ],
+    );
+    assert_eq!(
+        times(),
+        [
+            named("first", Some(1_000)),
+            named("tail", Some(1_000)),
+            named("append", Some(1_000)),
+            named("another", None),
+        ]
+    );
+
+    write(&w, [part(200, &[("earlier", "s", 20, Some(2_000))])]);
+    assert_eq!(
+        times(),
+        [
+            named("first", Some(1_000)),
+            named("earlier", Some(2_000)),
+            named("tail", Some(2_000)),
+            named("append", Some(2_000)),
+            named("another", None),
+        ]
+    );
+}
+
+#[test]
 fn hook_event_times_produce_the_same_live_state_in_both_input_orders() {
     let make = |input, kind: &str, at, data| {
         let mut b = batch(input, Route::Live, 0, Vec::new(), &["s"]);
