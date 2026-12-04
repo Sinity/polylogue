@@ -284,7 +284,6 @@ CREATE INDEX event_path_marker ON event(session_pk) WHERE kind IN ('active_leaf'
 CREATE INDEX event_session ON event(session_pk, position);
 CREATE INDEX event_input ON event(input_pk, source_chain, source_start);
 CREATE INDEX event_after_id ON event(after_message_id) WHERE after_message_id IS NOT NULL;
-CREATE INDEX event_placement ON event(session_pk, pk, position, after_message_id, at, id);
 CREATE INDEX event_kind ON event(kind, at);
 CREATE INDEX event_time ON event(at, id);
 CREATE INDEX event_period ON event(at_until - at) WHERE at_until IS NOT NULL;
@@ -343,6 +342,18 @@ UNION ALL
 SELECT s.pk, a.alias FROM session s JOIN session_alias a ON a.session_id = s.id AND a.alias <> s.id
 WHERE (SELECT count(DISTINCT b.session_id) FROM session_alias b WHERE b.alias = a.alias AND b.session_id <> b.alias) = 1
 GROUP BY s.pk, a.alias;
+
+-- Each message parse a message is composed from: those naming its ID, and
+-- those of a copy its session is shown for, whose session-named messages
+-- carry the copy's ID where the shown one carries the session's
+-- (`pl_renamed_message`, the writer's renaming rule).
+CREATE VIEW composed_message_parse AS
+SELECT m.pk AS message_pk, r.* FROM message m JOIN current_message_parse r ON r.message_id = m.id
+UNION ALL
+SELECT m.pk, r.* FROM message m JOIN session s ON s.pk = m.session_pk
+JOIN session_name x ON x.session_pk = s.pk AND x.stated_id <> s.id
+JOIN current_message_parse r ON r.session_id = x.stated_id
+  AND r.message_id = pl_renamed_message(m.id, s.id, x.stated_id);
 
 -- Copied-prefix relations: from links that say a child copies its parent's
 -- prefix, and from recorded shared prefixes. Never a logical-session edge.

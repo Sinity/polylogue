@@ -749,9 +749,8 @@ fn units_from(
 /// following a loaded message, the changed ones, and the rest of those
 /// written from the start point on. The rest are unchanged, so they are
 /// placed after the start point again (nothing before it changed); their
-/// place comes from the event placement index and what they store from
-/// their lines, so the event table is read only for what the change
-/// reached.
+/// place comes from the event's primary-key row and what the lines store
+/// about it. Only changed events read their content.
 fn events_from(
     conn: &Connection,
     session_pk: i64,
@@ -820,7 +819,7 @@ fn events_from(
         .collect::<rusqlite::Result<_>>()?;
     let mut placed = conn.prepare_cached(&format!(
         "SELECT e.id, e.at, {EVENT_ANCHOR}, e.position, e.session_order
-         FROM event e INDEXED BY event_placement WHERE e.session_pk = ?1 AND e.pk = ?2"
+         FROM event e WHERE e.session_pk = ?1 AND e.pk = ?2"
     ))?;
     for (pk, body) in written {
         if found.contains_key(&pk) || extra.contains(&pk) {
@@ -977,10 +976,12 @@ fn rebuild(
     let mut extended = false;
     let last_written = written.get(same).filter(|_| same + 1 == written.len());
     let mut lines = Vec::new();
+    let mut content = crate::content::Reader::default();
     // Encode each unit before reading the next. A long transcript need not
-    // keep all decoded entries alongside the rows sent to the writer.
+    // keep all decoded entries alongside the rows sent to the writer. Adjacent
+    // messages can read their pieces from the same decoded content group.
     for (number, unit) in units.into_iter().skip(same).enumerate() {
-        let entries = unit_entries(conn, session_pk, &unit, &stored)?;
+        let entries = unit_entries(conn, session_pk, &unit, &stored, &mut content)?;
         let (message_pk, event_pk, time_bound) = unit.columns();
         // A live session's last message can grow block by block. An
         // extension after its written lines keeps outstanding cursors valid.
@@ -1080,6 +1081,7 @@ fn unit_entries(
     session_pk: i64,
     unit: &Unit,
     stored: &HashMap<i64, (i64, i64, &[u8])>,
+    reader: &mut crate::content::Reader,
 ) -> Result<Vec<IndexEntry>> {
     match unit {
         Unit::Message {
@@ -1100,7 +1102,7 @@ fn unit_entries(
                 _ => {
                     #[cfg(any(test, feature = "fixture"))]
                     counted::add(&counted::BODIES, 1);
-                    let (message, ordinals) = message_body(conn, *pk)?;
+                    let (message, ordinals) = message_body(conn, reader, *pk)?;
                     message_entries(&message, &ordinals, MessagePlace::default())
                 }
             };
@@ -1180,7 +1182,11 @@ fn event_identity(id: &str, entry: &IndexEntry) -> Result<Vec<u8>> {
 
 /// A message's row and its blocks with their original ordinals: the fields
 /// its lines are estimated from. Structured tool data is not read.
-fn message_body(conn: &Connection, pk: i64) -> Result<(Message, Vec<u64>)> {
+fn message_body(
+    conn: &Connection,
+    reader: &mut crate::content::Reader,
+    pk: i64,
+) -> Result<(Message, Vec<u64>)> {
     let (id, session, role, prompt_kind, model, at, tokens) = conn
         .prepare_cached(
             "SELECT s.id, m.role, m.prompt_kind, m.model, m.at,
@@ -1211,17 +1217,11 @@ fn message_body(conn: &Connection, pk: i64) -> Result<(Message, Vec<u64>)> {
         crate::ordered_blocks::TEXT_JOIN
     ))?;
     let mut rows = statement.query([pk])?;
-    let mut reader = crate::content::Reader::default();
     while let Some(row) = rows.next()? {
-        blocks.push(crate::ordered_blocks::decode(
-            conn,
-            &mut reader,
-            row,
-            2,
-            false,
-        )?);
+        blocks.push(crate::ordered_blocks::decode(conn, reader, row, 2, false)?);
         ordinals.push(row.get::<_, u64>(1)?);
     }
+    reader.release_large_group();
     let message = Message {
         id,
         session,
@@ -1299,7 +1299,8 @@ pub(crate) fn computed_entries(conn: &Connection, session_pk: i64) -> Result<Vec
     for unit in units_from(conn, session_pk, None, &BTreeSet::new())? {
         match unit {
             Unit::Message { pk, place, .. } => {
-                let (message, ordinals) = message_body(conn, pk)?;
+                let (message, ordinals) =
+                    message_body(conn, &mut crate::content::Reader::default(), pk)?;
                 out.extend(message_entries(&message, &ordinals, place));
             }
             Unit::Event {

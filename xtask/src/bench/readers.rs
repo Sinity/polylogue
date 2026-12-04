@@ -186,11 +186,14 @@ impl Served {
         line.extend(["--deadline", "none"]);
         let reply = self.client.request(&line);
         let steps = sqlite_steps(&daemon::log_after(&self.log, before));
+        let answered = reply.answered();
         let envelope = reply.value.unwrap_or(Value::Null);
-        let failure = (!matches!(
-            envelope["outcome"].as_str(),
-            Some("ok" | "empty" | "degraded")
-        ))
+        let failure = (!answered
+            || envelope.get("value").is_none()
+            || !matches!(
+                envelope["outcome"].as_str(),
+                Some("ok" | "empty" | "degraded")
+            ))
         .then(|| match envelope["error"]["message"].as_str() {
             Some(message) => message.to_owned(),
             None => format!(
@@ -402,7 +405,9 @@ fn fixed_probes() -> Vec<Probe> {
         probes.push(same(
             &format!("measure {measure}"),
             "aggregate",
-            &[&format!("sessions since:2026-06-01 | measure {measure}")],
+            &[&format!(
+                "sessions where since:2026-06-01 | measure {measure}"
+            )],
         ));
     }
     probes
@@ -466,32 +471,42 @@ struct Walk {
     lines: u64,
 }
 
-fn walk(served: &Served, session: &str) -> Result<Walk, String> {
+fn walk(served: &Served, reference: &str, view: Option<&str>) -> Result<Walk, String> {
     let mut walk = Walk {
         pages: Vec::new(),
         cursors: Vec::new(),
         lines: 0,
     };
     let mut cursor: Option<String> = None;
+    let mut seen = BTreeSet::new();
     loop {
         let mut args = vec![
-            format!("session:{session}"),
+            reference.to_owned(),
             "read".to_owned(),
             "--budget".to_owned(),
             WALK_BUDGET.to_owned(),
         ];
+        if let Some(view) = view {
+            args.extend(["--view".to_owned(), view.to_owned()]);
+        }
         if let Some(cursor) = &cursor {
+            if !seen.insert(cursor.clone()) {
+                return Err(format!("reading {reference} repeated a cursor"));
+            }
             args.extend(["--cursor".to_owned(), cursor.clone()]);
         }
         let mut line: Vec<&str> = args.iter().map(String::as_str).collect();
         line.extend(["--deadline", "none"]);
         let reply = served.client.request(&line);
+        if !reply.answered() {
+            return Err(format!("reading {reference} failed: {}", reply.error));
+        }
         let envelope = reply
             .value
-            .ok_or_else(|| format!("reading {session}: {}", reply.error))?;
+            .ok_or_else(|| format!("reading {reference}: {}", reply.error))?;
         let page = envelope
             .pointer("/value/reply/steps/0/outcome/reply/reply/document")
-            .ok_or_else(|| format!("reading {session} returned no page: {envelope}"))?;
+            .ok_or_else(|| format!("reading {reference} returned no page: {envelope}"))?;
         walk.lines += page["footer"]["shown"].as_u64().unwrap_or(0);
         walk.pages.push(digest(&content(page)));
         walk.cursors.push(cursor.clone());
@@ -500,7 +515,7 @@ fn walk(served: &Served, session: &str) -> Result<Walk, String> {
             next => Some(
                 next.pointer("/arguments/steps/0/cursor")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| format!("a page of {session} continues without a cursor"))?
+                    .ok_or_else(|| format!("a page of {reference} continues without a cursor"))?
                     .to_owned(),
             ),
         };
@@ -540,6 +555,7 @@ pub(super) fn run(
     out: &Path,
     sessions: usize,
     every_session: bool,
+    messages: &[String],
 ) -> Result<(), String> {
     let [a, b] = sides else {
         return Err(
@@ -603,7 +619,11 @@ pub(super) fn run(
     // Whole sessions, page by page, and their rows in the stable views.
     let mut probes = fixed_probes();
     for session in &chosen {
-        let walks = [walk(&served[0], session)?, walk(&served[1], session)?];
+        let reference = format!("session:{session}");
+        let walks = [
+            walk(&served[0], &reference, None)?,
+            walk(&served[1], &reference, None)?,
+        ];
         differs(
             format!("{session} read in full"),
             (walks[0].pages != walks[1].pages).then(|| {
@@ -640,6 +660,30 @@ pub(super) fn run(
             session,
             at(pages - 1),
         ));
+    }
+    for id in messages {
+        let reference = format!("message:{id}");
+        for view in [None, Some("trace")] {
+            let left = walk(&served[0], &reference, view)?;
+            let right = walk(&served[1], &reference, view)?;
+            let difference = if left.lines == 0 || right.lines == 0 {
+                Some("the selected message returned no items".to_owned())
+            } else {
+                (left.pages != right.pages).then(|| {
+                    format!(
+                        "{} and {} items across {} and {} pages",
+                        left.lines,
+                        right.lines,
+                        left.pages.len(),
+                        right.pages.len()
+                    )
+                })
+            };
+            differs(
+                format!("{reference} {}", view.unwrap_or("read")),
+                difference,
+            );
+        }
     }
     let read = |side: usize, statement: &str| {
         sql_rows(&served[side], statement).map_err(|error| format!("{}: {error}", labels[side]))
@@ -696,17 +740,23 @@ pub(super) fn run(
         let mut cold = Vec::new();
         let mut warm = Vec::new();
         let mut contents = Vec::new();
-        for (side, args) in served.iter_mut().zip(&probe.args) {
+        let mut failures = Vec::new();
+        for ((side, args), label) in served.iter_mut().zip(&probe.args).zip(labels) {
             side.restart_cold()?;
             let first = side.call(args);
             let mut later = Vec::new();
             for _ in 0..WARM_RUNS {
                 later.push(side.call(args));
             }
-            let content = match (&first.failure, probe.class) {
-                (Some(failure), _) => json!({"failure": failure}),
-                (None, "status") => first.content.as_ref().map_or(Value::Null, status_content),
-                (None, _) => first.content.clone().unwrap_or(Value::Null),
+            for (attempt, call) in std::iter::once(&first).chain(&later).enumerate() {
+                if let Some(problem) = &call.failure {
+                    failures.push(format!("{} request {}: {problem}", label, attempt + 1));
+                }
+            }
+            let content = if probe.class == "status" {
+                first.content.as_ref().map_or(Value::Null, status_content)
+            } else {
+                first.content.clone().unwrap_or(Value::Null)
             };
             contents.push(content);
             cold.push((first.seconds * 1000.0, first.steps));
@@ -715,7 +765,11 @@ pub(super) fn run(
                 later.iter().map(|call| call.steps).min().unwrap_or(0),
             ));
         }
-        let difference = first_difference(&contents[0], &contents[1], "");
+        let difference = if failures.is_empty() {
+            first_difference(&contents[0], &contents[1], "")
+        } else {
+            Some(failures.join("; "))
+        };
         let equal = difference.is_none();
         differs(probe.name.clone(), difference);
         timings.push(json!({
@@ -780,6 +834,7 @@ pub(super) fn run(
             "label": side.label, "binary": side.binary, "archive": side.archive,
         })).collect::<Vec<_>>(),
         "sessions_read_whole": chosen,
+        "messages_read_with_trace": messages,
         "stable_view_rows": stable_view_rows,
         "comparisons": compared,
         "differences": differences,

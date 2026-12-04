@@ -58,6 +58,56 @@ fn a_revealed_message_gets_its_lines_from_its_blocks() {
 }
 
 #[test]
+fn adjacent_messages_share_their_decoded_body_group() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::Cell;
+
+    thread_local! {
+        static GROUP_LOADS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    let mut world = WriterArchive::new();
+    let mut messages = prose("session", 1, 1_000, "first message");
+    messages.extend(prose("session", 2, 2_000, "one more message"));
+    let pause = world.writer.sender().pause_derive_for_test();
+    world.write_underived("session", messages);
+    pause.wait().unwrap();
+
+    let conn = crate::archive::open_write(&world.archive.index_db(), crate::archive::cache::SETUP)
+        .unwrap();
+    let (session, messages, groups): (i64, i64, i64) = conn
+        .query_row(
+            "SELECT min(session_pk), count(DISTINCT message_pk), count(DISTINCT content_group)
+             FROM block",
+            [],
+            |r| <(_, _, _)>::try_from(r),
+        )
+        .unwrap();
+    assert_eq!((messages, groups), (2, 1));
+    let expected = crate::summary::lines::computed_entries(&conn, session).unwrap();
+
+    GROUP_LOADS.set(0);
+    conn.trace_v2(
+        TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(|event| {
+            if let TraceEvent::Stmt(statement, _) = event
+                && statement.sql()
+                    == "SELECT pl_group_body(body,at,length) FROM content_group WHERE id=?1"
+            {
+                GROUP_LOADS.set(GROUP_LOADS.get() + 1);
+            }
+        }),
+    );
+    let lines =
+        crate::summary::lines::compute(&conn, session, &super::super::Key::start()).unwrap();
+    assert_eq!(GROUP_LOADS.get(), 1);
+    crate::summary::lines::apply(&conn, session, &lines).unwrap();
+    let actual = crate::items::stored_entries(&conn, session, 0).unwrap();
+    assert_eq!(actual, expected);
+    pause.release();
+}
+
+#[test]
 fn restart_between_waves_keeps_the_earliest_changed_message_due() {
     use crate::summary::{Key, Pass};
     use std::cell::Cell;

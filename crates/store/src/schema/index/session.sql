@@ -284,7 +284,6 @@ CREATE INDEX event_path_marker ON event(session_pk) WHERE kind IN ('active_leaf'
 CREATE INDEX event_session ON event(session_pk, position);
 CREATE INDEX event_input ON event(input_pk, source_chain, source_start);
 CREATE INDEX event_after_id ON event(after_message_id) WHERE after_message_id IS NOT NULL;
-CREATE INDEX event_placement ON event(session_pk, pk, position, after_message_id, at, id);
 CREATE INDEX event_kind ON event(kind, at);
 CREATE INDEX event_time ON event(at, id);
 CREATE INDEX event_period ON event(at_until - at) WHERE at_until IS NOT NULL;
