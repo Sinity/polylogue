@@ -943,13 +943,21 @@ fn restart_liveness_without_store_counts_does_not_report_lost_work() {
 }
 
 #[test]
-fn grouped_counts_name_their_origin_and_count() {
-    let reply = json!({"value": {"reply": {"rows": [{"origin": "codex", "count": 4}, {"origin": "chatgpt", "sessions": 2}]}}});
+fn grouped_origin_activity_preserves_counts_and_known_dates() {
+    let reply = json!({"value": {"reply": {"rows": [
+        {"origin": "codex", "count": 4, "max_last_active": "2025-03-01T00:00:00Z"},
+        {"origin": "chatgpt", "count": 2, "max_last_active": null, "unknown_last_active": 2}
+    ]}}});
+    let activity = daemon::OriginActivity::from_reply(&reply).unwrap();
     assert_eq!(
-        daemon::counts_by_origin(&reply).unwrap(),
+        activity.counts,
         [("chatgpt".to_owned(), 2), ("codex".to_owned(), 4)].into()
     );
-    assert!(daemon::counts_by_origin(&json!({"value": {}})).is_none());
+    assert_eq!(
+        activity.newest,
+        [("codex".to_owned(), "2025-03-01T00:00:00Z".to_owned())].into()
+    );
+    assert!(daemon::OriginActivity::from_reply(&json!({"value": {}})).is_none());
 }
 
 #[test]
