@@ -189,7 +189,7 @@ pub(super) fn run(
     binary: PathBuf,
 ) -> Result<(), String> {
     let _lock = lock(root)?;
-    if !archive.join("index.db").exists() {
+    if !archive.join("index/index.db").exists() {
         return Err(format!("{} holds no archive", archive.display()));
     }
     let archive = std::path::absolute(archive).map_err(|e| e.to_string())?;

@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -36,10 +36,13 @@ function privateEnvironment(home) {
 }
 
 function scratchParent(archive) {
-    // Subvolumes can have different st_dev values yet share one reflink
-    // filesystem. The mount device reported by findmnt is common to them.
-    const device = path => execFileSync('findmnt', ['-n', '-o', 'MAJ:MIN', '-T', path],
-                                      { encoding: 'utf8', timeout: 5000 }).trim();
+    // Btrfs subvolumes on the same filesystem may have different device numbers.
+    const device = path => {
+        const mounted = realpathSync(path);
+        const field = name => execFileSync('findmnt', ['-n', '-o', name, '-T', mounted],
+            { encoding: 'utf8', timeout: 5000 }).trim().split('\n').at(-1);
+        return field('UUID') || field('MAJ:MIN');
+    };
     const source = device(archive);
     const parent = [tmpdir(), outDir].find(path => device(path) === source);
     if (!parent) throw Error('choose managed scratch or a bench root on the archive filesystem');
@@ -276,31 +279,45 @@ async function runArm(corpus, build, surface) {
     const home = join(scratch, 'a');
     const env = privateEnvironment(scratch);
     const options = { env, timeout: 15000, maxBuffer: 8 << 20 };
-    let daemon, mcp, chrome, web;
+    let daemon, mcp, chrome, web, splitScratch, runtime;
     try {
-        if (Buffer.byteLength(join(home, 'daemon.sock')) > 107) {
-            throw Error('archive socket path is too long; choose a shorter managed scratch path');
-        }
+        runtime = mkdtempSync(join(process.env.XDG_RUNTIME_DIR || '/tmp', 'pl-w-'));
+        env.XDG_RUNTIME_DIR = runtime;
         // Only take a copy while the native writer lock is free. Reflinks give
         // the benchmark a private store and distinct page-cache identities.
         mkdirSync(home, { mode: 0o700 });
         const flags = execFileSync('lsattr', ['-d', '--', corpus.archive], options).toString().split(' ')[0];
         if (flags.includes('C')) execFileSync('chattr', ['+C', '--', home], options);
+        const sourceIndex = join(corpus.archive, 'index');
+        const indexParent = scratchParent(realpathSync(sourceIndex));
+        if (indexParent !== scratchParent(corpus.archive)) {
+            splitScratch = mkdtempSync(join(indexParent, 'pl-i-'));
+            symlinkSync(splitScratch, join(home, 'index'));
+        } else {
+            mkdirSync(join(home, 'index'), { mode: 0o700 });
+        }
+        const privateIndex = splitScratch || join(home, 'index');
+        const indexFlags = execFileSync('lsattr', ['-d', '--', realpathSync(sourceIndex)], options).toString().split(' ')[0];
+        if (indexFlags.includes('C')) execFileSync('chattr', ['+C', '--', privateIndex], options);
         try {
+            // The source lock covers both copies, including a separately mounted or linked index.
             execFileSync('flock', ['--shared', '--nonblock', join(corpus.archive, 'lock'),
-                'cp', '-a', '--reflink=always', '--', corpus.archive + '/.', home],
+                'sh', '-ec', 'source_index=$1; target_index=$2; home=$3; shift 3; cp -a --reflink=always -- "$@" "$home"; cp -a --reflink=always -- "$source_index/." "$target_index"',
+                'copy-archive', sourceIndex, privateIndex, home,
+                ...readdirSync(corpus.archive).filter(name => name !== 'index').map(name => join(corpus.archive, name))],
                 { ...options, stdio: 'pipe', timeout: 45000 });
         } catch (error) {
             throw Error('could not reflink the sealed archive: ' + error.stderr?.toString().split('\n')[0]);
         }
-        rmSync(join(home, 'daemon.sock'), { force: true });
-        for (const file of readdirSync(home, { recursive: true })) {
-            if (file.endsWith('.db-shm')) rmSync(join(home, file));
+        for (const directory of [join(home, 'archive'), privateIndex]) {
+            for (const file of readdirSync(directory, { recursive: true })) {
+                if (file.endsWith('.db-shm')) rmSync(join(directory, file));
+            }
         }
-        const index = join(home, 'index.db');
-        const indexWal = join(home, 'index.db-wal');
+        const index = join(home, 'index', 'index.db');
+        const indexWal = join(home, 'index', 'index.db-wal');
         const beforeStart = { index: cache(index), wal: existsSync(indexWal) && cache(indexWal) };
-        const segments = join(home, 'segments');
+        const segments = join(home, 'archive', 'segments');
         const segmentBytes = readdirSync(segments, { withFileTypes: true })
             .filter(entry => entry.isFile()).reduce((total, entry) => total + statSync(join(segments, entry.name)).size, 0);
         const shared = ['--archive', home];
@@ -327,7 +344,9 @@ async function runArm(corpus, build, surface) {
             if (daemon.exitCode !== null || daemon.signalCode) {
                 throw Error(`isolated daemon exited before opening its socket (${daemon.signalCode ?? daemon.exitCode})`);
             }
-            return existsSync(join(home, 'daemon.sock'));
+            const sockets = join(runtime, 'polylogue');
+            return existsSync(sockets) && readdirSync(sockets)
+                .some(name => existsSync(join(sockets, name, 'daemon.sock')));
         }, 'isolated daemon did not open its socket within 120 s', 120000);
         const startupMs = elapsed(started);
         const processPath = '/proc/' + daemon.pid;
@@ -446,6 +465,8 @@ async function runArm(corpus, build, surface) {
         await stop(chrome);
         await stop(daemon);
         rmSync(scratch, { recursive: true, force: true });
+        if (splitScratch) rmSync(splitScratch, { recursive: true, force: true });
+        if (runtime) rmSync(runtime, { recursive: true, force: true });
     }
 }
 
@@ -465,7 +486,7 @@ try {
     if (builds.length !== 2 || builds[0].name === builds[1].name) throw Error('two distinctly named builds are required');
     if (manifest.corpora?.length !== 2) throw Error('two differently sized sealed corpora are required');
     const footprints = manifest.corpora.map(corpus => {
-        const index = join(realpathSync(corpus.archive), 'index.db');
+        const index = join(realpathSync(corpus.archive), 'index', 'index.db');
         return statSync(index).size + (existsSync(index + '-wal') ? statSync(index + '-wal').size : 0);
     });
     if (footprints[0] === footprints[1] || manifest.corpora[0].name === manifest.corpora[1].name) {
@@ -474,7 +495,6 @@ try {
     report.builds = builds;
     for (const corpus of manifest.corpora) {
         corpus.archive = realpathSync(corpus.archive);
-        if (existsSync(join(corpus.archive, 'daemon.sock'))) throw Error('archive must be an offline sealed copy');
         if (!corpus.scenarios?.length || new Set(corpus.scenarios.map(s => s.name)).size !== corpus.scenarios.length) {
             throw Error('a corpus needs uniquely named scenarios');
         }

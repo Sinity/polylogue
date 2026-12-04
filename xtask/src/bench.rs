@@ -134,7 +134,7 @@ impl Workload {
             Workload::Start(a) => start::run(a, binary, wrapper.unwrap_or_else(measuring), out),
             Workload::Reindex(a) => cold::run(
                 &a.cold,
-                &[],
+                &a.at,
                 Some(a),
                 binary,
                 wrapper.unwrap_or_else(measuring),

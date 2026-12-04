@@ -403,9 +403,6 @@ impl Unit {
                 .arg(format!("MemoryMax={max}"))
                 .args(["-p", "MemorySwapMax=0"]);
         }
-        if let Some(cpus) = &limits.cpus {
-            command.arg("-p").arg(format!("AllowedCPUs={cpus}"));
-        }
         for property in enclosing().into_iter().chain(limits.priority.properties()) {
             command.arg("-p").arg(property);
         }
@@ -415,7 +412,13 @@ impl Unit {
                 .ok_or_else(|| format!("{key} is not UTF-8, which systemd requires"))?;
             command.arg(format!("--setenv={key}={value}"));
         }
-        command.arg("--").args(program);
+        command.arg("--");
+        if let Some(cpus) = &limits.cpus {
+            // The user manager may not have the cgroup cpuset controller.
+            // Inherit the requested affinity across the wrapper and daemon.
+            command.args(["taskset", "--cpu-list", cpus]);
+        }
+        command.args(program);
         let out = command.output().map_err(|e| format!("systemd-run: {e}"))?;
         if !out.status.success() {
             let _ = systemctl(&["reset-failed", name]);

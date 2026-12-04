@@ -51,6 +51,9 @@ pub struct ColdArgs {
     /// Where run directories and results files go (default: SAMPLE/runs).
     #[arg(long)]
     pub out: Option<PathBuf>,
+    /// Place each run's private derived index below this existing directory.
+    #[arg(long)]
+    pub index_root: Option<PathBuf>,
     /// The daemon unit's memory limit, systemd syntax (`8G`); no swap.
     #[arg(long)]
     pub memory_max: Option<String>,
@@ -94,6 +97,9 @@ pub struct ReindexArgs {
     /// or a prefix ending in `*`. Repeat to replace the defaults.
     #[arg(long = "index", default_values = ["index", "index.db*", "search-*"])]
     pub index: Vec<String>,
+    /// Kill and reopen this replay at a condition accepted by bench restart.
+    #[arg(long = "at")]
+    pub at: Vec<StopAt>,
     #[command(flatten)]
     pub cold: ColdArgs,
 }
@@ -530,25 +536,56 @@ fn reflink(source: &Path, destination: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Copies an archive. Its files are kept without copy-on-write, so a
-/// reflink is refused and the copy is a full one (a new file, so its pages
-/// start uncached all the same).
+/// Copy the index directory itself even when a split deployment links to it.
+/// Each reader gets its own writable index and WAL.
 pub fn copy_archive(source: &Path, destination: &Path) -> Result<(), String> {
-    let output = Command::new("cp")
-        .args(["-a", "--reflink=auto"])
-        .arg(source)
-        .arg(destination)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(format!(
-            "copy of {} into {} failed: {}",
-            source.display(),
-            destination.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+    fn copy(source: &Path, destination: &Path) -> Result<(), String> {
+        let result = Command::new("cp")
+            .args(["-a", "--reflink=auto", "--"])
+            .arg(source)
+            .arg(destination)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !result.status.success() {
+            return Err(format!(
+                "copying {}: {}",
+                source.display(),
+                String::from_utf8_lossy(&result.stderr)
+            ));
+        }
+        Ok(())
+    }
+    fs::create_dir(destination).map_err(|e| format!("{}: {e}", destination.display()))?;
+    copy(&source.join("."), destination)?;
+    let index = destination.join("index");
+    if index.is_symlink() {
+        fs::remove_file(&index).map_err(|e| e.to_string())?;
+        copy(
+            &source
+                .join("index")
+                .canonicalize()
+                .map_err(|e| e.to_string())?,
+            &index,
+        )?;
     }
     Ok(())
+}
+
+pub(super) fn place_index(
+    archive: &Path,
+    root: &Path,
+    run: &str,
+) -> Result<tempfile::TempDir, String> {
+    let root = root
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", root.display()))?;
+    let index = tempfile::Builder::new()
+        .prefix(run)
+        .tempdir_in(root)
+        .map_err(|e| e.to_string())?;
+    fs::create_dir_all(archive).map_err(|e| e.to_string())?;
+    std::os::unix::fs::symlink(index.path(), archive.join("index")).map_err(|e| e.to_string())?;
+    Ok(index)
 }
 
 impl Run {
@@ -714,7 +751,11 @@ pub fn entry_sizes(dir: &Path) -> BTreeMap<String, u64> {
         .filter_map(Result::ok)
         .map(|entry| {
             let size = match entry.file_type() {
-                Ok(kind) if kind.is_dir() => dir_size(&entry.path()),
+                Ok(kind)
+                    if kind.is_dir() || (entry.file_name() == "index" && entry.path().is_dir()) =>
+                {
+                    dir_size(&entry.path())
+                }
                 _ => entry.metadata().map_or(0, |m| m.len()),
             };
             (entry.file_name().to_string_lossy().into_owned(), size)
@@ -842,14 +883,7 @@ fn read_load(
         let (class, reply) = match (turn % 3, &session) {
             (1, Some((id, _))) => (
                 "read",
-                client.request(&[
-                    format!("session:{id}").as_str(),
-                    "read",
-                    "--budget",
-                    "4000",
-                    "--deadline",
-                    "5000",
-                ]),
+                client.request(&[format!("session:{id}").as_str(), "read", "--budget", "4000"]),
             ),
             (2, Some((_, Some(word)))) => (
                 "search",
@@ -857,13 +891,10 @@ fn read_load(
                     format!("messages where \"{word}\"").as_str(),
                     "--page-size",
                     "5",
-                    "--deadline",
-                    "5000",
                 ]),
             ),
             _ => {
-                let reply =
-                    client.request(&["sessions", "--page-size", "20", "--deadline", "5000"]);
+                let reply = client.request(&["sessions", "--page-size", "20"]);
                 if let Some(row) = reply
                     .value
                     .as_ref()
@@ -1029,6 +1060,11 @@ pub fn run(
     } else {
         &[]
     };
+    let external_index = args
+        .index_root
+        .as_ref()
+        .map(|root| place_index(&run.archive, root, &run.id))
+        .transpose()?;
     let exports: Vec<String> = if from.is_some() {
         Vec::new()
     } else {
@@ -1042,6 +1078,14 @@ pub fn run(
     let mut unit = run.launch(daemon_args)?;
     let (first, first_status_seconds) = run.wait_ready(&unit, started, Duration::from_secs(600))?;
     let mut pid = pid_of(&first);
+    let affinity = pid
+        .and_then(|pid| fs::read_to_string(format!("/proc/{pid}/status")).ok())
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                line.strip_prefix("Cpus_allowed_list:")
+                    .map(|list| list.trim().to_owned())
+            })
+        });
     let stop = Arc::new(AtomicBool::new(false));
     let imports = Arc::new(Mutex::new(Vec::new()));
     let imports_done = Arc::new(Mutex::new(exports.is_empty().then_some(0.0)));
@@ -1247,7 +1291,8 @@ pub fn run(
     }
     figures.work(
         "archive_bytes_per_input_byte",
-        input_bytes.map(|bytes| dir_size(&run.archive) as f64 / bytes as f64),
+        input_bytes
+            .map(|bytes| entry_sizes(&run.archive).values().sum::<u64>() as f64 / bytes as f64),
     );
     figures.work(
         "sessions",
@@ -1323,6 +1368,7 @@ pub fn run(
         sample: sample.to_json(),
         conditions: run.conditions(json!({
             "poll_seconds": args.poll_seconds, "reads_per_minute": args.reads_per_minute,
+            "index_root": args.index_root,
             "stops": stops.iter().map(ToString::to_string).collect::<Vec<_>>(),
         })),
         outcome: outcome.into(),
@@ -1330,7 +1376,9 @@ pub fn run(
         figures,
         detail: json!({
             "run_directory": run.dir,
+            "effective_cpus": affinity,
             "index_removed": removed_index,
+            "external_index": external_index.as_ref().map(|index| index.path()),
             "input_bytes": input_bytes,
             "input_basis": if from.is_some() { "stored originals" } else { "sample files" },
             "imports": imports,
@@ -1356,6 +1404,11 @@ pub fn run(
         }),
     };
     let path = results.write(&run.out)?;
+    if args.keep_archive
+        && let Some(index) = external_index
+    {
+        let _ = index.keep();
+    }
     run.clean(args.keep_archive);
     Ok(path)
 }

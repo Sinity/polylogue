@@ -152,6 +152,8 @@ fn pair_and_profile_take_a_workload_with_its_own_options() {
             "xtask",
             "bench",
             "reindex",
+            "--at",
+            "messages:5",
             "--archive",
             "/a",
             "--sample",
@@ -162,7 +164,37 @@ fn pair_and_profile_take_a_workload_with_its_own_options() {
     else {
         panic!("a reindex");
     };
+    assert_eq!(
+        reindex
+            .at
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["messages:5"]
+    );
     assert_eq!(reindex.index, ["index", "index.db*", "search-*"]);
+}
+
+#[test]
+fn a_split_index_is_measured_and_copied_without_sharing_its_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("source");
+    let index = cold::place_index(&archive, dir.path(), "reindex").unwrap();
+    std::fs::write(archive.join("index/index.db"), b"original index").unwrap();
+    std::fs::write(archive.join("lock"), b"").unwrap();
+    assert_eq!(cold::entry_sizes(&archive)["index"], 14);
+    let reader = dir.path().join("reader");
+    cold::copy_archive(&archive, &reader).unwrap();
+    std::fs::write(reader.join("index/index.db"), b"reader index").unwrap();
+    assert_eq!(
+        std::fs::read(index.path().join("index.db")).unwrap(),
+        b"original index"
+    );
+    drop(index);
+    assert_eq!(
+        std::fs::read(reader.join("index/index.db")).unwrap(),
+        b"reader index"
+    );
 }
 
 #[test]
