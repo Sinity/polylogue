@@ -194,6 +194,45 @@ fn fresh_contributions_match_the_full_recompute() {
 }
 
 #[test]
+fn background_outcome_positions_continue_after_replacing_the_latest_call() {
+    let mut c = connection();
+    for (part, calls) in [
+        vec![None, Some("a"), Some("b")],
+        vec![Some("b"), None, Some("a")],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut b = batch("updates", Route::Live, 100 * part as u64, vec![], &["s"]);
+        for id in calls {
+            b.parse[0]
+                .output
+                .background
+                .push(polylogue_model::batch::BackgroundUpdate {
+                    result_at: None,
+                    result_at_evidence: Default::default(),
+                    reported_duration_ms: None,
+                    session: sid("s"),
+                    task_id: "job".into(),
+                    call_id: id.map(str::to_owned),
+                    outcome: polylogue_model::ToolOutcome::Ok,
+                    output_file: None,
+                });
+        }
+        apply(&mut c, b);
+    }
+    let mut rows = c
+        .prepare("SELECT call_id,position FROM background_outcome ORDER BY position")
+        .unwrap();
+    let got = rows
+        .query_map([], |row| <(String, i64)>::try_from(row))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(got, [("b".to_owned(), 5), ("a".to_owned(), 8)]);
+}
+
+#[test]
 fn background_outcomes_change_counts_only_for_the_named_call() {
     use polylogue_model::{ErrorReason, ToolAction, ToolOutcome};
     let mut c = connection();

@@ -596,29 +596,7 @@ pub(crate) fn write(
     for lookup in &step.output.repo_lookups {
         crate::repo_lookup::upsert_lookup(tx, lookup, chain.input_pk, chain.chain)?;
     }
-    for (n, update) in step.output.background.iter().enumerate() {
-        let Some(call_id) = update.call_id.as_deref() else {
-            continue;
-        };
-        let session = update.session.to_string();
-        let next: i64 = tx.scalar(
-            "SELECT coalesce(max(position)+1,0) FROM background_outcome WHERE input_pk=?1 AND chain=?2",
-            key,
-        )?;
-        tx.prepare_cached(
-            "INSERT INTO background_outcome(input_pk,chain,session_id,call_id,position,body) VALUES (?1,?2,?3,?4,?5,?6)
-             ON CONFLICT(input_pk,chain,session_id,call_id) DO UPDATE SET position=excluded.position,body=excluded.body",
-        )?
-        .execute(params![
-            chain.input_pk,
-            chain.chain,
-            session,
-            call_id,
-            next + n as i64,
-            serde_json::to_string(update)?
-        ])?;
-        touched.calls.insert((session, call_id.to_owned()));
-    }
+    write_background_outcomes(tx, chain, step, touched)?;
     step.prepared
         .fragments
         .apply(tx, chain.input_pk, chain.chain, step.parsed_upto, |_| {
@@ -638,6 +616,49 @@ pub(crate) fn write(
         {
             touched.messages.entry(row?).or_default();
         }
+    }
+    Ok(())
+}
+
+fn write_background_outcomes(
+    tx: &Connection,
+    chain: &Chain<'_>,
+    step: &ParsePart,
+    touched: &mut ChangedNames,
+) -> Result<()> {
+    let mut named = step
+        .output
+        .background
+        .iter()
+        .enumerate()
+        .filter_map(|(n, update)| update.call_id.as_deref().map(|id| (n, update, id)))
+        .peekable();
+    if named.peek().is_none() {
+        return Ok(());
+    }
+    let mut last: i64 = tx.scalar(
+        "SELECT coalesce(max(position),-1) FROM background_outcome WHERE input_pk=?1 AND chain=?2",
+        params![chain.input_pk, chain.chain],
+    )?;
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO background_outcome(input_pk,chain,session_id,call_id,position,body) VALUES (?1,?2,?3,?4,?5,?6)
+         ON CONFLICT(input_pk,chain,session_id,call_id) DO UPDATE SET position=excluded.position,body=excluded.body",
+    )?;
+    for (n, update, call_id) in named {
+        // Replacing a previous outcome also puts this row last in its chain.
+        last = last
+            .checked_add(1 + n as i64)
+            .ok_or_else(|| StoreError::internal("background outcome position overflow"))?;
+        let session = update.session.to_string();
+        insert.execute(params![
+            chain.input_pk,
+            chain.chain,
+            session,
+            call_id,
+            last,
+            serde_json::to_string(update)?
+        ])?;
+        touched.calls.insert((session, call_id.to_owned()));
     }
     Ok(())
 }
