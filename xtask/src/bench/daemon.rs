@@ -147,27 +147,17 @@ impl Client {
         reply.value.and_then(|v| v.get("value").cloned())
     }
 
-    /// Session counts per origin, from one grouped count query.
-    pub fn sessions_by_origin(&self) -> Option<BTreeMap<String, u64>> {
-        let reply = self.request(&["sessions | group by origin | count", "--deadline", "2000"]);
+    /// The number of visible sessions and their latest activity at one query snapshot.
+    pub fn origin_activity(&self) -> Option<OriginActivity> {
+        let reply = self.request(&[
+            "sessions | group by origin | agg count(), max(last_active)",
+            "--deadline",
+            "2000",
+        ]);
         if !reply.answered() {
             return None;
         }
-        counts_by_origin(reply.value.as_ref()?)
-    }
-
-    /// The `last_active` of an origin's most recently active session.
-    pub fn newest_session(&self, origin: &str) -> Option<String> {
-        let query = format!("sessions where origin:{origin} | sort by last_active desc");
-        let reply = self.request(&[query.as_str(), "--page-size", "1", "--deadline", "2000"]);
-        if !reply.answered() {
-            return None;
-        }
-        rows(reply.value.as_ref()?)?
-            .first()?
-            .get("last_active")?
-            .as_str()
-            .map(str::to_owned)
+        OriginActivity::from_reply(reply.value.as_ref()?)
     }
 }
 
@@ -176,21 +166,29 @@ pub fn rows(reply: &Value) -> Option<&Vec<Value>> {
     reply["value"]["reply"]["rows"].as_array()
 }
 
-/// `origin -> count` from a `group by origin | count` reply. A row names
-/// its origin in `origin` and its count in `count`, or failing that in its
-/// only numeric field.
-pub fn counts_by_origin(reply: &Value) -> Option<BTreeMap<String, u64>> {
-    let mut counts = BTreeMap::new();
-    for row in rows(reply)? {
-        let row = row.as_object()?;
-        let origin = row.get("origin")?.as_str()?.to_owned();
-        let count = row
-            .get("count")
-            .and_then(Value::as_u64)
-            .or_else(|| row.values().find_map(Value::as_u64))?;
-        counts.insert(origin, count);
+#[derive(Default)]
+pub struct OriginActivity {
+    pub counts: BTreeMap<String, u64>,
+    pub newest: BTreeMap<String, String>,
+}
+
+impl OriginActivity {
+    pub fn from_reply(reply: &Value) -> Option<Self> {
+        let mut activity = Self::default();
+        for row in rows(reply)? {
+            let origin = row.get("origin")?.as_str()?;
+            activity
+                .counts
+                .insert(origin.to_owned(), row.get("count")?.as_u64()?);
+            let latest = row.get("max_last_active")?;
+            if !latest.is_null() {
+                activity
+                    .newest
+                    .insert(origin.to_owned(), latest.as_str()?.to_owned());
+            }
+        }
+        Some(activity)
     }
-    Some(counts)
 }
 
 /// The run's limits, passed to systemd as `MemoryMax` (with no swap) and

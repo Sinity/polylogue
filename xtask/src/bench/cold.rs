@@ -1136,19 +1136,14 @@ pub fn run(
         thread::sleep(Duration::from_secs(args.poll_seconds));
         let seconds = started.elapsed().as_secs_f64();
         let status = run.client.status();
-        let origins = run.client.sessions_by_origin().unwrap_or_default();
-        let newest: BTreeMap<String, String> = origins
-            .iter()
-            .filter(|(_, count)| **count > 0)
-            .filter_map(|(origin, _)| Some((origin.clone(), run.client.newest_session(origin)?)))
-            .collect();
-        probes += 2 + origins.len() as u64;
+        let activity = run.client.origin_activity().unwrap_or_default();
+        probes += 2;
         let observation = Observation {
             archive_files: entry_sizes(&run.archive),
             seconds,
             status,
-            origins,
-            newest,
+            origins: activity.counts,
+            newest: activity.newest,
         };
         writeln!(progress, "{}", observation.to_json()).map_err(|e| e.to_string())?;
         let status = observation.status.clone().unwrap_or(Value::Null);
