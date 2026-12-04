@@ -451,6 +451,57 @@ fn an_import_already_queued_does_not_consume_the_requested_source_walk() {
 }
 
 #[test]
+fn an_empty_index_serves_a_live_write_and_the_first_turn_before_resuming_the_walk() {
+    let home = ClaudeHome::new();
+    for i in 0..8 {
+        std::fs::write(
+            home.file(&format!("stored-{i}.jsonl")),
+            claude_user(&format!("u-{i}"), &format!("stored-{i}"), "stored text"),
+        )
+        .unwrap();
+    }
+    {
+        let (mut engine, _lock) = crate::import::tests::engine(&home, 1 << 20);
+        assert!(engine.run_pass().unwrap().errors.is_empty());
+        assert_eq!(home.count("SELECT count(*) AS n FROM message"), 8);
+    }
+    polylogue_testkit::delete_index(&home.root);
+    let live = home.file("live.jsonl");
+    std::fs::write(&live, claude_user("live-u", "live", "live text")).unwrap();
+    let first_count = {
+        let (mut engine, _lock) = crate::import::tests::engine(&home, 1 << 20);
+        engine.config.workers = 1;
+        // A discovered live file is ready now. Pause catch-up after a page
+        // for the full source walk already due on the next pass.
+        engine.watched_loaded = true;
+        engine.last_source_walk = Some(Instant::now() - SOURCE_RECONCILE_EVERY);
+        let turn = engine
+            .read_pass(
+                false,
+                false,
+                &BTreeSet::from([live]),
+                &mut PassProgress::new(),
+            )
+            .unwrap();
+        assert!(turn.pass.errors.is_empty());
+        assert!(turn.pass.more_work);
+        assert_eq!(home.texts("live"), ["live text"]);
+        let count = home.count("SELECT count(*) AS n FROM message");
+        assert!(
+            (2..=3).contains(&count),
+            "first turn exposed {count} messages"
+        );
+        count
+    };
+
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 1 << 20);
+    assert_eq!(home.count("SELECT count(*) AS n FROM message"), first_count);
+    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert_eq!(home.count("SELECT count(*) AS n FROM message"), 9);
+    assert_eq!(home.texts("live"), ["live text"]);
+}
+
+#[test]
 fn catch_up_pause_does_not_requeue_unchanged_watched_files() {
     let home = ClaudeHome::new();
     let mut all_paths = BTreeSet::new();

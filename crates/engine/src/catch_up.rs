@@ -1,5 +1,6 @@
 //! The catch-up sweep: stored chains whose parse state is pending, parsed
-//! newest first by each input's activity time (`catch_up_order`), an
+//! newest first by each input's activity time (`catch_up_order`), with a
+//! short turn across recent formats when an index starts empty. An
 //! input's older chains right after its current one. One sweep walks the
 //! order once, bounded by the inputs commit the index had taken in when it
 //! began. A sweep runs with each walk of every source (at the start, after
@@ -30,6 +31,8 @@ const RETRY_AFTER: Duration = Duration::from_secs(60);
 /// unless parser versions change or a full restart is requested.
 #[derive(Debug, Default)]
 pub(crate) struct CatchUp {
+    /// The index was empty when the engine opened, before it took live files.
+    first_turn_due: bool,
     /// The sweep in progress: its bound, the parser versions it plans for,
     /// and its progress cursor.
     running: Option<Sweep>,
@@ -62,16 +65,25 @@ struct Sweep {
 enum SweepKind {
     /// Walk every input in `catch_up_order`, newest first.
     Full { after: Option<OrderKey> },
+    /// On an empty index, let recent formats publish their first inputs.
+    First { remaining: VecDeque<String> },
     /// Check only inputs whose revisions or observations committed after the
     /// last clean sweep's bound.
     Since { remaining: VecDeque<String> },
 }
 
 impl CatchUp {
+    pub(crate) fn new(index_empty: bool) -> Self {
+        Self {
+            first_turn_due: index_empty,
+            ..Self::default()
+        }
+    }
+
     /// Forget the sweep: the next one starts at the newest input and walks the
     /// whole archive.
     pub(crate) fn restart(&mut self) {
-        *self = Self::default();
+        *self = Self::new(self.first_turn_due);
     }
 
     /// A sweep is under way and has not reached the end of its scope.
@@ -151,9 +163,13 @@ impl Engine {
                         remaining: remaining.into(),
                     }
                 }
+                None if self.catch_up.first_turn_due || parsing_position == 0 => SweepKind::First {
+                    remaining: reader.first_inputs_by_format(&versions)?.into(),
+                },
                 None => SweepKind::Full { after: None },
             };
             drop(reader);
+            self.catch_up.first_turn_due = false;
             self.catch_up.running = Some(Sweep {
                 through,
                 versions: versions.clone(),
@@ -172,7 +188,7 @@ impl Engine {
             if self.archive.stop().is_cancelled() || self.poll_request() {
                 return Ok(false);
             }
-            let (page_chains, done_after_page, next_full_after) = {
+            let (page_chains, done_after_page, next_full_after, taken) = {
                 let sweep = self.catch_up.running.as_mut().expect("a sweep runs");
                 let reader = self.reads.reader()?;
                 match &mut sweep.kind {
@@ -184,31 +200,30 @@ impl Engine {
                             page_inputs,
                         )?;
                         let done = page.next.is_none();
-                        (page.chains, done, page.next)
+                        (page.chains, done, page.next, 0)
                     }
-                    SweepKind::Since { remaining } => {
+                    SweepKind::Since { remaining } | SweepKind::First { remaining } => {
                         let take = remaining.len().min(page_inputs);
-                        let batch: Vec<String> = remaining.drain(..take).collect();
-                        let refs: Vec<&str> = batch.iter().map(String::as_str).collect();
+                        let refs: Vec<&str> =
+                            remaining.iter().take(take).map(String::as_str).collect();
                         let chains =
                             reader.pending_chains_for(&refs, &sweep.versions, sweep.through)?;
-                        let done = remaining.is_empty();
-                        (chains, done, None)
+                        let done = remaining.len() == take;
+                        (chains, done, None, take)
                     }
                 }
             };
-            let sweep_versions = self
-                .catch_up
-                .running
-                .as_ref()
-                .expect("a sweep runs")
-                .versions
-                .clone();
+            let sweep = self.catch_up.running.as_ref().expect("a sweep runs");
             let errors_before = pass.errors.len();
-            let reached = page_chains
-                .last()
-                .and_then(|chain| chain.observed_at)
-                .and_then(polylogue_model::Timestamp::from_unix_ms);
+            let reached = if matches!(sweep.kind, SweepKind::First { .. }) {
+                // The first turn leaves gaps between the inputs it visits.
+                None
+            } else {
+                page_chains
+                    .last()
+                    .and_then(|chain| chain.observed_at)
+                    .and_then(polylogue_model::Timestamp::from_unix_ms)
+            };
             stage.add(page_chains.len() as u64);
             // The page names the chains the sweep's bound admits; each is
             // planned from its state now. A chain the live path read further
@@ -218,7 +233,7 @@ impl Engine {
             let chains = self
                 .reads
                 .reader()?
-                .refresh_pending_chains(&page_chains, &sweep_versions)?;
+                .refresh_pending_chains(&page_chains, &sweep.versions)?;
             self.reparse_chains(chains, pass)?;
             if let Some(reached) = reached {
                 stage.reached(reached);
@@ -230,10 +245,16 @@ impl Engine {
             if self.yielding() || self.archive.stop().is_cancelled() {
                 return Ok(false);
             }
-            if !done_after_page {
+            let sweep = self.catch_up.running.as_mut().expect("a sweep runs");
+            if let SweepKind::Since { remaining } | SweepKind::First { remaining } = &mut sweep.kind
+            {
+                remaining.drain(..taken);
+            }
+            if done_after_page && matches!(sweep.kind, SweepKind::First { .. }) {
+                sweep.kind = SweepKind::Full { after: None };
+            } else if !done_after_page {
                 if let Some(next) = next_full_after
-                    && let SweepKind::Full { after } =
-                        &mut self.catch_up.running.as_mut().expect("a sweep runs").kind
+                    && let SweepKind::Full { after } = &mut sweep.kind
                 {
                     *after = Some(next);
                 }
