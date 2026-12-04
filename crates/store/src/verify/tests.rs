@@ -477,3 +477,113 @@ fn an_archive_file_whose_schema_differs_from_its_format_is_reported() {
         found.problems[0].detail
     );
 }
+
+/// Two connections to one full-text file: one keeps checking it, the other
+/// rewrites entries until segments merge, as a re-parse does.
+struct FullText {
+    reader: rusqlite::Connection,
+    writer: rusqlite::Connection,
+    next: i64,
+    _dir: tempfile::TempDir,
+}
+
+impl FullText {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("text.db");
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = wal;
+                 CREATE VIRTUAL TABLE text_fts USING fts5(body, content='', contentless_delete=1);
+                 INSERT INTO text_fts(text_fts, rank) VALUES ('automerge', 16);",
+            )
+            .unwrap();
+        let reader = rusqlite::Connection::open(&path).unwrap();
+        let mut this = Self {
+            reader,
+            writer,
+            next: 1,
+            _dir: dir,
+        };
+        for _ in 0..5 {
+            this.rewrite(&[]);
+        }
+        this
+    }
+
+    fn rewrite(&mut self, removed: &[i64]) {
+        let tx = self.writer.unchecked_transaction().unwrap();
+        for id in removed {
+            tx.execute("DELETE FROM text_fts WHERE rowid = ?1", [id])
+                .unwrap();
+        }
+        for _ in 0..20 {
+            let i = self.next;
+            let body: String = (0..60)
+                .map(|k| format!("w{} ", (i * 7 + k * 13) % 997))
+                .collect();
+            tx.execute(
+                "INSERT INTO text_fts(rowid, body) VALUES (?1, ?2)",
+                rusqlite::params![i, body],
+            )
+            .unwrap();
+            self.next += 1;
+        }
+        tx.commit().unwrap();
+    }
+
+    fn problems(&self) -> usize {
+        let mut found = Verification::default();
+        quick_check(
+            &self.reader,
+            "main",
+            "text".to_owned(),
+            "text.db".to_owned(),
+            &mut found,
+        )
+        .unwrap();
+        found
+            .databases
+            .iter()
+            .filter(|c| c.result != ["ok"])
+            .count()
+    }
+}
+
+#[test]
+fn merges_by_another_connection_are_not_reported_as_corruption() {
+    let mut index = FullText::new();
+    assert_eq!(index.problems(), 0);
+    for round in 1..=60 {
+        let removed: Vec<i64> = (round * 10..round * 10 + 10)
+            .filter(|id| *id < index.next)
+            .collect();
+        index.rewrite(&removed);
+        assert_eq!(index.problems(), 0, "round {round}");
+    }
+    // The index is sound by FTS5's own check.
+    index
+        .writer
+        .execute(
+            "INSERT INTO text_fts(text_fts) VALUES ('integrity-check')",
+            [],
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_damaged_full_text_index_is_still_reported() {
+    let index = FullText::new();
+    assert_eq!(index.problems(), 0);
+    let removed = index
+        .writer
+        .execute(
+            "DELETE FROM text_fts_data WHERE id =
+                 (SELECT min(id) FROM text_fts_data WHERE id > 1000)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(removed, 1);
+    assert_eq!(index.problems(), 1);
+}

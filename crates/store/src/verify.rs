@@ -512,6 +512,29 @@ fn schema_check(
     Ok(())
 }
 
+/// Searches each FTS5 table of `attached` once, finding nothing. `quick_check`
+/// verifies FTS5 against the segment list the connection last loaded and does
+/// not reload it, so on a reused connection a merge committed elsewhere is
+/// reported as corruption of an intact index. A search reloads the list for
+/// the current snapshot. Real damage still fails the search or the check.
+fn refresh_full_text(conn: &rusqlite::Connection, attached: &str) -> Result<()> {
+    let tables: Vec<String> = conn
+        .prepare(&format!(
+            "SELECT name FROM \"{attached}\".sqlite_schema WHERE type = 'table' \
+             AND sql LIKE 'CREATE VIRTUAL TABLE%USING fts5(%'"
+        ))?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for table in tables {
+        // Three characters: one token for the word and the trigram tokenizers.
+        conn.prepare(&format!(
+            "SELECT rowid FROM \"{attached}\".\"{table}\" WHERE \"{table}\" MATCH '\"qzx\"' LIMIT 1"
+        ))?
+        .exists([])?;
+    }
+    Ok(())
+}
+
 /// The `quick_check` of `conn`'s database `attached`, reported under
 /// `schema` and `file`. Pages SQLite cannot read are that database's problem.
 fn quick_check(
@@ -530,7 +553,22 @@ fn quick_check(
         built = Statement::built(format!("PRAGMA \"{attached}\".quick_check"));
         &built
     };
-    let result: Vec<String> = match conn.all(statement, []) {
+    // One snapshot for the refresh and the check.
+    let alone = conn.is_autocommit();
+    conn.execute_batch("SAVEPOINT verify_pages")?;
+    let checked = refresh_full_text(conn, attached).and_then(|()| conn.all(statement, []));
+    let released = conn.execute_batch("RELEASE verify_pages");
+    if checked.is_ok() {
+        released?;
+    } else if released.is_err() {
+        // On unreadable pages `RELEASE` repeats the error the check returned,
+        // which is the one to report. Leave no savepoint on a pooled reader.
+        let _ = conn.execute_batch("ROLLBACK TO verify_pages; RELEASE verify_pages");
+        if alone && !conn.is_autocommit() {
+            conn.execute_batch("ROLLBACK")?;
+        }
+    }
+    let result: Vec<String> = match checked {
         Ok(rows) => rows.into_iter().map(|row| row.quick_check).collect(),
         Err(StoreError::Sqlite(error))
             if matches!(
