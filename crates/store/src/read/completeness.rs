@@ -73,6 +73,14 @@ struct CensusCacheState {
     measuring: Vec<Arc<CensusMeasurement>>,
 }
 
+/// Inputs a parse unit changed between two index positions.
+pub(crate) struct ParsedInputs {
+    pub scope: scope::ReadScopeToken,
+    pub before: i64,
+    pub through: i64,
+    pub inputs: Vec<String>,
+}
+
 #[derive(Default)]
 struct ParseChanges {
     scope: Option<scope::ReadScopeToken>,
@@ -191,22 +199,31 @@ impl CensusCache {
         cache
     }
 
-    /// The writer publishes this only after the named parse transaction commits.
-    /// Readers measure cold if the commit is visible before this notification.
-    pub(crate) fn parsing_committed<'a>(
+    /// A reader that sees the new SQLite position can use the same commit's
+    /// input set. A failed commit leaves the previous set intact.
+    pub(crate) fn commit_parsing(
         &self,
-        scope: scope::ReadScopeToken,
-        before: i64,
-        through: i64,
-        inputs: impl IntoIterator<Item = &'a str>,
-    ) {
+        parsed: &[ParsedInputs],
+        commit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if parsed.is_empty() {
+            return commit();
+        }
         let state = self.state.locked();
-        let Some((base, measured_inputs)) = state.parsing_base(&scope) else {
-            return;
-        };
-        self.parse_changes
-            .locked()
-            .append(base, measured_inputs, before, through, inputs);
+        let mut changes = self.parse_changes.locked();
+        commit()?;
+        for unit in parsed {
+            if let Some((base, measured_inputs)) = state.parsing_base(&unit.scope) {
+                changes.append(
+                    base,
+                    measured_inputs,
+                    unit.before,
+                    unit.through,
+                    unit.inputs.iter().map(String::as_str),
+                );
+            }
+        }
+        Ok(())
     }
 
     fn measure(&self, reader: &Reader<'_>, next: &CensusKey) -> Result<Measured> {

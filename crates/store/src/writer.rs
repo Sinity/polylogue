@@ -732,9 +732,6 @@ struct IndexWriterThread {
 /// a transaction of its own and at the batch's commit inside an open batch.
 #[derive(Default)]
 struct AfterCommit {
-    /// Parsing commits to take into the status counts, in order: the scope,
-    /// the parsing position before and after, and the inputs written.
-    parsed: Vec<(crate::ReadScopeToken, i64, i64, Vec<String>)>,
     /// Rows readers and followers see changed.
     content: bool,
     /// Rows the search threads and the summary thread work from changed.
@@ -749,7 +746,6 @@ struct AfterCommit {
 
 impl AfterCommit {
     fn merge(&mut self, other: Self) {
-        self.parsed.extend(other.parsed);
         self.content |= other.content;
         self.derived_from |= other.derived_from;
         self.followed = other.followed.or(self.followed);
@@ -769,6 +765,8 @@ type Owed = Box<dyn FnOnce(Option<&StoreError>) + Send>;
 struct OpenBatch {
     /// Only the first parse in the group that opened this transaction can undo it whole.
     first_parse: bool,
+    /// Inputs whose parse positions become visible at the outer commit.
+    parsed: Vec<crate::read::completeness::ParsedInputs>,
     /// Priority before this transaction, restored if its units roll back.
     foreground_before: HashSet<i64>,
     started: std::time::Instant,
@@ -816,6 +814,7 @@ impl IndexWriterThread {
             crate::unit::begin_on_main(&self.index)?;
             self.batch = Some(OpenBatch {
                 first_parse: true,
+                parsed: Vec::new(),
                 foreground_before: self.foreground_summaries.clone(),
                 started: std::time::Instant::now(),
                 written: std::time::Instant::now(),
@@ -838,7 +837,8 @@ impl IndexWriterThread {
             return;
         };
         let started = std::time::Instant::now();
-        let committed = crate::fault::check("write.batch_commit", "").and_then(|()| {
+        let committed = self.census.commit_parsing(&batch.parsed, || {
+            crate::fault::check("write.batch_commit", "")?;
             crate::timing::time(crate::timing::PassStage::Commit, || {
                 Ok(self.index.execute_batch("COMMIT")?)
             })
@@ -926,14 +926,6 @@ impl IndexWriterThread {
     }
 
     fn committed(&mut self, after: AfterCommit) {
-        for (scope, previous, counter, inputs) in after.parsed {
-            self.census.parsing_committed(
-                scope,
-                previous,
-                counter,
-                inputs.iter().map(String::as_str),
-            );
-        }
         if let Some(followed) = after.followed {
             self.published.publish(followed);
         }
@@ -1540,7 +1532,6 @@ impl IndexWriterThread {
             content: changed,
             units: u64::from(changed),
             wrote: record::Wrote::ArchiveFollowed,
-            ..AfterCommit::default()
         });
         Ok(())
     }
@@ -2008,22 +1999,14 @@ impl IndexWriterThread {
             &mut parses::ChangedNames,
         ) -> Result<()>,
     ) -> Result<u64> {
-        let scope = self.location.scope_token().ok();
         let first = self
             .batch
             .as_mut()
             .is_some_and(|open| std::mem::take(&mut open.first_parse));
-        let written = self.write_parse_rows(first, reparsed, settling, write);
+        let written = self.write_parse_rows(first, inputs, reparsed, settling, write);
         match written {
-            Ok((counter, previous, messages)) => {
+            Ok(messages) => {
                 self.after_commit(AfterCommit {
-                    parsed: scope
-                        .map(|scope| {
-                            let inputs = inputs.iter().map(|&input| input.to_owned()).collect();
-                            (scope, previous, counter, inputs)
-                        })
-                        .into_iter()
-                        .collect(),
                     content: true,
                     derived_from: true,
                     units: 1,
@@ -2050,11 +2033,11 @@ impl IndexWriterThread {
         }
     }
 
-    /// The unit of [`Self::commit_parse_rows`]: the commit number it wrote
-    /// under, the parsing position before it, and the messages composed.
+    /// Writes one unit and returns the number of messages composed.
     fn write_parse_rows(
         &mut self,
         first: bool,
+        inputs: &[&str],
         reparsed: Option<&str>,
         settling: &Settling,
         write: impl FnOnce(
@@ -2063,7 +2046,8 @@ impl IndexWriterThread {
             &crate::change_summary::ChangeSummary,
             &mut parses::ChangedNames,
         ) -> Result<()>,
-    ) -> Result<(i64, i64, u64)> {
+    ) -> Result<u64> {
+        let scope = self.location.scope_token().ok();
         let archive = &self.archive;
         let tx = if first {
             crate::unit::Unit::in_empty_batch(&self.index)
@@ -2094,7 +2078,19 @@ impl IndexWriterThread {
         if let Some(input) = reparsed {
             crate::fault::check("reparse.commit", input)?;
         }
-        tx.commit()?;
+        let parsed = scope.map(|scope| crate::read::completeness::ParsedInputs {
+            scope,
+            before: previous,
+            through: counter,
+            inputs: inputs.iter().map(|&input| input.to_owned()).collect(),
+        });
+        if let Some(batch) = &mut self.batch {
+            tx.commit()?;
+            batch.parsed.extend(parsed);
+        } else {
+            self.census
+                .commit_parsing(parsed.as_slice(), || tx.commit())?;
+        }
         self.foreground_summaries.extend(foreground);
         // Only a unit that took effect has its names remembered: a failed
         // one wrote nothing. Inside an open batch they are remembered
@@ -2102,7 +2098,7 @@ impl IndexWriterThread {
         // read at; a batch that is lost forgets every name.
         Arc::make_mut(&mut self.recent).committed(counter, wrote);
         meter.written(&self.index, stated, messages);
-        Ok((counter, previous, messages))
+        Ok(messages)
     }
 }
 
