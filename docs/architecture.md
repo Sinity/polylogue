@@ -599,20 +599,23 @@ leaves the group partly filled, and the next start continues it.
 
 ### Targets
 
-**The target is a rate.** Catch-up from empty runs at 40 MB/s of input or
-better, from the source files to a searchable index, on eight cores and
-within a few GB of memory, measured on a corpus whose index is several times
-larger than that memory. At that rate a corpus of 40 GB is caught up in under
-twenty minutes and one of 110 GB in about three quarters of an hour; the
-newest sessions are readable within the first minutes.
+Fresh ingestion targets at least 40 MB/s of logical source bytes from files
+to a searchable index. Measure it on eight cores using a few GB of memory
+and a corpus whose finished index is several times larger than that budget. Recent sessions are readable within the
+first minutes.
 
-The benchmark that measures it runs the daemon as it starts on a cold
-archive ([benchmarks](testing.md#benchmarks)). It reports the
-hardware-independent figures the path is judged by: CPU-seconds per input GB;
-bytes read and written per input byte; the time of each stage as a share of
-the whole; and peak memory, which must stay flat as the corpus grows. Where it
-shows a lower rate than the target, the stage that bounds the rate is named
-with its figures, and the path is made faster as one path.
+For a rebuild from stored originals, use a ten-minute full-convergence
+budget on the reference workstation. Report the frozen population and its
+required rate. For example, 150 GB in ten minutes requires 250 MB/s.
+Time the daemon from an empty index until the expected messages are visible
+and search and session summaries have drained. Recent sessions and incoming
+live work stay readable during the rebuild.
+
+The [benchmarks](testing.md#benchmarks) exercise both paths. Report CPU
+seconds per logical input GB, physical reads and writes per input byte on
+each device, time by stage, foreground read latency and peak memory. Memory
+must stay bounded as the corpus grows. Name the stage that limits the rate
+when the run misses its target.
 
 The index may be larger than its input. What the design excludes is a second
 copy of anything in it: each text once, each message body once for each

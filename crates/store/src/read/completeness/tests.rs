@@ -597,6 +597,67 @@ fn refreshing_changed_inputs_has_bounded_work_at_both_archive_sizes() {
 }
 
 #[test]
+fn parse_changes_cover_the_visible_commit_and_exclude_a_failed_one() {
+    let mut stored = WriterArchive::new();
+    for name in ["first", "second"] {
+        stored.write(name, prose(name, 1, 1, "a prompt"));
+    }
+    let pool = ReadPool::open(&stored.archive).unwrap();
+    let contracts = [expected("claude-code", "synthetic=1")];
+    let reader = pool.reader().unwrap();
+    files(&reader, &contracts);
+    let before = reader.parsing_position().unwrap().commit;
+    let next = before + 1;
+    let unit = ParsedInputs {
+        scope: reader.scope_token(),
+        before,
+        through: next,
+        inputs: vec!["input-first".into()],
+    };
+    let db = crate::archive::open_write(&stored.archive.index_db(), crate::archive::cache::SETUP)
+        .unwrap();
+    let change = std::slice::from_ref(&unit);
+    let cache = &pool.census;
+    let base = Arc::clone(&cache.state.locked().latest.as_ref().unwrap().key);
+    assert!(
+        cache
+            .commit_parsing(change, || Err(StoreError::Stopped))
+            .is_err()
+    );
+    assert!(
+        cache
+            .parse_changes
+            .locked()
+            .affected(&base, before, next)
+            .is_none()
+    );
+
+    let tx = db.unchecked_transaction().unwrap();
+    crate::meta_set(&tx, "parsing_position", next).unwrap();
+    cache
+        .commit_parsing(change, || {
+            tx.commit()?;
+            // The new position is already readable. A census racing this
+            // handoff must wait for the affected inputs before choosing a scan.
+            assert_eq!(pool.reader()?.parsing_position()?.commit, next);
+            assert!(matches!(
+                cache.parse_changes.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        cache
+            .parse_changes
+            .locked()
+            .affected(&base, before, next)
+            .unwrap(),
+        ["input-first"]
+    );
+}
+
+#[test]
 fn a_parse_during_the_first_census_refreshes_only_the_changed_input() {
     let measure = |inputs: usize| {
         let stored = WriterArchive::new();
