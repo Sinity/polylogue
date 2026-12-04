@@ -41,7 +41,7 @@ pub fn run(
     out: Option<&Path>,
 ) -> Result<PathBuf, String> {
     let out = std::path::absolute(out.unwrap_or(&args.out)).map_err(|e| e.to_string())?;
-    if !args.archive.join("index.db").exists() {
+    if !args.archive.join("index/index.db").exists() {
         return Err(format!("{} holds no archive", args.archive.display()));
     }
     let id = super::run_id("start");

@@ -85,19 +85,7 @@ impl Served {
         // that cannot be set the copy is a full one.
         let _ = Command::new("chattr").arg("+C").arg(&run).status();
         let archive = run.join("archive");
-        let copied = Command::new("cp")
-            .args(["-a", "--reflink=auto"])
-            .arg(&side.archive)
-            .arg(&archive)
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !copied.status.success() {
-            return Err(format!(
-                "copying {}: {}",
-                side.archive.display(),
-                String::from_utf8_lossy(&copied.stderr).trim()
-            ));
-        }
+        super::cold::copy_archive(&side.archive, &archive)?;
         let home = run.join("home");
         fs::create_dir_all(&home).map_err(|e| e.to_string())?;
         let mut environment = daemon::environment(&run, &home)?;
