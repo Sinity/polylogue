@@ -908,6 +908,29 @@ fn a_sweep_bound_excludes_later_bytes_and_observations() {
             expected(("b", Some(2)), 1, 30, true, original, false, None),
         ],
     );
+    let admitted = reader
+        .pending_chains(&versions, None, first, 10)
+        .unwrap()
+        .chains;
+    let refreshed = reader.refresh_pending_chains(&admitted, &versions).unwrap();
+    let individual = admitted
+        .iter()
+        .map(|chain| {
+            reader
+                .pending_chain(&chain.input, chain.chain, &versions)
+                .unwrap()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(refreshed, individual);
+    assert_eq!(
+        refreshed
+            .iter()
+            .map(|chain| (chain.chain, chain.stored))
+            .collect::<Vec<_>>(),
+        [(1, 20), (1, 30)]
+    );
+    assert_eq!(refreshed[1].source.format, "codex-rollout");
     let later = ("codex-rollout", Some("/home/op/later"));
     assert_eq!(
         sweep(&reader, &versions, second, 1),
