@@ -172,6 +172,9 @@ pub(crate) struct PreparedMessage {
     pub(crate) hash: [u8; 32],
     /// Each block's text hash, for a block that keeps its text in `text`.
     pub(crate) texts: Vec<Option<[u8; 32]>>,
+    /// Positions in the packed message, available to the planner before
+    /// the content is written.
+    pub(crate) blocks: Vec<BlockPiece>,
     pub(crate) content: crate::content::PieceLocation,
 }
 
@@ -214,12 +217,15 @@ impl PreparedMessage {
         stored: &[polylogue_model::StoredField],
         packer: &mut crate::content::Packer,
     ) -> Result<Self> {
-        let content = packer.add(&message_content(message, stored)?)?;
+        let bytes = message_content(message, stored)?;
+        let blocks = block_pieces(&message_parts(&bytes)?).collect();
+        let content = packer.add(&bytes)?;
         Ok(Self {
             id: message.id.clone(),
             time: time_bytes(message.at, message.time_accuracy())?,
             hash: block_selection.source_version.0,
             texts: text_hashes(&message.blocks),
+            blocks,
             block_selection,
             content,
         })
@@ -275,11 +281,19 @@ pub(crate) fn message_content(
 
 /// Where one block's piece lies in its message's content: its body, then
 /// its structured value when it has one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct BlockPiece {
     pub(crate) start: usize,
     pub(crate) length: usize,
     pub(crate) data_length: Option<usize>,
+}
+
+fn block_pieces(parts: &[std::ops::Range<usize>]) -> impl Iterator<Item = BlockPiece> + '_ {
+    parts[1..].chunks_exact(2).map(|pair| BlockPiece {
+        start: pair[0].start,
+        length: pair[0].len(),
+        data_length: (!pair[1].is_empty()).then_some(pair[1].len()),
+    })
 }
 
 /// A message's content read back ([`message_content`]): the message with its
@@ -291,7 +305,6 @@ pub(crate) fn read_message_content(
 ) -> Result<(Message, Vec<BlockPiece>)> {
     let parts = message_parts(content)?;
     let mut message: Message = read_json(&content[parts[0].clone()])?;
-    let mut pieces = Vec::with_capacity(parts.len() / 2);
     message.blocks = Vec::with_capacity(parts.len() / 2);
     for pair in parts[1..].chunks(2) {
         let (body, value) = (pair[0].clone(), pair[1].clone());
@@ -300,13 +313,8 @@ pub(crate) fn read_message_content(
             set_data(&mut block, read_json(&content[value.clone()])?);
         }
         message.blocks.push(block);
-        pieces.push(BlockPiece {
-            start: body.start,
-            length: body.len(),
-            data_length: (!value.is_empty()).then_some(value.len()),
-        });
     }
-    Ok((message, pieces))
+    Ok((message, block_pieces(&parts).collect()))
 }
 
 /// The message header and the number of blocks stored with it.

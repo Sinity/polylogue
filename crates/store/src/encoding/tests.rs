@@ -186,6 +186,11 @@ fn prepared_rows_preserve_values_for_every_block_kind() {
     let mut stored = message.clone();
     let content = message_content(&mut stored, &[]).unwrap();
     let (read, pieces) = read_message_content(&content, false).unwrap();
+    let mut packer = crate::content::Packer::default();
+    let prepared = PreparedMessage::new(&mut stored, &[], &mut packer).unwrap();
+    let groups = packer.finish().unwrap();
+    assert_eq!(groups.read(prepared.content).unwrap(), content);
+    assert_eq!(prepared.blocks, pieces);
     assert_eq!(pieces.len(), message.blocks.len());
     for ((block, piece), read) in message.blocks.iter().zip(&pieces).zip(&read.blocks) {
         let mut body = block.clone();
