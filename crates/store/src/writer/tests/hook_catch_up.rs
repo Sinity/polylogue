@@ -209,8 +209,15 @@ fn historical_hook_files_share_a_summary_after_their_last_change() {
     opening(&together, MESSAGES);
     pause.wait().unwrap();
     assert_eq!(summaries(&together, true), 1);
+    let replay = together.writer.summary_catch_up();
     background(&together, hooks("all-hooks", 0..HOOKS));
-    assert_eq!(summaries(&together, true), 1);
+    set_waiting_since(&together, -1);
+    assert_eq!(
+        summaries(&together, false),
+        1,
+        "an inexpensive historical refold stays eligible during a stored sweep"
+    );
+    drop(replay);
     assert_counts(&together, MESSAGES as i64, HOOKS as i64);
     assert_eq!(entries(&together), found);
     pause.release();
