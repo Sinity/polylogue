@@ -226,6 +226,8 @@ impl Task {
 struct Queue {
     live: VecDeque<Task>,
     bulk: VecDeque<Task>,
+    summaries: VecDeque<polylogue_store::writer::SummaryJob>,
+    summaries_running: usize,
     live_streak: usize,
     chains_running: usize,
     in_flight: u64,
@@ -285,6 +287,8 @@ impl Pool {
             queue: Mutex::new(Queue {
                 live: VecDeque::new(),
                 bulk: VecDeque::new(),
+                summaries: VecDeque::new(),
+                summaries_running: 0,
                 live_streak: 0,
                 in_flight: 0,
                 chains_running: 0,
@@ -297,6 +301,10 @@ impl Pool {
             chains_running_limit: workers.saturating_sub(1).max(1),
             stop: archive.stop().clone(),
             writer: writer.clone(),
+        });
+        let available = Arc::downgrade(&shared);
+        writer.lend_summary_workers(workers.saturating_sub(1), move |job| {
+            available.upgrade().is_some_and(|pool| pool.lend(job))
         });
         let stop_wake = {
             let shared = Arc::downgrade(&shared);
@@ -433,7 +441,11 @@ impl Pool {
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        self.shared.queue.locked().closed = true;
+        {
+            let mut queue = self.shared.queue.locked();
+            queue.closed = true;
+            queue.summaries.clear();
+        }
         for wake in &self.shared.wake {
             wake.notify_all();
         }
@@ -455,11 +467,28 @@ struct Group {
 }
 
 impl PoolShared {
+    fn lend(&self, job: polylogue_store::writer::SummaryJob) -> bool {
+        let mut q = self.queue.locked();
+        if q.closed
+            || self.stop.is_cancelled()
+            || !q.live.is_empty()
+            || !q.bulk.is_empty()
+            || q.idle.len() <= 1
+            || q.summaries_running + q.summaries.len() >= self.wake.len() - 1
+        {
+            return false;
+        }
+        let worker = q.idle.pop().expect("an idle worker to lend");
+        q.summaries.push_back(job);
+        self.wake[worker].notify_one();
+        true
+    }
+
     /// Wakes submitters waiting for room so they see a stop request. Taking
     /// the queue lock first means a submitter that checked the request
     /// before it was made is already waiting.
     fn wake_for_stop(&self) {
-        drop(self.queue.locked());
+        self.queue.locked().summaries.clear();
         self.room.notify_all();
     }
 }
@@ -503,6 +532,7 @@ fn work(
                 if !shared.stop.is_cancelled()
                     && let Some(task) = q.take(shared.chains_running_limit)
                 {
+                    q.idle.retain(|&worker| worker != me);
                     break Some(task);
                 }
                 if !group.waiting.is_empty() {
@@ -517,6 +547,17 @@ fn work(
                 }
                 if q.closed {
                     return;
+                }
+                if !shared.stop.is_cancelled()
+                    && let Some(fold) = q.summaries.pop_front()
+                {
+                    q.idle.retain(|&worker| worker != me);
+                    q.summaries_running += 1;
+                    drop(q);
+                    fold();
+                    q = shared.queue.locked();
+                    q.summaries_running -= 1;
+                    continue;
                 }
                 // A worker woken for a job another worker took first goes
                 // back as the least recently idle, so the one that ran the

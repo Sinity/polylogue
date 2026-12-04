@@ -1,0 +1,109 @@
+use super::*;
+use crate::fixture::writer::{WriterArchive, message, sid};
+use crate::summary::{Pass, Write, ask, parallel::FoldWorkers};
+use polylogue_model::{Block, Role};
+use std::cell::RefCell;
+use std::sync::mpsc::{channel, sync_channel};
+use std::time::Duration;
+
+#[test]
+fn independent_folds_leave_the_coordinator_free_for_a_reader() {
+    let mut fixture = WriterArchive::new();
+    let pause = fixture.writer.sender().pause_derive_for_test();
+    for (n, name) in ["foreground", "older", "newer"].into_iter().enumerate() {
+        fixture.write_underived(
+            name,
+            vec![message(
+                "prompt",
+                name,
+                Role::User,
+                n as i64 + 1,
+                vec![Block::Text {
+                    text: format!("request in {name}"),
+                }],
+            )],
+        );
+        if n == 0 {
+            pause.wait().unwrap();
+        }
+    }
+    let archive = fixture.archive.clone();
+    let (release, held) = channel::<SummaryJob>();
+    let (received, answer) = sync_channel(1);
+    let foreground = RefCell::new(Some(ask::SummaryRequest {
+        session: sid("foreground"),
+        reply: received,
+    }));
+    let submitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let offers = Arc::clone(&submitted);
+    let workers = FoldWorkers {
+        slots: 2,
+        submit: Arc::new(move |job| {
+            let submitted = offers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if submitted < 2 {
+                release.send(job).is_ok()
+            } else {
+                false
+            }
+        }),
+        path: archive.index_db(),
+        archive: archive.clone(),
+        cache_mib: 1,
+        stop: archive.stop().clone(),
+    };
+
+    std::thread::scope(|scope| {
+        let sender = fixture.writer.sender();
+        let pass = scope.spawn(move || {
+            let read = archive.open_index_read().unwrap();
+            Pass::active()
+                .unwrap()
+                .with_fold_workers(Some(workers))
+                .run(
+                    &read,
+                    &mut |wave| send_wave(&sender, wave),
+                    &|| false,
+                    &|| {
+                        if submitted.load(std::sync::atomic::Ordering::Relaxed) >= 2 {
+                            foreground.take().into_iter().collect()
+                        } else {
+                            vec![]
+                        }
+                    },
+                    true,
+                )
+                .unwrap();
+        });
+        let timeout = Duration::from_secs(5);
+        let older = held.recv_timeout(timeout).unwrap();
+        let newer = held.recv_timeout(timeout).unwrap();
+        // Neither borrowed fold is free to run. A reader for a different
+        // session can already see that session's committed transcript.
+        assert!(answer.recv_timeout(timeout).unwrap().unwrap());
+        let pool = fixture.reads().unwrap();
+        let read = pool.reader().unwrap();
+        assert!(
+            read.item_state(&sid("foreground"))
+                .unwrap()
+                .unwrap()
+                .entries
+                > 0
+        );
+        scope.spawn(older).join().unwrap();
+        scope.spawn(newer).join().unwrap();
+        pass.join().unwrap();
+    });
+    pause.release();
+    assert!(fixture.writer.flush().unwrap().errors.is_empty());
+    let pool = fixture.reads().unwrap();
+    let read = pool.reader().unwrap();
+    for name in ["older", "newer"] {
+        assert!(read.item_state(&sid(name)).unwrap().unwrap().entries > 0);
+    }
+}
+
+fn send_wave(sender: &WriterSender, write: Write) -> Result<Vec<bool>> {
+    sender
+        .0
+        .ask(|reply| IndexWriterMessage::DeriveWrite(Box::new(write), true, reply))
+}

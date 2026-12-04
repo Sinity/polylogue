@@ -43,6 +43,7 @@ mod capture;
 pub(crate) mod chain;
 mod compose;
 mod derive_thread;
+pub use derive_thread::SummaryJob;
 pub(crate) mod fragment;
 mod hook_fields;
 pub(crate) mod identity;
@@ -60,7 +61,7 @@ pub use plan::PartPlan;
 pub(crate) use recompute::queue_recompute;
 pub use recompute::{Again, RecomputeProgress};
 pub use record::{WriterRecord, record};
-pub(crate) use record::{content_decoded, folded, message_step};
+pub(crate) use record::{content_decoded, folded, message_step, records_summary};
 
 use crate::archive::writer::Position;
 use crate::archive::writer::captured::stored_parse_chain;
@@ -154,6 +155,7 @@ pub struct Writer {
 /// message that the receiver will never process.
 #[derive(Clone)]
 struct WriterQueue {
+    summary_workers: Arc<Mutex<Option<derive_thread::SummaryWorkers>>>,
     bulk: Arc<Mutex<Option<SyncSender<IndexWriterMessage>>>>,
     /// A second sender into the queue that only wakes the writer to follow
     /// the archive. Its lock is held only for one `try_send`, never while a
@@ -333,6 +335,7 @@ impl Writer {
         let (tx, rx) = sync_channel::<IndexWriterMessage>(QUEUE);
         let stop = archive.stop().clone();
         let queue = WriterQueue {
+            summary_workers: Arc::default(),
             wake: Arc::new(Mutex::new(Some(tx.clone()))),
             bulk: Arc::new(Mutex::new(Some(tx))),
             location: archive.clone(),

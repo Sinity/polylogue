@@ -8,10 +8,35 @@
 //! pass in progress, or at once when none runs.
 
 use super::*;
+use polylogue_model::LockExt as _;
 use std::sync::mpsc::{Sender, channel};
 
 /// The summary thread's name.
 pub(super) const THREAD: &str = "polylogue-derive";
+
+/// A pending fold borrowed by an idle archive worker.
+pub type SummaryJob = Box<dyn FnOnce() + Send>;
+
+#[derive(Clone)]
+pub(super) struct SummaryWorkers {
+    pub slots: usize,
+    pub submit: Arc<dyn Fn(SummaryJob) -> bool + Send + Sync>,
+}
+
+impl WriterSender {
+    /// Lends parse workers that would otherwise be idle to independent folds.
+    /// Submission returns false when a fold should run on the summary thread.
+    pub fn lend_summary_workers(
+        &self,
+        slots: usize,
+        submit: impl Fn(SummaryJob) -> bool + Send + Sync + 'static,
+    ) {
+        *self.0.summary_workers.locked() = (slots > 0).then(|| SummaryWorkers {
+            slots,
+            submit: Arc::new(submit),
+        });
+    }
+}
 
 /// Who waits for a derive pass.
 pub(super) enum DeriveWaiter {
@@ -323,8 +348,32 @@ impl Worker {
     ) -> Result<u64> {
         self.open()?;
         let conn = self.conn.as_ref().expect("opened above");
+        let workers = self
+            .queue
+            .summary_workers
+            .locked()
+            .clone()
+            .and_then(|workers| {
+                let remote_cache = self.cache_mib / 2;
+                let slots = workers.slots.min(remote_cache as usize);
+                (slots > 0).then(|| crate::summary::parallel::FoldWorkers {
+                    slots,
+                    submit: workers.submit,
+                    archive: self.queue.location.clone(),
+                    path: self.index_db.clone(),
+                    cache_mib: remote_cache / slots as i64,
+                    stop: self.stopping.clone(),
+                })
+            });
+        let local_cache = if workers.is_some() {
+            (self.cache_mib + 1) / 2
+        } else {
+            self.cache_mib
+        };
+        conn.pragma_update(None, "cache_size", -(local_cache * 1024))?;
         let pass = crate::summary::Pass::active()?
-            .keeping_end_states(conn, Arc::clone(&self.end_states))?;
+            .keeping_end_states(conn, Arc::clone(&self.end_states))?
+            .with_fold_workers(workers);
         let queue = &self.queue;
         let stopping = &self.stopping;
         let result = pass.run(
@@ -337,7 +386,10 @@ impl Worker {
                     .reach(DERIVE_COMPUTED, DispatchStage::Owned)?;
                 // Background folds can share the open batch. Any earlier
                 // wave that the folds read is answered after it commits.
-                queue.ask(|reply| IndexWriterMessage::DeriveWrite(Box::new(write), every, reply))
+                let waited_for = every || write.reader_waits;
+                queue.ask(|reply| {
+                    IndexWriterMessage::DeriveWrite(Box::new(write), waited_for, reply)
+                })
             },
             &|| stopping.is_cancelled(),
             asked,
