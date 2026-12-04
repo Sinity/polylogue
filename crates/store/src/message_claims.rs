@@ -7,6 +7,7 @@ use crate::{ConnExt as _, Result, StoreError};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params, types::Value};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 
@@ -88,13 +89,29 @@ pub(crate) fn attach(conn: &Connection, writable: bool) -> Result<()> {
     let Some(set) = named(conn)? else {
         return Ok(());
     };
+    let memory = set == MEMORY;
     if conn.exists(
         "SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name='message_parse')",
         [],
     )? {
-        return Ok(());
+        if memory
+            || conn.exists(
+                "SELECT EXISTS(SELECT 1 FROM claims_0.claims_file WHERE set_id=?1)",
+                [&set],
+            )?
+        {
+            return Ok(());
+        }
+        conn.execute_batch(
+            "DROP VIEW temp.composed_message_parse;
+             DROP VIEW temp.current_message_parse;
+             DROP VIEW temp.message_parse;
+             DROP TABLE IF EXISTS temp.message_parse_pending;",
+        )?;
+        for number in 0..FILES {
+            conn.execute("DETACH DATABASE ?1", [part(number)])?;
+        }
     }
-    let memory = set == MEMORY;
     if writable || memory {
         create_pending(conn)?;
     }
@@ -157,6 +174,91 @@ pub(crate) fn attach(conn: &Connection, writable: bool) -> Result<()> {
                 INSERT OR REPLACE INTO message_parse_pending({COLUMNS},removed) VALUES ({old},1);
              END;"
         ))?;
+    }
+    Ok(())
+}
+
+/// Starts the shard snapshots before a reader releases the index read lock.
+pub(crate) fn pin(conn: &Connection) -> Result<()> {
+    if !conn.exists(
+        "SELECT EXISTS(SELECT 1 FROM pragma_database_list WHERE name='claims_0')",
+        [],
+    )? {
+        return Ok(());
+    }
+    static START: OnceLock<String> = OnceLock::new();
+    let start = START.get_or_init(|| {
+        let files = (0..FILES)
+            .map(|number| format!("(SELECT number FROM {}.claims_file)", part(number)))
+            .collect::<Vec<_>>();
+        format!("SELECT {}", files.join(", "))
+    });
+    conn.prepare_cached(start)?.query_row([], |_| Ok(()))?;
+    Ok(())
+}
+
+/// Reclaims superseded rows at archive open, before any thread owns the
+/// index writer. Readers that started earlier still hold SQLite snapshots
+/// of the files. A later reader needs only the generation that survived.
+pub(crate) fn reclaim(index: &Connection, paths: &crate::paths::HomePaths) -> Result<()> {
+    let Some(index_file) = path(index) else {
+        return Ok(());
+    };
+    let Some(set) = named(index)? else {
+        return Ok(());
+    };
+    let generation: i64 = index.scalar(
+        "SELECT CAST(value AS INTEGER) FROM main.meta WHERE key=?1",
+        [POSITION],
+    )?;
+    let claims = files(index_file, &set)?;
+    let mut dirty = Vec::new();
+    for (number, file) in claims.iter().enumerate() {
+        let name = part(number);
+        if index.exists(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {name}.message_parse WHERE closed IS NOT NULL)
+                     OR EXISTS(SELECT 1 FROM {name}.message_parse WHERE opened>?1)"
+            ),
+            [generation],
+        )? {
+            dirty.push(file);
+        }
+    }
+    if dirty.is_empty() {
+        return Ok(());
+    }
+    // Crash recovery cannot need another frontier after these syncs. On a
+    // restart in the same boot, SQLite can see an earlier NORMAL commit
+    // that has not yet reached disk.
+    File::open(index_file)?.sync_data()?;
+    let mut log_path = index_file.as_os_str().to_owned();
+    log_path.push("-wal");
+    match File::open(Path::new(&log_path)) {
+        Ok(log) => log.sync_data()?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    // A reader starting when this lock was requested pins all of its
+    // snapshots before we reclaim. Disk frees do not hold the lock.
+    drop(crate::write_lock::hold(paths)?);
+    for file in dirty {
+        let mut shard = Connection::open_with_flags(
+            file,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        shard.busy_timeout(crate::archive::BUSY_TIMEOUT)?;
+        shard.pragma_update(None, "cache_size", -4096)?;
+        let tx = shard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM message_parse WHERE closed<=?1 OR opened>?1",
+            [generation],
+        )?;
+        tx.execute(
+            "UPDATE message_parse SET closed=NULL WHERE closed>?1",
+            [generation],
+        )?;
+        tx.commit()?;
     }
     Ok(())
 }
@@ -415,6 +517,52 @@ mod tests {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap()
+    }
+
+    #[test]
+    fn reclaim_keeps_the_readers_pinned_main_and_shard_snapshots() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = crate::paths::HomePaths::of(directory.path());
+        fs::create_dir_all(paths.index_dir()).unwrap();
+        fs::create_dir_all(paths.inputs_db().parent().unwrap()).unwrap();
+        File::create(paths.inputs_db()).unwrap();
+        let path = paths.index_db();
+        let index = crate::archive::open_write(&path, 4).unwrap();
+        crate::schema::ensure_index(&index).unwrap();
+        let writers = Writers::open(&index, 2).unwrap();
+        crate::unit::begin_on_main(&index).unwrap();
+        stage(&index, "message", "before", 0);
+        writers.prepare(&index).unwrap();
+        index.execute_batch("COMMIT").unwrap();
+
+        let read = crate::archive::open_read(&path).unwrap();
+        read.execute_batch("BEGIN").unwrap();
+        read.scalar::<i64>("SELECT count(*) FROM main.meta", [])
+            .unwrap();
+        pin(&read).unwrap();
+
+        crate::unit::begin_on_main(&index).unwrap();
+        stage(&index, "message", "after", 1);
+        writers.prepare(&index).unwrap();
+        index.execute_batch("COMMIT").unwrap();
+        drop(writers);
+        reclaim(&index, &paths).unwrap();
+        let schema = part(shard_of("message"));
+        assert_eq!(
+            index
+                .scalar::<i64>(&format!("SELECT count(*) FROM {schema}.message_parse"), [])
+                .unwrap(),
+            1,
+        );
+        assert_eq!(
+            claims(&read),
+            [("message".to_owned(), "before".to_owned(), 0)]
+        );
+        read.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(
+            claims(&read),
+            [("message".to_owned(), "after".to_owned(), 1)]
+        );
     }
 
     #[test]

@@ -1243,6 +1243,7 @@ impl Reader<'_> {
             }
             return Err(error.into());
         }
+        crate::message_claims::pin(conn)?;
         if let Some((writer, position)) = &self.after
             && !crate::index::file::index_position(conn)?.index_covers(position)
         {

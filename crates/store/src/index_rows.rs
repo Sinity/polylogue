@@ -252,7 +252,7 @@ impl Opened {
         let conn = crate::archive::open_read(index_db)?;
         crate::sql_functions::register(&conn)?;
         crate::search::files::attach(&conn)?;
-        let tables: Vec<String> = conn
+        let mut tables: Vec<String> = conn
             .prepare(
                 "SELECT name FROM sqlite_master WHERE type = 'table'
                    AND name NOT LIKE 'sqlite_%' ORDER BY name",
@@ -262,6 +262,12 @@ impl Opened {
             .into_iter()
             .filter(|name| !SKIPPED_TABLES.contains(&name.as_str()) && !is_full_text(name))
             .collect();
+        if conn.exists(
+            "SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name='message_parse')",
+            [],
+        )? {
+            tables.push("message_parse".to_owned());
+        }
         Ok(Self { conn, tables })
     }
 

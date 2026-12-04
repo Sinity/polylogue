@@ -36,10 +36,13 @@ row! {
                     SELECT 1 FROM session_alias b
                     WHERE b.alias=a.alias AND b.session_id<>b.alias AND b.session_id<>a.session_id
                 )
+            ), claims AS MATERIALIZED (
+                SELECT input_pk,chain,message_id,session_id,source_start,source_length,route
+                FROM current_message_parse WHERE message_id IN (SELECT lookup FROM names)
             )
             SELECT i.id AS input, r.chain, r.source_start, r.source_start + r.source_length AS source_end, r.route,
                 (r.input_pk=m.input_pk AND r.chain=m.source_chain) AS shown
-            FROM names m CROSS JOIN current_message_parse r ON r.message_id=m.lookup
+            FROM names m CROSS JOIN claims r ON r.message_id=m.lookup
             JOIN input_key i ON i.pk=r.input_pk
             WHERE m.stated_session IS NULL OR r.session_id=m.stated_session
             ORDER BY shown DESC, i.id, r.chain";

@@ -193,6 +193,8 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
                     crate::fault::check("index.after_creation", "")?;
                     step("checking the index read generation");
                     crate::archive::index_instance::open(archive, &index)?;
+                    step("reclaiming superseded message claims");
+                    crate::message_claims::reclaim(&index, paths)?;
                     archive.index_build.opened(files, Some(index));
                     return Ok(());
                 }

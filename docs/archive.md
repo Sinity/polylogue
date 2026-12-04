@@ -125,8 +125,9 @@ A *parse* is what a parser, at its parser version, makes of one chain: one row f
   about a message is an indexed row in one of eight SQLite files under
   `index/message-claims/`. The main index names the file set and the
   published generation. Queries see the claims at the same generation as
-  their main index snapshot. Prior versions can still answer older
-  snapshots. An index rebuild starts a new set.
+  their main index snapshot. Readers pin the files when they open their
+  main snapshot. Archive open syncs the surviving generation and reclaims
+  superseded versions. An index rebuild starts a new set.
 - **The index changes by group.** Each table group of the index has an identity (its SQL and the rule version of the code that writes it). At open, a renamed table or column, an added nullable column, a dropped column or table, or a new index is applied as an in-place step; a change in what a group's rows mean empties that group and the groups that depend on it, and catch-up computes them again while the others serve ([architecture.md](architecture.md#the-indexs-table-groups)). A parser-version change re-parses exactly the chains it affects ([Parsing](#parsing)).
 - **An index of another archive is not read.** An index whose archive identity differs, or that has taken in commits the archive does not have, is set aside, and catch-up starts from an empty index ([architecture.md](architecture.md#durability)).
 
