@@ -1369,6 +1369,7 @@ pub fn run(
         detail: json!({
             "run_directory": run.dir,
             "index_removed": removed_index,
+            "external_index": external_index.as_ref().map(|index| index.path()),
             "input_bytes": input_bytes,
             "input_basis": if from.is_some() { "stored originals" } else { "sample files" },
             "imports": imports,
@@ -1397,7 +1398,7 @@ pub fn run(
     if args.keep_archive
         && let Some(index) = external_index
     {
-        index.keep();
+        let _ = index.keep();
     }
     run.clean(args.keep_archive);
     Ok(path)
