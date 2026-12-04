@@ -752,23 +752,35 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64) -> Resul
             <(String, String, Vec<u8>)>::try_from(row)
         })?
         .collect::<rusqlite::Result<_>>()?;
+    let mut side_files_changed = false;
     for (input, origin, path) in observed {
         let path = String::from_utf8_lossy(&path);
         let Some(side) = polylogue_sources::locations::side_file(&origin, &path) else {
             continue;
         };
-        tx.prepare_cached(
-            "INSERT INTO side_file(input, origin, kind, session_id) VALUES (?1, ?2, ?3, ?4)
+        let changed = tx
+            .prepare_cached(
+                "INSERT INTO side_file(input, origin, kind, session_id) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(input) DO UPDATE SET origin = excluded.origin, kind = excluded.kind,
-                 session_id = excluded.session_id",
+                 session_id = excluded.session_id
+             WHERE side_file.origin <> excluded.origin OR side_file.kind <> excluded.kind
+                OR side_file.session_id IS NOT excluded.session_id",
+            )?
+            .execute(params![
+                input,
+                // The tool whose file it is: `tool-context` holds every tool's.
+                side.tool,
+                side.kind.as_str(),
+                side.session.as_ref().map(SessionId::to_string),
+            ])?;
+        side_files_changed |= changed != 0;
+    }
+    if side_files_changed {
+        tx.prepare_cached(
+            "INSERT INTO meta(key, value) VALUES (?1, '1')
+             ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
         )?
-        .execute(params![
-            input,
-            // The tool whose file it is: `tool-context` holds every tool's.
-            side.tool,
-            side.kind.as_str(),
-            side.session.as_ref().map(SessionId::to_string),
-        ])?;
+        .execute([crate::read::SIDE_FILES_POSITION])?;
     }
     Ok(())
 }

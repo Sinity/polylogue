@@ -348,6 +348,7 @@ pub struct ReadPool {
     /// Capture counts change only when a chain is parsed: held with the
     /// parsing position they were read at.
     capture_counts: snapshot_cache::SnapshotCache<(i64, Arc<CaptureCounts>)>,
+    side_files: snapshot_cache::SnapshotCache<(i64, Vec<SideFiles>)>,
     input_totals: snapshot_cache::SnapshotCache<input_totals::CachedTotals>,
     session_counts: snapshot_cache::SnapshotCache<session_counts::Count>,
     activity_counts: snapshot_cache::SnapshotCache<status_totals::CachedTotals>,
@@ -495,6 +496,8 @@ fn search_pending(conn: &Connection, bound: u64) -> Result<(u64, bool)> {
 
 /// The parse transaction that last changed stored rows read by capture diagnostics.
 pub(crate) const CAPTURE_COUNTS_POSITION: &str = "capture_counts_position";
+/// Changes in the transaction that inserts or reclassifies side files.
+pub(crate) const SIDE_FILES_POSITION: &str = "side_files_position";
 
 /// The capture counts as status shows them.
 #[derive(Debug, Default)]
@@ -634,6 +637,7 @@ impl ReadPool {
             counts: Mutex::default(),
             census: completeness::CensusCache::for_archive(&archive.root),
             capture_counts: Default::default(),
+            side_files: Default::default(),
             input_totals: Default::default(),
             session_counts: Default::default(),
             activity_counts: Default::default(),
@@ -1639,25 +1643,12 @@ impl Reader<'_> {
 
     /// Capture counts, read once for each change to their stored evidence.
     fn capture_counts_at_position(&self) -> Result<Arc<CaptureCounts>> {
-        let (index_instance, position): (String, i64) = self
-            .conn()?
-            .prepare_cached(
-                "SELECT (SELECT value FROM main.meta WHERE key='index_instance'),
-                    COALESCE((SELECT CAST(value AS INTEGER) FROM main.meta WHERE key=?1), 0)",
-            )?
-            .query_row([CAPTURE_COUNTS_POSITION], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?;
-        let scope = self.scope_token();
-        if let Some(counts) = self
-            .pool
+        self.pool
             .capture_counts
-            .with(&scope, &index_instance, |held| {
-                held.and_then(|(at, counts)| (*at == position).then(|| counts.clone()))
-            })
-        {
-            return Ok(counts);
-        }
+            .at_position(self, CAPTURE_COUNTS_POSITION, || self.read_capture_counts())
+    }
+
+    fn read_capture_counts(&self) -> Result<Arc<CaptureCounts>> {
         let mut counts = CaptureCounts::default();
         let mut faults = BTreeMap::new();
         let _ = self.conn()?.each(&NamedCount::CAPTURE, [], |row| {
@@ -1699,14 +1690,7 @@ impl Reader<'_> {
                 },
             )
             .collect();
-        let counts = Arc::new(counts);
-        self.pool.capture_counts.store(
-            scope,
-            index_instance,
-            (position, counts.clone()),
-            |(at, _)| *at >= position,
-        );
-        Ok(counts)
+        Ok(Arc::new(counts))
     }
 
     /// Totals for `status`, with every chain shown as the model judges it
