@@ -136,7 +136,10 @@ fn side_file_status_follows_classification_and_reuses_unchanged_totals() {
         count: 1000,
         in_sessions: 0,
     };
-    assert_eq!(old.side_files().unwrap(), [seeded.clone()]);
+    assert_eq!(
+        old.side_files().unwrap().as_slice(),
+        std::slice::from_ref(&seeded)
+    );
     archive.write("unrelated", prose("unrelated", 0, 1000, "hello"));
     let same = pool.reader().unwrap();
     let ticks = Arc::new(AtomicUsize::new(0));
@@ -150,7 +153,10 @@ fn side_file_status_follows_classification_and_reuses_unchanged_totals() {
         }),
     )
     .unwrap();
-    assert_eq!(same.side_files().unwrap(), [seeded.clone()]);
+    assert_eq!(
+        same.side_files().unwrap().as_slice(),
+        std::slice::from_ref(&seeded)
+    );
     conn.progress_handler(0, None::<fn() -> bool>).unwrap();
     assert_eq!(
         ticks.load(Ordering::Relaxed),
@@ -174,7 +180,10 @@ fn side_file_status_follows_classification_and_reuses_unchanged_totals() {
         in_sessions: 0,
     };
     assert_eq!(current.side_files().unwrap(), [job.clone(), seeded.clone()]);
-    assert_eq!(old.side_files().unwrap(), [seeded.clone()]);
+    assert_eq!(
+        old.side_files().unwrap().as_slice(),
+        std::slice::from_ref(&seeded)
+    );
     drop(old);
     archive.write_output(
         "classified",
