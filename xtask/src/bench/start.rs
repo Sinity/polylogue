@@ -5,7 +5,7 @@
 //! second warm. The daemon's own opening steps (`opening: STEP took N s`
 //! in its log) are copied into the results.
 use super::cold::{self, Run};
-use super::daemon::{self, Client, Limits, Wrapper};
+use super::daemon::{self, Limits, Wrapper};
 use super::results::{self, Figures, Results};
 use serde_json::json;
 use std::{
@@ -26,6 +26,9 @@ pub struct StartArgs {
     /// Where the run directory and results file go.
     #[arg(long)]
     pub out: PathBuf,
+    /// Place the private copy of the index below this existing directory.
+    #[arg(long)]
+    pub index_root: Option<PathBuf>,
     #[arg(long)]
     pub memory_max: Option<String>,
     #[arg(long)]
@@ -40,41 +43,30 @@ pub fn run(
     wrapper: Wrapper,
     out: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let out = std::path::absolute(out.unwrap_or(&args.out)).map_err(|e| e.to_string())?;
     if !args.archive.join("index/index.db").exists() {
         return Err(format!("{} holds no archive", args.archive.display()));
     }
-    let id = super::run_id("start");
-    let dir = out.join(&id);
-    let home = dir.join("home");
-    fs::create_dir_all(&home).map_err(|e| format!("{}: {e}", home.display()))?;
-    let archive = dir.join("archive");
-    cold::copy_archive(&args.archive, &archive)?;
-    let mut environment = daemon::environment(&dir, &home)?;
-    let runtime = daemon::short_runtime(&mut environment)?;
-    let binary = std::path::absolute(binary).map_err(|e| e.to_string())?;
-    let archive_bytes = cold::dir_size(&archive);
-    let mut run = Run {
-        log: dir.join("daemon.log"),
-        client: Client {
-            binary: binary.clone(),
-            archive: archive.clone(),
-            environment,
-        },
-        _runtime: runtime,
-        id,
-        dir,
-        out,
-        home,
-        archive,
-        limits: Limits {
-            memory_max: args.memory_max.clone(),
-            cpus: args.cpus.clone(),
-            priority: args.priority.clone(),
-        },
-        wrapper,
-        segments: 0,
+    let limits = Limits {
+        memory_max: args.memory_max.clone(),
+        cpus: args.cpus.clone(),
+        priority: args.priority.clone(),
     };
+    let mut run = Run::prepare(
+        "start",
+        None,
+        out.unwrap_or(&args.out),
+        binary,
+        limits,
+        wrapper,
+    )?;
+    let _external_index = cold::copy_archive(
+        &args.archive,
+        &run.archive,
+        args.index_root
+            .as_deref()
+            .map(|root| (root, run.id.as_str())),
+    )?;
+    let archive_bytes: u64 = cold::entry_sizes(&run.archive).values().sum();
     let mut figures = Figures::default();
     let mut detail = serde_json::Map::new();
     for phase in ["cold", "warm"] {
@@ -126,9 +118,9 @@ pub fn run(
     let results = Results {
         workload: "start",
         run: run.id.clone(),
-        binary: results::binary(&binary, true)?,
+        binary: results::binary(&run.client.binary, true)?,
         sample: json!({"archive": args.archive, "archive_bytes": archive_bytes}),
-        conditions: run.conditions(json!({})),
+        conditions: run.conditions(json!({"index_root": args.index_root})),
         outcome: "completed".into(),
         // Not measured for this workload yet: its times count as under load.
         quiet: None,

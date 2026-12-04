@@ -85,7 +85,7 @@ impl Served {
         // that cannot be set the copy is a full one.
         let _ = Command::new("chattr").arg("+C").arg(&run).status();
         let archive = run.join("archive");
-        super::cold::copy_archive(&side.archive, &archive)?;
+        super::cold::copy_archive(&side.archive, &archive, None)?;
         let home = run.join("home");
         fs::create_dir_all(&home).map_err(|e| e.to_string())?;
         let mut environment = daemon::environment(&run, &home)?;
