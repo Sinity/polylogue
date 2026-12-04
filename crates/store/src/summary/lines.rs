@@ -749,9 +749,8 @@ fn units_from(
 /// following a loaded message, the changed ones, and the rest of those
 /// written from the start point on. The rest are unchanged, so they are
 /// placed after the start point again (nothing before it changed); their
-/// place comes from the event placement index and what they store from
-/// their lines, so the event table is read only for what the change
-/// reached.
+/// place comes from the event's primary-key row and what the lines store
+/// about it. Only changed events read their content.
 fn events_from(
     conn: &Connection,
     session_pk: i64,
@@ -820,7 +819,7 @@ fn events_from(
         .collect::<rusqlite::Result<_>>()?;
     let mut placed = conn.prepare_cached(&format!(
         "SELECT e.id, e.at, {EVENT_ANCHOR}, e.position, e.session_order
-         FROM event e INDEXED BY event_placement WHERE e.session_pk = ?1 AND e.pk = ?2"
+         FROM event e WHERE e.session_pk = ?1 AND e.pk = ?2"
     ))?;
     for (pk, body) in written {
         if found.contains_key(&pk) || extra.contains(&pk) {
