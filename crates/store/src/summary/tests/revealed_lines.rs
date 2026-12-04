@@ -94,7 +94,7 @@ fn adjacent_messages_share_their_decoded_body_group() {
                 && statement.sql()
                     == "SELECT pl_group_body(body,at,length) FROM content_group WHERE id=?1"
             {
-                GROUP_LOADS.update(|n| n + 1);
+                GROUP_LOADS.set(GROUP_LOADS.get() + 1);
             }
         }),
     );
