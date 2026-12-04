@@ -909,7 +909,7 @@ fn rebuild(
         None => BTreeSet::new(),
     };
     let units = units_from(conn, session_pk, point, &extra)?;
-    let identities: Vec<Vec<u8>> = units.iter().map(Unit::identity).collect::<Result<_>>()?;
+    let unit_count = units.len();
     let written: Vec<WrittenLine> = conn
         .prepare_cached(
             "SELECT position, source_key, message_pk, event_pk, row_key, time_bound FROM transcript_line
@@ -935,11 +935,13 @@ fn rebuild(
             stored.insert(pk, (unit.seq, until, &unit.unit));
         }
     }
-    let same = written
-        .iter()
-        .zip(&identities)
-        .take_while(|(written, identity)| written.unit == **identity)
-        .count();
+    let mut same = 0;
+    for (written, unit) in written.iter().zip(&units) {
+        if written.unit != unit.identity()? {
+            break;
+        }
+        same += 1;
+    }
     // The next run uses the current row key and time bound even when the
     // unit's visible lines are unchanged.
     let updated_heads = written
@@ -953,11 +955,6 @@ fn rebuild(
                 .then(|| (written.seq, key.clone(), bound))
         })
         .collect();
-    let pending = units
-        .iter()
-        .skip(same)
-        .map(|unit| unit_entries(conn, session_pk, unit, &stored))
-        .collect::<Result<Vec<_>>>()?;
     let links_moved = state
         .as_ref()
         .is_some_and(|state| state.links.as_slice() != links.as_slice());
@@ -978,47 +975,40 @@ fn rebuild(
     let mut grown = false;
     let mut header_moved = false;
     let mut extended = false;
-    // A live session's last message grows block by block. When the only
-    // difference is new blocks after the last written message's lines,
-    // that is an append; outstanding cursors stay valid.
-    if same + 1 == written.len()
-        && same < units.len()
-        && (written[same].message_pk, written[same].event_pk) == {
-            let (message, event, _) = units[same].columns();
-            (message, event)
-        }
-    {
-        let stored = crate::items::stored_entries(conn, session_pk, written[same].seq)?;
-        let current = &pending[0];
-        if extends(&stored, current) {
-            grown = current.len() > stored.len();
-            header_moved = current[0] != stored[0];
-            extended = true;
-        }
-    }
-    let after = same + usize::from(extended);
-    let rewritten = after < written.len() || links_moved;
-    let appended = grown || header_moved || after < units.len();
+    let last_written = written.get(same).filter(|_| same + 1 == written.len());
     let mut lines = Vec::new();
-    for ((unit, identity), entries) in units.iter().zip(&identities).skip(same).zip(&pending) {
+    // Encode each unit before reading the next. A long transcript need not
+    // keep all decoded entries alongside the rows sent to the writer.
+    for (number, unit) in units.into_iter().skip(same).enumerate() {
+        let entries = unit_entries(conn, session_pk, &unit, &stored)?;
         let (message_pk, event_pk, time_bound) = unit.columns();
-        let counts = encode_counts(&running);
-        for (offset, (entry, class)) in entries.iter().zip(entry_classes(entries)).enumerate() {
+        // A live session's last message can grow block by block. An
+        // extension after its written lines keeps outstanding cursors valid.
+        if number == 0
+            && let Some(previous) = last_written
+            && (previous.message_pk, previous.event_pk) == (message_pk, event_pk)
+        {
+            let stored = crate::items::stored_entries(conn, session_pk, previous.seq)?;
+            if extends(&stored, &entries) {
+                grown = entries.len() > stored.len();
+                header_moved = entries[0] != stored[0];
+                extended = true;
+            }
+        }
+        let mut head = Some(Head {
+            unit: unit.identity()?,
+            message_pk,
+            event_pk,
+            time_bound,
+            row_key: unit.key().0.clone(),
+            counts: encode_counts(&running),
+        });
+        for (entry, class) in entries.iter().zip(entry_classes(&entries)) {
+            let bytes = encode(entry, head.is_none().then(|| &entries[0]))?;
             lines.push(Line {
                 seq: next,
-                head: (offset == 0).then(|| Head {
-                    unit: identity.clone(),
-                    message_pk,
-                    event_pk,
-                    time_bound,
-                    row_key: unit.key().0.clone(),
-                    counts: counts.clone(),
-                }),
-                entry: if offset == 0 {
-                    encode(entry, None)?
-                } else {
-                    encode(entry, Some(&entries[0]))?
-                },
+                head: head.take(),
+                entry: bytes,
                 class: i64::from(class.bits()),
                 call_id: entry.call_id.clone(),
             });
@@ -1028,9 +1018,12 @@ fn rebuild(
     }
     #[cfg(any(test, feature = "fixture"))]
     {
-        counted::add(&counted::UNITS, units.len() as u64);
+        counted::add(&counted::UNITS, unit_count as u64);
         counted::add(&counted::LINES, lines.len() as u64);
     }
+    let after = same + usize::from(extended);
+    let rewritten = after < written.len() || links_moved;
+    let appended = grown || header_moved || after < unit_count;
     // A rewrite version is never below the commit number of the change that
     // set it, so a session removed and stored again never repeats a version
     // an earlier cursor saw.
@@ -1056,7 +1049,7 @@ fn rebuild(
             entries: next,
             counts: encode_counts(&running),
         },
-        read: units.len() as u64,
+        read: unit_count as u64,
         start: first_seq,
         before: end,
     })
