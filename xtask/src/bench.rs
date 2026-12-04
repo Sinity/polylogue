@@ -275,6 +275,9 @@ pub enum BenchCommand {
         /// chosen sessions'.
         #[arg(long)]
         every_session: bool,
+        /// A message ID whose complete reading and source trace must agree.
+        #[arg(long = "message", value_name = "ID")]
+        messages: Vec<String>,
     },
     /// Cold and warm times of the last pages of an archive's largest
     /// sessions and of any named ones, through the daemon and CLI.
@@ -503,7 +506,8 @@ pub fn execute(options: Bench) -> ExitCode {
             out,
             sessions,
             every_session,
-        } => readers::run(&sides, &out, sessions, every_session),
+            messages,
+        } => readers::run(&sides, &out, sessions, every_session, &messages),
         BenchCommand::Tails {
             archive,
             largest,
