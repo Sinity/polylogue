@@ -1,8 +1,7 @@
 //! One group of writes on a connection that takes effect together or not
 //! at all. On a connection with no transaction open it is a transaction of
-//! its own; inside the index writer's open batch
-//! ([`crate::writer`], docs/architecture.md, index commits) it is a
-//! savepoint, so a group that fails is undone alone and the batch goes on.
+//! its own. The first parse can roll back a newly opened index batch in
+//! full. Subsequent units use savepoints to preserve their predecessors.
 use crate::Result;
 use rusqlite::Connection;
 
@@ -30,7 +29,7 @@ enum Boundary {
 }
 
 impl<'c> Unit<'c> {
-    /// Earlier units need no protection when this unit starts a fresh batch.
+    /// A fresh batch has no preceding writes to preserve if this unit fails.
     pub(crate) fn in_empty_batch(conn: &'c Connection) -> Self {
         debug_assert!(!conn.is_autocommit());
         Self {

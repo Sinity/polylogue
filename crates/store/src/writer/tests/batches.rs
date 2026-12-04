@@ -241,6 +241,22 @@ fn background_counts_read_committed_branch_marks() {
 }
 
 #[test]
+fn retrying_the_first_group_still_waits_for_the_outer_commit() {
+    let w = test_archive();
+    let sender = w.writer.sender();
+    // The combined write fails after its rows are staged. Its individual
+    // retries succeed, then the batch that contains those retries fails.
+    fault::arm("write.index_commit", "", Action::Fail, 0, 1);
+    fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
+    let answers = sender.store_group(group(&w, &["first", "second"])).unwrap();
+    fault::clear();
+    assert_eq!(answers.len(), 2);
+    assert!(answers.iter().all(Result::is_err));
+    assert!(read(&w).is_empty());
+    assert!(positions(&w).1.is_empty());
+}
+
+#[test]
 fn a_batch_that_does_not_commit_leaves_the_index_at_the_commit_before_it() {
     let w = test_archive();
     let sender = w.writer.sender();

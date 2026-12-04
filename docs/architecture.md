@@ -507,7 +507,9 @@ smallest CPU quota in that group or its ancestors.
 The index writer keeps one transaction of `index.db` open across the work it
 takes: a batch. Each group of parsed rows, each summary write and each
 settled search entry is a unit inside it, undone alone when it fails, so one
-refused input costs only itself. This is the one write path: a single live
+refused input costs only itself. The first parse can roll back its whole
+empty transaction. Later units use savepoints to preserve earlier writes.
+This is the one write path: a single live
 append is a batch of one group, a catch-up is batches of many.
 
 **What a reader sees.** Nothing of the open batch until it commits, then all
