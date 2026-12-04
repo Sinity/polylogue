@@ -77,10 +77,12 @@ pub struct WriterRecord {
     /// changed, not the session's length.
     pub folds: u64,
     pub fold_rows: u64,
-    /// Checkpoints of the index's log, the pages they copied into the index
-    /// file and their time.
+    /// Main index checkpoint attempts, including ones blocked by readers,
+    /// and the largest reported backlog left after an attempt.
     pub checkpoints: u64,
-    pub checkpoint_pages: u64,
+    pub incomplete_checkpoints: u64,
+    pub max_pending_checkpoint_frames: u64,
+    pub pressure_truncations: u64,
     pub checkpoint_time: Duration,
 }
 
@@ -113,7 +115,9 @@ static RECORD: Mutex<WriterRecord> = Mutex::new(WriterRecord {
     folds: 0,
     fold_rows: 0,
     checkpoints: 0,
-    checkpoint_pages: 0,
+    incomplete_checkpoints: 0,
+    max_pending_checkpoint_frames: 0,
+    pressure_truncations: 0,
     checkpoint_time: Duration::ZERO,
 });
 
@@ -135,7 +139,8 @@ impl WriterRecord {
              {} pages written ({:.2} per message); parse rows {:.3} s, compose {:.3} s, \
              commit {:.3} s; {} steps batched, {} row by row; content groups decoded on the writer {} ({:.2} per message), \
              on the summary thread {}; {} folds read {} session rows; \
-             {} checkpoints copied {} pages in {:.3} s; \
+             {} checkpoint attempts ({} incomplete checkpoints, {} maximum pending checkpoint frames, \
+             {} pressure truncations) took {:.3} s; \
              pages by transaction: {} in {} batches, {} in {} of summaries alone, \
              {} in {} of search settles alone, {} in {} following the archive, {} in {} others; \
              batches ended by: {} a reader, {} a request, {} a sender, {} nothing coming, \
@@ -169,7 +174,9 @@ impl WriterRecord {
             self.folds,
             self.fold_rows,
             self.checkpoints,
-            self.checkpoint_pages,
+            self.incomplete_checkpoints,
+            self.max_pending_checkpoint_frames,
+            self.pressure_truncations,
             self.checkpoint_time.as_secs_f64(),
             self.pages_by[0],
             self.commits_by[0],
@@ -362,11 +369,15 @@ pub(crate) fn folded(rows: u64) {
 }
 
 /// Records one checkpoint of the index's log.
-pub(super) fn checkpointed(pages: u64, time: Duration) {
+pub(super) fn checkpointed(copied: &super::log_copy::Copied) {
     let mut record = RECORD.locked();
     record.checkpoints += 1;
-    record.checkpoint_pages += pages;
-    record.checkpoint_time += time;
+    record.incomplete_checkpoints += u64::from(copied.incomplete);
+    if let Some(pending) = copied.pending_frames {
+        record.max_pending_checkpoint_frames = record.max_pending_checkpoint_frames.max(pending);
+    }
+    record.pressure_truncations += u64::from(copied.truncated);
+    record.checkpoint_time += copied.elapsed;
 }
 
 /// The pages `conn` has written to its database files since the counter was

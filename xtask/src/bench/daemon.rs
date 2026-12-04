@@ -853,6 +853,13 @@ pub fn writer_record(log: &str) -> BTreeMap<String, f64> {
         ("folds_read", " folds read"),
         ("session_rows", " session rows"),
         ("checkpoints_copied", " checkpoints copied"),
+        ("checkpoint_attempts", " checkpoint attempts"),
+        ("incomplete_checkpoints", " incomplete checkpoints"),
+        (
+            "max_pending_checkpoint_frames",
+            " maximum pending checkpoint frames",
+        ),
+        ("pressure_truncations", " pressure truncations"),
     ] {
         figures.extend(before(line, label).map(|number| (name.to_owned(), number)));
     }
@@ -874,6 +881,10 @@ pub fn writer_record(log: &str) -> BTreeMap<String, f64> {
             after(checkpoint, " pages in ").map(|number| ("time.checkpoint".into(), number)),
         );
     }
+    figures.extend(
+        after(line, " pressure truncations) took ")
+            .map(|number| ("time.checkpoint".into(), number)),
+    );
     figures
 }
 

@@ -101,9 +101,8 @@ enum IndexWriterMessage {
     /// The writer's senders have nothing more on the way
     /// ([`WriterSender::nothing_coming`]).
     NothingComing,
-    /// The copy of the index log into the index ended, having copied this
-    /// many frames in this time ([`log_copy`]).
-    LogCopied(u64, std::time::Duration),
+    /// The copy of the index log into the index ended ([`log_copy`]).
+    LogCopied(log_copy::Copied),
     /// Parsed rows of stored bytes, answered once committed when a caller
     /// waits for them.
     Batch(capture::ParsedGroup),
@@ -262,10 +261,8 @@ const REPLAY_GROUP_WAIT: std::time::Duration = std::time::Duration::from_millis(
 
 /// What the writer's open batch covers before it commits: rows of parsed
 /// groups, their input bytes, and how long its first group has waited. A
-/// batch is one index transaction and, past
-/// [`crate::archive::LOG_RESTART_BYTES`] of log, one copy of that log into
-/// the index ([`crate::archive::restart_log`]), so a page many groups write is
-/// written to the log once per batch and copied once per batch.
+/// batch is one index transaction, so a page many groups write is
+/// written to the log once per batch.
 const BATCH_ROWS: usize = 200_000;
 const BATCH_BYTES: u64 = 512 << 20;
 const BATCH_AGE: std::time::Duration = std::time::Duration::from_secs(20);
@@ -283,8 +280,7 @@ pub(crate) const WRITER_THREAD: &str = "polylogue-writer";
 fn open_index_writer(archive: &Archive) -> Result<Connection> {
     let cache_mib = archive.memory_budget().writer_cache_mib();
     let index = open_runtime_writer(&archive.paths.index_db(), cache_mib)?;
-    // The log is copied between two batches
-    // ([`IndexWriterThread::copy_index_log`]).
+    // The log is copied by the checkpoint thread ([`log_copy`]).
     index.pragma_update(None, "wal_autocheckpoint", 0)?;
     crate::archive::count_log_frames(&index);
     attach_archive(&index, archive)?;
@@ -320,6 +316,14 @@ impl Writer {
     /// Starts the archive writer and the index writer of `archive` with
     /// `bytes` as its byte store.
     pub fn start_with(archive: &Archive, bytes: Arc<dyn crate::bytes::Bytes>) -> Result<Self> {
+        Self::start_with_log_limits(archive, bytes, log_copy::LIMITS)
+    }
+
+    fn start_with_log_limits(
+        archive: &Archive,
+        bytes: Arc<dyn crate::bytes::Bytes>,
+        log_limits: log_copy::Limits,
+    ) -> Result<Self> {
         let mut index = open_index_writer(archive)?;
         let page_bytes: u64 = index.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
         // A summary whose rules changed in this build marks every session
@@ -368,9 +372,8 @@ impl Writer {
             foreground_summaries: HashSet::new(),
             batch: None,
             settles_open: Arc::clone(&queue.settles_open),
-            log_copier: log_copy::LogCopier::start(installed.clone(), queue.clone())?,
+            log_copier: log_copy::LogCopier::start(installed.clone(), queue.clone(), log_limits)?,
             page_bytes,
-            copying: None,
             lost: (0, None),
             follow,
             published: Arc::clone(&queue.published),
@@ -717,13 +720,10 @@ struct IndexWriterThread {
     /// Search entries are settled in the open batch
     /// ([`WriterQueue::settles_open`]).
     settles_open: Arc<std::sync::atomic::AtomicBool>,
-    /// Copies the index log into the index between batches.
+    /// Copies the log while the writer continues to take in work.
     log_copier: log_copy::LogCopier,
     /// The index's page size.
     page_bytes: u64,
-    /// When the copy in progress was asked for. Until it ends, work nobody
-    /// waits for is held back, so the log is not written while it is copied.
-    copying: Option<std::time::Instant>,
     /// Batches lost without a commit, and why the last one was.
     lost: (u64, Option<polylogue_model::Failure>),
 }
@@ -830,8 +830,7 @@ impl IndexWriterThread {
         Ok(self.batch.as_mut().expect("opened above"))
     }
 
-    /// Commits the open batch, tells those who wait for it, and starts the
-    /// index log over when it has grown.
+    /// Commits the open batch and tells those who wait for it.
     fn commit_batch(&mut self, ended: record::Ended) {
         let Some(batch) = self.batch.take() else {
             return;
@@ -873,7 +872,6 @@ impl IndexWriterThread {
                     owed(None);
                 }
                 self.merge_row_keys();
-                self.copy_index_log();
             }
             Err(error) => self.lose_batch(batch, &error),
         }
@@ -969,19 +967,6 @@ impl IndexWriterThread {
         }
     }
 
-    /// Has the index log copied into the index once it has grown
-    /// ([`log_copy`]).
-    fn copy_index_log(&mut self) {
-        if self.stop.is_cancelled() || self.copying.is_some() {
-            return;
-        }
-        if crate::archive::log_bytes(self.page_bytes) >= crate::archive::LOG_RESTART_BYTES
-            && self.log_copier.copy()
-        {
-            self.copying = Some(std::time::Instant::now());
-        }
-    }
-
     fn run(&mut self, rx: &Receiver<IndexWriterMessage>) {
         let mut flushes = Vec::new();
         let mut derives = Vec::new();
@@ -1002,26 +987,18 @@ impl IndexWriterThread {
         let mut following = false;
         // The logs were truncated since the writer last had work.
         let mut idle_truncated = false;
-        // Work nobody waits for, held back while the index log is copied.
+        // Work nobody waits for, held back when a large WAL cannot be reused.
         let mut held_back = std::collections::VecDeque::new();
+        self.refresh_log_frames();
         loop {
-            if self
-                .copying
-                .is_some_and(|since| since.elapsed() > log_copy::COPY_LIMIT)
-            {
-                self.copying = None;
+            let log_bytes = crate::archive::log_bytes(self.page_bytes);
+            let hold_background =
+                !self.stop.is_cancelled() && self.log_copier.holds_background(log_bytes);
+            if self.batch.is_none() && !self.stop.is_cancelled() {
+                self.log_copier.copy(log_bytes);
             }
-            let first = if self.copying.is_none()
-                && let Some(first) = held_back.pop_front()
-            {
+            let first = if !hold_background && let Some(first) = held_back.pop_front() {
                 first
-            } else if self.copying.is_some() {
-                // Only the copy's end, or work somebody waits for, is acted on.
-                match rx.recv_timeout(BATCH_AGE) {
-                    Ok(first) => first,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                }
             } else if let Some(batch) = &self.batch {
                 // An open batch commits once nothing more arrives.
                 match rx.recv_timeout(batch.wait()) {
@@ -1048,6 +1025,20 @@ impl IndexWriterThread {
                         }
                         continue;
                     }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else if hold_background {
+                // A checkpoint reply or the retry timer wakes us even if
+                // no new commits or foreground requests arrive.
+                let next = match self.log_copier.retry_in() {
+                    Some(wait) => rx.recv_timeout(wait),
+                    None => rx
+                        .recv()
+                        .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
+                };
+                match next {
+                    Ok(first) => first,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             } else if idle_truncated {
@@ -1079,7 +1070,6 @@ impl IndexWriterThread {
             let mut group = Vec::new();
             let mut rows = 0;
             let mut bytes = 0;
-            let copying = self.copying.is_some();
             let mut copied = None;
             // Nothing more was waiting when the turn's messages were taken.
             let mut drained = false;
@@ -1088,19 +1078,19 @@ impl IndexWriterThread {
                             group: &mut Vec<capture::ParsedGroup>,
                             rows: &mut usize,
                             bytes: &mut u64| match m {
-                IndexWriterMessage::Batch(parsed) if copying && parsed.held => {
+                IndexWriterMessage::Batch(parsed) if hold_background && parsed.held => {
                     held_back.push_back(IndexWriterMessage::Batch(parsed));
                     false
                 }
                 m @ (IndexWriterMessage::DeriveWrite(_, false, _)
                 | IndexWriterMessage::SearchSettle(..))
-                    if copying =>
+                    if hold_background =>
                 {
                     held_back.push_back(m);
                     false
                 }
-                IndexWriterMessage::LogCopied(frames, time) => {
-                    copied = Some((frames, time));
+                IndexWriterMessage::LogCopied(result) => {
+                    copied = Some(result);
                     false
                 }
                 IndexWriterMessage::Assets(staged, reply) => {
@@ -1192,7 +1182,7 @@ impl IndexWriterThread {
                     let replay = group
                         .iter()
                         .all(|part| part.replay && part.held && !part.sender_waits);
-                    let next = (!copying)
+                    let next = (!hold_background)
                         .then(|| held_back.pop_front())
                         .flatten()
                         .or_else(|| match rx.try_recv() {
@@ -1219,6 +1209,7 @@ impl IndexWriterThread {
                         && matches!(
                             &next,
                             IndexWriterMessage::Wake
+                                | IndexWriterMessage::LogCopied(_)
                                 | IndexWriterMessage::DeriveWrite(_, false, _)
                                 | IndexWriterMessage::SearchSettle(..)
                         );
@@ -1229,9 +1220,14 @@ impl IndexWriterThread {
                     }
                 }
             }
-            if let Some((frames, time)) = copied {
-                self.copying = None;
-                record::checkpointed(frames, time);
+            if let Some(copied) = copied {
+                self.log_copier.finished(&copied);
+                record::checkpointed(&copied);
+                if copied.truncated {
+                    // A foreground commit can arrive between truncation
+                    // and its reply. Keep the live WAL position.
+                    self.refresh_log_frames();
+                }
             }
             if !group.is_empty() {
                 crate::timing::time(crate::timing::PassStage::Rows, || self.write_group(group));
@@ -1556,6 +1552,12 @@ impl IndexWriterThread {
         }
     }
 
+    fn refresh_log_frames(&self) {
+        if let Err(error) = crate::archive::refresh_log_frames(&self.index) {
+            crate::log!(warning, "writer: checking its log position: {error}");
+        }
+    }
+
     /// When the writer is idle, starts over every write-ahead log that is
     /// not empty ([`crate::archive::restart_full_log`]); while it works each
     /// thread copies them while it works. A log still in use by a reader is
@@ -1567,13 +1569,17 @@ impl IndexWriterThread {
         }
         let index = &self.index;
         let wait = std::time::Duration::from_millis(100);
-        let mut results = vec![crate::archive::restart_full_log(
+        let main = crate::archive::restart_full_log(
             index,
             "main",
             &self.location.paths.index_db(),
             limit,
             wait,
-        )];
+        );
+        if matches!(main, Ok(true)) {
+            crate::archive::clear_log_frames();
+        }
+        let mut results = vec![main];
         // The full-text files the writer has attached.
         if crate::search::files::attached(index).unwrap_or(false)
             && let Ok(Some(files)) = crate::search::files::paths(index)

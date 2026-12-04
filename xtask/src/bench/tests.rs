@@ -1694,7 +1694,7 @@ fn the_writer_s_record_becomes_named_figures() {
     assert!(!record.contains_key("per_message"));
     assert!(daemon::writer_record("no record").is_empty());
     let newer = daemon::writer_record(
-        "<6>polylogue: writer: 3953 transactions, 5 batches, 7 groups of parsed rows, 383377 messages (353099 composed on the writer), 4729592 rows, 11312770 statements (29.5 per message, 4.7 writing parse rows), 597124120 VM steps (1558 per message, 745 writing parse rows), 1997627 pages written (5.21 per message); parse rows 56.396 s; content groups decoded on the writer 897256 (2.34 per message), on the summary thread 898200; 6134 folds read 3463746 session rows; pages by transaction: 998 in 5 batches, 45 in 4 others\n",
+        "<6>polylogue: writer: 3953 transactions, 5 batches, 7 groups of parsed rows, 383377 messages (353099 composed on the writer), 4729592 rows, 11312770 statements (29.5 per message, 4.7 writing parse rows), 597124120 VM steps (1558 per message, 745 writing parse rows), 1997627 pages written (5.21 per message); parse rows 56.396 s; content groups decoded on the writer 897256 (2.34 per message), on the summary thread 898200; 6134 folds read 3463746 session rows; 194 checkpoint attempts (11 incomplete checkpoints, 35809 maximum pending checkpoint frames, 3 pressure truncations) took 152.821 s; pages by transaction: 998 in 5 batches, 45 in 4 others\n",
     );
     assert_eq!(newer["batches"], 5.0);
     assert_eq!(newer["rows"], 4_729_592.0);
@@ -1702,6 +1702,12 @@ fn the_writer_s_record_becomes_named_figures() {
     assert!(!newer.contains_key("writing_parse_rows"));
     assert_eq!(newer["content_groups_decoded_on_the_writer"], 897_256.0);
     assert_eq!(newer["on_the_summary_thread"], 898_200.0);
+    assert_eq!(newer["checkpoint_attempts"], 194.0);
+    assert_eq!(newer["incomplete_checkpoints"], 11.0);
+    assert_eq!(newer["max_pending_checkpoint_frames"], 35_809.0);
+    assert_eq!(newer["pressure_truncations"], 3.0);
+    assert_eq!(newer["time.checkpoint"], 152.821);
+    assert!(!newer.contains_key("checkpoint_pages"));
 }
 
 #[test]

@@ -520,6 +520,23 @@ pub(crate) fn count_log_frames(conn: &Connection) {
     ));
 }
 
+/// Takes in the current log position on open or after another thread
+/// truncated it. An overlapping checkpoint can make the position unavailable.
+pub(crate) fn refresh_log_frames(conn: &Connection) -> Result<()> {
+    let frames = conn.query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
+        row.get::<_, i64>(1)
+    })?;
+    if frames >= 0 {
+        LOG_FRAMES.with(|held| held.set(frames));
+    }
+    Ok(())
+}
+
+/// The writer itself has successfully truncated its main log.
+pub(crate) fn clear_log_frames() {
+    LOG_FRAMES.with(|held| held.set(0));
+}
+
 /// The bytes the log of the database this thread writes held after its
 /// last commit, at `page` bytes a page.
 pub(crate) fn log_bytes(page: u64) -> u64 {

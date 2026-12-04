@@ -124,6 +124,108 @@ fn a_live_group_commits_the_catch_up_batch_it_arrives_in() {
     }
 }
 
+fn checkpoint_archive(hold_at_bytes: u64) -> TestArchive {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, lock) = Archive::open_or_create(&dir.path().join("archive")).unwrap();
+    let bytes = Arc::new(crate::bytes::Segments::start(&archive).unwrap());
+    let writer = Writer::start_with_log_limits(
+        &archive,
+        bytes,
+        log_copy::Limits {
+            copy_bytes: 1,
+            hold_at_bytes,
+        },
+    )
+    .unwrap();
+    TestArchive {
+        _dir: dir,
+        archive,
+        _lock: lock,
+        writer,
+    }
+}
+
+#[test]
+fn catch_up_and_live_groups_commit_while_a_normal_checkpoint_runs() {
+    let w = checkpoint_archive(log_copy::LIMITS.hold_at_bytes);
+    let sender = w.writer.sender();
+    let subject = w.archive.root.to_string_lossy();
+    fault::arm("write.checkpoint", &subject, Action::Hold, 0, 1);
+
+    let seed = sender.enqueue_live_group(group(&w, &["seed"])).unwrap();
+    let seed_result = seed.recv_timeout(Duration::from_secs(10));
+    let copier_held = fault::wait_held_within(Duration::from_secs(10));
+    let writes = (|| {
+        let seed = seed_result?;
+        let history = sender
+            .enqueue_group(group(&w, &["history"]), Waits::Sender)
+            .unwrap();
+        sender.0.capture.wait_handed_on();
+        let live = sender.enqueue_live_group(group(&w, &["new-live"])).unwrap();
+        let live = live.recv_timeout(Duration::from_secs(10))?;
+        let history = history.recv_timeout(Duration::from_secs(10))?;
+        Ok((seed, history, live))
+    })();
+    let visible = read(&w);
+    fault::release();
+
+    assert!(copier_held);
+    let written: std::result::Result<_, std::sync::mpsc::RecvTimeoutError> = writes;
+    let (seed, history, live) = written.expect("both deliveries commit while the copy is held");
+    for result in seed.into_iter().chain(history).chain(live) {
+        result.unwrap();
+    }
+    assert_eq!(
+        visible.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["history", "new-live", "seed"]
+    );
+}
+
+#[test]
+fn wal_pressure_holds_catch_up_until_an_old_reader_releases_its_snapshot() {
+    let w = checkpoint_archive(1);
+    let sender = w.writer.sender();
+    let index = crate::archive::open_read(&w.archive.paths.index_db()).unwrap();
+    index.execute_batch("BEGIN").unwrap();
+    let count = || {
+        index
+            .scalar::<i64>("SELECT count(*) FROM message", [])
+            .unwrap()
+    };
+    assert_eq!(count(), 0);
+
+    for committed in sender.store_group(group(&w, &["seed"])).unwrap() {
+        committed.unwrap();
+    }
+
+    let history = sender
+        .enqueue_group(group(&w, &["history"]), Waits::Sender)
+        .unwrap();
+    sender.0.capture.wait_handed_on();
+    let live = sender.enqueue_live_group(group(&w, &["new-live"])).unwrap();
+    for result in live
+        .recv_timeout(Duration::from_secs(10))
+        .expect("live writes proceed")
+    {
+        result.unwrap();
+    }
+    assert!(matches!(
+        history.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+    assert_eq!(count(), 0);
+    assert_eq!(read(&w).len(), 2);
+
+    index.execute_batch("ROLLBACK").unwrap();
+    for result in history
+        .recv_timeout(Duration::from_secs(10))
+        .expect("catch-up resumes")
+    {
+        result.unwrap();
+    }
+    assert_eq!(read(&w).len(), 3);
+}
+
 #[test]
 fn background_counts_read_committed_branch_marks() {
     let w = test_archive();

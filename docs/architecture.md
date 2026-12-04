@@ -252,7 +252,7 @@ data sync every commit: each archive database commits with SQLite's
 `synchronous=FULL`, its log synced before the commit is acknowledged or
 anything is written after it, and segments sync before their blob rows
 commit. `index.db` is rebuilt from those, so it commits with `NORMAL`, in
-batches, and its log is copied into its file between two batches
+batches, and a separate connection copies its log into its file
 ([Index commits](#index-commits)). A
 writer's sync happens after the commit is visible and outside the lock
 readers take to start a read, so a read never waits for a disk sync; a power
@@ -540,14 +540,22 @@ carries in memory from the range before, and reads the index again only
 after a flush, which commits the batch.
 
 **The log.** A page that many groups of a batch write goes to the index's
-write-ahead log once, when the batch commits. After a commit that leaves the
-log at 64 MiB or more, a thread copies the whole log into the index file
-while the writer holds back the work nobody waits for; nothing is written to
-the log during the copy, so each page in it is copied once, and the next
-batch finds the log wholly copied and writes it again from its start. Work
-somebody waits for is written during a copy all the same, and the log then
-starts over after a later batch. Each full-text file's thread does the same
-for its own log.
+write-ahead log once, when the batch commits. As the main log takes in another
+64 MiB of committed frames, a checkpoint on a separate connection copies
+whatever the active snapshots allow. It can run during a write. The writer
+uses the frame count of the current log, which can start over inside a file
+that already occupies more space. After an unsuccessful copy, additional
+frames or pressure are needed before requesting another.
+
+At 256 MiB of committed frames, background parses and derived writes wait
+while the checkpoint thread tries to truncate the main log. A reader that
+still needs the WAL can prevent truncation even after its frames have all been
+copied. The thread retries at 250 ms intervals without waiting for SQLite
+locks. Foreground work continues and can take the log over the background
+limit, as can a batch already in flight. The writer's record gives checkpoint
+attempts, incomplete attempts, the largest reported backlog remaining and
+successful pressure truncations. Each full-text writer copies its own log
+between writes.
 
 **The archive files inside a batch.** The writer's connection has
 `inputs.db` and `authored.db` attached, and a transaction that reads an
