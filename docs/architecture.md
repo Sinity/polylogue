@@ -513,9 +513,10 @@ This is the one write path: a single live
 append is a batch of one group, a catch-up is batches of many.
 
 **Preparing message claims.** Within an open transaction, the writer
-composes against a temporary table of its changes and the committed claims.
-That table rolls back with the transaction or its savepoints. Before the
-main commit, independent file writers make those changes durable. The main
+composes against pending and committed claims. Pending rows stay in memory
+and a temporary table holds their lookup keys. The keys roll back with the
+transaction or its savepoints. Before the main commit, independent file
+writers take the pending rows and make them durable. The main
 commit publishes their generation with the parse positions and composed
 rows. After publication the file workers can copy their WAL without
 waiting for the publishing transaction's snapshots. An abandoned

@@ -1002,8 +1002,8 @@ fn write_new_messages(
             Value::Integer(position(row.end.max(row.offset))? - offset),
             Value::Integer(places[i].0),
             Value::Integer(places[i].1),
-            optional(message.at.map(Timestamp::unix_ms)),
             optional(message_order_times[i]),
+            optional(message.at.map(Timestamp::unix_ms)),
             Value::Text(route.as_str().to_owned()),
             Value::Text(FinishState::of(message, route).as_str().to_owned()),
             Value::Text(
@@ -1040,14 +1040,7 @@ fn write_new_messages(
             }
         }
     }
-    insert_rows(
-        tx,
-        "INSERT OR REPLACE INTO message_parse_pending(input_pk,chain,message_id,session_id,source_start,source_length,
-             position,record_position,at,order_time,route,finish_state,id_kind,hash,layout,
-             response_key,content_name,content_group,content_start,content_length)",
-        20,
-        &parses,
-    )?;
+    crate::message_claims::pending::stage(tx, parses)?;
     insert_rows(
         tx,
         "INSERT INTO parse_text(input_pk,chain,document,item,position,text_id)",
@@ -1290,15 +1283,7 @@ fn write_messages(
                 "INSERT INTO message_parse_pending(input_pk,chain,message_id,session_id,source_start,source_length,position,record_position,
                      at,route,finish_state,id_kind,hash,layout,response_key,content_name,
                      content_group,content_start,content_length,order_time)
-                 VALUES (?1,?2,?3,?4,?5,?6-?5,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
-                 ON CONFLICT(input_pk,chain,message_id) DO UPDATE SET session_id=excluded.session_id,
-                     source_start=excluded.source_start,source_length=excluded.source_length,position=excluded.position,
-                     record_position=excluded.record_position,at=excluded.at,route=excluded.route,
-                     finish_state=excluded.finish_state,id_kind=excluded.id_kind,hash=excluded.hash,
-                     layout=excluded.layout,response_key=excluded.response_key,content_name=excluded.content_name,
-                     content_group=excluded.content_group,
-                     content_start=excluded.content_start,content_length=excluded.content_length,
-                     order_time=excluded.order_time,removed=0",
+                 VALUES (?1,?2,?3,?4,?5,?6-?5,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
             )?
             .execute(params![
                 chain.input_pk,

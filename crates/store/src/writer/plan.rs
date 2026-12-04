@@ -535,16 +535,10 @@ fn fresh_messages(
     for id in &ids {
         *times.entry(id).or_default() += 1;
     }
-    let mut taken: HashSet<String> = for_keys(
-        conn,
-        "SELECT DISTINCT message_id FROM message_parse
-         WHERE message_id IN (SELECT value FROM json_each(?1))",
-        &ids,
-        None,
-        |row| row.get(0),
-    )?
-    .into_iter()
-    .collect();
+    let mut taken = HashSet::new();
+    for keys in ids.chunks(KEYS_PER_QUERY) {
+        taken.extend(crate::message_claims::existing_ids(conn, keys)?);
+    }
     // An event that arrived before the message it follows is placed again
     // when the message arrives.
     taken.extend(for_keys(

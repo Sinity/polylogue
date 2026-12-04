@@ -11,6 +11,8 @@ use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 
+pub(crate) mod pending;
+
 const FILES: usize = 8;
 const SET: &str = "message_claims_set";
 const POSITION: &str = "message_claims_position";
@@ -83,6 +85,66 @@ fn part(number: usize) -> String {
     format!("claims_{number}")
 }
 
+fn visible_rows(owner: usize, columns: &str, pending: bool) -> String {
+    let name = part(owner);
+    let frontier = format!("(SELECT CAST(value AS INTEGER) FROM main.meta WHERE key='{POSITION}')");
+    let overlay = if pending {
+        " AND NOT EXISTS(SELECT 1 FROM temp.message_claim_slots p
+                         WHERE p.input_pk=r.input_pk AND p.chain=r.chain AND p.message_id=r.message_id)"
+    } else {
+        ""
+    };
+    format!(
+        "SELECT {columns} FROM {name}.message_parse r
+         WHERE r.opened<={frontier} AND (r.closed IS NULL OR r.closed>{frontier}){overlay}"
+    )
+}
+
+/// Finds claimed IDs by their owning file, including IDs stated in two sessions.
+pub(crate) fn existing_ids(conn: &Connection, keys: &[String]) -> Result<Vec<String>> {
+    const CANDIDATES: &str = "message_id IN (SELECT value FROM json_each(?1))";
+    let mut found = Vec::new();
+    let mut collect = |sql: &str, ids: &[&str]| -> Result<()> {
+        if !ids.is_empty() {
+            let mut query = conn.prepare_cached(sql)?;
+            let values = serde_json::to_string(ids)?;
+            for id in query.query_map([values], |row| row.get::<_, String>(0))? {
+                found.push(id?);
+            }
+        }
+        Ok(())
+    };
+    let split = named(conn)?.is_some_and(|set| set != MEMORY);
+    if !split {
+        collect(
+            &format!("SELECT DISTINCT message_id FROM message_parse WHERE {CANDIDATES}"),
+            &keys.iter().map(String::as_str).collect::<Vec<_>>(),
+        )?;
+        return Ok(found);
+    }
+    let overlay = pending::present(conn);
+    let mut owners: [Vec<&str>; FILES] = std::array::from_fn(|_| Vec::new());
+    for id in keys {
+        owners[shard_of(id)].push(id);
+    }
+    for (owner, ids) in owners.iter().enumerate() {
+        let sql = format!(
+            "SELECT DISTINCT message_id FROM ({}) WHERE {CANDIDATES}",
+            visible_rows(owner, "r.message_id", overlay)
+        );
+        collect(&sql, ids)?;
+    }
+    if overlay {
+        collect(
+            &format!(
+                "SELECT DISTINCT message_id FROM temp.message_claim_slots WHERE removed=0 AND {CANDIDATES}"
+            ),
+            &keys.iter().map(String::as_str).collect::<Vec<_>>(),
+        )?;
+    }
+    Ok(found)
+}
+
 /// Connects existing SQL readers to the claims at their main index snapshot.
 /// The writer also sees its pending claim changes inside the same savepoint.
 pub(crate) fn attach(conn: &Connection, writable: bool) -> Result<()> {
@@ -106,14 +168,12 @@ pub(crate) fn attach(conn: &Connection, writable: bool) -> Result<()> {
             "DROP VIEW temp.composed_message_parse;
              DROP VIEW temp.current_message_parse;
              DROP VIEW temp.message_parse;
-             DROP TABLE IF EXISTS temp.message_parse_pending;",
+             DROP VIEW IF EXISTS temp.message_parse_pending;
+             DROP TABLE IF EXISTS temp.message_claim_slots;",
         )?;
         for number in 0..FILES {
             conn.execute("DETACH DATABASE ?1", [part(number)])?;
         }
-    }
-    if writable || memory {
-        create_pending(conn)?;
     }
     let mut rows = Vec::new();
     if !memory {
@@ -134,46 +194,18 @@ pub(crate) fn attach(conn: &Connection, writable: bool) -> Result<()> {
                     "message claim file {number} belongs to another index"
                 )));
             }
-            let frontier =
-                format!("(SELECT CAST(value AS INTEGER) FROM main.meta WHERE key='{POSITION}')");
-            let pending = if writable {
-                " AND NOT EXISTS(SELECT 1 FROM temp.message_parse_pending p
-                    WHERE p.input_pk=r.input_pk AND p.chain=r.chain AND p.message_id=r.message_id)"
-            } else {
-                ""
-            };
-            rows.push(format!(
-                "SELECT {COLUMNS} FROM {name}.message_parse r
-                 WHERE r.opened<={frontier} AND (r.closed IS NULL OR r.closed>{frontier}){pending}"
-            ));
+            rows.push(visible_rows(number, COLUMNS, writable));
         }
     }
     if writable || memory {
-        rows.push(format!(
-            "SELECT {COLUMNS} FROM temp.message_parse_pending WHERE removed=0"
-        ));
+        rows.push(format!("SELECT {COLUMNS} FROM temp.message_parse_pending"));
     }
     conn.execute_batch(&format!(
         "CREATE TEMP VIEW message_parse AS {};\n{VIEWS}",
         rows.join(" UNION ALL ")
     ))?;
     if writable || memory {
-        // An update or delete in a savepoint shadows that key in the read
-        // view. Rolling the savepoint back restores the underlying version.
-        let new = COLUMNS
-            .split(',')
-            .map(|c| format!("NEW.{}", c.trim()))
-            .collect::<Vec<_>>()
-            .join(",");
-        let old = new.replace("NEW.", "OLD.");
-        conn.execute_batch(&format!(
-            "CREATE TEMP TRIGGER message_parse_change INSTEAD OF UPDATE ON message_parse BEGIN
-                INSERT OR REPLACE INTO message_parse_pending({COLUMNS},removed) VALUES ({new},0);
-             END;
-             CREATE TEMP TRIGGER message_parse_delete INSTEAD OF DELETE ON message_parse BEGIN
-                INSERT OR REPLACE INTO message_parse_pending({COLUMNS},removed) VALUES ({old},1);
-             END;"
-        ))?;
+        pending::create(conn)?;
     }
     Ok(())
 }
@@ -260,33 +292,6 @@ pub(crate) fn reclaim(index: &Connection, paths: &crate::paths::HomePaths) -> Re
         )?;
         tx.commit()?;
     }
-    Ok(())
-}
-
-fn create_pending(conn: &Connection) -> Result<()> {
-    let table = SCHEMA
-        .split_once("CREATE INDEX")
-        .expect("schema has indexes")
-        .0
-        .replace(
-            "CREATE TABLE message_parse",
-            "CREATE TEMP TABLE message_parse_pending",
-        )
-        .replace(
-            "  opened            INTEGER NOT NULL,\n  closed            INTEGER,",
-            "  removed           INTEGER NOT NULL DEFAULT 0,",
-        )
-        .replace(
-            "PRIMARY KEY (input_pk, chain, message_id, opened)",
-            "PRIMARY KEY (input_pk, chain, message_id)",
-        );
-    conn.execute_batch(&table)?;
-    // The overlay holds only the open batch, so the claim ID and the
-    // existing chain key cover its hot paths.
-    conn.execute_batch(
-        "CREATE INDEX temp.message_parse_pending_id ON message_parse_pending(message_id);
-         CREATE INDEX temp.message_parse_pending_session ON message_parse_pending(session_id);",
-    )?;
     Ok(())
 }
 
@@ -378,22 +383,7 @@ impl Writers {
         if self.0.is_empty() {
             return Ok(());
         }
-        let mut statement = index.prepare_cached(&format!(
-            "SELECT {COLUMNS},removed FROM temp.message_parse_pending"
-        ))?;
-        let mut staged = statement.query([])?;
-        let mut changes: Vec<Vec<Change>> = (0..FILES).map(|_| Vec::new()).collect();
-        while let Some(row) = staged.next()? {
-            let id = row.get_ref(2)?.as_str().map_err(StoreError::stored_data)?;
-            let owner = shard_of(id);
-            let fields = (0..WIDTH)
-                .map(|field| row.get(field))
-                .collect::<rusqlite::Result<Vec<Value>>>()?;
-            changes[owner].push(Change {
-                row: fields,
-                removed: row.get(WIDTH)?,
-            });
-        }
+        let changes = pending::take(index)?;
         if changes.iter().all(Vec::is_empty) {
             return Ok(());
         }
@@ -436,7 +426,7 @@ impl Writers {
             return Err(error);
         }
         crate::meta_set(index, POSITION, opens)?;
-        index.execute("DELETE FROM temp.message_parse_pending", [])?;
+        index.execute("DELETE FROM temp.message_claim_slots", [])?;
         Ok(())
     }
 

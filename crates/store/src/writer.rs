@@ -910,6 +910,7 @@ impl IndexWriterThread {
         if !self.index.is_autocommit() {
             let _ = self.index.execute_batch("ROLLBACK");
         }
+        crate::message_claims::pending::clear(&self.index);
         Arc::make_mut(&mut self.recent).forget();
         self.foreground_summaries = batch.foreground_before;
         let failure = polylogue_model::Failure::new("an index batch did not commit", error);
@@ -2078,6 +2079,7 @@ impl IndexWriterThread {
             crate::unit::Unit::begin(&self.index)?
         };
         crate::fault::check("write.catch_up_rows", "")?;
+        let claims = crate::message_claims::pending::Unit::begin(&self.index)?;
         let mut meter = record::TransactionMeter::start(&tx);
         let previous = crate::read::completeness::parsing_commit(&tx)?;
         let counter = bump_counter(&tx)?;
@@ -2116,6 +2118,7 @@ impl IndexWriterThread {
                 .commit_parsing(parsed.as_slice(), || tx.commit())?;
             self.claims.published();
         }
+        claims.committed();
         self.foreground_summaries.extend(foreground);
         // Only a unit that took effect has its names remembered: a failed
         // one wrote nothing. Inside an open batch they are remembered
