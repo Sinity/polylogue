@@ -44,16 +44,35 @@ pub(crate) fn write_append(
     if !crate::wire_shapes::admit_export(tx, &b.input.id, chain, b.length, p)? {
         return crate::parse_state::state_of_input(tx, &b.input.id, chain);
     }
-    tx.prepare_cached(
-        "INSERT INTO input_key(id,origin,route) VALUES (?1,?2,?3)
-         ON CONFLICT(id) DO UPDATE SET origin=excluded.origin,route=excluded.route
-         WHERE origin IS NOT excluded.origin OR route IS NOT excluded.route",
-    )?
-    .execute(params![b.input.id, b.input.format, b.input.route.as_str()])?;
-    let input_pk: i64 = tx
-        .prepare_cached("SELECT pk FROM input_key WHERE id=?1")?
-        .query_row([&b.input.id], |row| row.get(0))?;
-    let previous = crate::parse_state::state(tx, input_pk, chain)?;
+    let known: Option<(i64, bool)> = tx
+        .prepare_cached(
+            "SELECT pk, origin IS NOT ?2 OR route IS NOT ?3 FROM input_key WHERE id=?1",
+        )?
+        .query_row(
+            params![b.input.id, b.input.format, b.input.route.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let (input_pk, previous) = match known {
+        Some((pk, changed)) => {
+            if changed {
+                tx.prepare_cached("UPDATE input_key SET origin=?2,route=?3 WHERE pk=?1")?
+                    .execute(params![pk, b.input.format, b.input.route.as_str()])?;
+            }
+            (pk, crate::parse_state::state(tx, pk, chain)?)
+        }
+        None => {
+            let pk = tx
+                .prepare_cached(
+                    "INSERT INTO input_key(id,origin,route) VALUES (?1,?2,?3) RETURNING pk",
+                )?
+                .query_row(
+                    params![b.input.id, b.input.format, b.input.route.as_str()],
+                    |row| row.get(0),
+                )?;
+            (pk, ChainState::Unparsed)
+        }
+    };
     if w.replacement && previous.seen_to() > b.length {
         return Err(StoreError::SourceChanged(
             "a longer reading of this chain committed before its replacement",
@@ -65,7 +84,9 @@ pub(crate) fn write_append(
     }
     let source_commit = w.source_commit;
     let next = state::next(&previous, p, b.length)?;
-    if p.reset {
+    // A new input has no parse rows to retract. A known input can have
+    // rows to retract even when its chain has no saved parse position.
+    if p.reset && known.is_some() {
         parses::delete(tx, w.changes, input_pk, chain, w.replacement, touched)?;
     }
     let committed = Some(source_commit.sequence).filter(|n| *n > 0);
