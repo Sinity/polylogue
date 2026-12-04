@@ -393,15 +393,20 @@ fn takeout_routes_only_declared_products() {
         &[
             ("Takeout/NotebookLM/data.bin", b"bytes"),
             ("Takeout/Mail/message.json", CHAT.as_bytes()),
+            ("Takeout/Mail/export/conversations.json", CHAT.as_bytes()),
         ],
     );
     let members = staged(&source, &Archive::at(&scratch.path().join("encoded")), None).unwrap();
-    assert_eq!(members.len(), 2);
+    assert_eq!(members.len(), 3);
     assert_eq!(
         origin_of(&members, "NotebookLM/data.bin"),
         Some("export-file")
     );
     assert_eq!(origin_of(&members, "Mail/message.json"), None);
+    assert_eq!(
+        origin_of(&members, "Mail/export/conversations.json"),
+        Some("chatgpt")
+    );
     assert_eq!(
         members
             .iter()
