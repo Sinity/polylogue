@@ -12,10 +12,9 @@ pub struct QueryPage {
     pub rows: Vec<Value>,
     pub more: bool,
 }
-/// Exact counts are reused only within the read position that produced them.
+/// Exact counts keyed by the compiled query and the revisions it reads.
 #[derive(Default)]
 pub(crate) struct CountCache {
-    position: Option<polylogue_model::ReadPosition>,
     entries: std::collections::VecDeque<(blake3::Hash, (u64, u64))>,
 }
 
@@ -157,7 +156,7 @@ impl Reader<'_> {
             Ok(QueryPage { rows, more })
         })
     }
-    /// Reuse the exact count only for the same bound query and read position.
+    /// Reuse the exact count for the same query and source revisions.
     /// Called after all page presentation, under the request's original bound.
     pub fn query_count(&self, program: &Program) -> Result<Option<(u64, u64)>, SelectionError> {
         let count = || self.count_at_position(program);
@@ -182,33 +181,37 @@ impl Reader<'_> {
     }
 
     fn count_at_position(&self, program: &Program) -> Result<(u64, u64), SelectionError> {
-        let position = self.read_position()?;
+        let mut position = self.read_position()?;
         let sql = program.statements.count(program.counts_near);
+        // The compiler qualifies every reference to the query archive.
+        // Recording a run only changes counts whose SQL reads that archive.
+        if !sql.contains("queries.") {
+            position.queries = 0;
+        }
+        // The compiler resolves the current time into SQL or bound values.
+        // Calendar functions also consult the logical day at execution.
         let key = blake3::hash(
             &serde_json::to_vec(&(
                 &sql,
                 &program.params,
-                &program.clock,
+                program.clock.day.wire(),
                 &program.near,
                 &program.incomplete,
                 crate::sql_functions::similarity_count_inputs(),
                 self.index_identity()?,
+                position,
             ))
             .map_err(crate::StoreError::from)?,
         );
+        if let Some((_, count)) = self
+            .count_cache()
+            .lock()
+            .or_internal("count cache lock poisoned")?
+            .entries
+            .iter()
+            .find(|(entry, _)| *entry == key)
         {
-            let mut cache = self
-                .count_cache()
-                .lock()
-                .or_internal("count cache lock poisoned")?;
-            if cache.position.as_ref() == Some(&position) {
-                if let Some((_, count)) = cache.entries.iter().find(|(entry, _)| *entry == key) {
-                    return Ok(*count);
-                }
-            } else {
-                cache.position = Some(position.clone());
-                cache.entries.clear();
-            }
+            return Ok(*count);
         }
         crate::read::limit::ReadLimit::set_stage("count");
         let counted = self.with_clock(&program.clock, || {
@@ -218,8 +221,7 @@ impl Reader<'_> {
             .count_cache()
             .lock()
             .or_internal("count cache lock poisoned")?;
-        if cache.position.as_ref() == Some(&position) {
-            // This bounded cache evicts reusable answers, never query rows.
+        if !cache.entries.iter().any(|(entry, _)| *entry == key) {
             if cache.entries.len() == 64 {
                 cache.entries.pop_front();
             }

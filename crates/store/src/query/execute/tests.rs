@@ -528,6 +528,48 @@ fn a_cached_count_is_reused_by_the_next_reader_and_page() {
 }
 
 #[test]
+fn recorded_history_only_invalidates_counts_that_read_it() {
+    use crate::{ConnectionClass, cancellation::Cancellation, read::limit::ReadLimit};
+
+    let fixture = archive_of(vec![one_prompt("test:a")]);
+    let pool = fixture.reads().unwrap();
+    let count = |query, opts: &crate::query::Options, expected| {
+        let program = crate::query::compile(query, opts).unwrap();
+        let limit = ReadLimit::without_deadline(Cancellation::default());
+        let reader = pool.checkout(ConnectionClass::Interactive, &limit).unwrap();
+        assert_eq!(reader.query_count(&program).unwrap(), Some((expected, 0)));
+        limit
+            .stage_timings()
+            .iter()
+            .any(|(stage, _)| *stage == "count")
+    };
+    let opts = crate::query::Options {
+        fields: vec![],
+        ..options()
+    };
+    assert!(count("sessions", &opts, 1));
+    assert!(count("queries", &opts, 0));
+
+    let object =
+        polylogue_query::plan::prepare("sessions", &polylogue_query::Bindings::default(), |_| {
+            Ok(())
+        })
+        .unwrap()
+        .query_object()
+        .unwrap();
+    fixture.writer.archive().query_object(object, None).unwrap();
+
+    let mut fresh = opts;
+    fresh.clock.now = "2026-10-29T12:00:01Z".parse().unwrap();
+    assert!(!count("sessions", &fresh, 1));
+    assert!(count("queries", &fresh, 1));
+    let bounded = "messages where since:1d";
+    assert!(count(bounded, &fresh, 0));
+    fresh.clock.now = "1970-01-01T12:00:00Z".parse().unwrap();
+    assert!(count(bounded, &fresh, 1));
+}
+
+#[test]
 fn cached_counts_follow_the_resolved_calendar() {
     let fixture = WriterArchive::new();
     let pool = fixture.reads().unwrap();
