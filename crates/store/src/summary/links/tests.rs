@@ -203,8 +203,7 @@ fn compound_commands_keep_text_and_result_source() {
                 output,
             ),
         );
-        let mut index = rusqlite::Connection::open(w.archive.index_db()).unwrap();
-        crate::content::register_group_body(&index).unwrap();
+        let mut index = crate::archive::open_write(&w.archive.index_db(), 4).unwrap();
         if output_in_body {
             let body = serde_json::to_vec(
                 &json!({"type":"tool_result", "outcome":{"kind":"ok"}, "output":output}),
