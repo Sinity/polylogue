@@ -247,7 +247,7 @@ fn write_connections_append_after_one_another_in_the_same_content_file() {
             let group = Group::compress(value.as_bytes()).unwrap();
             (value, group)
         })
-        .filter(|(_, group)| group.hash[0] as usize % files::STREAMS == 0)
+        .filter(|(_, group)| (group.hash[0] as usize).is_multiple_of(files::STREAMS))
         .take(3)
         .collect();
     // The first connection must refresh its offset after the second writes.
