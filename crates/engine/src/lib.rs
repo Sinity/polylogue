@@ -756,6 +756,9 @@ pub struct Engine {
     collectors: collectors::Collectors,
     pub config: Config,
     pub archive: Archive,
+    /// Kept between runs. Drop the pool before the writer so that queued
+    /// folds are released and workers can finish using the writer.
+    parse_workers: Option<pool::Workers>,
     writer: Writer,
     reads: Arc<ReadPool>,
     import_reads: ReadPool,
@@ -772,8 +775,6 @@ pub struct Engine {
     unconfirmed_observations: std::collections::BTreeSet<PathBuf>,
     /// Where the catch-up sweep of pending stored chains stands.
     catch_up: catch_up::CatchUp,
-    /// The parse workers, kept between runs ([`pool::Workers`]).
-    parse_workers: Option<pool::Workers>,
     /// When an import's parse stops waiting and the import answers.
     import_deadline: Option<Instant>,
     captures: Databases,
@@ -841,6 +842,7 @@ impl Engine {
         Ok(Self {
             config,
             archive,
+            parse_workers: None,
             writer,
             reads,
             import_reads,
@@ -851,7 +853,6 @@ impl Engine {
             watched_loaded: false,
             unconfirmed_observations: Default::default(),
             catch_up: Default::default(),
-            parse_workers: None,
             import_deadline: None,
             captures: Databases::default(),
             rollout_captures: Default::default(),
