@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const BASE_VERSION: u32 = 1;
 /// `writer/parses.rs`, `content.rs`: the layout of parse rows and content groups.
 /// A parser change for one origin moves that origin's parser version instead.
-pub const PARSE_ROWS_VERSION: u32 = 1;
+pub const PARSE_ROWS_VERSION: u32 = 2;
 /// `writer/compose.rs`, `writer/shown.rs`: how session rows are composed.
 pub const COMPOSITION_VERSION: u32 = 1;
 /// `summary.rs`: the summary tables; each session summary keeps its own version there.
@@ -126,6 +126,7 @@ pub fn create_index(conn: &Connection) -> Result<()> {
     } else {
         create_groups(conn)?;
     }
+    crate::message_claims::attach(conn, true)?;
     crate::search::files::attach(conn)
 }
 
@@ -135,6 +136,7 @@ pub(crate) fn create_groups(conn: &Connection) -> Result<()> {
         conn.execute_batch(group.sql)?;
     }
     crate::search::files::create(conn)?;
+    crate::message_claims::create(conn)?;
     crate::archive::index_instance::create(conn)?;
     conn.pragma_update(None, "application_id", FORMAT_ID)?;
     let versions: BTreeMap<&str, GroupIdentity> =
@@ -233,6 +235,9 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
         }
     }
     drop_undeclared(&tx)?;
+    if recompute.contains(&"parse") {
+        crate::message_claims::create(&tx)?;
+    }
     for group in GROUPS {
         stored.insert(group.name.to_owned(), identity(group));
     }

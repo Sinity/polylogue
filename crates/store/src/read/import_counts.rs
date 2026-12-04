@@ -121,7 +121,7 @@ impl Reader<'_> {
             ), related(input, session_id) AS (
                 SELECT i.id, s.session_id FROM selected i JOIN session_parse s ON s.input_pk=i.pk
                 UNION
-                SELECT i.id, m.session_id FROM selected i JOIN message_parse m ON m.input_pk=i.pk
+                SELECT i.id, m.session_id FROM selected i CROSS JOIN message_parse m ON m.input_pk=i.pk
                 UNION
                 SELECT i.id, e.session_id FROM selected i JOIN event_parse e ON e.input_pk=i.pk
                 UNION

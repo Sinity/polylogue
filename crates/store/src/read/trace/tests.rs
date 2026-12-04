@@ -64,8 +64,11 @@ fn trace_maps_a_record_across_every_stored_extent() {
     let mut archive = WriterArchive::new();
     archive.write("trace", prose("trace", 1, 1, "first"));
     archive.write("trace", prose("trace", 2, 2, "second"));
-    let index = Connection::open(archive.archive.index_db()).unwrap();
-    index.execute("UPDATE message_parse SET source_start=1,source_length=2 WHERE message_id='claude-code:trace-p1'",[]).unwrap();
+    let index = crate::archive::open_write(&archive.archive.index_db(), 4).unwrap();
+    crate::message_claims::edit_in_test(&index, |tx| {
+        tx.execute("UPDATE message_parse SET source_start=1,source_length=2 WHERE message_id='claude-code:trace-p1'", [])?;
+        Ok(())
+    }).unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let reader = pool.reader().unwrap();
     let card = reader
@@ -105,8 +108,11 @@ fn trace_states_a_record_beyond_the_reader_checkpoint() {
     let mut archive = WriterArchive::new();
     archive.write("trace", prose("trace", 1, 1, "first"));
     archive.write("trace", prose("trace", 2, 2, "second"));
-    let index = Connection::open(archive.archive.index_db()).unwrap();
-    index.execute("UPDATE message_parse SET source_start=1,source_length=2 WHERE message_id='claude-code:trace-p1'",[]).unwrap();
+    let index = crate::archive::open_write(&archive.archive.index_db(), 4).unwrap();
+    crate::message_claims::edit_in_test(&index, |tx| {
+        tx.execute("UPDATE message_parse SET source_start=1,source_length=2 WHERE message_id='claude-code:trace-p1'", [])?;
+        Ok(())
+    }).unwrap();
     for (parsed_upto, covered) in [(3_i64, true), (2, false)] {
         index.execute("UPDATE parse_state SET parsed_length=?1 WHERE input_pk=(SELECT pk FROM input_key WHERE id='input-trace')",[parsed_upto]).unwrap();
         let pool = crate::ReadPool::open(&archive.archive).unwrap();
@@ -147,14 +153,15 @@ fn trace_preserves_missing_range_and_checks_block_span_and_call_identity() {
                 .is_none()
         );
     }
-    let index = Connection::open(archive.archive.index_db()).unwrap();
-    index
-        .execute(
+    let index = crate::archive::open_write(&archive.archive.index_db(), 4).unwrap();
+    crate::message_claims::edit_in_test(&index, |tx| {
+        tx.execute(
             "UPDATE message_parse SET source_length=0 WHERE message_id='claude-code:trace-p1'",
             [],
-        )
-        .unwrap();
-    index.execute("DELETE FROM parse_state WHERE input_pk=(SELECT pk FROM input_key WHERE id='input-trace')",[]).unwrap();
+        )?;
+        tx.execute("DELETE FROM parse_state WHERE input_pk=(SELECT pk FROM input_key WHERE id='input-trace')",[])?;
+        Ok(())
+    }).unwrap();
     let reader = pool.reader().unwrap();
     let card = reader
         .record_chain(&Reference::parse("message:claude-code:trace-p1").unwrap())
@@ -187,7 +194,7 @@ fn trace_refuses_a_call_id_two_messages_share() {
     let mut archive = WriterArchive::new();
     archive.write("trace", bash("trace", 2, 2, "printf one", true, "one"));
     archive.write("trace", bash("trace", 3, 3, "printf two", true, "two"));
-    let index = Connection::open(archive.archive.index_db()).unwrap();
+    let index = crate::archive::open_write(&archive.archive.index_db(), 4).unwrap();
     index
         .execute("UPDATE tool_call SET call_id='t2' WHERE call_id='t3'", [])
         .unwrap();
@@ -244,8 +251,11 @@ fn trace_states_when_the_reader_checkpoint_stops_before_the_record() {
     let mut archive = WriterArchive::new();
     archive.write("trace", prose("trace", 1, 1, "first"));
     archive.write("trace", prose("trace", 2, 2, "second"));
-    let index = Connection::open(archive.archive.index_db()).unwrap();
-    index.execute("UPDATE message_parse SET source_start=1,source_length=2 WHERE message_id='claude-code:trace-p1'",[]).unwrap();
+    let index = crate::archive::open_write(&archive.archive.index_db(), 4).unwrap();
+    crate::message_claims::edit_in_test(&index, |tx| {
+        tx.execute("UPDATE message_parse SET source_start=1,source_length=2 WHERE message_id='claude-code:trace-p1'", [])?;
+        Ok(())
+    }).unwrap();
     index.execute("UPDATE parse_state SET parsed_length=0 WHERE input_pk=(SELECT pk FROM input_key WHERE id='input-trace')",[]).unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let reader = pool.reader().unwrap();
@@ -280,7 +290,8 @@ fn trace_seeks_only_the_message_and_its_unique_aliases() {
         );
     }
     let index = crate::archive::open_write(&archive.archive.index_db(), 64).unwrap();
-    index
+    crate::message_claims::edit_in_test(&index, |tx| {
+        tx
         .execute_batch(
             "INSERT INTO session_alias(input_pk,chain,session_id,alias)
              SELECT pk,1,'claude-code:trace','claude-code:copy' FROM input_key WHERE id='input-trace'
@@ -291,7 +302,9 @@ fn trace_seeks_only_the_message_and_its_unique_aliases() {
              UNION ALL SELECT pk,1,'claude-code:other','claude-code:trace' FROM input_key WHERE id='input-other';
              UPDATE message_parse SET route='copy' WHERE message_id='claude-code:copy~answer';",
         )
-        .unwrap();
+        ?;
+        Ok(())
+    }).unwrap();
     let pool = archive.reads().unwrap();
     let expected = vec![
         TraceSource {
@@ -324,10 +337,11 @@ fn trace_seeks_only_the_message_and_its_unique_aliases() {
         query.get_status(StatementStatus::VmStep)
     };
     let before = measure();
-    index
+    crate::message_claims::edit_in_test(&index, |tx| {
+        tx
         .execute_batch(
             "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2000)
-             INSERT INTO message_parse(
+             INSERT INTO message_parse_pending(
                 input_pk,chain,message_id,session_id,source_start,source_length,position,
                 record_position,route,finish_state,id_kind,hash,layout,content_group,content_start,content_length
              )
@@ -336,7 +350,9 @@ fn trace_seeks_only_the_message_and_its_unique_aliases() {
                 p.content_group,p.content_start,p.content_length
              FROM n CROSS JOIN message_parse p WHERE p.message_id='claude-code:other~answer';",
         )
-        .unwrap();
+        ?;
+        Ok(())
+    }).unwrap();
     let after = measure();
     assert!(
         after <= before + 500,

@@ -12,4 +12,5 @@ xtask = "run --quiet --locked -p xtask --"
 # memory statistics are off, and each connection keeps its own page cache.
 # Keep the measured 18-page statement journal in memory. Larger journals
 # still spill. The writer continues to use FILE temporary storage for SQL.
-LIBSQLITE3_FLAGS = "-DSQLITE_ENABLE_DBPAGE_VTAB -DSQLITE_DEFAULT_MEMSTATUS=0 -USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_STMTJRNL_SPILL=131072"
+# Index readers attach the archive, full-text files and message claim files.
+LIBSQLITE3_FLAGS = "-DSQLITE_ENABLE_DBPAGE_VTAB -DSQLITE_DEFAULT_MEMSTATUS=0 -USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_STMTJRNL_SPILL=131072 -DSQLITE_MAX_ATTACHED=24"

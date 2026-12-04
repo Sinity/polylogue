@@ -502,6 +502,7 @@ fn touch_copy(tx: &Connection, alias: &str, touched: &mut ChangedNames) -> Resul
 /// One stored parse of a message, as far as a step continuing the chain
 /// needs it.
 struct StoredMessageParse {
+    order_time: Option<i64>,
     start: i64,
     hash: Vec<u8>,
     layout: Vec<u8>,
@@ -767,7 +768,7 @@ const ROWS_PER_INSERT: usize = 100;
 
 /// Inserts `rows` with `head` (`INSERT INTO t(c1,...)`), a statement per
 /// [`ROWS_PER_INSERT`] rows of `width` values each.
-pub(super) fn insert_rows(
+pub(crate) fn insert_rows(
     tx: &Connection,
     head: &str,
     width: usize,
@@ -1041,7 +1042,7 @@ fn write_new_messages(
     }
     insert_rows(
         tx,
-        "INSERT INTO message_parse(input_pk,chain,message_id,session_id,source_start,source_length,
+        "INSERT OR REPLACE INTO message_parse_pending(input_pk,chain,message_id,session_id,source_start,source_length,
              position,record_position,at,order_time,route,finish_state,id_kind,hash,layout,
              response_key,content_name,content_group,content_start,content_length)",
         20,
@@ -1194,7 +1195,7 @@ fn write_messages(
         };
         let stored: Option<StoredMessageParse> = tx
             .prepare_cached(
-                "SELECT source_start,hash,layout,content_group FROM message_parse WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
+                "SELECT source_start,hash,layout,content_group,order_time FROM message_parse WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
             )?
             .query_row(params![chain.input_pk, chain.chain, id], |r| {
                 Ok(StoredMessageParse {
@@ -1202,6 +1203,7 @@ fn write_messages(
                     hash: r.get(1)?,
                     layout: r.get(2)?,
                     group: r.get(3)?,
+                    order_time: r.get(4)?,
                 })
             })
             .optional()?;
@@ -1285,17 +1287,18 @@ fn write_messages(
             let route = row.route(chain.route);
             let message = &row.message;
             tx.prepare_cached(
-                "INSERT INTO message_parse(input_pk,chain,message_id,session_id,source_start,source_length,position,record_position,
+                "INSERT INTO message_parse_pending(input_pk,chain,message_id,session_id,source_start,source_length,position,record_position,
                      at,route,finish_state,id_kind,hash,layout,response_key,content_name,
-                     content_group,content_start,content_length)
-                 VALUES (?1,?2,?3,?4,?5,?6-?5,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
+                     content_group,content_start,content_length,order_time)
+                 VALUES (?1,?2,?3,?4,?5,?6-?5,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
                  ON CONFLICT(input_pk,chain,message_id) DO UPDATE SET session_id=excluded.session_id,
                      source_start=excluded.source_start,source_length=excluded.source_length,position=excluded.position,
                      record_position=excluded.record_position,at=excluded.at,route=excluded.route,
                      finish_state=excluded.finish_state,id_kind=excluded.id_kind,hash=excluded.hash,
                      layout=excluded.layout,response_key=excluded.response_key,content_name=excluded.content_name,
                      content_group=excluded.content_group,
-                     content_start=excluded.content_start,content_length=excluded.content_length",
+                     content_start=excluded.content_start,content_length=excluded.content_length,
+                     order_time=excluded.order_time,removed=0",
             )?
             .execute(params![
                 chain.input_pk,
@@ -1317,6 +1320,7 @@ fn write_messages(
                 content.group,
                 content.start,
                 content.length,
+                stored.as_ref().and_then(|prior| prior.order_time),
             ])?;
             kept.entry(session.clone()).or_default().push(place);
         } else {

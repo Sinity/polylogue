@@ -15,14 +15,6 @@ pub struct InPlaceStep {
 }
 
 pub const STEPS: &[InPlaceStep] = &[
-    // No query reads message parses by their content hash alone, and each
-    // entry was a page of its own written per message.
-    InPlaceStep {
-        name: "drop message_parse_hash",
-        group: "parse",
-        unless_index: None,
-        sql: "DROP INDEX IF EXISTS message_parse_hash;",
-    },
     InPlaceStep {
         name: "identify asset sidecars by original container and blob",
         group: "parse",

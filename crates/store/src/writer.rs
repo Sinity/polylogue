@@ -364,6 +364,7 @@ impl Writer {
         queue.published.publish(index_position(&index)?);
         let recent = Arc::new(plan::RecentWrites::start(&index)?);
         let mut inner = IndexWriterThread {
+            claims: crate::message_claims::Writers::open(&index)?,
             recent,
             foreground_summaries: HashSet::new(),
             batch: None,
@@ -712,6 +713,7 @@ struct IndexWriterThread {
     /// applies. Queue priority belongs to this writer; pending rows remain
     /// the durable record after it stops.
     foreground_summaries: HashSet<i64>,
+    claims: crate::message_claims::Writers,
     /// The index transaction the writer has open across turns.
     batch: Option<OpenBatch>,
     /// Search entries are settled in the open batch
@@ -837,10 +839,12 @@ impl IndexWriterThread {
             return;
         };
         let started = std::time::Instant::now();
-        let committed = self.census.commit_parsing(&batch.parsed, || {
-            crate::fault::check("write.batch_commit", "")?;
-            crate::timing::time(crate::timing::PassStage::Commit, || {
-                Ok(self.index.execute_batch("COMMIT")?)
+        let committed = self.claims.prepare(&self.index).and_then(|()| {
+            self.census.commit_parsing(&batch.parsed, || {
+                crate::fault::check("write.batch_commit", "")?;
+                crate::timing::time(crate::timing::PassStage::Commit, || {
+                    Ok(self.index.execute_batch("COMMIT")?)
+                })
             })
         });
         match committed {
@@ -2088,6 +2092,7 @@ impl IndexWriterThread {
             tx.commit()?;
             batch.parsed.extend(parsed);
         } else {
+            self.claims.prepare(&tx)?;
             self.census
                 .commit_parsing(parsed.as_slice(), || tx.commit())?;
         }

@@ -45,6 +45,7 @@ pub mod items;
 pub mod lineage;
 mod live;
 pub mod log;
+mod message_claims;
 pub mod summary;
 pub use live::{
     FollowSnapshot, FollowedCall, FollowedMessage, LiveDetail, LiveEditedFiles, LiveRoot,

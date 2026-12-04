@@ -619,6 +619,7 @@ pub fn open_write(path: &Path, cache_mib: i64) -> Result<Connection> {
     crate::row_keys::watch_inserts(&conn)?;
     writer_settings(&conn, cache_mib)?;
     conn.pragma_update(None, "wal_autocheckpoint", WAL_AUTOCHECKPOINT)?;
+    crate::message_claims::attach(&conn, true)?;
     crate::search::files::attach(&conn)?;
     Ok(conn)
 }
@@ -718,6 +719,7 @@ fn open_read_connection(path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "temp_store", "file")?;
     conn.pragma_update(Some("temp"), "cache_size", -1024)?;
     crate::sql_functions::register(&conn)?;
+    crate::message_claims::attach(&conn, false)?;
     crate::search::files::attach(&conn)?;
     Ok(conn)
 }

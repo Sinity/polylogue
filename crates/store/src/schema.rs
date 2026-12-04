@@ -99,6 +99,7 @@ pub fn ensure_index(conn: &Connection) -> Result<GroupCheck> {
             check => check,
         }
     };
+    crate::message_claims::attach(conn, true)?;
     crate::search::files::attach(conn)?;
     Ok(check)
 }

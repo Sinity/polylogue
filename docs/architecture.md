@@ -512,6 +512,14 @@ empty transaction. Later units use savepoints to preserve earlier writes.
 This is the one write path: a single live
 append is a batch of one group, a catch-up is batches of many.
 
+**Preparing message claims.** Within an open transaction, the writer
+composes against a temporary table of its changes and the committed claims.
+That table rolls back with the transaction or its savepoints. Before the
+main commit, independent file writers make those changes durable. The main
+commit publishes their generation with the parse positions and composed
+rows. An abandoned generation stays invisible. The next preparation
+discards its rows and restores the versions it would have retired.
+
 **What a reader sees.** Nothing of the open batch until it commits, then all
 of it at once. A reader never sees part of a group, and never rows without
 the session rows composed from them. Summaries and search entries are

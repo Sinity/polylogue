@@ -49,50 +49,6 @@ CREATE TABLE session_alias (
 CREATE INDEX session_alias_name ON session_alias(alias, session_id);
 CREATE INDEX session_alias_session ON session_alias(session_id);
 
--- One chain's parse of a message: where and in which order the chain states
--- it, and its content as a piece of a content group.
-CREATE TABLE message_parse (
-  input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
-  chain             INTEGER NOT NULL,
-  message_id        TEXT NOT NULL,
-  session_id        TEXT NOT NULL,
-  source_start      INTEGER NOT NULL,
-  source_length     INTEGER NOT NULL CHECK (source_length >= 0),
-  position          INTEGER NOT NULL,
-  record_position   INTEGER NOT NULL,
-  order_time        INTEGER,
-  at                INTEGER,
-  route             TEXT NOT NULL,
-  finish_state      TEXT NOT NULL,           -- complete | in_progress | ... (model Completion)
-  id_kind           TEXT NOT NULL,
-  hash              BLOB NOT NULL,
-  layout            BLOB NOT NULL,
-  response_key      TEXT,
-  content_name      TEXT,
-  content_group     INTEGER NOT NULL REFERENCES content_group(id),
-  content_start     INTEGER NOT NULL,
-  content_length    INTEGER NOT NULL,
-  PRIMARY KEY (input_pk, chain, message_id)
-) STRICT;
-CREATE INDEX message_parse_id ON message_parse(message_id);
-CREATE INDEX message_parse_session ON message_parse(session_id);
-CREATE INDEX message_parse_position ON message_parse(input_pk, chain, session_id, position, record_position);
-CREATE INDEX message_parse_start ON message_parse(input_pk, chain, source_start);
-CREATE INDEX message_parse_response ON message_parse(input_pk, chain, response_key) WHERE response_key IS NOT NULL;
-CREATE INDEX message_parse_content ON message_parse(input_pk, chain, content_name, source_start) WHERE content_name IS NOT NULL;
-CREATE INDEX message_parse_group ON message_parse(content_group);
-
--- The message parses an input still holds: a content-named message a more
--- recent parsed chain of its input (by latest revision) no longer holds is
--- gone from that input.
-CREATE VIEW current_message_parse AS
-SELECT * FROM message_parse r
-WHERE NOT (r.id_kind = 'content' AND EXISTS(SELECT 1 FROM parse_state p
-  WHERE p.input_pk = r.input_pk AND p.state = 'parsed'
-    AND coalesce(p.latest_revision, p.chain) > coalesce(
-      (SELECT q.latest_revision FROM parse_state q WHERE q.input_pk = r.input_pk AND q.chain = r.chain),
-      r.chain)));
-
 -- One block's text in a parse's message or document body.
 CREATE TABLE parse_text (
   input_pk          INTEGER NOT NULL REFERENCES input_key(pk),

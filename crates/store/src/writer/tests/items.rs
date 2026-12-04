@@ -259,7 +259,7 @@ fn identical_lower_priority_messages_leave_items_unchanged() {
     .unwrap();
     w.writer.flush().unwrap();
     let before = stored(&w, "s");
-    let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+    let conn = crate::archive::open_write(&w.archive.index_db(), 4).unwrap();
     conn.execute_batch(
         "CREATE TABLE test_message_updates(n INTEGER NOT NULL);
          INSERT INTO test_message_updates VALUES(0);
@@ -317,7 +317,7 @@ fn a_new_citation_chain_does_not_reread_unchanged_message_items() {
         w.writer.flush().unwrap()
     });
     assert!(report.errors.is_empty(), "{:?}", report.errors);
-    let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+    let conn = crate::archive::open_write(&w.archive.index_db(), 4).unwrap();
     assert_eq!(
         conn.query_row(
             "SELECT count(*) FROM message WHERE source_chain=2",
@@ -421,7 +421,7 @@ fn removing_a_redundant_source_invalidates_derivations() {
     }
     w.writer.derive().unwrap();
     let before = stored(&w, "s").entries;
-    let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+    let conn = crate::archive::open_write(&w.archive.index_db(), 4).unwrap();
     assert_eq!(
         conn.query_row("SELECT count(*) FROM summary_pending", [], |r| r
             .get::<_, i64>(0))
