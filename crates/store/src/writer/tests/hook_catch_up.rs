@@ -85,6 +85,7 @@ fn summaries(w: &TestArchive, waiting: bool) -> u64 {
     let sender = w.writer.sender();
     let done = crate::summary::Pass::active()
         .unwrap()
+        .during_catch_up(Arc::clone(&sender.0.summary_catch_up.sweeps))
         .run(
             &read,
             &mut |write| write_summary(&sender, write),
@@ -212,6 +213,60 @@ fn historical_hook_files_share_a_summary_after_their_last_change() {
     assert_eq!(summaries(&together, true), 1);
     assert_counts(&together, MESSAGES as i64, HOOKS as i64);
     assert_eq!(entries(&together), found);
+    pause.release();
+}
+
+#[test]
+fn a_stored_sweep_defers_expensive_historical_refolds_until_its_end() {
+    let w = test_archive();
+    let sender = w.writer.sender();
+    let pause = sender.pause_derive_for_test();
+    let messages = 4_096;
+    opening(&w, messages);
+    pause.wait().unwrap();
+    assert_eq!(summaries(&w, true), 1);
+
+    let replay = sender.summary_catch_up();
+    for n in [2, 1, 0] {
+        background(&w, hooks(&format!("stored-{n}"), [n]));
+        set_waiting_since(&w, -1);
+        assert_eq!(summaries(&w, false), 0);
+        assert_eq!(sender.summaries_pending().unwrap(), 1);
+    }
+
+    // A reader gets current rows even though the sweep still owns the mark.
+    let read = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let (reply, received) = sync_channel(1);
+    crate::summary::Pass::active()
+        .unwrap()
+        .during_catch_up(Arc::clone(&sender.0.summary_catch_up.sweeps))
+        .answer(
+            &read,
+            &mut |write| write_summary(&sender, write),
+            &|| false,
+            vec![crate::summary::ask::SummaryRequest {
+                session: sid("s"),
+                reply,
+            }],
+        )
+        .unwrap();
+    assert!(received.try_recv().unwrap().unwrap());
+    assert_counts(&w, messages as i64, 3);
+
+    let mut live = hooks("live-during-stored-sweep", [3]);
+    live.input.route = Route::Recorded;
+    live.parse[0].parsed_upto = 50;
+    live.parse[0].at_end = false;
+    foreground_rows(&w, w.commit_source(live, &SOURCE_RECORD).unwrap());
+    set_waiting_since(&w, -1);
+    assert_eq!(summaries(&w, false), 1);
+
+    background(&w, hooks("last-stored", [4]));
+    set_waiting_since(&w, -1);
+    assert_eq!(summaries(&w, false), 0);
+    drop(replay);
+    assert_eq!(summaries(&w, false), 1);
+    assert_counts(&w, messages as i64, 5);
     pause.release();
 }
 

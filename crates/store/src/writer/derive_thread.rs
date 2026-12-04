@@ -8,10 +8,43 @@
 //! pass in progress, or at once when none runs.
 
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
+use std::sync::{OnceLock, Weak};
 
 /// The summary thread's name.
 pub(super) const THREAD: &str = "polylogue-derive";
+
+#[derive(Default, Debug)]
+pub(super) struct CatchUpState {
+    pub(super) sweeps: Arc<AtomicUsize>,
+    requests: OnceLock<Weak<Sender<DeriveWaiter>>>,
+}
+
+/// A stored-input sweep whose future writes may reach summaries already folded.
+/// Pending background summaries become eligible again when the last sweep ends.
+#[derive(Debug)]
+pub struct SummaryCatchUp(Arc<CatchUpState>);
+
+impl Drop for SummaryCatchUp {
+    fn drop(&mut self) {
+        if self.0.sweeps.fetch_sub(1, Ordering::Release) == 1
+            && let Some(requests) = self.0.requests.get().and_then(Weak::upgrade)
+        {
+            let _ = requests.send(DeriveWaiter::Nobody);
+        }
+    }
+}
+
+impl WriterSender {
+    /// Coalesces costly background refolds across committed groups of this sweep.
+    /// A request for a session or an explicit derive still takes its pending work.
+    pub fn summary_catch_up(&self) -> SummaryCatchUp {
+        let state = Arc::clone(&self.0.summary_catch_up);
+        state.sweeps.fetch_add(1, Ordering::Release);
+        SummaryCatchUp(state)
+    }
+}
 
 /// Who waits for a derive pass.
 pub(super) enum DeriveWaiter {
@@ -28,7 +61,7 @@ pub(super) enum DeriveWaiter {
 /// The derive thread's handle. Dropping it stops the thread: a computation
 /// in progress is interrupted.
 pub(super) struct DeriveThread {
-    requests: Option<Sender<DeriveWaiter>>,
+    requests: Option<Arc<Sender<DeriveWaiter>>>,
     /// A child of the archive's stop request, also cancelled when the writer ends.
     stopping: crate::cancellation::Cancellation,
     interrupt: Arc<Mutex<Option<rusqlite::InterruptHandle>>>,
@@ -46,8 +79,14 @@ impl DeriveThread {
         cache_mib: i64,
     ) -> Result<Self> {
         let (requests, rx) = channel::<DeriveWaiter>();
+        let requests = Arc::new(requests);
+        queue
+            .summary_catch_up
+            .requests
+            .set(Arc::downgrade(&requests))
+            .expect("only one summary worker serves a writer queue");
         let asking = Arc::clone(&queue.location.summaries);
-        let asked = Mutex::new(requests.clone());
+        let asked = Mutex::new(Arc::clone(&requests));
         let registration = asking.serve(move |request| {
             if let Ok(asked) = asked.lock()
                 && let Err(refused) = asked.send(DeriveWaiter::Session(request))
@@ -224,10 +263,10 @@ impl Worker {
             let result = crate::timing::time(crate::timing::PassStage::Derive, || {
                 self.pass(&asked, every)
             });
-            waiting_left = self
-                .conn
-                .as_ref()
-                .is_some_and(|conn| crate::summary::any_waiting(conn).unwrap_or(false));
+            waiting_left = self.conn.as_ref().is_some_and(|conn| {
+                let replaying = self.queue.summary_catch_up.sweeps.load(Ordering::Acquire) > 0;
+                crate::summary::any_waiting(conn, replaying).unwrap_or(false)
+            });
             queued.extend(later.into_inner());
             for waiting in waiting {
                 match waiting {
@@ -324,7 +363,8 @@ impl Worker {
         self.open()?;
         let conn = self.conn.as_ref().expect("opened above");
         let pass = crate::summary::Pass::active()?
-            .keeping_end_states(conn, Arc::clone(&self.end_states))?;
+            .keeping_end_states(conn, Arc::clone(&self.end_states))?
+            .during_catch_up(Arc::clone(&self.queue.summary_catch_up.sweeps));
         let queue = &self.queue;
         let stopping = &self.stopping;
         let result = pass.run(

@@ -44,4 +44,11 @@ pub const STEPS: &[InPlaceStep] = &[
         unless_index: Some("field_shape_occurrence_lookup"),
         sql: "CREATE INDEX field_shape_occurrence_lookup ON field_shape_occurrence(input_pk, chain, parser_version, occurrence);",
     },
+    InPlaceStep {
+        name: "store foreground summary priority with its pending mark",
+        group: "summary",
+        unless_index: Some("summary_pending_waiting"),
+        sql: "ALTER TABLE summary_pending ADD COLUMN foreground INTEGER NOT NULL DEFAULT 0;
+              CREATE INDEX summary_pending_waiting ON summary_pending(waiting_since) WHERE waiting_since IS NOT NULL;",
+    },
 ];

@@ -41,7 +41,7 @@ const LATEST_KEPT: i64 = 4;
 /// span fold's time per tool key), and keeping one at every 512th row of a
 /// 39,185-message session stored 95 MB (applied/write-path.md). A change
 /// before the window, which is rare, reads at most half the rows before it.
-const DENSE_ROWS: i64 = 4_096;
+pub(super) const DENSE_ROWS: i64 = 4_096;
 
 /// A run's end state larger than this is not stored: every append to a
 /// long session would write a state of a megabyte. The summary thread keeps

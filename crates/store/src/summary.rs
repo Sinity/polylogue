@@ -35,7 +35,7 @@ use crate::ConnExt as _;
 use crate::{Result, StoreError};
 use polylogue_model::Catalog;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 mod active_path;
 pub(crate) mod ask;
@@ -259,15 +259,14 @@ pub(crate) const SETTLE_AFTER: std::time::Duration = std::time::Duration::from_s
 /// wait for a quiet interval across input boundaries. Foreground priority
 /// lasts until that pending summary applies, including across later
 /// background writes. Resolve stated names before comparing priorities so
-/// aliases of one session share its deadline. Return the foreground rows
-/// to remember only after this unit commits.
+/// aliases of one session share its deadline. Priority follows the pending
+/// mark in the transaction that changed the session.
 pub(crate) fn settle(
     conn: &Connection,
     settled: &[String],
     waiting: &[String],
     background: &[String],
-    foreground: &HashSet<i64>,
-) -> Result<BTreeSet<i64>> {
+) -> Result<()> {
     let mut named = conn.prepare_cached(
         "SELECT n.session_pk FROM session_name n
          JOIN summary_pending p ON p.session_pk = n.session_pk
@@ -287,39 +286,59 @@ pub(crate) fn settle(
     let background = resolve(background)?;
     let now = polylogue_model::Timestamp::from(jiff::Timestamp::now()).unix_ms();
     for row in background {
-        if !foreground.contains(&row) && !settled.contains(&row) && !waiting.contains(&row) {
+        if !settled.contains(&row) && !waiting.contains(&row) {
             conn.prepare_cached(
-                "UPDATE summary_pending SET waiting_since = ?2 WHERE session_pk = ?1",
+                "UPDATE summary_pending SET waiting_since = ?2
+                 WHERE session_pk = ?1 AND foreground = 0",
             )?
             .execute(params![row, now])?;
         }
     }
     for row in &settled {
         conn.prepare_cached(
-            "UPDATE summary_pending SET waiting_since = NULL WHERE session_pk = ?1",
+            "UPDATE summary_pending SET waiting_since = NULL, foreground = 1
+             WHERE session_pk = ?1",
         )?
         .execute([row])?;
     }
     for row in &waiting {
         // Once ready, a foreground summary stays ready. Otherwise its
         // first waiting time survives every later input in this cycle.
-        if !foreground.contains(row) && !settled.contains(row) {
+        if !settled.contains(row) {
             conn.prepare_cached(
-                "UPDATE summary_pending SET waiting_since = coalesce(waiting_since, ?2)
-                 WHERE session_pk = ?1",
+                "UPDATE summary_pending SET waiting_since = coalesce(waiting_since, ?2),
+                                            foreground = 1
+                 WHERE session_pk = ?1 AND foreground = 0",
             )?
             .execute(params![row, now])?;
         }
     }
-    Ok(settled.union(&waiting).copied().collect())
+    Ok(())
 }
 
-/// Whether a session waits for background changes or an unfinished live chain.
-pub(crate) fn any_waiting(conn: &Connection) -> Result<bool> {
-    conn.exists(
-        "SELECT EXISTS(SELECT 1 FROM summary_pending WHERE waiting_since IS NOT NULL)",
-        [],
-    )
+/// During a stored sweep, defer background changes that already invalidate a
+/// transcript window's worth of a previous fold. Use the saved checkpoints so
+/// estimating the repeated work is two seeks, independent of session length.
+const BACKGROUND_ELIGIBLE: &str =
+    "(:replaying = 0 OR p.foreground <> 0 OR p.waiting_since IS NULL OR
+    coalesce((SELECT r.rows FROM summary_resume r WHERE r.session_pk = p.session_pk
+              ORDER BY r.after DESC LIMIT 1), 0) <
+    :window + coalesce((SELECT r.rows FROM summary_resume r
+                         WHERE r.session_pk = p.session_pk AND r.after < p.from_order
+                         ORDER BY r.after DESC LIMIT 1), 0))";
+
+/// Whether a settling session still needs a timed wake. A session deferred
+/// across the sweep is woken when the sweep ends.
+pub(crate) fn any_waiting(conn: &Connection, replaying: bool) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT EXISTS(SELECT 1 FROM summary_pending p
+              WHERE p.waiting_since IS NOT NULL AND {BACKGROUND_ELIGIBLE})"
+        ))?
+        .query_row(
+            rusqlite::named_params! { ":replaying": replaying, ":window": ordered::DENSE_ROWS },
+            |r| r.get(0),
+        )?)
 }
 
 /// Marks row summaries stale without advancing any fold's restart key.
@@ -379,6 +398,7 @@ pub(crate) struct Pass<'a> {
     versions: Vec<String>,
     /// The summary thread's in-memory end states, which folds resume from.
     end_states: Option<std::sync::Arc<std::sync::Mutex<ordered::EndStates>>>,
+    catch_up_sweeps: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 /// The shipped summaries' versions under this process's catalog, resolved
@@ -411,6 +431,7 @@ impl Pass<'static> {
             catalog: Catalog::active(),
             versions: active_versions()?.to_vec(),
             end_states: None,
+            catch_up_sweeps: None,
         })
     }
 }
@@ -474,6 +495,7 @@ impl<'a> Pass<'a> {
             catalog,
             versions,
             end_states: None,
+            catch_up_sweeps: None,
         })
     }
 
@@ -490,6 +512,14 @@ impl<'a> Pass<'a> {
             .for_index(crate::meta_get(read, "index_instance")?);
         self.end_states = Some(end_states);
         Ok(self)
+    }
+
+    pub(crate) fn during_catch_up(
+        mut self,
+        sweeps: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        self.catch_up_sweeps = Some(sweeps);
+        self
     }
 
     /// Computes rounds of due sessions until none is left below the last
@@ -513,6 +543,7 @@ impl<'a> Pass<'a> {
         let mut done = 0;
         let mut progress = Progress {
             below: (i64::MAX, i64::MAX),
+            waiting,
             settled_before: if waiting {
                 i64::MAX
             } else {
@@ -600,20 +631,25 @@ impl<'a> Pass<'a> {
     ) -> Result<Option<u64>> {
         // Newest activity first, so the sessions a person is working in now
         // are summarized before old ones a catch-up reached.
+        let replaying = !progress.waiting
+            && self
+                .catch_up_sweeps
+                .as_ref()
+                .is_some_and(|sweeps| sweeps.load(std::sync::atomic::Ordering::Acquire) > 0);
         let page: Vec<(i64, i64)> = read
-            .prepare_cached(
-                "SELECT session_pk, coalesce(observed_at, -1) AS at FROM summary_pending
-                 WHERE (coalesce(observed_at, -1), session_pk) < (?1, ?2)
-                   AND (waiting_since IS NULL OR waiting_since <= ?4)
-                 ORDER BY at DESC, session_pk DESC LIMIT ?3",
-            )?
+            .prepare_cached(&format!(
+                "SELECT session_pk, coalesce(observed_at, -1) AS at FROM summary_pending p
+                 WHERE (coalesce(observed_at, -1), session_pk) < (:at, :session)
+                   AND (waiting_since IS NULL OR waiting_since <= :settled)
+                   AND {BACKGROUND_ELIGIBLE}
+                 ORDER BY at DESC, session_pk DESC LIMIT :limit",
+            ))?
             .query_map(
-                params![
-                    progress.below.0,
-                    progress.below.1,
-                    SESSIONS_PER_ROUND as i64,
-                    progress.settled_before
-                ],
+                rusqlite::named_params! {
+                    ":at": progress.below.0, ":session": progress.below.1,
+                    ":limit": SESSIONS_PER_ROUND as i64, ":settled": progress.settled_before,
+                    ":replaying": replaying, ":window": ordered::DENSE_ROWS,
+                },
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?
             .collect::<rusqlite::Result<_>>()?;
@@ -924,6 +960,7 @@ struct FromStartCount {
 /// for its chain is taken anyway, and what it folded from the first row.
 struct Progress {
     below: (i64, i64),
+    waiting: bool,
     settled_before: i64,
     whole: FromStartCount,
 }

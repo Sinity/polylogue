@@ -161,6 +161,9 @@ impl Engine {
                 failed: false,
             });
         }
+        // A sweep can yield to watched updates or leave on a failed read.
+        // In either case its pending summaries are eligible between turns.
+        let _summaries = self.writer.summary_catch_up();
         let stage = polylogue_store::activity::StageHandle::start(
             polylogue_model::missing::stages::PARSING,
         )

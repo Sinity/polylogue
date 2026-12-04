@@ -29,20 +29,20 @@ CREATE TABLE summary_resume (
 -- that made them so; `from_order` is the earliest row key the changes reached;
 -- `observed_at` is the activity time of the newest chain that marked it, so
 -- the summary worker drains newest first (layout/ENGINE-LOOP.md);
--- `waiting_since` is set while a chain stating the session is still being
--- parsed toward the end of its stored bytes, so the worker leaves the session
--- until that parse reaches the end or for at most a few seconds
--- (layout/WRITE-PATH.md 2.4, settled sessions first).
+-- `waiting_since` starts the settling interval; a foreground chain keeps its
+-- priority until the pending mark is cleared by its summary.
 CREATE TABLE summary_pending (
   session_pk        INTEGER PRIMARY KEY REFERENCES session(pk) ON DELETE CASCADE,
   observed_at       INTEGER,                 -- max over the marking chains' catch_up_order.observed_at
-  waiting_since     INTEGER,                 -- Unix ms; NULL when no chain of it is mid-parse
+  waiting_since     INTEGER,                 -- Unix ms, NULL when ready
   from_order        BLOB NOT NULL,
   repo_lookup       INTEGER NOT NULL DEFAULT 0,
   lineage           INTEGER NOT NULL DEFAULT 0,
-  marked            INTEGER NOT NULL DEFAULT 0
+  marked            INTEGER NOT NULL DEFAULT 0,
+  foreground        INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX summary_pending_by_activity ON summary_pending(observed_at DESC, session_pk);
+CREATE INDEX summary_pending_waiting ON summary_pending(waiting_since) WHERE waiting_since IS NOT NULL;
 
 -- How many of one session's rows have one value of one field (`model` of its
 -- messages, `tool` of its calls); 0 keeps a removal visible to Tab completion.
