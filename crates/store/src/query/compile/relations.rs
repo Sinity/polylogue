@@ -897,9 +897,11 @@ impl Compiler<'_> {
     ) -> Result<(), QueryError> {
         let step = self.input(relation);
         let input = relation.clone();
-        // Aggregates over a unit's own rows read its fields there; a bare
-        // grouping reads nothing more than the rows entering it.
-        let unit_rows = if !aggregates.is_empty()
+        // Aggregates with field arguments may need values from the original
+        // unit. A row count only needs the relation entering the grouping.
+        let unit_rows = if aggregates
+            .iter()
+            .any(|aggregate| !aggregate.arguments.is_empty())
             && input.open_fields
             && input.sources.len() == 1
             && input.sources[0].prefix.is_empty()
