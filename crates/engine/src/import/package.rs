@@ -855,7 +855,7 @@ fn classify(
         // its AI Studio prompt documents.
         let ai_studio_folder = package.is_none()
             && group.recognized
-            && !package_roots.contains(key)
+            && !package_roots.contains(key.as_path())
             && group
                 .members
                 .iter()
