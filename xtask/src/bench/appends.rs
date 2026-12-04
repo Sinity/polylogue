@@ -376,6 +376,7 @@ pub fn run(
         }
     };
     let before: Accounting = unit.accounting();
+    let initial_marker = marker(&before_append);
     let stop = Arc::new(AtomicBool::new(false));
     let polls = Arc::new(Mutex::new(Vec::<Poll>::new()));
     let poller = {
@@ -409,7 +410,7 @@ pub fn run(
             .lock()
             .expect("polls")
             .last()
-            .map_or((0, 0), |p| p.marker);
+            .map_or(initial_marker, |p| p.marker);
         let written = started.elapsed().as_secs_f64();
         appended += apply(
             &sample.dir.join("home").join(&event.path),
