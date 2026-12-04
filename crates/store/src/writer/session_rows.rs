@@ -2172,6 +2172,7 @@ const MESSAGE_COLUMNS: &[&str] = &[
     "source_length",
     "in_progress",
 ];
+// A changed message start must rewrite its calls' copies of that start.
 const CONTENT_COLUMNS: usize = 27;
 /// Where the columns a plan leaves to the writer are in [`MESSAGE_COLUMNS`].
 const SESSION_COLUMN: usize = 0;

@@ -202,6 +202,8 @@ CREATE TABLE tool_call (
 CREATE INDEX tool_call_session ON tool_call(session_pk, at);
 CREATE INDEX tool_call_pairing ON tool_call(session_pk, call_id) WHERE call_id IS NOT NULL;
 CREATE INDEX tool_call_action ON tool_call(action, NULLIF(outcome, 'unknown'));
+CREATE INDEX tool_call_failure_time ON tool_call((result_message_id IS NULL), at)
+  WHERE NULLIF(outcome, 'unknown') IN ('error');
 CREATE INDEX tool_call_repo_command ON tool_call(command_norm, at) WHERE command_norm IS NOT NULL;
 CREATE INDEX tool_call_result ON tool_call(result_message_id) WHERE result_message_id IS NOT NULL;
 CREATE INDEX tool_call_script ON tool_call(session_pk) WHERE run_by_script = 1;
