@@ -202,7 +202,12 @@ impl<'a> Compiler<'a> {
         if purpose.answer
             && selection.stages_from == first
             && !selection.written.iter().any(contains_order)
-            && super::search::recent_sort(selection.unit, &query.transforms[first..])
+            && super::search::recent_sort(selection.unit, &query.transforms[first..]).is_some_and(
+                |field| {
+                    field != polylogue_query::fields::FieldId::SessionsLastEventAt
+                        || selection.search.rank.is_none()
+                },
+            )
         {
             return self.unit_rows_program_with(
                 selection,

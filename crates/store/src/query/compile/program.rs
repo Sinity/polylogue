@@ -227,23 +227,27 @@ impl<'a> Compiler<'a> {
         for stage in stages {
             match &stage.kind {
                 TransformKind::Sort { .. } => {
-                    debug_assert!(super::search::recent_sort(
-                        parts.scope.unit,
-                        std::slice::from_ref(stage)
-                    ));
+                    let field =
+                        super::search::recent_sort(parts.scope.unit, std::slice::from_ref(stage))
+                            .expect("a sort supported by key-first selection");
                     let spec = units::spec(parts.scope.unit);
-                    let time = parts.scope.a.expand(spec.time);
-                    // Newest first is the unit's time order read backwards,
-                    // ties included, so the index of its default order
-                    // serves it.
+                    let last_event = field == polylogue_query::fields::FieldId::SessionsLastEventAt;
+                    let time = if last_event {
+                        parts.scope.a.expand("{s}.live_last_at")
+                    } else {
+                        parts.scope.a.expand(spec.time)
+                    };
                     let mut order = vec![format!("{time} IS NULL"), format!("{time} DESC")];
                     if spec.session_order {
                         order.push(format!("{}.session_order DESC", parts.scope.a.m));
                     }
+                    // Last-event sorts keep the relation's ascending identity
+                    // tie-break. The other time sorts reverse the unit order.
+                    let direction = if last_event { "" } else { " DESC" };
                     order.extend(
                         spec.identity
                             .iter()
-                            .map(|term| format!("{} DESC", parts.scope.a.expand(term))),
+                            .map(|term| format!("{}{direction}", parts.scope.a.expand(term))),
                     );
                     parts.explicit_order = Some(order);
                 }

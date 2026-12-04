@@ -249,6 +249,57 @@ fn sort_takes_tie_breaking_keys() {
             "claude-code:d"
         ]
     );
+    drop(reader);
+    let undated = "claude-code:undated";
+    fixture.write_session(
+        session_of(undated),
+        vec![prompt_in(undated, "claude-code:undated-prompt", now)],
+    );
+    let reader = pool.reader().unwrap();
+    let fast = "sessions | sort by last_event_at desc";
+    let oracle = "sessions | sort by last_event_at desc, id";
+    let options = Options {
+        fields: vec!["id".into()],
+        page_size: Some(1),
+        ..opts(&[])
+    };
+    let program = compile(fast, &options).unwrap();
+    assert!(matches!(program.statements, Statements::Keyed(_)));
+    let mut after = None;
+    for expected in [
+        "claude-code:a",
+        "claude-code:b",
+        "claude-code:c",
+        "claude-code:d",
+        undated,
+    ] {
+        let page = reader.query_page(&program, after.as_deref()).unwrap();
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0]["id"], expected);
+        after = Some(
+            program
+                .order
+                .iter()
+                .map(|key| page.rows[0][&key.column].clone())
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert!(
+        reader
+            .query_page(&program, after.as_deref())
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    let ids = |query| {
+        reader
+            .query_rows(&compile(query, &options).unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|row| row["id"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(fast), ids(oracle));
     c("sessions | group by repo | sort by count, repo");
 }
 
