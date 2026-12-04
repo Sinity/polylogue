@@ -607,8 +607,8 @@ fn write_shell_sessions(w: &mut WriterArchive, from: u32, to: u32) {
 fn steps_to_summarize_from_start(w: &WriterArchive, name: &str) -> usize {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let mut index = rusqlite::Connection::open(w.archive.index_db()).unwrap();
-    crate::sql_functions::register(&index).unwrap();
+    let mut index =
+        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
     index
         .execute_batch("DROP TABLE IF EXISTS sqlite_stat1")
         .unwrap();

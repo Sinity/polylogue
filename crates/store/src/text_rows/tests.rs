@@ -390,7 +390,7 @@ fn search_work_follows_the_queue_instead_of_text_history() {
     }
     tx.commit().unwrap();
     // A completed bulk build has history and an empty queue when analyzed.
-    conn.execute_batch("ANALYZE").unwrap();
+    crate::archive::analyze_for_test(&conn).unwrap();
     let id = text(&conn, "walrus", 1, true);
     assert_eq!(text(&conn, "walrus", 2, true), id);
     // A text removed before indexing must not strand the queue or enter FTS.

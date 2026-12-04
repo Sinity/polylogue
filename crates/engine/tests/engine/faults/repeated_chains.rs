@@ -92,7 +92,10 @@ pub(super) fn dump(w: &ClaudeHome) -> BTreeMap<String, Vec<String>> {
     );
     let tables: Vec<String> = conn
         // The field shapes are views over each parse's packed row.
-        .prepare("SELECT name FROM sqlite_schema WHERE (type = 'table' OR (type = 'view' AND name LIKE 'field_shape%')) AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        .prepare("SELECT name FROM main.sqlite_schema
+                  WHERE (type = 'table' OR (type = 'view' AND name LIKE 'field_shape%')) AND name NOT LIKE 'sqlite_%'
+                  UNION SELECT name FROM temp.sqlite_schema WHERE name='message_parse'
+                  ORDER BY name")
         .unwrap()
         .query_map([], |row| row.get(0))
         .unwrap()

@@ -175,7 +175,7 @@ fn a_large_scope_uses_index_hits_and_preserves_unicode_prefixes_and_nested_index
     for analyzed in [false, true] {
         let write = crate::archive::open_write(&fixture.archive.index_db(), 1024).unwrap();
         if analyzed {
-            write.execute_batch("ANALYZE").unwrap();
+            crate::archive::analyze_for_test(&write).unwrap();
         }
         drop(write);
         let pool = fixture.reads().unwrap();

@@ -479,6 +479,19 @@ fn prepare(conn: &mut Connection, opens: i64, rows: Vec<Change>) -> Result<()> {
 }
 
 #[cfg(test)]
+pub(crate) fn analyze_for_test(index: &Connection) -> Result<()> {
+    let (Some(index_file), Some(set)) = (path(index), named(index)?) else {
+        return Ok(());
+    };
+    for file in files(index_file, &set)? {
+        let conn = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.busy_timeout(crate::archive::BUSY_TIMEOUT)?;
+        conn.execute_batch("ANALYZE")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn edit_in_test(
     index: &Connection,
     edit: impl FnOnce(&Connection) -> Result<()>,

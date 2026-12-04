@@ -79,10 +79,8 @@ fn scoped_snippets_read_the_in_scope_blocks_once() {
         let mut measured = Vec::new();
         for analyzed in [false, true] {
             if analyzed {
-                crate::archive::open_write(&fixture.archive.index_db(), 1024)
-                    .unwrap()
-                    .execute_batch("ANALYZE")
-                    .unwrap();
+                let conn = crate::archive::open_write(&fixture.archive.index_db(), 1024).unwrap();
+                crate::archive::analyze_for_test(&conn).unwrap();
             }
             let pool = fixture.reads().unwrap();
             let reader = pool.reader().unwrap();
@@ -170,7 +168,7 @@ fn shared_text_reference_fanout_and_rare_text_choose_different_plans() {
     let write = crate::archive::open_write(&fixture.archive.index_db(), 1024).unwrap();
     for analyzed in [false, true] {
         if analyzed {
-            write.execute_batch("ANALYZE").unwrap();
+            crate::archive::analyze_for_test(&write).unwrap();
         }
         let pool = fixture.reads().unwrap();
         let reader = pool.reader().unwrap();

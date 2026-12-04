@@ -425,7 +425,7 @@ fn a_response_growing_across_appends_is_joined_from_the_chains_rows() {
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].text(), "one\n\ntwo\n\nthree");
     drop(reader);
-    let index = rusqlite::Connection::open(engine.archive.index_db()).unwrap();
+    let index = polylogue_store::archive::open_read(&engine.archive.index_db()).unwrap();
     let column = |sql: &str| -> Vec<(String, String)> {
         index
             .prepare(sql)

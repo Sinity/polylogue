@@ -327,6 +327,7 @@ fn the_service_manager_sees_each_phase_and_its_steps() {
             "opening the installed index writer",
             "checking the installed index groups",
             "checking the index read generation",
+            "reclaiming superseded message claims",
             "collecting unused search files",
         ]
     );

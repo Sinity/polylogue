@@ -187,10 +187,8 @@ fn archive(unrelated: usize, cycle: bool) -> WriterArchive {
 
 /// Gathers the planner's statistics, as the daemon's catch-up does.
 fn analyze(fixture: &WriterArchive) {
-    crate::archive::open_write(&fixture.archive.index_db(), 1024)
-        .unwrap()
-        .execute_batch("ANALYZE")
-        .unwrap();
+    let conn = crate::archive::open_write(&fixture.archive.index_db(), 1024).unwrap();
+    crate::archive::analyze_for_test(&conn).unwrap();
 }
 
 /// The work over the larger archive is at most the smaller's plus

@@ -188,8 +188,7 @@ fn page_capture_never_overrides_a_field() {
 
 /// Every row the composition writes, named by natural keys.
 fn composed_rows(w: &TestArchive) -> Vec<String> {
-    let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
-    crate::sql_functions::register(&conn).unwrap();
+    let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
     let mut rows = Vec::new();
     for sql in [
         "SELECT m.id,s.id,i.id,m.source_chain,m.source_start,m.source_length,m.session_order,

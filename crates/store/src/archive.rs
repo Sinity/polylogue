@@ -724,5 +724,17 @@ fn open_read_connection(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Gathers planner statistics for the index files "ANALYZE" used to cover.
+#[cfg(test)]
+pub(crate) fn analyze_for_test(index: &Connection) -> Result<()> {
+    index.execute_batch("ANALYZE main")?;
+    if crate::search::files::attached(index)? {
+        for part in 0..crate::search::files::FILES {
+            index.execute_batch(&format!("ANALYZE {}", crate::search::files::schema(part)))?;
+        }
+    }
+    crate::message_claims::analyze_for_test(index)
+}
+
 #[cfg(test)]
 mod tests;

@@ -158,7 +158,8 @@ fn command_only_links_do_not_read_tool_result_bodies() {
         "claimed",
     ));
     w.write("s", messages);
-    let mut index = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+    let mut index =
+        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
     crate::content::register_group_body(&index).unwrap();
     let session_pk: i64 = index
         .query_row("SELECT pk FROM session WHERE id='claude-code:s'", [], |r| {
@@ -203,7 +204,9 @@ fn compound_commands_keep_text_and_result_source() {
                 output,
             ),
         );
-        let mut index = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+        let mut index =
+            crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP)
+                .unwrap();
         crate::content::register_group_body(&index).unwrap();
         if output_in_body {
             let body = serde_json::to_vec(
@@ -248,7 +251,8 @@ fn stored_and_derived(w: &WriterArchive) -> (Vec<serde_json::Value>, Vec<serde_j
         }
         rows
     };
-    let mut conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+    let mut conn =
+        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
     crate::content::register_group_body(&conn).unwrap();
     let stored = links(&conn);
     let tx = conn
@@ -382,7 +386,8 @@ fn links_derived_by_the_earlier_rules_are_derived_again() {
         ),
     );
     // An index the earlier rules derived: the raw URL token, at their version.
-    let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
+    let conn =
+        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
     crate::content::register_group_body(&conn).unwrap();
     let version: String = conn
         .query_row(
