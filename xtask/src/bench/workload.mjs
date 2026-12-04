@@ -279,11 +279,10 @@ async function runArm(corpus, build, surface) {
     const home = join(scratch, 'a');
     const env = privateEnvironment(scratch);
     const options = { env, timeout: 15000, maxBuffer: 8 << 20 };
-    let daemon, mcp, chrome, web, splitScratch;
+    let daemon, mcp, chrome, web, splitScratch, runtime;
     try {
-        if (Buffer.byteLength(join(home, 'daemon.sock')) > 107) {
-            throw Error('archive socket path is too long; choose a shorter managed scratch path');
-        }
+        runtime = mkdtempSync(join(process.env.XDG_RUNTIME_DIR || '/tmp', 'pl-w-'));
+        env.XDG_RUNTIME_DIR = runtime;
         // Only take a copy while the native writer lock is free. Reflinks give
         // the benchmark a private store and distinct page-cache identities.
         mkdirSync(home, { mode: 0o700 });
@@ -310,9 +309,10 @@ async function runArm(corpus, build, surface) {
         } catch (error) {
             throw Error('could not reflink the sealed archive: ' + error.stderr?.toString().split('\n')[0]);
         }
-        rmSync(join(home, 'daemon.sock'), { force: true });
-        for (const file of readdirSync(home, { recursive: true })) {
-            if (file.endsWith('.db-shm')) rmSync(join(home, file));
+        for (const directory of [join(home, 'archive'), privateIndex]) {
+            for (const file of readdirSync(directory, { recursive: true })) {
+                if (file.endsWith('.db-shm')) rmSync(join(directory, file));
+            }
         }
         const index = join(home, 'index', 'index.db');
         const indexWal = join(home, 'index', 'index.db-wal');
@@ -344,7 +344,9 @@ async function runArm(corpus, build, surface) {
             if (daemon.exitCode !== null || daemon.signalCode) {
                 throw Error(`isolated daemon exited before opening its socket (${daemon.signalCode ?? daemon.exitCode})`);
             }
-            return existsSync(join(home, 'daemon.sock'));
+            const sockets = join(runtime, 'polylogue');
+            return existsSync(sockets) && readdirSync(sockets)
+                .some(name => existsSync(join(sockets, name, 'daemon.sock')));
         }, 'isolated daemon did not open its socket within 120 s', 120000);
         const startupMs = elapsed(started);
         const processPath = '/proc/' + daemon.pid;
@@ -464,6 +466,7 @@ async function runArm(corpus, build, surface) {
         await stop(daemon);
         rmSync(scratch, { recursive: true, force: true });
         if (splitScratch) rmSync(splitScratch, { recursive: true, force: true });
+        if (runtime) rmSync(runtime, { recursive: true, force: true });
     }
 }
 
@@ -492,7 +495,6 @@ try {
     report.builds = builds;
     for (const corpus of manifest.corpora) {
         corpus.archive = realpathSync(corpus.archive);
-        if (existsSync(join(corpus.archive, 'daemon.sock'))) throw Error('archive must be an offline sealed copy');
         if (!corpus.scenarios?.length || new Set(corpus.scenarios.map(s => s.name)).size !== corpus.scenarios.length) {
             throw Error('a corpus needs uniquely named scenarios');
         }
