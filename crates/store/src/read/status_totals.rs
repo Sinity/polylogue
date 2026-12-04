@@ -254,6 +254,12 @@ pub struct OriginSessions {
 impl Reader<'_> {
     /// Side files by origin and kind, with the count linked to sessions.
     pub fn side_files(&self) -> Result<Vec<SideFiles>> {
+        self.pool
+            .side_files
+            .at_position(self, super::SIDE_FILES_POSITION, || self.read_side_files())
+    }
+
+    fn read_side_files(&self) -> Result<Vec<SideFiles>> {
         let conn = self.conn()?;
         let mut statement = conn.prepare_cached(
             "SELECT origin, kind, count(*), count(session_id) FROM main.side_file

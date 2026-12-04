@@ -114,3 +114,86 @@ fn origin_newest_time_recedes_after_removals_and_retains_untimed_transcripts() {
     totals.replace("1".into(), Counts::default(), false, None);
     assert!(totals.origins().is_empty());
 }
+
+#[test]
+fn side_file_status_follows_classification_and_reuses_unchanged_totals() {
+    let mut archive = WriterArchive::new();
+    let index = Connection::open(archive.archive.paths().index_db()).unwrap();
+    index
+        .execute_batch(
+            "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1000)
+         INSERT INTO side_file(input,origin,kind)
+         SELECT 'old-'||x,'synthetic','attachment' FROM n",
+        )
+        .unwrap();
+    drop(index);
+
+    let pool = archive.reads().unwrap();
+    let old = pool.reader().unwrap();
+    let seeded = SideFiles {
+        origin: "synthetic".into(),
+        kind: "attachment".into(),
+        count: 1000,
+        in_sessions: 0,
+    };
+    assert_eq!(old.side_files().unwrap(), [seeded.clone()]);
+    archive.write("unrelated", prose("unrelated", 0, 1000, "hello"));
+    let same = pool.reader().unwrap();
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let noted = Arc::clone(&ticks);
+    let conn = same.conn().unwrap();
+    conn.progress_handler(
+        1000,
+        Some(move || {
+            noted.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    )
+    .unwrap();
+    assert_eq!(same.side_files().unwrap(), [seeded.clone()]);
+    conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+    assert_eq!(
+        ticks.load(Ordering::Relaxed),
+        0,
+        "read the unchanged side-file population"
+    );
+    drop(same);
+
+    archive.write_output(
+        "classified",
+        "claude-code-side",
+        "/home/test/.claude/jobs/ab12/state.json",
+        Output::default(),
+        1,
+    );
+    let current = pool.reader().unwrap();
+    let job = SideFiles {
+        origin: "claude-code".into(),
+        kind: "background job".into(),
+        count: 1,
+        in_sessions: 0,
+    };
+    assert_eq!(current.side_files().unwrap(), [job.clone(), seeded.clone()]);
+    assert_eq!(old.side_files().unwrap(), [seeded.clone()]);
+    drop(old);
+    archive.write_output(
+        "classified",
+        "claude-code-side",
+        "/home/test/.claude/tasks/5f0c1d2e-0000-4000-8000-00000000000a/3.json",
+        Output::default(),
+        1,
+    );
+    let newest = pool.reader().unwrap();
+    assert_eq!(
+        newest.side_files().unwrap(),
+        [
+            SideFiles {
+                kind: "task".into(),
+                in_sessions: 1,
+                ..job.clone()
+            },
+            seeded.clone()
+        ]
+    );
+    assert_eq!(current.side_files().unwrap(), [job, seeded]);
+}
