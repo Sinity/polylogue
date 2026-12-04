@@ -401,7 +401,7 @@ fn fixed_probes() -> Vec<Probe> {
     for words in ["error", "rate limit", "\"cargo test\"", "deadline exceeded"] {
         probes.push(same(&format!("search for {words}"), "search", &[words]));
     }
-    for measure in ["daily", "outcomes", "facets"] {
+    for measure in ["daily:sessions", "outcomes", "facets"] {
         probes.push(same(
             &format!("measure {measure}"),
             "aggregate",
