@@ -381,7 +381,7 @@ impl Measured {
             "{} messages ({} as planned, {} composed; plans {} taken, {} made again); \
              {:.2} statements, {:.0} VM steps and {:.2} pages written to the log per message; \
              {} transactions; folds read {:.2} session rows per message; \
-             {} checkpoints copied {} pages; {} segment syncs; \
+             {} checkpoint attempts, {} incomplete, {} pressure truncations; {} segment syncs; \
              {:.2} bytes written per input byte; index.db {:.0} bytes per message; \
              CPU {:.1} s (threads: {}); {:.0} s on the clock, in a test build",
             r.messages - b.messages,
@@ -395,7 +395,8 @@ impl Measured {
             r.transactions - b.transactions,
             per(r.fold_rows, b.fold_rows),
             r.checkpoints - b.checkpoints,
-            r.checkpoint_pages - b.checkpoint_pages,
+            r.incomplete_checkpoints - b.incomplete_checkpoints,
+            r.pressure_truncations - b.pressure_truncations,
             self.segment_syncs,
             self.written as f64 / input_bytes.max(1) as f64,
             self.index_bytes as f64 / messages,
