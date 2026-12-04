@@ -781,7 +781,7 @@ fn classify(
     origin: Option<&str>,
 ) -> std::io::Result<()> {
     use polylogue_sources::origin::Package;
-    let mut package_roots = Vec::new();
+    let mut package_roots = std::collections::HashSet::new();
     for member in pending.iter_mut().filter(|item| !item.is_container()) {
         // An attachment read in a ZIP archive's second pass is recognized
         // then; its name already counts here.
@@ -804,13 +804,13 @@ fn classify(
             }
         }
         if Package::root_name(file_name(&member.path)) {
-            package_roots.push(member.path.parent().unwrap_or(Path::new("")).to_path_buf());
+            package_roots.insert(member.path.parent().unwrap_or(Path::new("")).to_path_buf());
         }
         let mut prefix = PathBuf::new();
         for part in member.path.components() {
             prefix.push(part);
             if part.as_os_str() == Package::TAKEOUT {
-                package_roots.push(prefix);
+                package_roots.insert(prefix);
                 break;
             }
         }
@@ -819,12 +819,11 @@ fn classify(
         .iter()
         .map(|item| {
             let path = &item.path;
-            package_roots
-                .iter()
-                .filter(|root| path.starts_with(root))
-                .max_by_key(|root| root.components().count())
-                .cloned()
-                .unwrap_or_else(|| path.parent().unwrap_or(Path::new("")).to_path_buf())
+            path.ancestors()
+                .find(|ancestor| package_roots.contains(*ancestor))
+                .or_else(|| path.parent())
+                .unwrap_or(Path::new(""))
+                .to_path_buf()
         })
         .collect();
     // Each group of members under one root: what each is on its own, and
@@ -856,7 +855,7 @@ fn classify(
         // its AI Studio prompt documents.
         let ai_studio_folder = package.is_none()
             && group.recognized
-            && !package_roots.contains(key)
+            && !package_roots.contains(key.as_path())
             && group
                 .members
                 .iter()
