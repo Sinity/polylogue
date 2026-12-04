@@ -229,7 +229,7 @@ fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
         ));
     }
     let (done, received) = channel();
-    let pool = Pool::start(
+    let pool = Pool::new(
         3,
         budget as u64,
         engine.writer.sender(),
@@ -288,7 +288,7 @@ fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
         assert_eq!(plan.parser_chain, Some(chain));
     }
     let (done, received) = channel();
-    let pool = Pool::start(
+    let pool = Pool::new(
         3,
         budget as u64,
         engine.writer.sender(),
@@ -408,7 +408,7 @@ fn a_submit_waiting_for_room_returns_when_a_stop_is_requested() {
     let [started, queued, waiting] = <[_; 3]>::try_from(jobs).ok().unwrap();
     let (done, received) = channel();
     let stop = engine.archive.stop().clone();
-    let pool = Arc::new(Pool::start(
+    let pool = Arc::new(Pool::new(
         1,
         2 * CHUNK as u64,
         engine.writer.sender(),

@@ -18,8 +18,8 @@
 //! and the folds, and writes its transcript lines from the last line the
 //! earliest change can reach ([`lines`]). A reader that needs a due
 //! session's lines asks the worker for it ([`ask`]); the worker computes
-//! asked sessions before the next session of its round. Both waves read on
-//! the worker's own connection; the writer
+//! asked sessions ahead of further background folds. An idle parse worker may
+//! compute a fold on its own read connection; the writer
 //! only applies the resulting [`Write`]s ([`apply`]), and only while the
 //! session's [`Token`] is the one its inputs were read under, so a value
 //! computed from rows that changed meanwhile is never stored and the
@@ -47,6 +47,7 @@ pub(crate) mod lines;
 pub(crate) mod links;
 mod live;
 pub(crate) mod ordered;
+pub(crate) mod parallel;
 mod repository;
 pub(crate) mod session;
 pub(crate) mod span;
@@ -379,6 +380,7 @@ pub(crate) struct Pass<'a> {
     versions: Vec<String>,
     /// The summary thread's in-memory end states, which folds resume from.
     end_states: Option<std::sync::Arc<std::sync::Mutex<ordered::EndStates>>>,
+    fold_workers: Option<parallel::FoldWorkers>,
 }
 
 /// The shipped summaries' versions under this process's catalog, resolved
@@ -411,11 +413,17 @@ impl Pass<'static> {
             catalog: Catalog::active(),
             versions: active_versions()?.to_vec(),
             end_states: None,
+            fold_workers: None,
         })
     }
 }
 
 impl<'a> Pass<'a> {
+    pub(crate) fn with_fold_workers(mut self, workers: Option<parallel::FoldWorkers>) -> Self {
+        self.fold_workers = workers;
+        self
+    }
+
     /// Resolves every version before writing any rows, and marks every
     /// session pending for a summary whose version moved since the last pass.
     fn start(index: &mut Connection, catalog: &'a Catalog) -> Result<Self> {
@@ -474,6 +482,7 @@ impl<'a> Pass<'a> {
             catalog,
             versions,
             end_states: None,
+            fold_workers: None,
         })
     }
 
@@ -565,7 +574,10 @@ impl<'a> Pass<'a> {
                 if let Some(pk) = pk {
                     self.compute(
                         read,
-                        write,
+                        &mut |mut wave| {
+                            wave.reader_waits = true;
+                            write(wave)
+                        },
                         vec![pk],
                         stopping,
                         &Vec::new,
@@ -737,7 +749,15 @@ impl<'a> Pass<'a> {
             let restart = (from < pending.from).then(|| from.clone());
             drop(tx);
             drop(doing);
-            taken.push((pk, token, stale, (pending.from, from), lines_moved, true));
+            taken.push(Fold {
+                pk,
+                token,
+                stale,
+                marked: pending.from,
+                from,
+                lines_moved,
+                applied: true,
+            });
             first.push(SessionWrite {
                 pk,
                 token,
@@ -751,91 +771,30 @@ impl<'a> Pass<'a> {
             let applied = write(Write {
                 sessions: first,
                 finish: false,
+                reader_waits: false,
             })?;
             for (t, ok) in taken.iter_mut().zip(applied) {
-                t.5 &= ok;
+                t.applied = ok;
             }
         }
-        // The second wave: the folds, then what is computed from them, and
-        // the transcript lines.
-        let start = Key::start();
-        for (pk, token, stale, (marked, from), lines_moved, applied) in &taken {
-            if !applied {
-                continue;
-            }
+        let folds = taken.into_iter().filter(|fold| fold.applied);
+        if let Some(workers) = &self.fold_workers
+            && folds.size_hint().1.is_some_and(|n| n > 1)
+        {
+            return workers.finish(self, read, write, stopping, asked, whole, folds, second);
+        }
+        for fold in folds {
             if stopping() {
                 return Err(crate::StoreError::WriterGone);
             }
             self.answer_asked(read, write, stopping, asked)?;
-            let tx = self.snapshot(read)?;
-            let snapshot = tx.as_deref().unwrap_or(read);
-            if Token::read(snapshot, *pk)?.map(|(t, _)| t) != Some(*token) {
-                // Its rows changed since its first wave: it stays pending.
-                continue;
-            }
-            let id = session_id(snapshot, *pk)?;
-            let doing = crate::activity::doing_on("folding session summaries", id.clone());
-            let run = ordered::OrderedSummaryDriver {
-                conn: snapshot,
-                end_states: self.end_states.as_deref(),
-            }
-            .session(*pk, from)?;
-            crate::writer::folded(run.read);
-            drop(doing);
-            if run.after.is_start() && run.read > 0 {
-                whole.sessions += 1;
-                whole.rows += run.read;
-            }
-            let mut output = run.output;
-            session::compute(snapshot, *pk, &mut output)?;
-            repository::compute(snapshot, *pk, &mut output)?;
-            let doing = crate::activity::doing_on("writing transcript lines", id.clone());
-            let lines = lines::compute(snapshot, *pk, if *lines_moved { &start } else { from })?;
-            drop(doing);
-            if run.read >= ordered::EVERY || lines.read >= ordered::EVERY {
-                crate::log!(
-                    info,
-                    "summaries of {id}: pending from {}, folds start at {}; folds {}, {} of {} rows \
-                     read; lines from line {} of {}, {} units read",
-                    marked.row(),
-                    from.row(),
-                    run.began,
-                    run.read,
-                    run.rows,
-                    lines.start,
-                    lines.before,
-                    lines.read
-                );
-            }
-            output.lines = Some(lines);
-            let computed = stale
-                .iter()
-                .copied()
-                .filter(|&i| {
-                    matches!(
-                        ALL[i].kind,
-                        Kind::OrderedSummary | Kind::AfterFolds | Kind::Lines
-                    )
-                })
-                .collect();
-            drop(tx);
-            second.push(SessionWrite {
-                pk: *pk,
-                token: *token,
-                computed,
-                output,
-                restart: None,
-                folded: Some((run.after, run.kept)),
-            });
+            finish_fold(
+                fold.run(read, self.end_states.as_deref())?,
+                whole,
+                &mut second,
+            );
         }
-        if second.is_empty() {
-            return Ok(0);
-        }
-        let applied = write(Write {
-            sessions: second,
-            finish: true,
-        })?;
-        Ok(applied.into_iter().filter(|ok| *ok).count() as u64)
+        write_folds(write, &mut second, false)
     }
 
     /// Each session is read in a pinned snapshot.
@@ -900,6 +859,128 @@ impl<'a> Pass<'a> {
             .collect();
         Ok((stale, folds_moved, lines_moved))
     }
+}
+
+/// The rows and versions to carry from the marks commit into a session fold.
+#[derive(Clone)]
+struct Fold {
+    pk: i64,
+    token: Token,
+    stale: Vec<usize>,
+    marked: Key,
+    from: Key,
+    lines_moved: bool,
+    applied: bool,
+}
+
+impl Fold {
+    fn run(
+        self,
+        read: &Connection,
+        end_states: Option<&std::sync::Mutex<ordered::EndStates>>,
+    ) -> Result<Option<(SessionWrite, u64)>> {
+        let tx = read.unchecked_transaction()?;
+        let snapshot = &tx;
+        let Self {
+            pk,
+            token,
+            stale,
+            marked,
+            from,
+            lines_moved,
+            ..
+        } = self;
+        if Token::read(snapshot, pk)?.map(|(t, _)| t) != Some(token) {
+            // Its rows changed since its first wave: it stays pending.
+            return Ok(None);
+        }
+        let id = session_id(snapshot, pk)?;
+        let doing = crate::activity::doing_on("folding session summaries", id.clone());
+        let run = ordered::OrderedSummaryDriver {
+            conn: snapshot,
+            end_states,
+        }
+        .session(pk, &from)?;
+        crate::writer::folded(run.read);
+        drop(doing);
+        let from_start = if run.after.is_start() { run.read } else { 0 };
+        let mut output = run.output;
+        session::compute(snapshot, pk, &mut output)?;
+        repository::compute(snapshot, pk, &mut output)?;
+        let doing = crate::activity::doing_on("writing transcript lines", id.clone());
+        let start = Key::start();
+        let lines_from = if lines_moved { &start } else { &from };
+        let lines = lines::compute(snapshot, pk, lines_from)?;
+        drop(doing);
+        if run.read >= ordered::EVERY || lines.read >= ordered::EVERY {
+            crate::log!(
+                info,
+                "summaries of {id}: pending from {}, folds start at {}; folds {}, {} of {} rows \
+                     read; lines from line {} of {}, {} units read",
+                marked.row(),
+                from.row(),
+                run.began,
+                run.read,
+                run.rows,
+                lines.start,
+                lines.before,
+                lines.read
+            );
+        }
+        output.lines = Some(lines);
+        let computed = stale
+            .iter()
+            .copied()
+            .filter(|&i| {
+                matches!(
+                    ALL[i].kind,
+                    Kind::OrderedSummary | Kind::AfterFolds | Kind::Lines
+                )
+            })
+            .collect();
+        drop(tx);
+        Ok(Some((
+            SessionWrite {
+                pk,
+                token,
+                computed,
+                output,
+                restart: None,
+                folded: Some((run.after, run.kept)),
+            },
+            from_start,
+        )))
+    }
+}
+
+fn finish_fold(
+    result: Option<(SessionWrite, u64)>,
+    whole: &mut FromStartCount,
+    output: &mut Vec<SessionWrite>,
+) {
+    if let Some((session, from_start)) = result {
+        if from_start > 0 {
+            whole.sessions += 1;
+            whole.rows += from_start;
+        }
+        output.push(session);
+    }
+}
+
+fn write_folds(
+    write: &mut dyn FnMut(Write) -> Result<Vec<bool>>,
+    output: &mut Vec<SessionWrite>,
+    reader_waits: bool,
+) -> Result<u64> {
+    if output.is_empty() {
+        return Ok(0);
+    }
+    let applied = write(Write {
+        sessions: std::mem::take(output),
+        finish: true,
+        reader_waits,
+    })?;
+    Ok(applied.into_iter().filter(|ok| *ok).count() as u64)
 }
 
 /// A session's ID, for what the worker says it is doing.
@@ -979,6 +1060,7 @@ pub(crate) struct Write {
     sessions: Vec<SessionWrite>,
     /// The round's last wave: an applied session's mark is cleared.
     finish: bool,
+    pub(crate) reader_waits: bool,
 }
 
 impl Write {

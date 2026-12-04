@@ -70,7 +70,7 @@ pub struct WriterRecord {
     pub batched_steps: u64,
     pub per_row_steps: u64,
     /// Content groups decompressed on the writer thread and on the summary
-    /// thread: mostly reading back content a transaction just wrote, which
+    /// workers: mostly reading back content a transaction just wrote, which
     /// the write path is to keep in its decoded form instead.
     pub writer_decodes: u64,
     pub summary_decodes: u64,
@@ -79,6 +79,9 @@ pub struct WriterRecord {
     /// changed, not the session's length.
     pub folds: u64,
     pub fold_rows: u64,
+    /// Folds and rows read on spare parse workers, included in the totals.
+    pub borrowed_folds: u64,
+    pub borrowed_fold_rows: u64,
     /// Checkpoints of the index's log, the pages they copied into the index
     /// file and their time.
     pub checkpoints: u64,
@@ -115,6 +118,8 @@ static RECORD: Mutex<WriterRecord> = Mutex::new(WriterRecord {
     summary_decodes: 0,
     folds: 0,
     fold_rows: 0,
+    borrowed_folds: 0,
+    borrowed_fold_rows: 0,
     checkpoints: 0,
     checkpoint_pages: 0,
     checkpoint_time: Duration::ZERO,
@@ -137,7 +142,8 @@ impl WriterRecord {
              {} VM steps ({:.0} per message, {:.0} writing parse rows), \
              {} pages written ({:.2} per message); parse rows {:.3} s, compose {:.3} s, \
              commit {:.3} s; {} steps batched, {} row by row; content groups decoded on the writer {} ({:.2} per message), \
-             on the summary thread {}; {} folds read {} session rows; \
+             for summaries {}; {} folds read {} session rows; \
+             {} borrowed folds read {} rows; \
              {} checkpoints copied {} pages in {:.3} s; \
              pages by transaction: {} in {} batches, {} in {} of summaries alone, \
              {} in {} of search settles alone, {} in {} following the archive, {} in {} others; \
@@ -172,6 +178,8 @@ impl WriterRecord {
             self.summary_decodes,
             self.folds,
             self.fold_rows,
+            self.borrowed_folds,
+            self.borrowed_fold_rows,
             self.checkpoints,
             self.checkpoint_pages,
             self.checkpoint_time.as_secs_f64(),
@@ -314,6 +322,14 @@ pub(super) fn batch_ended(by: Ended) {
 }
 
 pub(crate) fn content_decoded() {
+    if FOLD_DECODES.with(|count| {
+        count.get().is_some_and(|n| {
+            count.set(Some(n + 1));
+            true
+        })
+    }) {
+        return;
+    }
     let thread = std::thread::current();
     match thread.name() {
         Some(super::WRITER_THREAD) => RECORD.locked().writer_decodes += 1,
@@ -323,8 +339,19 @@ pub(crate) fn content_decoded() {
 }
 
 thread_local! {
+    /// Count a fold's decodes locally so workers need not share a lock per block.
+    static FOLD_DECODES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// Messages inserted from plans in the transaction being formed.
     static PLANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn records_summary<T>(work: impl FnOnce() -> T) -> T {
+    FOLD_DECODES.with(|count| {
+        count.set(Some(0));
+        let output = work();
+        RECORD.locked().summary_decodes += count.replace(None).expect("fold decode count");
+        output
+    })
 }
 
 /// Records messages inserted from a plan in the transaction being formed.
@@ -364,9 +391,14 @@ pub(crate) fn message_step(batched: bool) {
 
 /// Records one summary run that read `rows` session rows.
 pub(crate) fn folded(rows: u64) {
+    let borrowed = FOLD_DECODES.with(|count| count.get().is_some());
     let mut record = RECORD.locked();
     record.folds += 1;
     record.fold_rows += rows;
+    if borrowed {
+        record.borrowed_folds += 1;
+        record.borrowed_fold_rows += rows;
+    }
 }
 
 /// Records one checkpoint of the index's log.

@@ -2728,9 +2728,9 @@ impl Engine {
         result
     }
 
-    /// The engine's parse workers, started at first use and kept between
-    /// runs. A loop answering requests shares their yield flag with them,
-    /// so workers started before it are started again.
+    /// The engine's parse pool, kept between runs. A loop answering
+    /// requests shares its yield flag with the workers, so a pool made
+    /// before that loop is replaced.
     fn parse_workers(&mut self) -> Result<pool::Workers, EngineError> {
         let yielding = self.requests.as_ref().map(|requests| &requests.yielding);
         if let Some(workers) = self.parse_workers.take()
@@ -2743,7 +2743,7 @@ impl Engine {
             Arc::clone,
         );
         let (done_tx, done) = channel();
-        let pool = Pool::start(
+        let pool = Pool::new(
             self.config.workers,
             self.config.bytes_in_flight,
             self.writer.sender(),
@@ -2918,6 +2918,11 @@ impl Engine {
         };
         self.wake = Some(tx.clone());
         self.requests = Some(Requests::new(rx));
+        // Summary recomputation can be the first work on a settled archive.
+        // Register the pool now; its threads start on their first job.
+        if self.config.workers > 1 {
+            self.parse_workers = Some(self.parse_workers()?);
+        }
         // The stop request wakes a loop waiting between passes.
         let stop = self.archive.stop().clone();
         let _stop_wake = stop.on_cancel(move || {

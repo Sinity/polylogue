@@ -23,6 +23,7 @@ fn duplicate_write(
             folded: None,
         }],
         finish: false,
+        reader_waits: false,
     }
 }
 

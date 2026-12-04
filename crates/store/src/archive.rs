@@ -108,6 +108,12 @@ impl MemoryBudget {
     pub fn in_flight(self) -> u64 {
         self.total / 16
     }
+    /// The share for materializing summary results in parallel, sized in
+    /// messages and events. A KiB per row estimates transcript entries, fold
+    /// state, and intermediate rows. A larger session keeps the share to itself.
+    pub(crate) fn summary_work_rows(self) -> u64 {
+        (self.total / 16 / 1024).max(1)
+    }
     /// Parse workers: one per core the process may use, as long as each has
     /// at least [`WORKER_MEMORY`] of a third of the budget.
     pub fn worker_count(self, cores: usize, requested: usize) -> usize {

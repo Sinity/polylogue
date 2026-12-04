@@ -226,6 +226,8 @@ impl Task {
 struct Queue {
     live: VecDeque<Task>,
     bulk: VecDeque<Task>,
+    summaries: VecDeque<polylogue_store::writer::SummaryJob>,
+    summaries_running: usize,
     live_streak: usize,
     chains_running: usize,
     in_flight: u64,
@@ -240,6 +242,7 @@ struct Queue {
 /// to one worker reuses that memory, where waking the longest-idle worker
 /// would leave a job's worth of freed memory with every worker in turn.
 pub(crate) struct PoolShared {
+    threads: Mutex<WorkerThreads>,
     queue: Mutex<Queue>,
     /// One per worker, so a job wakes the chosen one.
     wake: Vec<Condvar>,
@@ -264,14 +267,12 @@ pub(crate) struct Workers {
 
 pub struct Pool {
     shared: Arc<PoolShared>,
-    workers: Vec<JoinHandle<()>>,
-    acknowledgments: Option<JoinHandle<()>>,
     /// Wakes submitters waiting for room when the stop request is made.
     _stop_wake: polylogue_store::cancellation::CancellationWake,
 }
 
 impl Pool {
-    pub(crate) fn start(
+    pub(crate) fn new(
         workers: usize,
         bytes_in_flight: u64,
         writer: WriterSender,
@@ -282,9 +283,20 @@ impl Pool {
     ) -> Self {
         let workers = workers.max(1);
         let shared = Arc::new(PoolShared {
+            threads: Mutex::new(WorkerThreads {
+                unstarted: Some(WorkerInputs {
+                    archive: archive.clone(),
+                    blobs,
+                    done,
+                    chains,
+                }),
+                running: None,
+            }),
             queue: Mutex::new(Queue {
                 live: VecDeque::new(),
                 bulk: VecDeque::new(),
+                summaries: VecDeque::new(),
+                summaries_running: 0,
                 live_streak: 0,
                 in_flight: 0,
                 chains_running: 0,
@@ -298,6 +310,10 @@ impl Pool {
             stop: archive.stop().clone(),
             writer: writer.clone(),
         });
+        let available = Arc::downgrade(&shared);
+        writer.lend_summary_workers(workers.saturating_sub(1), move |job| {
+            available.upgrade().is_some_and(|pool| pool.lend(job))
+        });
         let stop_wake = {
             let shared = Arc::downgrade(&shared);
             archive.stop().on_cancel(move || {
@@ -306,34 +322,8 @@ impl Pool {
                 }
             })
         };
-        let (acknowledge, pending) = channel();
-        let acknowledged = done.clone();
-        let acknowledgments = spawn_named("polylogue-acknowledgments", move || {
-            acknowledge_groups(pending, acknowledged)
-        })
-        .expect("spawn acknowledgment reader");
-        let chains = Arc::new(chains);
-        let workers = (0..workers)
-            .map(|i| {
-                let shared = Arc::clone(&shared);
-                let writer = writer.clone();
-                let blobs = Arc::clone(&blobs);
-                let archive = archive.clone();
-                let acknowledge = acknowledge.clone();
-                let chains = Arc::clone(&chains);
-                spawn_named(format!("polylogue-parse-{i}"), move || {
-                    polylogue_store::cancellation::under(archive.stop(), || {
-                        work(i, &shared, &writer, &blobs, &archive, &acknowledge, &chains);
-                    });
-                })
-                .expect("spawn a parse worker")
-            })
-            .collect();
-        drop(acknowledge);
         Self {
             shared,
-            workers,
-            acknowledgments: Some(acknowledgments),
             _stop_wake: stop_wake,
         }
     }
@@ -375,6 +365,7 @@ impl Pool {
     }
 
     fn submit_task(&self, task: Task) -> bool {
+        self.shared.start_workers();
         let bytes = task.bytes();
         let mut q = self.shared.queue.locked();
         loop {
@@ -433,15 +424,78 @@ impl Pool {
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        self.shared.queue.locked().closed = true;
+        let running = {
+            let mut threads = self.shared.threads.locked();
+            let mut queue = self.shared.queue.locked();
+            queue.closed = true;
+            queue.summaries.clear();
+            threads.unstarted = None;
+            threads.running.take()
+        };
         for wake in &self.shared.wake {
             wake.notify_all();
         }
-        for w in self.workers.drain(..) {
-            let _ = w.join();
+        if let Some(running) = running {
+            for worker in running.parse {
+                let _ = worker.join();
+            }
+            let _ = running.acknowledgments.join();
         }
-        if let Some(thread) = self.acknowledgments.take() {
-            let _ = thread.join();
+    }
+}
+
+struct WorkerThreads {
+    unstarted: Option<WorkerInputs>,
+    running: Option<RunningWorkers>,
+}
+
+struct WorkerInputs {
+    archive: polylogue_store::Archive,
+    blobs: Arc<polylogue_store::blobs::Blobs>,
+    done: Sender<FinishedJob>,
+    chains: ChainSettings,
+}
+
+struct RunningWorkers {
+    parse: Vec<JoinHandle<()>>,
+    acknowledgments: JoinHandle<()>,
+}
+
+impl WorkerInputs {
+    fn start(self, shared: &Arc<PoolShared>) -> RunningWorkers {
+        let Self {
+            archive,
+            blobs,
+            done,
+            chains,
+        } = self;
+        let (acknowledge, pending) = channel();
+        let acknowledged = done;
+        let acknowledgments = spawn_named("polylogue-acknowledgments", move || {
+            acknowledge_groups(pending, acknowledged)
+        })
+        .expect("spawn acknowledgment reader");
+        let chains = Arc::new(chains);
+        let parse = (0..shared.wake.len())
+            .map(|i| {
+                let shared = Arc::clone(shared);
+                let writer = shared.writer.clone();
+                let blobs = Arc::clone(&blobs);
+                let archive = archive.clone();
+                let acknowledge = acknowledge.clone();
+                let chains = Arc::clone(&chains);
+                spawn_named(format!("polylogue-parse-{i}"), move || {
+                    polylogue_store::cancellation::under(archive.stop(), || {
+                        work(i, &shared, &writer, &blobs, &archive, &acknowledge, &chains);
+                    });
+                })
+                .expect("spawn a parse worker")
+            })
+            .collect();
+        drop(acknowledge);
+        RunningWorkers {
+            parse,
+            acknowledgments,
         }
     }
 }
@@ -455,11 +509,40 @@ struct Group {
 }
 
 impl PoolShared {
+    /// The pool registers once the daemon is ready, but a settled archive
+    /// does not need worker threads or fold connections until actual work.
+    fn start_workers(self: &Arc<Self>) {
+        let mut threads = self.threads.locked();
+        if !self.stop.is_cancelled()
+            && let Some(inputs) = threads.unstarted.take()
+        {
+            threads.running = Some(inputs.start(self));
+        }
+    }
+
+    fn lend(self: &Arc<Self>, job: polylogue_store::writer::SummaryJob) -> bool {
+        self.start_workers();
+        let mut q = self.queue.locked();
+        if q.closed
+            || self.stop.is_cancelled()
+            || !q.live.is_empty()
+            || !q.bulk.is_empty()
+            || q.idle.len() <= 1
+            || q.summaries_running + q.summaries.len() >= self.wake.len() - 1
+        {
+            return false;
+        }
+        let worker = q.idle.pop().expect("an idle worker to lend");
+        q.summaries.push_back(job);
+        self.wake[worker].notify_one();
+        true
+    }
+
     /// Wakes submitters waiting for room so they see a stop request. Taking
     /// the queue lock first means a submitter that checked the request
     /// before it was made is already waiting.
     fn wake_for_stop(&self) {
-        drop(self.queue.locked());
+        self.queue.locked().summaries.clear();
         self.room.notify_all();
     }
 }
@@ -503,6 +586,7 @@ fn work(
                 if !shared.stop.is_cancelled()
                     && let Some(task) = q.take(shared.chains_running_limit)
                 {
+                    q.idle.retain(|&worker| worker != me);
                     break Some(task);
                 }
                 if !group.waiting.is_empty() {
@@ -517,6 +601,17 @@ fn work(
                 }
                 if q.closed {
                     return;
+                }
+                if !shared.stop.is_cancelled()
+                    && let Some(fold) = q.summaries.pop_front()
+                {
+                    q.idle.retain(|&worker| worker != me);
+                    q.summaries_running += 1;
+                    drop(q);
+                    fold();
+                    q = shared.queue.locked();
+                    q.summaries_running -= 1;
+                    continue;
                 }
                 // A worker woken for a job another worker took first goes
                 // back as the least recently idle, so the one that ran the

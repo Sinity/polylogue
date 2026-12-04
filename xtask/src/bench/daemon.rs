@@ -851,6 +851,7 @@ pub fn writer_record(log: &str) -> BTreeMap<String, f64> {
         ("row_by_row", " row by row"),
         ("folds_read", " folds read"),
         ("session_rows", " session rows"),
+        ("borrowed_folds", " borrowed folds read"),
         ("checkpoints_copied", " checkpoints copied"),
     ] {
         figures.extend(before(line, label).map(|number| (name.to_owned(), number)));
@@ -864,6 +865,8 @@ pub fn writer_record(log: &str) -> BTreeMap<String, f64> {
             "content groups decoded on the writer ",
         ),
         ("on_the_summary_thread", ", on the summary thread "),
+        ("on_the_summary_thread", ", for summaries "),
+        ("borrowed_fold_rows", " borrowed folds read "),
         ("checkpoint_pages", " checkpoints copied "),
     ] {
         figures.extend(after(line, label).map(|number| (name.to_owned(), number)));
