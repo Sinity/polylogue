@@ -60,6 +60,9 @@ pub struct AppendsArgs {
     pub poll_milliseconds: u64,
     #[arg(long)]
     pub out: Option<PathBuf>,
+    /// Place the run's private index below this existing directory.
+    #[arg(long)]
+    pub index_root: Option<PathBuf>,
     #[arg(long)]
     pub memory_max: Option<String>,
     #[arg(long)]
@@ -328,6 +331,11 @@ pub fn run(
         priority: args.priority.clone(),
     };
     let mut run = Run::prepare("appends", Some(&sample), &out, binary, limits, wrapper)?;
+    let external_index = args
+        .index_root
+        .as_ref()
+        .map(|root| cold::place_index(&run.archive, root, &run.id))
+        .transpose()?;
     for (path, size) in &plan.start_sizes {
         let file = run.home.join(path);
         fs::OpenOptions::new()
@@ -343,7 +351,7 @@ pub fn run(
     let pid = first["pid"].as_u64().map(|p| p as u32);
     let mut settled = 0;
     let mut walked = false;
-    let converged_seconds = loop {
+    let (converged_seconds, before_append) = loop {
         thread::sleep(Duration::from_secs(2));
         let status = run.client.status();
         if let Some(status) = &status {
@@ -357,8 +365,10 @@ pub fn run(
         } else {
             0
         };
-        if settled >= 2 {
-            break started.elapsed().as_secs_f64();
+        if settled >= 2
+            && let Some(status) = status
+        {
+            break (started.elapsed().as_secs_f64(), status);
         }
         if !unit.running() || started.elapsed().as_secs() > args.timeout_seconds {
             unit.finish(pid, Duration::from_secs(60));
@@ -366,6 +376,7 @@ pub fn run(
         }
     };
     let before: Accounting = unit.accounting();
+    let initial_marker = marker(&before_append);
     let stop = Arc::new(AtomicBool::new(false));
     let polls = Arc::new(Mutex::new(Vec::<Poll>::new()));
     let poller = {
@@ -399,7 +410,7 @@ pub fn run(
             .lock()
             .expect("polls")
             .last()
-            .map_or((0, 0), |p| p.marker);
+            .map_or(initial_marker, |p| p.marker);
         let written = started.elapsed().as_secs_f64();
         appended += apply(
             &sample.dir.join("home").join(&event.path),
@@ -420,18 +431,35 @@ pub fn run(
     let during = unit.accounting().since(before);
     stop.store(true, Ordering::Relaxed);
     let _ = poller.join();
+    let after_append = run.client.status().unwrap_or_default();
     unit.finish(pid, Duration::from_secs(600));
     let delays = readable_after(&writes, &polls.lock().expect("polls"));
     let seen: Vec<f64> = delays.iter().flatten().copied().collect();
     let mut figures = Figures::default();
     let per_appended = |bytes: Option<u64>| bytes.map(|b| b as f64 / appended.max(1) as f64);
     figures.work("cpu_seconds", during.cpu_seconds);
+    figures.work("read_bytes", during.read_bytes.map(|b| b as f64));
+    figures.work("written_bytes", during.written_bytes.map(|b| b as f64));
     figures.work("read_per_appended_byte", per_appended(during.read_bytes));
     figures.work(
         "written_per_appended_byte",
         per_appended(during.written_bytes),
     );
     figures.work("memory_peak_bytes", during.memory_peak.map(|b| b as f64));
+    figures.work(
+        "messages_before",
+        before_append["store"]["messages"].as_f64(),
+    );
+    figures.work("messages_after", after_append["store"]["messages"].as_f64());
+    let counters_before: BTreeMap<_, _> = cold::product_counters(&before_append["since_start"])
+        .into_iter()
+        .collect();
+    for (name, value) in cold::product_counters(&after_append["since_start"]) {
+        let before = counters_before.get(&name).copied().unwrap_or_default();
+        if value >= before {
+            figures.work(format!("product.{name}"), Some(value - before));
+        }
+    }
     let (p50, p95, max) = results::percentiles(&seen)
         .map_or((None, None, None), |(a, b, c)| (Some(a), Some(b), Some(c)));
     figures.time("append_to_readable.p50_seconds", p50);
@@ -447,6 +475,7 @@ pub fn run(
         conditions: run.conditions(json!({
             "trace_blake3": devkit::bench::hash_file(&args.trace).map_err(|e| e.to_string())?,
             "speed": args.speed, "poll_milliseconds": args.poll_milliseconds,
+            "index_root": args.index_root,
         })),
         outcome: if seen.len() == delays.len() {
             "completed"
@@ -465,6 +494,11 @@ pub fn run(
         }),
     };
     let path = results.write(&run.out)?;
+    if args.keep_archive
+        && let Some(index) = external_index
+    {
+        let _ = index.keep();
+    }
     run.clean(args.keep_archive);
     Ok(path)
 }

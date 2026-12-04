@@ -184,7 +184,14 @@ fn a_split_index_is_measured_and_copied_without_sharing_its_writes() {
     std::fs::write(archive.join("lock"), b"").unwrap();
     assert_eq!(cold::entry_sizes(&archive)["index"], 14);
     let reader = dir.path().join("reader");
-    cold::copy_archive(&archive, &reader).unwrap();
+    let reader_index = cold::copy_archive(&archive, &reader, Some((dir.path(), "reader")))
+        .unwrap()
+        .unwrap();
+    assert_ne!(reader_index.path(), index.path());
+    assert_eq!(
+        reader.join("index").canonicalize().unwrap(),
+        reader_index.path()
+    );
     std::fs::write(reader.join("index/index.db"), b"reader index").unwrap();
     assert_eq!(
         std::fs::read(index.path().join("index.db")).unwrap(),

@@ -538,7 +538,11 @@ fn reflink(source: &Path, destination: &Path) -> Result<(), String> {
 
 /// Copy the index directory itself even when a split deployment links to it.
 /// Each reader gets its own writable index and WAL.
-pub fn copy_archive(source: &Path, destination: &Path) -> Result<(), String> {
+pub fn copy_archive(
+    source: &Path,
+    destination: &Path,
+    external_index: Option<(&Path, &str)>,
+) -> Result<Option<tempfile::TempDir>, String> {
     fn copy(source: &Path, destination: &Path) -> Result<(), String> {
         let result = Command::new("cp")
             .args(["-a", "--reflink=auto", "--"])
@@ -555,6 +559,12 @@ pub fn copy_archive(source: &Path, destination: &Path) -> Result<(), String> {
         }
         Ok(())
     }
+    if let Some((root, run)) = external_index {
+        copy_without_index(source, destination, &["index".into()])?;
+        let index = place_index(destination, root, run)?;
+        copy(&source.join("index/."), index.path())?;
+        return Ok(Some(index));
+    }
     fs::create_dir(destination).map_err(|e| format!("{}: {e}", destination.display()))?;
     copy(&source.join("."), destination)?;
     let index = destination.join("index");
@@ -568,7 +578,7 @@ pub fn copy_archive(source: &Path, destination: &Path) -> Result<(), String> {
             &index,
         )?;
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(super) fn place_index(
