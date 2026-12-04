@@ -9,6 +9,7 @@ pub const DECLARED_POINTS: &[&str] = &[
     "bytes.rows",
     "capture.after_commit",
     "capture.between_put_and_commit",
+    "content.before_publish",
     "database.after_gone",
     "database.after_row",
     "export.delivery",

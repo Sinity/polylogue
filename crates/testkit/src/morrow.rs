@@ -113,6 +113,7 @@ impl Morrow {
             home: self.home.clone(),
             tool_dirs: Default::default(),
             workers: 3,
+            index_writers: None,
             memory_budget: Default::default(),
             reader_memory_bytes: 128 << 20,
             bytes_in_flight: 64 << 20,

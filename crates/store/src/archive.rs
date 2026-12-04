@@ -614,8 +614,7 @@ pub fn open_write(path: &Path, cache_mib: i64) -> Result<Connection> {
     tune(&conn)?;
     crate::activity::trace_statements(&conn, crate::activity::Connection::Writer);
     crate::sql_functions::register_source_alias(&conn)?;
-    crate::content::register_group_body(&conn)?;
-    crate::content::sync_before_commits(&conn)?;
+    crate::content::register_group_writer(&conn, 1)?;
     crate::row_keys::watch_inserts(&conn)?;
     writer_settings(&conn, cache_mib)?;
     conn.pragma_update(None, "wal_autocheckpoint", WAL_AUTOCHECKPOINT)?;

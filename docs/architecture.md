@@ -157,7 +157,7 @@ holds three directories and the lock:
 | Path | Holds | Can be rebuilt from |
 |---|---|---|
 | `archive/` | everything that cannot be recomputed: `archive.json` (the archive's identity, mode and the format of each file), `inputs.db`, `authored.db`, `queries.db`, `vectors.db`, and `segments/` | nothing: it is the source |
-| `index/` | `index.db`, its content file `index.db-content`, and full-text files `search/<id>/N.db`: everything parsed and derived | the archive |
+| `index/` | `index.db`, its content files `index.db-content[.N]`, and full-text files `search/<id>/N.db`: everything parsed and derived | the archive |
 | `scratch/` | work files: prepared encodings before they are stored (`staging/`), an export's scan while it is parsed | nothing needed; emptied at open |
 | `lock` | the daemon's pid, under an exclusive file lock | — |
 

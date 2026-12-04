@@ -1217,7 +1217,7 @@ impl Reader<'_> {
         // can still read its generation after publication removes its paths.
         const START: &str =
             "SELECT (SELECT count(*) FROM main.meta), (SELECT count(*) FROM inputs.meta),
-             (SELECT count(*) FROM authored.meta), (SELECT count(*) FROM queries.meta)";
+             (SELECT count(*) FROM authored.meta), (SELECT count(*) FROM queries.meta), pl_pin_content()";
         static WITH_SEARCH: OnceLock<String> = OnceLock::new();
         let sql = if crate::search::files::attached(conn)? {
             WITH_SEARCH.get_or_init(|| {

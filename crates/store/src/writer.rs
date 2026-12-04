@@ -280,15 +280,20 @@ pub(crate) const WRITER_THREAD: &str = "polylogue-writer";
 /// The writer's index connection: `index/index.db`, which the open path
 /// always leaves in place (an empty one when the index starts again), with
 /// inputs.db and authored.db attached read-only.
-fn open_index_writer(archive: &Archive) -> Result<Connection> {
+fn open_index_writer(
+    archive: &Archive,
+    index_writers: usize,
+) -> Result<(Connection, crate::content::Writer)> {
     let cache_mib = archive.memory_budget().writer_cache_mib();
     let index = open_runtime_writer(&archive.paths.index_db(), cache_mib)?;
+    let content = crate::content::register_group_writer(&index, index_writers)?
+        .ok_or_else(|| StoreError::internal("the index writer needs an on-disk index"))?;
     // The log is copied between two batches
     // ([`IndexWriterThread::copy_index_log`]).
     index.pragma_update(None, "wal_autocheckpoint", 0)?;
     crate::archive::count_log_frames(&index);
     attach_archive(&index, archive)?;
-    Ok(index)
+    Ok((index, content))
 }
 
 /// Attaches the archive files the index follows, read-only.
@@ -314,13 +319,31 @@ impl Writer {
     /// Starts the writers of `archive`, which the caller has locked, with
     /// its segment log as the byte store.
     pub fn start(archive: &Archive) -> Result<Self> {
-        Self::start_with(archive, Arc::new(crate::bytes::Segments::start(archive)?))
+        Self::start_with_index_writers(archive, 1)
+    }
+
+    /// Starts the writers with the engine's allowance for independent index
+    /// writes. The capture and byte writers own their existing data paths.
+    pub fn start_with_index_writers(archive: &Archive, index_writers: usize) -> Result<Self> {
+        Self::start_inner(
+            archive,
+            Arc::new(crate::bytes::Segments::start(archive)?),
+            index_writers,
+        )
     }
 
     /// Starts the archive writer and the index writer of `archive` with
     /// `bytes` as its byte store.
     pub fn start_with(archive: &Archive, bytes: Arc<dyn crate::bytes::Bytes>) -> Result<Self> {
-        let mut index = open_index_writer(archive)?;
+        Self::start_inner(archive, bytes, 1)
+    }
+
+    fn start_inner(
+        archive: &Archive,
+        bytes: Arc<dyn crate::bytes::Bytes>,
+        index_writers: usize,
+    ) -> Result<Self> {
+        let (mut index, content) = open_index_writer(archive, index_writers)?;
         let page_bytes: u64 = index.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
         // A summary whose rules changed in this build marks every session
         // before the worker's first pass.
@@ -379,6 +402,7 @@ impl Writer {
             followed: archive_writer.sender(),
             archive: archive_reads,
             index,
+            content,
             census: crate::read::completeness::CensusCache::for_archive(&archive.root),
             report: WriteReport::default(),
             search: Search::start(
@@ -685,6 +709,7 @@ impl WriterSender {
 }
 
 struct IndexWriterThread {
+    content: crate::content::Writer,
     /// Ends a derive pass or a first build's ending early.
     stop: crate::cancellation::Cancellation,
     commits: crate::completion::CommitEvents,
@@ -837,9 +862,10 @@ impl IndexWriterThread {
             return;
         };
         let started = std::time::Instant::now();
-        let committed = self.census.commit_parsing(&batch.parsed, || {
-            crate::fault::check("write.batch_commit", "")?;
-            crate::timing::time(crate::timing::PassStage::Commit, || {
+        let committed = crate::timing::time(crate::timing::PassStage::Commit, || {
+            self.content.sync()?;
+            self.census.commit_parsing(&batch.parsed, || {
+                crate::fault::check("write.batch_commit", "")?;
                 Ok(self.index.execute_batch("COMMIT")?)
             })
         });
@@ -2088,6 +2114,7 @@ impl IndexWriterThread {
             tx.commit()?;
             batch.parsed.extend(parsed);
         } else {
+            self.content.sync()?;
             self.census
                 .commit_parsing(parsed.as_slice(), || tx.commit())?;
         }

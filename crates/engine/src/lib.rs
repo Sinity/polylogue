@@ -200,6 +200,8 @@ pub struct Config {
     pub memory_budget: polylogue_store::archive::MemoryBudget,
     /// Parse workers, bounded by CPU and memory allowances.
     pub workers: usize,
+    /// A measurement can limit index writers independently of parse workers.
+    pub index_writers: Option<usize>,
     /// Combined SQLite page-cache target for client and loop readers.
     /// Mapped reader pages are disabled. This is not a total RSS limit.
     pub reader_memory_bytes: u64,
@@ -226,6 +228,11 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn with_index_writers(mut self, writers: usize) -> Self {
+        self.index_writers = Some(writers);
+        self
+    }
+
     /// Apply one process budget while preserving smaller explicit working budgets.
     pub fn with_memory_budget(mut self, budget: polylogue_store::archive::MemoryBudget) -> Self {
         self.memory_budget = budget;
@@ -326,6 +333,7 @@ impl Config {
             home,
             tool_dirs,
             workers,
+            index_writers: None,
             memory_budget: Default::default(),
             reader_memory_bytes: 128 << 20,
             bytes_in_flight: 512 << 20,
@@ -822,12 +830,17 @@ impl Engine {
         let budget = config.memory_budget;
         let config = config.with_memory_budget(budget);
         let archive = archive.with_memory_budget(config.memory_budget);
-        let writer = Writer::start(&archive)?;
+        let index_writers = config
+            .index_writers
+            .unwrap_or(config.workers)
+            .min(config.workers);
+        let writer = Writer::start_with_index_writers(&archive, index_writers)?;
         let engine = Self::with_writer(config, archive, writer)?;
         polylogue_store::log!(
             info,
-            "engine: {} parse workers, {} byte memory budget",
+            "engine: {} parse workers, {} index writers requested, {} byte memory budget",
             engine.config.workers,
+            index_writers,
             engine.archive.memory_budget().total()
         );
         Ok(engine)

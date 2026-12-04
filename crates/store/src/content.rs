@@ -8,20 +8,21 @@
 //! never change once stored, and a group's key is never given to another
 //! group, so a reference read once stays valid while the group exists.
 //!
-//! A group's bytes are appended to the index's content file
-//! ([`file_path`]), and its `content_group` row says where: they are
-//! written to the disk once, where a row in the index would go through the
-//! index's log and be copied into it. The file is synced before any commit
-//! that names bytes in it ([`sync_appended`]), so a committed row's bytes
-//! are there; bytes after the last committed row's (a failed or lost
-//! transaction's) are named by nothing. SQL reads a group's bytes as
-//! `pl_group_body(body, at, length)` ([`register_group_body`]). A removed
-//! group's bytes stay in the file until the index is built again.
+//! Compressed groups are appended to separate streams by hash. The workers
+//! write them beside SQLite, then sync the streams before a transaction can
+//! publish the addresses and parse positions that name them. SQL reads a
+//! group's bytes as `pl_group_body(body, at, length)`. Unpublished or removed
+//! extents stay in their streams until the index is built again.
 use crate::row::Rows as _;
 use crate::{Result, StoreError};
+use polylogue_model::LockExt as _;
 use rusqlite::Connection;
 use std::cell::RefCell;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+pub(crate) mod files;
 
 /// Uncompressed bytes a group collects before it is closed. A piece longer
 /// than this is a group of its own.
@@ -158,173 +159,105 @@ pub(crate) fn store(conn: &Connection, group: &Group) -> Result<i64> {
         return Ok(id);
     }
     let length = crate::to_i64(group.body.len() as u64, "a content group's length")?;
-    match append(conn, &group.body)? {
-        Some(at) => conn
-            .prepare_cached("INSERT INTO content_group(hash,at,length) VALUES (?1,?2,?3)")?
-            .execute(rusqlite::params![group.hash.as_slice(), at, length])?,
-        // An index in memory has no file beside it.
-        None => conn
-            .prepare_cached("INSERT INTO content_group(hash,length,body) VALUES (?1,?2,?3)")?
-            .execute(rusqlite::params![group.hash.as_slice(), length, group.body])?,
-    };
+    if index_path(conn).is_some() {
+        conn.prepare_cached(
+            "INSERT INTO content_group(hash,at,length) VALUES (?1,pl_append_group(?1,?2),?3)",
+        )?
+        .execute(rusqlite::params![group.hash.as_slice(), group.body, length])?;
+    } else {
+        conn.prepare_cached("INSERT INTO content_group(hash,length,body) VALUES (?1,?2,?3)")?
+            .execute(rusqlite::params![group.hash.as_slice(), length, group.body])?;
+    }
     Ok(conn.last_insert_rowid())
 }
 
-/// The content file of the index at `index_db`.
-pub(crate) fn file_path(index_db: &std::path::Path) -> std::path::PathBuf {
-    crate::index::file::with_suffix(index_db, CONTENT_SUFFIX)
+fn index_path(conn: &Connection) -> Option<&Path> {
+    conn.path().filter(|path| !path.is_empty()).map(Path::new)
 }
 
-/// What the content file's name adds to its index's.
-pub(crate) const CONTENT_SUFFIX: &str = "-content";
+#[derive(Clone)]
+pub(crate) struct Writer(Arc<Mutex<files::Writes>>);
 
-/// The content file of `conn`'s index; none for an index in memory.
-fn file_of(conn: &Connection) -> Option<std::path::PathBuf> {
-    conn.path()
-        .filter(|path| !path.is_empty())
-        .map(|path| file_path(std::path::Path::new(path)))
-}
-
-/// A content file this thread appends to.
-struct Appended {
-    file: std::fs::File,
-    /// The file's identity when it was opened: an index built again has a
-    /// new file under the same name.
-    inode: u64,
-    unsynced: bool,
-    directory_unsynced: bool,
-}
-
-thread_local! {
-    static APPENDED: RefCell<std::collections::HashMap<std::path::PathBuf, Appended>> =
-        RefCell::new(std::collections::HashMap::new());
-}
-
-/// Appends `body` to the content file of `conn`'s index; where it starts.
-/// The caller holds the index's write lock, so one thread appends at a time.
-fn append(conn: &Connection, body: &[u8]) -> Result<Option<i64>> {
-    use std::io::{Seek as _, Write as _};
-    use std::os::unix::fs::MetadataExt as _;
-    let Some(path) = file_of(conn) else {
-        return Ok(None);
-    };
-    APPENDED.with(|held| {
-        let mut held = held.borrow_mut();
-        let current = std::fs::metadata(&path).ok().map(|file| file.ino());
-        if held
-            .get(&path)
-            .is_none_or(|appended| Some(appended.inode) != current)
-        {
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)?;
-            let inode = file.metadata()?.ino();
-            held.insert(
-                path.clone(),
-                Appended {
-                    file,
-                    inode,
-                    unsynced: false,
-                    directory_unsynced: true,
-                },
-            );
-        }
-        let appended = held.get_mut(&path).expect("opened above");
-        let at = appended.file.seek(std::io::SeekFrom::End(0))?;
-        appended.file.write_all(body)?;
-        appended.unsynced = true;
-        Ok(Some(crate::to_i64(at, "a content group's place")?))
-    })
-}
-
-/// Syncs what this thread appended to the content file of the index at
-/// `index_db` and has not synced yet. A connection that writes an index
-/// calls it before each commit ([`sync_before_commits`]).
-fn sync_appended(path: &std::path::Path) -> std::io::Result<()> {
-    APPENDED.with(|held| {
-        if let Some(appended) = held.borrow_mut().get_mut(path)
-            && appended.unsynced
-        {
-            appended.file.sync_data()?;
-            // A commit must survive losing power even when it names the
-            // first group in a newly created content file.
-            if appended.directory_unsynced
-                && let Some(dir) = path.parent()
-            {
-                std::fs::File::open(dir)?.sync_all()?;
-                appended.directory_unsynced = false;
-            }
-            appended.unsynced = false;
-        }
+impl Writer {
+    /// Finish disk work before taking the status publication locks.
+    pub(crate) fn sync(&self) -> Result<()> {
+        self.0.locked().sync()?;
         Ok(())
-    })
-}
-
-/// Makes every commit of `conn`, a connection that writes the index at
-/// `index_db`, sync the content file first. A sync that fails turns the
-/// commit into a rollback.
-pub(crate) fn sync_before_commits(conn: &Connection) -> rusqlite::Result<()> {
-    let Some(path) = file_of(conn) else {
-        return Ok(());
-    };
-    conn.commit_hook(Some(move || match sync_appended(&path) {
-        Ok(()) => false,
-        Err(error) => {
-            crate::log!(error, "syncing the index's content file: {error}");
-            true
-        }
-    }))
-}
-
-/// The content file a connection reads groups from, opened at its first
-/// read.
-struct ReadFile {
-    path: Option<std::path::PathBuf>,
-    file: std::sync::Mutex<Option<std::fs::File>>,
-}
-
-impl ReadFile {
-    fn read(&self, at: i64, length: i64) -> Result<Vec<u8>> {
-        use std::os::unix::fs::FileExt as _;
-        let missing =
-            || StoreError::stored(0, "a content group's bytes are not in the content file");
-        let path = self.path.as_ref().ok_or_else(missing)?;
-        let at = u64::try_from(at).map_err(|_| missing())?;
-        let mut body = vec![0; usize::try_from(length).map_err(|_| missing())?];
-        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        // The file opened first may predate the index's first group, or be
-        // the file of an index since built again: it is opened again once.
-        for attempt in 0..2 {
-            if file.is_none() || attempt == 1 {
-                *file = Some(std::fs::File::open(path).map_err(|_| missing())?);
-            }
-            if file
-                .as_ref()
-                .expect("opened above")
-                .read_exact_at(&mut body, at)
-                .is_ok()
-            {
-                return Ok(body);
-            }
-        }
-        Err(missing())
     }
 }
 
-/// Registers `pl_group_body(body, at, length)` on `conn`: a content group's
-/// bytes, from its row where the row holds them, else from the content file
-/// of `conn`'s index.
-pub(crate) fn register_group_body(conn: &Connection) -> rusqlite::Result<()> {
-    let file = ReadFile {
-        path: file_of(conn),
-        file: std::sync::Mutex::new(None),
+fn sql_error(error: impl std::error::Error + Send + Sync + 'static) -> rusqlite::Error {
+    rusqlite::Error::UserFunctionError(Box::new(error))
+}
+
+/// Sets up the independent append workers of a SQLite write connection.
+pub(crate) fn register_group_writer(
+    conn: &Connection,
+    workers: usize,
+) -> rusqlite::Result<Option<Writer>> {
+    use rusqlite::functions::FunctionFlags;
+    let Some(path) = index_path(conn) else {
+        register_group_body(conn)?;
+        return Ok(None);
     };
+    let writer = Writer(Arc::new(Mutex::new(files::Writes::new(
+        path.to_owned(),
+        workers,
+    ))));
+    let appends = writer.clone();
+    conn.create_scalar_function(
+        "pl_append_group",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DIRECTONLY,
+        move |ctx| {
+            let hash = ctx.get_raw(0).as_blob()?;
+            let first = *hash.first().ok_or(rusqlite::Error::InvalidQuery)?;
+            let body = ctx.get_raw(1).as_blob()?;
+            appends.0.locked().put(first, body).map_err(sql_error)
+        },
+    )?;
+    register_group_reader(conn, Some(writer.clone()))?;
+    let commit = writer.clone();
+    // Standalone writes that do not pass through the daemon's batch still
+    // have to make their content durable before publishing it.
+    conn.commit_hook(Some(move || match commit.sync() {
+        Ok(()) => false,
+        Err(error) => {
+            crate::log!(error, "syncing the index's content streams: {error}");
+            true
+        }
+    }))?;
+    let rollback = writer.clone();
+    conn.rollback_hook(Some(move || {
+        if let Err(error) = rollback.0.locked().discard() {
+            crate::log!(error, "discarding unpublished index content: {error}");
+        }
+    }))?;
+    Ok(Some(writer))
+}
+
+/// Registers `pl_group_body(body, at, length)` on an index reader.
+pub(crate) fn register_group_body(conn: &Connection) -> rusqlite::Result<()> {
+    register_group_reader(conn, None)
+}
+
+fn register_group_reader(conn: &Connection, writer: Option<Writer>) -> rusqlite::Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    let files = Arc::new(files::ReadFiles::new(index_path(conn).map(PathBuf::from)));
+    let snapshot = Arc::clone(&files);
+    conn.create_scalar_function(
+        "pl_pin_content",
+        0,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DIRECTONLY,
+        move |_| {
+            snapshot.pin().map_err(sql_error)?;
+            Ok(0)
+        },
+    )?;
     conn.create_scalar_function(
         "pl_group_body",
         3,
-        rusqlite::functions::FunctionFlags::SQLITE_UTF8
-            | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         move |ctx| {
             if let Some(body) = ctx.get_raw(0).as_blob_or_null()? {
                 return Ok(Some(body.to_vec()));
@@ -333,9 +266,10 @@ pub(crate) fn register_group_body(conn: &Connection) -> rusqlite::Result<()> {
             else {
                 return Ok(None);
             };
-            file.read(at, length)
-                .map(Some)
-                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))
+            if let Some(writer) = &writer {
+                writer.0.locked().wait_readable(at).map_err(sql_error)?;
+            }
+            files.read(at, length).map(Some).map_err(sql_error)
         },
     )
 }

@@ -704,3 +704,29 @@ fn price_overrides_replace_rows_and_a_malformed_file_names_its_line_and_field() 
         "{error}"
     );
 }
+
+#[test]
+fn an_index_writer_override_leaves_the_parse_budget_independent() {
+    let root = tempfile::tempdir().unwrap();
+    let mut inputs = process(root.path());
+    let ordinary = loaded(&inputs, Overrides::default())
+        .unwrap()
+        .engine
+        .workers;
+    inputs
+        .environment
+        .values
+        .insert("POLYLOGUE_INDEX_WRITERS".into(), "1".into());
+    let requested = loaded(&inputs, Overrides::default()).unwrap().engine;
+    assert_eq!(requested.index_writers, Some(1));
+    assert_eq!(requested.workers, ordinary);
+
+    inputs
+        .environment
+        .values
+        .insert("POLYLOGUE_INDEX_WRITERS".into(), "9".into());
+    assert!(matches!(
+        loaded(&inputs, Overrides::default()),
+        Err(Error::Invalid(_))
+    ));
+}
