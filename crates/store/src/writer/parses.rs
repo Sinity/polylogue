@@ -834,6 +834,20 @@ fn new_messages(
         kept.push(winner);
     }
     kept.sort_unstable();
+    // Nothing in an empty chain can compete with these parses or supply
+    // their running order times. Check its indexed prefix once.
+    if kept.is_empty()
+        || !tx.exists(
+            "SELECT EXISTS(SELECT 1 FROM message_parse WHERE input_pk=?1 AND chain=?2)",
+            params![chain.input_pk, chain.chain],
+        )?
+    {
+        return Ok(Some(NewMessages {
+            places,
+            kept,
+            running: BTreeMap::new(),
+        }));
+    }
     let ids: Vec<&str> = by_id.keys().map(String::as_str).collect();
     if tx.exists(
         "SELECT EXISTS(SELECT 1 FROM message_parse WHERE input_pk=?1 AND chain=?2
@@ -849,35 +863,23 @@ fn new_messages(
         *place = (*place).min(places[i]);
     }
     let mut running = BTreeMap::new();
-    for (session, place) in first {
-        let before: Option<(Option<i64>, bool)> = tx
-            .prepare_cached(
-                "SELECT order_time, (SELECT EXISTS(SELECT 1 FROM message_parse
-                     WHERE input_pk=?1 AND chain=?2 AND session_id=?3
-                       AND (position,record_position)>=(?4,?5)))
-                 FROM message_parse WHERE input_pk=?1 AND chain=?2 AND session_id=?3
-                   AND (position,record_position)<(?4,?5)
-                 ORDER BY position DESC,record_position DESC LIMIT 1",
-            )?
-            .query_row(
-                params![chain.input_pk, chain.chain, session, place.0, place.1],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+    let mut last = tx.prepare_cached(
+        "SELECT order_time,position,record_position FROM message_parse
+         WHERE input_pk=?1 AND chain=?2 AND session_id=?3
+         ORDER BY position DESC,record_position DESC LIMIT 1",
+    )?;
+    for (session, first_place) in first {
+        let tail: Option<(Option<i64>, i64, i64)> = last
+            .query_row(params![chain.input_pk, chain.chain, session], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
             .optional()?;
-        let later = match before {
-            Some((_, later)) => later,
-            None => tx.exists(
-                "SELECT EXISTS(SELECT 1 FROM message_parse WHERE input_pk=?1 AND chain=?2
-                     AND session_id=?3 AND (position,record_position)>=(?4,?5))",
-                params![chain.input_pk, chain.chain, session, place.0, place.1],
-            )?,
-        };
-        // A step placing parses before stored ones carries order times
-        // through them: the per-row path does that.
-        if later {
+        // Overlapping the stored positions can change later order times.
+        // The per-row path updates those parses as well.
+        if tail.is_some_and(|(_, position, record)| (position, record) >= first_place) {
             return Ok(None);
         }
-        running.insert(session, before.and_then(|(time, _)| time));
+        running.insert(session, tail.and_then(|(time, ..)| time));
     }
     Ok(Some(NewMessages {
         places,
