@@ -289,11 +289,15 @@ pub(crate) struct BlockPiece {
 }
 
 fn block_pieces(parts: &[std::ops::Range<usize>]) -> impl Iterator<Item = BlockPiece> + '_ {
-    parts[1..].chunks_exact(2).map(|pair| BlockPiece {
-        start: pair[0].start,
-        length: pair[0].len(),
-        data_length: (!pair[1].is_empty()).then_some(pair[1].len()),
-    })
+    parts[1..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[body, data]| BlockPiece {
+            start: body.start,
+            length: body.len(),
+            data_length: (!data.is_empty()).then_some(data.len()),
+        })
 }
 
 /// A message's content read back ([`message_content`]): the message with its
