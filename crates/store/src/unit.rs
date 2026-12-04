@@ -1,8 +1,7 @@
 //! One group of writes on a connection that takes effect together or not
 //! at all. On a connection with no transaction open it is a transaction of
-//! its own; inside the index writer's open batch
-//! ([`crate::writer`], docs/architecture.md, index commits) it is a
-//! savepoint, so a group that fails is undone alone and the batch goes on.
+//! its own. The first parse can roll back a newly opened index batch in
+//! full. Subsequent units use savepoints to preserve their predecessors.
 use crate::Result;
 use rusqlite::Connection;
 
@@ -19,11 +18,27 @@ pub(crate) fn begin_on_main(conn: &Connection) -> Result<()> {
 
 pub(crate) struct Unit<'c> {
     conn: &'c Connection,
-    nested: bool,
+    boundary: Boundary,
     open: bool,
 }
 
+enum Boundary {
+    Transaction,
+    Savepoint,
+    EmptyBatch,
+}
+
 impl<'c> Unit<'c> {
+    /// A fresh batch has no preceding writes to preserve if this unit fails.
+    pub(crate) fn in_empty_batch(conn: &'c Connection) -> Self {
+        debug_assert!(!conn.is_autocommit());
+        Self {
+            conn,
+            boundary: Boundary::EmptyBatch,
+            open: true,
+        }
+    }
+
     /// Begins the unit. A transaction of its own begins as a write on the
     /// connection's main database, so it waits for the write lock like any
     /// writer (a transaction that has read cannot wait to write). It is
@@ -40,17 +55,21 @@ impl<'c> Unit<'c> {
         }
         Ok(Self {
             conn,
-            nested,
+            boundary: if nested {
+                Boundary::Savepoint
+            } else {
+                Boundary::Transaction
+            },
             open: true,
         })
     }
 
     pub(crate) fn commit(mut self) -> Result<()> {
-        self.conn.execute_batch(if self.nested {
-            "RELEASE unit"
-        } else {
-            "COMMIT"
-        })?;
+        match self.boundary {
+            Boundary::Savepoint => self.conn.execute_batch("RELEASE unit")?,
+            Boundary::Transaction => self.conn.execute_batch("COMMIT")?,
+            Boundary::EmptyBatch => {}
+        }
         self.open = false;
         Ok(())
     }
@@ -61,10 +80,9 @@ impl Drop for Unit<'_> {
         // SQLite ends the whole transaction itself after some failures (a
         // full disk, an interrupt): there is then nothing left to undo.
         if self.open && !self.conn.is_autocommit() {
-            let _ = self.conn.execute_batch(if self.nested {
-                "ROLLBACK TO unit; RELEASE unit"
-            } else {
-                "ROLLBACK"
+            let _ = self.conn.execute_batch(match self.boundary {
+                Boundary::Savepoint => "ROLLBACK TO unit; RELEASE unit",
+                Boundary::Transaction | Boundary::EmptyBatch => "ROLLBACK",
             });
         }
     }

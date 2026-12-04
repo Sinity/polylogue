@@ -767,6 +767,8 @@ type Owed = Box<dyn FnOnce(Option<&StoreError>) + Send>;
 /// transaction that takes parsed groups, summary writes and search settles,
 /// each as a unit of its own inside it ([`crate::unit::Unit`]).
 struct OpenBatch {
+    /// Only the first parse in the group that opened this transaction can undo it whole.
+    first_parse: bool,
     /// Priority before this transaction, restored if its units roll back.
     foreground_before: HashSet<i64>,
     started: std::time::Instant,
@@ -813,6 +815,7 @@ impl IndexWriterThread {
         if self.batch.is_none() {
             crate::unit::begin_on_main(&self.index)?;
             self.batch = Some(OpenBatch {
+                first_parse: true,
                 foreground_before: self.foreground_summaries.clone(),
                 started: std::time::Instant::now(),
                 written: std::time::Instant::now(),
@@ -1787,6 +1790,11 @@ impl IndexWriterThread {
             }
             lost_at.push(self.lost.0);
         }
+        if let Some(open) = &mut self.batch {
+            // An empty or already-applied group can return without writing.
+            // Other kinds of unit may enter the transaction after this group.
+            open.first_parse = false;
+        }
         // A batch lost while these were written took the rows of those
         // written before the loss with it, whatever their own answer was;
         // those written after it committed on their own.
@@ -2001,7 +2009,11 @@ impl IndexWriterThread {
         ) -> Result<()>,
     ) -> Result<u64> {
         let scope = self.location.scope_token().ok();
-        let written = self.write_parse_rows(reparsed, settling, write);
+        let first = self
+            .batch
+            .as_mut()
+            .is_some_and(|open| std::mem::take(&mut open.first_parse));
+        let written = self.write_parse_rows(first, reparsed, settling, write);
         match written {
             Ok((counter, previous, messages)) => {
                 self.after_commit(AfterCommit {
@@ -2020,7 +2032,19 @@ impl IndexWriterThread {
                 Ok(messages)
             }
             Err(error) => {
-                self.after_failed_unit(&error);
+                if first {
+                    // The first unit rolled back the whole empty batch. Restore its
+                    // transaction so the normal per-input retry can use it.
+                    if self.index.is_autocommit() {
+                        if let Err(reopen) = crate::unit::begin_on_main(&self.index) {
+                            self.after_failed_unit(&reopen);
+                        }
+                    } else if let Some(batch) = self.batch.take() {
+                        self.lose_batch(batch, &error);
+                    }
+                } else {
+                    self.after_failed_unit(&error);
+                }
                 Err(error)
             }
         }
@@ -2030,6 +2054,7 @@ impl IndexWriterThread {
     /// under, the parsing position before it, and the messages composed.
     fn write_parse_rows(
         &mut self,
+        first: bool,
         reparsed: Option<&str>,
         settling: &Settling,
         write: impl FnOnce(
@@ -2040,7 +2065,11 @@ impl IndexWriterThread {
         ) -> Result<()>,
     ) -> Result<(i64, i64, u64)> {
         let archive = &self.archive;
-        let tx = crate::unit::Unit::begin(&self.index)?;
+        let tx = if first {
+            crate::unit::Unit::in_empty_batch(&self.index)
+        } else {
+            crate::unit::Unit::begin(&self.index)?
+        };
         crate::fault::check("write.catch_up_rows", "")?;
         let mut meter = record::TransactionMeter::start(&tx);
         let previous = crate::read::completeness::parsing_commit(&tx)?;
