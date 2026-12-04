@@ -5,7 +5,7 @@
 
 use super::*;
 use polylogue_model::{CallOutcome, LINK_KIND_NAMES, LINK_REASON_NAMES, query_objects::RunOutcome};
-use polylogue_query::filter::{SpecialCondition, Test, TimeTest, closed_set_message};
+use polylogue_query::filter::{Filter, SpecialCondition, Test, TimeTest, closed_set_message};
 
 /// A special field's compile rule.
 pub(crate) type CustomFieldRule =
@@ -528,6 +528,57 @@ pub(crate) fn model(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
         "CASE WHEN EXISTS (SELECT 1 FROM message x WHERE x.session_pk = {s}.pk AND x.model IS NOT NULL) \
          THEN EXISTS (SELECT 1 FROM message x WHERE x.session_pk = {s}.pk AND lower(x.model) IN ({})) END",
         vs.join(", ")
+    ))
+}
+
+/// Seek candidates when the whole selection asks for failed calls since a
+/// time. The exact predicate still tests the message period and the outcome.
+pub(super) fn failed_calls_since(filters: &[&Filter], aliases: &Aliases) -> Option<String> {
+    use polylogue_query::fields::FieldId::{ToolCallsOutcome, ToolCallsSince};
+    use polylogue_query::filter::FieldTest;
+
+    let failed = filters.iter().any(|filter| match filter {
+        Filter::Field(FieldTest {
+            field: ToolCallsOutcome,
+            test,
+            ..
+        }) => match test {
+            Test::OneOf {
+                values,
+                unknown: false,
+            } => values.as_slice() == ["error"],
+            Test::TextCompare(Op::Eq, value) => value == "error",
+            _ => false,
+        },
+        _ => false,
+    });
+    if !failed {
+        return None;
+    }
+    let start = filters
+        .iter()
+        .filter_map(|filter| match filter {
+            Filter::Field(FieldTest {
+                field: ToolCallsSince,
+                test: Test::Time(TimeTest::Within(time)),
+                ..
+            }) => Some(time::ceil_ms(time.value.start())),
+            _ => None,
+        })
+        .max()?;
+    let longest = fields::stored_time(Unit::ToolCalls, "at", aliases)?.longest()?;
+    let tool = &aliases.t;
+    // A tool call's at is its message's stored start. Allow the widest
+    // message period and also keep failures without a result at any time,
+    // as the since predicate does.
+    Some(format!(
+        "{tool}.pk IN (
+            SELECT pk FROM tool_call WHERE NULLIF(outcome, 'unknown') IN ('error')
+              AND (result_message_id IS NULL)=0 AND at >= {start} - {longest}
+            UNION ALL
+            SELECT pk FROM tool_call WHERE NULLIF(outcome, 'unknown') IN ('error')
+              AND (result_message_id IS NULL)=1
+        )"
     ))
 }
 

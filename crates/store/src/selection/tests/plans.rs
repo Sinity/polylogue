@@ -313,6 +313,77 @@ fn outcome_condition_uses_tool_call_action_index() {
 }
 
 #[test]
+fn a_bounded_failure_query_seeks_dates_and_retains_unpaired_failures() {
+    let mut fixture = WriterArchive::new();
+    let session = "test:failure-window";
+    let mut messages = Vec::new();
+    for (name, at, outcome, coarse) in [
+        ("old", 100, Some(ToolOutcome::Error { reason: None }), false),
+        (
+            "coarse",
+            4_900,
+            Some(ToolOutcome::Error { reason: None }),
+            true,
+        ),
+        (
+            "recent",
+            6_000,
+            Some(ToolOutcome::Error { reason: None }),
+            false,
+        ),
+        ("ok", 7_000, Some(ToolOutcome::Ok), false),
+        ("unpaired", 300, None, false),
+    ] {
+        let mut call = message_in(
+            session,
+            &format!("test:{name}"),
+            Role::Assistant,
+            at,
+            vec![shell_block(name, name)],
+        );
+        if coarse {
+            call.at_precision = Some(polylogue_model::Precision::Second);
+        }
+        messages.push(call);
+        if let Some(outcome) = outcome {
+            messages.push(message_in(
+                session,
+                &format!("test:{name}-result"),
+                Role::User,
+                at + 1,
+                vec![result_block(name, outcome, "synthetic result")],
+            ));
+        }
+    }
+    messages.sort_by_key(|message| message.at);
+    fixture.write_session(session_of(session), messages);
+    // Model a terminal failure reported without a paired result.
+    let index = rusqlite::Connection::open(fixture.archive.paths.index_db()).unwrap();
+    assert_eq!(index.execute(
+        "UPDATE tool_call SET outcome='error' WHERE call_id='unpaired' AND result_message_id IS NULL",
+        [],
+    ).unwrap(), 1);
+    drop(index);
+
+    let query = "tool_calls where outcome:error since:1970-01-01T00:00:05Z";
+    let steps = page_plan(&fixture, query);
+    assert!(
+        steps
+            .iter()
+            .any(|step| step.contains("INDEX tool_call_failure_time") && step.contains("at>?")),
+        "{steps:#?}"
+    );
+
+    // Within outcome:error the added alternative can never match. The OR
+    // keeps the time condition out of the optimizer's required conjuncts.
+    let oracle =
+        "tool_calls where outcome:error AND (since:1970-01-01T00:00:05Z OR outcome:pending)";
+    let expected = ["unpaired", "coarse", "recent"];
+    assert_eq!(ids(&fixture, oracle, "command"), expected);
+    assert_eq!(ids(&fixture, query, "command"), expected);
+}
+
+#[test]
 fn named_session_drives_a_page_of_shell_calls() {
     let mut fixture = WriterArchive::new();
     for (id, calls) in [

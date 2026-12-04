@@ -156,9 +156,10 @@ impl<'a> Compiler<'a> {
             )),
             None => None,
         };
-        let patterns = selection
-            .conjuncts()
-            .into_iter()
+        let conjuncts = selection.conjuncts();
+        let patterns = conjuncts
+            .iter()
+            .copied()
             .filter(|filter| matches!(filter, Filter::Exists { .. } | Filter::Sequence { .. }))
             .collect();
         let applied: Vec<(units::DefaultId, String)> = selection
@@ -189,6 +190,11 @@ impl<'a> Compiler<'a> {
         // the relation that holds it; the selection then has no filter.
         if let Some(filter) = &selection.filter {
             where_sql.push(self.lower(filter, &scope, cx)?);
+        }
+        if scope.unit == Unit::ToolCalls
+            && let Some(seek) = super::custom_fields::failed_calls_since(&conjuncts, &scope.a)
+        {
+            where_sql.push(seek);
         }
         self.snippet_terms.extend(selection.search.terms.clone());
         for clause in &selection.clauses {

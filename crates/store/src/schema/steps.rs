@@ -50,4 +50,11 @@ pub const STEPS: &[InPlaceStep] = &[
         unless_index: None,
         sql: "DROP INDEX IF EXISTS event_placement;",
     },
+    InPlaceStep {
+        name: "index failed tool calls by time",
+        group: "session",
+        unless_index: Some("tool_call_failure_time"),
+        sql: "CREATE INDEX tool_call_failure_time ON tool_call((result_message_id IS NULL), at)
+              WHERE NULLIF(outcome, 'unknown') IN ('error');",
+    },
 ];
