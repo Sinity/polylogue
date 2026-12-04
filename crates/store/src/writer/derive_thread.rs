@@ -362,6 +362,7 @@ impl Worker {
                     archive: self.queue.location.clone(),
                     path: self.index_db.clone(),
                     cache_mib: remote_cache / slots as i64,
+                    row_budget: self.queue.location.memory_budget().summary_work_rows(),
                     stop: self.stopping.clone(),
                 })
             });

@@ -49,6 +49,7 @@ fn independent_folds_leave_the_coordinator_free_for_a_reader() {
         path: archive.index_db(),
         archive: archive.clone(),
         cache_mib: 1,
+        row_budget: 1_000,
         stop: archive.stop().clone(),
     };
 
@@ -106,4 +107,69 @@ fn send_wave(sender: &WriterSender, write: Write) -> Result<Vec<bool>> {
     sender
         .0
         .ask(|reply| IndexWriterMessage::DeriveWrite(Box::new(write), true, reply))
+}
+
+#[test]
+fn a_large_fold_publishes_its_result_before_lending_another_session() {
+    let mut fixture = WriterArchive::new();
+    let sender = fixture.writer.sender();
+    let pause = sender.pause_derive_for_test();
+    let prompt = |name, id, at| {
+        message(
+            id,
+            name,
+            Role::User,
+            at,
+            vec![Block::Text {
+                text: format!("request {id}"),
+            }],
+        )
+    };
+    fixture.write_underived("small", vec![prompt("small", "one", 1)]);
+    pause.wait().unwrap();
+    fixture.write_underived(
+        "large",
+        vec![prompt("large", "one", 2), prompt("large", "two", 3)],
+    );
+
+    let archive = fixture.archive.clone();
+    let observing = archive.clone();
+    let offers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&offers);
+    let workers = FoldWorkers {
+        slots: 2,
+        submit: Arc::new(move |_| {
+            let read = observing.open_index_read().unwrap();
+            let messages: Option<i64> = read
+                .query_row(
+                    "SELECT message_count FROM session WHERE id = 'claude-code:large'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(messages, Some(2));
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            false
+        }),
+        path: archive.index_db(),
+        archive: archive.clone(),
+        cache_mib: 1,
+        row_budget: 1,
+        stop: archive.stop().clone(),
+    };
+    let read = archive.open_index_read().unwrap();
+    let done = Pass::active()
+        .unwrap()
+        .with_fold_workers(Some(workers))
+        .run(
+            &read,
+            &mut |wave| send_wave(&sender, wave),
+            &|| false,
+            &Vec::new,
+            true,
+        )
+        .unwrap();
+    assert_eq!(done, 2);
+    assert_eq!(offers.load(std::sync::atomic::Ordering::Relaxed), 1);
+    pause.release();
 }

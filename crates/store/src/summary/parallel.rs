@@ -16,6 +16,7 @@ pub(crate) struct FoldWorkers {
     pub(crate) archive: Archive,
     pub(crate) path: PathBuf,
     pub(crate) cache_mib: i64,
+    pub(crate) row_budget: u64,
     pub(crate) stop: Cancellation,
 }
 
@@ -32,6 +33,7 @@ struct Running {
     fold: Fold,
     id: String,
     result: Receiver<FoldResult>,
+    rows: u64,
 }
 
 impl Drop for Running {
@@ -46,6 +48,7 @@ impl FoldWorkers {
         &self,
         fold: &Fold,
         id: String,
+        rows: u64,
         states: Option<Arc<Mutex<ordered::EndStates>>>,
     ) -> Option<Running> {
         let (done, result) = channel();
@@ -75,6 +78,7 @@ impl FoldWorkers {
             fold: fold.clone(),
             id,
             result,
+            rows,
         })
     }
 
@@ -88,160 +92,166 @@ impl FoldWorkers {
         asked: &dyn Fn() -> Vec<ask::SummaryRequest>,
         whole: &mut FromStartCount,
         folds: impl Iterator<Item = Fold>,
-        mut output: Vec<SessionWrite>,
+        output: Vec<SessionWrite>,
     ) -> Result<u64> {
-        let mut in_flight = VecDeque::new();
-        let mut waiting = Vec::new();
-        let mut done = 0;
+        let mut round = Round {
+            pass,
+            read,
+            write,
+            stopping,
+            asked,
+            whole,
+            in_flight: VecDeque::new(),
+            waiting: Vec::new(),
+            output,
+            row_budget: self.row_budget,
+            rows: 0,
+            done: 0,
+        };
         for fold in folds {
             if stopping() {
                 return Err(crate::StoreError::WriterGone);
             }
-            if is_large(read, fold.pk)? {
-                // Only one large session's transcript and fold states can
-                // allocate at a time, and its result goes straight to the writer.
-                while let Some(running) = in_flight.pop_front() {
-                    collect(running, read, pass, whole, &mut output)?;
-                }
-                waiting.extend(asked());
-                done += write_folds(write, &mut output, !waiting.is_empty())?;
-                pass.answer(read, write, stopping, std::mem::take(&mut waiting))?;
-                finish_fold(
-                    fold.run(read, pass.end_states.as_deref())?,
-                    whole,
-                    &mut output,
-                );
-                done += write_folds(write, &mut output, false)?;
+            let rows = estimate_rows(read, fold.pk, self.row_budget)?;
+            if round.rows + rows > self.row_budget {
+                round.drain()?;
+            }
+            round.answer_waiting()?;
+            while !round.waiting.is_empty() {
+                round.collect()?;
+                round.answer_waiting()?;
+            }
+            if rows > self.row_budget {
+                // A session that needs the whole allowance runs alone. Its
+                // output leaves before the next session starts.
+                round.fold_here(fold)?;
+                round.publish(false)?;
                 continue;
             }
-            done += answer_waiting(
-                pass,
-                read,
-                write,
-                stopping,
-                asked,
-                &in_flight,
-                &mut waiting,
-                &mut output,
-            )?;
-            while !waiting.is_empty() {
-                let running = in_flight
-                    .pop_front()
-                    .expect("a fold a reader is waiting for");
-                collect(running, read, pass, whole, &mut output)?;
-                done += answer_waiting(
-                    pass,
-                    read,
-                    write,
-                    stopping,
-                    asked,
-                    &in_flight,
-                    &mut waiting,
-                    &mut output,
-                )?;
-            }
-            if in_flight.len() < self.slots
-                && let Some(running) =
-                    self.lend(&fold, session_id(read, fold.pk)?, pass.end_states.clone())
+            round.rows += rows;
+            if round.in_flight.len() < self.slots
+                && let Some(job) = self.lend(
+                    &fold,
+                    session_id(read, fold.pk)?,
+                    rows,
+                    pass.end_states.clone(),
+                )
             {
-                in_flight.push_back(running);
+                round.in_flight.push_back(job);
             } else {
-                finish_fold(
-                    fold.run(read, pass.end_states.as_deref())?,
-                    whole,
-                    &mut output,
-                );
-                if let Some(running) = in_flight.pop_front() {
-                    collect(running, read, pass, whole, &mut output)?;
+                round.fold_here(fold)?;
+                round.collect()?;
+            }
+        }
+        round.drain()?;
+        Ok(round.done)
+    }
+}
+
+struct Round<'a, 'catalog> {
+    pass: &'a Pass<'catalog>,
+    read: &'a Connection,
+    write: &'a mut dyn FnMut(Write) -> Result<Vec<bool>>,
+    stopping: &'a dyn Fn() -> bool,
+    asked: &'a dyn Fn() -> Vec<ask::SummaryRequest>,
+    whole: &'a mut FromStartCount,
+    in_flight: VecDeque<Running>,
+    waiting: Vec<ask::SummaryRequest>,
+    output: Vec<SessionWrite>,
+    row_budget: u64,
+    rows: u64,
+    done: u64,
+}
+
+impl Round<'_, '_> {
+    fn publish(&mut self, reader_waits: bool) -> Result<()> {
+        self.done += write_folds(self.write, &mut self.output, reader_waits)?;
+        // Completed outputs have left; reserve only what is still running.
+        self.rows = self.in_flight.iter().map(|job| job.rows).sum();
+        Ok(())
+    }
+
+    fn drain(&mut self) -> Result<()> {
+        while !self.in_flight.is_empty() {
+            self.answer_waiting()?;
+            self.collect()?;
+        }
+        self.answer_waiting()?;
+        self.publish(false)
+    }
+
+    fn answer_waiting(&mut self) -> Result<()> {
+        self.waiting.extend((self.asked)());
+        if self.waiting.is_empty() {
+            return Ok(());
+        }
+        let mut ready = Vec::new();
+        let busy_rows: u64 = self.in_flight.iter().map(|job| job.rows).sum();
+        for request in std::mem::take(&mut self.waiting) {
+            let id = request.session.to_string();
+            if self.in_flight.iter().any(|job| job.id == id) {
+                self.waiting.push(request);
+                continue;
+            }
+            if busy_rows > 0 {
+                let pk: Option<i64> = self.read.scalar_optional(
+                    "SELECT s.pk FROM session s JOIN summary_pending p ON p.session_pk = s.pk WHERE s.id = ?1",
+                    [&id],
+                )?;
+                if let Some(pk) = pk
+                    && estimate_rows(self.read, pk, self.row_budget - busy_rows)?
+                        > self.row_budget - busy_rows
+                {
+                    self.waiting.push(request);
+                    continue;
                 }
             }
-        }
-        while let Some(running) = in_flight.pop_front() {
-            collect(running, read, pass, whole, &mut output)?;
-            done += answer_waiting(
-                pass,
-                read,
-                write,
-                stopping,
-                asked,
-                &in_flight,
-                &mut waiting,
-                &mut output,
-            )?;
-        }
-        Ok(done + write_folds(write, &mut output, false)?)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn answer_waiting(
-    pass: &Pass<'_>,
-    read: &Connection,
-    write: &mut dyn FnMut(Write) -> Result<Vec<bool>>,
-    stopping: &dyn Fn() -> bool,
-    asked: &dyn Fn() -> Vec<ask::SummaryRequest>,
-    in_flight: &VecDeque<Running>,
-    waiting: &mut Vec<ask::SummaryRequest>,
-    output: &mut Vec<SessionWrite>,
-) -> Result<u64> {
-    waiting.extend(asked());
-    if waiting.is_empty() {
-        return Ok(0);
-    }
-    let mut ready = Vec::new();
-    for request in std::mem::take(waiting) {
-        let id = request.session.to_string();
-        let busy = in_flight.iter().any(|job| job.id == id);
-        let pk = if !busy && !in_flight.is_empty() {
-            read.scalar_optional(
-                "SELECT s.pk FROM session s JOIN summary_pending p ON p.session_pk = s.pk WHERE s.id = ?1",
-                [&id],
-            )?
-        } else {
-            None
-        };
-        if busy
-            || pk
-                .map(|pk| is_large(read, pk))
-                .transpose()?
-                .unwrap_or(false)
-        {
-            waiting.push(request);
-        } else {
             ready.push(request);
         }
+        if !ready.is_empty() {
+            self.publish(true)?;
+            self.pass
+                .answer(self.read, self.write, self.stopping, ready)?;
+        }
+        Ok(())
     }
-    if ready.is_empty() {
-        return Ok(0);
+
+    fn collect(&mut self) -> Result<()> {
+        if let Some(running) = self.in_flight.pop_front() {
+            match running.result.recv() {
+                Ok(result) => finish_fold(result?, self.whole, &mut self.output),
+                // The parse pool may be replaced with queued jobs still in it.
+                Err(_) => self.fold_here(running.fold.clone())?,
+            }
+        }
+        Ok(())
     }
-    let done = write_folds(write, output, true)?;
-    pass.answer(read, write, stopping, ready)?;
-    Ok(done)
+
+    fn fold_here(&mut self, fold: Fold) -> Result<()> {
+        finish_fold(
+            fold.run(self.read, self.pass.end_states.as_deref())?,
+            self.whole,
+            &mut self.output,
+        );
+        Ok(())
+    }
 }
 
-fn collect(
-    running: Running,
-    read: &Connection,
-    pass: &Pass<'_>,
-    whole: &mut FromStartCount,
-    output: &mut Vec<SessionWrite>,
-) -> Result<()> {
-    let result = match running.result.recv() {
-        Ok(result) => result,
-        // A pool can be replaced while a job was still waiting for a worker.
-        Err(_) => running.fold.clone().run(read, pass.end_states.as_deref()),
-    };
-    finish_fold(result?, whole, output);
-    Ok(())
-}
-
-fn is_large(read: &Connection, pk: i64) -> Result<bool> {
-    // Bound the scan and the amount of simultaneous transcript work. The
-    // session summary's row count is stale while that summary is pending.
-    Ok(read
+fn estimate_rows(read: &Connection, pk: i64, budget: u64) -> Result<u64> {
+    // These are covering-index counts, capped at the first row that would
+    // exceed the current allowance. The stored summary count can be stale.
+    let rows: u64 = read
         .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM message WHERE session_pk = ?1 LIMIT 1 OFFSET ?2)
-             OR EXISTS (SELECT 1 FROM event WHERE session_pk = ?1 LIMIT 1 OFFSET ?2)",
+            "SELECT count(*) FROM (SELECT 1 FROM message WHERE session_pk = ?1 LIMIT ?2)",
         )?
-        .query_row(params![pk, ordered::EVERY * 16 - 1], |row| row.get(0))?)
+        .query_row(params![pk, budget + 1], |row| row.get(0))?;
+    if rows > budget {
+        return Ok(rows);
+    }
+    let events: u64 = read
+        .prepare_cached(
+            "SELECT count(*) FROM (SELECT 1 FROM event WHERE session_pk = ?1 LIMIT ?2)",
+        )?
+        .query_row(params![pk, budget - rows + 1], |row| row.get(0))?;
+    Ok(rows + events)
 }
