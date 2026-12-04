@@ -15,6 +15,16 @@ pub struct InPlaceStep {
 }
 
 pub const STEPS: &[InPlaceStep] = &[
+    InPlaceStep {
+        name: "count capture diagnostics across chains",
+        group: "parse",
+        unless_index: Some("parse_item_total_count"),
+        sql: concat!(
+            include_str!("index/parse_item_totals.sql"),
+            "\nINSERT INTO parse_item_total SELECT item, sum(count) FROM parse_unused
+              GROUP BY item HAVING sum(count) <> 0;"
+        ),
+    },
     // No query reads message parses by their content hash alone, and each
     // entry was a page of its own written per message.
     InPlaceStep {

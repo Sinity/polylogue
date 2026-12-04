@@ -294,9 +294,9 @@ row! {
     }
     statements {
         const CAPTURE = concat!(
-            "SELECT item AS name, sum(count) AS n FROM parse_unused WHERE ",
+            "SELECT item AS name, count AS n FROM parse_item_total WHERE ",
             capture_count_item!(),
-            " GROUP BY item HAVING sum(count) > 0 ORDER BY n DESC, item"
+            " AND count > 0 ORDER BY n DESC, item"
         );
     }
 }

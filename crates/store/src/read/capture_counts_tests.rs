@@ -728,3 +728,32 @@ fn capture_counts_classify_retractions_by_item_instead_of_counted_only() {
     assert!(capture_position(&fixture) > position);
     assert_eq!(counts(&pool.reader().unwrap()), expected);
 }
+
+#[test]
+fn changed_diagnostics_read_the_distinct_items_across_chains() {
+    let fixture = WriterArchive::new();
+    append(&fixture, "logs", 0, fields(&[("envelope.extra", 1)]));
+    let conn = Connection::open(fixture.archive.paths().index_db()).unwrap();
+    conn.execute_batch(
+        "WITH RECURSIVE n(x) AS (VALUES(100) UNION ALL SELECT x+1 FROM n WHERE x<1099)
+         INSERT INTO parse_unused(input_pk, chain, origin, item, count)
+         SELECT k.pk, n.x, 'synthetic', 'field:envelope.extra', 3
+           FROM input_key k CROSS JOIN n WHERE k.id='logs'",
+    )
+    .unwrap();
+    drop(conn);
+    let pool = fixture.reads().unwrap();
+    let before = pool.reader().unwrap();
+    assert_eq!(counts(&before).1, [("field:envelope.extra".into(), 3001)]);
+    append(&fixture, "other", 0, fields(&[("event.extra", 2)]));
+    let (after, steps) = measured(&pool.reader().unwrap());
+    assert_eq!(
+        after.1,
+        [
+            ("field:envelope.extra".into(), 3001),
+            ("field:event.extra".into(), 2)
+        ]
+    );
+    assert!(steps < 400, "refreshed diagnostics used {steps} steps");
+    assert_eq!(counts(&before).1, [("field:envelope.extra".into(), 3001)]);
+}
