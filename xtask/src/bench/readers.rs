@@ -405,7 +405,9 @@ fn fixed_probes() -> Vec<Probe> {
         probes.push(same(
             &format!("measure {measure}"),
             "aggregate",
-            &[&format!("sessions since:2026-06-01 | measure {measure}")],
+            &[&format!(
+                "sessions where since:2026-06-01 | measure {measure}"
+            )],
         ));
     }
     probes
