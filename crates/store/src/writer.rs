@@ -1532,7 +1532,6 @@ impl IndexWriterThread {
             content: changed,
             units: u64::from(changed),
             wrote: record::Wrote::ArchiveFollowed,
-            ..AfterCommit::default()
         });
         Ok(())
     }
