@@ -4,36 +4,79 @@
 use super::Reader;
 use crate::{Result, StoreError};
 use rusqlite::Connection;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Counts(u64, u64, u64);
 
+/// A transcript's contribution to the per-origin count and newest activity.
+/// Sessions may have equal times, or no recorded time.
+struct Transcript {
+    origin: String,
+    active: Option<i64>,
+    pk: i64,
+}
+
 /// Every session's totals at the index commit number `index`.
 pub(super) struct CachedTotals {
     index: i64,
-    rows: HashMap<String, Counts>,
+    rows: HashMap<String, (Counts, Option<Transcript>)>,
+    by_origin: BTreeMap<String, BTreeSet<(Option<i64>, i64)>>,
     all: Counts,
     roots: BTreeSet<String>,
 }
 
 impl CachedTotals {
-    fn replace(&mut self, id: String, new: Counts, running_root: bool) {
+    fn replace(
+        &mut self,
+        id: String,
+        new: Counts,
+        running_root: bool,
+        transcript: Option<Transcript>,
+    ) {
         if running_root {
             self.roots.insert(id.clone());
         } else {
             self.roots.remove(&id);
         }
-        let old = self.rows.remove(&id).unwrap_or_default();
+        let (old, previous) = self.rows.remove(&id).unwrap_or_default();
+        if let Some(previous) = previous
+            && let Some(sessions) = self.by_origin.get_mut(&previous.origin)
+        {
+            sessions.remove(&(previous.active, previous.pk));
+            if sessions.is_empty() {
+                self.by_origin.remove(&previous.origin);
+            }
+        }
         self.all = Counts(
             self.all.0 - old.0 + new.0,
             self.all.1 - old.1 + new.1,
             self.all.2 - old.2 + new.2,
         );
         if new != Counts::default() {
-            self.rows.insert(id, new);
+            if let Some(row) = &transcript {
+                self.by_origin
+                    .entry(row.origin.clone())
+                    .or_default()
+                    .insert((row.active, row.pk));
+            }
+            self.rows.insert(id, (new, transcript));
         }
+    }
+
+    fn origins(&self) -> Vec<OriginSessions> {
+        self.by_origin
+            .iter()
+            .map(|(origin, sessions)| OriginSessions {
+                origin: origin.clone(),
+                sessions: sessions.len() as u64,
+                newest_active: sessions
+                    .last()
+                    .and_then(|(at, _)| *at)
+                    .and_then(polylogue_model::Timestamp::from_unix_ms),
+            })
+            .collect()
     }
 }
 
@@ -104,7 +147,7 @@ impl Reader<'_> {
                   UNION ALL SELECT id FROM main.session INDEXED BY session_summary_commit_number WHERE summary_commit_number > ?1
                   UNION ALL SELECT id FROM main.session INDEXED BY session_live_commit_number WHERE live_commit_number > ?1
                   UNION ALL SELECT session_id FROM main.removed_session INDEXED BY removed_session_commit_number WHERE commit_number > ?1
-                ) SELECT c.id,coalesce(s.message_count,0),coalesce(s.tool_call_count,0),coalesce(s.has_transcript,0),{}
+                ) SELECT c.id,coalesce(s.message_count,0),coalesce(s.tool_call_count,0),coalesce(s.has_transcript,0),{},s.origin,s.last_active_at,s.pk
                   FROM (SELECT DISTINCT id FROM changed) c LEFT JOIN main.session s ON s.id=c.id", crate::session_sql::live_root("s"),
             )
             });
@@ -113,7 +156,7 @@ impl Reader<'_> {
         } else {
             static ALL: LazyLock<String> = LazyLock::new(|| {
                 format!(
-                    "SELECT id,message_count,tool_call_count,has_transcript,{} FROM main.session s",
+                    "SELECT id,message_count,tool_call_count,has_transcript,{},s.origin,s.last_active_at,s.pk FROM main.session s",
                     crate::session_sql::live_root("s"),
                 )
             });
@@ -122,11 +165,17 @@ impl Reader<'_> {
         };
         let mut updates = Vec::new();
         while let Some(row) = rows.next()? {
-            updates.push((
-                row.get(0)?,
-                Counts(row.get(1)?, row.get(2)?, row.get(3)?),
-                row.get(4)?,
-            ));
+            let counts = Counts(row.get(1)?, row.get(2)?, row.get(3)?);
+            let transcript = if counts.2 == 0 {
+                None
+            } else {
+                Some(Transcript {
+                    origin: row.get(5)?,
+                    active: row.get(6)?,
+                    pk: row.get(7)?,
+                })
+            };
+            updates.push((row.get(0)?, counts, row.get(4)?, transcript));
         }
         self.check()?;
         if after.is_none() {
@@ -135,9 +184,10 @@ impl Reader<'_> {
                 rows: HashMap::with_capacity(updates.len()),
                 all: Counts::default(),
                 roots: BTreeSet::new(),
+                by_origin: BTreeMap::new(),
             };
-            for (id, counts, root) in updates {
-                candidate.replace(id, counts, root);
+            for (id, counts, root, transcript) in updates {
+                candidate.replace(id, counts, root, transcript);
             }
             self.check()?;
             let all = candidate.all;
@@ -160,8 +210,8 @@ impl Reader<'_> {
             if let Err(error) = self.check() {
                 return Some(Err(error));
             }
-            for (id, counts, root) in updates {
-                current.replace(id, counts, root);
+            for (id, counts, root, transcript) in updates {
+                current.replace(id, counts, root, transcript);
             }
             current.index = position.index;
             Some(Ok(current.all))
@@ -239,6 +289,17 @@ impl Reader<'_> {
 
     /// Each origin's sessions with a transcript and its newest activity.
     pub fn origin_sessions(&self) -> Result<Vec<OriginSessions>> {
+        let position = self.read_position()?;
+        if let Some(origins) =
+            self.pool
+                .activity_counts
+                .with(&self.scope_token(), &position.index_instance, |held| {
+                    held.filter(|held| held.index == position.index)
+                        .map(|held| held.origins())
+                })
+        {
+            return Ok(origins);
+        }
         let conn = self.conn()?;
         let mut statement = conn.prepare_cached(
             "SELECT origin, count(*), max(last_active_at) FROM main.session
