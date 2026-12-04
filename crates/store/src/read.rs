@@ -1642,8 +1642,8 @@ impl Reader<'_> {
         let (index_instance, position): (String, i64) = self
             .conn()?
             .prepare_cached(
-                "SELECT (SELECT value FROM main.meta WHERE key='index_instance'),
-                    COALESCE((SELECT CAST(value AS INTEGER) FROM main.meta WHERE key=?1), 0)",
+                "SELECT i.value, coalesce(CAST(p.value AS INTEGER), 0) FROM main.meta i
+                 LEFT JOIN main.meta p ON p.key=?1 WHERE i.key='index_instance'",
             )?
             .query_row([CAPTURE_COUNTS_POSITION], |row| {
                 Ok((row.get(0)?, row.get(1)?))
