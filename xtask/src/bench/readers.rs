@@ -74,7 +74,7 @@ struct Call {
 
 impl Served {
     /// Copies the side's archive under `out` and prepares its environment.
-    fn prepare(side: &Side, out: &Path) -> Result<Self, String> {
+    fn prepare(side: &Side, out: &Path, index_root: Option<&Path>) -> Result<Self, String> {
         let run = out.join(&side.label);
         if run.exists() {
             return Err(format!("{} already exists", run.display()));
@@ -85,12 +85,20 @@ impl Served {
         // that cannot be set the copy is a full one.
         let _ = Command::new("chattr").arg("+C").arg(&run).status();
         let archive = run.join("archive");
-        super::cold::copy_archive(&side.archive, &archive, None)?;
+        let index = super::cold::copy_archive(
+            &side.archive,
+            &archive,
+            index_root.map(|root| (root, "readers")),
+        )?;
         let home = run.join("home");
         fs::create_dir_all(&home).map_err(|e| e.to_string())?;
         let mut environment = daemon::environment(&run, &home)?;
         environment.push(("POLYLOGUE_LOG_PERFORMANCE".into(), "1".into()));
         let runtime = daemon::short_runtime(&mut environment)?;
+        // The report retains each private archive for subsequent reads.
+        if let Some(index) = index {
+            let _ = index.keep();
+        }
         Ok(Self {
             client: daemon::Client {
                 binary: side.binary.clone(),
@@ -553,6 +561,7 @@ fn median(mut values: Vec<f64>) -> f64 {
 pub(super) fn run(
     sides: &[Side],
     out: &Path,
+    index_root: Option<&Path>,
     sessions: usize,
     every_session: bool,
     messages: &[String],
@@ -564,7 +573,10 @@ pub(super) fn run(
     };
     fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let out = std::path::absolute(out).map_err(|e| e.to_string())?;
-    let mut served = [Served::prepare(a, &out)?, Served::prepare(b, &out)?];
+    let mut served = [
+        Served::prepare(a, &out, index_root)?,
+        Served::prepare(b, &out, index_root)?,
+    ];
     for side in &mut served {
         side.start()?;
     }
