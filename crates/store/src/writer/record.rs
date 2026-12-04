@@ -372,7 +372,7 @@ pub(super) fn checkpointed(pages: u64, time: Duration) {
 /// The pages `conn` has written to its database files since the counter was
 /// last reset (`SQLITE_DBSTATUS_CACHE_WRITE`); `reset` starts it again.
 #[allow(unsafe_code)]
-fn cache_writes(conn: &Connection, reset: bool) -> Result<u64> {
+pub(crate) fn cache_writes(conn: &Connection, reset: bool) -> Result<u64> {
     let (mut current, mut highest) = (0, 0);
     // SAFETY: the handle is the live connection's, borrowed for the call;
     // SQLite writes two live int outputs; the status code is a defined

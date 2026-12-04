@@ -290,10 +290,13 @@ fn create_pending(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-struct Work {
-    opens: i64,
-    rows: Vec<Vec<Change>>,
-    result: SyncSender<Result<()>>,
+enum Work {
+    Prepare {
+        opens: i64,
+        rows: Vec<Vec<Change>>,
+        result: SyncSender<Result<()>>,
+    },
+    Published,
 }
 
 struct Change {
@@ -328,7 +331,7 @@ impl Writers {
             .ok_or_else(|| StoreError::stored_data("the index has no message claim files"))?;
         let files = files(index_file, &set)?;
         let count = count.clamp(1, files.len());
-        let mut partitions: Vec<Vec<Connection>> = (0..count).map(|_| Vec::new()).collect();
+        let mut partitions: Vec<Vec<ClaimFile>> = (0..count).map(|_| Vec::new()).collect();
         for (number, file) in files.iter().enumerate() {
             let connection = Connection::open_with_flags(
                 file,
@@ -338,12 +341,24 @@ impl Writers {
             connection.pragma_update(None, "synchronous", "full")?;
             connection.pragma_update(None, "cache_size", -4096)?;
             connection.pragma_update(None, "mmap_size", 0)?;
+            // The main writer still holds its shard snapshots when these
+            // transactions commit. Copy their WAL only after it releases them.
+            connection.pragma_update(None, "wal_autocheckpoint", 0)?;
+            connection.pragma_update(None, "journal_size_limit", WAL_RETAIN_BYTES)?;
             connection.set_prepared_statement_cache_capacity(32);
-            partitions[number % count].push(connection);
+            crate::activity::trace_statements(&connection, crate::activity::Connection::Writer);
+            partitions[number % count].push(ClaimFile {
+                number,
+                connection,
+                pages: 0,
+                checkpoints: 0,
+                largest_log: 0,
+                most_uncopied: 0,
+            });
         }
         let mut workers = Vec::with_capacity(count);
         for (number, partition) in partitions.into_iter().enumerate() {
-            let (work, jobs) = sync_channel(0);
+            let (work, jobs) = sync_channel(1);
             let task =
                 polylogue_model::spawn_named(format!("polylogue-claims-{number}"), move || {
                     run(partition, &jobs);
@@ -403,7 +418,7 @@ impl Writers {
                 .work
                 .as_ref()
                 .expect("the worker is open")
-                .send(Work {
+                .send(Work::Prepare {
                     opens,
                     rows,
                     result: result.clone(),
@@ -424,19 +439,114 @@ impl Writers {
         index.execute("DELETE FROM temp.message_parse_pending", [])?;
         Ok(())
     }
+
+    /// Lets the workers checkpoint after the main transaction released its
+    /// shard snapshots. A full queue already has a publish to process.
+    pub(crate) fn published(&self) {
+        for worker in &self.0 {
+            if let Some(work) = &worker.work {
+                let _ = work.try_send(Work::Published);
+            }
+        }
+    }
 }
 
 fn shard_of(message: &str) -> usize {
     usize::from(blake3::hash(message.as_bytes()).as_bytes()[0]) % FILES
 }
 
-fn run(mut files: Vec<Connection>, jobs: &Receiver<Work>) {
+/// With 4 KiB pages, the eight files can accumulate about 32 MiB before a copy.
+const COPY_AFTER_PAGES: u64 = 1024;
+const WAL_RETAIN_BYTES: u64 = 8 << 20;
+
+struct ClaimFile {
+    number: usize,
+    connection: Connection,
+    pages: u64,
+    checkpoints: u64,
+    largest_log: u64,
+    most_uncopied: u64,
+}
+
+impl ClaimFile {
+    fn prepare(&mut self, opens: i64, rows: Vec<Change>) -> Result<()> {
+        let result = prepare(&mut self.connection, opens, rows);
+        self.pages += crate::writer::cache_writes(&self.connection, true).unwrap_or(0);
+        result
+    }
+
+    fn copy_ready(&mut self) {
+        if self.pages < COPY_AFTER_PAGES {
+            return;
+        }
+        self.pages = 0;
+        let _copy = crate::activity::doing("copying the message claim log");
+        match self
+            .connection
+            .query_row("PRAGMA main.wal_checkpoint(PASSIVE)", [], |row| {
+                Ok((row.get::<_, u64>(1)?, row.get::<_, u64>(2)?))
+            }) {
+            Ok((frames, copied)) => {
+                self.checkpoints += 1;
+                self.largest_log = self.largest_log.max(frames);
+                self.most_uncopied = self.most_uncopied.max(frames.saturating_sub(copied));
+            }
+            Err(error) => crate::log!(
+                warning,
+                "message claims file {}: copying the log: {error}",
+                self.number
+            ),
+        }
+    }
+}
+
+fn run(mut files: Vec<ClaimFile>, jobs: &Receiver<Work>) {
     while let Ok(work) = jobs.recv() {
-        let result = files
-            .iter_mut()
-            .zip(work.rows)
-            .try_for_each(|(conn, rows)| prepare(conn, work.opens, rows));
-        let _ = work.result.send(result);
+        match work {
+            Work::Prepare {
+                opens,
+                rows,
+                result,
+            } => {
+                let _writing = crate::activity::doing("writing message claims");
+                let written = files
+                    .iter_mut()
+                    .zip(rows)
+                    .try_for_each(|(file, rows)| file.prepare(opens, rows));
+                let _ = result.send(written);
+            }
+            Work::Published => {
+                for file in &mut files {
+                    file.copy_ready();
+                }
+            }
+        }
+    }
+    let steps = crate::activity::writer_statements();
+    for file in &files {
+        if file.checkpoints > 0 {
+            crate::log!(
+                info,
+                "message claims file {}: {} checkpoints, maximum {} frames and {} uncopied frames",
+                file.number,
+                file.checkpoints,
+                file.largest_log,
+                file.most_uncopied,
+            );
+        }
+    }
+    if steps.statements > 0 {
+        let partitions = files
+            .iter()
+            .map(|file| file.number.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        crate::log!(
+            info,
+            "message claims files {partitions}: {} statements, {} VM steps",
+            steps.statements,
+            steps.vm_steps
+        );
     }
 }
 
@@ -530,6 +640,48 @@ mod tests {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap()
+    }
+
+    #[test]
+    fn a_ready_log_is_copied_after_its_reader_finishes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("claims.db");
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .pragma_update(None, "journal_mode", "wal")
+            .unwrap();
+        connection
+            .pragma_update(None, "wal_autocheckpoint", 0)
+            .unwrap();
+        connection
+            .execute_batch("CREATE TABLE test(value); INSERT INTO test VALUES (1);")
+            .unwrap();
+
+        let read = Connection::open(&path).unwrap();
+        read.execute_batch("BEGIN").unwrap();
+        assert_eq!(read.scalar::<i64>("SELECT value FROM test", []).unwrap(), 1);
+
+        connection.execute_batch("UPDATE test SET value=2").unwrap();
+        let mut file = ClaimFile {
+            number: 0,
+            connection,
+            pages: COPY_AFTER_PAGES,
+            checkpoints: 0,
+            largest_log: 0,
+            most_uncopied: 0,
+        };
+        file.copy_ready();
+        assert_eq!(file.checkpoints, 1);
+        assert!(file.most_uncopied > 0);
+        assert_eq!(read.scalar::<i64>("SELECT value FROM test", []).unwrap(), 1);
+
+        read.execute_batch("COMMIT").unwrap();
+        file.pages = COPY_AFTER_PAGES;
+        file.most_uncopied = 0;
+        file.copy_ready();
+        assert_eq!(file.checkpoints, 2);
+        assert_eq!(file.most_uncopied, 0);
+        assert_eq!(read.scalar::<i64>("SELECT value FROM test", []).unwrap(), 2);
     }
 
     #[test]

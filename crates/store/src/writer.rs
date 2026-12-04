@@ -60,7 +60,7 @@ pub use plan::PartPlan;
 pub(crate) use recompute::queue_recompute;
 pub use recompute::{Again, RecomputeProgress};
 pub use record::{WriterRecord, record};
-pub(crate) use record::{content_decoded, folded, message_step};
+pub(crate) use record::{cache_writes, content_decoded, folded, message_step};
 
 use crate::archive::writer::Position;
 use crate::archive::writer::captured::stored_parse_chain;
@@ -867,6 +867,7 @@ impl IndexWriterThread {
         });
         match committed {
             Ok(()) => {
+                self.claims.published();
                 record::committed(
                     &self.index,
                     started.elapsed(),
@@ -2113,6 +2114,7 @@ impl IndexWriterThread {
             self.claims.prepare(&tx)?;
             self.census
                 .commit_parsing(parsed.as_slice(), || tx.commit())?;
+            self.claims.published();
         }
         self.foreground_summaries.extend(foreground);
         // Only a unit that took effect has its names remembered: a failed
