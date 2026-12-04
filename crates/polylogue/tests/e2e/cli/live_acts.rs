@@ -481,7 +481,10 @@ fn a_claimed_message_stays_unknown_and_unoffered_after_a_kill_before_its_receipt
     };
     let outcome = || {
         wait_status(&env, |status| {
-            status["pending_writes"]["delivery_outcomes"] == 0
+            // The receipt also appends a hook event. The query below
+            // expects a complete listing, so wait for that parse as well.
+            status["caught_up"] == true
+                && status["pending_writes"]["delivery_outcomes"] == 0
                 && status["store"]["summaries_pending"] == 0
         });
         let out = cli(
