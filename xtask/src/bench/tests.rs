@@ -1036,17 +1036,38 @@ fn nested_reports_get_a_short_private_socket_directory() {
 #[test]
 fn reads_under_load_report_percentiles_and_failures_by_class() {
     let mut figures = results::Figures::default();
+    let timing = |class, seconds, code, value| {
+        cold::ReadTiming::from_reply(
+            class,
+            daemon::Reply {
+                code,
+                seconds,
+                value,
+                error: String::new(),
+            },
+        )
+    };
     let detail = cold::read_figures(
         &mut figures,
         &[
-            ("list", 0.1, Some(0)),
-            ("list", 0.3, Some(5)),
-            ("read", 2.0, None),
+            timing("list", 0.1, Some(0), Some(json!({"value": []}))),
+            timing("list", 0.3, Some(5), Some(json!({"value": []}))),
+            timing(
+                "read",
+                2.0,
+                Some(4),
+                Some(json!({"error": {"code": "deadline"}})),
+            ),
+            timing("search", 0.2, Some(0), None),
         ],
     );
     assert_eq!(figures.get("read.list.p50_seconds"), Some(0.1));
     assert_eq!(figures.get("read.list.max_seconds"), Some(0.3));
     assert_eq!(detail["failed"]["read"], 1);
+    assert_eq!(detail["failed"]["search"], 1);
+    assert_eq!(detail["failures"][0]["probe"], 3);
+    assert_eq!(detail["failures"][0]["reason"]["error"]["code"], "deadline");
+    assert_eq!(detail["failures"][0]["reason"]["exit_code"], 4);
     assert_eq!(
         cold::search_word("Fix the parser: offsets").as_deref(),
         Some("offsets")

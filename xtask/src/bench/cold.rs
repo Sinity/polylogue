@@ -874,8 +874,28 @@ pub fn search_word(title: &str) -> Option<String> {
         .map(str::to_lowercase)
 }
 
-/// One timed read: its kind, its seconds and its exit code.
-type ReadTiming = (&'static str, f64, Option<i32>);
+pub(super) struct ReadTiming {
+    class: &'static str,
+    seconds: f64,
+    failure: Option<Value>,
+}
+
+impl ReadTiming {
+    pub(super) fn from_reply(class: &'static str, reply: daemon::Reply) -> Self {
+        let failure = (!reply.answered()).then(|| {
+            json!({
+                "exit_code": reply.code,
+                "error": reply.value.as_ref().and_then(|v| v.get("error")),
+                "stderr": reply.error,
+            })
+        });
+        Self {
+            class,
+            seconds: reply.seconds,
+            failure,
+        }
+    }
+}
 
 /// Reads at a fixed rate: a listing, a read of its first session, a search
 /// for a word from that session's title, in turn.
@@ -920,7 +940,7 @@ fn read_load(
         timings
             .lock()
             .expect("read timings")
-            .push((class, reply.seconds, reply.code));
+            .push(ReadTiming::from_reply(class, reply));
         turn += 1;
         if let Some(rest) = interval.checked_sub(began.elapsed()) {
             thread::sleep(rest);
@@ -929,14 +949,21 @@ fn read_load(
 }
 
 /// Read latency figures by class: p50, p95 and largest.
-pub fn read_figures(figures: &mut Figures, timings: &[ReadTiming]) -> Value {
+pub(super) fn read_figures(figures: &mut Figures, timings: &[ReadTiming]) -> Value {
     let mut by_class: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
     let mut failed: BTreeMap<&str, usize> = BTreeMap::new();
-    for (class, seconds, code) in timings {
-        if matches!(code, Some(0 | 1 | 5)) {
-            by_class.entry(class).or_default().push(*seconds);
+    let mut failures = Vec::new();
+    for (turn, timing) in timings.iter().enumerate() {
+        if let Some(reason) = &timing.failure {
+            *failed.entry(timing.class).or_default() += 1;
+            failures.push(json!({
+                "probe": turn + 1, "class": timing.class, "seconds": timing.seconds, "reason": reason
+            }));
         } else {
-            *failed.entry(class).or_default() += 1;
+            by_class
+                .entry(timing.class)
+                .or_default()
+                .push(timing.seconds);
         }
     }
     for (class, values) in &by_class {
@@ -946,7 +973,7 @@ pub fn read_figures(figures: &mut Figures, timings: &[ReadTiming]) -> Value {
         figures.time(format!("read.{class}.max_seconds"), Some(max));
     }
     json!({"answered": by_class.iter().map(|(k, v)| (k.to_string(), v.len())).collect::<BTreeMap<_, _>>(),
-           "failed": failed})
+           "failed": failed, "failures": failures})
 }
 
 /// Figures every daemon workload reports from its units' accounting.
