@@ -51,6 +51,7 @@ impl PlanRead {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PartPlan {
     pub(in crate::writer) read: PlanRead,
+    pub(in crate::writer) route: polylogue_model::Route,
     /// The chain of its input the part's fresh messages were planned for:
     /// the one chain the input had parsed, `None` when it had none.
     pub(in crate::writer) chain: Option<i64>,
@@ -59,7 +60,7 @@ pub struct PartPlan {
     /// The part's texts the index already held, by hash.
     pub(in crate::writer) texts: HashMap<[u8; 32], i64>,
     /// The messages composed from their own parse alone, in part order.
-    pub(in crate::writer) fresh: Vec<FreshMessage>,
+    pub(in crate::writer) fresh: Vec<Arc<FreshMessage>>,
     /// What the read found of each session the fresh messages are in.
     pub(in crate::writer) sessions: HashMap<String, SessionFacts>,
     /// The events no other parse states, by their place in the part's
@@ -293,6 +294,7 @@ pub(in crate::writer) fn plan(
     }
     let mut plan = PartPlan {
         read: read.clone(),
+        route: input.route,
         chain,
         session_rows: Vec::new(),
         texts: stored_texts(conn, part)?,
@@ -561,6 +563,16 @@ fn fresh_messages(
         .iter()
         .filter_map(|update| Some((update.session.to_string(), update.call_id.as_deref()?)))
         .collect();
+    // Plans list fresh messages in part order. Each row here came entirely
+    // from this part. Check eligibility against this read before sharing it.
+    let mut previous = part
+        .planned
+        .as_ref()
+        .filter(|plan| plan.route == input.route)
+        .into_iter()
+        .flat_map(|plan| &plan.fresh)
+        .peekable();
+    let mut reused = 0;
     for (index, row) in part.output.messages.iter().enumerate() {
         let id = &ids[index];
         if times[id.as_str()] > 1 || taken.contains(id) {
@@ -590,6 +602,12 @@ fn fresh_messages(
             renamed |= !plain.is(session)?;
         }
         if renamed {
+            continue;
+        }
+        while previous.next_if(|message| message.index < index).is_some() {}
+        if let Some(message) = previous.next_if(|message| message.index == index) {
+            plan.fresh.push(Arc::clone(message));
+            reused += 1;
             continue;
         }
         let prepared = &part.prepared.messages[index];
@@ -639,7 +657,7 @@ fn fresh_messages(
                 result: matches!(block, Block::ToolResult { .. }).then(|| ResultOutcome::of(block)),
             })
             .collect();
-        plan.fresh.push(FreshMessage {
+        plan.fresh.push(Arc::new(FreshMessage {
             index,
             id: id.clone(),
             session,
@@ -647,7 +665,10 @@ fn fresh_messages(
             at,
             columns,
             blocks,
-        });
+        }));
+    }
+    if reused > 0 {
+        super::record::reused_planned_messages(reused);
     }
     session_facts(conn, plan, &background)
 }

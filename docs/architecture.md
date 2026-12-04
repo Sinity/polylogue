@@ -422,8 +422,10 @@ store's module documentation, not of this page.
   them. The plan names the index commit it was read at; the writer keeps the
   sessions, messages and inputs its transactions wrote since, takes a plan
   only when none of what it was made from was written after its read, and
-  otherwise makes it again on its own transaction, by the same function,
-  before the part's rows go in. Planned rows go in with their part, so a
+  otherwise checks the part again in its current transaction. A message that
+  still qualifies keeps the columns and blocks the worker computed from the
+  part. The writer reads its current parent, reply and tool relationships
+  before inserting those rows. Planned rows go in with their part, so a
   plan made for a later part of the same transaction reads them. Every
   other message is composed from the parses present. The rows are the same
   either way: with every message composed from its parses, the same inputs

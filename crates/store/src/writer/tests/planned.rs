@@ -319,6 +319,10 @@ fn a_plan_read_before_its_message_was_stated_elsewhere_is_made_again() {
         "the plan read before the capture's commit is not taken"
     );
     assert_eq!(after.planned_messages - before.planned_messages, 7);
+    assert_eq!(
+        after.reused_planned_messages - before.reused_planned_messages,
+        7
+    );
     w.store_reading(second, Some(&second_bytes)).unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
 

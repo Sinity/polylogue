@@ -62,6 +62,8 @@ pub struct WriterRecord {
     /// made from had been written since its read (or no worker made one).
     pub plans_taken: u64,
     pub plans_made_again: u64,
+    /// Message rows shared with the parser after the writer rechecked a plan.
+    pub reused_planned_messages: u64,
     /// Parse steps whose messages went in with multi-row inserts, and those
     /// written row by row (a step placing messages before or among stored
     /// ones, or restating stored ones).
@@ -106,6 +108,7 @@ static RECORD: Mutex<WriterRecord> = Mutex::new(WriterRecord {
     planned_events: 0,
     plans_taken: 0,
     plans_made_again: 0,
+    reused_planned_messages: 0,
     batched_steps: 0,
     per_row_steps: 0,
     writer_decodes: 0,
@@ -129,7 +132,7 @@ impl WriterRecord {
         let per = |n: u64| n as f64 / self.messages.max(1) as f64;
         format!(
             "{} transactions, {} batches, {} groups of parsed rows, {} messages ({} inserted as planned, {} composed on the writer; \
-             {} events inserted as planned; {} plans taken, {} made again on the writer), {} rows, \
+             {} events inserted as planned; {} plans taken, {} made again on the writer, {} prepared messages reused), {} rows, \
              {} statements ({:.1} per message, {:.1} writing parse rows), \
              {} VM steps ({:.0} per message, {:.0} writing parse rows), \
              {} pages written ({:.2} per message); parse rows {:.3} s, compose {:.3} s, \
@@ -149,6 +152,7 @@ impl WriterRecord {
             self.planned_events,
             self.plans_taken,
             self.plans_made_again,
+            self.reused_planned_messages,
             self.rows,
             self.statements,
             per(self.statements),
@@ -342,6 +346,10 @@ pub(crate) fn plan(taken: bool) {
     } else {
         record.plans_made_again += 1;
     }
+}
+
+pub(crate) fn reused_planned_messages(messages: u64) {
+    RECORD.locked().reused_planned_messages += messages;
 }
 
 /// Records how a parse step's messages were written.

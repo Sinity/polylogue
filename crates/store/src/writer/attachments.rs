@@ -81,6 +81,7 @@ fn normalize_using(
                 restore_values(&mut blocks, &stored.blocks)?;
             }
             row.message.blocks = blocks;
+            step.planned = None;
             if prepared {
                 step.prepared.repack_message(
                     message_index,
