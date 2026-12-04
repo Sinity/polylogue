@@ -1078,6 +1078,14 @@ pub fn run(
     let mut unit = run.launch(daemon_args)?;
     let (first, first_status_seconds) = run.wait_ready(&unit, started, Duration::from_secs(600))?;
     let mut pid = pid_of(&first);
+    let affinity = pid
+        .and_then(|pid| fs::read_to_string(format!("/proc/{pid}/status")).ok())
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                line.strip_prefix("Cpus_allowed_list:")
+                    .map(|list| list.trim().to_owned())
+            })
+        });
     let stop = Arc::new(AtomicBool::new(false));
     let imports = Arc::new(Mutex::new(Vec::new()));
     let imports_done = Arc::new(Mutex::new(exports.is_empty().then_some(0.0)));
@@ -1368,6 +1376,7 @@ pub fn run(
         figures,
         detail: json!({
             "run_directory": run.dir,
+            "effective_cpus": affinity,
             "index_removed": removed_index,
             "external_index": external_index.as_ref().map(|index| index.path()),
             "input_bytes": input_bytes,
