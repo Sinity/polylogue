@@ -54,4 +54,10 @@ pub const STEPS: &[InPlaceStep] = &[
         unless_index: Some("field_shape_occurrence_lookup"),
         sql: "CREATE INDEX field_shape_occurrence_lookup ON field_shape_occurrence(input_pk, chain, parser_version, occurrence);",
     },
+    InPlaceStep {
+        name: "drop the redundant event placement index",
+        group: "session",
+        unless_index: None,
+        sql: "DROP INDEX IF EXISTS event_placement;",
+    },
 ];

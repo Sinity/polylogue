@@ -582,6 +582,17 @@ impl Reader {
         }
     }
 
+    /// Keeps only the small groups packed from several pieces between messages.
+    pub(crate) fn release_large_group(&mut self) {
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|(_, bytes)| bytes.len() > GROUP_BYTES)
+        {
+            self.last = None;
+        }
+    }
+
     pub(crate) fn bytes(&mut self, conn: &Connection, stretch: ContentRange) -> Result<&[u8]> {
         let slot = (!self.groups.is_empty())
             .then(|| stretch.group.rem_euclid(self.groups.len() as i64) as usize);

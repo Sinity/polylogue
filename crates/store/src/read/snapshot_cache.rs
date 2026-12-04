@@ -64,3 +64,33 @@ impl<T> SnapshotCache<T> {
         });
     }
 }
+
+impl<T: Clone> SnapshotCache<(i64, T)> {
+    /// Reuses a figure only at the stored revision visible to this reader.
+    /// A pinned reader can recount an older revision without evicting a newer one.
+    pub(super) fn at_position(
+        &self,
+        reader: &super::Reader<'_>,
+        key: &str,
+        read: impl FnOnce() -> crate::Result<T>,
+    ) -> crate::Result<T> {
+        let (instance, position): (String, i64) = reader
+            .conn()?
+            .prepare_cached(
+                "SELECT i.value, coalesce(CAST(p.value AS INTEGER), 0) FROM main.meta i
+                 LEFT JOIN main.meta p ON p.key=?1 WHERE i.key='index_instance'",
+            )?
+            .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let scope = reader.scope_token();
+        if let Some(value) = self.with(&scope, &instance, |held| {
+            held.and_then(|(at, value)| (*at == position).then(|| value.clone()))
+        }) {
+            return Ok(value);
+        }
+        let value = read()?;
+        self.store(scope, instance, (position, value.clone()), |(at, _)| {
+            *at >= position
+        });
+        Ok(value)
+    }
+}
