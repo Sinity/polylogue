@@ -157,7 +157,8 @@ The daemon keeps derived state in memory so the classes hold. Each item is keyed
 | counts of side files by origin and kind | `status` | index instance and side-file classifications | after a capture first identifies a side file or changes its classification |
 | counts of stored files read and pending | read replies and status | index instance, inputs commits and parser versions | counted once after a start, then updated for changed inputs. Each parse commit publishes its affected inputs together with its new position. Until the first count is in, the count stored before the restart is used, marked as from the previous run |
 | compiled plans, the built-in saved queries' precompiled | every query | normal form, definitions and options | on definition change |
-| first pages, next pages and counts | repeated listings, page turns, footers, the count preview, `--dry-run` counts | query hash and read position | evicted on write; a live page cell's result stays until the change feed touches one of its sources ([pages.md](pages.md#queries-on-pages)) |
+| first and next pages | repeated listings and page turns | query hash and read position | evicted on write; a live page cell's result stays until the change feed touches one of its sources ([pages.md](pages.md#queries-on-pages)) |
+| exact counts | footers, count previews, `--dry-run` | compiled count and its inputs, logical day, index instance and revisions of the index and archive files | a query-history write only affects counts that read query history |
 | saved-query names and saved-result shapes | compiling | write position | on user write |
 | loaded vectors (int8 in memory, f32 on disk) | `similar:` | embedding key and its revision | when a request needs that revision |
 | query vectors | `similar:TEXT` | embedding key and NFC text | on first use |
