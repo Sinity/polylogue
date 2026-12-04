@@ -97,6 +97,9 @@ pub struct ReindexArgs {
     /// or a prefix ending in `*`. Repeat to replace the defaults.
     #[arg(long = "index", default_values = ["index", "index.db*", "search-*"])]
     pub index: Vec<String>,
+    /// Kill and reopen this replay at a condition accepted by bench restart.
+    #[arg(long = "at")]
+    pub at: Vec<StopAt>,
     #[command(flatten)]
     pub cold: ColdArgs,
 }
@@ -880,14 +883,7 @@ fn read_load(
         let (class, reply) = match (turn % 3, &session) {
             (1, Some((id, _))) => (
                 "read",
-                client.request(&[
-                    format!("session:{id}").as_str(),
-                    "read",
-                    "--budget",
-                    "4000",
-                    "--deadline",
-                    "5000",
-                ]),
+                client.request(&[format!("session:{id}").as_str(), "read", "--budget", "4000"]),
             ),
             (2, Some((_, Some(word)))) => (
                 "search",
@@ -895,13 +891,10 @@ fn read_load(
                     format!("messages where \"{word}\"").as_str(),
                     "--page-size",
                     "5",
-                    "--deadline",
-                    "5000",
                 ]),
             ),
             _ => {
-                let reply =
-                    client.request(&["sessions", "--page-size", "20", "--deadline", "5000"]);
+                let reply = client.request(&["sessions", "--page-size", "20"]);
                 if let Some(row) = reply
                     .value
                     .as_ref()

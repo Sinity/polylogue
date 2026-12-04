@@ -152,6 +152,8 @@ fn pair_and_profile_take_a_workload_with_its_own_options() {
             "xtask",
             "bench",
             "reindex",
+            "--at",
+            "messages:5",
             "--archive",
             "/a",
             "--sample",
@@ -162,6 +164,14 @@ fn pair_and_profile_take_a_workload_with_its_own_options() {
     else {
         panic!("a reindex");
     };
+    assert_eq!(
+        reindex
+            .at
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["messages:5"]
+    );
     assert_eq!(reindex.index, ["index", "index.db*", "search-*"]);
 }
 
