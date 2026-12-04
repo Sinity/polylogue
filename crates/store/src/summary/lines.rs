@@ -1222,6 +1222,7 @@ fn message_body(
         blocks.push(crate::ordered_blocks::decode(conn, reader, row, 2, false)?);
         ordinals.push(row.get::<_, u64>(1)?);
     }
+    reader.release_large_group();
     let message = Message {
         id,
         session,
