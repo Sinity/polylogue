@@ -190,7 +190,7 @@ fn create_pending(conn: &Connection) -> Result<()> {
 
 struct Work {
     opens: i64,
-    rows: Vec<Change>,
+    rows: Vec<Vec<Change>>,
     result: SyncSender<Result<()>>,
 }
 
@@ -218,14 +218,15 @@ pub(crate) struct Writers(Vec<Worker>);
 
 impl Writers {
     /// Only the owning index writer opens the claim files for writes.
-    pub(crate) fn open(index: &Connection) -> Result<Self> {
+    pub(crate) fn open(index: &Connection, count: usize) -> Result<Self> {
         let Some(index_file) = path(index) else {
             return Ok(Self::default());
         };
         let set = named(index)?
             .ok_or_else(|| StoreError::stored_data("the index has no message claim files"))?;
         let files = files(index_file, &set)?;
-        let mut workers = Vec::with_capacity(files.len());
+        let count = count.clamp(1, files.len());
+        let mut partitions: Vec<Vec<Connection>> = (0..count).map(|_| Vec::new()).collect();
         for (number, file) in files.iter().enumerate() {
             let connection = Connection::open_with_flags(
                 file,
@@ -236,10 +237,14 @@ impl Writers {
             connection.pragma_update(None, "cache_size", -4096)?;
             connection.pragma_update(None, "mmap_size", 0)?;
             connection.set_prepared_statement_cache_capacity(32);
+            partitions[number % count].push(connection);
+        }
+        let mut workers = Vec::with_capacity(count);
+        for (number, partition) in partitions.into_iter().enumerate() {
             let (work, jobs) = sync_channel(0);
             let task =
                 polylogue_model::spawn_named(format!("polylogue-claims-{number}"), move || {
-                    run(connection, &jobs);
+                    run(partition, &jobs);
                 })?;
             workers.push(Worker {
                 work: Some(work),
@@ -285,8 +290,13 @@ impl Writers {
 
         // Send every worker its turn, even those without current rows. An
         // earlier failed commit can have left work in any of the files.
-        let (result, results) = sync_channel(self.0.len());
-        for (worker, rows) in self.0.iter().zip(changes) {
+        let count = self.0.len();
+        let mut partitions: Vec<Vec<Vec<Change>>> = (0..count).map(|_| Vec::new()).collect();
+        for (number, changes) in changes.into_iter().enumerate() {
+            partitions[number % count].push(changes);
+        }
+        let (result, results) = sync_channel(count);
+        for (worker, rows) in self.0.iter().zip(partitions) {
             worker
                 .work
                 .as_ref()
@@ -318,9 +328,12 @@ fn shard_of(message: &str) -> usize {
     usize::from(blake3::hash(message.as_bytes()).as_bytes()[0]) % FILES
 }
 
-fn run(mut conn: Connection, jobs: &Receiver<Work>) {
+fn run(mut files: Vec<Connection>, jobs: &Receiver<Work>) {
     while let Ok(work) = jobs.recv() {
-        let result = prepare(&mut conn, work.opens, work.rows);
+        let result = files
+            .iter_mut()
+            .zip(work.rows)
+            .try_for_each(|(conn, rows)| prepare(conn, work.opens, rows));
         let _ = work.result.send(result);
     }
 }
@@ -368,7 +381,7 @@ pub(crate) fn edit_in_test(
     index: &Connection,
     edit: impl FnOnce(&Connection) -> Result<()>,
 ) -> Result<()> {
-    let writers = Writers::open(index)?;
+    let writers = Writers::open(index, 1)?;
     let tx = crate::unit::Unit::begin(index)?;
     edit(&tx)?;
     writers.prepare(&tx)?;
@@ -410,7 +423,7 @@ mod tests {
         let path = directory.path().join("index.db");
         let index = crate::archive::open_write(&path, 4).unwrap();
         crate::schema::ensure_index(&index).unwrap();
-        let writers = Writers::open(&index).unwrap();
+        let writers = Writers::open(&index, FILES).unwrap();
         let ids = (0..64)
             .map(|number| format!("m{number:02}"))
             .collect::<Vec<_>>();
@@ -452,7 +465,7 @@ mod tests {
         assert_eq!(claims(&read), before);
 
         let index = crate::archive::open_write(&path, 4).unwrap();
-        let writers = Writers::open(&index).unwrap();
+        let writers = Writers::open(&index, 1).unwrap();
         crate::unit::begin_on_main(&index).unwrap();
         stage(&index, first, "replacement", 3);
         {

@@ -65,6 +65,7 @@ impl EnvSnapshot {
             "XDG_CACHE_HOME",
             "XDG_RUNTIME_DIR",
             "POLYLOGUE_LISTEN",
+            "POLYLOGUE_INDEX_WRITERS",
             "POLYLOGUE_MCP_SOCKET",
             "POLYLOGUE_AUTH_TOKEN_FILE",
             "POLYLOGUE_TLS_CERT",
@@ -687,7 +688,7 @@ impl Startup {
             .environment
             .text("DBUS_SESSION_BUS_ADDRESS")?
             .map(str::to_string);
-        let engine = polylogue_engine::Config::new(
+        let mut engine = polylogue_engine::Config::new(
             client.paths.home.clone(),
             tool_dirs,
             identity.machine.clone(),
@@ -697,6 +698,16 @@ impl Startup {
         )
         .map_err(|error| Error::Invalid(error.to_string()))?
         .with_memory_budget(process.allowance.memory_budget());
+        if let Some(value) = process.environment.text("POLYLOGUE_INDEX_WRITERS")? {
+            let writers = value
+                .parse::<usize>()
+                .ok()
+                .filter(|writers| (1..=8).contains(writers))
+                .ok_or_else(|| {
+                    Error::Invalid("POLYLOGUE_INDEX_WRITERS must be between 1 and 8".into())
+                })?;
+            engine = engine.with_index_writers(writers);
+        }
         let config = Arc::new(Config {
             paths: client.paths.clone(),
             archive: client.archive.clone(),

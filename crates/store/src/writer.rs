@@ -314,12 +314,30 @@ impl Writer {
     /// Starts the writers of `archive`, which the caller has locked, with
     /// its segment log as the byte store.
     pub fn start(archive: &Archive) -> Result<Self> {
-        Self::start_with(archive, Arc::new(crate::bytes::Segments::start(archive)?))
+        Self::start_with_index_writers(archive, 1)
+    }
+
+    /// Starts the writers with the engine's allowance for independent index
+    /// writes. The capture and byte writers own their existing data paths.
+    pub fn start_with_index_writers(archive: &Archive, index_writers: usize) -> Result<Self> {
+        Self::start_inner(
+            archive,
+            Arc::new(crate::bytes::Segments::start(archive)?),
+            index_writers,
+        )
     }
 
     /// Starts the archive writer and the index writer of `archive` with
     /// `bytes` as its byte store.
     pub fn start_with(archive: &Archive, bytes: Arc<dyn crate::bytes::Bytes>) -> Result<Self> {
+        Self::start_inner(archive, bytes, 1)
+    }
+
+    fn start_inner(
+        archive: &Archive,
+        bytes: Arc<dyn crate::bytes::Bytes>,
+        index_writers: usize,
+    ) -> Result<Self> {
         let mut index = open_index_writer(archive)?;
         let page_bytes: u64 = index.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
         // A summary whose rules changed in this build marks every session
@@ -364,7 +382,7 @@ impl Writer {
         queue.published.publish(index_position(&index)?);
         let recent = Arc::new(plan::RecentWrites::start(&index)?);
         let mut inner = IndexWriterThread {
-            claims: crate::message_claims::Writers::open(&index)?,
+            claims: crate::message_claims::Writers::open(&index, index_writers)?,
             recent,
             foreground_summaries: HashSet::new(),
             batch: None,
