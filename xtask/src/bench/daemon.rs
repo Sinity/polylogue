@@ -844,6 +844,7 @@ pub fn writer_record(log: &str) -> BTreeMap<String, f64> {
         ("events_inserted_as_planned", " events inserted as planned"),
         ("plans_taken", " plans taken"),
         ("made_again_on_the_writer", " made again on the writer"),
+        ("prepared_messages_reused", " prepared messages reused"),
         ("rows", " rows,"),
         ("statements", " statements"),
         ("vm_steps", " VM steps"),

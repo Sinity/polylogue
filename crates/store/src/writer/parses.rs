@@ -89,7 +89,8 @@ impl Planning {
             Some(_) if crate::fault::check("write.unplanned", chain.input).is_err() => None,
             Some(recent) => match &step.planned {
                 Some(plan)
-                    if plan.chain.is_none_or(|planned| planned == chain.chain)
+                    if plan.route == batch.input.route
+                        && plan.chain.is_none_or(|planned| planned == chain.chain)
                         && recent.current(plan, &names, &self.tx, written_to) =>
                 {
                     super::record::plan(true);
