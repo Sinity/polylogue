@@ -74,6 +74,22 @@ fn groups_aggregate_original_rows_after_field_selection() {
 }
 
 #[test]
+fn a_grouped_row_count_reads_the_selected_relation_once() {
+    let fixture = fixture();
+    let query = "sessions | group by repo | count";
+    let program = compile(query, &opts(&[])).unwrap();
+    let sql = &program.statements.derived().rows;
+    assert!(!sql.contains("JOIN _step1 r ON"), "{sql}");
+    assert_eq!(
+        rows(&fixture, query),
+        [
+            json!({"repo":"east", "count":2}),
+            json!({"repo":"west", "count":1})
+        ]
+    );
+}
+
+#[test]
 fn key_join_preserves_pair_multiplicity_and_projected_aliases() {
     let fixture = fixture();
     let answer = rows(
