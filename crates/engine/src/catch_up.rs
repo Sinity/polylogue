@@ -215,18 +215,10 @@ impl Engine {
             // meanwhile is planned from there, or not at all once it is
             // parsed, so catch-up never replaces a newer parse with a
             // shorter one.
-            let chains = {
-                let reader = self.reads.reader()?;
-                let mut chains = Vec::with_capacity(page_chains.len());
-                for chain in page_chains {
-                    chains.extend(reader.pending_chain(
-                        &chain.input,
-                        chain.chain,
-                        &sweep_versions,
-                    )?);
-                }
-                chains
-            };
+            let chains = self
+                .reads
+                .reader()?
+                .refresh_pending_chains(&page_chains, &sweep_versions)?;
             self.reparse_chains(chains, pass)?;
             if let Some(reached) = reached {
                 stage.reached(reached);

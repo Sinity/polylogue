@@ -306,6 +306,35 @@ impl Reader<'_> {
             .and_then(|row| row.into_pending(versions)))
     }
 
+    /// Refresh the admitted chains of a catch-up page at this reader's position.
+    /// Keep the page's order and membership even when newer inputs or chains
+    /// have arrived. Chains that have since caught up drop out.
+    pub fn refresh_pending_chains(
+        &self,
+        admitted: &[PendingChain],
+        versions: &[(String, String)],
+    ) -> Result<Vec<PendingChain>> {
+        let mut selected = admitted
+            .iter()
+            .map(|chain| chain.input.as_str())
+            .collect::<Vec<_>>();
+        selected.sort_unstable();
+        selected.dedup();
+        let mut current = HashMap::<String, HashMap<i64, PendingChain>>::new();
+        for row in self.chain_rows(&selected, None)? {
+            if let Some(chain) = row.into_pending(versions) {
+                current
+                    .entry(chain.input.clone())
+                    .or_default()
+                    .insert(chain.chain, chain);
+            }
+        }
+        Ok(admitted
+            .iter()
+            .filter_map(|chain| current.get_mut(&chain.input)?.remove(&chain.chain))
+            .collect())
+    }
+
     /// Inputs whose revisions or observations committed in `(after, through]`,
     /// ordered newest first by `catch_up_order`. An incremental catch-up sweep
     /// checks only these inputs instead of walking the whole archive.
