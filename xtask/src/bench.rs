@@ -267,6 +267,10 @@ pub enum BenchCommand {
         /// archives' filesystem, so the copies share their blocks.
         #[arg(long)]
         out: PathBuf,
+        /// Keep each private index copy on this filesystem when it differs
+        /// from the original archive's filesystem.
+        #[arg(long)]
+        index_root: Option<PathBuf>,
         /// Sessions read whole, taken from the largest and from the middle
         /// by size. Set to zero to skip whole-session reads.
         #[arg(long, default_value_t = 3)]
@@ -504,10 +508,18 @@ pub fn execute(options: Bench) -> ExitCode {
         BenchCommand::Readers {
             sides,
             out,
+            index_root,
             sessions,
             every_session,
             messages,
-        } => readers::run(&sides, &out, sessions, every_session, &messages),
+        } => readers::run(
+            &sides,
+            &out,
+            index_root.as_deref(),
+            sessions,
+            every_session,
+            &messages,
+        ),
         BenchCommand::Tails {
             archive,
             largest,
