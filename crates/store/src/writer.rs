@@ -26,6 +26,7 @@ pub use crate::archive::writer::{DispatchPause, DispatchStage};
 use crate::archive::{Archive, bump_counter, open_runtime_writer};
 use crate::blobs::{Change, FileFacts, NewBlob};
 use crate::{Result, StoreError};
+use polylogue_model::LockExt as _;
 use polylogue_model::{
     BlobHash, Block, ErrorReason, Event, Json, Link, Message, Output, RecordCounts, Session,
     SessionId, Timestamp, ToolAction, ToolOutcome,
@@ -108,7 +109,11 @@ enum IndexWriterMessage {
     /// Parsed rows of stored bytes, answered once committed when a caller
     /// waits for them.
     Batch(capture::ParsedGroup),
-    Flush(SyncSender<Result<WriteReport>>, Option<SearchReply>),
+    Flush {
+        reply: SyncSender<Result<WriteReport>>,
+        search: Option<SearchReply>,
+        archive_report: Option<Arc<Mutex<WriteReport>>>,
+    },
     /// Wait for the summary pass over the sessions marked pending; answered with
     /// the number of sessions summarized. The summary worker runs on its own
     /// after each commit; this only waits for it.
@@ -147,6 +152,13 @@ enum IndexWriterMessage {
 pub struct Writer {
     sender: WriterSender,
     archive: Option<crate::archive::writer::ArchiveWriter>,
+    index: IndexWriter,
+}
+
+/// Owns only the workers for one index. The authority writer owns its
+/// queues and remains usable when an index writer stops.
+struct IndexWriter {
+    queue: WriterQueue,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -163,18 +175,15 @@ struct WriterQueue {
     wake: Arc<Mutex<Option<SyncSender<IndexWriterMessage>>>>,
     location: Archive,
     commits: crate::completion::CommitEvents,
-    /// The archive writer and the byte store the parsed rows' bytes go to first.
-    archive: crate::archive::writer::ArchiveSender,
-    bytes: Arc<dyn crate::bytes::Bytes>,
     /// The archive position the index has taken in, for [`WriterSender::followed`].
     published: Arc<WriterPublication>,
-    /// The capture thread groups handed over wait in ([`capture`]).
-    capture: Arc<capture::CaptureQueue>,
     /// The writer has settled search entries in its open batch: their
     /// queue rows still read as queued on every other connection until the
     /// batch commits, so a search thread does not start its queue again
     /// from the first row before then.
     settles_open: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(any(test, feature = "fixture"))]
+    dispatch: crate::archive::writer::DispatchPauses,
 }
 
 /// How far the open writer has followed the archive, and whether it has
@@ -279,12 +288,10 @@ const BATCH_IDLE: std::time::Duration = std::time::Duration::from_millis(250);
 /// The writer thread's name; its busy time is read from its activity.
 pub(crate) const WRITER_THREAD: &str = "polylogue-writer";
 
-/// The writer's index connection: `index/index.db`, which the open path
-/// always leaves in place (an empty one when the index starts again), with
-/// inputs.db and authored.db attached read-only.
-fn open_index_writer(archive: &Archive) -> Result<Connection> {
+/// Opens one index for writing, with its authority files attached read-only.
+fn open_index_writer(archive: &Archive, path: &std::path::Path) -> Result<Connection> {
     let cache_mib = archive.memory_budget().writer_cache_mib();
-    let index = open_runtime_writer(&archive.paths.index_db(), cache_mib)?;
+    let index = open_runtime_writer(path, cache_mib)?;
     // The log is copied between two batches
     // ([`IndexWriterThread::copy_index_log`]).
     index.pragma_update(None, "wal_autocheckpoint", 0)?;
@@ -322,15 +329,50 @@ impl Writer {
     /// Starts the archive writer and the index writer of `archive` with
     /// `bytes` as its byte store.
     pub fn start_with(archive: &Archive, bytes: Arc<dyn crate::bytes::Bytes>) -> Result<Self> {
-        let mut index = open_index_writer(archive)?;
-        let page_bytes: u64 = index.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
-        // A summary whose rules changed in this build marks every session
-        // before the worker's first pass.
-        crate::summary::mark_moved_versions(&mut index)?;
-        let installed = archive.paths.index_db();
         let commits = crate::completion::CommitEvents::default();
         let archive_writer =
             crate::archive::writer::ArchiveWriter::start(archive, commits.clone())?;
+        let index = IndexWriter::start(
+            archive,
+            archive.index_db(),
+            archive_writer.commit_reader(),
+            commits,
+            crate::read::completeness::CensusCache::for_archive(&archive.root),
+            Arc::clone(&archive.summaries),
+        )?;
+        let sender = WriterSender {
+            index: index.queue.clone(),
+            archive: archive_writer.sender(),
+            bytes,
+            capture: Arc::default(),
+        };
+        capture::CaptureQueue::start(&sender)?;
+        Ok(Self {
+            sender,
+            archive: Some(archive_writer),
+            index,
+        })
+    }
+
+    /// A cheap handle the parse pool's threads send through.
+    pub fn sender(&self) -> WriterSender {
+        self.sender.clone()
+    }
+}
+
+impl IndexWriter {
+    fn start(
+        archive: &Archive,
+        path: std::path::PathBuf,
+        authority: crate::archive::writer::ArchiveCommitReader,
+        commits: crate::completion::CommitEvents,
+        census: Arc<crate::read::completeness::CensusCache>,
+        summaries: Arc<crate::summary::ask::SummaryWorkerHandle>,
+    ) -> Result<Self> {
+        let mut index = open_index_writer(archive, &path)?;
+        let page_bytes: u64 = index.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
+        // A changed summary version marks every session before the worker's first pass.
+        crate::summary::mark_moved_versions(&mut index)?;
         let archive_reads = open_archive_reads(archive)?;
         let (tx, rx) = sync_channel::<IndexWriterMessage>(QUEUE);
         let stop = archive.stop().clone();
@@ -340,38 +382,36 @@ impl Writer {
             bulk: Arc::new(Mutex::new(Some(tx))),
             location: archive.clone(),
             commits: commits.clone(),
-            archive: archive_writer.sender(),
-            bytes,
             published: Arc::default(),
-            capture: Arc::default(),
             settles_open: Arc::default(),
+            #[cfg(any(test, feature = "fixture"))]
+            dispatch: Default::default(),
         };
-        capture::CaptureQueue::start(&queue)?;
         let follow = {
             let wake = queue.wake.clone();
-            commits.subscribe_with_wake(
-                crate::completion::CommittedParts {
-                    content: true,
-                    authored: true,
-                    query_records: false,
-                },
-                move || {
-                    if let Ok(wake) = wake.lock()
-                        && let Some(wake) = wake.as_ref()
-                    {
-                        let _ = wake.try_send(IndexWriterMessage::Wake);
-                    }
-                },
-            )
+            authority.subscribe(move || {
+                if let Ok(wake) = wake.lock()
+                    && let Some(wake) = wake.as_ref()
+                {
+                    let _ = wake.try_send(IndexWriterMessage::Wake);
+                }
+            })
         };
-        queue.published.publish(index_position(&index)?);
+        let position = index_position(&index)?;
+        queue.published.publish(position);
+        if !position.index_covers(&authority.position())
+            && let Some(wake) = queue.wake.locked().as_ref()
+        {
+            // A previously committed position will not send a new wake.
+            let _ = wake.try_send(IndexWriterMessage::Wake);
+        }
         let recent = Arc::new(plan::RecentWrites::start(&index)?);
         let mut inner = IndexWriterThread {
             recent,
             foreground_summaries: HashSet::new(),
             batch: None,
             settles_open: Arc::clone(&queue.settles_open),
-            log_copier: log_copy::LogCopier::start(installed.clone(), queue.clone())?,
+            log_copier: log_copy::LogCopier::start(path.clone(), queue.clone())?,
             page_bytes,
             copying: None,
             lost: (0, None),
@@ -379,19 +419,20 @@ impl Writer {
             published: Arc::clone(&queue.published),
             stop: stop.clone(),
             commits: commits.clone(),
-            followed: archive_writer.sender(),
+            authority,
             archive: archive_reads,
             index,
-            census: crate::read::completeness::CensusCache::for_archive(&archive.root),
+            census,
             report: WriteReport::default(),
             search: Search::start(
-                installed.clone(),
+                path.clone(),
                 queue.clone(),
                 stop.child(),
                 archive.memory_budget().search_cache_mib(),
             )?,
             derive: derive_thread::DeriveThread::start(
-                installed,
+                path,
+                summaries,
                 queue.clone(),
                 stop.child(),
                 archive.memory_budget().search_cache_mib(),
@@ -404,15 +445,22 @@ impl Writer {
         inner.derive.request(derive_thread::DeriveWaiter::Nobody);
         let handle = polylogue_model::spawn_named(WRITER_THREAD, move || inner.run(&rx))?;
         Ok(Self {
-            sender: WriterSender(queue),
-            archive: Some(archive_writer),
+            queue,
             handle: Some(handle),
         })
     }
 
-    /// A cheap handle the parse pool's threads send through.
-    pub fn sender(&self) -> WriterSender {
-        self.sender.clone()
+    fn stop(&mut self) {
+        self.queue.stop();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for IndexWriter {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -436,39 +484,41 @@ impl Writer {
     /// commit before it stops; later calls fail with [`StoreError::WriterGone`].
     pub fn stop(&mut self) {
         // Groups handed to the capture thread need the archive writer.
-        self.sender.0.capture.stop();
+        self.sender.capture.stop();
         if let Some(mut archive) = self.archive.take() {
             archive.stop();
         }
-        self.sender.0.stop();
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-        self.sender.0.bytes.close();
+        self.index.stop();
+        self.sender.bytes.close();
     }
 }
 
 /// A clonable sender into the writer, for worker threads.
 #[derive(Clone)]
-pub struct WriterSender(WriterQueue);
+pub struct WriterSender {
+    index: WriterQueue,
+    archive: crate::archive::writer::ArchiveSender,
+    bytes: Arc<dyn crate::bytes::Bytes>,
+    capture: Arc<capture::CaptureQueue>,
+}
 
 impl WriterSender {
     /// The archive writer: user writes, restorations and the groups the
     /// archive commits.
     pub fn archive(&self) -> &crate::archive::writer::ArchiveSender {
-        &self.0.archive
+        &self.archive
     }
 
     /// The byte store captured bytes are put into.
     pub fn bytes(&self) -> &Arc<dyn crate::bytes::Bytes> {
-        &self.0.bytes
+        &self.bytes
     }
 
     /// The archive position the index has taken in: everything the index
     /// keeps of archive rows committed at or before it (alternate text and
     /// its search entries, chain progress) is in the index.
     pub fn followed_position(&self) -> crate::archive::writer::Position {
-        self.0
+        self.index
             .published
             .state
             .lock()
@@ -486,8 +536,8 @@ impl WriterSender {
         position: crate::archive::writer::Position,
         limit: Option<&crate::read::limit::ReadLimit>,
     ) -> Result<()> {
-        let published = &self.0.published;
-        let stop = self.0.location.stop().clone();
+        let published = &self.index.published;
+        let stop = self.index.location.stop().clone();
         let wake = |published: Arc<WriterPublication>| {
             move || {
                 let _state = published.state.lock();
@@ -515,7 +565,7 @@ impl WriterSender {
             }
             // The writer commits its open batch for a caller that waits.
             if !std::mem::replace(&mut asked, true)
-                && let Ok(wake) = self.0.wake.lock()
+                && let Ok(wake) = self.index.wake.lock()
                 && let Some(wake) = wake.as_ref()
             {
                 let _ = wake.try_send(IndexWriterMessage::Follow);
@@ -532,12 +582,12 @@ impl WriterSender {
     }
 
     pub fn completion_commits(&self) -> crate::completion::CommitSubscription {
-        self.0.commits.subscribe()
+        self.index.commits.subscribe()
     }
 
     /// Changes to content or authored state, which status and scope display.
     pub fn content_and_authored_commits(&self) -> crate::completion::CommitSubscription {
-        self.0
+        self.index
             .commits
             .subscribe_to_changes(crate::completion::CommittedParts {
                 query_records: false,
@@ -548,7 +598,7 @@ impl WriterSender {
     /// Commits changing content or authored state since the writer started; see
     /// [`crate::completion::CommitEvents::made`].
     pub fn commits_made(&self) -> u64 {
-        self.0.commits.made()
+        self.index.commits.made()
     }
 
     /// Subscribe before the caller's first index read; the callback only
@@ -558,7 +608,7 @@ impl WriterSender {
         interests: crate::completion::CommittedParts,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> crate::completion::CommitSubscription {
-        self.0.commits.subscribe_with_wake(interests, wake)
+        self.index.commits.subscribe_with_wake(interests, wake)
     }
 
     /// Queues a chain's replacement; `reply` answers once it committed.
@@ -580,7 +630,7 @@ impl WriterSender {
             }
         }
         if self
-            .0
+            .index
             .send(IndexWriterMessage::ReplaceChain(
                 input,
                 chain,
@@ -598,13 +648,13 @@ impl WriterSender {
     /// Accepts one completed discovery walk; it is visible once its index
     /// transaction commits.
     pub fn coverage(&self, coverage: polylogue_model::capture::FileWalk) -> Result<()> {
-        self.0
+        self.index
             .ask(|reply| IndexWriterMessage::Coverage(Box::new(coverage), reply))
     }
 
     /// Puts sessions whose live state changed with the clock alone on the change feed.
     pub fn live_clock(&self, sessions: Vec<String>) -> Result<()> {
-        self.0
+        self.index
             .ask(|reply| IndexWriterMessage::LiveClock(sessions, reply))
     }
 
@@ -616,7 +666,7 @@ impl WriterSender {
     pub fn derive(&self) -> Result<u64> {
         let (search, wait) = sync_channel(1);
         let derived = self
-            .0
+            .index
             .ask(|reply| IndexWriterMessage::Derive(reply, Some(search)))?;
         wait.recv().map_err(|_| StoreError::WriterGone)??;
         Ok(derived)
@@ -624,31 +674,32 @@ impl WriterSender {
 
     /// Settles full-text work queued when this request reaches the writer.
     pub fn finish_search(&self) -> Result<()> {
-        self.0.ask(IndexWriterMessage::FinishSearch)
+        self.index.ask(IndexWriterMessage::FinishSearch)
     }
 
     /// Sessions waiting in `summary_pending`; the summary worker drains them
     /// newest first on its own. The engine is idle only at 0.
     pub fn summaries_pending(&self) -> Result<u64> {
-        self.0.ask(IndexWriterMessage::SummariesPending)
+        self.index.ask(IndexWriterMessage::SummariesPending)
     }
 
     /// One step of a queued group recompute (layout/GROUPS.md), newest first
     /// by `catch_up_order`, covering at most `budget_rows` sessions, texts or
     /// events; `Ok(None)` when nothing is queued.
     pub fn recompute_step(&self, budget_rows: usize) -> Result<Option<RecomputeProgress>> {
-        self.0
+        self.index
             .ask(|reply| IndexWriterMessage::Recompute(budget_rows, reply))
     }
 
     /// Queues work again ([`Again`]); answered with the count it names.
     pub fn again(&self, again: Again) -> Result<u64> {
-        self.0.ask(|reply| IndexWriterMessage::Again(again, reply))
+        self.index
+            .ask(|reply| IndexWriterMessage::Again(again, reply))
     }
 
     /// Installs export associations derived from committed source observations.
     pub fn import_assets(&self, staged: crate::export_items::ExportItems) -> Result<()> {
-        self.0
+        self.index
             .ask(|reply| IndexWriterMessage::Assets(Box::new(staged), reply))
     }
 
@@ -681,9 +732,13 @@ impl WriterSender {
     fn flush_at(&self, search: Option<SearchReply>) -> Result<WriteReport> {
         // Groups still with the capture thread are part of what was handed
         // over before the flush.
-        self.0.capture.wait_handed_on();
-        self.0.archive.flush()?;
-        self.0.ask(|reply| IndexWriterMessage::Flush(reply, search))
+        self.capture.wait_handed_on();
+        self.archive.flush()?;
+        self.index.ask(|reply| IndexWriterMessage::Flush {
+            reply,
+            search,
+            archive_report: Some(Arc::clone(self.archive.report())),
+        })
     }
 }
 
@@ -691,8 +746,8 @@ struct IndexWriterThread {
     /// Ends a derive pass or a first build's ending early.
     stop: crate::cancellation::Cancellation,
     commits: crate::completion::CommitEvents,
-    /// Hands over what archive commits changed, and their reports.
-    followed: crate::archive::writer::ArchiveSender,
+    /// The existing archive writers' committed position.
+    authority: crate::archive::writer::ArchiveCommitReader,
     /// Wakes this writer once after archive commits, until it is drained.
     follow: crate::completion::CommitSubscription,
     published: Arc<WriterPublication>,
@@ -1147,8 +1202,12 @@ impl IndexWriterThread {
                     group.push(parsed);
                     true
                 }
-                IndexWriterMessage::Flush(reply, search) => {
-                    flushes.push((reply, search));
+                IndexWriterMessage::Flush {
+                    reply,
+                    search,
+                    archive_report,
+                } => {
+                    flushes.push((reply, search, archive_report));
                     false
                 }
 
@@ -1445,9 +1504,11 @@ impl IndexWriterThread {
                     ));
                 }
             }
-            for (reply, search) in flushes.drain(..) {
+            for (reply, search, archive_report) in flushes.drain(..) {
                 let mut report = std::mem::take(&mut self.report);
-                merge_report(&mut report, self.followed.take_report());
+                if let Some(archive_report) = archive_report {
+                    merge_report(&mut report, std::mem::take(&mut *archive_report.locked()));
+                }
                 if let Some(search) = search {
                     self.finish_search(search);
                     self.request_derive(derive_thread::DeriveWaiter::Flush(
@@ -1492,7 +1553,7 @@ impl IndexWriterThread {
         // Drained before reading the position, so a commit after this point
         // wakes the writer again.
         while self.follow.try_recv().is_ok() {}
-        let followed = self.followed.committed_position();
+        let followed = self.authority.position();
         let kept = index_position(&self.index)?;
         if kept.inputs >= followed.inputs && kept.authored >= followed.authored {
             self.published.publish(followed);

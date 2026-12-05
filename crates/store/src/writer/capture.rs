@@ -12,7 +12,6 @@ use super::*;
 use crate::archive::writer::agreement::Agreement;
 use crate::archive::writer::{Group, Outcome};
 use crate::staging::{PreparedBatch, PreparedBytes, StoredInput};
-use polylogue_model::LockExt as _;
 use std::collections::BTreeMap;
 use std::io::Read as _;
 
@@ -132,11 +131,11 @@ impl WriterSender {
     /// archive rows and parsed rows commits its archive rows first, here; a
     /// failure after the hand-over is reported at the next flush.
     pub fn send(&self, mut batch: Batch) -> Result<()> {
-        prepare_batches(&self.0.location, &mut [&mut batch])?;
+        prepare_batches(&self.index.location, &mut [&mut batch])?;
         let replay = caught_up_input(&batch);
         if batch.stores() {
             if batch.parse.is_empty() {
-                return self.0.archive.hand_over(Group::Captured {
+                return self.archive.hand_over(Group::Captured {
                     batches: vec![batch],
                     added: Default::default(),
                     agreements: Vec::new(),
@@ -144,7 +143,7 @@ impl WriterSender {
                     staged: Default::default(),
                 });
             }
-            let committed = self.0.archive.commit(Group::Captured {
+            let committed = self.archive.commit(Group::Captured {
                 batches: vec![batch.archive_rows()],
                 added: Default::default(),
                 agreements: Vec::new(),
@@ -160,7 +159,7 @@ impl WriterSender {
                 .chain;
             batch = batch.into_parsed(chain);
         }
-        self.0
+        self.index
             .send(IndexWriterMessage::Batch(ParsedGroup {
                 batches: vec![batch],
                 atomic: false,
@@ -201,7 +200,7 @@ impl WriterSender {
     /// Tells the index writer that its senders have nothing more on the
     /// way: an open batch commits now instead of waiting for more.
     pub fn nothing_coming(&self) {
-        if let Ok(wake) = self.0.wake.lock()
+        if let Ok(wake) = self.index.wake.lock()
             && let Some(wake) = wake.as_ref()
         {
             let _ = wake.try_send(IndexWriterMessage::NothingComing);
@@ -226,7 +225,7 @@ impl WriterSender {
         waits: Waits,
     ) -> Result<Receiver<Vec<Result<Committed>>>> {
         let mut batches: Vec<_> = group.iter_mut().map(|item| &mut item.batch).collect();
-        prepare_batches(&self.0.location, &mut batches)?;
+        prepare_batches(&self.index.location, &mut batches)?;
         let (reply, wait) = sync_channel(1);
         if group.is_empty() {
             let _ = reply.send(Vec::new());
@@ -234,7 +233,7 @@ impl WriterSender {
         }
         let atomic = is_atomic_capture_group(&group);
         let replay = group.iter().all(|item| caught_up_input(&item.batch));
-        self.0.capture.hand(CaptureJob {
+        self.capture.hand(CaptureJob {
             group,
             atomic,
             replay,
@@ -306,14 +305,15 @@ pub(super) struct CaptureQueue {
 }
 
 impl CaptureQueue {
-    pub(super) fn start(queue: &WriterQueue) -> Result<()> {
+    pub(super) fn start(writer: &WriterSender) -> Result<()> {
         let (sender, receiver) = std::sync::mpsc::channel();
-        *queue.capture.sender.locked() = Some(sender);
-        let writer = WriterSender(queue.clone());
+        *writer.capture.sender.locked() = Some(sender);
+        let capture = Arc::clone(&writer.capture);
+        let writer = writer.clone();
         let thread = polylogue_model::spawn_named("polylogue-capture", move || {
             writer.capture_loop(&receiver);
         })?;
-        *queue.capture.thread.locked() = Some(thread);
+        *capture.thread.locked() = Some(thread);
         Ok(())
     }
 
@@ -421,7 +421,7 @@ impl WriterSender {
                             break 'forming;
                         }
                     }
-                    if self.0.capture.index_ready() {
+                    if self.capture.index_ready() {
                         break;
                     }
                     // The index writer is still busy with earlier groups:
@@ -438,7 +438,7 @@ impl WriterSender {
             }
             let count = jobs.len();
             self.store_jobs(jobs);
-            self.0.capture.done(count);
+            self.capture.done(count);
         }
     }
 
@@ -510,8 +510,8 @@ impl WriterSender {
         // as one with parsed rows is once they commit.
         // A writer gone drops the reply: its receiver reports it gone, and
         // the dropped group counts as taken in.
-        self.0.capture.handed_to_index();
-        let _ = self.0.send(IndexWriterMessage::Batch(ParsedGroup {
+        self.capture.handed_to_index();
+        let _ = self.index.send(IndexWriterMessage::Batch(ParsedGroup {
             batches: parsed,
             atomic,
             replay,
@@ -522,14 +522,14 @@ impl WriterSender {
                 positions,
                 reply,
             },
-            from_capture: Some(Arc::clone(&self.0.capture)),
+            from_capture: Some(Arc::clone(&self.capture)),
         }));
     }
 
     /// Puts the group's files and commits its archive rows.
     fn store_rows(&self, group: &mut [PreparedBatch], atomic: bool) -> Result<Vec<StoredInput>> {
         for item in group.iter() {
-            check_files(item, &self.0.location.root)?;
+            check_files(item, &self.index.location.root)?;
         }
         let files: Vec<PreparedBytes> = group
             .iter_mut()
@@ -543,8 +543,8 @@ impl WriterSender {
             .iter()
             .map(|file| (file.hash(), file.clone()))
             .collect();
-        let staged = self.0.bytes.stage_all(files)?;
-        staged.put.report(&mut self.0.archive.report().locked());
+        let staged = self.bytes.stage_all(files)?;
+        staged.put.report(&mut self.archive.report().locked());
         let committed = (|| {
             crate::fault::check("capture.between_put_and_commit", "")?;
             let agreements = self.agreements(group, &encodings)?;
@@ -552,7 +552,7 @@ impl WriterSender {
                 extents: staged.extents.clone(),
                 end: staged.end.clone(),
             };
-            self.0.archive.commit(Group::Captured {
+            self.archive.commit(Group::Captured {
                 batches: group.iter().map(|item| item.batch.archive_rows()).collect(),
                 added: Default::default(),
                 agreements,
@@ -566,7 +566,7 @@ impl WriterSender {
         let Outcome::Stored(stored) = committed.outcome else {
             return Err(StoreError::internal("a captured group restored a record"));
         };
-        self.0.archive.report().locked().batches += group
+        self.archive.report().locked().batches += group
             .iter()
             .filter(|item| item.batch.parse.is_empty())
             .count() as u64;
@@ -596,8 +596,8 @@ impl WriterSender {
                 continue;
             };
             if reads.is_none() {
-                let conn = super::open_archive_reads(&self.0.location)?;
-                reads = Some((conn, Arc::new(self.0.location.blobs()?)));
+                let conn = super::open_archive_reads(&self.index.location)?;
+                reads = Some((conn, Arc::new(self.index.location.blobs()?)));
             }
             let (conn, store) = reads.as_ref().expect("opened reads");
             let lengths: BTreeMap<i64, u64> = conn
@@ -615,7 +615,7 @@ impl WriterSender {
                 )?
                 .query_row([&b.input.id], |row| row.get(0))
                 .optional()?;
-            let source = crate::blobs::ChainSource::of(&self.0.location);
+            let source = crate::blobs::ChainSource::of(&self.index.location);
             let new_bytes = || -> Result<Box<dyn std::io::Read>> {
                 let mut reader: Box<dyn std::io::Read> = Box::new(std::io::empty());
                 for part in new_blob.parts().filter(|part| part.size > 0) {
@@ -660,7 +660,7 @@ impl WriterSender {
     /// Stores one import's bytes: a batch with an observation and no parsed
     /// rows.
     pub fn store_bytes(&self, file: PreparedBytes, mut batch: Batch) -> Result<StoredInput> {
-        if file.owner != self.0.location.root
+        if file.owner != self.index.location.root
             || batch.new_blob.is_some()
             || !batch.blobs.is_empty()
             || !batch.parse.is_empty()
@@ -689,13 +689,13 @@ impl WriterSender {
         file: Option<PreparedBytes>,
     ) -> Result<BlobHash> {
         let Some(file) = file else {
-            let conn = super::open_archive_reads(&self.0.location)?;
+            let conn = super::open_archive_reads(&self.index.location)?;
             return match crate::blobs::load_extent(&conn, &hashed_blobs::Hash(new_blob.hash.0))? {
                 Some(_) => Ok(new_blob.hash),
                 None => Err(StoreError::Invalid("new blob has no prepared bytes".into())),
             };
         };
-        if file.owner != self.0.location.root
+        if file.owner != self.index.location.root
             || file.hash() != new_blob.hash
             || file.len() != new_blob.size
         {
@@ -703,8 +703,8 @@ impl WriterSender {
                 "prepared bytes do not match the new blob".into(),
             ));
         }
-        let put = self.0.bytes.put_all(vec![file])?;
-        put.report(&mut self.0.archive.report().locked());
+        let put = self.bytes.put_all(vec![file])?;
+        put.report(&mut self.archive.report().locked());
         Ok(new_blob.hash)
     }
 }
@@ -837,7 +837,7 @@ impl WriterSender {
     /// use it, marked as from the previous run, after a start until the
     /// first new census is in. Sent without waiting; a failure is logged.
     pub fn record_file_census(&self, counts: crate::read::FileCounts) {
-        if self.0.send(IndexWriterMessage::Census(counts)).is_err() {
+        if self.index.send(IndexWriterMessage::Census(counts)).is_err() {
             crate::log!(warning, "writer: file census: the writer has stopped");
         }
     }
@@ -848,7 +848,11 @@ impl WriterSender {
         if runs.is_empty() {
             return;
         }
-        if self.0.send(IndexWriterMessage::StageRuns(runs)).is_err() {
+        if self
+            .index
+            .send(IndexWriterMessage::StageRuns(runs))
+            .is_err()
+        {
             crate::log!(warning, "writer: stage runs: the writer has stopped");
         }
     }

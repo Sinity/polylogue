@@ -126,17 +126,10 @@ mod fixture {
             }
             Ok(())
         }
-    }
-    impl ArchiveSender {
-        #[cfg(any(test, feature = "fixture"))]
-        pub fn pause_user_dispatch_for_test(
-            &self,
-            id: &str,
-            phase: DispatchStage,
-        ) -> DispatchPause {
+        pub(crate) fn pause(&self, id: &str, phase: DispatchStage) -> DispatchPause {
             let (reached, wait) = sync_channel(1);
             let (release, resume) = sync_channel(1);
-            self.0.dispatch.0.lock().unwrap().push(DispatchPauseEntry {
+            self.0.lock().unwrap().push(DispatchPauseEntry {
                 id: id.into(),
                 phase,
                 reached,
@@ -146,6 +139,16 @@ mod fixture {
                 reached: wait,
                 release: Some(release),
             }
+        }
+    }
+
+    impl ArchiveSender {
+        pub fn pause_user_dispatch_for_test(
+            &self,
+            id: &str,
+            phase: DispatchStage,
+        ) -> DispatchPause {
+            self.0.dispatch.pause(id, phase)
         }
     }
 }

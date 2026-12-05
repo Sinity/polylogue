@@ -81,8 +81,12 @@ fn stopping_stored_byte_replay_rolls_back_the_index() {
                     {
                         let (reply, report) = sync_channel(1);
                         sender
-                            .0
-                            .send(IndexWriterMessage::Flush(reply, None))
+                            .index
+                            .send(IndexWriterMessage::Flush {
+                                reply,
+                                search: None,
+                                archive_report: Some(Arc::clone(sender.archive.report())),
+                            })
                             .unwrap();
                         {
                             let report = report.recv().unwrap().unwrap();
@@ -312,8 +316,12 @@ fn a_diagnosed_member_does_not_keep_other_replays_running_during_stop() {
                 sender.send(diagnosis).unwrap();
                 let (reply, report) = sync_channel(1);
                 sender
-                    .0
-                    .send(IndexWriterMessage::Flush(reply, None))
+                    .index
+                    .send(IndexWriterMessage::Flush {
+                        reply,
+                        search: None,
+                        archive_report: Some(Arc::clone(sender.archive.report())),
+                    })
                     .unwrap();
                 gate.unwrap().send(()).unwrap();
                 report.recv().unwrap().unwrap().errors.is_empty()

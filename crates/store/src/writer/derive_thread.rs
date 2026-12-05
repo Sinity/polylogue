@@ -8,7 +8,6 @@
 //! pass in progress, or at once when none runs.
 
 use super::*;
-use polylogue_model::LockExt as _;
 use std::sync::mpsc::{Sender, channel};
 
 /// The summary thread's name.
@@ -31,7 +30,7 @@ impl WriterSender {
         slots: usize,
         submit: impl Fn(SummaryJob) -> bool + Send + Sync + 'static,
     ) {
-        *self.0.summary_workers.locked() = (slots > 0).then(|| SummaryWorkers {
+        *self.index.summary_workers.locked() = (slots > 0).then(|| SummaryWorkers {
             slots,
             submit: Arc::new(submit),
         });
@@ -66,12 +65,12 @@ pub(super) struct DeriveThread {
 impl DeriveThread {
     pub(super) fn start(
         index_db: std::path::PathBuf,
+        asking: Arc<crate::summary::ask::SummaryWorkerHandle>,
         queue: WriterQueue,
         stopping: crate::cancellation::Cancellation,
         cache_mib: i64,
     ) -> Result<Self> {
         let (requests, rx) = channel::<DeriveWaiter>();
-        let asking = Arc::clone(&queue.location.summaries);
         let asked = Mutex::new(requests.clone());
         let registration = asking.serve(move |request| {
             if let Ok(asked) = asked.lock()
@@ -313,8 +312,7 @@ impl Worker {
             &mut |write| {
                 #[cfg(any(test, feature = "fixture"))]
                 queue
-                    .archive
-                    .dispatch()
+                    .dispatch
                     .reach(REQUESTED_SUMMARY_COMPUTED, DispatchStage::Owned)?;
                 // A reader waits to read these.
                 queue.ask(|reply| IndexWriterMessage::DeriveWrite(Box::new(write), true, reply))
@@ -382,8 +380,7 @@ impl Worker {
             &mut |write| {
                 #[cfg(any(test, feature = "fixture"))]
                 queue
-                    .archive
-                    .dispatch()
+                    .dispatch
                     .reach(DERIVE_COMPUTED, DispatchStage::Owned)?;
                 // Background folds can share the open batch. Any earlier
                 // wave that the folds read is answered after it commits.
@@ -423,20 +420,20 @@ impl WriterSender {
     /// writer is sent anything, until the pause is released.
     #[cfg(any(test, feature = "fixture"))]
     pub fn pause_derive_for_test(&self) -> DispatchPause {
-        self.0
-            .archive
-            .pause_user_dispatch_for_test(DERIVE_COMPUTED, DispatchStage::Owned)
+        self.index
+            .dispatch
+            .pause(DERIVE_COMPUTED, DispatchStage::Owned)
     }
 
     /// Holds the wave computed for a summary request before it is applied.
     pub fn pause_requested_summary_for_test(&self) -> DispatchPause {
-        self.0
-            .archive
-            .pause_user_dispatch_for_test(REQUESTED_SUMMARY_COMPUTED, DispatchStage::Owned)
+        self.index
+            .dispatch
+            .pause(REQUESTED_SUMMARY_COMPUTED, DispatchStage::Owned)
     }
 
     /// Holds the archive writer at `phase` of the user write `id`.
     pub fn pause_user_dispatch_for_test(&self, id: &str, phase: DispatchStage) -> DispatchPause {
-        self.0.archive.pause_user_dispatch_for_test(id, phase)
+        self.archive.pause_user_dispatch_for_test(id, phase)
     }
 }

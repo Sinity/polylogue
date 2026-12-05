@@ -90,7 +90,7 @@ fn a_live_group_commits_the_catch_up_batch_it_arrives_in() {
     // are readable, and it brings the catch-up groups written before it
     // along.
     let live = sender.enqueue_live_group(group(&w, &["live"])).unwrap();
-    sender.0.capture.wait_handed_on();
+    sender.capture.wait_handed_on();
     let stop = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -199,7 +199,7 @@ fn background_counts_read_committed_branch_marks() {
                     assert!(fault::wait_held_within(Duration::from_secs(30)));
                     let (reply, received) = std::sync::mpsc::sync_channel(1);
                     sender
-                        .0
+                        .index
                         .send(IndexWriterMessage::DeriveWrite(
                             Box::new(write),
                             false,
@@ -210,7 +210,7 @@ fn background_counts_read_committed_branch_marks() {
                     return received.recv_timeout(Duration::from_secs(30)).unwrap();
                 }
                 sender
-                    .0
+                    .index
                     .ask(|reply| IndexWriterMessage::DeriveWrite(Box::new(write), false, reply))
             },
             &|| false,
