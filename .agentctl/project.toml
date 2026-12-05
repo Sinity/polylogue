@@ -15,10 +15,9 @@ unset = ["CARGO_TARGET_DIR", "PYTHONPATH", "PYTHONHOME"]
 # number set on each, chosen for this job plane's machine (logical CPUs, with
 # room left for memory and for the desktop).
 CARGO_BUILD_JOBS = "2"
-# Incremental compilation is on in the dev profile and stays on for
-# `compile`, which re-checks the same packages after small edits. Every
-# other building operation sets CARGO_INCREMENTAL=0 itself: it follows many
-# changes at once and would only write incremental state to the drive.
+# `compile` re-checks the same packages after small edits and uses the dev
+# profile's incremental setting. A focused run can opt in for a reused
+# checkout. Broad checks and the default focused run use the compiler cache.
 
 [operations.fast]
 description = "Formatting and strict Clippy"
@@ -64,8 +63,8 @@ cache = "none"
 unit_properties = ["MemoryHigh=8G"]
 
 [operations.focused]
-description = "Run the tests being written or changed: -p <package>, a target flag and -E filters; builds only the selected packages' test targets"
-exec = ["nix", "develop", "--command", "cargo", "run", "--locked", "--quiet", "-p", "xtask", "--", "test"]
+description = "Run selected tests. Start with --incremental and --target-dir PATH for repeated edits, then pass -p, a test target and -E"
+exec = ["dev/focused"]
 arguments = "required"
 # Test builds run beside type checks (compile pool); admission holds
 # either while the job plane lacks memory for it.
