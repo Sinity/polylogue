@@ -671,7 +671,7 @@ fn written_order(rows: &Rows) -> Vec<(usize, usize)> {
 /// The generated rows written into an archive, each session in one write.
 fn build(rows: &Rows) -> TestArchive {
     let mut fx = WriterArchive::new();
-    for (i, s) in rows.sessions.iter().enumerate() {
+    fx.write_sessions_with_events(rows.sessions.iter().enumerate().map(|(i, s)| {
         let id = reference::session_id(rows, i);
         let kind = if s.subagent {
             SessionKind::Subagent
@@ -679,12 +679,12 @@ fn build(rows: &Rows) -> TestArchive {
             SessionKind::Main
         };
         let leaf = s.messages.iter().rposition(|m| m.path == Some(true));
+        let mut events = Vec::new();
         if !s.messages.is_empty() && s.messages.iter().all(|m| m.path == Some(false)) {
-            fx.events
-                .push(event(&id, "active_path_empty", FIRST_DAY, None));
+            events.push(event(&id, "active_path_empty", FIRST_DAY, None));
         }
         if let Some(leaf) = leaf {
-            fx.events.push(event(
+            events.push(event(
                 &id,
                 "active_leaf",
                 FIRST_DAY,
@@ -694,8 +694,12 @@ fn build(rows: &Rows) -> TestArchive {
         let messages = (0..s.messages.len())
             .map(|j| generated_message(rows, i, j, leaf.is_some()))
             .collect();
-        fx.write_session(session_with(&id, kind, None, s.repo, s.started()), messages);
-    }
+        (
+            session_with(&id, kind, None, s.repo, s.started()),
+            messages,
+            events,
+        )
+    }));
     TestArchive { fx }
 }
 

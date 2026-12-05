@@ -21,7 +21,7 @@ CARGO_BUILD_JOBS = "2"
 
 [operations.fast]
 description = "Formatting and strict Clippy"
-exec = ["nix", "develop", "--command", "cargo", "run", "--locked", "--quiet", "-p", "xtask", "--", "fast"]
+exec = ["dev/shell", "cargo", "run", "--locked", "--quiet", "-p", "xtask", "--", "fast"]
 pool = "compile"
 environment = { CARGO_BUILD_JOBS = "4", CARGO_INCREMENTAL = "0" }
 result = "exit"
@@ -31,7 +31,7 @@ unit_properties = ["MemoryHigh=8G"]
 
 [operations.compile]
 description = "Type-check while writing: selected packages and targets, e.g. -p <package> --tests; pass further Cargo check arguments"
-exec = ["nix", "develop", "--command", "cargo", "check", "--locked"]
+exec = ["dev/shell", "cargo", "check", "--locked"]
 arguments = "required"
 pool = "compile"
 environment = { CARGO_BUILD_JOBS = "10" }
@@ -42,7 +42,7 @@ unit_properties = ["MemoryHigh=16G"]
 
 [operations.check]
 description = "Formatting, Clippy and all tests in one batch build: to reproduce a failure the hosted check reported, or to verify a batch of changes"
-exec = ["nix", "develop", "--command", "cargo", "run", "--locked", "-p", "xtask", "--", "check"]
+exec = ["dev/shell", "cargo", "run", "--locked", "-p", "xtask", "--", "check"]
 pool = "bulk"
 environment = { CARGO_BUILD_JOBS = "10", CARGO_INCREMENTAL = "0" }
 result = "exit"
@@ -53,7 +53,7 @@ unit_properties = ["MemoryHigh=16G"]
 
 [operations.scenarios]
 description = "End-to-end runs of the real daemon, CLI and MCP server over synthetic archives"
-exec = ["nix", "develop", "--command", "cargo", "run", "--locked", "-p", "xtask", "--", "scenarios"]
+exec = ["dev/shell", "cargo", "run", "--locked", "-p", "xtask", "--", "scenarios"]
 pool = "bulk"
 environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
@@ -99,7 +99,7 @@ cache = "none"
 
 [operations.exec]
 description = "Run a command in the Nix development shell"
-exec = ["nix", "develop", "--command"]
+exec = ["dev/shell"]
 arguments = "required"
 pool = "bulk"
 environment = { CARGO_INCREMENTAL = "0" }
@@ -112,7 +112,7 @@ unit_properties = ["MemoryHigh=8G"]
 [operations.measure]
 description = "A measurement in the one-at-a-time measure queue: a benchmark (cargo run --locked --release -p xtask -- bench ...), an archive rebuild with a prebuilt binary, or a measurement driver; admitted at 6 GiB and held below 7 GiB"
 # Paid embedding calls stay off; measurements yield to interactive work.
-exec = ["nix", "develop", "--command", "env", "-u", "VOYAGE_API_KEY", "ionice", "-c", "2", "-n", "7", "nice", "-n", "10"]
+exec = ["dev/shell", "env", "-u", "VOYAGE_API_KEY", "ionice", "-c", "2", "-n", "7", "nice", "-n", "10"]
 arguments = "required"
 pool = "measure"
 environment = { CARGO_INCREMENTAL = "0" }
@@ -137,7 +137,7 @@ cache = "none"
 
 [operations.lock]
 description = "Update selected Cargo.lock entries, e.g. -- -p serde"
-exec = ["env", "CARGO_TARGET_DIR=target", "nix", "develop", "--command", "cargo", "update"]
+exec = ["env", "CARGO_TARGET_DIR=target", "dev/shell", "cargo", "update"]
 arguments = "required"
 pool = "interactive"
 result = "exit"
@@ -148,7 +148,7 @@ cache = "none"
 [operations.extension]
 environment = { CARGO_TARGET_DIR = "target" }
 description = "Run extension npm commands: ci, test -- <files>, run validate, run build"
-exec = ["nix", "develop", "--command", "npm", "--prefix", "extension", "--cache", "extension/.npm-cache"]
+exec = ["dev/shell", "npm", "--prefix", "extension", "--cache", "extension/.npm-cache"]
 arguments = "required"
 pool = "normal"
 result = "exit"

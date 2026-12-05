@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if command -v agentctl-devenv >/dev/null 2>&1; then
+    # Cache Nix evaluation. The shell hook still runs for each command.
+    exec agentctl-devenv --input flake.nix --input flake.lock \
+        --input rust-toolchain.toml --input Cargo.toml --input nix -- "$@"
+fi
+exec nix develop --command "$@"
