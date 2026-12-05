@@ -415,7 +415,7 @@ impl CaptureWriter {
     /// before it is answered, as before.
     fn capture_loop(&self, receiver: &std::sync::mpsc::Receiver<CaptureMessage>) {
         let mut next = None;
-        let mut replay_reads = None;
+        let mut archive_reads = None;
         loop {
             let first = match next.take() {
                 Some(job) => job,
@@ -466,17 +466,17 @@ impl CaptureWriter {
                 }
             }
             let count = jobs.len();
-            self.store_jobs(jobs, &mut replay_reads);
+            self.store_jobs(jobs, &mut archive_reads);
             self.capture.done(count);
         }
     }
 
     /// Stores the groups together, then hands each one's parsed rows on. A
     /// failure of the groups together stores each again on its own.
-    fn store_jobs(&self, mut jobs: Vec<CaptureJob>, replay_reads: &mut Option<Connection>) {
+    fn store_jobs(&self, mut jobs: Vec<CaptureJob>, archive_reads: &mut Option<Connection>) {
         if jobs.len() == 1 {
             let job = jobs.pop().expect("one job");
-            self.store_job(job, replay_reads);
+            self.store_job(job, archive_reads);
             return;
         }
         let mut merged: Vec<PreparedBatch> = jobs
@@ -487,7 +487,7 @@ impl CaptureWriter {
                 files: item.files.clone(),
             })
             .collect();
-        match self.store_rows(&mut merged, false, replay_reads) {
+        match self.store_rows(&mut merged, false, archive_reads) {
             Ok(stored) => {
                 let mut stored = stored.into_iter();
                 for job in jobs {
@@ -497,14 +497,14 @@ impl CaptureWriter {
             }
             Err(_) => {
                 for job in jobs {
-                    self.store_job(job, replay_reads);
+                    self.store_job(job, archive_reads);
                 }
             }
         }
     }
 
-    fn store_job(&self, mut job: CaptureJob, replay_reads: &mut Option<Connection>) {
-        match self.store_rows(&mut job.group, job.atomic, replay_reads) {
+    fn store_job(&self, mut job: CaptureJob, archive_reads: &mut Option<Connection>) {
+        match self.store_rows(&mut job.group, job.atomic, archive_reads) {
             Ok(stored) => self.hand_on(job, stored),
             // A writer that is gone drops the reply: the caller is told the
             // writer is gone, not that its group failed.
@@ -561,17 +561,17 @@ impl CaptureWriter {
         &self,
         group: &mut [PreparedBatch],
         atomic: bool,
-        replay_reads: &mut Option<Connection>,
+        archive_reads: &mut Option<Connection>,
     ) -> Result<Vec<StoredInput>> {
         if group
             .iter()
             .all(|item| item.files.is_empty() && item.batch.replays_stored_bytes())
         {
-            if replay_reads.is_none() {
-                *replay_reads = super::open_archive_reads(&self.location).ok();
+            if archive_reads.is_none() {
+                *archive_reads = super::open_archive_reads(&self.location).ok();
             }
             let through = self.archive.committed_position().inputs;
-            if let Some(reads) = replay_reads
+            if let Some(reads) = archive_reads
                 && let Ok(Some(stored)) = read_replay_receipts(reads, through, group)
             {
                 return self.stored_group(group, stored);
@@ -596,7 +596,7 @@ impl CaptureWriter {
         staged.put.report(&mut self.archive.report().locked());
         let committed = (|| {
             crate::fault::check("capture.between_put_and_commit", "")?;
-            let agreements = self.agreements(group, &encodings)?;
+            let agreements = self.agreements(group, &encodings, archive_reads)?;
             let rows = crate::archive::writer::Staged {
                 extents: staged.extents.clone(),
                 end: staged.end.clone(),
@@ -640,39 +640,60 @@ impl CaptureWriter {
         &self,
         group: &[PreparedBatch],
         encodings: &BTreeMap<polylogue_model::BlobHash, PreparedBytes>,
+        archive_reads: &mut Option<Connection>,
     ) -> Result<Vec<Option<Agreement>>> {
-        let mut agreements = Vec::with_capacity(group.len());
-        let mut reads = None;
-        for item in group {
-            let b = &item.batch;
-            let (Some(new_blob), Change::First | Change::Rewritten, false) = (
-                &b.new_blob,
-                &b.change,
-                b.continues || b.input.route.is_imported(),
-            ) else {
-                agreements.push(None);
-                continue;
-            };
-            if reads.is_none() {
-                let conn = super::open_archive_reads(&self.location)?;
-                reads = Some((conn, Arc::new(self.location.blobs()?)));
+        let starts: Vec<_> = group
+            .iter()
+            .enumerate()
+            .filter_map(|(position, item)| {
+                let b = &item.batch;
+                match (
+                    &b.new_blob,
+                    &b.change,
+                    b.continues || b.input.route.is_imported(),
+                ) {
+                    (Some(blob), Change::First | Change::Rewritten, false) => {
+                        Some((position, b.input.id.as_str(), blob))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        let mut agreements = vec![None; group.len()];
+        if starts.is_empty() {
+            return Ok(agreements);
+        }
+        if archive_reads.is_none() {
+            *archive_reads = Some(super::open_archive_reads(&self.location)?);
+        }
+        let conn = archive_reads.as_ref().expect("opened archive reads");
+        // Most starts have no recorded chain. Look up the latest in one
+        // statement for the group before opening any chain histories.
+        let mut query = conn.prepare_cached(
+            "SELECT (SELECT r.chain FROM inputs.revision r WHERE r.input = chosen.value
+                     ORDER BY r.number DESC LIMIT 1)
+             FROM json_each(?1) chosen ORDER BY chosen.key",
+        )?;
+        let inputs: Vec<_> = starts.iter().map(|(_, input, _)| input).collect();
+        let latest = query
+            .query_map([serde_json::to_string(&inputs)?], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<Option<i64>>>>()?;
+        let mut store = None;
+        for ((position, input, new_blob), latest) in starts.into_iter().zip(latest) {
+            let Some(latest) = latest else { continue };
+            if store.is_none() {
+                store = Some(Arc::new(self.location.blobs()?));
             }
-            let (conn, store) = reads.as_ref().expect("opened reads");
+            let store = store.as_ref().expect("opened blobs");
             let lengths: BTreeMap<i64, u64> = conn
                 .prepare_cached(
                     "SELECT chain, max(length) FROM inputs.revision WHERE input = ?1 GROUP BY chain",
                 )?
-                .query_map([&b.input.id], |row| {
+                .query_map([input], |row| {
                     Ok((row.get(0)?, row.get::<_, i64>(1)?))
                 })?
                 .map(|row| row.map(|(chain, length)| (chain, length.max(0) as u64)))
                 .collect::<rusqlite::Result<_>>()?;
-            let latest: Option<i64> = conn
-                .prepare_cached(
-                    "SELECT chain FROM inputs.revision WHERE input = ?1 ORDER BY number DESC LIMIT 1",
-                )?
-                .query_row([&b.input.id], |row| row.get(0))
-                .optional()?;
             let catalog = self.location.paths.inputs_db();
             let new_bytes = || -> Result<Box<dyn std::io::Read>> {
                 let mut reader: Box<dyn std::io::Read> = Box::new(std::io::empty());
@@ -685,18 +706,13 @@ impl CaptureWriter {
                 }
                 Ok(reader)
             };
-            let recorded = crate::archive::writer::agreement::recorded(conn, &b.input.id)?;
+            let recorded = crate::archive::writer::agreement::recorded(conn, input)?;
             // Earlier bytes that cannot be read are known to agree on nothing:
             // no agreement is the lower bound that is always true.
-            let agreement = recorded.agreement(latest, |chain, from| {
+            let compared = recorded.agreement(Some(latest), |chain, from| {
                 let length = lengths.get(&chain).copied().unwrap_or(0);
-                let stored = crate::blobs::StoredChain::load_on(
-                    conn,
-                    &catalog,
-                    &b.input.id,
-                    chain,
-                    0..length,
-                )?;
+                let stored =
+                    crate::blobs::StoredChain::load_on(conn, &catalog, input, chain, 0..length)?;
                 let found = crate::archive::writer::agreement::first_difference(
                     new_bytes()?,
                     stored.reader(Arc::clone(store)),
@@ -705,12 +721,11 @@ impl CaptureWriter {
                 stored.release();
                 found
             });
-            let agreement = match agreement {
+            agreements[position] = Some(match compared {
                 Ok(agreement) => agreement,
                 Err(StoreError::Stopped) => return Err(StoreError::Stopped),
                 Err(_) => Agreement::NONE,
-            };
-            agreements.push(Some(agreement));
+            });
         }
         Ok(agreements)
     }
