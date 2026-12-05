@@ -14,7 +14,7 @@ use crate::{Result, StoreError, archive::Archive};
 use polylogue_model::LockExt;
 use rusqlite::{Connection, OpenFlags};
 use std::fs::{self, File, TryLockError};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{MetadataExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -39,7 +39,17 @@ struct IndexFilesState {
     files: Option<IndexState>,
     /// The checked installed index, handed to the writer at startup so
     /// SQLite need not reconstruct the write-ahead log again.
-    prepared_index: Option<Connection>,
+    prepared_index: Option<PreparedIndex>,
+}
+
+pub(super) struct PreparedIndex {
+    connection: Connection,
+    identity: (u64, u64),
+}
+
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino()))
 }
 
 pub(crate) fn state(root: &Path) -> Arc<State> {
@@ -68,14 +78,18 @@ impl State {
         }
     }
 
-    fn opened(&self, files: IndexState, prepared_index: Option<Connection>) {
+    fn opened(&self, files: IndexState, index: Connection) {
+        let identity = index.path().and_then(|path| file_identity(Path::new(path)));
         *self.inner.locked() = IndexFilesState {
             files: Some(files),
-            prepared_index,
+            prepared_index: identity.map(|identity| PreparedIndex {
+                connection: index,
+                identity,
+            }),
         };
     }
 
-    pub(crate) fn take_prepared_index(&self) -> Option<Connection> {
+    pub(super) fn take_prepared_index(&self) -> Option<PreparedIndex> {
         self.inner.locked().prepared_index.take()
     }
 
@@ -95,6 +109,19 @@ impl Archive {
     /// The index file: `index/index.db`.
     pub fn index_db(&self) -> PathBuf {
         self.paths.index_db()
+    }
+
+    /// Reuse the checked connection from archive open when it still names
+    /// the installed index. A private build never takes that connection.
+    pub(crate) fn open_index_writer_at(&self, path: &Path, cache_mib: i64) -> Result<Connection> {
+        if path == self.index_db()
+            && let Some(prepared) = self.index_build.take_prepared_index()
+            && file_identity(path) == Some(prepared.identity)
+        {
+            super::writer_settings(&prepared.connection, cache_mib)?;
+            return Ok(prepared.connection);
+        }
+        super::open_runtime_writer(path, cache_mib)
     }
 
     /// A read connection to the index that refuses application writes.
@@ -203,7 +230,7 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
                     crate::fault::check("index.after_creation", "")?;
                     step("checking the index read generation");
                     crate::archive::index_instance::open(archive, &index)?;
-                    archive.index_build.opened(files, Some(index));
+                    archive.index_build.opened(files, index);
                     return Ok(());
                 }
                 Err(error) => match IndexStart::of(&error) {
@@ -230,7 +257,7 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
             position: Default::default(),
         },
     };
-    archive.index_build.opened(files, Some(index));
+    archive.index_build.opened(files, index);
     Ok(())
 }
 
@@ -394,3 +421,6 @@ fn to_wal(path: &Path) -> Result<()> {
     File::open(path)?.sync_all()?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
