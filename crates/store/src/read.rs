@@ -757,12 +757,23 @@ impl ReadPool {
         self.acquire(ConnectionClass::Ordinary, limit::ReadLimit::current())
     }
 
+    /// Checks of SQLite's file structure need a new connection. FTS5's
+    /// integrity check can use a cached segment list from an earlier read.
+    pub(crate) fn verification_reader(&self) -> Result<Reader<'_>> {
+        self.acquire_with(
+            ConnectionClass::Ordinary,
+            limit::ReadLimit::current(),
+            false,
+            |path| self.connect(path),
+        )
+    }
+
     fn acquire(
         &self,
         lane: ConnectionClass,
         limit: Option<limit::ReadLimit>,
     ) -> Result<Reader<'_>> {
-        self.acquire_with(lane, limit, |path| self.connect(path))
+        self.acquire_with(lane, limit, true, |path| self.connect(path))
     }
 
     /// [`Self::acquire`] with the first connection opened by `connect`.
@@ -770,6 +781,7 @@ impl ReadPool {
         &self,
         lane: ConnectionClass,
         limit: Option<limit::ReadLimit>,
+        reuse_idle: bool,
         connect: impl FnOnce(&Path) -> Result<Connection>,
     ) -> Result<Reader<'_>> {
         let scope = self.archive.read_scope.token()?;
@@ -862,7 +874,9 @@ impl ReadPool {
         // A replaced index is a new file, never an old inode reused. Compare
         // around the open without starting a read or delaying an unused slot.
         let current = self.index_identity();
-        let idle = idle.filter(|(_, identity)| current.as_ref().is_ok_and(|now| now == identity));
+        let idle = idle.filter(|(_, identity)| {
+            reuse_idle && current.as_ref().is_ok_and(|now| now == identity)
+        });
         let (conn, identity) = match idle {
             Some(connection) => connection,
             None => {
