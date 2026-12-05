@@ -472,6 +472,7 @@ impl WriterArchive {
     ) {
         let mut stores = Vec::with_capacity(sessions.len());
         let mut parses = Vec::with_capacity(sessions.len());
+        let mut source_bytes = std::collections::BTreeMap::new();
         for (s, messages, links) in sessions {
             let input = input_key(&s);
             assert!(
@@ -498,15 +499,22 @@ impl WriterArchive {
                 links,
                 ..Output::default()
             };
-            let batch = step(&input, "claude-code", &path, output, 0, records);
-            let mut bytes = vec![b'r'; usize::try_from(records).expect("synthetic record count")];
-            bytes.push(b'\n');
-            let (new_blob, file) = self
-                .archive
-                .prepare_blob(&bytes)
-                .expect("prepare source bytes");
+            let mut batch = step(&input, "claude-code", &path, output, 0, records);
+            // The synthetic input's bytes are determined by its record count.
+            let (new_blob, file) = source_bytes
+                .entry(records)
+                .or_insert_with(|| {
+                    let count = usize::try_from(records).expect("synthetic record count");
+                    let mut bytes = vec![b'r'; count];
+                    bytes.push(b'\n');
+                    self.archive
+                        .prepare_blob(&bytes)
+                        .expect("prepare source bytes")
+                })
+                .clone();
+            let parse = std::mem::take(&mut batch.parse);
             let mut raw = batch.clone();
-            raw.parse.clear();
+            batch.parse = parse;
             raw.new_blob = Some(new_blob);
             stores.push(crate::staging::PreparedBatch {
                 batch: raw,
