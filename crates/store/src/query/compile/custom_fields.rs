@@ -534,25 +534,10 @@ pub(crate) fn model(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
 /// Seek candidates when the whole selection asks for failed calls since a
 /// time. The exact predicate still tests the message period and the outcome.
 pub(super) fn failed_calls_since(filters: &[&Filter], aliases: &Aliases) -> Option<String> {
-    use polylogue_query::fields::FieldId::{ToolCallsOutcome, ToolCallsSince};
+    use polylogue_query::fields::FieldId::ToolCallsSince;
     use polylogue_query::filter::FieldTest;
 
-    let failed = filters.iter().any(|filter| match filter {
-        Filter::Field(FieldTest {
-            field: ToolCallsOutcome,
-            test,
-            ..
-        }) => match test {
-            Test::OneOf {
-                values,
-                unknown: false,
-            } => values.as_slice() == ["error"],
-            Test::TextCompare(Op::Eq, value) => value == "error",
-            _ => false,
-        },
-        _ => false,
-    });
-    if !failed {
+    if !filters.iter().any(|filter| only_failed_calls(filter)) {
         return None;
     }
     let start = filters
@@ -580,6 +565,28 @@ pub(super) fn failed_calls_since(filters: &[&Filter], aliases: &Aliases) -> Opti
               AND (result_message_id IS NULL)=1
         )"
     ))
+}
+
+pub(super) fn only_failed_calls(filter: &Filter) -> bool {
+    use polylogue_query::fields::FieldId::ToolCallsOutcome;
+    use polylogue_query::filter::FieldTest;
+
+    let Filter::Field(FieldTest {
+        field: ToolCallsOutcome,
+        test,
+        ..
+    }) = filter
+    else {
+        return false;
+    };
+    match test {
+        Test::OneOf {
+            values,
+            unknown: false,
+        } => values.as_slice() == ["error"],
+        Test::TextCompare(Op::Eq, value) => value == "error",
+        _ => false,
+    }
 }
 
 /// `outcome:` compares the stored column through `NULLIF(outcome,

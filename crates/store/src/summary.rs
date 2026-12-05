@@ -53,6 +53,7 @@ pub(crate) mod session;
 pub(crate) mod span;
 mod title;
 mod tool_calls;
+mod tool_failures;
 pub(crate) mod values;
 
 pub(crate) use active_path::is_marker as is_path_marker;
@@ -87,6 +88,8 @@ enum Kind {
     },
     /// A fold ([`fold`]): every fold runs in the second wave.
     OrderedSummary,
+    /// Reads the marked session rows without traversing their order.
+    AfterMarks(fn(&Connection, i64, &mut Output) -> Result<()>),
     /// Computed in the second wave from the folds and the session's
     /// records.
     AfterFolds,
@@ -143,6 +146,7 @@ const ALL: &[Summary] = &[
         <counts::Counts as ordered::OrderedSummary>::NAME,
         <counts::Counts as ordered::OrderedSummary>::VERSION,
     ),
+    tool_failures::SUMMARY,
     folded(
         <session::Inputs as ordered::OrderedSummary>::NAME,
         <session::Inputs as ordered::OrderedSummary>::VERSION,
@@ -192,6 +196,7 @@ pub(crate) struct Output {
     pub command_norm: Vec<(i64, Option<String>)>,
     pub cost: Vec<(i64, Option<i64>)>,
     pub counts: Option<counts::Value>,
+    pub tool_failures: Option<Option<String>>,
     pub inputs: Option<session::Spans>,
     pub span: Option<
         Box<(
@@ -682,7 +687,9 @@ impl<'a> Pass<'a> {
                 match ALL[i].kind {
                     Kind::Row(compute) => compute(snapshot, pk, self.catalog, &mut output)?,
                     Kind::Marks { compute, .. } => compute(snapshot, pk, &mut output)?,
-                    Kind::OrderedSummary | Kind::AfterFolds | Kind::Lines => continue,
+                    Kind::OrderedSummary | Kind::AfterMarks(_) | Kind::AfterFolds | Kind::Lines => {
+                        continue;
+                    }
                 }
                 computed.push(i);
             }
@@ -840,6 +847,17 @@ impl<'a> Pass<'a> {
         let folds_moved =
             (0..ALL.len()).any(|i| matches!(ALL[i].kind, Kind::OrderedSummary) && moved(i));
         let lines_moved = (0..ALL.len()).any(|i| matches!(ALL[i].kind, Kind::Lines) && moved(i));
+        let after_marks_only = pending.from == Key::past_every_row()
+            && !pending.lineage
+            && !pending.repo_lookup
+            && ALL
+                .iter()
+                .enumerate()
+                .any(|(i, summary)| moved(i) && matches!(summary.kind, Kind::AfterMarks(_)))
+            && (0..ALL.len())
+                .filter(|&i| moved(i))
+                .map(|i| ALL[i].kind)
+                .all(|kind| matches!(kind, Kind::AfterMarks(_)));
         let stale = (0..ALL.len())
             .filter(|&i| {
                 moved(i)
@@ -853,7 +871,8 @@ impl<'a> Pass<'a> {
                             when: SummaryTrigger::Lineage,
                             ..
                         } => pending.lineage,
-                        Kind::OrderedSummary | Kind::AfterFolds | Kind::Lines => true,
+                        Kind::AfterMarks(_) => true,
+                        Kind::OrderedSummary | Kind::AfterFolds | Kind::Lines => !after_marks_only,
                     }
             })
             .collect();
@@ -895,6 +914,24 @@ impl Fold {
             return Ok(None);
         }
         let id = session_id(snapshot, pk)?;
+        if stale
+            .iter()
+            .all(|&i| matches!(ALL[i].kind, Kind::AfterMarks(_)))
+        {
+            let mut output = Output::default();
+            compute_after_marks(snapshot, pk, &stale, &mut output)?;
+            return Ok(Some((
+                SessionWrite {
+                    pk,
+                    token,
+                    computed: stale,
+                    output,
+                    restart: None,
+                    folded: None,
+                },
+                0,
+            )));
+        }
         let doing = crate::activity::doing_on("folding session summaries", id.clone());
         let run = ordered::OrderedSummaryDriver {
             conn: snapshot,
@@ -905,6 +942,7 @@ impl Fold {
         drop(doing);
         let from_start = if run.after.is_start() { run.read } else { 0 };
         let mut output = run.output;
+        compute_after_marks(snapshot, pk, &stale, &mut output)?;
         session::compute(snapshot, pk, &mut output)?;
         repository::compute(snapshot, pk, &mut output)?;
         let doing = crate::activity::doing_on("writing transcript lines", id.clone());
@@ -934,7 +972,7 @@ impl Fold {
             .filter(|&i| {
                 matches!(
                     ALL[i].kind,
-                    Kind::OrderedSummary | Kind::AfterFolds | Kind::Lines
+                    Kind::OrderedSummary | Kind::AfterMarks(_) | Kind::AfterFolds | Kind::Lines
                 )
             })
             .collect();
@@ -951,6 +989,20 @@ impl Fold {
             from_start,
         )))
     }
+}
+
+fn compute_after_marks(
+    conn: &Connection,
+    pk: i64,
+    stale: &[usize],
+    output: &mut Output,
+) -> Result<()> {
+    for &i in stale {
+        if let Kind::AfterMarks(compute) = ALL[i].kind {
+            compute(conn, pk, output)?;
+        }
+    }
+    Ok(())
 }
 
 fn finish_fold(
@@ -1013,6 +1065,7 @@ struct Progress {
 struct SummaryPending {
     from: Key,
     lineage: bool,
+    repo_lookup: bool,
 }
 
 /// What a session's summaries were computed from: the change counter of
@@ -1031,7 +1084,7 @@ impl Token {
     fn read(conn: &Connection, pk: i64) -> Result<Option<(Self, SummaryPending)>> {
         let pending = conn
             .prepare_cached(
-                "SELECT marked, from_order, lineage FROM summary_pending WHERE session_pk = ?1",
+                "SELECT marked, from_order, lineage, repo_lookup FROM summary_pending WHERE session_pk = ?1",
             )?
             .query_row([pk], |r| {
                 Ok((
@@ -1039,6 +1092,7 @@ impl Token {
                     SummaryPending {
                         from: Key(r.get(1)?),
                         lineage: r.get(2)?,
+                        repo_lookup: r.get(3)?,
                     },
                 ))
             })
@@ -1156,6 +1210,9 @@ fn apply_output(tx: &Connection, pk: i64, output: &Output, counter: i64) -> Resu
     cost::apply(tx, &output.cost)?;
     if let Some(value) = &output.counts {
         counts::apply(tx, pk, value)?;
+    }
+    if let Some(value) = &output.tool_failures {
+        tool_failures::apply(tx, pk, value.as_deref())?;
     }
     if let Some(span) = &output.span {
         crate::measure::time::write(tx, pk, &span.0, &span.1)?;

@@ -90,6 +90,66 @@ fn a_grouped_row_count_reads_the_selected_relation_once() {
 }
 
 #[test]
+fn grouped_failures_agree_with_calls_for_current_and_pending_sessions() {
+    use polylogue_model::{Block, ToolOutcome};
+
+    let mut fixture = WriterArchive::new();
+    for (id, tool) in [
+        ("named", Some("Shell")),
+        ("unnamed", None),
+        ("hidden", Some("Shell")),
+    ] {
+        let session = format!("claude-code:{id}");
+        let mut call = shell_block("call", "exit 1");
+        if let Block::ToolCall { tool: name, .. } = &mut call {
+            *name = tool.map(str::to_owned);
+        }
+        fixture.write_session(
+            session_of(&session),
+            vec![
+                message_in(
+                    &session,
+                    &format!("{session}-call"),
+                    Role::Assistant,
+                    1,
+                    vec![call],
+                ),
+                message_in(
+                    &session,
+                    &format!("{session}-result"),
+                    Role::User,
+                    2,
+                    vec![result_block(
+                        "call",
+                        ToolOutcome::Error { reason: None },
+                        "failure",
+                    )],
+                ),
+            ],
+        );
+    }
+    fixture.note("hidden", None, None, "session:claude-code:hidden");
+    let text = "tool_calls where outcome:error | group by tool | count";
+    let program = compile(text, &opts(&[])).unwrap();
+    assert!(program.rows().contains("tool_error_counts"));
+    let direct = "tool_calls where outcome:error | fields tool | group by tool | count";
+    let expected = rows(&fixture, direct);
+    assert_eq!(expected.len(), 2);
+    assert!(expected.iter().all(|row| row["count"] == 1));
+    assert_eq!(rows(&fixture, text), expected);
+    fixture.writer.stop();
+    let writer = crate::archive::open_write(&fixture.archive.index_db(), 64).unwrap();
+    writer
+        .execute_batch(
+            "INSERT INTO summary_pending(session_pk, from_order)
+         SELECT pk, X'' FROM session WHERE id='claude-code:named';
+         UPDATE session SET tool_error_counts='[[\"Shell\",100]]' WHERE id='claude-code:named';",
+        )
+        .unwrap();
+    assert_eq!(rows(&fixture, text), expected);
+}
+
+#[test]
 fn key_join_preserves_pair_multiplicity_and_projected_aliases() {
     let fixture = fixture();
     let answer = rows(
