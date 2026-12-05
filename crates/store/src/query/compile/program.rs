@@ -1003,7 +1003,7 @@ fn merged_sessions(
     } else {
         // With only defaults, every eligible root matches its own physical
         // row. Neither its descendants nor the complete archive need a scan.
-        format!("{}.pk = {}", scope.a.s, fields::logical_root(&scope.a.s))
+        format!("{}.id = {}", scope.a.s, fields::logical_root_id(&scope.a.s))
     };
     let mut folded = vec![selection];
     folded.extend(

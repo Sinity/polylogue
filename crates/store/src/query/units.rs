@@ -1339,7 +1339,11 @@ pub fn listed_sessions(a: &Aliases, logical: bool) -> String {
         default_sql(DefaultId::SessionsVisible, a),
     );
     if logical {
-        format!("{}.pk = {} AND {visible}", a.s, fields::logical_root(&a.s))
+        format!(
+            "{}.id = {} AND {visible}",
+            a.s,
+            fields::logical_root_id(&a.s)
+        )
     } else {
         visible
     }
