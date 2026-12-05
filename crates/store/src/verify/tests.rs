@@ -477,3 +477,51 @@ fn an_archive_file_whose_schema_differs_from_its_format_is_reported() {
         found.problems[0].detail
     );
 }
+
+#[test]
+fn verifies_full_text_after_a_merge_and_reports_damage() {
+    let stored = Stored::new();
+    let pool = ReadPool::open(&stored.archive).unwrap();
+    let path = {
+        let reader = pool.reader().unwrap();
+        crate::search::files::paths(reader.conn().unwrap())
+            .unwrap()
+            .unwrap()
+            .remove(0)
+    };
+    let mut writer = rusqlite::Connection::open(path).unwrap();
+    // Each commit adds a segment to the same full-text file the reader checks.
+    for segment in 0..5 {
+        let tx = writer.transaction().unwrap();
+        for id in segment * 20 + 1..=segment * 20 + 20 {
+            let body = (0..60)
+                .map(|word| format!("w{}", (id * 7 + word * 13) % 997))
+                .collect::<Vec<_>>()
+                .join(" ");
+            tx.execute(
+                "INSERT INTO text_fts(rowid, body) VALUES (?1, ?2)",
+                params![id, body],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let check = || verify_index(&pool, &mut |_| Ok(())).unwrap();
+    assert_eq!(kinds(&check()), []);
+    writer
+        .execute_batch("INSERT INTO text_fts(text_fts) VALUES ('optimize')")
+        .unwrap();
+    assert_eq!(kinds(&check()), []);
+    assert_eq!(
+        writer
+            .execute(
+                "DELETE FROM text_fts_data
+                 WHERE id = (SELECT min(id) FROM text_fts_data WHERE id > 1000)",
+                [],
+            )
+            .unwrap(),
+        1,
+    );
+    let found = check();
+    assert_eq!(kinds(&found), [ProblemKind::Database], "{found:?}");
+}

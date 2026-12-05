@@ -441,7 +441,7 @@ fn rows(pool: &ReadPool, found: &mut Verification) -> Result<Option<i64>> {
 /// `index_only` checks the index and its full-text files alone.
 fn databases(pool: &ReadPool, found: &mut Verification, index_only: bool) -> Result<()> {
     let paths = {
-        let reader = pool.reader()?;
+        let reader = pool.verification_reader()?;
         let conn = reader.conn()?;
         for DatabaseFile {
             name: schema, file, ..
