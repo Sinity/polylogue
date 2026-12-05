@@ -19,6 +19,7 @@ pub const PARSE_ROWS_VERSION: u32 = 1;
 /// `writer/compose.rs`, `writer/shown.rs`: how session rows are composed.
 pub const COMPOSITION_VERSION: u32 = 1;
 pub(crate) const SESSION_RECOMPUTE_DONE: &str = "session_recompute_done";
+pub(crate) const SESSION_RECORD_RECOMPUTE_CURSOR: &str = "session_record_recompute_cursor";
 pub(super) const SESSION_RECOMPUTE: &str = include_str!("index/session_recompute.sql");
 /// `summary.rs`: the summary tables; each session summary keeps its own version there.
 pub const SUMMARY_TABLES_VERSION: u32 = 1;
@@ -114,6 +115,7 @@ pub fn identity(group: &Group) -> GroupIdentity {
 const GROUP_CURSORS: &[(&str, &str)] = &[
     ("parse", crate::assets::IMPORT_SCAN),
     ("session", SESSION_RECOMPUTE_DONE),
+    ("session", SESSION_RECORD_RECOMPUTE_CURSOR),
 ];
 
 const GROUP_VERSIONS: &str = "group_versions";

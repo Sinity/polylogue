@@ -63,6 +63,38 @@ fn filled() -> TestArchive {
     observation.path = path;
     todo.parse.clear();
     w.store_reading(todo, Some(&SOURCE_RECORD)).unwrap();
+    let message_only = batch(
+        "message-without-session-record",
+        Route::Live,
+        0,
+        vec![row(
+            1,
+            text_message(
+                "message-only",
+                "unlisted",
+                Role::User,
+                "a message without a session header",
+                None,
+            ),
+        )],
+        &[],
+    );
+    w.store_reading(message_only, Some(&SOURCE_RECORD)).unwrap();
+    let mut detached = batch("input-events", Route::Capture, 0, Vec::new(), &[]);
+    detached.input.format = "hermes".into();
+    detached.parse[0].output.events.extend([
+        super::input_events::event((1, 2), "first"),
+        super::input_events::event((4, 5), "second"),
+    ]);
+    w.store_reading(detached, Some(&SOURCE_RECORD)).unwrap();
+    for id in ["first-document", "second-document"] {
+        let doc = super::documents::document(id, "this document has no session", 1);
+        w.store_reading(
+            super::documents::doc_batch(id, doc, true),
+            Some(&SOURCE_RECORD),
+        )
+        .unwrap();
+    }
     settled(&w);
     w
 }
@@ -223,7 +255,7 @@ fn recomputed(w: TestArchive, group: &str) -> (TestArchive, Vec<String>) {
     drop(conn);
     let (archive, lock) = Archive::open_or_create(&root).unwrap();
     let writer = Writer::start(&archive).unwrap();
-    let w = TestArchive {
+    let mut w = TestArchive {
         writer,
         _lock: lock,
         archive,
@@ -231,13 +263,29 @@ fn recomputed(w: TestArchive, group: &str) -> (TestArchive, Vec<String>) {
     };
     let mut groups = Vec::new();
     let mut steps = 0;
+    let mut resumed_detached = false;
     while let Some(progress) = w.writer.recompute_step(1).unwrap() {
         if groups.last() != Some(&progress.group) {
             groups.push(progress.group);
         }
         steps += 1;
         assert!(steps < 1_000, "the recompute does not end");
+        if group == "session" && !resumed_detached {
+            let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
+            if crate::meta_get(
+                &conn,
+                crate::schema::groups::SESSION_RECORD_RECOMPUTE_CURSOR,
+            )
+            .unwrap()
+            .is_some()
+            {
+                w.writer.stop();
+                w.writer = Writer::start(&w.archive).unwrap();
+                resumed_detached = true;
+            }
+        }
     }
+    assert!(group != "session" || resumed_detached);
     settled(&w);
     (w, groups)
 }

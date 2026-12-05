@@ -1,6 +1,6 @@
 use super::*;
 
-fn event(range: (u64, u64), name: &str) -> Event {
+pub(super) fn event(range: (u64, u64), name: &str) -> Event {
     Event {
         at_quality: polylogue_model::TimeQuality::Intrinsic,
         at_precision: Some(polylogue_model::Precision::Instant),
