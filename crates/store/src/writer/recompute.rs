@@ -4,6 +4,8 @@
 //! while the index serves. Each step commits on its own and records where it
 //! stands, so a stop loses at most one step and the next start continues.
 use super::*;
+use crate::schema::groups::SESSION_RECOMPUTE_DONE;
+use std::collections::BTreeSet;
 
 /// The queue the open path leaves: group names, in group order.
 const QUEUE_KEY: &str = crate::schema::groups::RECOMPUTE_QUEUE;
@@ -17,14 +19,6 @@ pub struct RecomputeProgress {
     pub group: String,
     pub done: u64,
     pub total: Option<u64>,
-}
-
-/// The next input of the newest-first order, by `(activity, input ID)`.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct InputCursor {
-    observed_at: i64,
-    input: String,
-    done: u64,
 }
 
 /// Appends `group` to the recompute queue unless it waits there already.
@@ -106,7 +100,7 @@ impl IndexWriterThread {
         let counter = bump_counter(&tx)?;
         let cursor: Option<String> = crate::meta_get(&tx, CURSOR_KEY)?;
         let (finished, progress) = match group.as_str() {
-            "session" => recompose_sessions(&tx, counter, cursor.as_deref(), budget)?,
+            "session" => recompose_sessions(&tx, counter, budget)?,
             "summary" => (true, mark_every_session(&tx, None)?),
             "live" => (true, replay_live(&tx)?),
             "capture_facts" => retake_capture_facts(&tx, cursor.as_deref(), budget)?,
@@ -133,72 +127,70 @@ impl IndexWriterThread {
     }
 }
 
-/// The next page of inputs in the newest-first order after `cursor`.
-fn next_inputs(
-    tx: &Connection,
-    cursor: Option<&InputCursor>,
-    budget: usize,
-) -> Result<Vec<(i64, String, i64)>> {
-    let (at, input) = cursor.map_or((i64::MAX, String::new()), |c| {
-        (c.observed_at, c.input.clone())
-    });
-    let first = cursor.is_none();
-    Ok(tx
-        .prepare_cached(
-            "SELECT k.pk, k.id, coalesce(o.observed_at, -1) AS at FROM input_key k
-             LEFT JOIN catch_up_order o ON o.input = k.id
-             WHERE ?4 OR (coalesce(o.observed_at, -1), k.id) < (?1, ?2)
-             ORDER BY at DESC, k.id DESC LIMIT ?3",
-        )?
-        .query_map(params![at, input, budget as i64, first], |row| {
-            <(i64, String, i64)>::try_from(row)
-        })?
-        .collect::<rusqlite::Result<_>>()?)
-}
-
-/// "Recompose every session": the sessions the next page of inputs states,
-/// newest first, composed whole from the parses present, by the code that
-/// composes touched sessions.
-fn recompose_sessions(
-    tx: &Connection,
-    counter: i64,
-    cursor: Option<&str>,
-    budget: usize,
-) -> Result<(bool, u64)> {
-    let cursor: Option<InputCursor> = cursor.map(serde_json::from_str).transpose()?;
-    let inputs = next_inputs(tx, cursor.as_ref(), budget)?;
-    let Some((_, last_input, last_at)) = inputs.last().cloned() else {
-        return Ok((true, cursor.map_or(0, |c| c.done)));
+/// Freeze the work order at the first step. A later capture can change an
+/// input's activity without changing its parse. Parse changes still compose
+/// their touched rows through the ordinary writer.
+fn recompose_sessions(tx: &Connection, counter: i64, budget: usize) -> Result<(bool, u64)> {
+    let done = match crate::meta_get(tx, SESSION_RECOMPUTE_DONE)? {
+        Some(text) => text
+            .parse::<u64>()
+            .map_err(|_| StoreError::stored_data("the session recompute count is not a number"))?,
+        None => {
+            tx.execute(
+                "INSERT INTO session_recompute(observed_at, session_id)
+                 SELECT max(coalesce(o.observed_at, -1)), p.session_id
+                 FROM session_parse p JOIN input_key k ON k.pk=p.input_pk
+                 LEFT JOIN catch_up_order o ON o.input=k.id
+                 GROUP BY p.session_id",
+                [],
+            )?;
+            0
+        }
     };
-    let pks: Vec<i64> = inputs.iter().map(|(pk, _, _)| *pk).collect();
-    recompose_inputs(tx, counter, &pks)?;
-    let done = cursor.map_or(0, |c| c.done) + inputs.len() as u64;
-    crate::meta_set(
-        tx,
-        CURSOR_KEY,
-        serde_json::to_string(&InputCursor {
-            observed_at: last_at,
-            input: last_input,
-            done,
-        })?,
-    )?;
-    Ok((inputs.len() < budget, done))
+    let pending: Vec<(i64, String)> = tx
+        .prepare_cached(
+            "SELECT observed_at, session_id FROM session_recompute
+             ORDER BY observed_at DESC, session_id DESC LIMIT ?1",
+        )?
+        .query_map([budget as i64], |row| <(_, _)>::try_from(row))?
+        .collect::<rusqlite::Result<_>>()?;
+    let done = done + pending.len() as u64;
+    if let Some((last_at, last_id)) = pending.last() {
+        tx.execute(
+            "DELETE FROM session_recompute WHERE (observed_at, session_id) >= (?1, ?2)",
+            params![last_at, last_id],
+        )?;
+        recompose_whole(tx, counter, pending.into_iter().map(|(_, id)| id).collect())?;
+    }
+    let more: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM session_recompute)", [], |r| {
+        r.get(0)
+    })?;
+    if more {
+        crate::meta_set(tx, SESSION_RECOMPUTE_DONE, done.to_string())?;
+    } else {
+        tx.execute("DELETE FROM meta WHERE key = ?1", [SESSION_RECOMPUTE_DONE])?;
+    }
+    Ok((!more, done))
 }
 
 /// Composes whole, from the parses present, every session the inputs
 /// `input_pks` state, by the code that composes touched sessions; their
 /// summaries start again from their first rows.
 pub(crate) fn recompose_inputs(tx: &Connection, counter: i64, input_pks: &[i64]) -> Result<()> {
-    let mut touched = parses::ChangedNames::default();
+    let mut sessions = BTreeSet::new();
     for pk in input_pks {
         for session in tx
             .prepare_cached("SELECT DISTINCT session_id FROM session_parse WHERE input_pk = ?1")?
             .query_map([pk], |row| row.get::<_, String>(0))?
         {
-            touched.whole.insert(session?);
+            sessions.insert(session?);
         }
     }
-    let sessions: Vec<String> = touched.whole.iter().cloned().collect();
+    recompose_whole(tx, counter, sessions)
+}
+
+fn recompose_whole(tx: &Connection, counter: i64, sessions: BTreeSet<String>) -> Result<()> {
+    let names: Vec<String> = sessions.iter().cloned().collect();
     let changes = crate::change_summary::ChangeSummary::start(tx)?;
     session_rows::compose(
         &session_rows::Context {
@@ -206,9 +198,12 @@ pub(crate) fn recompose_inputs(tx: &Connection, counter: i64, input_pks: &[i64])
             counter,
             changes: &changes,
         },
-        touched,
+        parses::ChangedNames {
+            whole: sessions,
+            ..Default::default()
+        },
     )?;
-    for session in &sessions {
+    for session in &names {
         if let Some(pk) = tx
             .prepare_cached("SELECT pk FROM session WHERE id = ?1")?
             .query_row([session], |row| row.get::<_, i64>(0))
