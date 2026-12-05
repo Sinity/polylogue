@@ -40,6 +40,8 @@ struct IndexFilesState {
     /// The checked installed index, handed to the writer at startup so
     /// SQLite need not reconstruct the write-ahead log again.
     prepared_index: Option<PreparedIndex>,
+    /// Files open in this process, shared by writers and readers.
+    held_files: std::collections::HashMap<(u64, u64), Weak<IndexFiles>>,
 }
 
 pub(super) struct PreparedIndex {
@@ -56,6 +58,8 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
 pub(crate) struct IndexFiles {
     pub(crate) path: PathBuf,
     pub(crate) identity: (u64, u64),
+    pub(crate) census: crate::read::completeness::CensusCache,
+    pub(crate) summaries: crate::summary::ask::SummaryWorkerHandle,
     _pin: File,
 }
 
@@ -87,13 +91,12 @@ impl State {
 
     fn opened(&self, files: IndexState, index: Connection) {
         let identity = index.path().and_then(|path| file_identity(Path::new(path)));
-        *self.inner.locked() = IndexFilesState {
-            files: Some(files),
-            prepared_index: identity.map(|identity| PreparedIndex {
-                connection: index,
-                identity,
-            }),
-        };
+        let mut state = self.inner.locked();
+        state.files = Some(files);
+        state.prepared_index = identity.map(|identity| PreparedIndex {
+            connection: index,
+            identity,
+        });
     }
 
     pub(super) fn take_prepared_index(&self) -> Option<PreparedIndex> {
@@ -138,11 +141,21 @@ impl Archive {
             pin.lock_shared()?;
             pin
         };
-        Ok(Arc::new(IndexFiles {
+        let identity = (metadata.dev(), metadata.ino());
+        let mut state = self.index_build.inner.locked();
+        if let Some(held) = state.held_files.get(&identity).and_then(Weak::upgrade) {
+            return Ok(held);
+        }
+        state.held_files.retain(|_, files| files.strong_count() > 0);
+        let files = Arc::new(IndexFiles {
             path,
-            identity: (metadata.dev(), metadata.ino()),
+            identity,
+            census: Default::default(),
+            summaries: Default::default(),
             _pin: pin,
-        }))
+        });
+        state.held_files.insert(identity, Arc::downgrade(&files));
+        Ok(files)
     }
 
     /// The index file: `index/index.db`.

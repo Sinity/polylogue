@@ -348,8 +348,6 @@ impl Writer {
             archive.index_db(),
             archive_writer.commit_reader(),
             commits,
-            crate::read::completeness::CensusCache::for_archive(&archive.root),
-            Arc::clone(&archive.summaries),
         )?;
         let sender = WriterSender {
             index: index.queue.clone(),
@@ -377,8 +375,6 @@ impl IndexWriter {
         path: std::path::PathBuf,
         authority: crate::archive::writer::ArchiveCommitReader,
         commits: crate::completion::CommitEvents,
-        census: Arc<crate::read::completeness::CensusCache>,
-        summaries: Arc<crate::summary::ask::SummaryWorkerHandle>,
     ) -> Result<Self> {
         let files = archive.index_files_at(&path)?;
         let path = &files.path;
@@ -437,7 +433,6 @@ impl IndexWriter {
             archive: archive_reads,
             index,
             files: Arc::clone(&files),
-            census,
             report: WriteReport::default(),
             search: Search::start(
                 path.clone(),
@@ -446,8 +441,6 @@ impl IndexWriter {
                 archive.memory_budget().search_cache_mib(),
             )?,
             derive: derive_thread::DeriveThread::start(
-                path.clone(),
-                summaries,
                 queue.clone(),
                 stop.child(),
                 archive.memory_budget().search_cache_mib(),
@@ -775,7 +768,6 @@ struct IndexWriterThread {
     archive: Connection,
     index: Connection,
     files: Arc<IndexFiles>,
-    census: Arc<crate::read::completeness::CensusCache>,
     report: WriteReport,
     /// The search thread ([`search_thread`]): woken after each commit, and
     /// allowed to write once the index is out of a first build.
@@ -916,7 +908,7 @@ impl IndexWriterThread {
             return;
         };
         let started = std::time::Instant::now();
-        let committed = self.census.commit_parsing(&batch.parsed, || {
+        let committed = self.files.census.commit_parsing(&batch.parsed, || {
             crate::fault::check("write.batch_commit", "")?;
             crate::timing::time(crate::timing::PassStage::Commit, || {
                 Ok(self.index.execute_batch("COMMIT")?)
@@ -2173,7 +2165,8 @@ impl IndexWriterThread {
             tx.commit()?;
             batch.parsed.extend(parsed);
         } else {
-            self.census
+            self.files
+                .census
                 .commit_parsing(parsed.as_slice(), || tx.commit())?;
         }
         self.foreground_summaries.extend(foreground);

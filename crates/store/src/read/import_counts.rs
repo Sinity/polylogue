@@ -85,10 +85,11 @@ impl Reader<'_> {
         if sessions.is_empty() {
             return Ok(0);
         }
+        let files = self.index_files()?;
         self.restart()?;
         let answers = sessions
             .into_iter()
-            .filter_map(|session| self.archive().summaries.ask(session))
+            .filter_map(|session| files.summaries.ask(session))
             .collect::<Vec<_>>();
         let mut derived = 0;
         for answer in answers {

@@ -544,7 +544,7 @@ impl Reader<'_> {
     }
 
     /// Waits for the summary of a session that is pending: the summary worker
-    /// of this process is asked for it, this reader's read ends, and the
+    /// for the reader's index is asked for it, this reader's read ends, and the
     /// next access starts a read that sees what the summary wrote. Without
     /// a worker (no writer in this process), the lines are read as stored. The wait ends with the reader's limit.
     fn summarized(&self, session: &SessionId) -> Result<Option<i64>> {
@@ -561,10 +561,11 @@ impl Reader<'_> {
             if !pending {
                 return Ok(Some(session_pk));
             }
-            let Some(answer) = self.archive().summaries.ask(session.clone()) else {
+            let files = self.index_files()?;
+            let Some(answer) = files.summaries.ask(session.clone()) else {
                 return Ok(Some(session_pk));
             };
-            let index = self.index_identity()?;
+            let index = files.identity;
             self.restart()?;
             if !answer.wait(self.limit(), self.archive().stop())? && self.index_identity()? == index
             {

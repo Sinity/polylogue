@@ -4,8 +4,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::path::PathBuf;
-use std::sync::{OnceLock, RwLock, TryLockError, Weak};
+use std::sync::{RwLock, TryLockError};
 
 use super::pending_chains::ChainCount;
 
@@ -187,19 +186,6 @@ struct Measured {
 }
 
 impl CensusCache {
-    pub(crate) fn for_archive(root: &Path) -> Arc<Self> {
-        static ARCHIVES: OnceLock<Mutex<HashMap<PathBuf, Weak<CensusCache>>>> = OnceLock::new();
-        let root = scope::root_key(root);
-        let mut archives = ARCHIVES.get_or_init(Default::default).locked();
-        archives.retain(|_, cache| cache.strong_count() > 0);
-        if let Some(cache) = archives.get(&root).and_then(Weak::upgrade) {
-            return cache;
-        }
-        let cache = Arc::new(Self::default());
-        archives.insert(root, Arc::downgrade(&cache));
-        cache
-    }
-
     /// A reader that sees the new SQLite position can use the same commit's
     /// input set. A failed commit leaves the previous set intact.
     pub(crate) fn commit_parsing(
@@ -738,7 +724,7 @@ impl Reader<'_> {
         contracts: &[ParserContract],
     ) -> Result<std::sync::Arc<ChainCensus>> {
         let position = self.census_position()?;
-        let cache = &self.pool.census;
+        let cache = &self.index_files()?.census;
         loop {
             self.check()?;
             if let Some(census) = cache
@@ -819,7 +805,7 @@ impl Reader<'_> {
         let census = if count {
             Some(self.chain_census_at_position(contracts)?)
         } else {
-            self.pool
+            self.index_files()?
                 .census
                 .cached(&self.scope, &self.census_position()?, contracts)
         };

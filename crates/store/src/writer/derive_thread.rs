@@ -57,32 +57,20 @@ pub(super) struct DeriveThread {
     stopping: crate::cancellation::Cancellation,
     interrupt: Arc<Mutex<Option<rusqlite::InterruptHandle>>>,
     handle: Option<JoinHandle<()>>,
-    /// Where readers of this archive ask for sessions, and this thread's
-    /// registration there.
-    asking: (Arc<crate::summary::ask::SummaryWorkerHandle>, u64),
+    files: Arc<IndexFiles>,
+    registration: u64,
 }
 
 impl DeriveThread {
     pub(super) fn start(
-        index_db: std::path::PathBuf,
-        asking: Arc<crate::summary::ask::SummaryWorkerHandle>,
         queue: WriterQueue,
         stopping: crate::cancellation::Cancellation,
         cache_mib: i64,
     ) -> Result<Self> {
         let (requests, rx) = channel::<DeriveWaiter>();
-        let asked = Mutex::new(requests.clone());
-        let registration = asking.serve(move |request| {
-            if let Ok(asked) = asked.lock()
-                && let Err(refused) = asked.send(DeriveWaiter::Session(request))
-                && let DeriveWaiter::Session(request) = refused.0
-            {
-                request.answer(Ok(false));
-            }
-        });
+        let files = Arc::clone(&queue.files);
         let interrupt = Arc::new(Mutex::new(None));
         let thread = Worker {
-            index_db,
             cache_mib,
             queue,
             stopping: stopping.clone(),
@@ -92,12 +80,22 @@ impl DeriveThread {
             end_states: Arc::default(),
         };
         let handle = polylogue_model::spawn_named(THREAD, move || thread.run(&rx))?;
+        let asked = Mutex::new(requests.clone());
+        let registration = files.summaries.serve(move |request| {
+            if let Ok(asked) = asked.lock()
+                && let Err(refused) = asked.send(DeriveWaiter::Session(request))
+                && let DeriveWaiter::Session(request) = refused.0
+            {
+                request.answer(Ok(false));
+            }
+        });
         Ok(Self {
             requests: Some(requests),
             stopping,
             interrupt,
             handle: Some(handle),
-            asking: (asking, registration),
+            files,
+            registration,
         })
     }
 
@@ -126,7 +124,7 @@ impl DeriveThread {
 
     pub(super) fn stop(&mut self) {
         // Readers stop asking first: the registration holds a sender.
-        self.asking.0.end(self.asking.1);
+        self.files.summaries.end(self.registration);
         self.requests.take();
         self.stopping.cancel();
         if let Ok(interrupt) = self.interrupt.lock()
@@ -147,7 +145,6 @@ impl Drop for DeriveThread {
 }
 
 struct Worker {
-    index_db: std::path::PathBuf,
     cache_mib: i64,
     queue: WriterQueue,
     stopping: crate::cancellation::Cancellation,
@@ -328,7 +325,10 @@ impl Worker {
 
     fn open(&mut self) -> Result<()> {
         if self.conn.is_none() {
-            let conn = self.queue.location.open_index_connection(&self.index_db)?;
+            let conn = self
+                .queue
+                .location
+                .open_index_connection(&self.queue.files.path)?;
             conn.pragma_update(None, "cache_size", -(self.cache_mib * 1024))?;
             let stopping = self.stopping.clone();
             conn.progress_handler(10_000, Some(move || stopping.is_cancelled()))?;
@@ -358,7 +358,7 @@ impl Worker {
                     slots,
                     submit: workers.submit,
                     archive: self.queue.location.clone(),
-                    path: self.index_db.clone(),
+                    path: self.queue.files.path.clone(),
                     cache_mib: remote_cache / slots as i64,
                     row_budget: self.queue.location.memory_budget().summary_work_rows(),
                     stop: self.stopping.clone(),

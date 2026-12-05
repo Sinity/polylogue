@@ -617,7 +617,7 @@ fn parse_changes_cover_the_visible_commit_and_exclude_a_failed_one() {
     let db = crate::archive::open_write(&stored.archive.index_db(), crate::archive::cache::SETUP)
         .unwrap();
     let change = std::slice::from_ref(&unit);
-    let cache = &pool.census;
+    let cache = &reader.index_files().unwrap().census;
     let base = Arc::clone(&cache.state.locked().latest.as_ref().unwrap().key);
     assert!(
         cache
@@ -687,7 +687,7 @@ fn a_parse_during_the_first_census_refreshes_only_the_changed_input() {
             assert!(sender.flush_rows().unwrap().errors.is_empty());
             committed.send(()).unwrap();
         });
-        let cache = Arc::clone(&pool.census);
+        let index = Arc::clone(pinned.index_files().unwrap());
         let mut paused = false;
         let conn = pinned.conn().unwrap();
         conn.progress_handler(
@@ -695,7 +695,7 @@ fn a_parse_during_the_first_census_refreshes_only_the_changed_input() {
             Some(move || {
                 // Synchronize at a real SQLite read after the cold census
                 // registers, before its pinned answer can be published.
-                let measuring = !cache.state.locked().measuring.is_empty();
+                let measuring = !index.census.state.locked().measuring.is_empty();
                 if !paused && measuring {
                     paused = true;
                     started.send(()).unwrap();
