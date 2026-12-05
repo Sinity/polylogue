@@ -34,9 +34,12 @@ pub(crate) fn rotate(index: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn open(archive: &super::Archive, index: &Connection) -> Result<()> {
+pub(super) fn open(
+    index: &Connection,
+    scope: Option<&crate::read::scope::ReadScopeState>,
+) -> Result<()> {
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
-    begin(index, boot.trim(), Some(&archive.read_scope))
+    begin(index, boot.trim(), scope)
 }
 
 fn begin(

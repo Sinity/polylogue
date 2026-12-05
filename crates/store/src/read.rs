@@ -760,7 +760,7 @@ impl ReadPool {
                 writer.followed(position, Some(limit))?;
             }
             let mut reader = self.checkout(lane, limit)?;
-            if crate::index::file::index_position(reader.conn()?)?.index_covers(&position) {
+            if reader.projected_archive_position()?.index_covers(&position) {
                 reader.after = Some((writer.clone(), position));
                 return Ok(reader);
             }
@@ -1381,6 +1381,11 @@ impl Reader<'_> {
             authored: position.authored,
             queries: position.queries,
         })
+    }
+
+    /// The archive commits taken in by the index in this read.
+    pub fn projected_archive_position(&self) -> Result<Position> {
+        crate::index::file::index_position(self.conn()?)
     }
 
     pub fn session(&self, id: &SessionId) -> Result<Option<Session>> {

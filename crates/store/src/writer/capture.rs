@@ -10,7 +10,7 @@
 //! costs only itself.
 use super::*;
 use crate::archive::writer::agreement::Agreement;
-use crate::archive::writer::{Group, Outcome};
+use crate::archive::writer::{ArchiveSender, Group, Outcome};
 use crate::staging::{PreparedBatch, PreparedBytes, StoredInput};
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -116,7 +116,7 @@ impl Batch {
     }
 
     /// This replay needs only the stored chain. Derived attachments or
-    /// observations must go through the authority writer first.
+    /// observations must go through the archive writer first.
     pub(crate) fn replays_stored_bytes(&self) -> bool {
         matches!(self.change, Change::Reparse { .. })
             && self.new_blob.is_none()
@@ -244,6 +244,7 @@ impl WriterSender {
         let atomic = is_atomic_capture_group(&group);
         let replay = group.iter().all(|item| caught_up_input(&item.batch));
         self.capture.hand(CaptureJob {
+            index: self.index.clone(),
             group,
             atomic,
             replay,
@@ -257,6 +258,7 @@ impl WriterSender {
 
 /// A group handed to the capture thread, with who waits for it.
 pub(super) struct CaptureJob {
+    index: WriterQueue,
     group: Vec<PreparedBatch>,
     atomic: bool,
     replay: bool,
@@ -315,16 +317,25 @@ pub(super) struct CaptureQueue {
 }
 
 impl CaptureQueue {
-    pub(super) fn start(writer: &WriterSender) -> Result<()> {
+    pub(super) fn start(
+        location: &Archive,
+        archive: ArchiveSender,
+        bytes: Arc<dyn crate::bytes::Bytes>,
+    ) -> Result<Arc<Self>> {
         let (sender, receiver) = std::sync::mpsc::channel();
-        *writer.capture.sender.locked() = Some(sender);
-        let capture = Arc::clone(&writer.capture);
-        let writer = writer.clone();
+        let capture = Arc::new(Self::default());
+        *capture.sender.locked() = Some(sender);
+        let writer = CaptureWriter {
+            location: location.clone(),
+            archive,
+            bytes,
+            capture: Arc::clone(&capture),
+        };
         let thread = polylogue_model::spawn_named("polylogue-capture", move || {
             writer.capture_loop(&receiver);
         })?;
         *capture.thread.locked() = Some(thread);
-        Ok(())
+        Ok(capture)
     }
 
     fn hand(&self, job: CaptureJob) -> Result<()> {
@@ -386,7 +397,14 @@ impl CaptureQueue {
     }
 }
 
-impl WriterSender {
+struct CaptureWriter {
+    location: Archive,
+    archive: ArchiveSender,
+    bytes: Arc<dyn crate::bytes::Bytes>,
+    capture: Arc<CaptureQueue>,
+}
+
+impl CaptureWriter {
     /// Each commit takes every group waiting, up to [`CAPTURE_BYTES`] of
     /// new bytes, and goes on taking groups as they arrive while the index
     /// writer has not yet taken in the groups this thread stored before: the
@@ -500,6 +518,7 @@ impl WriterSender {
     /// Hands a stored group's parsed rows to the index writer.
     fn hand_on(&self, job: CaptureJob, stored: Vec<StoredInput>) {
         let CaptureJob {
+            index,
             group,
             atomic,
             replay,
@@ -522,7 +541,7 @@ impl WriterSender {
         // A writer gone drops the reply: its receiver reports it gone, and
         // the dropped group counts as taken in.
         self.capture.handed_to_index();
-        let _ = self.index.send(IndexWriterMessage::Batch(ParsedGroup {
+        let _ = index.send(IndexWriterMessage::Batch(ParsedGroup {
             batches: parsed,
             atomic,
             replay,
@@ -549,7 +568,7 @@ impl WriterSender {
             .all(|item| item.files.is_empty() && item.batch.replays_stored_bytes())
         {
             if replay_reads.is_none() {
-                *replay_reads = super::open_archive_reads(&self.index.location).ok();
+                *replay_reads = super::open_archive_reads(&self.location).ok();
             }
             let through = self.archive.committed_position().inputs;
             if let Some(reads) = replay_reads
@@ -559,7 +578,7 @@ impl WriterSender {
             }
         }
         for item in group.iter() {
-            check_files(item, &self.index.location.root)?;
+            check_files(item, &self.location.root)?;
         }
         let files: Vec<PreparedBytes> = group
             .iter_mut()
@@ -635,8 +654,8 @@ impl WriterSender {
                 continue;
             };
             if reads.is_none() {
-                let conn = super::open_archive_reads(&self.index.location)?;
-                reads = Some((conn, Arc::new(self.index.location.blobs()?)));
+                let conn = super::open_archive_reads(&self.location)?;
+                reads = Some((conn, Arc::new(self.location.blobs()?)));
             }
             let (conn, store) = reads.as_ref().expect("opened reads");
             let lengths: BTreeMap<i64, u64> = conn
@@ -654,7 +673,7 @@ impl WriterSender {
                 )?
                 .query_row([&b.input.id], |row| row.get(0))
                 .optional()?;
-            let catalog = self.index.location.paths.inputs_db();
+            let catalog = self.location.paths.inputs_db();
             let new_bytes = || -> Result<Box<dyn std::io::Read>> {
                 let mut reader: Box<dyn std::io::Read> = Box::new(std::io::empty());
                 for part in new_blob.parts().filter(|part| part.size > 0) {
@@ -695,7 +714,9 @@ impl WriterSender {
         }
         Ok(agreements)
     }
+}
 
+impl WriterSender {
     /// Stores one import's bytes: a batch with an observation and no parsed
     /// rows.
     pub fn store_bytes(&self, file: PreparedBytes, mut batch: Batch) -> Result<StoredInput> {

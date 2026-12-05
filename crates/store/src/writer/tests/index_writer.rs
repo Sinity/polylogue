@@ -8,8 +8,8 @@ use polylogue_model::missing::{Missing, MissingKind};
 fn another_index_follows_the_existing_archive_writer() {
     let mut fixture = WriterArchive::new();
     fixture.write("before", prose("before", 1, 1, "captured before startup"));
-    let authority = fixture.writer.archive().clone();
-    let before = authority.committed_position();
+    let archive_sender = fixture.writer.archive().clone();
+    let before = archive_sender.committed_position();
 
     let directory = tempfile::tempdir_in(&fixture.archive.root).unwrap();
     let path = directory.path().join("index.db");
@@ -19,8 +19,8 @@ fn another_index_follows_the_existing_archive_writer() {
     drop(conn);
     let candidate = IndexWriter::start(
         &fixture.archive,
-        path.clone(),
-        authority.commit_reader(),
+        fixture.archive.index_files_at(&path).unwrap(),
+        archive_sender.commit_reader(),
         crate::completion::CommitEvents::default(),
     )
     .unwrap();
@@ -40,7 +40,7 @@ fn another_index_follows_the_existing_archive_writer() {
     wait_for(before);
     fixture.write("during", prose("during", 1, 2, "captured while building"));
     fixture.note("tag", Some("during"), None, "session:claude-code:during");
-    let during = authority.committed_position();
+    let during = archive_sender.committed_position();
     assert!(during.inputs > before.inputs);
     assert!(during.authored > before.authored);
     wait_for(during);
@@ -146,5 +146,5 @@ fn another_index_follows_the_existing_archive_writer() {
         "after",
         prose("after", 1, 3, "captured after stopping the candidate"),
     );
-    assert!(authority.committed_position().inputs > during.inputs);
+    assert!(archive_sender.committed_position().inputs > during.inputs);
 }

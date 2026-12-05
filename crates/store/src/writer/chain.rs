@@ -175,7 +175,7 @@ impl IndexWriterThread {
         length: u64,
         mut replacement: Replacement,
     ) -> Result<u64> {
-        let exists: bool = self.archive.exists(
+        let exists: bool = self.archive_reads.exists(
             "SELECT EXISTS(SELECT 1 FROM inputs.revision WHERE input=?1 AND chain=?2 AND length>=?3)",
             params![input.id, chain, length as i64],
         )?;

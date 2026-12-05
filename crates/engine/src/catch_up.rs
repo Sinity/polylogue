@@ -108,12 +108,6 @@ impl CatchUp {
     }
 }
 
-/// The inputs.db commit the index has taken in: a sweep's bound.
-fn inputs_commit(reader: &polylogue_store::Reader<'_>) -> Result<u64, EngineError> {
-    u64::try_from(reader.read_position()?.inputs)
-        .map_err(|_| EngineError::internal("the inputs commit is negative"))
-}
-
 impl Engine {
     /// Whether the catch-up sweep has work to look at.
     pub(crate) fn catch_up_pending(&self) -> Result<bool, EngineError> {
@@ -131,7 +125,7 @@ impl Engine {
         }
         if self.catch_up.running.is_none() {
             let reader = self.reads.reader()?;
-            let through = inputs_commit(&reader)?;
+            let through = reader.projected_archive_position()?.inputs;
             let (index_instance, parsing_position) = reader.parsing_position_mark()?;
             self.catch_up.retry_at = None;
             self.catch_up.again = false;
