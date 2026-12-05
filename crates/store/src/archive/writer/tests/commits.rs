@@ -21,9 +21,8 @@ fn open(root: &std::path::Path, start: Start) -> (Archive, crate::ArchiveLock, W
     (archive, lock, writer)
 }
 
-/// Captures `bytes` as the whole of a new file `input`.
-fn capture(archive: &Archive, writer: &Writer, input: &str, bytes: &[u8]) -> StoredInput {
-    let batch = Batch {
+fn source_observation(input: &str, bytes: &[u8]) -> Batch {
+    Batch {
         input: InputKey {
             id: input.into(),
             format: "test-bytes".into(),
@@ -48,10 +47,74 @@ fn capture(archive: &Archive, writer: &Writer, input: &str, bytes: &[u8]) -> Sto
         parse: Vec::new(),
         capture_read: None,
         release: Default::default(),
-    };
+    }
+}
+
+/// Captures `bytes` as the whole of a new file `input`.
+fn capture(archive: &Archive, writer: &Writer, input: &str, bytes: &[u8]) -> StoredInput {
     writer
-        .store_bytes(archive.prepare_bytes(bytes).unwrap(), batch)
+        .store_bytes(
+            archive.prepare_bytes(bytes).unwrap(),
+            source_observation(input, bytes),
+        )
         .unwrap()
+}
+
+#[test]
+fn a_mixed_capture_group_keeps_each_inputs_own_earlier_chain() {
+    let w = crate::fixture::writer::WriterArchive::new();
+    capture(&w.archive, &w.writer, "left", b"left old contents");
+    capture(&w.archive, &w.writer, "right", b"right old contents");
+    let group = [
+        ("new-a", b"unseen a".as_slice(), crate::Change::First),
+        ("right", b"right again", crate::Change::Rewritten),
+        ("new-b", b"unseen b", crate::Change::First),
+        ("left", b"left again", crate::Change::First),
+    ]
+    .into_iter()
+    .map(|(input, bytes, change)| {
+        let mut batch = source_observation(input, bytes);
+        let (blob, file) = w.archive.prepare_blob(bytes).unwrap();
+        batch.change = change;
+        batch.new_blob = Some(blob);
+        crate::staging::PreparedBatch {
+            batch,
+            files: file.into_iter().collect(),
+        }
+    })
+    .collect();
+    let committed = w.writer.store_group(group).unwrap();
+    let chains: Vec<_> = committed
+        .into_iter()
+        .map(|entry| entry.unwrap().stored.chain)
+        .collect();
+    assert_eq!(chains, [1, 2, 1, 2]);
+    let conn = inputs(&w.archive);
+    let agreements = conn
+        .prepare(
+            "SELECT input, agrees_with_chain, agrees_through FROM inputs.chain
+         WHERE number = 2 OR input LIKE 'new-%' ORDER BY input",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, u64>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        agreements,
+        [
+            ("left".to_owned(), Some(1), 5),
+            ("new-a".to_owned(), None, 0),
+            ("new-b".to_owned(), None, 0),
+            ("right".to_owned(), Some(1), 6),
+        ]
+    );
 }
 
 fn after(archive: &Archive, position: Position) -> Vec<ArchiveRow> {
