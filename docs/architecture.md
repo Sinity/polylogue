@@ -548,6 +548,9 @@ so it is readable as fast as with no catch-up running.
 
 Stored parsing keeps live commit priority for a current chain the daemon
 is watching. A rebuild from stored inputs groups those parses as catch-up.
+The capture relay validates groups that only replay stored ranges in one read
+of the durable inputs, then hands their parsed rows to the index writer.
+Groups that add bytes, including decoded attachments, use the capture writer.
 
 **What catch-up is told.** A group of catch-up rows is answered once its
 rows are in the open batch, not at the commit: the parse pool goes on to an

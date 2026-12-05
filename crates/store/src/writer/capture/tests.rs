@@ -338,15 +338,13 @@ fn stored_reading_validation_uses_logical_lengths_without_archive_writes() {
     }))
     .unwrap();
     for (chain, length) in [(1, 0), (2, 0), (2, 100), (2, 200), (4, 10)] {
-        let stored = stored_parses(&conn, &[prepared("input", chain, length)])
-            .unwrap()
-            .unwrap();
+        let stored = replay_receipt(&conn, &prepared("input", chain, length).batch).unwrap();
         assert_eq!(
             (
-                stored[0].chain,
-                stored[0].length,
-                stored[0].already_stored,
-                stored[0].bytes_written
+                stored.chain,
+                stored.length,
+                stored.already_stored,
+                stored.bytes_written
             ),
             (chain, length, true, 0)
         );
@@ -360,28 +358,18 @@ fn stored_reading_validation_uses_logical_lengths_without_archive_writes() {
         prepared("input", 1, u64::MAX),
     ] {
         assert!(matches!(
-            stored_parses(&conn, &[item]),
+            replay_receipt(&conn, &item.batch),
             Err(StoreError::Invalid(_) | StoreError::Internal(_))
         ));
     }
 }
 
-/// Where each batch of a group that only reads stored bytes is, as the
-/// archive writer answers it without writing.
-fn stored_parses(conn: &Connection, group: &[PreparedBatch]) -> Result<Option<Vec<StoredInput>>> {
-    group
-        .iter()
-        .map(|item| {
-            Ok(StoredInput {
-                input: item.batch.input.id.clone(),
-                chain: crate::archive::writer::captured::stored_parse_chain(conn, &item.batch)?,
-                length: item.batch.length,
-                already_stored: true,
-                bytes_written: 0,
-            })
-        })
-        .collect::<Result<Vec<_>>>()
-        .map(Some)
+fn replay_receipt(conn: &Connection, batch: &Batch) -> Result<StoredInput> {
+    Ok(
+        crate::archive::writer::captured::replay_receipts(conn, std::iter::once(batch))?
+            .pop()
+            .expect("one replay group member"),
+    )
 }
 
 fn validation_steps(revisions: usize) -> usize {
@@ -407,10 +395,8 @@ fn validation_steps(revisions: usize) -> usize {
         }),
     )
     .unwrap();
-    let stored = stored_parses(&conn, &[prepared("input", 1, revisions as u64)])
-        .unwrap()
-        .unwrap();
-    assert_eq!(stored[0].length, revisions as u64);
+    let stored = replay_receipt(&conn, &prepared("input", 1, revisions as u64).batch).unwrap();
+    assert_eq!(stored.length, revisions as u64);
     conn.progress_handler(0, None::<fn() -> bool>).unwrap();
     count.load(Ordering::Relaxed)
 }
@@ -423,4 +409,89 @@ fn replay_validation_does_not_walk_a_growing_current_revision_history() {
         long, short,
         "SQLite VM work must be independent of append history length"
     );
+}
+
+#[cfg(feature = "faults")]
+#[test]
+fn stored_replay_skips_durable_capture_but_a_mixed_group_keeps_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let writer = Writer::start(&archive).unwrap();
+    let source = archive
+        .prepare_bytes(b"synthetic stored replay".as_slice())
+        .unwrap();
+    let original = batch(&source.hash().to_string(), source.len());
+    let stored = writer.store_bytes(source, original.clone()).unwrap();
+    let durable = writer.archive().committed_position().inputs;
+    assert!(durable > 0);
+
+    let mut original = original;
+    original.change = Change::Reparse {
+        chain: stored.chain,
+    };
+    original.observation = None;
+    let replay = || PreparedBatch {
+        batch: original.clone(),
+        files: Vec::new(),
+    };
+
+    let reads = super::super::open_archive_reads(&archive).unwrap();
+    assert!(
+        read_replay_receipts(&reads, durable - 1, &[replay()])
+            .unwrap()
+            .is_none()
+    );
+    crate::fault::arm(
+        "capture.between_put_and_commit",
+        "",
+        crate::fault::Action::Fail,
+        0,
+        1,
+    );
+    let answer = writer
+        .store_group(vec![replay()])
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap()
+        .stored;
+    assert_eq!(answer.input, stored.input);
+    assert_eq!(answer.chain, stored.chain);
+    assert_eq!(answer.length, stored.length);
+    assert!(answer.already_stored);
+    assert_eq!(answer.bytes_written, 0);
+    assert_eq!(writer.archive().committed_position().inputs, durable);
+
+    let asset = archive
+        .prepare_bytes(b"synthetic decoded replay asset".as_slice())
+        .unwrap();
+    let mut with_asset = original.clone();
+    with_asset
+        .blobs
+        .push(NewBlob::whole(asset.hash(), asset.len()));
+    let mixed = || {
+        vec![
+            replay(),
+            PreparedBatch {
+                batch: with_asset.clone(),
+                files: vec![asset.clone()],
+            },
+        ]
+    };
+    let failed = writer.store_group(mixed()).unwrap();
+    assert!(failed.iter().all(Result::is_err));
+    assert_eq!(
+        crate::fault::recorded("capture.between_put_and_commit").len(),
+        1
+    );
+    let committed = writer
+        .store_group(mixed())
+        .unwrap()
+        .into_iter()
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(committed[0].stored.chain, stored.chain);
+    assert_eq!(committed[1].stored.chain, stored.chain);
+    let bytes = crate::blobs::read(&reads, &archive.blobs().unwrap(), &asset.hash()).unwrap();
+    assert_eq!(bytes, b"synthetic decoded replay asset");
 }
