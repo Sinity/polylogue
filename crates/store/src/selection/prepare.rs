@@ -197,16 +197,18 @@ pub(crate) fn named_definitions(
         }
     }
     bindings.saved = saved_queries_from(original, authored, provisional, definitions)?;
-    let shipped = super::shipped_bindings(origins)?;
-    for name in &names {
-        if !bindings.saved.contains_key(name)
-            && let Some(definitions) = shipped.get(name)
-        {
-            bindings.saved.insert(name.clone(), definitions.clone());
-            for definition in definitions {
-                let hash = definition.hash.to_string();
-                if let Some(nodes) = shipped.get(&hash) {
-                    bindings.saved.entry(hash).or_insert_with(|| nodes.clone());
+    if names.iter().any(|name| !bindings.saved.contains_key(name)) {
+        let shipped = super::shipped_bindings(origins)?;
+        for name in &names {
+            if !bindings.saved.contains_key(name)
+                && let Some(definitions) = shipped.get(name)
+            {
+                bindings.saved.insert(name.clone(), definitions.clone());
+                for definition in definitions {
+                    let hash = definition.hash.to_string();
+                    if let Some(nodes) = shipped.get(&hash) {
+                        bindings.saved.entry(hash).or_insert_with(|| nodes.clone());
+                    }
                 }
             }
         }
