@@ -420,7 +420,13 @@ impl Engine {
             self.inputs
                 .entry(path.clone())
                 .or_insert_with(|| InputState::new(input_id.clone(), origin))
-                .adopt_confirmed(&input_id, origin, None, Some(&progress));
+                .adopt_confirmed(
+                    &input_id,
+                    origin,
+                    None,
+                    Some(progress.chain),
+                    progress.stored,
+                );
         }
         Ok(())
     }

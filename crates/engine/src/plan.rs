@@ -57,10 +57,9 @@ impl InputState {
         input_id: &str,
         origin: &'static OriginSpec,
         facts: Option<FileFacts>,
-        progress: Option<&LatestChain>,
+        chain: Option<i64>,
+        stored: u64,
     ) {
-        let chain = progress.map(|p| p.chain);
-        let stored = progress.map_or(0, |p| p.stored);
         let same = self.input_id == input_id
             && self.origin.name == origin.name
             && self.chain == chain

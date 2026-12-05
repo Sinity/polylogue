@@ -12,9 +12,11 @@ fn exactly_stored(w: &ClaudeHome, file: &str) {
         .unwrap();
     let expected = fs::read(w.file(file)).unwrap();
     assert_eq!(known.stored, expected.len() as u64);
-    assert_eq!(known.state.parsed_to(), known.stored);
+    let chain_number = known.chain.unwrap();
+    let state = r.chain_state(&known.input_id, chain_number).unwrap();
+    assert_eq!(state.parsed_to(), known.stored);
     let chain = r
-        .stored_chain(&known.input_id, known.chain.unwrap(), known.stored)
+        .stored_chain(&known.input_id, chain_number, known.stored)
         .unwrap();
     let store = Arc::new(polylogue_store::Archive::at(&w.root).blobs().unwrap());
     let mut actual = Vec::new();

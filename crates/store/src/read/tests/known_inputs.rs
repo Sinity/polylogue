@@ -129,8 +129,11 @@ fn known_inputs_choose_the_latest_usable_observation() {
     assert!(gone.facts.is_none());
     assert_eq!(gone.chain, Some(1));
     assert_eq!(gone.stored, 20);
-    assert_eq!(gone.state.parsed_to(), 17);
-    assert_eq!(gone.state.seen_to(), 20);
+    let state = reader
+        .chain_state(&gone.input_id, gone.chain.unwrap())
+        .unwrap();
+    assert_eq!(state.parsed_to(), 17);
+    assert_eq!(state.seen_to(), 20);
     let renamed = reader
         .known_watched_input_at("m", b"/home/op/renamed.jsonl")
         .unwrap()
@@ -138,7 +141,10 @@ fn known_inputs_choose_the_latest_usable_observation() {
     let facts = renamed.facts.unwrap();
     assert_eq!((facts.device, facts.inode, facts.size), (9, 10, 20));
     assert_eq!((facts.mtime_ns, facts.ctime_ns), (11, 12));
-    assert_eq!(renamed.state.parsed_to(), 17);
+    assert_eq!(
+        (renamed.input_id, renamed.chain, renamed.stored),
+        ("watched".into(), Some(1), 20)
+    );
     let all = reader.known_inputs("m").unwrap();
     let imported = all
         .iter()
@@ -146,7 +152,12 @@ fn known_inputs_choose_the_latest_usable_observation() {
         .unwrap();
     assert_eq!(imported.input_id, manual);
     assert_eq!(imported.stored, 5);
-    assert_eq!(imported.state, polylogue_model::chain::ChainState::Unparsed);
+    assert_eq!(
+        reader
+            .chain_state(&imported.input_id, imported.chain.unwrap())
+            .unwrap(),
+        polylogue_model::chain::ChainState::Unparsed
+    );
     assert_eq!(
         reader.known_inputs("other-machine").unwrap()[0].input_id,
         "other"

@@ -832,9 +832,12 @@ fn revisions_extents_and_parse_state_follow_appends() {
     let known = r.known_inputs("m").unwrap();
     assert_eq!(known.len(), 1);
     assert_eq!(known[0].stored, 25);
-    assert_eq!(known[0].state.parsed_to(), 18);
+    let state = r
+        .chain_state(&known[0].input_id, known[0].chain.unwrap())
+        .unwrap();
+    assert_eq!(state.parsed_to(), 18);
     // An incomplete chunk still has work: the parser saw 18 of 25 bytes.
-    assert_eq!(known[0].state.seen_to(), 18);
+    assert_eq!(state.seen_to(), 18);
 }
 
 #[test]
@@ -857,11 +860,14 @@ fn waiting_at_eof_does_not_hide_a_stored_append_without_parse_progress() {
     assert!(results.iter().all(Result::is_ok), "{results:?}");
     w.writer.flush().unwrap();
     let pool = ReadPool::open(&w.archive).unwrap();
-    let waiting = &pool.reader().unwrap().known_inputs("m").unwrap()[0];
-    assert_eq!(
-        (waiting.state.parsed_to(), waiting.state.seen_to()),
-        (5, 12)
-    );
+    {
+        let reader = pool.reader().unwrap();
+        let waiting = &reader.known_inputs("m").unwrap()[0];
+        let state = reader
+            .chain_state(&waiting.input_id, waiting.chain.unwrap())
+            .unwrap();
+        assert_eq!((state.parsed_to(), state.seen_to()), (5, 12));
+    }
 
     let mut append = batch("i", Route::Live, 12, vec![], &[]);
     let (append_blob, append_file) = w.archive.prepare_blob(b"rest").unwrap();
@@ -877,11 +883,15 @@ fn waiting_at_eof_does_not_hide_a_stored_append_without_parse_progress() {
         .unwrap();
     assert!(results.iter().all(Result::is_ok), "{results:?}");
     w.writer.flush().unwrap();
-    let known = pool.reader().unwrap().known_inputs("m").unwrap();
+    let reader = pool.reader().unwrap();
+    let known = reader.known_inputs("m").unwrap();
     assert_eq!(known[0].stored, 16);
-    assert_eq!(known[0].state.parsed_to(), 5);
+    let state = reader
+        .chain_state(&known[0].input_id, known[0].chain.unwrap())
+        .unwrap();
+    assert_eq!(state.parsed_to(), 5);
     assert_eq!(
-        known[0].state.seen_to(),
+        state.seen_to(),
         12,
         "the end-of-file check covered only twelve bytes"
     );

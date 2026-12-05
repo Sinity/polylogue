@@ -68,7 +68,9 @@ fn stop_during_a_pass_keeps_committed_rows() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        held.state,
+        reader
+            .chain_state(&held.input_id, held.chain.unwrap())
+            .unwrap(),
         polylogue_model::chain::ChainState::Unparsed,
         "private parsing did not advance"
     );

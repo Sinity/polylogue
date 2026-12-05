@@ -1107,7 +1107,7 @@ impl Engine {
         if let Some(known) = known {
             self.adopt_watched_input(path, known);
         } else if let Some(state) = self.inputs.get_mut(path) {
-            state.adopt_confirmed(&state.input_id.clone(), state.origin, None, None);
+            state.adopt_confirmed(&state.input_id.clone(), state.origin, None, None, 0);
         }
         Ok(())
     }

@@ -226,7 +226,7 @@ fn serving(mut command: Command, args: &[&str]) -> Daemon {
 /// nothing is polled.
 pub(super) fn wait_status(
     env: &crate::Fixture,
-    ready: impl Fn(&serde_json::Value) -> bool,
+    mut ready: impl FnMut(&serde_json::Value) -> bool,
 ) -> serde_json::Value {
     let wait = format!("{}s", READY_DEADLINE.as_secs());
     let mut after: Option<String> = None;

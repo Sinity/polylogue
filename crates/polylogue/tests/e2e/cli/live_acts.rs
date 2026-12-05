@@ -480,23 +480,32 @@ fn a_claimed_message_stays_unknown_and_unoffered_after_a_kill_before_its_receipt
         json(&out)["deliveries"].clone()
     };
     let outcome = || {
+        let mut rows = None;
         wait_status(&env, |status| {
-            // The receipt also appends a hook event. The query below
-            // expects a complete listing, so wait for that parse as well.
-            status["caught_up"] == true
-                && status["pending_writes"]["delivery_outcomes"] == 0
-                && status["store"]["summaries_pending"] == 0
+            if status["pending_writes"]["delivery_outcomes"] != 0 {
+                return false;
+            }
+            let out = cli(
+                &env,
+                &[
+                    "--json",
+                    &format!("deliveries where id:{delivery}"),
+                    "--fields",
+                    "id,outcome",
+                ],
+            );
+            // The receipt also appends a hook event. The listing can see it
+            // pending after the status snapshot reported the archive caught up.
+            let answer: command_surface::Answer<Value> = serde_json::from_slice(&out.stdout)
+                .unwrap_or_else(|error| panic!("invalid delivery listing: {error}: {out:?}"));
+            if matches!(&answer.outcome, command_surface::Outcome::Degraded { .. }) {
+                assert_eq!(out.status.code(), Some(i32::from(answer.exit_code())));
+                return false;
+            }
+            rows = Some(query_rows(&out)["rows"].clone());
+            true
         });
-        let out = cli(
-            &env,
-            &[
-                "--json",
-                &format!("deliveries where id:{delivery}"),
-                "--fields",
-                "id,outcome",
-            ],
-        );
-        query_rows(&out)["rows"].clone()
+        rows.unwrap()
     };
     // The hook takes the message: from here it may reach the model.
     let claimed = claim();

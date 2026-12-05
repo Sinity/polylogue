@@ -181,12 +181,9 @@ impl Morrow {
     pub fn stored_bytes(&self, path: &Path) -> Result<Vec<u8>, String> {
         let pool = self.reads();
         let r = pool.reader().map_err(|e| e.to_string())?;
-        let known = r
-            .known_watched_inputs(&self.config().machine)
-            .map_err(|e| e.to_string())?;
-        let input = known
-            .iter()
-            .find(|k| Path::new(&k.path) == path)
+        let input = r
+            .known_watched_input_at(&self.config().machine, path.as_os_str().as_encoded_bytes())
+            .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("{} was never observed", path.display()))?;
         let chain = input.chain.ok_or("no stored revision")?;
         let stored = r
