@@ -25,4 +25,11 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-exec nix develop --command cargo run --locked --quiet -p xtask -- test "$@"
+command=(cargo run --locked --quiet -p xtask -- test "$@")
+if command -v agentctl-devenv >/dev/null 2>&1; then
+    # These are the local inputs Nix reads to construct the development shell.
+    # The shell hook still selects this checkout's target for every command.
+    exec agentctl-devenv --input flake.nix --input flake.lock \
+        --input rust-toolchain.toml --input Cargo.toml --input nix -- "${command[@]}"
+fi
+exec nix develop --command "${command[@]}"
