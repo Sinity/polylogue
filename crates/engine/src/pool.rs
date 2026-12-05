@@ -1,15 +1,10 @@
-//! The parse pool: N worker threads, limited by bytes in flight, feeding
-//! the one writer. A worker reads a job's byte range, hashes and stores or
-//! compresses the new bytes, parses, and adds one batch to its group; it
-//! hands the writer the group once the group is large enough or a live job
-//! is in it. A whole-chain replacement task is different: the worker parses
-//! the stored chain end to end into a reading the writer commits as one
-//! unit, after the worker's earlier groups. A rollout capture prepares one
-//! rollout's bytes and hands them to the writer as a group; its answer is
-//! awaited with the groups', off the thread that hands out work, which then
-//! plans the rollout's reading. Live appends and
-//! captures go before bulk work. One input has at most one job in flight, so
-//! its parser state passes from job to job.
+//! Parse workers, limited by bytes in flight. Each worker hands over its
+//! finished range before taking another job. The store groups incoming work
+//! for a commit and services live changes promptly. One thread reads the
+//! writer's replies in hand-over order and reports finished jobs to the loop.
+//! Whole-chain replacements and rollout captures prepare their own writes.
+//! One input has at most one job in flight, so its parser state passes from
+//! job to job.
 
 use crate::{EngineError, FileCaptureWork, plan::Plan, read};
 use polylogue_model::{HasCause as _, Json, LockExt, spawn_named};
@@ -472,7 +467,7 @@ impl WorkerInputs {
         let (acknowledge, pending) = channel();
         let acknowledged = done;
         let acknowledgments = spawn_named("polylogue-acknowledgments", move || {
-            acknowledge_groups(pending, acknowledged)
+            acknowledge_jobs(pending, acknowledged)
         })
         .expect("spawn acknowledgment reader");
         let chains = Arc::new(chains);
@@ -498,14 +493,6 @@ impl WorkerInputs {
             acknowledgments,
         }
     }
-}
-
-/// What a worker has finished and not yet handed to the writer: at most the
-/// file it just parsed, handed over before its next task.
-struct Group {
-    waiting: Vec<(Option<PreparedBatch>, JobResult, u64)>,
-    /// What is waiting is a live input's.
-    live: bool,
 }
 
 impl PoolShared {
@@ -573,10 +560,6 @@ fn work(
     acknowledge: &Sender<PendingJob>,
     chains: &ChainSettings,
 ) {
-    let mut group = Group {
-        waiting: Vec::new(),
-        live: false,
-    };
     loop {
         let task = {
             let mut q = shared.queue.locked();
@@ -587,17 +570,7 @@ fn work(
                     && let Some(task) = q.take(shared.chains_running_limit)
                 {
                     q.idle.retain(|&worker| worker != me);
-                    break Some(task);
-                }
-                if !group.waiting.is_empty() {
-                    // Nothing waiting: commit the group and hand it on
-                    // now rather than hold it. The next job, which may well
-                    // be this input's next range once the group commits, is
-                    // this worker's; it looks at the queue again after the
-                    // hand-over, so a wake sent meanwhile is not needed.
-                    q.idle.retain(|&worker| worker != me);
-                    q.idle.push(me);
-                    break None;
+                    break task;
                 }
                 if q.closed {
                     return;
@@ -625,12 +598,6 @@ fn work(
                 q = shared.wake[me].wait(q).expect("pool lock");
                 woken = true;
             }
-        };
-        let Some(task) = task else {
-            if !flush(&mut group, shared, writer, acknowledge) {
-                return;
-            }
-            continue;
         };
         let _doing = match &task {
             Task::Range(job, _) => polylogue_store::activity::doing_on(
@@ -660,21 +627,34 @@ fn work(
                         started.duration_since(queued).as_secs_f64();
                     result.capture.worker_seconds = started.elapsed().as_secs_f64();
                 }
-                group.waiting.push((batch, result, size));
-                // Each finished file goes to the writer before the next task,
-                // so a long parse after it never keeps it unreadable; the
-                // store's capture thread merges what waits into one commit,
-                // and a live file closes that commit.
-                group.live = live;
-                if !flush(&mut group, shared, writer, acknowledge) {
+                // The pool keeps the range's byte charge until the store is
+                // done with its rows. With no write, release it here and let
+                // the reply thread report the result in the usual order.
+                let write = if let Some(mut batch) = batch {
+                    let pool = Arc::clone(shared);
+                    batch.batch.release = InFlight::new(move || release(&pool, size));
+                    let queued_at = Instant::now();
+                    let reply = if live {
+                        writer.enqueue_live_group(vec![batch])
+                    } else {
+                        hand_over(writer, vec![batch], polylogue_store::writer::Waits::Nobody)
+                    };
+                    Some((queued_at, reply))
+                } else {
+                    release(shared, size);
+                    None
+                };
+                if acknowledge
+                    .send(PendingJob::Range {
+                        result: Box::new(result),
+                        write,
+                    })
+                    .is_err()
+                {
                     return;
                 }
             }
             Task::Capture(capture, queued) => {
-                // Earlier ranges go to the writer before this worker waits on it.
-                if !flush(&mut group, shared, writer, acknowledge) {
-                    return;
-                }
                 let started = Instant::now();
                 let mut captured = capture.run(archive, store, writer, chains.read_memory);
                 captured.capture.worker_queue_seconds =
@@ -687,10 +667,6 @@ fn work(
                 }
             }
             Task::Export(plan) => {
-                // Earlier ranges go to the writer before the export's batches.
-                if !flush(&mut group, shared, writer, acknowledge) {
-                    return;
-                }
                 let mut plan = *plan;
                 let outcome = polylogue_model::caught(|| {
                     crate::import::exports::run_export(&mut plan, archive, store, writer, chains)
@@ -709,10 +685,6 @@ fn work(
                     let shared = Arc::clone(shared);
                     InFlight::new(move || release(&shared, bytes))
                 };
-                // Earlier ranges leave this worker before its whole-chain write.
-                if !flush(&mut group, shared, writer, acknowledge) {
-                    return;
-                }
                 let mut bytes_read = 0;
                 let parsed = polylogue_model::caught(|| {
                     run_chain(
@@ -805,7 +777,10 @@ impl Queue {
 }
 
 enum PendingJob {
-    Group(PendingGroup),
+    Range {
+        result: Box<JobResult>,
+        write: Option<(Instant, polylogue_store::Result<Answer>)>,
+    },
     Captured(Box<crate::compressed::CapturedRollout>),
     Export(Box<ExportDone>),
     Chain {
@@ -816,32 +791,23 @@ enum PendingJob {
     },
 }
 
-struct PendingGroup {
-    queued_at: Instant,
-    results: polylogue_store::Result<
-        Receiver<Vec<polylogue_store::Result<polylogue_store::writer::Committed>>>,
-    >,
-    waiting: Vec<JobResult>,
-    queued: Vec<bool>,
-}
-
-fn acknowledge_groups(pending: Receiver<PendingJob>, done: Sender<FinishedJob>) {
+fn acknowledge_jobs(pending: Receiver<PendingJob>, done: Sender<FinishedJob>) {
     for pending in pending {
-        let mut group = match pending {
-            PendingJob::Group(group) => group,
+        let finished = match pending {
+            PendingJob::Range { mut result, write } => {
+                if let Some((queued_at, reply)) = write {
+                    answer_range(&mut result, reply);
+                    if result.native_file {
+                        result.capture.write_ack_seconds = queued_at.elapsed().as_secs_f64();
+                    }
+                }
+                FinishedJob::Range(result)
+            }
             PendingJob::Captured(mut captured) => {
                 captured.answered();
-                if done.send(FinishedJob::Captured(captured)).is_err() {
-                    return;
-                }
-                continue;
+                FinishedJob::Captured(captured)
             }
-            PendingJob::Export(exported) => {
-                if done.send(FinishedJob::Export(exported)).is_err() {
-                    return;
-                }
-                continue;
-            }
+            PendingJob::Export(exported) => FinishedJob::Export(exported),
             PendingJob::Chain {
                 id,
                 plan,
@@ -861,95 +827,64 @@ fn acknowledge_groups(pending: Receiver<PendingJob>, done: Sender<FinishedJob>) 
                             })
                             .transpose()
                     });
-                if done
-                    .send(FinishedJob::Chain(Box::new(ChainDone {
-                        id,
-                        plan: *plan,
-                        written,
-                        bytes_read,
-                    })))
-                    .is_err()
-                {
-                    return;
-                }
-                continue;
+                FinishedJob::Chain(Box::new(ChainDone {
+                    id,
+                    plan: *plan,
+                    written,
+                    bytes_read,
+                }))
             }
         };
-        let results = group.results.and_then(|rx| {
-            rx.recv()
-                .map_err(|_| polylogue_store::StoreError::WriterGone)
-        });
-        match results {
-            Ok(results) => {
-                let mut results = results.into_iter();
-                for (result, queued) in group.waiting.iter_mut().zip(&group.queued) {
-                    if *queued {
-                        match results.next() {
-                            Some(Err(polylogue_store::StoreError::Stopped)) => {
-                                if !result.outcome.is_cancelled() {
-                                    result.outcome = JobOutcome::WriteFailed(None);
-                                }
-                                result.stored = 0;
-                            }
-                            Some(Err(error)) => {
-                                let content_refused =
-                                    error.cause() == polylogue_model::Cause::Content;
-                                result.stored = 0;
-                                if let polylogue_store::StoreError::RowsRefused { stored, .. } =
-                                    &error
-                                {
-                                    result.chain = Some(stored.chain);
-                                    result.stored = stored.bytes_written;
-                                }
-                                let err: EngineError = error.into();
-                                if result.outcome.is_cancelled() {
-                                    result.outcome = JobOutcome::Cancelled(Some(err));
-                                } else if content_refused {
-                                    result.outcome = JobOutcome::Refused(Some(err));
-                                } else {
-                                    result.outcome = JobOutcome::WriteFailed(Some(err));
-                                }
-                            }
-                            Some(Ok(committed)) => {
-                                result.chain = Some(committed.stored.chain);
-                                result.stored = committed.stored.bytes_written;
-                            }
-                            None => {
-                                let err = EngineError::internal("the writer returned no result");
-                                if result.outcome.is_cancelled() {
-                                    result.outcome = JobOutcome::Cancelled(Some(err));
-                                } else {
-                                    result.outcome = JobOutcome::WriteFailed(Some(err));
-                                }
-                                result.stored = 0;
-                            }
-                        }
-                    }
-                }
-            }
-            Err(error) => {
-                for result in &mut group.waiting {
-                    let err: EngineError =
-                        polylogue_store::StoreError::Failed(polylogue_model::Failure::of(&error))
-                            .into();
-                    if result.outcome.is_cancelled() {
-                        if matches!(result.outcome, JobOutcome::Cancelled(None)) {
-                            result.outcome = JobOutcome::Cancelled(Some(err));
-                        }
-                    } else {
-                        result.outcome = JobOutcome::WriteFailed(Some(err));
-                    }
-                    result.stored = 0;
-                }
+        if done.send(finished).is_err() {
+            return;
+        }
+    }
+}
+
+fn answer_range(result: &mut JobResult, reply: polylogue_store::Result<Answer>) {
+    use polylogue_store::StoreError;
+
+    let answered = reply.and_then(|rx| rx.recv().map_err(|_| StoreError::WriterGone));
+    result.stored = 0;
+    match answered.map(|results| results.into_iter().next()) {
+        Ok(Some(Ok(committed))) => {
+            result.chain = Some(committed.stored.chain);
+            result.stored = committed.stored.bytes_written;
+        }
+        Ok(Some(Err(StoreError::Stopped))) => {
+            if !result.outcome.is_cancelled() {
+                result.outcome = JobOutcome::WriteFailed(None);
             }
         }
-        let write_ack_seconds = group.queued_at.elapsed().as_secs_f64();
-        for (mut result, queued) in group.waiting.into_iter().zip(group.queued) {
-            if result.native_file && queued {
-                result.capture.write_ack_seconds = write_ack_seconds;
+        Ok(Some(Err(error))) => {
+            let content_refused = error.cause() == polylogue_model::Cause::Content;
+            if let StoreError::RowsRefused { stored, .. } = &error {
+                result.chain = Some(stored.chain);
+                result.stored = stored.bytes_written;
             }
-            if done.send(FinishedJob::Range(Box::new(result))).is_err() {
-                return;
+            let error = error.into();
+            result.outcome = if result.outcome.is_cancelled() {
+                JobOutcome::Cancelled(Some(error))
+            } else if content_refused {
+                JobOutcome::Refused(Some(error))
+            } else {
+                JobOutcome::WriteFailed(Some(error))
+            };
+        }
+        Ok(None) => {
+            let error = EngineError::internal("the writer returned no result");
+            result.outcome = if result.outcome.is_cancelled() {
+                JobOutcome::Cancelled(Some(error))
+            } else {
+                JobOutcome::WriteFailed(Some(error))
+            };
+        }
+        Err(error) => {
+            let error = StoreError::Failed(polylogue_model::Failure::of(&error)).into();
+            match result.outcome {
+                JobOutcome::Cancelled(None) => result.outcome = JobOutcome::Cancelled(Some(error)),
+                JobOutcome::Cancelled(Some(_)) => {}
+                _ => result.outcome = JobOutcome::WriteFailed(Some(error)),
             }
         }
     }
@@ -958,70 +893,14 @@ fn acknowledge_groups(pending: Receiver<PendingJob>, done: Sender<FinishedJob>) 
 /// The writer's answer to parts handed over: one outcome per part, in order.
 pub(crate) type Answer = Receiver<Vec<polylogue_store::Result<polylogue_store::writer::Committed>>>;
 
-/// Hands prepared parts to the index writer: the one place parsed parts
-/// leave the engine, for range jobs and export deliveries alike. Each call is
-/// one capture group today; the batched write path (layout/WRITE-PATH.md)
-/// makes the writer form its batches from what arrives here, so callers
-/// keep only their own ordering: a range group is answered asynchronously,
-/// an export waits for each delivery batch before the next.
+/// Hands prepared parts to the store. Ranges are answered off-thread;
+/// exports wait for each delivery before sending the next.
 pub(crate) fn hand_over(
     writer: &WriterSender,
     parts: Vec<PreparedBatch>,
     waits: polylogue_store::writer::Waits,
 ) -> polylogue_store::Result<Answer> {
     writer.enqueue_group(parts, waits)
-}
-
-/// Hands a live input's parts over: the writer stores them next rather than
-/// in the commit it is forming.
-fn hand_over_live(
-    writer: &WriterSender,
-    parts: Vec<PreparedBatch>,
-) -> polylogue_store::Result<Answer> {
-    writer.enqueue_live_group(parts)
-}
-
-/// A job's bytes count against the pool until the writer has stored them.
-fn flush(
-    group: &mut Group,
-    shared: &Arc<PoolShared>,
-    writer: &WriterSender,
-    acknowledge: &Sender<PendingJob>,
-) -> bool {
-    if group.waiting.is_empty() {
-        return true;
-    }
-    let mut waiting = std::mem::take(&mut group.waiting);
-    let queued: Vec<bool> = waiting
-        .iter()
-        .map(|(batch, _, _)| batch.is_some())
-        .collect();
-    let mut batches = Vec::new();
-    for (batch, _, size) in &mut waiting {
-        if let Some(mut batch) = batch.take() {
-            let shared = Arc::clone(shared);
-            let bytes = *size;
-            batch.batch.release = InFlight::new(move || release(&shared, bytes));
-            batches.push(batch);
-        } else {
-            release(shared, *size);
-        }
-    }
-    let queued_at = Instant::now();
-    let results = if std::mem::take(&mut group.live) {
-        hand_over_live(writer, batches)
-    } else {
-        hand_over(writer, batches, polylogue_store::writer::Waits::Nobody)
-    };
-    let waiting = waiting.into_iter().map(|(_, result, _)| result).collect();
-    acknowledge
-        .send(PendingJob::Group(PendingGroup {
-            queued_at,
-            results,
-            waiting,
-            queued,
-        }))
-        .is_ok()
 }
 
 /// Answers once a replacement's transaction committed, with the messages
