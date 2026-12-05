@@ -214,27 +214,25 @@ impl PartNames {
 }
 
 thread_local! {
-    /// The planning thread's read connection to an index: its path, the
-    /// file it was opened on, and the connection.
-    static READ: std::cell::RefCell<Option<(std::path::PathBuf, u64, Connection)>> =
+    /// The planning thread's read connection and the file it opened.
+    static READ: std::cell::RefCell<Option<((u64, u64), Connection)>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Runs `read` on this thread's read connection to the archive's index,
-/// opened once per thread and again when the index file is replaced.
+/// Runs `read` on this thread's connection to the index the writer updates.
 fn with_read<T>(
-    archive: &crate::Archive,
+    writer: &super::WriterQueue,
     read: impl FnOnce(&Connection) -> Result<T>,
 ) -> Result<T> {
-    use std::os::unix::fs::MetadataExt as _;
-    let path = archive.index_db();
-    let file = std::fs::metadata(&path)?.ino();
+    let files = &writer.files;
     READ.with(|held| {
         let mut held = held.borrow_mut();
-        if !matches!(&*held, Some((at, opened, _)) if *at == path && *opened == file) {
-            *held = Some((path, file, archive.open_index_read()?));
+        if !matches!(&*held, Some((opened, _)) if *opened == files.identity) {
+            let conn = writer.location.open_index_connection(&files.path)?;
+            conn.pragma_update(None, "query_only", true)?;
+            *held = Some((files.identity, conn));
         }
-        let (_, _, conn) = held.as_ref().expect("opened above");
+        let (_, conn) = held.as_ref().expect("opened above");
         read(conn)
     })
 }
@@ -245,7 +243,7 @@ fn with_read<T>(
 /// its attachment references settled: a plan holds where each block lies
 /// in the content as it will be stored.
 pub(in crate::writer) fn plan_batch(
-    archive: &crate::Archive,
+    writer: &super::WriterQueue,
     batch: &mut super::Batch,
 ) -> Result<()> {
     if !batch.parse.iter().any(|part| {
@@ -262,7 +260,7 @@ pub(in crate::writer) fn plan_batch(
         | crate::Change::Shorter { chain } => Some(chain),
         _ => None,
     };
-    with_read(archive, |conn| {
+    with_read(writer, |conn| {
         let tx = conn.unchecked_transaction()?;
         let read = PlanRead::of(&tx)?;
         for part in &mut batch.parse {

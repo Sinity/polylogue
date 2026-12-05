@@ -30,11 +30,13 @@ fn the_installed_writer_reuses_only_its_prepared_connection() {
     let candidate = Connection::open(&private).unwrap();
     crate::schema::ensure_index(&candidate).unwrap();
     drop(candidate);
+    let private = archive.index_files_at(&private).unwrap();
     assert!(!has_mark(
         &archive.open_index_writer_at(&private, 8).unwrap()
     ));
 
-    let installed = archive.index_db();
+    let installed = archive.index_db().canonicalize().unwrap();
+    let installed = archive.index_files_at(&installed).unwrap();
     let writer = archive.open_index_writer_at(&installed, 19).unwrap();
     assert!(has_mark(&writer));
     let cache_kib: i64 = writer
@@ -51,22 +53,50 @@ fn a_replaced_index_file_never_uses_the_stale_connection() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
     mark_prepared_connection(&archive);
-    let replacement = dir.path().join("replacement.db");
+    let old = archive.index_db().canonicalize().unwrap();
+    let pool = crate::ReadPool::with_budget(&archive, 4, 32 << 20).unwrap();
+    let started = pool.reader().unwrap();
+    let pending = pool.reader().unwrap();
+    let before = started.read_position().unwrap();
+    let idle = (pool.reader().unwrap(), pool.reader().unwrap());
+    drop(idle);
+    let fixed =
+        crate::ReadPool::for_index(&archive, archive.index_files_at(&old).unwrap(), 1, 8 << 20)
+            .unwrap();
+    let replacement_dir = archive
+        .paths
+        .index_dir()
+        .join("generation-AbCdEf0123456789");
+    fs::create_dir(&replacement_dir).unwrap();
+    let replacement = replacement_dir.join("index.db");
     {
         let index = Connection::open(&replacement).unwrap();
         crate::schema::ensure_index(&index).unwrap();
+        crate::archive::index_instance::rotate(&index).unwrap();
         crate::meta_set(&index, "sample", "replacement").unwrap();
     }
     let selector = archive.paths.index_dir().join("new-index-link");
     std::os::unix::fs::symlink(&replacement, &selector).unwrap();
     std::fs::rename(selector, archive.index_db()).unwrap();
 
-    let new = archive
-        .open_index_writer_at(&archive.index_db(), 8)
-        .unwrap();
+    let selected = archive.index_files_at(&archive.index_db()).unwrap();
+    let new = archive.open_index_writer_at(&selected, 8).unwrap();
     assert!(!has_mark(&new));
     assert_eq!(
         crate::meta_get(&new, "sample").unwrap().as_deref(),
         Some("replacement")
     );
+
+    let next = pool.reader().unwrap().read_position().unwrap();
+    assert_ne!(before.index_instance, next.index_instance);
+    assert_eq!(pending.read_position().unwrap(), next);
+    assert_eq!(started.read_position().unwrap(), before);
+    assert_eq!(fixed.reader().unwrap().read_position().unwrap(), before);
+
+    sweep(&archive).unwrap();
+    assert!(old.exists());
+    drop((started, fixed));
+    sweep(&archive).unwrap();
+    assert!(!old.exists());
+    assert!(replacement.exists());
 }

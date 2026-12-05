@@ -276,13 +276,18 @@ meta holds the archive's identity and the commit numbers of `inputs.db` and
 | a group whose identity differs from this build's | recomputes that group and the groups that depend on it, while the others serve ([index groups](#the-indexs-table-groups)) |
 | current | serves it, and catch-up takes in what the archive committed after it |
 
-An empty replacement is created in a generation directory under `index/`.
+An empty replacement is created in its own directory under `index/`.
 The daemon syncs the catalog and its full-text set, then atomically replaces
 `index/index.db` with a relative link to the catalog. The content file, WAL
 and full-text files are beside that catalog. Healthy flat indexes remain in
-use until they need replacement. Read pools keep the previous files
-available for their open snapshots. Archive open collects unselected files
-once the pools using them have been dropped.
+use until they need replacement.
+
+The index writer and its parser's reads use the same files for the life of
+the writer. A serving read opens the selected files, and an unused
+connection or a restarted read follows a newer selection. A read that has
+started keeps its original files when the selection changes. The writer
+and open connections pin the files they use. Archive open collects
+unselected directories once those pins are released.
 
 Its full-text file set is checked at open as well; a mismatch recomputes the
 search group. A temporary access failure leaves the index in place and

@@ -288,13 +288,13 @@ fn a_plan_read_before_its_message_was_stated_elsewhere_is_made_again() {
     let (mut first, first_bytes) = arrivals.pop().unwrap();
     // The live file's first part is planned against the empty index.
     first.parse[0].prepare();
-    crate::writer::plan::plan_batch(&w.archive, &mut first).unwrap();
+    crate::writer::plan::plan_batch(&w.writer.sender.index, &mut first).unwrap();
     assert_eq!(first.parse[0].planned.as_ref().unwrap().fresh.len(), 8);
     // A file of another session is planned at the same read and written
     // first: nothing the live plan read has changed.
     let mut other = other;
     other.parse[0].prepare();
-    crate::writer::plan::plan_batch(&w.archive, &mut other).unwrap();
+    crate::writer::plan::plan_batch(&w.writer.sender.index, &mut other).unwrap();
     let start = crate::writer::record();
     w.store_reading(other, Some(&other_bytes)).unwrap();
     let taken = crate::writer::record();
@@ -460,7 +460,7 @@ fn a_recompute_step_with_nothing_queued_leaves_plans_standing() {
     let w = test_archive();
     let (mut first, bytes) = arrivals().remove(0);
     first.parse[0].prepare();
-    crate::writer::plan::plan_batch(&w.archive, &mut first).unwrap();
+    crate::writer::plan::plan_batch(&w.writer.sender.index, &mut first).unwrap();
     assert!(w.writer.recompute_step(1_000).unwrap().is_none());
     let before = crate::writer::record();
     w.store_reading(first, Some(&bytes)).unwrap();
@@ -523,7 +523,7 @@ fn a_part_of_a_parsed_chain_or_of_events_alone_leaves_other_plans_standing() {
     let mut sides = [side("side-a", (0, 50)), side("side-b", (0, 60))];
     for part in [&mut first, &mut second].into_iter().chain(&mut sides) {
         part.parse[0].prepare();
-        crate::writer::plan::plan_batch(&w.archive, part).unwrap();
+        crate::writer::plan::plan_batch(&w.writer.sender.index, part).unwrap();
     }
     let before = crate::writer::record();
     let [side_a, side_b] = sides;

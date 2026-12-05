@@ -4,6 +4,7 @@
 
 use crate::ConnExt as _;
 use crate::archive::Archive;
+use crate::archive::index_build::IndexFiles;
 use crate::archive::writer::Position;
 use crate::blobs::FileFacts;
 use crate::row::{Json, MessagePk, Rows as _, SessionPk, Statement, row};
@@ -17,7 +18,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::ThreadId;
 
@@ -354,7 +355,8 @@ pub struct ReadPool {
     activity_counts: snapshot_cache::SnapshotCache<status_totals::CachedTotals>,
     /// Wakes waiting checkouts when the access scope changes.
     _scope_wake: Arc<scope::ResetWake>,
-    index_files: Mutex<Option<std::fs::File>>,
+    /// The writer's file set, or none for reads that follow publication.
+    index_files: Option<Arc<IndexFiles>>,
     #[cfg(test)]
     changed: Condvar,
 }
@@ -372,7 +374,7 @@ pub enum ConnectionClass {
 
 #[derive(Default)]
 struct PoolState {
-    idle: Vec<(Connection, IndexIdentity)>,
+    idle: Vec<IndexConnection>,
     closed: bool,
     /// Includes idle, checked-out and still-opening connections.
     live: usize,
@@ -389,15 +391,14 @@ struct PoolState {
 /// attached as `a`. Acquire, use and drop it on the same thread. Returned to
 /// the pool when dropped. Holding a reader slot takes no read lock; the first
 /// database access starts the read on both databases and checks them. A
-/// reader whose read has not started when a rebuild's install replaces the
-/// index starts it on the installed index; a read that has started keeps the
-/// file it opened until it ends, and the read after a [`Reader::restart`]
-/// starts on the installed index.
+/// reader following publication starts on the currently selected files.
+/// Once a transaction starts it keeps those files until it ends. A reader
+/// bound to a writer uses that writer's files across restarts.
 pub struct Reader<'a> {
     pool: &'a ReadPool,
     /// The connection opened for this reader and the index file it names,
     /// until its read starts.
-    opened: std::cell::RefCell<Option<(Connection, IndexIdentity)>>,
+    opened: std::cell::RefCell<Option<IndexConnection>>,
     /// The connection and its index file once the read has started.
     started: std::cell::OnceCell<Box<StartedRead>>,
     holder: ThreadId,
@@ -424,15 +425,15 @@ pub struct Reader<'a> {
 /// returned may still be borrowed.
 struct StartedRead {
     conn: Connection,
-    identity: IndexIdentity,
+    files: Arc<IndexFiles>,
     next: std::cell::OnceCell<Box<StartedRead>>,
 }
 
 impl StartedRead {
-    fn new((conn, identity): (Connection, IndexIdentity)) -> Box<Self> {
+    fn new((conn, files): IndexConnection) -> Box<Self> {
         Box::new(Self {
             conn,
-            identity,
+            files,
             next: std::cell::OnceCell::new(),
         })
     }
@@ -446,10 +447,7 @@ impl StartedRead {
     }
 }
 
-/// The path a connection was opened through and the file it named: a build
-/// file renamed into place keeps its inode, and a connection opened through
-/// its old path must not be reused.
-type IndexIdentity = (PathBuf, u64, u64);
+type IndexConnection = (Connection, Arc<IndexFiles>);
 
 /// What the loop knows about a path from its last look, for comparing
 /// with the file now.
@@ -606,6 +604,24 @@ impl ReadPool {
     /// so mapped pages cannot multiply outside that allocation.
     /// This is not a process RSS limit: result values and SQLite work space vary.
     pub fn with_budget(archive: &Archive, max_readers: usize, memory_bytes: u64) -> Result<Self> {
+        Self::with_files(archive, None, max_readers, memory_bytes)
+    }
+
+    pub(crate) fn for_index(
+        archive: &Archive,
+        files: Arc<IndexFiles>,
+        max_readers: usize,
+        memory_bytes: u64,
+    ) -> Result<Self> {
+        Self::with_files(archive, Some(files), max_readers, memory_bytes)
+    }
+
+    fn with_files(
+        archive: &Archive,
+        index_files: Option<Arc<IndexFiles>>,
+        max_readers: usize,
+        memory_bytes: u64,
+    ) -> Result<Self> {
         let divisor = u64::try_from(max_readers)
             .ok()
             .and_then(|n| n.checked_mul(CACHE_SHARES * 1024))
@@ -641,7 +657,7 @@ impl ReadPool {
             session_counts: Default::default(),
             activity_counts: Default::default(),
             _scope_wake: scope_wake,
-            index_files: Mutex::default(),
+            index_files,
             #[cfg(test)]
             changed: Condvar::new(),
         })
@@ -661,19 +677,22 @@ impl ReadPool {
     /// The index file this pool reads and the file it names now: a file
     /// moved into its place is a new file, and a connection to the old one
     /// is not reused.
-    fn index_identity(&self) -> Result<IndexIdentity> {
-        let path = self.archive.index_db();
-        let metadata = std::fs::metadata(&path)?;
-        Ok((path, metadata.dev(), metadata.ino()))
+    fn index_identity(&self) -> Result<(u64, u64)> {
+        if let Some(files) = &self.index_files {
+            return Ok(files.identity);
+        }
+        let metadata = std::fs::metadata(self.archive.index_db())?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+
+    fn files_for_open(&self) -> Result<Arc<IndexFiles>> {
+        match &self.index_files {
+            Some(files) => Ok(Arc::clone(files)),
+            None => self.archive.index_files_at(&self.archive.index_db()),
+        }
     }
 
     fn connect(&self, path: &Path) -> Result<Connection> {
-        {
-            let mut files = self.index_files.lock().map_err(|_| pool_poisoned())?;
-            if files.is_none() {
-                *files = Some(self.archive.pin_index_files()?);
-            }
-        }
         let conn = self.archive.open_index_connection(path)?;
         // Set temp storage before creating views: changing it drops TEMP objects.
         conn.pragma_update(None, "temp_store", "file")?;
@@ -873,33 +892,27 @@ impl ReadPool {
         };
         // A replaced index is a new file, never an old inode reused. Compare
         // around the open without starting a read or delaying an unused slot.
-        let current = self.index_identity();
-        let idle = idle.filter(|(_, identity)| {
-            reuse_idle && current.as_ref().is_ok_and(|now| now == identity)
+        let idle = idle.filter(|(_, files)| {
+            reuse_idle && self.index_identity().is_ok_and(|now| now == files.identity)
         });
-        let (conn, identity) = match idle {
+        let (conn, files) = match idle {
             Some(connection) => connection,
-            None => {
-                let before = current?;
-                let conn = match &reader.limit {
-                    Some(limit) => limit.scope(|| connect(&before.0)),
-                    None => connect(&before.0),
-                };
-                // An open that raced an install named the replaced file:
-                // the installed one is opened instead.
-                if self.index_identity()? == before {
-                    (conn?, before)
-                } else {
-                    reader.open()?
-                }
-            }
+            None => match reader.open_with(connect)? {
+                Some(connection) => connection,
+                None => reader.open()?,
+            },
         };
         reader.prepare(&conn)?;
-        let state = self.state.lock().map_err(|_| pool_poisoned())?;
+        let mut state = self.state.lock().map_err(|_| pool_poisoned())?;
         if state.closed {
             return Err(StoreError::ReadPoolClosed);
         }
-        *reader.opened.borrow_mut() = Some((conn, identity));
+        let idle_before = state.idle.len();
+        state
+            .idle
+            .retain(|(_, idle)| idle.identity == files.identity);
+        state.live -= idle_before - state.idle.len();
+        *reader.opened.borrow_mut() = Some((conn, files));
         drop(state);
         Ok(reader)
     }
@@ -932,13 +945,9 @@ impl Drop for Reader<'_> {
         let mut started = self.started.take();
         let mut latest = None;
         while let Some(link) = started {
-            let StartedRead {
-                conn,
-                identity,
-                next,
-            } = *link;
+            let StartedRead { conn, files, next } = *link;
             started = next.into_inner();
-            latest = Some((conn, identity));
+            latest = Some((conn, files));
         }
         let conn = latest
             .or_else(|| self.opened.get_mut().take())
@@ -966,7 +975,15 @@ impl Drop for Reader<'_> {
         }
         state.in_use -= 1;
         match conn {
-            Some(opened) if !state.closed => state.idle.push(opened),
+            Some((conn, files))
+                if !state.closed
+                    && self
+                        .pool
+                        .index_identity()
+                        .is_ok_and(|now| now == files.identity) =>
+            {
+                state.idle.push((conn, files));
+            }
             _ => state.live -= 1,
         }
         // A freed slot may suit only a reserved waiter, so every waiter looks.
@@ -1098,12 +1115,11 @@ impl Reader<'_> {
         if let Some(started) = self.started.get() {
             loop {
                 let latest = started.latest();
-                // A read ended by `restart` is a new read: it starts on the
-                // installed index.
+                // A restarted read can follow a newer selection.
                 if !self.ended.get() {
                     return Ok(&latest.conn);
                 }
-                if self.start_on(&latest.conn, Some(&latest.identity))? {
+                if self.start_on(&latest.conn, latest.files.identity)? {
                     self.ended.set(false);
                     return Ok(&latest.conn);
                 }
@@ -1124,24 +1140,34 @@ impl Reader<'_> {
             }
             // The index was replaced before this read started: it starts on
             // the installed one.
-            let (conn, identity) = self.open()?;
+            let (conn, files) = self.open()?;
             self.prepare(&conn)?;
-            *self.opened.borrow_mut() = Some((conn, identity));
+            *self.opened.borrow_mut() = Some((conn, files));
         }
     }
 
-    /// Opens a connection to the index file the pool reads now. An open that
-    /// raced an install named the replaced file and is done again.
-    fn open(&self) -> Result<(Connection, IndexIdentity)> {
+    /// Retries if publication changed while the connection opened.
+    fn open(&self) -> Result<IndexConnection> {
         loop {
-            let before = self.pool.index_identity()?;
-            let conn = match &self.limit {
-                Some(limit) => limit.scope(|| self.pool.connect(&before.0)),
-                None => self.pool.connect(&before.0),
-            };
-            if self.pool.index_identity()? == before {
-                return Ok((conn?, before));
+            if let Some(connection) = self.open_with(|path| self.pool.connect(path))? {
+                return Ok(connection);
             }
+        }
+    }
+
+    fn open_with(
+        &self,
+        connect: impl FnOnce(&Path) -> Result<Connection>,
+    ) -> Result<Option<IndexConnection>> {
+        let files = self.pool.files_for_open()?;
+        let conn = match &self.limit {
+            Some(limit) => limit.scope(|| connect(&files.path)),
+            None => connect(&files.path),
+        };
+        if self.pool.index_identity()? == files.identity {
+            Ok(Some((conn?, files)))
+        } else {
+            Ok(None)
         }
     }
 
@@ -1174,21 +1200,20 @@ impl Reader<'_> {
     /// the index it opened was replaced before the read started.
     fn start(&self) -> Result<bool> {
         let opened = self.opened.borrow();
-        let (conn, identity) = opened
+        let (conn, files) = opened
             .as_ref()
             .expect("an unstarted reader holds its connection");
-        self.start_on(conn, Some(identity))
+        self.start_on(conn, files.identity)
     }
 
-    /// Starts the read on `conn`; with `identity`, false when the pool's
-    /// index is no longer that file.
-    fn start_on(&self, conn: &Connection, identity: Option<&IndexIdentity>) -> Result<bool> {
+    /// Starts the read on `conn`. Returns false when the pool's index has changed.
+    fn start_on(&self, conn: &Connection, identity: (u64, u64)) -> Result<bool> {
         limit::ReadLimit::during_stage("opening read snapshot", || {
             self.open_snapshot(conn, identity)
         })
     }
 
-    fn open_snapshot(&self, conn: &Connection, identity: Option<&IndexIdentity>) -> Result<bool> {
+    fn open_snapshot(&self, conn: &Connection, identity: (u64, u64)) -> Result<bool> {
         // An unused slot holds no read and no lock. Start the read on
         // both databases and check them at the first database access.
         if self.pool.state.lock().map_err(|_| pool_poisoned())?.closed {
@@ -1232,13 +1257,10 @@ impl Reader<'_> {
         if self.pool.state.lock().map_err(|_| pool_poisoned())?.closed {
             return Err(StoreError::ReadPoolClosed);
         }
-        if let Some(identity) = identity
-            && self.pool.index_identity()? != *identity
-        {
+        if self.pool.index_identity()? != identity {
             return Ok(false);
         }
-        // Start all installed or ready databases under one lock, so search
-        // can still read its generation after publication removes its paths.
+        // Start every attached database under the same lock.
         const START: &str =
             "SELECT (SELECT count(*) FROM main.meta), (SELECT count(*) FROM inputs.meta),
              (SELECT count(*) FROM authored.meta), (SELECT count(*) FROM queries.meta)";
@@ -1260,9 +1282,7 @@ impl Reader<'_> {
             .and_then(|mut read| read.query_row([], |_| Ok(())));
         if let Err(error) = started {
             // The index file may have been replaced before the read began.
-            if identity
-                .is_some_and(|identity| self.pool.index_identity().ok().as_ref() != Some(identity))
-            {
+            if self.pool.index_identity().ok() != Some(identity) {
                 return Ok(false);
             }
             return Err(error.into());
@@ -1312,13 +1332,13 @@ impl Reader<'_> {
     /// The index file this reader's read transaction started on.
     pub fn index_identity(&self) -> Result<(u64, u64)> {
         self.conn()?;
-        let (_, device, inode) = &self
+        Ok(self
             .started
             .get()
             .expect("a started reader")
             .latest()
-            .identity;
-        Ok((*device, *inode))
+            .files
+            .identity)
     }
 
     /// The key read cursors are sealed with: a secret of this index

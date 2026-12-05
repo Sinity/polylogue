@@ -310,7 +310,7 @@ impl RolloutCapture {
         let mut observation = self.observation.clone();
         let origin = read_as(found_origin);
         let compressed = found_origin.compressed_form_of.is_some();
-        let reads = polylogue_store::ReadPool::with_budget(archive, 1, read_memory)?;
+        let reads = writer.read_pool(1, read_memory)?;
         let (mut source, observed) = match frozen {
             Some(frozen) => {
                 let source = frozen.open()?;

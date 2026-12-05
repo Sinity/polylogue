@@ -4,6 +4,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock, TryLockError, Weak};
 
 use super::pending_chains::ChainCount;

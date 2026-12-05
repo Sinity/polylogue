@@ -64,6 +64,16 @@ fn another_index_follows_the_existing_archive_writer() {
         })
         .unwrap();
     assert!(report.errors.is_empty());
+    let private = candidate.queue.read_pool(1, 8 << 20).unwrap();
+    let selected = selected.reader().unwrap();
+    let reader = private.reader().unwrap();
+    assert_ne!(
+        reader.index_identity().unwrap(),
+        selected.index_identity().unwrap()
+    );
+    assert!(reader.messages(&sid("during"), false).unwrap().is_empty());
+    drop(reader);
+    drop(private);
     let conn = crate::archive::open_read(&path).unwrap();
     assert!(index_position(&conn).unwrap().index_covers(&during));
     drop(conn);

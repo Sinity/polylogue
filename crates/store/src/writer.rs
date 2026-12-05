@@ -19,6 +19,7 @@
 
 use crate::ConnExt as _;
 use crate::OptionExt as _;
+use crate::archive::index_build::IndexFiles;
 pub use crate::archive::writer::HistorySlot;
 pub use crate::archive::writer::{CheckedRequest, ParentLifetime, SubmitOutcome};
 #[cfg(any(test, feature = "fixture"))]
@@ -174,6 +175,7 @@ struct WriterQueue {
     /// sender waits for room.
     wake: Arc<Mutex<Option<SyncSender<IndexWriterMessage>>>>,
     location: Archive,
+    files: Arc<IndexFiles>,
     commits: crate::completion::CommitEvents,
     /// The archive position the index has taken in, for [`WriterSender::followed`].
     published: Arc<WriterPublication>,
@@ -214,6 +216,15 @@ impl WriterPublication {
 }
 
 impl WriterQueue {
+    fn read_pool(&self, readers: usize, memory_bytes: u64) -> Result<crate::ReadPool> {
+        crate::ReadPool::for_index(
+            &self.location,
+            Arc::clone(&self.files),
+            readers,
+            memory_bytes,
+        )
+    }
+
     fn send(&self, message: IndexWriterMessage) -> std::result::Result<(), ()> {
         self.bulk
             .lock()
@@ -289,9 +300,9 @@ const BATCH_IDLE: std::time::Duration = std::time::Duration::from_millis(250);
 pub(crate) const WRITER_THREAD: &str = "polylogue-writer";
 
 /// Opens one index for writing, with its authority files attached read-only.
-fn open_index_writer(archive: &Archive, path: &std::path::Path) -> Result<Connection> {
+fn open_index_writer(archive: &Archive, files: &IndexFiles) -> Result<Connection> {
     let cache_mib = archive.memory_budget().writer_cache_mib();
-    let index = archive.open_index_writer_at(path, cache_mib)?;
+    let index = archive.open_index_writer_at(files, cache_mib)?;
     // The log is copied between two batches
     // ([`IndexWriterThread::copy_index_log`]).
     index.pragma_update(None, "wal_autocheckpoint", 0)?;
@@ -369,7 +380,9 @@ impl IndexWriter {
         census: Arc<crate::read::completeness::CensusCache>,
         summaries: Arc<crate::summary::ask::SummaryWorkerHandle>,
     ) -> Result<Self> {
-        let mut index = open_index_writer(archive, &path)?;
+        let files = archive.index_files_at(&path)?;
+        let path = &files.path;
+        let mut index = open_index_writer(archive, &files)?;
         let page_bytes: u64 = index.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
         // A changed summary version marks every session before the worker's first pass.
         crate::summary::mark_moved_versions(&mut index)?;
@@ -381,6 +394,7 @@ impl IndexWriter {
             wake: Arc::new(Mutex::new(Some(tx.clone()))),
             bulk: Arc::new(Mutex::new(Some(tx))),
             location: archive.clone(),
+            files: Arc::clone(&files),
             commits: commits.clone(),
             published: Arc::default(),
             settles_open: Arc::default(),
@@ -422,6 +436,7 @@ impl IndexWriter {
             authority,
             archive: archive_reads,
             index,
+            files: Arc::clone(&files),
             census,
             report: WriteReport::default(),
             search: Search::start(
@@ -431,7 +446,7 @@ impl IndexWriter {
                 archive.memory_budget().search_cache_mib(),
             )?,
             derive: derive_thread::DeriveThread::start(
-                path,
+                path.clone(),
                 summaries,
                 queue.clone(),
                 stop.child(),
@@ -503,6 +518,11 @@ pub struct WriterSender {
 }
 
 impl WriterSender {
+    /// Opens a read pool for the same index this sender updates.
+    pub fn read_pool(&self, readers: usize, memory_bytes: u64) -> Result<crate::ReadPool> {
+        self.index.read_pool(readers, memory_bytes)
+    }
+
     /// The archive writer: user writes, restorations and the groups the
     /// archive commits.
     pub fn archive(&self) -> &crate::archive::writer::ArchiveSender {
@@ -754,6 +774,7 @@ struct IndexWriterThread {
     /// inputs.db and authored.db, read only.
     archive: Connection,
     index: Connection,
+    files: Arc<IndexFiles>,
     census: Arc<crate::read::completeness::CensusCache>,
     report: WriteReport,
     /// The search thread ([`search_thread`]): woken after each commit, and
@@ -1634,7 +1655,7 @@ impl IndexWriterThread {
         let mut results = vec![crate::archive::restart_full_log(
             index,
             "main",
-            &self.location.paths.index_db(),
+            &self.files.path,
             limit,
             wait,
         )];
@@ -2327,7 +2348,7 @@ fn cancellable_catch_up(batch: &Batch) -> bool {
 /// rows ([`plan`]) on the sending thread, before the writer takes the
 /// batches: references name only bytes the archive holds
 /// (`writer/attachments.rs`).
-fn prepare_batches(location: &Archive, batches: &mut [&mut Batch]) -> Result<()> {
+fn prepare_batches(writer: &WriterQueue, batches: &mut [&mut Batch]) -> Result<()> {
     if batches.iter().all(|batch| batch.parse.is_empty()) {
         return Ok(());
     }
@@ -2337,7 +2358,7 @@ fn prepare_batches(location: &Archive, batches: &mut [&mut Batch]) -> Result<()>
             step.check_events(&batch.input.id)?;
         }
     }
-    let archive = open_archive_reads(location)?;
+    let archive = open_archive_reads(&writer.location)?;
     let pending: HashMap<_, _> = batches
         .iter()
         .flat_map(|batch| batch.new_blob.iter().chain(&batch.blobs))
@@ -2352,7 +2373,7 @@ fn prepare_batches(location: &Archive, batches: &mut [&mut Batch]) -> Result<()>
     // a plan that cannot be made here is the writer's to make.
     crate::timing::time(crate::timing::PassStage::Compose, || {
         for batch in batches.iter_mut() {
-            if let Err(error) = plan::plan_batch(location, batch) {
+            if let Err(error) = plan::plan_batch(writer, batch) {
                 crate::log!(
                     warning,
                     "input {}: rows left to the writer to plan: {error}",
