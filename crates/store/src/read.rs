@@ -344,8 +344,6 @@ pub struct ReadPool {
     max_readers: usize,
     cache_kib: i64,
     counts: Mutex<crate::query::execute::CountCache>,
-    /// Parsing coverage shared by pools serving the same archive.
-    census: Arc<completeness::CensusCache>,
     /// Capture counts change only when a chain is parsed: held with the
     /// parsing position they were read at.
     capture_counts: snapshot_cache::SnapshotCache<(i64, Arc<CaptureCounts>)>,
@@ -650,7 +648,6 @@ impl ReadPool {
             max_readers,
             cache_kib,
             counts: Mutex::default(),
-            census: completeness::CensusCache::for_archive(&archive.root),
             capture_counts: Default::default(),
             side_files: Default::default(),
             input_totals: Default::default(),
@@ -1331,14 +1328,12 @@ impl Reader<'_> {
 
     /// The index file this reader's read transaction started on.
     pub fn index_identity(&self) -> Result<(u64, u64)> {
+        Ok(self.index_files()?.identity)
+    }
+
+    pub(crate) fn index_files(&self) -> Result<&Arc<IndexFiles>> {
         self.conn()?;
-        Ok(self
-            .started
-            .get()
-            .expect("a started reader")
-            .latest()
-            .files
-            .identity)
+        Ok(&self.started.get().expect("a started reader").latest().files)
     }
 
     /// The key read cursors are sealed with: a secret of this index

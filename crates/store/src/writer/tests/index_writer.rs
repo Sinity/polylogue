@@ -1,5 +1,6 @@
 use super::*;
-use crate::fixture::writer::{WriterArchive, prose, sid};
+use crate::fixture::writer::{WriterArchive, prose, sid, step};
+use polylogue_model::missing::{Missing, MissingKind};
 
 /// The private index follows the same committed inputs and authored rows as
 /// the serving writer. Its lifetime and flush are independent of capture.
@@ -14,14 +15,13 @@ fn another_index_follows_the_existing_archive_writer() {
     let path = directory.path().join("index.db");
     let conn = Connection::open(&path).unwrap();
     crate::schema::ensure_index(&conn).unwrap();
+    crate::archive::index_instance::rotate(&conn).unwrap();
     drop(conn);
     let candidate = IndexWriter::start(
         &fixture.archive,
         path.clone(),
         authority.commit_reader(),
         crate::completion::CommitEvents::default(),
-        Arc::default(),
-        Arc::default(),
     )
     .unwrap();
 
@@ -45,39 +45,102 @@ fn another_index_follows_the_existing_archive_writer() {
     assert!(during.authored > before.authored);
     wait_for(during);
 
-    let selected = fixture.reads().unwrap();
-    assert_eq!(
-        selected
-            .reader()
-            .unwrap()
-            .messages(&sid("during"), false)
-            .unwrap()
-            .len(),
-        1
-    );
-    let report = candidate
-        .queue
-        .ask(|reply| IndexWriterMessage::Flush {
-            reply,
-            search: None,
-            archive_report: None,
-        })
-        .unwrap();
-    assert!(report.errors.is_empty());
+    let serving = fixture.reads().unwrap();
+    let selected = serving.reader().unwrap();
+    let session = sid("during");
+    assert_eq!(selected.messages(&session, false).unwrap().len(), 1);
+    assert!(selected.item_state(&session).unwrap().unwrap().entries > 0);
     let private = candidate.queue.read_pool(1, 8 << 20).unwrap();
-    let selected = selected.reader().unwrap();
     let reader = private.reader().unwrap();
     assert_ne!(
         reader.index_identity().unwrap(),
         selected.index_identity().unwrap()
     );
-    assert!(reader.messages(&sid("during"), false).unwrap().is_empty());
+    assert!(reader.messages(&session, false).unwrap().is_empty());
+    assert!(
+        index_position(reader.conn().unwrap())
+            .unwrap()
+            .index_covers(&during)
+    );
+
+    let contracts = [crate::ParserContract::Expected {
+        origin: "claude-code".into(),
+        version: "synthetic=2".into(),
+    }];
+    let files = |missing: Vec<Missing>| {
+        missing
+            .into_iter()
+            .filter(|item| item.origin.is_some())
+            .collect::<Vec<_>>()
+    };
+    let current_counts = files(selected.missing(&contracts).unwrap());
+    assert_eq!(
+        current_counts,
+        [Missing::files(
+            MissingKind::FilesReadAgain,
+            "claude-code",
+            2
+        )]
+    );
+    assert_eq!(
+        files(reader.missing(&contracts).unwrap()),
+        [Missing::files(MissingKind::FilesNotRead, "claude-code", 2)]
+    );
+    assert_eq!(
+        files(selected.missing_during_catch_up(&contracts).unwrap()),
+        current_counts
+    );
     drop(reader);
-    drop(private);
-    let conn = crate::archive::open_read(&path).unwrap();
-    assert!(index_position(&conn).unwrap().index_covers(&during));
-    drop(conn);
+
+    // Replay the existing bytes into the private index. Its resulting
+    // summaries and content commits belong to that index alone.
+    let source = selected.latest_chain("input-during").unwrap().unwrap();
+    let mut parsed = step(
+        "input-during",
+        "claude-code",
+        "/p/during",
+        Output {
+            sessions: vec![Session::new(session.clone(), SessionKind::Main)],
+            messages: vec![row(
+                0,
+                text_message("replayed", "during", Role::User, "replayed text", None),
+            )],
+            ..Output::default()
+        },
+        0,
+        source.stored - 1,
+    );
+    parsed.observation = None;
+    parsed.change = Change::Reparse {
+        chain: source.chain,
+    };
+    assert!(fixture.writer.flush().unwrap().errors.is_empty());
+    let serving_events = fixture.writer.completion_commits();
+    let candidate_events = candidate.queue.commits.subscribe();
+    let mut writer = fixture.writer.sender();
+    writer.index = candidate.queue.clone();
+    writer.send(parsed).unwrap();
+    assert!(writer.flush_rows().unwrap().errors.is_empty());
+    let reader = private.reader().unwrap();
+    assert!(reader.item_state(&session).unwrap().unwrap().entries > 0);
+    assert!(candidate_events.try_recv().unwrap().content);
+    assert!(matches!(
+        serving_events.try_recv(),
+        Err(TryRecvError::Empty)
+    ));
+    drop(reader);
+    drop((private, writer));
     drop(candidate);
+
+    // The serving summary worker still answers after the other writer stops.
+    selected
+        .index_files()
+        .unwrap()
+        .summaries
+        .ask(session)
+        .unwrap()
+        .wait(selected.limit(), fixture.archive.stop())
+        .unwrap();
 
     fixture.write(
         "after",

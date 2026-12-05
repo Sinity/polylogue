@@ -141,8 +141,6 @@ pub struct Archive {
     /// The index's state, shared by every value for this root
     /// ([`index_build`]).
     pub(crate) index_build: std::sync::Arc<index_build::State>,
-    /// The summary worker readers of this root ask, shared like `index_build`.
-    pub(crate) summaries: std::sync::Arc<crate::summary::ask::SummaryWorkerHandle>,
 }
 
 /// Held by the daemon for as long as it runs. Only the holder writes.
@@ -233,7 +231,6 @@ impl Archive {
             read_scope: crate::read::scope::state(root),
             stop: crate::cancellation::Cancellation::stop_request(),
             index_build: index_build::state(root),
-            summaries: crate::summary::ask::state(root),
         }
     }
 

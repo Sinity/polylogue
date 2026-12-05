@@ -286,8 +286,9 @@ The index writer and its parser's reads use the same files for the life of
 the writer. A serving read opens the selected files, and an unused
 connection or a restarted read follows a newer selection. A read that has
 started keeps its original files when the selection changes. The writer
-and open connections pin the files they use. Archive open collects
-unselected directories once those pins are released.
+and open connections pin the files they use. Summary requests and cached
+parsing counts stay with those files. Archive open collects unselected
+directories once those pins are released.
 
 Its full-text file set is checked at open as well; a mismatch recomputes the
 search group. A temporary access failure leaves the index in place and
