@@ -75,9 +75,23 @@ fn a_replaced_index_file_never_uses_the_stale_connection() {
         crate::archive::index_instance::rotate(&index).unwrap();
         crate::meta_set(&index, "sample", "replacement").unwrap();
     }
-    let selector = archive.paths.index_dir().join("new-index-link");
-    std::os::unix::fs::symlink(&replacement, &selector).unwrap();
-    std::fs::rename(selector, archive.index_db()).unwrap();
+    let selector = prepare_selector(&archive.paths, &replacement).unwrap();
+    let replayed = file::archive_position(&archive.paths).unwrap();
+    for incomplete in [
+        Position {
+            inputs: replayed.inputs + 1,
+            ..replayed
+        },
+        Position {
+            authored: replayed.authored + 1,
+            ..replayed
+        },
+    ] {
+        assert!(!select(&archive, &selector, false, Some(incomplete)).unwrap());
+        assert_eq!(archive.index_db().canonicalize().unwrap(), old);
+    }
+    assert!(select(&archive, &selector, false, Some(replayed)).unwrap());
+    finish_selection(&archive.paths).unwrap();
 
     let selected = archive.index_files_at(&archive.index_db()).unwrap();
     let new = archive.open_index_writer_at(&selected, 8).unwrap();

@@ -9,6 +9,7 @@
 //! from disk on each use.
 
 use crate::ConnExt as _;
+use crate::archive::writer::Position;
 use crate::index::file::{self, IndexStart, IndexState, InstalledIndex};
 use crate::{Result, StoreError, archive::Archive};
 use polylogue_model::LockExt;
@@ -364,43 +365,72 @@ fn install_empty(
     mut step: impl FnMut(&'static str),
 ) -> Result<Connection> {
     let paths = &archive.paths;
-    let parent = paths.index_dir();
     let generation = create_empty(archive, start, id, &mut step)?;
     let candidate = generation.path().join("index.db");
-    let selection = generation.path().join("select");
-    let target =
-        Path::new(generation.path().file_name().expect("generation name")).join("index.db");
-    symlink(target, &selection)?;
-    file::sync_directory(generation.path())?;
-    // Make the target directory durable before the selector can name it.
-    file::sync_directory(&parent)?;
+    let selection = prepare_selector(paths, &candidate)?;
     step("installing the empty index");
+    // The archive is unchanged when only its index schema changes.
+    let reset_scope = !matches!(start, IndexStart::BaseChanged);
+    select(archive, &selection, reset_scope, None)?;
+    // On a sync failure the selector still names this directory.
+    let _ = generation.keep();
+    finish_selection(paths)?;
+    crate::archive::open_runtime_writer(&candidate, super::cache::SETUP)
+}
+
+/// Makes the candidate's directory entry durable and prepares the relative selector.
+fn prepare_selector(paths: &crate::paths::HomePaths, candidate: &Path) -> Result<PathBuf> {
+    let directory = candidate
+        .parent()
+        .ok_or_else(|| StoreError::internal("an index file has no directory"))?;
+    let name = directory
+        .file_name()
+        .ok_or_else(|| StoreError::internal("an index directory has no name"))?;
+    let selection = directory.join("select");
+    symlink(Path::new(name).join("index.db"), &selection)?;
+    file::sync_directory(directory)?;
+    file::sync_directory(&paths.index_dir())?;
+    Ok(selection)
+}
+
+/// Changes the selection between read starts. If the archive advanced past
+/// the candidate, it keeps the old selection and the caller keeps replaying.
+fn select(
+    archive: &Archive,
+    selection: &Path,
+    reset_scope: bool,
+    replayed: Option<Position>,
+) -> Result<bool> {
+    let paths = &archive.paths;
     crate::fault::check(
         "index.install.before_rename",
         &paths.home().to_string_lossy(),
     )?;
-    {
-        let _publication = crate::write_lock::hold(paths)?;
-        // An index rejected for its schema still belongs to this authority.
-        // An authority change also invalidates existing local read scopes.
-        let reset_scope = !matches!(start, IndexStart::BaseChanged);
-        if reset_scope {
-            archive.read_scope.begin_reset()?;
+    let _publication = crate::write_lock::hold(paths)?;
+    if let Some(position) = replayed {
+        let current = file::archive_position(paths)?;
+        if !current.index_covers(&position) || !position.index_covers(&current) {
+            return Ok(false);
         }
-        let published = fs::rename(&selection, paths.index_db());
-        if reset_scope {
-            archive.read_scope.finish_reset();
-        }
-        published?;
-        // On a sync failure the selector still names this directory.
-        let _ = generation.keep();
     }
-    file::sync_directory(&parent)?;
+    if reset_scope {
+        archive.read_scope.begin_reset()?;
+    }
+    let published = fs::rename(selection, paths.index_db());
+    if reset_scope {
+        archive.read_scope.finish_reset();
+    }
+    published?;
+    Ok(true)
+}
+
+/// Syncs the new directory entry outside the lock used to open reads.
+fn finish_selection(paths: &crate::paths::HomePaths) -> Result<()> {
+    file::sync_directory(&paths.index_dir())?;
     crate::fault::check(
         "index.install.after_rename",
         &paths.home().to_string_lossy(),
-    )?;
-    crate::archive::open_runtime_writer(&candidate, super::cache::SETUP)
+    )
 }
 
 const GENERATION_PREFIX: &str = "generation-";
