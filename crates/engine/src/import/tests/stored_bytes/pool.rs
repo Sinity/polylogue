@@ -98,6 +98,86 @@ fn decoded_bytes_survive_a_failed_index_write_and_a_rebuild_without_the_provider
     assert_blob(&engine, hash, &decoded);
 }
 
+#[test]
+fn a_private_index_replays_archived_bytes_while_the_serving_writer_stays_open() {
+    let home = ClaudeHome::new();
+    let first = home.file("serving.jsonl");
+    std::fs::write(&first, claude_user("first", "serving", "serving text")).unwrap();
+    let (mut serving, _lock) = engine(&home, 1 << 20);
+    let pass = serving.run_pass().unwrap();
+    assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+    std::fs::remove_file(first).unwrap();
+
+    let selected = polylogue_store::ReadPool::open(&serving.archive).unwrap();
+    let reader = selected.reader().unwrap();
+    let before = reader.read_position().unwrap();
+    let first = polylogue_model::SessionId::parse("claude-code:serving").unwrap();
+    assert_eq!(reader.messages(&first, false).unwrap().len(), 1);
+
+    let path = home.file("archived-only.jsonl");
+    let (encoded, decoded) = image_payload('A');
+    let bytes = image_record("image", "archived-only", "from the archive", &encoded);
+    let prepared = serving.archive.prepare_bytes(bytes.as_bytes()).unwrap();
+    let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
+    let batch = serving.import_batch(&path, origin, None, None, prepared.hash(), prepared.len());
+    serving.writer.store_bytes(prepared, batch).unwrap();
+    let hash = polylogue_model::BlobHash::of(&decoded);
+    assert_catalogued(&serving, &hashed_blobs::Hash(hash.0), false);
+    assert!(!path.exists());
+
+    let mut replacement = serving.start_replacement().unwrap();
+    assert_eq!(reader.read_position().unwrap(), before);
+    let request = polylogue_store::fixture::authored::operator_request(
+        "replacement-setting".into(),
+        polylogue_model::user::UserWrite::SetSetting {
+            key: "browser.actions".into(),
+            value: "on".into(),
+            machine: None,
+        },
+    );
+    serving.writer.archive().user(request).unwrap();
+    let through = serving.writer.archive().committed_position();
+    assert!(through.authored > u64::try_from(before.authored).unwrap());
+    replacement.writer.followed(through, None).unwrap();
+    let pass = replacement.run_pass().unwrap();
+    assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+    assert_blob(&replacement, hash, &decoded);
+    let session = polylogue_model::SessionId::parse("claude-code:archived-only").unwrap();
+    let rebuilt = replacement.reads.reader().unwrap();
+    assert!(
+        rebuilt
+            .projected_archive_position()
+            .unwrap()
+            .index_covers(&through)
+    );
+    assert!(
+        rebuilt
+            .user_request("replacement-setting")
+            .unwrap()
+            .is_some()
+    );
+    assert_ne!(
+        rebuilt.read_position().unwrap().index_instance,
+        before.index_instance
+    );
+    assert_eq!(rebuilt.messages(&session, false).unwrap().len(), 1);
+    assert_eq!(rebuilt.messages(&first, false).unwrap().len(), 1);
+    assert!(reader.messages(&session, false).unwrap().is_empty());
+    assert_eq!(reader.read_position().unwrap(), before);
+    drop(rebuilt);
+    drop(replacement);
+
+    let after = home.file("after.jsonl");
+    std::fs::write(
+        &after,
+        claude_user("after", "after", "captured after replacement stopped"),
+    )
+    .unwrap();
+    let pass = serving.run_pass().unwrap();
+    assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+    assert_eq!(home.texts("after"), ["captured after replacement stopped"]);
+}
+
 #[cfg(feature = "faults")]
 #[test]
 fn failed_uncommitted_bytes_retry_the_current_file_without_preserving_a_stale_tail() {

@@ -834,6 +834,18 @@ impl Engine {
         Ok(engine)
     }
 
+    /// Opens a private index for the usual stored-chain parsing.
+    /// The serving engine keeps its writer, sources, and readers.
+    pub fn start_replacement(&self) -> Result<Self, EngineError> {
+        let mut config = self.config.clone();
+        config.reads_sources = false;
+        Self::with_writer(
+            config,
+            self.archive.clone(),
+            self.writer.start_replacement()?,
+        )
+    }
+
     fn with_writer(config: Config, archive: Archive, writer: Writer) -> Result<Self, EngineError> {
         let reader_memory = config.reader_memory_per_connection()?;
         let reads = Arc::new(writer.read_pool(1, reader_memory)?);

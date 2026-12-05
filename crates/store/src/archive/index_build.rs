@@ -158,6 +158,22 @@ impl Archive {
         Ok(files)
     }
 
+    /// Makes a second index to read and write without selecting it.
+    pub(crate) fn prepare_replacement(&self) -> Result<Arc<IndexFiles>> {
+        let archive = super::metadata::read(&self.paths)?
+            .ok_or_else(|| StoreError::internal("the archive has no metadata"))?;
+        let directory = create_empty(self, &IndexStart::NoIndex, &archive.archive_id, |_| {})?;
+        let files = self.index_files_at(&directory.path().join("index.db"))?;
+        {
+            let index = super::open_runtime_writer(&files.path, super::cache::SETUP)?;
+            crate::archive::index_instance::open(&index, None)?;
+        }
+        file::sync_directory(directory.path())?;
+        file::sync_directory(&self.paths.index_dir())?;
+        let _ = directory.keep();
+        Ok(files)
+    }
+
     /// The index file: `index/index.db`.
     pub fn index_db(&self) -> PathBuf {
         self.paths.index_db()
@@ -282,7 +298,7 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
                 Ok(_) => {
                     crate::fault::check("index.after_creation", "")?;
                     step("checking the index read generation");
-                    crate::archive::index_instance::open(archive, &index)?;
+                    crate::archive::index_instance::open(&index, Some(&archive.read_scope))?;
                     archive.index_build.opened(files, index);
                     return Ok(());
                 }
@@ -303,7 +319,7 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
     };
     let index = install_empty(archive, &start, &id, &mut step)?;
     crate::fault::check("index.after_creation", "")?;
-    crate::archive::index_instance::open(archive, &index)?;
+    crate::archive::index_instance::open(&index, Some(&archive.read_scope))?;
     let files = IndexState {
         installed: InstalledIndex::Current {
             archive: id,
@@ -314,13 +330,13 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
     Ok(())
 }
 
-/// Builds an empty generation on the index filesystem before selecting it.
-fn install_empty(
+/// Creates a complete, empty index on the index filesystem.
+fn create_empty(
     archive: &Archive,
     start: &IndexStart,
     id: &file::ArchiveId,
     mut step: impl FnMut(&'static str),
-) -> Result<Connection> {
+) -> Result<tempfile::TempDir> {
     let paths = &archive.paths;
     crate::log!(info, "index: starting an empty index: {start}");
     step("creating an empty index");
@@ -338,6 +354,19 @@ fn install_empty(
     }
     step("enabling the empty index's write-ahead log");
     to_wal(&candidate)?;
+    Ok(generation)
+}
+
+fn install_empty(
+    archive: &Archive,
+    start: &IndexStart,
+    id: &file::ArchiveId,
+    mut step: impl FnMut(&'static str),
+) -> Result<Connection> {
+    let paths = &archive.paths;
+    let parent = paths.index_dir();
+    let generation = create_empty(archive, start, id, &mut step)?;
+    let candidate = generation.path().join("index.db");
     let selection = generation.path().join("select");
     let target =
         Path::new(generation.path().file_name().expect("generation name")).join("index.db");
