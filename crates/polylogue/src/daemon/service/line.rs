@@ -72,7 +72,9 @@ impl Operation for Line {
     fn run(rows: Rows, call: &Call<'_>) -> Result<Answer<LineAnswer>, Failure> {
         if let Some(text) = query_selection(&rows) {
             call.runs_query(text);
-            if !rows.explain {
+            // A non-waiting listing prefetches after it resolves its subject
+            // to the query it will run.
+            if !rows.explain && (rows.wait.is_some() || !rows.steps.is_empty()) {
                 crate::daemon::query::prefetch_ranking(call, text);
             }
         }
