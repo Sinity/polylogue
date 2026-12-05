@@ -838,6 +838,7 @@ impl Engine {
         let reader_memory = config.reader_memory_per_connection()?;
         let reads = Arc::new(ReadPool::with_budget(&archive, 1, reader_memory)?);
         let import_reads = ReadPool::with_budget(&archive, 1, reader_memory)?;
+        let (_, parsing_position) = reads.reader()?.parsing_position_mark()?;
         let blobs = Arc::new(archive.blobs()?);
         Ok(Self {
             config,
@@ -852,7 +853,7 @@ impl Engine {
             reparsing: HashMap::new(),
             watched_loaded: false,
             unconfirmed_observations: Default::default(),
-            catch_up: Default::default(),
+            catch_up: catch_up::CatchUp::new(parsing_position == 0),
             import_deadline: None,
             captures: Databases::default(),
             rollout_captures: Default::default(),

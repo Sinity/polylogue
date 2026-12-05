@@ -455,9 +455,15 @@ and no private index file.
   message time once its scan has found it. Each page resumes at the last
   input and seeks to earlier times. Inputs with the same time are read in
   descending ID order, and inputs with no recorded time come last. An input's
-  older chains follow right after its current one. At any moment, the sessions
-  active after some time are complete and older ones appear as they are parsed.
-  `status` says how far back the index reaches.
+  older chains follow right after its current one. `status` says how far back
+  this walk reaches.
+- **An empty index starts across source formats.** Catch-up first takes up to
+  two inputs per supported format from the seven days ending at the archive's
+  latest recorded activity. Each format gets its first input before the second
+  turn. This uses the same writer and commit rules as the ordered walk that
+  follows. Earlier and undated inputs stay due until that walk reaches them.
+  Replies describe partial results while catch-up runs. A restart keeps the
+  completed parses and resumes the ordered walk when there are committed parses.
 - **Live files go first.** A file being written now is stored and parsed
   ahead of every chain catch-up has queued; catch-up never holds the last
   worker, so a live change waits at most for one task.
@@ -472,9 +478,9 @@ and no private index file.
   sessions it touched; the summary worker computes them while the index
   serves.
 - **Rebuilding the index is catch-up from empty.** With no index, or with a
-  table group emptied by a release, the same path fills it newest first while
-  reads are served from what is already committed. Replies say what they are
-  missing until it is done ([query](query.md#replies)).
+  table group emptied by a release, the same path fills it while reads are
+  served from what is already committed. Replies say what they are missing
+  until it is done ([query](query.md#replies)).
 - **They give the same index.** For any set of inputs, bringing them in in any
   order, in any division into steps, newest first or not, gives the same
   replies. This is the property the write path is tested by: one property
@@ -592,7 +598,7 @@ What a change costs:
 | a session summary rule | that summary is computed again for every session, newest first | sessions show without that value until computed; replies say so |
 | a column added, a table or index renamed, a column dropped | an in-place step at open, in one transaction; no row recomputed | down for the restart |
 | what a group's rows mean (its rule version) | the group and the groups that depend on it are emptied and recomputed, newest first | the other groups serve; replies name what is missing |
-| the `base` group | rebuilding the index: catch-up from empty | sessions appear newest first as they are parsed |
+| the `base` group | rebuilding the index: catch-up from empty | recent sessions across source formats appear as their rows commit |
 | a table added to an archive file | added in place at open; stored rows are untouched | down for the restart |
 | anything else in an archive file | not done: archive files only gain tables, indexes and nullable columns | — |
 

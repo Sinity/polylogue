@@ -835,6 +835,43 @@ fn parser_paths_keep_raw_bytes_of_one_observation() {
 }
 
 #[test]
+fn the_first_turn_reads_recent_formats_before_a_second_input_of_each() {
+    let fixture = WriterArchive::new();
+    let day = 86_400_000;
+    for (input, format, seen_at) in [
+        ("a-new", "a", 10 * day),
+        ("a-next", "a", 9 * day),
+        ("a-third", "a", 8 * day),
+        ("b-new", "b", 7 * day),
+        ("b-next", "b", 6 * day),
+        ("old", "c", day),
+        ("unsupported", "z", 10 * day),
+    ] {
+        store(
+            &fixture,
+            input,
+            format,
+            Change::First,
+            at(input.as_bytes(), seen_at, None),
+            b"stored",
+            6,
+        );
+    }
+    store(&fixture, "undated", "c", Change::First, None, b"stored", 6);
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let versions = versions(&["a", "b", "c"]);
+    assert_eq!(
+        reader.first_inputs_by_format(&versions).unwrap(),
+        ["a-new", "b-new", "a-next", "b-next"]
+    );
+    let page = reader.pending_chains(&versions, None, ALL, 10).unwrap();
+    assert!(page.chains.iter().any(|chain| chain.input == "old"));
+    assert!(page.chains.iter().any(|chain| chain.input == "a-third"));
+    assert!(page.chains.iter().any(|chain| chain.input == "undated"));
+}
+
+#[test]
 fn a_sweep_bound_excludes_later_bytes_and_observations() {
     // `b` is an export file seen at one path, rewritten there, and its new
     // bytes imported from another path as a Codex rollout; `c` comes after

@@ -291,6 +291,36 @@ impl Reader<'_> {
         Ok(Page { chains, next })
     }
 
+    /// Up to two recent inputs per supported stored format, one turn per
+    /// format before its second. This precedes the ordinary ordered sweep
+    /// on an empty index. The sweep still checks every pending chain.
+    pub fn first_inputs_by_format(&self, versions: &[(String, String)]) -> Result<Vec<String>> {
+        let conn = self.conn()?;
+        let Some(newest) =
+            conn.scalar::<Option<i64>>("SELECT max(observed_at) FROM catch_up_order", [])?
+        else {
+            return Ok(Vec::new());
+        };
+        let mut inputs = Vec::new();
+        let mut statement = conn.prepare_cached(
+            "SELECT input, observed_at FROM catch_up_order
+             WHERE format=?1 AND observed_at >= ?2
+             ORDER BY observed_at DESC, input LIMIT 2",
+        )?;
+        let cutoff = newest.saturating_sub(7 * 86_400_000);
+        for (format, _) in versions {
+            let rows = statement.query_map(params![format, cutoff], |row| {
+                <(String, i64)>::try_from(row)
+            })?;
+            for (turn, row) in rows.enumerate() {
+                let (input, at) = row?;
+                inputs.push((turn, std::cmp::Reverse(at), input));
+            }
+        }
+        inputs.sort_unstable();
+        Ok(inputs.into_iter().map(|(_, _, input)| input).collect())
+    }
+
     /// One chain, if it is pending under the parser `versions`: the live
     /// queue and import members ask for the chain they just stored.
     pub fn pending_chain(
