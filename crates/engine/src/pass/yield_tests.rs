@@ -42,6 +42,62 @@ impl Drop for Release {
 }
 
 #[test]
+fn a_watch_notice_consumed_during_a_pass_still_starts_the_next_pass() {
+    let home = ClaudeHome::new();
+    let (mut engine, lock) = crate::import::tests::engine(&home, 1 << 20);
+    // Settle the first sweep, then start a pass whose only work creates no
+    // pending summary that could wake the loop after it finishes.
+    assert!(engine.run_pass().unwrap().errors.is_empty());
+    std::fs::write(home.file("empty.jsonl"), "{}\n").unwrap();
+
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let (watch_tx, watch_rx) = crossbeam_channel::unbounded();
+    engine.watcher = Some(watch::Roots::new(&engine.config, watch_tx).unwrap());
+    engine.wake = Some(tx.clone());
+    engine.requests = Some(Requests::new(rx));
+
+    // The pass already took its watched paths. Forward just the watcher's
+    // first wake while capture is held, so the active pass can consume it.
+    fault::arm("capture.after_commit", "", Action::Hold, 0, 1);
+    let release = Release;
+    let run = std::thread::spawn(move || {
+        let _lock = lock;
+        let status = Arc::new(SharedLoopStatus::default());
+        engine.run_passes(&status, Lifetime::UntilStopped).unwrap()
+    });
+    wait_for(fault::held);
+    let arrived = home.file("arrived.jsonl");
+    let bytes = claude_user("arrived", "arrived", "new live file");
+    std::fs::write(&arrived, &bytes).unwrap();
+    let wake = watch_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(matches!(wake, LoopMsg::Changed));
+    tx.send(wake).unwrap();
+    drop(release);
+
+    let pool = home.reads();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut captured = false;
+    while !captured && Instant::now() < deadline {
+        captured = pool
+            .reader()
+            .unwrap()
+            .known_watched_input_at("test-machine", arrived.as_os_str().as_encoded_bytes())
+            .unwrap()
+            .is_some_and(|input| input.stored == bytes.len() as u64);
+        if !captured {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    tx.send(LoopMsg::Stop).unwrap();
+    let summary = run.join().unwrap();
+    assert!(summary.work.errors.is_empty(), "{summary:?}");
+    assert!(
+        captured,
+        "the recorded file change waited for a second wake"
+    );
+}
+
+#[test]
 fn an_expired_file_turn_leaves_room_for_later_notices() {
     let directory = tempfile::tempdir().unwrap();
     let create = |name: &str| {

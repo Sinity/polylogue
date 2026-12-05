@@ -3171,6 +3171,9 @@ impl Engine {
                 }
                 continue;
             }
+            // Work in the pass may have consumed the wake without taking the
+            // paths it announced. Check the watcher before going to sleep.
+            let watched = self.watcher.as_ref().is_some_and(watch::Roots::has_changes);
             // While only the summary worker is busy, the loop serves requests
             // and turns idle as soon as the summaries are done, without
             // running turns or waiting a whole `live_every`. Each summary
@@ -3178,7 +3181,7 @@ impl Engine {
             // turns it into a wake-up in this inbox, after which the loop
             // asks the writer what is still pending.
             let mut early = None;
-            if !pending && summarizing {
+            if !watched && !pending && summarizing {
                 let wake = self.wake.clone().expect("the running loop's inbox");
                 let commits = self.writer.completion_commits_with_wake(
                     polylogue_store::completion::CommittedParts::CONTENT,
@@ -3215,6 +3218,11 @@ impl Engine {
             let requests = self.requests.as_mut().expect("running inbox");
             let mut msg = if let Some(msg) = early {
                 msg
+            } else if watched {
+                match requests.recv_timeout(Duration::ZERO) {
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    msg => msg,
+                }
             } else if !self.config.reads_sources && (!pending || waits_for_change) {
                 requests.recv()
             } else if waits_for_change {
