@@ -2,8 +2,10 @@
 //! "How the stored layout changes"). A snapshot is the declared SQL of the
 //! four archive files and of every index group as one release had it, with
 //! the files' format numbers and the groups' rule versions, under
-//! `src/schema/snapshots/<n>/`. From each snapshot this test builds an
-//! archive file and an index and opens them with the current code:
+//! `src/schema/snapshots/<n>/`. SQL is carried forward for files and groups
+//! that are present in both snapshots and have no new declaration.
+//! The suite opens every distinct archive file layout and every recorded
+//! combination of index groups with the current code:
 //!
 //! - every archive file opens, gains this build's additions in place, keeps
 //!   its rows, and then equals a file this build creates;
@@ -13,36 +15,15 @@
 //!
 //! The newest snapshot must also equal the current declarations, so a schema
 //! edit is recorded as a snapshot: run `record_the_schema_snapshot` (the
-//! command is in docs/archive.md); see [`FIRST_RELEASE_LANDED`].
+//! command is in docs/archive.md).
 use super::*;
 use crate::index::file::ArchiveId;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// Whether the first release has landed. Until it has, nothing was ever
-/// stored at format 1, so snapshot 1 is recorded again whenever a schema file
-/// changes, with every version left at 1. The commit that lands the first
-/// release sets this to `true`; from then on snapshot 1 is frozen and every
-/// change is an addition, a raised rule version or an in-place step,
-/// followed by the next snapshot.
-const FIRST_RELEASE_LANDED: bool = true;
-
 /// The command that records the current schema as a snapshot.
 const RECORD: &str = "cargo test -p polylogue-store --lib --features fixture -- --ignored --exact \
      schema::tests::evolution::record_the_schema_snapshot";
-
-/// What a developer does about a schema change the snapshots refuse.
-fn what_to_do(after_release: &str) -> String {
-    if FIRST_RELEASE_LANDED {
-        format!("{after_release}, then record the next snapshot with `{RECORD}`")
-    } else {
-        format!(
-            "Before the first release (FIRST_RELEASE_LANDED is false in \
-             crates/store/src/schema/tests/evolution.rs): record snapshot 1 again with \
-             `{RECORD}`, leaving every version at 1"
-        )
-    }
-}
 
 /// The directory holding the snapshots, one numbered directory each.
 fn snapshots_dir() -> PathBuf {
@@ -58,7 +39,39 @@ struct Snapshot {
     groups: Vec<(String, u32, String)>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+impl Snapshot {
+    fn same_layout(&self, other: &Self) -> bool {
+        self.files == other.files && self.groups == other.groups
+    }
+
+    fn file_sql(&self, name: &str) -> Option<&str> {
+        self.files.get(name).map(|(_, sql)| sql.as_str())
+    }
+
+    fn group_sql(&self, name: &str) -> Option<&str> {
+        self.groups
+            .iter()
+            .find(|(group, _, _)| group == name)
+            .map(|(_, _, sql)| sql.as_str())
+    }
+
+    fn numbers(&self) -> Numbers {
+        Numbers {
+            formats: self
+                .files
+                .iter()
+                .map(|(name, (format, _))| (name.clone(), *format))
+                .collect(),
+            rules: self
+                .groups
+                .iter()
+                .map(|(name, rule, _)| (name.clone(), *rule))
+                .collect(),
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Numbers {
     formats: BTreeMap<String, u32>,
     rules: Vec<(String, u32)>,
@@ -92,20 +105,27 @@ fn current() -> Snapshot {
     }
 }
 
-fn read_snapshot(dir: &Path) -> Snapshot {
-    let number = dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.parse().ok())
-        .unwrap_or_else(|| panic!("{} is not a numbered snapshot", dir.display()));
+fn read_sql(path: &Path, previous: Option<&str>) -> String {
+    match std::fs::read_to_string(path) {
+        Ok(sql) => sql,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => previous
+            .unwrap_or_else(|| panic!("{} has no SQL declaration", path.display()))
+            .to_owned(),
+        Err(error) => panic!("cannot read {}: {error}", path.display()),
+    }
+}
+
+fn read_snapshot(dir: &Path, number: u32, previous: Option<&Snapshot>) -> Snapshot {
     let numbers: Numbers =
         serde_json::from_str(&std::fs::read_to_string(dir.join("numbers.json")).unwrap()).unwrap();
     let files = numbers
         .formats
         .iter()
         .map(|(name, format)| {
-            let sql =
-                std::fs::read_to_string(dir.join("archive").join(format!("{name}.sql"))).unwrap();
+            let sql = read_sql(
+                &dir.join("archive").join(format!("{name}.sql")),
+                previous.and_then(|snapshot| snapshot.file_sql(name)),
+            );
             (name.clone(), (*format, sql))
         })
         .collect();
@@ -113,8 +133,10 @@ fn read_snapshot(dir: &Path) -> Snapshot {
         .rules
         .iter()
         .map(|(name, rule)| {
-            let sql =
-                std::fs::read_to_string(dir.join("index").join(format!("{name}.sql"))).unwrap();
+            let sql = read_sql(
+                &dir.join("index").join(format!("{name}.sql")),
+                previous.and_then(|snapshot| snapshot.group_sql(name)),
+            );
             (name.clone(), *rule, sql)
         })
         .collect();
@@ -125,13 +147,24 @@ fn read_snapshot(dir: &Path) -> Snapshot {
     }
 }
 
-fn snapshots() -> Vec<Snapshot> {
-    let mut all: Vec<Snapshot> = std::fs::read_dir(snapshots_dir())
+fn snapshots(dir: &Path) -> Vec<Snapshot> {
+    let mut dirs: Vec<(u32, PathBuf)> = std::fs::read_dir(dir)
         .unwrap()
-        .map(|entry| read_snapshot(&entry.unwrap().path()))
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            let number = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.parse().ok())
+                .unwrap_or_else(|| panic!("{} is not a numbered snapshot", path.display()));
+            (number, path)
+        })
         .collect();
-    all.sort_by_key(|snapshot| snapshot.number);
-    assert!(!all.is_empty(), "no schema snapshot is recorded");
+    dirs.sort_by_key(|(number, _)| *number);
+    let mut all = Vec::with_capacity(dirs.len());
+    for (number, path) in dirs {
+        all.push(read_snapshot(&path, number, all.last()));
+    }
     all
 }
 
@@ -286,14 +319,11 @@ fn archive_file_opens(
             format!("{what} ({columns})")
         };
         format!(
-            "{name}.db of schema snapshot {} does not open with this build: {detail}. {}.",
+            "{name}.db of schema snapshot {} does not open with this build: {detail}. \
+             Append to `{}.additions` in crates/store/src/schema.rs and record the next \
+             snapshot with `{RECORD}`.",
             snapshot.number,
-            what_to_do(&format!(
-                "After the first release an archive file changes only by an addition appended \
-                 to `{}.additions` in crates/store/src/schema.rs, never by editing its base or \
-                 an earlier addition",
-                name.to_uppercase()
-            ))
+            name.to_uppercase(),
         )
     };
     match opened {
@@ -382,18 +412,14 @@ fn index_opens(snapshot: &Snapshot) -> std::result::Result<(), String> {
     let named = |group: &str| {
         format!(
             "index group `{group}` of schema snapshot {} changed without a new rule version or an \
-             in-place step{}. {}.",
+             in-place step{}. Raise its rule version in crates/store/src/schema/groups.rs or add \
+             a step to crates/store/src/schema/steps.rs, then record the next snapshot with `{RECORD}`.",
             snapshot.number,
             if columns.is_empty() {
                 String::new()
             } else {
                 format!(" ({columns})")
             },
-            what_to_do(
-                "After the first release, raise its rule version in \
-                 crates/store/src/schema/groups.rs (its rows are then recomputed) or add a step \
-                 to crates/store/src/schema/steps.rs"
-            )
         )
     };
     let check = check_groups(&conn).map_err(|error| error.to_string())?;
@@ -448,130 +474,127 @@ fn index_opens(snapshot: &Snapshot) -> std::result::Result<(), String> {
 fn every_recorded_schema_snapshot_opens_with_this_build() {
     let dir = tempfile::tempdir().unwrap();
     let mut failures = Vec::new();
-    for snapshot in snapshots() {
+    let mut opened = BTreeSet::new();
+    let all = snapshots(&snapshots_dir());
+    for snapshot in &all {
         for file in ARCHIVE_FILES {
-            if let Err(failure) = archive_file_opens(&snapshot, file, dir.path()) {
+            let name = file.schema.name();
+            if let Some((format, sql)) = snapshot.files.get(name)
+                && !opened.insert((name, *format, sql.as_str()))
+            {
+                continue;
+            }
+            if let Err(failure) = archive_file_opens(snapshot, file, dir.path()) {
                 failures.push(failure);
             }
         }
-        if let Err(failure) = index_opens(&snapshot) {
+        if let Err(failure) = index_opens(snapshot) {
             failures.push(failure);
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The numbers and SQL of `snapshot`, comparable with another's.
-fn recorded(snapshot: &Snapshot) -> (Numbers, Vec<String>) {
-    (
-        Numbers {
-            formats: snapshot
-                .files
-                .iter()
-                .map(|(name, (format, _))| (name.clone(), *format))
-                .collect(),
-            rules: snapshot
-                .groups
-                .iter()
-                .map(|(name, rule, _)| (name.clone(), *rule))
-                .collect(),
-        },
-        snapshot
-            .files
-            .values()
-            .map(|(_, sql)| sql.clone())
-            .chain(snapshot.groups.iter().map(|(_, _, sql)| sql.clone()))
-            .collect(),
-    )
-}
-
 #[test]
 fn the_newest_snapshot_is_the_current_schema() {
-    let mut all = snapshots();
+    let mut all = snapshots(&snapshots_dir());
+    let newest = all.pop().expect("no schema snapshot is recorded");
     assert!(
-        FIRST_RELEASE_LANDED || all.len() == 1,
-        "before the first release only snapshot 1 is recorded"
-    );
-    let newest = all.pop().unwrap();
-    assert!(
-        recorded(&newest) == recorded(&current()),
-        "the schema files differ from schema snapshot {}. {} (docs/archive.md, \
+        newest.same_layout(&current()),
+        "the schema files differ from schema snapshot {}. Make the change an addition, a raised \
+         rule version or a step, then record the next snapshot with `{RECORD}` (docs/archive.md, \
          \"How the stored layout changes\").",
         newest.number,
-        what_to_do(
-            "After the first release, make the change an addition, a raised rule version or a step"
-        )
     );
 }
 
-/// Writes the current declarations as a snapshot: before the first release
-/// over snapshot 1, in place (removing the files of archive files or groups
-/// that no longer exist); after it as the next numbered snapshot, when they
-/// differ from the newest one. Run on demand (`--ignored`), never by the
-/// ordinary suite.
-#[test]
-#[ignore = "writes a schema snapshot; run on demand"]
-fn record_the_schema_snapshot() {
-    let now = current();
-    let existing: Vec<Snapshot> = if snapshots_dir().exists() {
-        snapshots()
-    } else {
-        Vec::new()
-    };
-    if existing
-        .last()
-        .is_some_and(|newest| recorded(newest) == recorded(&now))
-    {
-        println!("the newest schema snapshot already is the current schema");
-        return;
+/// Appends a snapshot when the recorded declarations and versions change.
+fn record_snapshot(dir: &Path, now: &Snapshot) -> Option<u32> {
+    std::fs::create_dir_all(dir).unwrap();
+    let existing = snapshots(dir);
+    let previous = existing.last();
+    if previous.is_some_and(|snapshot| snapshot.same_layout(now)) {
+        return None;
     }
-    let number = if FIRST_RELEASE_LANDED {
-        existing.last().map_or(1, |newest| newest.number + 1)
-    } else {
-        assert!(
-            existing.len() <= 1,
-            "before the first release there is only snapshot 1"
-        );
-        1
-    };
-    let dir = snapshots_dir().join(number.to_string());
-    let write = |part: &str, names: Vec<(&String, &String)>| {
-        let part = dir.join(part);
-        std::fs::create_dir_all(&part).unwrap();
-        let keep: BTreeSet<String> = names
-            .iter()
-            .map(|(name, _)| format!("{name}.sql"))
-            .collect();
-        for entry in std::fs::read_dir(&part).unwrap() {
-            let path = entry.unwrap().path();
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if !keep.contains(&name) {
-                std::fs::remove_file(&path).unwrap();
-            }
-        }
-        for (name, sql) in names {
+
+    let number = previous.map_or(1, |snapshot| snapshot.number + 1);
+    // Publish the directory only after all its files have been written.
+    let pending = tempfile::tempdir_in(dir.parent().unwrap()).unwrap();
+    let write_sql = |kind: &str, name: &str, sql: &str, before: Option<&str>| {
+        if before != Some(sql) {
+            let part = pending.path().join(kind);
+            std::fs::create_dir_all(&part).unwrap();
             std::fs::write(part.join(format!("{name}.sql")), sql).unwrap();
         }
     };
-    write(
-        "archive",
-        now.files
-            .iter()
-            .map(|(name, (_, sql))| (name, sql))
-            .collect(),
-    );
-    write(
-        "index",
-        now.groups
-            .iter()
-            .map(|(name, _, sql)| (name, sql))
-            .collect(),
-    );
-    let (numbers, _) = recorded(&now);
+    for (name, (_, sql)) in &now.files {
+        write_sql(
+            "archive",
+            name,
+            sql,
+            previous.and_then(|snapshot| snapshot.file_sql(name)),
+        );
+    }
+    for (name, _, sql) in &now.groups {
+        write_sql(
+            "index",
+            name,
+            sql,
+            previous.and_then(|snapshot| snapshot.group_sql(name)),
+        );
+    }
     std::fs::write(
-        dir.join("numbers.json"),
-        serde_json::to_string_pretty(&numbers).unwrap() + "\n",
+        pending.path().join("numbers.json"),
+        serde_json::to_string_pretty(&now.numbers()).unwrap() + "\n",
     )
     .unwrap();
-    println!("recorded schema snapshot {number} in {}", dir.display());
+    std::fs::rename(pending.path(), dir.join(number.to_string())).unwrap();
+    Some(number)
+}
+
+#[test]
+#[ignore = "writes a schema snapshot; run on demand"]
+fn record_the_schema_snapshot() {
+    let dir = snapshots_dir();
+    if let Some(number) = record_snapshot(&dir, &current()) {
+        println!("recorded schema snapshot {number} in {}", dir.display());
+    } else {
+        println!("the newest schema snapshot already is the current schema");
+    }
+}
+
+#[test]
+fn recorder_appends_changed_sql_and_preserves_the_previous_layout() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("snapshots");
+    let mut next = Snapshot {
+        number: 0,
+        files: BTreeMap::from([("inputs".into(), (1, "CREATE TABLE inputs(id);".into()))]),
+        groups: vec![
+            ("parse".into(), 1, "CREATE TABLE parses(id);".into()),
+            ("search".into(), 1, "CREATE TABLE search(id);".into()),
+        ],
+    };
+    assert_eq!(record_snapshot(&root, &next), Some(1));
+    let first = snapshots(&root).pop().unwrap();
+    assert!(first.same_layout(&next));
+
+    next.files.get_mut("inputs").unwrap().0 += 1;
+    next.groups.pop();
+    next.groups[0].2 = "CREATE TABLE parses(id, content);".into();
+    assert_eq!(record_snapshot(&root, &next), Some(2));
+    assert!(!root.join("2/archive").exists());
+    assert!(root.join("2/index/parse.sql").exists());
+    assert!(!root.join("2/index/search.sql").exists());
+    let two = snapshots(&root);
+    assert!(two[0].same_layout(&first));
+    assert!(two[1].same_layout(&next));
+    assert_eq!(record_snapshot(&root, &next), None);
+
+    // A reintroduced group needs its SQL again even if an older snapshot had it.
+    next.groups.insert(0, first.groups[1].clone());
+    assert_eq!(record_snapshot(&root, &next), Some(3));
+    assert!(root.join("3/index/search.sql").exists());
+    assert!(!root.join("3/index/parse.sql").exists());
+    assert!(snapshots(&root)[2].same_layout(&next));
 }
