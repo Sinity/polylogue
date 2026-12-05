@@ -22,6 +22,9 @@ let
     if [ "''${CARGO_INCREMENTAL:-}" = 1 ]; then
       exec "$@"
     fi
+    for compiler_arg in "$@"; do
+      case "$compiler_arg" in incremental=*|-Cincremental=*) exec "$@" ;; esac
+    done
     unset CARGO_TARGET_DIR
     exec "''${SCCACHE_CLIENT:-${lib.getExe pkgs.sccache}}" "$@"
   '';
@@ -186,7 +189,7 @@ in
       # through it. The shell never starts, waits for or stops a server: one
       # started by a job's compilation would end with that job. Without it,
       # builds run uncached.
-      if [ -n "''${SCCACHE_DIR:-}" ] && [ -S "''${SCCACHE_SERVER_UDS:-}" ] && [ -z "''${RUSTC_WRAPPER:-}" ]; then
+      if [ "''${CARGO_INCREMENTAL:-}" != 1 ] && [ -n "''${SCCACHE_DIR:-}" ] && [ -S "''${SCCACHE_SERVER_UDS:-}" ] && [ -z "''${RUSTC_WRAPPER:-}" ]; then
         if [ -x "''${SCCACHE_CLIENT:-${lib.getExe pkgs.sccache}}" ]; then
           export RUSTC_WRAPPER=${sccacheRustc}
           # A server lost mid-run falls back to a local compilation.

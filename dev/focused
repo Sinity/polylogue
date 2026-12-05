@@ -7,6 +7,10 @@ while [ "$#" -gt 0 ]; do
             export CARGO_INCREMENTAL=1
             shift
             ;;
+        --cached)
+            export CARGO_INCREMENTAL=0
+            shift
+            ;;
         --target-dir)
             if [ "$#" -lt 2 ] || [ -z "$2" ]; then
                 echo 'focused: --target-dir requires a path' >&2
