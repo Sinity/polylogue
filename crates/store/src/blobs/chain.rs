@@ -5,7 +5,7 @@ use crate::StoreError;
 use crate::{OptionExt as _, ResultExt as _};
 use rusqlite::Connection;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 
 mod extents;
@@ -24,35 +24,45 @@ pub struct StoredChain {
     single: Option<BlobHash>,
 }
 
-/// Where chains' extents are stored: `inputs.db` (`inputs.extent`,
-/// `inputs.blob`).
-#[derive(Debug, Clone)]
-pub struct ChainSource {
-    pub path: PathBuf,
-}
-
-impl ChainSource {
-    pub fn of(archive: &crate::Archive) -> Self {
-        Self {
-            path: archive.paths.inputs_db(),
+impl crate::Archive {
+    /// Opens a committed chain for parsing. Its extents live in the archive;
+    /// this read does not need an index or its full-text files.
+    pub fn stored_chain(&self, input: &str, chain: i64, length: u64) -> Result<StoredChain> {
+        let scope = self.scope_token()?;
+        self.stop().check()?;
+        let stop = self.stop().clone();
+        let limit = crate::read::limit::ReadLimit::current();
+        if let Some(limit) = &limit {
+            limit.bind_scope(scope.clone())?;
         }
+        let catalog = self.paths.inputs_db();
+        let conn = crate::timing::time(crate::timing::PassStage::BlobCatalog, || {
+            extents::open(&catalog)
+        })?;
+        let read_scope = scope.clone();
+        crate::cancellation::interrupt_on(&conn, move || {
+            stop.check()?;
+            read_scope.check()?;
+            limit
+                .as_ref()
+                .map_or(Ok(()), crate::read::limit::ReadLimit::count_and_check)
+        })?;
+        conn.execute_batch("BEGIN")?;
+        let range = 0..length;
+        crate::staging::require_range(&conn, input, chain, range.clone())?;
+        let stored = StoredChain::load_on(&conn, &catalog, input, chain, range)?;
+        self.stop().check()?;
+        scope.check()?;
+        Ok(stored)
     }
 }
 
 impl StoredChain {
-    /// The chain's first `length` bytes, read from `source` as it is now.
-    pub fn load(source: &ChainSource, input: &str, chain: i64, length: u64) -> Result<Self> {
-        let conn = crate::timing::time(crate::timing::PassStage::BlobCatalog, || {
-            extents::open(source)
-        })?;
-        Self::load_on(&conn, source, input, chain, 0..length)
-    }
-
     /// Checks the mapping on the caller's snapshot when it already has one.
     /// `conn` has `inputs.db` attached as `inputs`.
     pub(crate) fn load_on(
         conn: &Connection,
-        source: &ChainSource,
+        catalog: &Path,
         input: &str,
         chain: i64,
         range: Range<u64>,
@@ -61,7 +71,7 @@ impl StoredChain {
         if start > length || length > i64::MAX as u64 {
             return Err(StoreError::stored_data("invalid stored range"));
         }
-        let (extents, single) = ExtentList::capture(conn, source, input, chain, start..length)?;
+        let (extents, single) = ExtentList::capture(conn, catalog, input, chain, start..length)?;
         Ok(Self {
             length,
             extents: Some(Arc::new(extents)),

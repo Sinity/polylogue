@@ -4,6 +4,7 @@ use crate::row::{Rows as _, row};
 use polylogue_model::LockExt;
 use rusqlite::{OpenFlags, params};
 use std::ops::ControlFlow;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 /// The page cache of one chain's handle. A chain looks its extents up by
@@ -22,7 +23,7 @@ pub const CHAIN_CACHE_KIB: u64 = 256;
 #[derive(Debug)]
 pub(super) struct ExtentList {
     conn: Mutex<Option<Connection>>,
-    source: ChainSource,
+    catalog: PathBuf,
     input: String,
     chain: i64,
     start: u64,
@@ -79,7 +80,7 @@ impl ExtentList {
     /// nor its snapshot.
     pub fn capture(
         conn: &Connection,
-        source: &ChainSource,
+        catalog: &Path,
         input: &str,
         chain: i64,
         range: Range<u64>,
@@ -90,7 +91,7 @@ impl ExtentList {
         Ok((
             Self {
                 conn: Mutex::new(None),
-                source: source.clone(),
+                catalog: catalog.to_path_buf(),
                 input: input.to_owned(),
                 chain,
                 start,
@@ -152,7 +153,7 @@ impl ExtentList {
     /// A handle inside a new read transaction whose extents are the ones
     /// checked at load.
     fn reopen(&self) -> Result<Connection> {
-        let conn = open(&self.source)?;
+        let conn = open(&self.catalog)?;
         conn.execute_batch("BEGIN")?;
         let checked = check(&conn, &self.input, self.chain, self.start, self.length)?;
         if checked.rows != self.loaded {
@@ -166,7 +167,7 @@ impl ExtentList {
 
 /// A read-only handle with `inputs.db` attached as `inputs`, under the
 /// reading request's limit when there is one.
-pub(super) fn open(source: &ChainSource) -> Result<Connection> {
+pub(super) fn open(catalog: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(
         ":memory:",
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -175,7 +176,7 @@ pub(super) fn open(source: &ChainSource) -> Result<Connection> {
     )?;
     conn.execute(
         "ATTACH DATABASE ?1 AS inputs",
-        [format!("file:{}?mode=ro", source.path.display())],
+        [format!("file:{}?mode=ro", catalog.display())],
     )?;
     conn.busy_timeout(std::time::Duration::from_secs(30))?;
     conn.execute_batch(&format!(
