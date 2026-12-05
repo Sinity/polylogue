@@ -52,6 +52,13 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
     Some((metadata.dev(), metadata.ino()))
 }
 
+/// One physical index catalog and the directory containing its side files.
+pub(crate) struct IndexFiles {
+    pub(crate) path: PathBuf,
+    pub(crate) identity: (u64, u64),
+    _pin: File,
+}
+
 pub(crate) fn state(root: &Path) -> Arc<State> {
     static ARCHIVES: OnceLock<Mutex<std::collections::HashMap<PathBuf, Weak<State>>>> =
         OnceLock::new();
@@ -93,17 +100,49 @@ impl State {
         self.inner.locked().prepared_index.take()
     }
 
+    fn prepared_index_for(&self, identity: (u64, u64)) -> Option<PreparedIndex> {
+        let mut state = self.inner.locked();
+        if state
+            .prepared_index
+            .as_ref()
+            .is_some_and(|prepared| prepared.identity == identity)
+        {
+            state.prepared_index.take()
+        } else {
+            None
+        }
+    }
+
     fn holds(&self) -> bool {
         self.inner.locked().files.is_some()
     }
 }
 
 impl Archive {
-    /// Pins side files a pool can still open after connecting to the index.
-    pub(crate) fn pin_index_files(&self) -> Result<File> {
-        let directory = File::open(self.paths.index_dir())?;
-        directory.lock_shared()?;
-        Ok(directory)
+    /// Resolves a catalog path once and keeps its files available until the
+    /// last owner drops them. The root pin prevents a sweep from removing the
+    /// resolved directory before its own pin is acquired.
+    pub(crate) fn index_files_at(&self, path: &Path) -> Result<Arc<IndexFiles>> {
+        let root = self.paths.index_dir().canonicalize()?;
+        let admission = File::open(&root)?;
+        admission.lock_shared()?;
+        let path = path.canonicalize()?;
+        let metadata = fs::metadata(&path)?;
+        let directory = path
+            .parent()
+            .ok_or_else(|| StoreError::internal("the index file has no directory"))?;
+        let pin = if directory == root {
+            admission
+        } else {
+            let pin = File::open(directory)?;
+            pin.lock_shared()?;
+            pin
+        };
+        Ok(Arc::new(IndexFiles {
+            path,
+            identity: (metadata.dev(), metadata.ino()),
+            _pin: pin,
+        }))
     }
 
     /// The index file: `index/index.db`.
@@ -113,15 +152,16 @@ impl Archive {
 
     /// Reuse the checked connection from archive open when it still names
     /// the installed index. A private build never takes that connection.
-    pub(crate) fn open_index_writer_at(&self, path: &Path, cache_mib: i64) -> Result<Connection> {
-        if path == self.index_db()
-            && let Some(prepared) = self.index_build.take_prepared_index()
-            && file_identity(path) == Some(prepared.identity)
-        {
+    pub(crate) fn open_index_writer_at(
+        &self,
+        files: &IndexFiles,
+        cache_mib: i64,
+    ) -> Result<Connection> {
+        if let Some(prepared) = self.index_build.prepared_index_for(files.identity) {
             super::writer_settings(&prepared.connection, cache_mib)?;
             return Ok(prepared.connection);
         }
-        super::open_runtime_writer(path, cache_mib)
+        super::open_runtime_writer(&files.path, cache_mib)
     }
 
     /// A read connection to the index that refuses application writes.
@@ -217,8 +257,8 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
                 crate::search::files::replace(&index)?;
             }
             step("opening the installed index writer");
-            let index =
-                crate::archive::open_runtime_writer(&paths.index_db(), super::cache::SETUP)?;
+            let selected = paths.index_db().canonicalize()?;
+            let index = crate::archive::open_runtime_writer(&selected, super::cache::SETUP)?;
             drop(inspected);
             step("checking the installed index groups");
             let schema = {
@@ -318,7 +358,7 @@ fn install_empty(
         "index.install.after_rename",
         &paths.home().to_string_lossy(),
     )?;
-    crate::archive::open_runtime_writer(&paths.index_db(), super::cache::SETUP)
+    crate::archive::open_runtime_writer(&candidate, super::cache::SETUP)
 }
 
 const GENERATION_PREFIX: &str = "generation-";
@@ -333,16 +373,21 @@ fn generation_name(name: &std::ffi::OsStr) -> bool {
         })
 }
 
-/// Collects unselected index files. A pool in another process can still
-/// need these files. Its pin defers collection until a later open.
+fn can_collect(directory: &File) -> Result<bool> {
+    match directory.try_lock() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+/// Collects unselected index files once their handles are gone.
 pub(crate) fn sweep(archive: &Archive) -> Result<()> {
     let paths = &archive.paths;
     let root = paths.index_dir().canonicalize()?;
     let directory = File::open(&root)?;
-    match directory.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Ok(()),
-        Err(TryLockError::Error(error)) => return Err(error.into()),
+    if !can_collect(&directory)? {
+        return Ok(());
     }
     let selected = paths.index_db().canonicalize()?;
     let selected_directory = selected
@@ -354,7 +399,10 @@ pub(crate) fn sweep(archive: &Archive) -> Result<()> {
             && entry.file_type()?.is_dir()
             && entry.path() != selected_directory
         {
-            fs::remove_dir_all(entry.path())?;
+            let old = File::open(entry.path())?;
+            if can_collect(&old)? {
+                fs::remove_dir_all(entry.path())?;
+            }
         }
     }
     if selected_directory.parent() == Some(root.as_path())
@@ -370,7 +418,15 @@ pub(crate) fn sweep(archive: &Archive) -> Result<()> {
     }
     // Earlier binaries staged an empty index by this name.
     file::remove_database(&root.join("catch-up.db"))?;
-    crate::search::files::sweep(&selected)
+    if selected_directory == root {
+        crate::search::files::sweep(&selected)?;
+    } else {
+        let selected_files = File::open(selected_directory)?;
+        if can_collect(&selected_files)? {
+            crate::search::files::sweep(&selected)?;
+        }
+    }
+    Ok(())
 }
 
 /// A connection for creating the empty index: a rollback journal on disk

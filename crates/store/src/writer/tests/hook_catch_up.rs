@@ -361,7 +361,7 @@ fn combined_live_and_background_groups_keep_each_sessions_summary_timing() {
     live.input.route = Route::Recorded;
     live.parse[0].output.events[0].session = Some(sid("other"));
     let mut live = commit_hooks(&w, live);
-    prepare_batches(&w.archive, &mut [&mut background, &mut live]).unwrap();
+    prepare_batches(&w.writer.sender.index, &mut [&mut background, &mut live]).unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
 
     struct Release;

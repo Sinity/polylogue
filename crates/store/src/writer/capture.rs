@@ -141,7 +141,7 @@ impl WriterSender {
     /// archive rows and parsed rows commits its archive rows first, here; a
     /// failure after the hand-over is reported at the next flush.
     pub fn send(&self, mut batch: Batch) -> Result<()> {
-        prepare_batches(&self.index.location, &mut [&mut batch])?;
+        prepare_batches(&self.index, &mut [&mut batch])?;
         let replay = caught_up_input(&batch);
         if batch.stores() {
             if batch.parse.is_empty() {
@@ -235,7 +235,7 @@ impl WriterSender {
         waits: Waits,
     ) -> Result<Receiver<Vec<Result<Committed>>>> {
         let mut batches: Vec<_> = group.iter_mut().map(|item| &mut item.batch).collect();
-        prepare_batches(&self.index.location, &mut batches)?;
+        prepare_batches(&self.index, &mut batches)?;
         let (reply, wait) = sync_channel(1);
         if group.is_empty() {
             let _ = reply.send(Vec::new());

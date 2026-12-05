@@ -836,8 +836,8 @@ impl Engine {
 
     fn with_writer(config: Config, archive: Archive, writer: Writer) -> Result<Self, EngineError> {
         let reader_memory = config.reader_memory_per_connection()?;
-        let reads = Arc::new(ReadPool::with_budget(&archive, 1, reader_memory)?);
-        let import_reads = ReadPool::with_budget(&archive, 1, reader_memory)?;
+        let reads = Arc::new(writer.read_pool(1, reader_memory)?);
+        let import_reads = writer.read_pool(1, reader_memory)?;
         let (_, parsing_position) = reads.reader()?.parsing_position_mark()?;
         let blobs = Arc::new(archive.blobs()?);
         Ok(Self {

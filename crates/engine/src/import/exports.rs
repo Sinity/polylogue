@@ -141,7 +141,7 @@ pub(crate) fn run_export(
     writer: &polylogue_store::WriterSender,
     settings: &pool::ChainSettings,
 ) -> Result<ExportRead, EngineError> {
-    let reads = polylogue_store::ReadPool::with_budget(archive, 1, settings.read_memory)?;
+    let reads = writer.read_pool(1, settings.read_memory)?;
     let (mut bytes_read, mut bytes_stored) = (0, 0);
     if matches!(plan.source, pool::Bytes::File) {
         (bytes_read, bytes_stored) = store_export(plan, archive, writer, &reads)?;
