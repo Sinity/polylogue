@@ -892,9 +892,8 @@ impl ReadPool {
         };
         // A replaced index is a new file, never an old inode reused. Compare
         // around the open without starting a read or delaying an unused slot.
-        let current = self.index_identity();
         let idle = idle.filter(|(_, files)| {
-            reuse_idle && current.as_ref().is_ok_and(|now| *now == files.identity)
+            reuse_idle && self.index_identity().is_ok_and(|now| now == files.identity)
         });
         let (conn, files) = match idle {
             Some(connection) => connection,
@@ -952,11 +951,8 @@ impl Drop for Reader<'_> {
         }
         let conn = latest
             .or_else(|| self.opened.get_mut().take())
-            .filter(|(conn, files)| {
-                self.pool
-                    .index_identity()
-                    .is_ok_and(|now| now == files.identity)
-                    && conn.progress_handler(0, None::<fn() -> bool>).is_ok()
+            .filter(|(conn, _)| {
+                conn.progress_handler(0, None::<fn() -> bool>).is_ok()
                     && conn
                         .busy_timeout(std::time::Duration::from_secs(30))
                         .is_ok()
@@ -979,7 +975,15 @@ impl Drop for Reader<'_> {
         }
         state.in_use -= 1;
         match conn {
-            Some(opened) if !state.closed => state.idle.push(opened),
+            Some((conn, files))
+                if !state.closed
+                    && self
+                        .pool
+                        .index_identity()
+                        .is_ok_and(|now| now == files.identity) =>
+            {
+                state.idle.push((conn, files));
+            }
             _ => state.live -= 1,
         }
         // A freed slot may suit only a reserved waiter, so every waiter looks.

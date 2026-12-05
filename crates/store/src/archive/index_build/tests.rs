@@ -58,6 +58,8 @@ fn a_replaced_index_file_never_uses_the_stale_connection() {
     let started = pool.reader().unwrap();
     let pending = pool.reader().unwrap();
     let before = started.read_position().unwrap();
+    let idle = (pool.reader().unwrap(), pool.reader().unwrap());
+    drop(idle);
     let fixed =
         crate::ReadPool::for_index(&archive, archive.index_files_at(&old).unwrap(), 1, 8 << 20)
             .unwrap();
