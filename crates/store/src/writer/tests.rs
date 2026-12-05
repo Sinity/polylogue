@@ -30,6 +30,7 @@ mod capture_commits;
 mod empty_source;
 mod extent_checkpoint;
 mod hook_catch_up;
+mod index_writer;
 #[cfg(all(feature = "faults", target_os = "linux"))]
 mod input_events;
 mod items;
@@ -1685,7 +1686,7 @@ fn a_user_write_wakes_an_idle_writer_while_the_bulk_queue_lock_is_held() {
     let sender = w.writer.sender();
     // A bulk sender holding the queue's lock (as one waiting for room does)
     // must not stop a user write from waking the idle writer.
-    let held = sender.0.bulk.lock().unwrap();
+    let held = sender.index.bulk.lock().unwrap();
     let (done, finished) = sync_channel(1);
     std::thread::spawn({
         let sender = sender.clone();

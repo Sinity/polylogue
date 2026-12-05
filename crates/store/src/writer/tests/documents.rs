@@ -474,7 +474,7 @@ fn search_completion_leaves_later_rows_to_upkeep() {
     let (reply, finished) = sync_channel(1);
     w.writer
         .sender()
-        .0
+        .index
         .send(IndexWriterMessage::FinishSearch(reply))
         .unwrap();
     // This follows the writer taking the boundary while search remains held.
@@ -559,7 +559,7 @@ fn stopped_search_completion_replays_the_pending_entry_on_reopen() {
     fault::arm("search.before_apply", "finish", Action::Hold, 0, 1);
     w.writer
         .sender()
-        .0
+        .index
         .send(IndexWriterMessage::FinishSearch(reply))
         .unwrap();
     assert!(fault::wait_held_within(std::time::Duration::from_secs(30)));
@@ -636,7 +636,7 @@ fn superseded_search_entry(pause: &str) {
     );
     w.writer
         .sender()
-        .0
+        .index
         .send(IndexWriterMessage::FinishSearch(reply))
         .unwrap();
     assert!(fault::wait_held_within(std::time::Duration::from_secs(30)));

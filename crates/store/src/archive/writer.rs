@@ -41,6 +41,8 @@ pub(crate) use after::declared_rows as declared_after_rows;
 pub mod agreement;
 pub(crate) mod captured;
 mod dispatch;
+#[cfg(any(test, feature = "fixture"))]
+pub(crate) use dispatch::DispatchPauses;
 mod query_objects;
 mod restore;
 mod saved;
@@ -252,6 +254,32 @@ struct WriterShared {
     commits: crate::completion::CommitEvents,
     #[cfg(any(test, feature = "fixture"))]
     dispatch: dispatch::DispatchPauses,
+}
+
+/// Read-only access to the checkpoint and wakeups of the existing archive writers.
+pub(crate) struct ArchiveCommitReader {
+    position: Arc<Mutex<Position>>,
+    events: crate::completion::CommitEvents,
+}
+
+impl ArchiveCommitReader {
+    pub(crate) fn position(&self) -> Position {
+        *self.position.locked()
+    }
+
+    pub(crate) fn subscribe(
+        &self,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> crate::completion::CommitSubscription {
+        self.events.subscribe_with_wake(
+            crate::completion::CommittedParts {
+                content: true,
+                authored: true,
+                query_records: false,
+            },
+            notify,
+        )
+    }
 }
 
 /// A clonable handle to the archive writers.
@@ -557,9 +585,11 @@ impl ArchiveSender {
         crate::authored_records::stored_request(&self.authored_reads()?, request)
     }
 
-    /// Takes what the writers and the puts reported since the last take.
-    pub(crate) fn take_report(&self) -> WriteReport {
-        std::mem::take(&mut *self.0.report.locked())
+    pub(crate) fn commit_reader(&self) -> ArchiveCommitReader {
+        ArchiveCommitReader {
+            position: Arc::clone(&self.0.followed),
+            events: self.0.commits.clone(),
+        }
     }
 
     pub(crate) fn report(&self) -> &Arc<Mutex<WriteReport>> {
@@ -592,12 +622,6 @@ impl ArchiveSender {
             .map_err(|_| StoreError::WriterGone)?;
         self.wake(Queue::Queries);
         wait.recv().map_err(|_| StoreError::WriterGone)?
-    }
-
-    /// The pauses tests set on the writers' work.
-    #[cfg(any(test, feature = "fixture"))]
-    pub(crate) fn dispatch(&self) -> &dispatch::DispatchPauses {
-        &self.0.dispatch
     }
 }
 

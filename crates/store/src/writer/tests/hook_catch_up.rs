@@ -76,7 +76,7 @@ fn background(w: &TestArchive, input: Batch) {
 
 fn write_summary(sender: &WriterSender, write: crate::summary::Write) -> Result<Vec<bool>> {
     sender
-        .0
+        .index
         .ask(|reply| IndexWriterMessage::DeriveWrite(Box::new(write), false, reply))
 }
 
@@ -378,7 +378,7 @@ fn combined_live_and_background_groups_keep_each_sessions_summary_timing() {
     assert!(fault::wait_held_within(Duration::from_secs(30)));
     for (batch, held) in [(background, true), (live, false)] {
         sender
-            .0
+            .index
             .send(IndexWriterMessage::Batch(capture::ParsedGroup {
                 batches: vec![batch],
                 atomic: false,

@@ -105,7 +105,7 @@ fn independent_folds_leave_the_coordinator_free_for_a_reader() {
 
 fn send_wave(sender: &WriterSender, write: Write) -> Result<Vec<bool>> {
     sender
-        .0
+        .index
         .ask(|reply| IndexWriterMessage::DeriveWrite(Box::new(write), true, reply))
 }
 
