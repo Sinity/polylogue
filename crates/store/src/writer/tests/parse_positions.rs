@@ -47,7 +47,10 @@ fn a_failed_middle_batch_blocks_its_suffix_until_a_committed_progress_retry() {
     let reader = ReadPool::open(&w.archive).unwrap();
     let r = reader.reader().unwrap();
     let checkpoint = r.known_input_at("m", b"/p/input").unwrap().unwrap();
-    assert_eq!(checkpoint.state.parsed_to(), 100);
+    let state = r
+        .chain_state(&checkpoint.input_id, checkpoint.chain.unwrap())
+        .unwrap();
+    assert_eq!(state.parsed_to(), 100);
     drop(r);
     drop(reader);
     w.writer.send(batch(100, "middle", "middle")).unwrap();

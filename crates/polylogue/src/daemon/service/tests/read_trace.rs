@@ -129,17 +129,21 @@ fn trace_pages_keep_every_source_after_restart() {
     };
     let mut d = test_daemon::start_with_sources_and_workers(text, &seed, 0, 2);
     d.wait_for(|_| {
-        d.daemon
-            .reads
-            .reader()
-            .unwrap()
+        let reader = d.daemon.reads.reader().unwrap();
+        reader
             .known_inputs("synthetic-machine")
             .unwrap()
             .iter()
             .filter(|input| {
                 input.format == "claude-code"
-                    && input.state.parsed_to() == input.stored
                     && input.stored > 0
+                    && input.chain.is_some_and(|chain| {
+                        reader
+                            .chain_state(&input.input_id, chain)
+                            .unwrap()
+                            .parsed_to()
+                            == input.stored
+                    })
             })
             .count()
             == 9

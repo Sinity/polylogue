@@ -928,16 +928,16 @@ impl Engine {
         let Some(origin) = ORIGINS.iter().find(|origin| origin.name == known.format) else {
             return;
         };
-        let progress = known.chain.map(|chain| polylogue_store::LatestChain {
-            chain,
-            imported: origin.route.is_imported(),
-            stored: known.stored,
-            state: known.state.clone(),
-        });
         self.inputs
             .entry(path.to_path_buf())
             .or_insert_with(|| InputState::new(known.input_id.clone(), origin))
-            .adopt_confirmed(&known.input_id, origin, known.facts, progress.as_ref());
+            .adopt_confirmed(
+                &known.input_id,
+                origin,
+                known.facts,
+                known.chain,
+                known.stored,
+            );
     }
 
     fn observation(&self, path: &Path, facts: Option<FileFacts>) -> Observation {

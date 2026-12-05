@@ -465,8 +465,6 @@ pub struct KnownInput {
     /// The current revision chain and how many of its bytes are stored.
     pub chain: Option<i64>,
     pub stored: u64,
-    /// That chain's state in the index.
-    pub state: polylogue_model::chain::ChainState,
 }
 
 /// An input's latest chain: how much of it is stored, whether its bytes
@@ -1954,7 +1952,7 @@ impl Reader<'_> {
         Ok(self.known_inputs_at(machine, Some(path), true)?.pop())
     }
 
-    /// Mutable source observations used by discovery, excluding manual imports.
+    /// Source observations and stored byte positions used by discovery, excluding manual imports.
     pub fn known_watched_inputs(&self, machine: &str) -> Result<Vec<KnownInput>> {
         crate::fault::check("read.watched_inputs", machine)?;
         self.known_inputs_at(machine, None, false)
@@ -2007,7 +2005,7 @@ impl Reader<'_> {
             &Statement::<Observation>::built(sql),
             params![machine, path, include_imported],
         )?;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(observed.len());
         for o in observed {
             let f = [o.device, o.inode, o.size, o.mtime_ns, o.ctime_ns];
             let (input_id, format, chain, length, path_bytes) =
@@ -2034,13 +2032,7 @@ impl Reader<'_> {
                 facts,
                 chain,
                 stored: length.unwrap_or(0) as u64,
-                state: polylogue_model::chain::ChainState::Unparsed,
             });
-        }
-        for k in &mut out {
-            if let Some(chain) = k.chain {
-                k.state = crate::parse_state::state_of_input(self.conn()?, &k.input_id, chain)?;
-            }
         }
         Ok(out)
     }
