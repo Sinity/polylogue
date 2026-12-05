@@ -23,7 +23,7 @@ pub use crate::archive::writer::HistorySlot;
 pub use crate::archive::writer::{CheckedRequest, ParentLifetime, SubmitOutcome};
 #[cfg(any(test, feature = "fixture"))]
 pub use crate::archive::writer::{DispatchPause, DispatchStage};
-use crate::archive::{Archive, bump_counter, open_runtime_writer};
+use crate::archive::{Archive, bump_counter};
 use crate::blobs::{Change, FileFacts, NewBlob};
 use crate::{Result, StoreError};
 use polylogue_model::LockExt as _;
@@ -291,7 +291,7 @@ pub(crate) const WRITER_THREAD: &str = "polylogue-writer";
 /// Opens one index for writing, with its authority files attached read-only.
 fn open_index_writer(archive: &Archive, path: &std::path::Path) -> Result<Connection> {
     let cache_mib = archive.memory_budget().writer_cache_mib();
-    let index = open_runtime_writer(path, cache_mib)?;
+    let index = archive.open_index_writer_at(path, cache_mib)?;
     // The log is copied between two batches
     // ([`IndexWriterThread::copy_index_log`]).
     index.pragma_update(None, "wal_autocheckpoint", 0)?;
