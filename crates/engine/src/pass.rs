@@ -58,7 +58,8 @@ struct PassProgress {
 impl PassProgress {
     fn new() -> Self {
         let phase = "preparing the pass";
-        let pass_stage = activity::StageHandle::start(polylogue_model::missing::stages::CHECKING);
+        let pass_stage =
+            activity::StageHandle::start_recurring(polylogue_model::missing::stages::CHECKING);
         Self {
             phase,
             began: Instant::now(),

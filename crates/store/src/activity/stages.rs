@@ -5,7 +5,8 @@
 //!
 //! A stage is shared by the threads that advance it ([`StageHandle`] is
 //! cheap to clone). It ends when [`StageHandle::finish`] is called or the
-//! last clone is dropped; its end is logged with its time, count and rate.
+//! last clone is dropped. Its time, count and rate go to the log for long
+//! work, and remain available through status for routine checks.
 //! Samples of `done` are taken as work is added, at most one per
 //! [`SAMPLE_EVERY`] and kept for [`KEPT_FOR`]; the rate is measured over
 //! [`RATE_OVER`]. A time left is given from at least [`ESTIMATE_AFTER`] of
@@ -165,6 +166,7 @@ struct Cell {
     /// The names of the stages it is inside, for the log: `opening: `.
     path: String,
     top: bool,
+    recurring: bool,
     state: Mutex<State>,
 }
 
@@ -232,8 +234,20 @@ impl StageHandle {
     /// A top-level stage, listed in `status.work` and logged when it starts
     /// and ends.
     pub fn start(name: impl Into<Cow<'static, str>>) -> Self {
-        let cell = Cell::new(String::new(), name.into(), true);
-        crate::log!(info, "{}: started", cell.state.locked().name);
+        Self::start_stage(name.into(), false)
+    }
+
+    /// A recurring check keeps its timings in status. It logs progress and
+    /// completion if it runs for a minute, or detailed timings on request.
+    pub fn start_recurring(name: impl Into<Cow<'static, str>>) -> Self {
+        Self::start_stage(name.into(), true)
+    }
+
+    fn start_stage(name: Cow<'static, str>, recurring: bool) -> Self {
+        let cell = Cell::new(String::new(), name, true, recurring);
+        if !recurring {
+            crate::log!(info, "{}: started", cell.state.locked().name);
+        }
         TOP.locked().push(Arc::clone(&cell));
         Self(Arc::new(Owner(cell)))
     }
@@ -246,7 +260,7 @@ impl StageHandle {
             format!("{}{}: ", parent.path, state.name)
         };
         let name = name.into();
-        let cell = Cell::new(path, name.clone(), false);
+        let cell = Cell::new(path, name.clone(), false, parent.recurring);
         let mut state = parent.state.locked();
         state.plan.retain(|planned| *planned != name);
         state.children.push(Arc::clone(&cell));
@@ -306,10 +320,11 @@ impl StageHandle {
 }
 
 impl Cell {
-    fn new(path: String, name: Cow<'static, str>, top: bool) -> Arc<Self> {
+    fn new(path: String, name: Cow<'static, str>, top: bool, recurring: bool) -> Arc<Self> {
         Arc::new(Self {
             path,
             top,
+            recurring,
             state: Mutex::new(State::new(name)),
         })
     }
@@ -348,22 +363,10 @@ impl Cell {
         let now = Instant::now();
         let at = now_timestamp();
         state.ended = Some((at, now));
-        let seconds = now
-            .saturating_duration_since(state.started_at)
-            .as_secs_f64();
-        let mut line = format!(
-            "{}{} took {}",
-            self.path,
-            state.name,
-            seconds_words(seconds)
-        );
-        if let Some(unit) = state.unit
-            && state.done > 0
-        {
-            line.push_str(&format!(": {} {}", state.done, unit.word()));
-            if seconds > 0. {
-                line.push_str(&format!(", {:.1}/s", state.done as f64 / seconds));
-            }
+        let elapsed = now.saturating_duration_since(state.started_at);
+        let seconds = elapsed.as_secs_f64();
+        let counted = state.unit.filter(|_| state.done > 0);
+        if let Some(unit) = counted {
             FINISHED.locked().push(StageRun {
                 name: state.name.to_string(),
                 unit,
@@ -372,8 +375,28 @@ impl Cell {
                 ended_at: at.unix_ms(),
             });
         }
+        let log_completion = !self.recurring || (self.top && elapsed >= LOG_EVERY);
+        if !log_completion && !crate::log::performance_enabled() {
+            return;
+        }
+        let mut line = format!(
+            "{}{} took {}",
+            self.path,
+            state.name,
+            seconds_words(seconds)
+        );
+        if let Some(unit) = counted {
+            line.push_str(&format!(": {} {}", state.done, unit.word()));
+            if seconds > 0. {
+                line.push_str(&format!(", {:.1}/s", state.done as f64 / seconds));
+            }
+        }
         drop(state);
-        crate::log!(info, "{line}");
+        if log_completion {
+            crate::log!(info, "{line}");
+        } else {
+            crate::log::write_performance(format_args!("{line}"));
+        }
     }
 
     fn report(&self, now: Instant, earlier: &[StageRun]) -> Stage {
