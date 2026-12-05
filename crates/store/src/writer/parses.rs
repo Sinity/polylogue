@@ -785,15 +785,15 @@ fn write_texts(
 /// statement over a batch (layout/WRITE-PATH.md 2.3, about 100 rows per
 /// statement), well under SQLite's 32,766 bound on parameters for the
 /// widest row written this way.
-const ROWS_PER_INSERT: usize = 100;
+pub(crate) const ROWS_PER_INSERT: usize = 100;
 
 /// Inserts `rows` with `head` (`INSERT INTO t(c1,...)`), a statement per
 /// [`ROWS_PER_INSERT`] rows of `width` values each.
-pub(super) fn insert_rows(
+pub(crate) fn insert_rows<T: rusqlite::ToSql>(
     tx: &Connection,
     head: &str,
     width: usize,
-    rows: &[Vec<Value>],
+    rows: &[impl AsRef<[T]>],
 ) -> Result<()> {
     for chunk in rows.chunks(ROWS_PER_INSERT) {
         let row = format!("({})", vec!["?"; width].join(","));
@@ -802,7 +802,9 @@ pub(super) fn insert_rows(
             vec![row.as_str(); chunk.len()].join(",")
         );
         tx.prepare_cached(&sql)?
-            .execute(rusqlite::params_from_iter(chunk.iter().flatten()))?;
+            .execute(rusqlite::params_from_iter(
+                chunk.iter().flat_map(AsRef::as_ref),
+            ))?;
     }
     Ok(())
 }

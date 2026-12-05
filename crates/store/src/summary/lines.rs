@@ -28,11 +28,13 @@ use crate::items::entry_bytes::{EntryOf, decode, encode};
 use crate::items::{decode_counts, encode_counts, read_entries};
 use crate::row::Columns;
 use crate::row::{Row as _, row};
+use crate::writer::parses::{ROWS_PER_INSERT, insert_rows};
 use crate::{Result, StoreError};
 use polylogue_model::read::{
     IndexEntry, ItemCounts, MessagePlace, entry_classes, event_entry, message_entries,
 };
 use polylogue_model::{Message, MessageId, PromptKind, Role, SessionId, Usage};
+use rusqlite::types::{Null, ToSqlOutput};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -145,43 +147,42 @@ pub(crate) fn apply(tx: &Connection, session_pk: i64, lines: &Lines) -> Result<(
         }
         tx.prepare_cached("DELETE FROM transcript_line WHERE session_pk = ?1 AND position >= ?2")?
             .execute(params![session_pk, from])?;
-        let mut head = tx.prepare_cached(
-            "INSERT INTO transcript_line(session_pk, position, source_key, message_pk, event_pk, time_bound,
-                                         row_key, body, class, call_id, counts)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        )?;
-        let mut later = tx.prepare_cached(
-            "INSERT INTO transcript_line(session_pk, position, body, class, call_id)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )?;
         let mut call = tx.prepare_cached(
             "INSERT INTO transcript_call(session_pk, call_id, position, class) VALUES (?1, ?2, ?3, ?4)",
         )?;
-        for line in &lines.lines {
-            match &line.head {
-                Some(h) => head.execute(params![
-                    session_pk,
-                    line.seq,
-                    h.unit,
-                    h.message_pk,
-                    h.event_pk,
-                    h.time_bound,
-                    h.row_key,
-                    line.entry,
-                    line.class,
-                    line.call_id,
-                    h.counts
-                ])?,
-                None => later.execute(params![
-                    session_pk,
-                    line.seq,
-                    line.entry,
-                    line.class,
-                    line.call_id
-                ])?,
-            };
-            if let Some(id) = &line.call_id {
-                call.execute(params![session_pk, id, line.seq, line.class])?;
+        let mut rows = Vec::with_capacity(lines.lines.len().min(ROWS_PER_INSERT));
+        for chunk in lines.lines.chunks(ROWS_PER_INSERT) {
+            rows.extend(chunk.iter().map(|line| {
+                let head = line.head.as_ref();
+                [
+                    ToSqlOutput::from(session_pk),
+                    ToSqlOutput::from(line.seq),
+                    head.map_or(Null.into(), |head| head.unit.as_slice().into()),
+                    head.and_then(|head| head.message_pk)
+                        .map_or(Null.into(), Into::into),
+                    head.and_then(|head| head.event_pk)
+                        .map_or(Null.into(), Into::into),
+                    head.and_then(|head| head.time_bound)
+                        .map_or(Null.into(), Into::into),
+                    head.map_or(Null.into(), |head| head.row_key.as_slice().into()),
+                    line.entry.as_slice().into(),
+                    line.class.into(),
+                    line.call_id.as_deref().map_or(Null.into(), Into::into),
+                    head.map_or(Null.into(), |head| head.counts.as_slice().into()),
+                ]
+            }));
+            insert_rows(
+                tx,
+                "INSERT INTO transcript_line(session_pk, position, source_key, message_pk, event_pk, time_bound,
+                                             row_key, body, class, call_id, counts)",
+                11,
+                &rows,
+            )?;
+            rows.clear();
+            for line in chunk {
+                if let Some(id) = &line.call_id {
+                    call.execute(params![session_pk, id, line.seq, line.class])?;
+                }
             }
         }
     }
