@@ -224,7 +224,7 @@ fn with_read<T>(
     writer: &super::WriterQueue,
     read: impl FnOnce(&Connection) -> Result<T>,
 ) -> Result<T> {
-    let files = &writer.files;
+    let files = writer.files()?;
     READ.with(|held| {
         let mut held = held.borrow_mut();
         if !matches!(&*held, Some((opened, _)) if *opened == files.identity) {

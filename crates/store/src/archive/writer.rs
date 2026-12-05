@@ -889,7 +889,7 @@ impl WriterThread {
                             if index.is_none() {
                                 index = Some(self.index_reads()?);
                             }
-                            let index = index.as_ref().expect("opened index reads");
+                            let (index, _) = index.as_ref().expect("opened index reads");
                             self.write_user(index, &request, scope.as_ref(), preparation.as_ref())
                         });
                     if is_delivery(&request.write) {
@@ -967,9 +967,10 @@ impl WriterThread {
     /// A read connection to the installed index, with the archive files
     /// attached read-only under their schema names, as the preparation of
     /// authored writes reads them.
-    fn index_reads(&self) -> Result<Connection> {
+    fn index_reads(&self) -> Result<(Connection, Arc<super::index_build::IndexFiles>)> {
         let location = &self.shared.location;
-        let index = location.open_index_connection(&location.served_index()?)?;
+        let files = location.index_files_at(&location.served_index()?)?;
+        let index = location.open_index_connection(&files.path)?;
         crate::source::attach(
             &index,
             &location.paths,
@@ -979,7 +980,7 @@ impl WriterThread {
                 ArchiveSchema::Queries,
             ],
         )?;
-        Ok(index)
+        Ok((index, files))
     }
 
     fn write_user(

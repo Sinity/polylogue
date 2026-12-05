@@ -283,7 +283,7 @@ fn reads_and_content_preserve_the_checkpoint_before_an_authored_rule() {
         );
         status["notice_rules"]["rules"].is_array()
     });
-    let writes = &fixture.daemon.writes;
+    let writes = &fixture.daemon.writer();
     let committed = writes.completion_commits();
     let read = crate::test_daemon::Call::new(
         "rows",
@@ -367,7 +367,7 @@ fn completion_commit_wakes_rules_while_operation_clock_is_stopped() {
         load(&fixture.daemon).unwrap().unwrap().identity().unwrap(),
         baseline
     );
-    let writes = &fixture.daemon.writes;
+    let writes = &fixture.daemon.writer();
     let committed = writes.completion_commits();
     let write = UserWrite::Assert {
         annotations: vec![polylogue_model::annotation::NewAnnotation {
@@ -527,7 +527,7 @@ fn unavailable_dependencies_keep_the_annotation_pending() {
     let context = operation(&fixture.daemon).unwrap();
     fixture
         .daemon
-        .writes
+        .writer()
         .archive()
         .user(context.request(
             "asserted:signal".into(),

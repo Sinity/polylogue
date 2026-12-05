@@ -154,7 +154,7 @@ impl ReadServices for Services {
     fn attachment_call(&self, _: &crate::AttachmentPlace) -> Result<ReadyCall, Error> {
         Err(Error::Internal("no attachments here".into()))
     }
-    fn writer(&self) -> Option<&polylogue_store::WriterSender> {
+    fn writer(&self) -> Option<polylogue_store::WriterSender> {
         None
     }
 }

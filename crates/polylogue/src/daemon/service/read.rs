@@ -90,7 +90,7 @@ impl ReadServices for Daemon {
         })
         .map_err(Error::Operation)
     }
-    fn writer(&self) -> Option<&WriterSender> {
-        Some(&self.writes)
+    fn writer(&self) -> Option<WriterSender> {
+        Some(Daemon::writer(self))
     }
 }

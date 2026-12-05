@@ -26,6 +26,42 @@ fn loop_stopped<T>() -> Answer<T> {
     error(polylogue_model::Code::Internal, "the loop has stopped")
 }
 
+pub(crate) struct RebuildIndex;
+impl Operation for RebuildIndex {
+    type Arguments = crate::cli::local::arguments::NoArguments;
+    type Reply = polylogue_store::archive::writer::Position;
+
+    fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
+        Ok(Policy {
+            bound: ReadTimeLimit::CallerOnly,
+            lane: ConnectionClass::Background,
+            ..Policy::write(ToolAccess::Write)
+        })
+    }
+
+    fn run(_: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
+        let daemon = call.daemon;
+        let (reply, result) = sync_channel(1);
+        let sent = daemon.loop_tx.lock().is_ok_and(|sender| {
+            sender
+                .send(polylogue_engine::LoopMsg::ReplaceIndex {
+                    serving: std::sync::Arc::clone(&daemon.serving_writer),
+                    reply,
+                })
+                .is_ok()
+        });
+        if !sent {
+            return Ok(loop_stopped());
+        }
+        match result.recv() {
+            Ok(Ok(position)) => Ok(Answer::ok(position)),
+            Ok(Err(polylogue_engine::EngineError::Store(error))) => Ok(store_error(&error)),
+            Ok(Err(failure)) => Ok(error(polylogue_model::Code::Io, failure)),
+            Err(_) => Ok(loop_stopped()),
+        }
+    }
+}
+
 pub(crate) struct Sql;
 impl Operation for Sql {
     type Arguments = protocol::query::Sql;
@@ -950,7 +986,7 @@ impl Operation for Recompute {
                 known: RECOMPUTED.iter().copied().collect(),
             }));
         }
-        let writes = &call.daemon.writes;
+        let writes = &call.daemon.writer();
         writes.again(polylogue_store::writer::Again::Group(group.clone()))?;
         again_stage(
             format!("recomputing the {group} tables"),
@@ -1008,7 +1044,7 @@ impl Operation for Reparse {
         let d = call.daemon;
         // Subscribed before the chains go pending, so no commit is missed.
         let commits = super::wait::Commits::every(d);
-        let total = d.writes.again(Again::Origin(origin.clone()))?;
+        let total = d.writer().again(Again::Origin(origin.clone()))?;
         if let Ok(loop_tx) = d.loop_tx.lock() {
             // The loop's catch-up sweep parses the pending chains.
             let _ = loop_tx.send(polylogue_engine::LoopMsg::Sweep);
@@ -1020,7 +1056,7 @@ impl Operation for Reparse {
                 stage.total(total);
                 loop {
                     commits.check(d)?;
-                    let waiting = d.writes.again(Again::OriginWaiting(origin.clone()))?;
+                    let waiting = d.writer().again(Again::OriginWaiting(origin.clone()))?;
                     stage.set_done(total - waiting.min(total));
                     if waiting == 0 {
                         return Ok(total);

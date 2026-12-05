@@ -53,7 +53,7 @@ fn apply(
     invocation: &Invocation,
     write: UserWrite,
 ) -> Result<Option<UserOutcome>, Failure> {
-    let writes = &d.writes;
+    let writes = &d.writer();
     invocation.check_parent_lifetime()?;
     let request = invocation.request(user_writes::new_request_id(), write);
     let result = writes
@@ -247,7 +247,7 @@ pub(super) fn store_files(
     d: &Daemon,
     files: &[actions::ChatFile],
 ) -> Result<Vec<polylogue_model::user::ChatAttachment>, Failure> {
-    let writes = &d.writes;
+    let writes = &d.writer();
     let mut attachments = Vec::with_capacity(files.len());
     for file in files {
         let result = d

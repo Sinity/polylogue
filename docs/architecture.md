@@ -43,20 +43,18 @@ read-ahead rather than by caps on what may be stored or asked for. A query
 that runs past its deadline names a narrower query and the same command with
 the deadline lifted ([deadlines](query.md#deadlines)).
 
-**Invariants, not repair.** The code does not produce broken state, so there
-is nothing to repair: no repair, reconcile, reindex or verify-and-fix command,
-and no scheduled checks. A stop at any instant leaves only states that the
-open path treats as normal ([durability](#durability)). Reads of
-content-addressed bytes check their hashes as they read.
+**Invariants, not repair.** A stop at any instant leaves only states that the
+open path treats as normal ([durability](#durability)). Reads of content-addressed
+bytes check their hashes as they read. An index can be rebuilt from the archive
+while the installed index serves.
 
 **Overlap everything.** No stage waits on another that has nothing to do with
 its data. Whatever can be done for one input alone is done on every core at
 once, and the serial work only commits ([pipeline](#pipeline)).
 
-**One path.** The index is brought to its archive one way: the index writer
-parsing pending chains, newest first, into the index that serves reads. The
-result does not depend on the order in which inputs arrived or on how many
-steps their bytes were read in ([one path](#one-path)).
+**One path.** Each index takes in pending chains newest first with the same
+parser and writer. The result does not depend on the order in which inputs
+arrived or how many times their bytes were read ([one path](#one-path)).
 
 **Configuration only where the choice is open.** A behaviour with a dominant
 option is not configurable. Polylogue reads each tool's data where the tool

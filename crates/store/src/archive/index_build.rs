@@ -64,6 +64,40 @@ pub(crate) struct IndexFiles {
     _pin: File,
 }
 
+impl IndexFiles {
+    /// Makes the built index, its text entries and content durable before
+    /// changing the selector. A SQLite checkpoint may be copying a WAL into
+    /// its database, so sync both files and let SQLite order that copy.
+    pub(crate) fn sync(&self) -> Result<()> {
+        let index = super::open_read_connection(&self.path)?;
+        let search = crate::search::files::paths(&index)?
+            .ok_or_else(|| StoreError::internal("the replacement has no full-text files"))?;
+        for path in std::iter::once(&self.path).chain(search.iter()) {
+            sync_if_present(&file::with_suffix(path, "-wal"))?;
+            File::open(path)?.sync_all()?;
+        }
+        if let Some(child) = search.first().and_then(|path| path.parent()) {
+            file::sync_directory(child)?;
+            if let Some(parent) = child.parent() {
+                file::sync_directory(parent)?;
+            }
+        }
+        sync_if_present(&file::with_suffix(
+            &self.path,
+            crate::content::CONTENT_SUFFIX,
+        ))?;
+        Ok(())
+    }
+}
+
+fn sync_if_present(path: &Path) -> Result<()> {
+    match File::open(path) {
+        Ok(file) => Ok(file.sync_all()?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(crate) fn state(root: &Path) -> Arc<State> {
     static ARCHIVES: OnceLock<Mutex<std::collections::HashMap<PathBuf, Weak<State>>>> =
         OnceLock::new();
@@ -173,6 +207,36 @@ impl Archive {
         file::sync_directory(&self.paths.index_dir())?;
         let _ = directory.keep();
         Ok(files)
+    }
+
+    /// Installs a replacement only if the archive still matches the replayed
+    /// position. The callback switches writer routing before new reads start.
+    pub(crate) fn publish_replacement(
+        &self,
+        files: &IndexFiles,
+        position: Position,
+        on_selected: impl FnOnce(),
+    ) -> Result<bool> {
+        let InstalledIndex::Current { archive, .. } = self.index_state()?.installed else {
+            return Err(StoreError::internal("there is no serving index to replace"));
+        };
+        let selection = prepare_selector(&self.paths, &files.path)?;
+        let published = select(self, &selection, false, Some(position), || {
+            {
+                let mut state = self.index_build.inner.locked();
+                state.files = Some(IndexState {
+                    installed: InstalledIndex::Current { archive, position },
+                });
+                state.prepared_index = None;
+            }
+            on_selected();
+        });
+        if matches!(published, Ok(true)) {
+            // Rename made the selection visible. A failed directory sync
+            // cannot put the old writer back in service in this process.
+            finish_selection(&self.paths)?;
+        }
+        published
     }
 
     /// The index file: `index/index.db`.
@@ -371,7 +435,7 @@ fn install_empty(
     step("installing the empty index");
     // The archive is unchanged when only its index schema changes.
     let reset_scope = !matches!(start, IndexStart::BaseChanged);
-    select(archive, &selection, reset_scope, None)?;
+    select(archive, &selection, reset_scope, None, || {})?;
     // On a sync failure the selector still names this directory.
     let _ = generation.keep();
     finish_selection(paths)?;
@@ -387,7 +451,13 @@ fn prepare_selector(paths: &crate::paths::HomePaths, candidate: &Path) -> Result
         .file_name()
         .ok_or_else(|| StoreError::internal("an index directory has no name"))?;
     let selection = directory.join("select");
-    symlink(Path::new(name).join("index.db"), &selection)?;
+    let target = Path::new(name).join("index.db");
+    if let Err(error) = symlink(&target, &selection)
+        && (error.kind() != std::io::ErrorKind::AlreadyExists
+            || fs::read_link(&selection).as_ref().ok() != Some(&target))
+    {
+        return Err(error.into());
+    }
     file::sync_directory(directory)?;
     file::sync_directory(&paths.index_dir())?;
     Ok(selection)
@@ -400,6 +470,7 @@ fn select(
     selection: &Path,
     reset_scope: bool,
     replayed: Option<Position>,
+    on_selected: impl FnOnce(),
 ) -> Result<bool> {
     let paths = &archive.paths;
     crate::fault::check(
@@ -421,6 +492,7 @@ fn select(
         archive.read_scope.finish_reset();
     }
     published?;
+    on_selected();
     Ok(true)
 }
 
@@ -453,18 +525,20 @@ fn can_collect(directory: &File) -> Result<bool> {
     }
 }
 
-/// Collects unselected index files once their handles are gone.
-pub(crate) fn sweep(archive: &Archive) -> Result<()> {
+/// Collects unselected index files once their handles are gone. Returns false
+/// if some files are still held and can be collected on a later turn.
+pub(crate) fn sweep(archive: &Archive) -> Result<bool> {
     let paths = &archive.paths;
     let root = paths.index_dir().canonicalize()?;
     let directory = File::open(&root)?;
     if !can_collect(&directory)? {
-        return Ok(());
+        return Ok(false);
     }
     let selected = paths.index_db().canonicalize()?;
     let selected_directory = selected
         .parent()
         .ok_or_else(|| StoreError::internal("the selected index has no directory"))?;
+    let mut all_released = true;
     for entry in fs::read_dir(&root)? {
         let entry = entry?;
         if generation_name(&entry.file_name())
@@ -474,6 +548,8 @@ pub(crate) fn sweep(archive: &Archive) -> Result<()> {
             let old = File::open(entry.path())?;
             if can_collect(&old)? {
                 fs::remove_dir_all(entry.path())?;
+            } else {
+                all_released = false;
             }
         }
     }
@@ -498,7 +574,7 @@ pub(crate) fn sweep(archive: &Archive) -> Result<()> {
             crate::search::files::sweep(&selected)?;
         }
     }
-    Ok(())
+    Ok(all_released)
 }
 
 /// A connection for creating the empty index: a rollback journal on disk

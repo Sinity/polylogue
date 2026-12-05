@@ -297,7 +297,7 @@ pub fn start(
             "codex".into(),
             act_reports,
         ),
-        writes,
+        serving_writer: Arc::new(std::sync::RwLock::new(writes)),
         loop_tx: Mutex::new(tx.clone()),
         status: Arc::clone(&status),
         captures_sources: settings.reads_sources,
@@ -346,7 +346,7 @@ pub fn start(
     steps.next("starting the scope worker");
     runtime.scope = Some(crate::daemon::scope::ScopeWorker::start(
         Arc::clone(&runtime.daemon),
-        Some(runtime.daemon.writes.content_and_authored_commits()),
+        Some(runtime.daemon.writer().content_and_authored_commits()),
         runtime.worker_events.clone(),
     )?);
     // A failed register sync stops the writer; the daemon then stops too,

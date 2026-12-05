@@ -2952,6 +2952,15 @@ impl Engine {
             if self.archive.stop().is_cancelled() {
                 return Ok(self.stopped(summary));
             }
+            if self.collect_indexes && self.replacement.is_none() {
+                self.collect_indexes = match self.writer.collect_indexes() {
+                    Ok(all_released) => !all_released,
+                    Err(error) => {
+                        polylogue_store::log!(warning, "collecting unused index files: {error}");
+                        false
+                    }
+                };
+            }
             discover |= self.take_watched(&mut notices.paths, &mut watch_errors);
             changed.extend(notices.paths.iter().cloned());
             discover |= self.source_walk_pending();
@@ -3090,6 +3099,9 @@ impl Engine {
                 s.passes += 1;
                 s.busy = pending || summarizing;
             });
+            if self.replacement_ready() {
+                self.finish_replacement();
+            }
             if lifetime == Lifetime::UntilIdle {
                 // A repeated failure has already been reported. The full
                 // discovery request may still be set because neither turn
@@ -3216,7 +3228,10 @@ impl Engine {
                     Err(RecvTimeoutError::Timeout) => continue,
                     msg => msg,
                 }
-            } else if !self.config.reads_sources && (!pending || waits_for_change) {
+            } else if !self.config.reads_sources
+                && !self.collect_indexes
+                && (!pending || waits_for_change)
+            {
                 requests.recv()
             } else if waits_for_change {
                 let remaining = self
@@ -3316,6 +3331,17 @@ impl Engine {
         summary: &mut RunSummary,
         notices: &mut FileNotices,
     ) {
+        match message {
+            LoopMsg::ReplaceIndex { serving, reply } => {
+                self.replace_index(serving, reply);
+                return;
+            }
+            LoopMsg::ReplacementReady => {
+                self.finish_replacement();
+                return;
+            }
+            _ => {}
+        }
         if let LoopMsg::Sweep = message {
             self.catch_up.restart();
             return;
@@ -3420,6 +3446,9 @@ impl Engine {
     }
 
     fn stopped(&mut self, summary: RunSummary) -> RunSummary {
+        if let Some(replacement) = self.replacement.take() {
+            replacement.join();
+        }
         self.captures = Databases::default();
         self.wake = None;
         self.requests = None;

@@ -130,7 +130,7 @@ fn listings_and_read_pages_name_an_unparsed_file() {
         batch.length = bytes.len() as u64;
         batch.parse.clear();
         let prepared = r.w.daemon.archive.prepare_bytes(bytes.as_bytes()).unwrap();
-        r.w.daemon.writes.store_bytes(prepared, batch).unwrap();
+        r.w.daemon.writer().store_bytes(prepared, batch).unwrap();
     }
     // Measure coverage for the fixture inputs before checking its rendered reasons.
     r.w.daemon

@@ -10,7 +10,7 @@ use serde_json::json;
 
 fn write(d: &Daemon, id: &str, annotation: NewAnnotation) {
     let outcome = d
-        .writes
+        .writer()
         .archive()
         .user(polylogue_store::fixture::authored::operator_request(
             id.into(),
@@ -487,7 +487,7 @@ fn write_at(d: &Daemon, id: &str, annotation: NewAnnotation, at: Timestamp) {
         },
     );
     request.at = at;
-    d.writes.archive().user(request).unwrap();
+    d.writer().archive().user(request).unwrap();
 }
 
 #[test]
@@ -538,7 +538,7 @@ fn ordinary_session_annotation_times_keep_old_new_withdrawn_and_expired_versions
         unknown.created_at = None;
         unknown.value = Some(json!("undated note"));
         d.daemon
-            .writes
+            .writer()
             .archive()
             .restore_annotation(unknown, None)
             .unwrap();

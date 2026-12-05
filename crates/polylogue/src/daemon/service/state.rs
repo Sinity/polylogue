@@ -4,7 +4,7 @@ use polylogue_engine::{LoopMsg, SharedLoopStatus};
 use polylogue_model::LockExt as _;
 use polylogue_store::{Archive, ReadPool, WriterSender};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 /// What request handlers share.
@@ -27,7 +27,7 @@ pub struct Daemon {
     pub(crate) advisories: crate::advisory::Cooldowns,
     /// Every write: user writes (notes, deliveries, settings) reach the
     /// archive files' writers, parsed rows the index writer.
-    pub(crate) writes: WriterSender,
+    pub(super) serving_writer: Arc<RwLock<WriterSender>>,
     /// Live-session acts: the mailbox, resumed runs and hosted sessions.
     pub(crate) acts: crate::live_acts::LiveActs,
     pub(super) loop_tx: Mutex<crossbeam_channel::Sender<LoopMsg>>,
@@ -42,6 +42,15 @@ pub struct Daemon {
     /// The web reader's listener while it serves, for `status`.
     pub(crate) web: crate::web::Listening,
     pub(in crate::daemon) idle_gate: crate::daemon::idle::IdleGate,
+}
+
+impl Daemon {
+    pub(crate) fn writer(&self) -> WriterSender {
+        self.serving_writer
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
 }
 
 /// How long a stop gives running requests, from the moment new ones are

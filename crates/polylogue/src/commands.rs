@@ -528,6 +528,14 @@ pub static COMMANDS: &[Command] = &[
         ..CLI
     },
     Command {
+        name: "rebuild-index",
+        help: "Build an index from stored inputs while the existing one serves, then install the replacement",
+        reason: "Replace the installed index from the archive's originals while capture and reads continue",
+        run: CommandRunner::Daemon(daemon::<H::RebuildIndex>()),
+        writes: true,
+        ..CLI
+    },
+    Command {
         name: "daemon",
         help: "Run the daemon in the foreground",
         run: configured_local::<local::arguments::Daemon>(local::daemon),

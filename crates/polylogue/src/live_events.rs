@@ -1223,7 +1223,7 @@ pub(crate) fn run(
     let mut git_lines = PendingLines::new("git", "git", std::sync::Arc::clone(&daemon.live_spool));
     let mut live_clock = LiveClock::default();
     let mut commit_watcher = CommitWatcher::default();
-    let commits = daemon.writes.completion_commits();
+    let commits = daemon.writer().completion_commits();
     let mut roots = Vec::new();
     let mut edited_files = Vec::new();
     let mut refreshed: Option<Instant> = None;
@@ -1255,7 +1255,7 @@ pub(crate) fn run(
             crate::daemon::service::acts::finish_ended(&daemon, now_ms, false);
         }
         if !due.is_empty() {
-            let _ = daemon.writes.live_clock(due);
+            let _ = daemon.writer().live_clock(due);
         }
         let mut process_lines = watcher.update_roots(&roots, now);
         process_lines.extend(watcher.sample(now, Instant::now()));

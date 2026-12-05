@@ -58,7 +58,7 @@ fn recover(
 }
 
 pub(super) async fn run(d: Arc<Daemon>, stop: CancellationToken) -> Result<(), HeldNoticeBody> {
-    let writes = &d.writes;
+    let writes = &d.writer();
     // The subscription precedes both startup snapshots. It carries wakeups,
     // not work counters or observation timestamps to rely on.
     let commits = writes.completion_commits();

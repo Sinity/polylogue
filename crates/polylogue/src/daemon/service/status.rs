@@ -117,11 +117,11 @@ impl StatusSnapshot {
         if let Ok(files) = &snapshot.files
             && previous.as_ref() != Some(files)
         {
-            d.writes.record_file_census(files.clone());
+            d.writer().record_file_census(files.clone());
         }
         let runs = polylogue_store::activity::take_finished_runs();
         if !runs.is_empty() {
-            d.writes.record_stage_runs(runs);
+            d.writer().record_stage_runs(runs);
         }
         if let Ok(runs) = reader.stage_runs() {
             polylogue_store::activity::set_earlier_runs(runs);
@@ -444,7 +444,7 @@ fn compose(
                 .as_ref()
                 .is_some_and(|files| !files.from_previous_run)
             && !polylogue_model::missing::degrades(&missing)
-            && snapshot.commits_read >= d.writes.commits_made();
+            && snapshot.commits_read >= d.writer().commits_made();
     }
     status.missing = missing;
     let mut answer = finish(status, whole_log, details, problems);
@@ -708,7 +708,7 @@ fn loop_status(d: &Daemon, details: bool) -> polylogue_engine::LoopStatus {
 
 fn pending_writes(d: &Daemon) -> crate::protocol::status::PendingWrites {
     let delivery_outcomes = d
-        .writes
+        .writer()
         .archive()
         .pending_deliveries()
         .iter()

@@ -977,7 +977,7 @@ fn ordered_read_stream_preserves_degraded_read_outcome() {
     batch.length = bytes.len() as u64;
     batch.parse.clear();
     let prepared = d.daemon.archive.prepare_bytes(bytes.as_bytes()).unwrap();
-    d.daemon.writes.store_bytes(prepared, batch).unwrap();
+    d.daemon.writer().store_bytes(prepared, batch).unwrap();
     let missing = d
         .daemon
         .reads
@@ -1342,7 +1342,7 @@ fn an_owned_save_finishes_atomically_after_deadline_then_stops_later_steps() {
     let d = test_daemon::start("atomic Save ownership");
     let pause = d
         .daemon
-        .writes
+        .writer()
         .pause_user_dispatch_for_test("owned-save-1", DispatchStage::Owned);
     let limit = ReadLimit::new(Duration::from_secs(2), Default::default());
     let request = Call::new(

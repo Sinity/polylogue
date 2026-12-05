@@ -985,7 +985,7 @@ fn continuation_pages_write_nothing() {
     // takes in those archive commits with a commit of its own, after them:
     // the read position is taken once it has.
     d.set("browser.actions", "on");
-    let writes = &d.daemon.writes;
+    let writes = &d.daemon.writer();
     writes
         .followed(writes.archive().committed_position(), None)
         .unwrap();

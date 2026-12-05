@@ -129,7 +129,9 @@ An upgrade is a version change in `status` and, when a release changed a parser 
 
 ### Rebuilding the index
 
-Rebuilding the index is catch-up started from an empty index. It happens when there is no `index/` (deleting it while the daemon is stopped is how an operator asks for it), when the index belongs to another archive or has taken in commits the archive lacks, and when a release changes the index's `base` group. The daemon starts with recent inputs across source formats, then walks the archive newest first ([catch-up](architecture.md#one-path)). Sessions and search results become readable as their own rows and search entries commit. Replies say what is still missing, and `status` shows each stage with its time left. A stop keeps every committed parse and the next start continues. Original input bytes, authored records and paid vectors are in `archive/` and are never touched by it.
+Run `polylogue rebuild-index` with the daemon running to rebuild a usable index. It needs room for both file sets while the replacement is built. The installed index keeps serving while capture and authored writes continue. The command reports the input and authored positions included when the replacement is installed. A read that already opened the old index finishes on those files. Its cursor expires when used on the replacement. The old files are released after their readers finish. A stop before selection leaves the installed index serving at the next start and discards the unfinished replacement.
+
+If there is no usable index at startup, the daemon installs an empty one and fills it with the same catch-up loop. This happens with a missing index, one from another archive, one that contains commits the archive lacks, or one whose `base` group the running version cannot read. The daemon starts with recent inputs across source formats, then walks older inputs ([catch-up](architecture.md#one-path)). Sessions and search results become readable as they commit. A stop keeps the work already installed. Rebuilds preserve original input bytes, authored records and paid vectors.
 
 ### Moving to a new layout
 

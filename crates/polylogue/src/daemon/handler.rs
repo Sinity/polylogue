@@ -165,7 +165,7 @@ impl Call<'_> {
             .unwrap_or_else(|| ReadLimit::without_deadline(self.limit.cancellation.clone()));
         Ok(match self.after_write {
             Some(position) => {
-                reads.checkout_after(&self.daemon.writes, position, self.lane, &limit)?
+                reads.checkout_after(&self.daemon.writer(), position, self.lane, &limit)?
             }
             None => reads.checkout(self.lane, &limit)?,
         })

@@ -38,7 +38,7 @@ fn stop_during_a_pass_keeps_committed_rows() {
     );
     // What the worker handed over before the held parse is committed by the
     // writer's own threads; wait for that commit before cancelling.
-    daemon.daemon.writes.flush_rows().unwrap();
+    daemon.daemon.writer().flush_rows().unwrap();
     // The held parser returns once the stop is made; the stop does not wait
     // for the queued sessions.
     let _release = daemon.daemon.archive.stop().on_cancel(fault::release);
@@ -304,7 +304,7 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
     assert!(fault::wait_held_within(Duration::from_secs(30)));
     // What the worker handed over before the held parse is stored and
     // committed by the writer's own threads; wait for them, not the pool.
-    runtime.daemon.writes.flush_rows().unwrap();
+    runtime.daemon.writer().flush_rows().unwrap();
     let reader = runtime.daemon.reads.reader().unwrap();
     for (id, shown) in [
         ("claude-code:claude-new", 1),
@@ -499,7 +499,7 @@ fn pending_summaries(root: &std::path::Path) -> i64 {
 fn a_stop_during_derivation_leaves_the_session_due_and_restart_derives_it() {
     let mut daemon = crate::test_daemon::start_with_workers("before derivation", 1);
     let root = daemon.dir.path().join("archive");
-    let pause = daemon.daemon.writes.pause_derive_for_test();
+    let pause = daemon.daemon.writer().pause_derive_for_test();
     std::fs::write(
         daemon.home.join(".claude/projects/-p/derive.jsonl"),
         polylogue_testkit::claude_user("d1", "derive", "a session to derive"),

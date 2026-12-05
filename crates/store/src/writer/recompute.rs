@@ -79,6 +79,7 @@ impl IndexWriterThread {
         };
         tx.commit()?;
         self.commits
+            .locked()
             .committed(crate::completion::CommittedParts::CONTENT);
         Ok(count)
     }
@@ -115,6 +116,7 @@ impl IndexWriterThread {
         }
         tx.commit()?;
         self.commits
+            .locked()
             .committed(crate::completion::CommittedParts::CONTENT);
         self.search.wake();
         self.derive.request(derive_thread::DeriveWaiter::Nobody);

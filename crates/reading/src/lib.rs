@@ -180,7 +180,7 @@ pub trait ReadServices {
         deadline: Deadline,
     ) -> Result<ReadyCall, Error>;
     fn attachment_call(&self, at: &AttachmentPlace) -> Result<ReadyCall, Error>;
-    fn writer(&self) -> Option<&WriterSender>;
+    fn writer(&self) -> Option<WriterSender>;
 }
 pub struct CompileInput<'a> {
     pub options: polylogue_store::query::Options,
@@ -592,7 +592,7 @@ fn record_read<T>(
     let (object, run) = compiled_run(reader, operation, request, reading, compiled)?;
     let hash = run.binding_hash().map_err(Error::internal)?;
     execution::record(
-        writer,
+        &writer,
         operation.parent_lifetime(),
         Some(object),
         run,

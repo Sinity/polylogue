@@ -125,7 +125,12 @@ fn a_private_index_replays_archived_bytes_while_the_serving_writer_stays_open() 
     assert_catalogued(&serving, &hashed_blobs::Hash(hash.0), false);
     assert!(!path.exists());
 
-    let mut replacement = serving.start_replacement().unwrap();
+    let mut replacement = Engine::for_replay(
+        serving.config.clone(),
+        serving.archive.clone(),
+        serving.writer(),
+    )
+    .unwrap();
     assert_eq!(reader.read_position().unwrap(), before);
     let request = polylogue_store::fixture::authored::operator_request(
         "replacement-setting".into(),

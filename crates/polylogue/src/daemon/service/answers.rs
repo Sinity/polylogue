@@ -189,7 +189,7 @@ pub(crate) fn context(
     };
     // Read pending records before opening the snapshot, so every accepted
     // delivery is represented here or in the committed rows we read.
-    let pending_deliveries = d.writes.archive().pending_deliveries();
+    let pending_deliveries = d.writer().archive().pending_deliveries();
     let pending_refs: Vec<_> = pending_deliveries
         .iter()
         .filter_map(|pending| match (&pending.write, ask.recipient()) {
@@ -385,7 +385,7 @@ pub(crate) fn delivery_event(
         ),
     };
     let id = request.id.clone();
-    match d.writes.archive().accept_delivery(request) {
+    match d.writer().archive().accept_delivery(request) {
         Ok(written) => {
             d.acts.watch_delivery(&id, written);
             Answer::ok(serde_json::json!({ "id": id, "queued": true }))
@@ -425,16 +425,14 @@ pub(crate) fn submit_result(
     w: UserWrite,
     selected_scope: Option<polylogue_store::ReadScopeToken>,
 ) -> Answer<Committed<user_writes::WriteResult>> {
-    let accepted = || -> Result<_, Failure> {
-        let writes = &d.writes;
-        invocation.check_parent_lifetime()?;
-        crate::daemon::handler::hand_over("write")?;
-        Ok(writes)
-    };
-    let writes = match accepted() {
-        Ok(writes) => writes,
-        Err(failure) => return failure.answer(),
-    };
+    if let Err(failure) = invocation
+        .check_parent_lifetime()
+        .map_err(Failure::from)
+        .and_then(|()| crate::daemon::handler::hand_over("write"))
+    {
+        return failure.answer();
+    }
+    let writes = d.writer();
     let request = invocation.request(request_id, w);
     let preparation = authored_preparation();
     match writes.archive().submit(
@@ -598,7 +596,7 @@ pub(crate) fn query_targets_in(
             },
         };
         let hash = run.binding_hash().map_err(Failure::internal)?;
-        let writes = &d.writes;
+        let writes = &d.writer();
         operation.check_parent_lifetime()?;
         polylogue_reading::execution::record(
                 writes,
