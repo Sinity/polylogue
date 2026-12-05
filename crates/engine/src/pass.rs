@@ -1704,7 +1704,7 @@ impl Engine {
                             c.state.parsed_to(),
                             None,
                             false,
-                        )?;
+                        );
                         pass.errors.push(refused_input(&c.input, &reason));
                         self.record_stop(
                             &mut plan,
@@ -1744,7 +1744,7 @@ impl Engine {
                 from.unwrap_or(0),
                 facts,
                 tracked,
-            )?;
+            );
             plan.input_finished = c.imported;
             // Replaying an unwatched chain is catch-up, even for a live source.
             if tracked && origin.arrival == polylogue_sources::Arrival::Live {
@@ -1847,7 +1847,7 @@ impl Engine {
             from,
             facts,
             true,
-        )?;
+        );
         // A watched path planned to be read counts as looked at.
         self.planned.insert(path.to_path_buf());
         Ok(Some(plan))
@@ -1859,7 +1859,7 @@ impl Engine {
     /// reads whole documents always starts at 0. The parser state itself is
     /// restored as the plan starts ([`Engine::load_stored`]).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn reparse_plan(
+    fn reparse_plan(
         &self,
         path: PathBuf,
         origin: &'static OriginSpec,
@@ -1870,7 +1870,7 @@ impl Engine {
         from: u64,
         facts: Option<FileFacts>,
         tracked: bool,
-    ) -> Result<Plan, EngineError> {
+    ) -> Plan {
         let parser = (origin.open)(&path);
         let resumes = matches!(parser, Some(polylogue_sources::Parse::Lines(_)))
             || parser.as_ref().is_some_and(|p| p.is_capture_log());
@@ -1893,13 +1893,11 @@ impl Engine {
             tracked,
         );
         plan.replace = replaces(state, origin) && parse_pos == 0;
-        Ok(plan)
+        plan
     }
 
-    /// Loads a plan's stored bytes as it starts ([`pool::Bytes::Unloaded`]).
-    /// False while they are still being written: the plan waits for a later
-    /// pass.
-    pub(crate) fn load_stored(&self, plan: &mut Plan) -> Result<bool, EngineError> {
+    /// Opens stored bytes and restores the parser's state, when resuming.
+    fn load_stored(&self, plan: &mut Plan) -> Result<(), EngineError> {
         if matches!(plan.source, pool::Bytes::File) {
             if plan.parser_state.is_none()
                 && plan.parse_pos > 0
@@ -1916,7 +1914,7 @@ impl Engine {
                     &plan.origin.parse_version(),
                 )?;
             }
-            return Ok(true);
+            return Ok(());
         }
         let pool::Bytes::Unloaded {
             chain,
@@ -1924,12 +1922,12 @@ impl Engine {
             mut decoded,
         } = plan.source
         else {
-            return Ok(true);
+            return Ok(());
         };
+        let reader = self.reads.reader()?;
         if plan.parse_pos > 0 && !whole(plan.origin, &plan.path) {
             // Planned to go on from the stored state: the parser's carried
             // state there is restored, or the chain is parsed from its start.
-            let reader = self.reads.reader()?;
             plan.parser_state = self.restored_parser_state(
                 &reader,
                 &plan.input.id,
@@ -1945,10 +1943,7 @@ impl Engine {
                 decoded = false;
             }
         }
-        let stored = self
-            .reads
-            .reader()?
-            .stored_chain(&plan.input.id, chain, length)?;
+        let stored = reader.stored_chain(&plan.input.id, chain, length)?;
         plan.source = if decoded {
             pool::Bytes::Import(Arc::new(Mutex::new(read::ImportedBlobReader::from_chain(
                 stored,
@@ -1957,7 +1952,7 @@ impl Engine {
         } else {
             pool::Bytes::Stored(Arc::new(stored))
         };
-        Ok(true)
+        Ok(())
     }
 
     /// Readies a plan for reading: the captured authored records and local
@@ -2482,9 +2477,7 @@ impl Engine {
                         waiting.insert(index, plan);
                         break;
                     }
-                    if !self.load_stored(&mut plan)? {
-                        continue;
-                    }
+                    self.load_stored(&mut plan)?;
                     if plan.finished() {
                         self.finish_plan(plan, pass);
                         continue;
