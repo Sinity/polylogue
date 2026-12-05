@@ -130,8 +130,8 @@ fn a_private_index_replays_archived_bytes_while_the_serving_writer_stays_open() 
     let request = polylogue_store::fixture::authored::operator_request(
         "replacement-setting".into(),
         polylogue_model::user::UserWrite::SetSetting {
-            key: "test-replacement".into(),
-            value: "kept".into(),
+            key: "browser.actions".into(),
+            value: "on".into(),
             machine: None,
         },
     );
@@ -149,6 +149,12 @@ fn a_private_index_replays_archived_bytes_while_the_serving_writer_stays_open() 
             .projected_archive_position()
             .unwrap()
             .index_covers(&through)
+    );
+    assert!(
+        rebuilt
+            .user_request("replacement-setting")
+            .unwrap()
+            .is_some()
     );
     assert_ne!(
         rebuilt.read_position().unwrap().index_instance,
