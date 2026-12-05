@@ -80,6 +80,7 @@ fn marker_environment(marker: &Path) -> Vec<(&'static str, PathBuf)> {
         ("HOME", marker.to_owned()),
         ("CLAUDE_CONFIG_DIR", marker.join(".claude")),
         ("CODEX_HOME", marker.join(".codex")),
+        ("CODEX_SQLITE_HOME", marker.join(".codex")),
         ("HERMES_HOME", marker.join(".hermes")),
         ("XDG_CONFIG_HOME", marker.join(".config")),
         ("XDG_DATA_HOME", marker.join(".local/share")),
@@ -236,7 +237,11 @@ fn cargo_xtask_run_serves_its_scratch_archive_and_stops_with_its_daemon() {
         .envs(marker_environment(&marker).into_iter().filter(|(name, _)| {
             matches!(
                 *name,
-                "CLAUDE_CONFIG_DIR" | "CODEX_HOME" | "HERMES_HOME" | "POLYLOGUE_LISTEN"
+                "CLAUDE_CONFIG_DIR"
+                    | "CODEX_HOME"
+                    | "CODEX_SQLITE_HOME"
+                    | "HERMES_HOME"
+                    | "POLYLOGUE_LISTEN"
             )
         }))
         .stdin(Stdio::null())

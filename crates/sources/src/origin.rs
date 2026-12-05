@@ -364,19 +364,6 @@ pub fn variable_roots() -> Vec<(&'static str, Root)> {
     roots
 }
 
-/// The environment of a run over a synthetic home: `HOME` and every root
-/// variable set to where that root lies under `home`, so discovery reads
-/// nothing outside it whatever the calling environment holds.
-pub fn synthetic_home_environment(home: &Path) -> Vec<(&'static str, PathBuf)> {
-    std::iter::once(("HOME", home.to_path_buf()))
-        .chain(
-            variable_roots()
-                .into_iter()
-                .map(|(variable, root)| (variable, home.join(root.default))),
-        )
-        .collect()
-}
-
 /// What is stored for a file found at an origin's location.
 #[derive(Debug, Clone, Copy)]
 pub enum Capture {
