@@ -338,11 +338,7 @@ fn stored_reading_validation_uses_logical_lengths_without_archive_writes() {
     }))
     .unwrap();
     for (chain, length) in [(1, 0), (2, 0), (2, 100), (2, 200), (4, 10)] {
-        let stored = crate::archive::writer::captured::replay_receipt(
-            &conn,
-            &prepared("input", chain, length).batch,
-        )
-        .unwrap();
+        let stored = replay_receipt(&conn, &prepared("input", chain, length).batch).unwrap();
         assert_eq!(
             (
                 stored.chain,
@@ -362,10 +358,18 @@ fn stored_reading_validation_uses_logical_lengths_without_archive_writes() {
         prepared("input", 1, u64::MAX),
     ] {
         assert!(matches!(
-            crate::archive::writer::captured::replay_receipt(&conn, &item.batch),
+            replay_receipt(&conn, &item.batch),
             Err(StoreError::Invalid(_) | StoreError::Internal(_))
         ));
     }
+}
+
+fn replay_receipt(conn: &Connection, batch: &Batch) -> Result<StoredInput> {
+    Ok(
+        crate::archive::writer::captured::replay_receipts(conn, std::iter::once(batch))?
+            .pop()
+            .expect("one replay group member"),
+    )
 }
 
 fn validation_steps(revisions: usize) -> usize {
@@ -391,11 +395,7 @@ fn validation_steps(revisions: usize) -> usize {
         }),
     )
     .unwrap();
-    let stored = crate::archive::writer::captured::replay_receipt(
-        &conn,
-        &prepared("input", 1, revisions as u64).batch,
-    )
-    .unwrap();
+    let stored = replay_receipt(&conn, &prepared("input", 1, revisions as u64).batch).unwrap();
     assert_eq!(stored.length, revisions as u64);
     conn.progress_handler(0, None::<fn() -> bool>).unwrap();
     count.load(Ordering::Relaxed)

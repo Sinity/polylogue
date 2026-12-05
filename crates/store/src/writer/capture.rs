@@ -757,11 +757,11 @@ fn read_replay_receipts(
     {
         return Ok(None);
     }
-    let stored = group
-        .iter()
-        .map(|item| crate::archive::writer::captured::replay_receipt(&snapshot, &item.batch))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Some(stored))
+    crate::archive::writer::captured::replay_receipts(
+        &snapshot,
+        group.iter().map(|item| &item.batch),
+    )
+    .map(Some)
 }
 
 /// Takes in what the index keeps of inputs.db commits after `after` through
