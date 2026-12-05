@@ -63,15 +63,16 @@ pub(super) struct DeriveThread {
 
 impl DeriveThread {
     pub(super) fn start(
+        files: Arc<IndexFiles>,
         queue: WriterQueue,
         stopping: crate::cancellation::Cancellation,
         cache_mib: i64,
     ) -> Result<Self> {
         let (requests, rx) = channel::<DeriveWaiter>();
-        let files = Arc::clone(&queue.files);
         let interrupt = Arc::new(Mutex::new(None));
         let thread = Worker {
             cache_mib,
+            files: Arc::clone(&files),
             queue,
             stopping: stopping.clone(),
             interrupt: Arc::clone(&interrupt),
@@ -146,6 +147,7 @@ impl Drop for DeriveThread {
 
 struct Worker {
     cache_mib: i64,
+    files: Arc<IndexFiles>,
     queue: WriterQueue,
     stopping: crate::cancellation::Cancellation,
     interrupt: Arc<Mutex<Option<rusqlite::InterruptHandle>>>,
@@ -328,7 +330,7 @@ impl Worker {
             let conn = self
                 .queue
                 .location
-                .open_index_connection(&self.queue.files.path)?;
+                .open_index_connection(&self.files.path)?;
             conn.pragma_update(None, "cache_size", -(self.cache_mib * 1024))?;
             let stopping = self.stopping.clone();
             conn.progress_handler(10_000, Some(move || stopping.is_cancelled()))?;
@@ -358,7 +360,7 @@ impl Worker {
                     slots,
                     submit: workers.submit,
                     archive: self.queue.location.clone(),
-                    path: self.queue.files.path.clone(),
+                    path: self.files.path.clone(),
                     cache_mib: remote_cache / slots as i64,
                     row_budget: self.queue.location.memory_budget().summary_work_rows(),
                     stop: self.stopping.clone(),

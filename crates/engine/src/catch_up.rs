@@ -97,6 +97,12 @@ impl CatchUp {
         self.again = true;
     }
 
+    pub(crate) fn covers(&self, inputs: u64) -> bool {
+        self.finished
+            .as_ref()
+            .is_some_and(|sweep| sweep.through >= inputs)
+    }
+
     fn has_pending(&self, versions: &[(String, String)]) -> bool {
         self.running.is_some()
             || self.again

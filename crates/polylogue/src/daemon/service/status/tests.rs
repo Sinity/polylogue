@@ -94,7 +94,7 @@ fn status_is_not_caught_up_when_it_cannot_read_completeness() {
     let daemon = crate::test_daemon::start("synthetic source");
     daemon.wait_for(|status| status["caught_up"] == true);
     let d = &daemon.daemon;
-    let mut snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), d.writes.commits_made());
+    let mut snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), d.writer().commits_made());
     snapshot.missing = Err(polylogue_store::StoreError::ScopeChanged);
     let reply = compose(
         d,
@@ -181,7 +181,7 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
         assert_eq!(value["caught_up"], false);
 
         let reader = d.reads.reader().unwrap();
-        let commits = d.writes.commits_made();
+        let commits = d.writer().commits_made();
         d.status_snapshot.refresh(d, &reader, commits);
         let (value, vector_reply) = (
             crate::test_answers::ok(waiting.join().unwrap()),
@@ -213,7 +213,7 @@ fn a_current_status_does_not_inherit_a_replaced_scope_read() {
     let old = d.archive.scope_token().unwrap();
     d.archive.advance_index_instance_for_test().unwrap();
     d.status_snapshot
-        .refresh(d, &d.reads.reader().unwrap(), d.writes.commits_made());
+        .refresh(d, &d.reads.reader().unwrap(), d.writer().commits_made());
 
     let events = CommitEvents::default();
     let subscription = events.subscribe();
@@ -700,7 +700,7 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
     let d = &runtime.daemon;
     let _server = crate::daemon::server::Server::start(std::sync::Arc::clone(d)).unwrap();
     let machine = "synthetic-walk";
-    d.writes
+    d.writer()
         .coverage(FileWalk {
             version: 1,
             machine: machine.into(),
@@ -929,7 +929,7 @@ fn drive_revision_gaps_are_reported_without_degrading_caught_up_status() {
         spool.join(".revisions.json"),
         br#"{"version":1,"accepted":{"synthetic-prompt":"head"},"undownloadable_revisions":{"synthetic-prompt":{"old":"2026-05-17T12:01:00Z","older":"2026-05-17T12:00:00Z"}}}"#,
     ).unwrap();
-    let snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), d.writes.commits_made());
+    let snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), d.writer().commits_made());
     let reply = compose(
         d,
         crate::protocol::status::FiguresFrom::Snapshot {

@@ -9,6 +9,7 @@
 //! from disk on each use.
 
 use crate::ConnExt as _;
+use crate::archive::writer::Position;
 use crate::index::file::{self, IndexStart, IndexState, InstalledIndex};
 use crate::{Result, StoreError, archive::Archive};
 use polylogue_model::LockExt;
@@ -61,6 +62,40 @@ pub(crate) struct IndexFiles {
     pub(crate) census: crate::read::completeness::CensusCache,
     pub(crate) summaries: crate::summary::ask::SummaryWorkerHandle,
     _pin: File,
+}
+
+impl IndexFiles {
+    /// Makes the built index, its text entries and content durable before
+    /// changing the selector. A SQLite checkpoint may be copying a WAL into
+    /// its database, so sync both files and let SQLite order that copy.
+    pub(crate) fn sync(&self) -> Result<()> {
+        let index = super::open_read_connection(&self.path)?;
+        let search = crate::search::files::paths(&index)?
+            .ok_or_else(|| StoreError::internal("the replacement has no full-text files"))?;
+        for path in std::iter::once(&self.path).chain(search.iter()) {
+            sync_if_present(&file::with_suffix(path, "-wal"))?;
+            File::open(path)?.sync_all()?;
+        }
+        if let Some(child) = search.first().and_then(|path| path.parent()) {
+            file::sync_directory(child)?;
+            if let Some(parent) = child.parent() {
+                file::sync_directory(parent)?;
+            }
+        }
+        sync_if_present(&file::with_suffix(
+            &self.path,
+            crate::content::CONTENT_SUFFIX,
+        ))?;
+        Ok(())
+    }
+}
+
+fn sync_if_present(path: &Path) -> Result<()> {
+    match File::open(path) {
+        Ok(file) => Ok(file.sync_all()?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub(crate) fn state(root: &Path) -> Arc<State> {
@@ -172,6 +207,36 @@ impl Archive {
         file::sync_directory(&self.paths.index_dir())?;
         let _ = directory.keep();
         Ok(files)
+    }
+
+    /// Installs a replacement only if the archive still matches the replayed
+    /// position. The callback switches writer routing before new reads start.
+    pub(crate) fn publish_replacement(
+        &self,
+        files: &IndexFiles,
+        position: Position,
+        on_selected: impl FnOnce(),
+    ) -> Result<bool> {
+        let InstalledIndex::Current { archive, .. } = self.index_state()?.installed else {
+            return Err(StoreError::internal("there is no serving index to replace"));
+        };
+        let selection = prepare_selector(&self.paths, &files.path)?;
+        let published = select(self, &selection, false, Some(position), || {
+            {
+                let mut state = self.index_build.inner.locked();
+                state.files = Some(IndexState {
+                    installed: InstalledIndex::Current { archive, position },
+                });
+                state.prepared_index = None;
+            }
+            on_selected();
+        });
+        if matches!(published, Ok(true)) {
+            // Rename made the selection visible. A failed directory sync
+            // cannot put the old writer back in service in this process.
+            finish_selection(&self.paths)?;
+        }
+        published
     }
 
     /// The index file: `index/index.db`.
@@ -364,43 +429,80 @@ fn install_empty(
     mut step: impl FnMut(&'static str),
 ) -> Result<Connection> {
     let paths = &archive.paths;
-    let parent = paths.index_dir();
     let generation = create_empty(archive, start, id, &mut step)?;
     let candidate = generation.path().join("index.db");
-    let selection = generation.path().join("select");
-    let target =
-        Path::new(generation.path().file_name().expect("generation name")).join("index.db");
-    symlink(target, &selection)?;
-    file::sync_directory(generation.path())?;
-    // Make the target directory durable before the selector can name it.
-    file::sync_directory(&parent)?;
+    let selection = prepare_selector(paths, &candidate)?;
     step("installing the empty index");
+    // The archive is unchanged when only its index schema changes.
+    let reset_scope = !matches!(start, IndexStart::BaseChanged);
+    select(archive, &selection, reset_scope, None, || {})?;
+    // On a sync failure the selector still names this directory.
+    let _ = generation.keep();
+    finish_selection(paths)?;
+    crate::archive::open_runtime_writer(&candidate, super::cache::SETUP)
+}
+
+/// Makes the candidate's directory entry durable and prepares the relative selector.
+fn prepare_selector(paths: &crate::paths::HomePaths, candidate: &Path) -> Result<PathBuf> {
+    let directory = candidate
+        .parent()
+        .ok_or_else(|| StoreError::internal("an index file has no directory"))?;
+    let name = directory
+        .file_name()
+        .ok_or_else(|| StoreError::internal("an index directory has no name"))?;
+    let selection = directory.join("select");
+    let target = Path::new(name).join("index.db");
+    if let Err(error) = symlink(&target, &selection)
+        && (error.kind() != std::io::ErrorKind::AlreadyExists
+            || fs::read_link(&selection).as_ref().ok() != Some(&target))
+    {
+        return Err(error.into());
+    }
+    file::sync_directory(directory)?;
+    file::sync_directory(&paths.index_dir())?;
+    Ok(selection)
+}
+
+/// Changes the selection between read starts. If the archive advanced past
+/// the candidate, it keeps the old selection and the caller keeps replaying.
+fn select(
+    archive: &Archive,
+    selection: &Path,
+    reset_scope: bool,
+    replayed: Option<Position>,
+    on_selected: impl FnOnce(),
+) -> Result<bool> {
+    let paths = &archive.paths;
     crate::fault::check(
         "index.install.before_rename",
         &paths.home().to_string_lossy(),
     )?;
-    {
-        let _publication = crate::write_lock::hold(paths)?;
-        // An index rejected for its schema still belongs to this authority.
-        // An authority change also invalidates existing local read scopes.
-        let reset_scope = !matches!(start, IndexStart::BaseChanged);
-        if reset_scope {
-            archive.read_scope.begin_reset()?;
+    let _publication = crate::write_lock::hold(paths)?;
+    if let Some(position) = replayed {
+        let current = file::archive_position(paths)?;
+        if !current.index_covers(&position) || !position.index_covers(&current) {
+            return Ok(false);
         }
-        let published = fs::rename(&selection, paths.index_db());
-        if reset_scope {
-            archive.read_scope.finish_reset();
-        }
-        published?;
-        // On a sync failure the selector still names this directory.
-        let _ = generation.keep();
     }
-    file::sync_directory(&parent)?;
+    if reset_scope {
+        archive.read_scope.begin_reset()?;
+    }
+    let published = fs::rename(selection, paths.index_db());
+    if reset_scope {
+        archive.read_scope.finish_reset();
+    }
+    published?;
+    on_selected();
+    Ok(true)
+}
+
+/// Syncs the new directory entry outside the lock used to open reads.
+fn finish_selection(paths: &crate::paths::HomePaths) -> Result<()> {
+    file::sync_directory(&paths.index_dir())?;
     crate::fault::check(
         "index.install.after_rename",
         &paths.home().to_string_lossy(),
-    )?;
-    crate::archive::open_runtime_writer(&candidate, super::cache::SETUP)
+    )
 }
 
 const GENERATION_PREFIX: &str = "generation-";
@@ -423,18 +525,20 @@ fn can_collect(directory: &File) -> Result<bool> {
     }
 }
 
-/// Collects unselected index files once their handles are gone.
-pub(crate) fn sweep(archive: &Archive) -> Result<()> {
+/// Collects unselected index files once their handles are gone. Returns false
+/// if some files are still held and can be collected on a later turn.
+pub(crate) fn sweep(archive: &Archive) -> Result<bool> {
     let paths = &archive.paths;
     let root = paths.index_dir().canonicalize()?;
     let directory = File::open(&root)?;
     if !can_collect(&directory)? {
-        return Ok(());
+        return Ok(false);
     }
     let selected = paths.index_db().canonicalize()?;
     let selected_directory = selected
         .parent()
         .ok_or_else(|| StoreError::internal("the selected index has no directory"))?;
+    let mut all_released = true;
     for entry in fs::read_dir(&root)? {
         let entry = entry?;
         if generation_name(&entry.file_name())
@@ -444,6 +548,8 @@ pub(crate) fn sweep(archive: &Archive) -> Result<()> {
             let old = File::open(entry.path())?;
             if can_collect(&old)? {
                 fs::remove_dir_all(entry.path())?;
+            } else {
+                all_released = false;
             }
         }
     }
@@ -468,7 +574,7 @@ pub(crate) fn sweep(archive: &Archive) -> Result<()> {
             crate::search::files::sweep(&selected)?;
         }
     }
-    Ok(())
+    Ok(all_released)
 }
 
 /// A connection for creating the empty index: a rollback journal on disk

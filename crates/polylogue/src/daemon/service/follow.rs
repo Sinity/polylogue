@@ -26,7 +26,8 @@ pub(crate) fn run(
     };
     // A cancelled follow (its client gone, or the daemon stopping) stops
     // waiting for the next commit at once.
-    let commits = super::wait::Commits::of(d.writes.completion_commits_with_wake(interests, || {}));
+    let commits =
+        super::wait::Commits::of(d.writer().completion_commits_with_wake(interests, || {}));
     let mut marks = marks.unwrap_or_default();
     // The index commit number of the last look; before the first look every
     // selected session is looked at.

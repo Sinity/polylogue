@@ -35,11 +35,11 @@ fn repeat_write_with_no_effect(d: &Daemon, id: &str) {
             }],
         }],
     };
-    d.writes
+    d.writer()
         .archive()
         .user(invocation.request("tag-base".into(), write()))
         .unwrap();
-    d.writes
+    d.writer()
         .archive()
         .user(invocation.request(id.into(), write()))
         .unwrap();
@@ -293,7 +293,7 @@ fn object_read_pages_past_its_budget() {
     );
     daemon
         .daemon
-        .writes
+        .writer()
         .archive()
         .user(request.clone())
         .unwrap();

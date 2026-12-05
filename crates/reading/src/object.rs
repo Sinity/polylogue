@@ -95,7 +95,7 @@ fn execute<T>(
     reader.check()?;
     scope.check()?;
     crate::execution::record(
-        writer,
+        &writer,
         operation.parent_lifetime(),
         None,
         begin,

@@ -15,6 +15,7 @@ mod compressed;
 mod local_files;
 mod pool;
 mod read;
+mod replacement;
 mod repo_lookup;
 pub mod resources;
 mod watch;
@@ -729,6 +730,13 @@ pub enum LoopMsg {
     /// Chains were made pending outside the loop (`dev reparse`): the next
     /// turn runs a catch-up sweep, after the running one if any.
     Sweep,
+    /// Build a new index beside the installed one and switch when caught up.
+    ReplaceIndex {
+        serving: Arc<std::sync::RwLock<polylogue_store::WriterSender>>,
+        reply: SyncSender<Result<polylogue_store::archive::writer::Position, EngineError>>,
+    },
+    /// The private engine ended its current replay turn.
+    ReplacementReady,
     /// Ends the loop at its next turn: a pass in progress yields as it does
     /// for an import, then [`Engine::run`] returns. The archive's stop
     /// request sends it to wake a loop waiting between passes; that request
@@ -747,6 +755,8 @@ struct Requests {
 
 pub struct Engine {
     requests: Option<Requests>,
+    replacement: Option<replacement::Replay>,
+    collect_indexes: bool,
     /// What is failing, logged when it starts and when it clears.
     failure_log: failure_log::FailureLog,
     /// The files the current pass planned to read.
@@ -834,18 +844,6 @@ impl Engine {
         Ok(engine)
     }
 
-    /// Opens a private index for the usual stored-chain parsing.
-    /// The serving engine keeps its writer, sources, and readers.
-    pub fn start_replacement(&self) -> Result<Self, EngineError> {
-        let mut config = self.config.clone();
-        config.reads_sources = false;
-        Self::with_writer(
-            config,
-            self.archive.clone(),
-            self.writer.start_replacement()?,
-        )
-    }
-
     fn with_writer(config: Config, archive: Archive, writer: Writer) -> Result<Self, EngineError> {
         let reader_memory = config.reader_memory_per_connection()?;
         let reads = Arc::new(writer.read_pool(1, reader_memory)?);
@@ -880,6 +878,8 @@ impl Engine {
             lookups_at: None,
             collectors: collectors::Collectors::default(),
             requests: None,
+            replacement: None,
+            collect_indexes: false,
             failure_log: Default::default(),
             planned: HashSet::new(),
             archive_write: Default::default(),

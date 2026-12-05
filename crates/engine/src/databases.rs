@@ -464,7 +464,7 @@ impl Engine {
                 .capture_checked
                 .is_none_or(|at| at.elapsed() >= self.config.live_every);
         let mut deferred_database = false;
-        if capture_due && !self.captures.pending() {
+        if capture_due && !self.captures.pending() && !self.replacement_ready() {
             // A database whose stored rows wait for their parse is read again
             // only after that parse. DatabaseReader owns unchanged vs. settling
             // vs. captured state (including WAL-only changes and retries).

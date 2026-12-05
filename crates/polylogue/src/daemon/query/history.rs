@@ -31,7 +31,7 @@ impl StartedQuery<'_> {
         result: Result<InvocationResult<T>, Failure>,
     ) -> Result<InvocationResult<T>, Failure> {
         execution::finish(
-            &self.daemon.writes,
+            &self.daemon.writer(),
             &self.run,
             self.hash,
             || self.daemon.config.requests.now(),
@@ -119,7 +119,7 @@ impl<'a> RecordedQuery<'a> {
     }
 
     pub(super) fn start(self) -> Result<StartedQuery<'a>, Failure> {
-        let writer = &self.daemon.writes;
+        let writer = &self.daemon.writer();
         let context = self.context;
         let hash = self.run.binding_hash().map_err(Failure::internal)?;
         context.check_parent_lifetime()?;

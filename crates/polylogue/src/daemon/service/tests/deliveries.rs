@@ -88,7 +88,7 @@ fn mcp_takeover_writes_no_delivery() {
     );
     assert_eq!(reply["delivery"], serde_json::Value::Null);
     assert_eq!(reply.get("record"), None);
-    assert!(d.daemon.writes.archive().pending_deliveries().is_empty());
+    assert!(d.daemon.writer().archive().pending_deliveries().is_empty());
     after_queued_writes(&d);
     assert_eq!(deliveries(&d), 0);
 }
@@ -214,7 +214,7 @@ fn hold_writer(
     polylogue_store::writer::DispatchPause,
     std::thread::JoinHandle<()>,
 ) {
-    let writer = &d.daemon.writes;
+    let writer = &d.daemon.writer();
     let pause =
         writer.pause_user_dispatch_for_test(id, polylogue_store::writer::DispatchStage::Owned);
     let daemon = std::sync::Arc::clone(&d.daemon);
@@ -305,7 +305,7 @@ fn a_receipt_sent_while_the_writer_queue_is_full_commits_once_later() {
     use std::time::{Duration, Instant};
     let d = daemon_with_a_project();
     let (pause, held) = hold_writer(&d, "held-with-a-full-queue");
-    let writes = &d.daemon.writes;
+    let writes = &d.daemon.writer();
     let invocation = d
         .daemon
         .invocation(&polylogue_model::authorship::Authorship {
@@ -492,7 +492,7 @@ fn a_pending_brief_does_not_hide_a_note_committed_after_it_was_prepared() {
         }
     };
     let (pause, held) = hold_writer(&d, "held-before-note");
-    let writer = &d.daemon.writes;
+    let writer = &d.daemon.writer();
     let invocation = d
         .daemon
         .invocation(&polylogue_model::authorship::Authorship {
@@ -570,7 +570,7 @@ fn a_committed_brief_does_not_hide_a_note_committed_after_it_was_prepared() {
         }
     };
     let (pause, held) = hold_writer(&d, "held-before-committed-note");
-    let writer = &d.daemon.writes;
+    let writer = &d.daemon.writer();
     let invocation = d
         .daemon
         .invocation(&polylogue_model::authorship::Authorship {
@@ -671,7 +671,7 @@ fn a_receipt_sent_while_the_writer_is_busy_is_committed_by_the_stop_and_read_by_
     let mut d = daemon_with_a_project();
     lesson(&d, "the otter release needs a signed tag");
     let (pause, held) = hold_writer(&d, "busy-delivery-writer");
-    let writes = &d.daemon.writes;
+    let writes = &d.daemon.writer();
     let invocation =
         d.daemon
             .invocation(&polylogue_reading::operation::Context::worker_authorship(

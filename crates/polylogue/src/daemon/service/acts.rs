@@ -120,7 +120,7 @@ pub(super) fn author(
     request_id: String,
     write: UserWrite,
 ) -> Result<UserOutcome, Failure> {
-    let writes = &d.writes;
+    let writes = &d.writer();
     invocation.check_parent_lifetime()?;
     let request = invocation.request(request_id, write);
     if matches!(
@@ -154,7 +154,7 @@ fn outcome_event(
     detail: String,
 ) -> Result<(), Failure> {
     let request = outcome_request(invocation, delivery, outcome, detail);
-    let written = d.writes.archive().accept_delivery(request)?;
+    let written = d.writer().archive().accept_delivery(request)?;
     d.acts.watch_delivery(delivery, written);
     Ok(())
 }
@@ -181,7 +181,8 @@ fn outcome_request(
 /// would be handed out again after a restart, and an unconfirmed hand-over
 /// is never repeated. Callers hold the claim lock.
 fn record_claims(d: &Daemon, invocation: &Invocation, ids: &[String]) -> Result<(), Failure> {
-    let archive = d.writes.archive();
+    let writer = d.writer();
+    let archive = writer.archive();
     let written = ids
         .iter()
         .map(|id| {
@@ -418,7 +419,7 @@ fn protocol_send(
         ),
     };
     if let Some((outcome, detail)) = event {
-        d.writes
+        d.writer()
             .archive()
             .accept_delivery(outcome_request(invocation, delivery, outcome, detail))?
             .recv()
@@ -453,7 +454,8 @@ fn recover_host_submission(
     session: &SessionId,
     delivery: &str,
 ) -> Result<(), Failure> {
-    let archive = d.writes.archive();
+    let writer = d.writer();
+    let archive = writer.archive();
     let Some(receipt) = archive.committed_for(delivery)? else {
         return Ok(());
     };
@@ -493,7 +495,7 @@ fn previous_send(
     delivery: &str,
     session: &SessionId,
 ) -> Result<Option<DeliveredSession>, Failure> {
-    let writer = &d.writes;
+    let writer = &d.writer();
     let Some(request) = writer.archive().committed_for(delivery)? else {
         return Ok(None);
     };
@@ -1804,7 +1806,7 @@ pub(crate) fn resume_in(
             ),
         ));
     };
-    let previous = d.writes.archive().committed_for(c.request_id)?;
+    let previous = d.writer().archive().committed_for(c.request_id)?;
     let session = if let Some(previous) = previous {
         let request = previous.request;
         let UserWrite::Deliver(first_turn) = request.write else {

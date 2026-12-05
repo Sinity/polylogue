@@ -200,7 +200,7 @@ fn persist(
     pending_delivery: Vec<PendingDelivery>,
     events: Vec<Event>,
 ) -> Result<bool, HeldNoticeBody> {
-    let writes = &d.writes;
+    let writes = &d.writer();
     let commit = Commit {
         prior,
         checkpoint,

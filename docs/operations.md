@@ -4,7 +4,7 @@ Running Polylogue: the daemon's lifetime, its idle and steady-state work, the ha
 
 Neighbouring facts live elsewhere: the durability order and pipeline are [architecture.md#durability](architecture.md#durability) and [architecture.md#pipeline](architecture.md#pipeline); the command forms and exit codes are [interfaces.md](interfaces.md#commands); the start screen is [terminal.md](terminal.md#the-start-screen); the schema tools are [archive.md#schema-tools](archive.md#schema-tools); Polylogue on Sinex is in [primary mode](primary-mode.md); the notice rule schema and its evaluator are common's [signals](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/signals/README.md); the web views of status, notices and settings are [web.md](web.md).
 
-No command checks for a terminal or harness variables to decide whether it may run; every write records its computed author ([annotations.md](annotations.md#authorship)); every command shows stored text as it is, censoring nothing. There is no repair, reconcile, reindex or reset command and no scheduled check ([architecture.md#principles](architecture.md#principles)).
+No command checks for a terminal or harness variables to decide whether it may run. Every authored write records its computed author ([annotations.md](annotations.md#authorship)), and commands show stored text as it is. See [rebuilding the index](installing.md#rebuilding-the-index) for replacing the installed index while the daemon serves.
 
 ## The daemon
 

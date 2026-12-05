@@ -17,7 +17,7 @@ fn captured(d: &Daemon, selection: &str) -> (QueryRun, QueryRunOutcome) {
         )
         .answer(d),
     );
-    d.writes.flush_rows().unwrap();
+    d.writer().flush_rows().unwrap();
     let reply =
         crate::test_answers::listing(Call::new("rows", json!({"selection":"runs"})).answer(d));
     let value = reply
@@ -249,7 +249,7 @@ fn run_cards_keep_pending_missing_and_incomplete_states_distinct() {
     let missing = crate::test_answers::refusal(call(&run, "transcript", 100_000).answer(&d.daemon));
     assert_eq!(missing.code.as_deref(), Some("not_found"));
     d.daemon
-        .writes
+        .writer()
         .archive()
         .begin_query_run(None, run.clone(), None)
         .unwrap();
@@ -267,7 +267,7 @@ fn run_cards_keep_pending_missing_and_incomplete_states_distinct() {
     outcome.run = run.id.clone();
     outcome.run_hash = run.record_hash().unwrap();
     d.daemon
-        .writes
+        .writer()
         .archive()
         .finish_query_run(outcome)
         .unwrap()
@@ -300,7 +300,7 @@ fn run_card_suppresses_an_unresolved_question_until_its_object_arrives() {
     execution.replay.original_text = "messages".into();
     execution.replay.definitions.clear();
     d.daemon
-        .writes
+        .writer()
         .archive()
         .begin_query_run(None, run.clone(), None)
         .unwrap();
@@ -315,7 +315,7 @@ fn run_card_suppresses_an_unresolved_question_until_its_object_arrives() {
     ));
     assert!(unavailable.document.footer.next.is_none());
     d.daemon
-        .writes
+        .writer()
         .archive()
         .query_object(object, None)
         .unwrap();
@@ -336,7 +336,7 @@ fn raw_run_pages_replay_after_restart_and_reject_changed_completion() {
     let (mut run, _) = captured(&d.daemon, &selection);
     run.id = RunId::parse("018f0000-0000-7000-8000-000000000024").unwrap();
     d.daemon
-        .writes
+        .writer()
         .archive()
         .begin_query_run(None, run.clone(), None)
         .unwrap();
@@ -377,7 +377,7 @@ fn raw_run_pages_replay_after_restart_and_reject_changed_completion() {
         next: None,
     };
     d.daemon
-        .writes
+        .writer()
         .archive()
         .finish_query_run(completion)
         .unwrap()
@@ -417,7 +417,7 @@ fn object_read_runs_have_no_invented_question_or_followup() {
             }],
         },
     );
-    d.daemon.writes.archive().user(request).unwrap();
+    d.daemon.writer().archive().user(request).unwrap();
     let original = crate::test_answers::read(Call::new("rows",json!({"selection":"request:no-query-object","steps":[{"verb":"read","budget":100_000}]})).answer(&d.daemon));
     assert_eq!(original.document.header.target, original.snapshot.query);
     let Reference::Run(id) = Reference::parse(&original.snapshot.query).unwrap() else {

@@ -32,7 +32,7 @@ pub(super) struct Commits {
 impl Commits {
     /// Every commit of the daemon's writers.
     pub(super) fn every(d: &Daemon) -> Self {
-        Self::of(d.writes.completion_commits())
+        Self::of(d.writer().completion_commits())
     }
 
     pub(super) fn of(subscription: CommitSubscription) -> Self {

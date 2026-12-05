@@ -257,7 +257,7 @@ fn shutdown_cancels_reads_without_revoking_a_handed_over_write() {
         });
         let pause = runtime
             .daemon
-            .writes
+            .writer()
             .pause_user_dispatch_for_test("handed-over-setting", phase);
         let mut writing = crate::socket::connect(&runtime.daemon.address().socket).unwrap();
         writing

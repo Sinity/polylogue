@@ -116,7 +116,7 @@ fn another_index_follows_the_existing_archive_writer() {
     };
     assert!(fixture.writer.flush().unwrap().errors.is_empty());
     let serving_events = fixture.writer.completion_commits();
-    let candidate_events = candidate.queue.commits.subscribe();
+    let candidate_events = candidate.queue.commits.locked().subscribe();
     let mut writer = fixture.writer.sender();
     writer.index = candidate.queue.clone();
     writer.send(parsed).unwrap();

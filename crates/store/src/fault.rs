@@ -19,6 +19,7 @@ pub const DECLARED_POINTS: &[&str] = &[
     "index.after_creation",
     "index.install.after_rename",
     "index.install.before_rename",
+    "index.replay.before_reading",
     "parse",
     "parser.checkpoint",
     "pass.admit",

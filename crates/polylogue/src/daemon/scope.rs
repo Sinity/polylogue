@@ -155,7 +155,7 @@ impl ScopeWorker {
                     || daemon.config.requests.now(),
                     || daemon.status.changed(),
                     || {
-                        let commits_read = daemon.writes.commits_made();
+                        let commits_read = daemon.writer().commits_made();
                         let result = daemon.reads.reader().and_then(|reader| {
                             daemon.scope.refresh(&reader)?;
                             daemon

@@ -207,7 +207,7 @@ pub(crate) fn page(
         channel => crate::operation::command_line(channel) && displayed,
     };
     let history = if request.cursor.is_none() && !polylogue_reading::is_object_read(&request) {
-        Some(call.daemon.writes.archive().reserve_history()?)
+        Some(call.daemon.writer().archive().reserve_history()?)
     } else {
         None
     };
@@ -272,7 +272,7 @@ fn record_seen(
     if marks.is_empty() {
         return;
     }
-    let writes = &daemon.writes;
+    let writes = &daemon.writer();
     let request = invocation.request(
         polylogue_store::user_writes::new_request_id(),
         polylogue_model::user::UserWrite::MarkSeen { marks },
@@ -471,7 +471,7 @@ impl ReadServices for LineReads<'_> {
     fn attachment_call(&self, at: &AttachmentPlace) -> Result<ReadyCall, Error> {
         ReadServices::attachment_call(self.daemon, at)
     }
-    fn writer(&self) -> Option<&WriterSender> {
+    fn writer(&self) -> Option<WriterSender> {
         ReadServices::writer(self.daemon)
     }
 }

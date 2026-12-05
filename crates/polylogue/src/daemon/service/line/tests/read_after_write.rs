@@ -16,7 +16,7 @@ fn checkout_after_a_write_reads_the_alternate_search_entry() {
     let morrow = Morrow::build(MorrowSet::Main);
     let runtime = test_daemon::start_runtime(&morrow.root, morrow.config()).unwrap();
     let daemon = &runtime.daemon;
-    let writer = &daemon.writes;
+    let writer = &daemon.writer();
     let source = "message:claude-code:c1000000-0000-4000-8000-000000000001";
     let part = "block:claude-code:c1000000-0000-4000-8000-000000000001#0";
     let alternate = {
