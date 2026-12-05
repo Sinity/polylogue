@@ -115,6 +115,16 @@ impl Batch {
             || self.observation.is_some()
     }
 
+    /// This replay needs only the stored chain. Derived attachments or
+    /// observations must go through the authority writer first.
+    pub(crate) fn replays_stored_bytes(&self) -> bool {
+        matches!(self.change, Change::Reparse { .. })
+            && self.new_blob.is_none()
+            && self.observation.is_none()
+            && self.blobs.is_empty()
+            && self.capture_read.is_none()
+    }
+
     /// The batch as parsed rows of the stored chain `chain`.
     fn into_parsed(mut self, chain: i64) -> Self {
         self.change = Change::Reparse { chain };
@@ -387,6 +397,7 @@ impl WriterSender {
     /// before it is answered, as before.
     fn capture_loop(&self, receiver: &std::sync::mpsc::Receiver<CaptureMessage>) {
         let mut next = None;
+        let mut replay_reads = None;
         loop {
             let first = match next.take() {
                 Some(job) => job,
@@ -437,17 +448,17 @@ impl WriterSender {
                 }
             }
             let count = jobs.len();
-            self.store_jobs(jobs);
+            self.store_jobs(jobs, &mut replay_reads);
             self.capture.done(count);
         }
     }
 
     /// Stores the groups together, then hands each one's parsed rows on. A
     /// failure of the groups together stores each again on its own.
-    fn store_jobs(&self, mut jobs: Vec<CaptureJob>) {
+    fn store_jobs(&self, mut jobs: Vec<CaptureJob>, replay_reads: &mut Option<Connection>) {
         if jobs.len() == 1 {
             let job = jobs.pop().expect("one job");
-            self.store_job(job);
+            self.store_job(job, replay_reads);
             return;
         }
         let mut merged: Vec<PreparedBatch> = jobs
@@ -458,7 +469,7 @@ impl WriterSender {
                 files: item.files.clone(),
             })
             .collect();
-        match self.store_rows(&mut merged, false) {
+        match self.store_rows(&mut merged, false, replay_reads) {
             Ok(stored) => {
                 let mut stored = stored.into_iter();
                 for job in jobs {
@@ -468,14 +479,14 @@ impl WriterSender {
             }
             Err(_) => {
                 for job in jobs {
-                    self.store_job(job);
+                    self.store_job(job, replay_reads);
                 }
             }
         }
     }
 
-    fn store_job(&self, mut job: CaptureJob) {
-        match self.store_rows(&mut job.group, job.atomic) {
+    fn store_job(&self, mut job: CaptureJob, replay_reads: &mut Option<Connection>) {
+        match self.store_rows(&mut job.group, job.atomic, replay_reads) {
             Ok(stored) => self.hand_on(job, stored),
             // A writer that is gone drops the reply: the caller is told the
             // writer is gone, not that its group failed.
@@ -526,8 +537,28 @@ impl WriterSender {
         }));
     }
 
-    /// Puts the group's files and commits its archive rows.
-    fn store_rows(&self, group: &mut [PreparedBatch], atomic: bool) -> Result<Vec<StoredInput>> {
+    /// Puts the group's files and commits its archive rows when needed.
+    fn store_rows(
+        &self,
+        group: &mut [PreparedBatch],
+        atomic: bool,
+        replay_reads: &mut Option<Connection>,
+    ) -> Result<Vec<StoredInput>> {
+        if group
+            .iter()
+            .all(|item| item.files.is_empty() && item.batch.replays_stored_bytes())
+        {
+            if replay_reads.is_none() {
+                *replay_reads = super::open_archive_reads(&self.index.location).ok();
+            }
+            let through = self.archive.committed_position().inputs;
+            if let Some(reads) = replay_reads
+                && let Ok(Some(stored)) = read_replay_receipts(reads, through, group)
+            {
+                self.record_unparsed_batches(group);
+                return Ok(stored);
+            }
+        }
         for item in group.iter() {
             check_files(item, &self.index.location.root)?;
         }
@@ -566,11 +597,15 @@ impl WriterSender {
         let Outcome::Stored(stored) = committed.outcome else {
             return Err(StoreError::internal("a captured group restored a record"));
         };
+        self.record_unparsed_batches(group);
+        Ok(stored)
+    }
+
+    fn record_unparsed_batches(&self, group: &[PreparedBatch]) {
         self.archive.report().locked().batches += group
             .iter()
             .filter(|item| item.batch.parse.is_empty())
             .count() as u64;
-        Ok(stored)
     }
 
     /// For each batch that starts a chain of an input with earlier chains,
@@ -707,6 +742,26 @@ impl WriterSender {
         put.report(&mut self.archive.report().locked());
         Ok(new_blob.hash)
     }
+}
+
+/// A transaction can be visible in SQLite before the writer syncs its log.
+/// Validate every range in one read snapshot covered by the durable position.
+fn read_replay_receipts(
+    conn: &Connection,
+    durable_inputs: u64,
+    group: &[PreparedBatch],
+) -> Result<Option<Vec<StoredInput>>> {
+    let snapshot = conn.unchecked_transaction()?;
+    if crate::source::commit_number(&snapshot, crate::source::ArchiveSchema::Inputs)?
+        > durable_inputs
+    {
+        return Ok(None);
+    }
+    let stored = group
+        .iter()
+        .map(|item| crate::archive::writer::captured::replay_receipt(&snapshot, &item.batch))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some(stored))
 }
 
 /// Takes in what the index keeps of inputs.db commits after `after` through

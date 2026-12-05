@@ -89,38 +89,22 @@ impl WriterThread {
         agreements: Vec<Option<super::agreement::Agreement>>,
         staged: &super::Staged,
     ) -> Result<Committed<Vec<StoredInput>>> {
-        for batch in &batches {
-            check(&self.conn, batch)?;
-        }
         // Staged blob rows always need the transaction below.
         let nothing_staged = staged.extents.is_empty() && staged.end.is_none();
-        if nothing_staged && let Some(stored) = repeated_imports(&self.conn, &batches)? {
+        if nothing_staged && batches.iter().all(Batch::replays_stored_bytes) {
+            let stored = batches
+                .iter()
+                .map(|batch| replay_receipt(&self.conn, batch))
+                .collect::<Result<Vec<_>>>()?;
             return Ok(Committed {
                 position: self.position()?,
                 outcome: stored,
             });
         }
-        if nothing_staged
-            && batches.iter().all(|batch| {
-                matches!(batch.change, Change::Reparse { .. })
-                    && batch.new_blob.is_none()
-                    && batch.observation.is_none()
-                    && batch.blobs.is_empty()
-                    && batch.capture_read.is_none()
-            })
-        {
-            let stored = batches
-                .iter()
-                .map(|b| {
-                    Ok(StoredInput {
-                        input: b.input.id.clone(),
-                        chain: stored_parse_chain(&self.conn, b)?,
-                        length: b.length,
-                        already_stored: true,
-                        bytes_written: 0,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
+        for batch in &batches {
+            check(&self.conn, batch)?;
+        }
+        if nothing_staged && let Some(stored) = repeated_imports(&self.conn, &batches)? {
             return Ok(Committed {
                 position: self.position()?,
                 outcome: stored,
@@ -220,6 +204,19 @@ impl WriterThread {
             outcome: stored,
         })
     }
+}
+
+/// Validates the existing chain and returns the same receipt for a replay
+/// whether the capture writer or a durable read snapshot supplies it.
+pub(crate) fn replay_receipt(conn: &Connection, batch: &Batch) -> Result<StoredInput> {
+    check(conn, batch)?;
+    Ok(StoredInput {
+        input: batch.input.id.clone(),
+        chain: stored_parse_chain(conn, batch)?,
+        length: batch.length,
+        already_stored: true,
+        bytes_written: 0,
+    })
 }
 
 /// What a batch must satisfy before any of its rows are written.
