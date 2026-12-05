@@ -3,7 +3,7 @@ use polylogue_model::{Document, DocumentId, DocumentPurpose, DocumentRow};
 use serde_json::json;
 use std::ops::ControlFlow;
 
-fn document(id: &str, body: &str, time: i64) -> Document {
+pub(super) fn document(id: &str, body: &str, time: i64) -> Document {
     let mut doc = Document::new(
         DocumentId::parse(&format!("claude-ai:{id}")).unwrap(),
         DocumentPurpose::Context,
@@ -96,7 +96,7 @@ fn document_block_visitors_seek_original_ordinals_and_stop_before_corrupt_bodies
     assert_eq!(reverse, middle);
 }
 
-fn doc_batch(input: &str, doc: Document, prepared: bool) -> Batch {
+pub(super) fn doc_batch(input: &str, doc: Document, prepared: bool) -> Batch {
     let mut batch = batch(input, Route::Capture, 0, Vec::new(), &[]);
     batch.input.format = "claude-ai".into();
     batch.parse[0].output.documents.push(DocumentRow {
