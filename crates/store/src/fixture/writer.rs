@@ -348,6 +348,24 @@ impl WriterArchive {
         self.write_from(&input, s, messages);
     }
 
+    /// Writes distinct sessions in sequence, then settles their summaries and
+    /// search once. Each session retains its own input and active-path events.
+    pub fn write_sessions_with_events(
+        &mut self,
+        sessions: impl IntoIterator<Item = (Session, Vec<Message>, Vec<polylogue_model::Event>)>,
+    ) {
+        assert!(
+            self.events.is_empty(),
+            "a pending event needs its own write"
+        );
+        for (session, messages, events) in sessions {
+            self.events = events;
+            let input = input_key(&session);
+            self.write_from_underived(&input, session, messages);
+        }
+        self.writer.derive().expect("derive the generated sessions");
+    }
+
     /// Observe message revisions from a source that repeats snapshots. Plain
     /// append records keep their first same-ID occurrence; this uses the source
     /// parser contract that later snapshot observations replace earlier ones.
@@ -580,8 +598,9 @@ impl WriterArchive {
             parsed.order_from = snapshot_from;
             parsed.at_end &= !mid_parse;
         }
-        let mut raw = batch.clone();
-        raw.parse.clear();
+        let parse = std::mem::take(&mut batch.parse);
+        let raw = batch.clone();
+        batch.parse = parse;
         let prepared = self
             .archive
             .prepare_bytes(&bytes[..])
