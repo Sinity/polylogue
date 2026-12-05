@@ -137,13 +137,10 @@ fn a_rewritten_document_stores_only_its_changed_chunks_and_reads_back_whole() {
             .collect::<Vec<_>>()
     );
 
-    let stored = polylogue_store::blobs::StoredChain::load(
-        &polylogue_store::blobs::ChainSource::of(&engine.archive),
-        input,
-        chain,
-        second.len() as u64,
-    )
-    .unwrap();
+    let stored = engine
+        .archive
+        .stored_chain(input, chain, second.len() as u64)
+        .unwrap();
     let mut bytes = Vec::new();
     stored
         .reader(std::sync::Arc::new(engine.archive.blobs().unwrap()))

@@ -88,13 +88,16 @@ impl Fixture {
             .map(|extent| BlobHash(extent.hash.0))
             .collect()
     }
-    fn source(&self) -> ChainSource {
-        ChainSource {
-            path: self._dir.path().join("inputs.db"),
-        }
+    fn catalog(&self) -> std::path::PathBuf {
+        self._dir.path().join("inputs.db")
     }
+
+    fn try_load(&self, length: u64) -> Result<StoredChain> {
+        StoredChain::load_on(&self.conn, &self.catalog(), "input", 1, 0..length)
+    }
+
     fn load(&self, length: u64) -> StoredChain {
-        StoredChain::load(&self.source(), "input", 1, length).unwrap()
+        self.try_load(length).unwrap()
     }
 }
 
@@ -152,7 +155,7 @@ fn a_chain_captured_on_a_read_snapshot_detects_later_extent_changes() {
     snapshot
         .execute(
             "ATTACH DATABASE ?1 AS inputs",
-            [w.source().path.to_str().unwrap()],
+            [w.catalog().to_str().unwrap()],
         )
         .unwrap();
     snapshot.execute_batch("BEGIN").unwrap();
@@ -165,7 +168,7 @@ fn a_chain_captured_on_a_read_snapshot_detects_later_extent_changes() {
         .execute("DELETE FROM extent WHERE chain_offset=3", [])
         .unwrap();
 
-    let captured = StoredChain::load_on(&snapshot, &w.source(), "input", 1, 0..6).unwrap();
+    let captured = StoredChain::load_on(&snapshot, &w.catalog(), "input", 1, 0..6).unwrap();
     assert_eq!(captured.extent_fingerprint(), before.extent_fingerprint());
     drop(snapshot);
     assert!(matches!(
@@ -269,7 +272,7 @@ fn invalid_extent_metadata_refuses_capture_without_panicking() {
         w.conn
             .execute(&format!("UPDATE extent SET {column}=?1"), [value])
             .unwrap();
-        let result = StoredChain::load(&w.source(), "input", 1, 3);
+        let result = w.try_load(3);
         match (column, value) {
             // A zero-length extent is skipped, so the range has a gap.
             ("length", 0) => assert!(matches!(
@@ -348,7 +351,7 @@ fn overlapping_extents_refuse_instead_of_selecting_a_different_source_by_cursor_
     let w = Fixture::new(6);
     w.add(0, 4, 0, b"abcd");
     w.add(3, 3, 0, b"def");
-    assert!(StoredChain::load(&w.source(), "input", 1, 6).is_err());
+    assert!(w.try_load(6).is_err());
 }
 
 #[test]

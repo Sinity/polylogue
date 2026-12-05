@@ -654,7 +654,7 @@ impl WriterSender {
                 )?
                 .query_row([&b.input.id], |row| row.get(0))
                 .optional()?;
-            let source = crate::blobs::ChainSource::of(&self.index.location);
+            let catalog = self.index.location.paths.inputs_db();
             let new_bytes = || -> Result<Box<dyn std::io::Read>> {
                 let mut reader: Box<dyn std::io::Read> = Box::new(std::io::empty());
                 for part in new_blob.parts().filter(|part| part.size > 0) {
@@ -673,7 +673,7 @@ impl WriterSender {
                 let length = lengths.get(&chain).copied().unwrap_or(0);
                 let stored = crate::blobs::StoredChain::load_on(
                     conn,
-                    &source,
+                    &catalog,
                     &b.input.id,
                     chain,
                     0..length,

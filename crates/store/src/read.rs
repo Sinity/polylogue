@@ -1781,10 +1781,6 @@ impl Reader<'_> {
         crate::staging::require_range(self.conn()?, input, chain, range)
     }
 
-    fn chain_source(&self) -> crate::blobs::ChainSource {
-        crate::blobs::ChainSource::of(&self.pool.archive)
-    }
-
     /// The stored bytes of an input's revision chain, for parsing them
     /// again without the file.
     pub fn stored_chain(
@@ -1857,7 +1853,8 @@ impl Reader<'_> {
     ) -> Result<crate::blobs::StoredChain> {
         let conn = self.conn()?;
         crate::staging::require_range(conn, input, chain, range.clone())?;
-        crate::blobs::StoredChain::load_on(conn, &self.chain_source(), input, chain, range)
+        let catalog = self.pool.archive.paths.inputs_db();
+        crate::blobs::StoredChain::load_on(conn, &catalog, input, chain, range)
     }
 
     /// Reads only the extents a range covers, with their integrity checks.

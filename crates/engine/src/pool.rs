@@ -15,11 +15,11 @@ use crate::{EngineError, FileCaptureWork, plan::Plan, read};
 use polylogue_model::{HasCause as _, Json, LockExt, spawn_named};
 use polylogue_sources::OriginSpec;
 use polylogue_sources::chain_names::SettleError;
+use polylogue_store::Archive;
 use polylogue_store::parse::ParseSink as _;
 use polylogue_store::staging::PreparedBatch;
 use polylogue_store::writer::Replacement;
 use polylogue_store::writer::WriterSender;
-use polylogue_store::{Archive, ReadPool};
 use polylogue_store::{Batch, Change, InFlight, InputKey, Observation, ParsePart};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -1085,10 +1085,7 @@ pub(crate) fn read_chain<S: polylogue_store::parse::ParseSink>(
         decoded,
     } = plan.source
     {
-        let reads = ReadPool::with_budget(archive, 1, settings.read_memory)?;
-        let stored = reads
-            .reader()?
-            .stored_chain(&plan.input.id, chain, length)?;
+        let stored = archive.stored_chain(&plan.input.id, chain, length)?;
         plan.source = if decoded {
             Bytes::Import(Arc::new(Mutex::new(read::ImportedBlobReader::from_chain(
                 stored,
@@ -1269,10 +1266,7 @@ fn native_range(
                         "a continued range has no committed chain",
                     ))
                 })?;
-                let reads =
-                    ReadPool::with_budget(archive, 1, 4 << 20).map_err(std::io::Error::other)?;
-                let reader = reads.reader().map_err(std::io::Error::other)?;
-                let chain = reader
+                let chain = archive
                     .stored_chain(&job.input.id, chain, committed)
                     .map_err(std::io::Error::other)?;
                 Ok(chain.reader(Arc::clone(store)))
