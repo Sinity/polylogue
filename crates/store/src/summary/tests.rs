@@ -282,6 +282,26 @@ fn a_summary_upgrade_logs_its_population_once_and_recomputes_after_reopen() {
 }
 
 #[test]
+fn backfilling_tool_failures_leaves_the_ordered_summaries_current() {
+    let mut w = WriterArchive::new();
+    w.write("a", bash("a", 1, 1_000, "exit 1", false, "failed"));
+    let counts = one(&w, "SELECT tool_error_counts FROM session");
+    assert_ne!(counts, json!({"tool_error_counts": null}));
+    w.writer.stop();
+    let mut index = crate::archive::open_write(&w.archive.index_db(), 64).unwrap();
+    index.execute_batch(
+        "UPDATE meta SET value=json_remove(value,'$.tool_failures') WHERE key='summary_versions';
+         DELETE FROM summary_state WHERE name='tool_failures';
+         UPDATE session SET tool_error_counts=NULL;
+         CREATE TRIGGER leave_ordered_states BEFORE UPDATE ON summary_state
+         WHEN old.name IN ('counts','transcript_lines')
+         BEGIN SELECT RAISE(ABORT, 'the ordered summaries must already be current'); END;",
+    ).unwrap();
+    assert_eq!(super::run(&mut index).unwrap(), 1);
+    assert_eq!(one(&w, "SELECT tool_error_counts FROM session"), counts);
+}
+
+#[test]
 fn a_session_takes_its_repository_from_the_nearest_lookup() {
     let mut w = WriterArchive::new();
     let mut s = Session::new(sid("a"), SessionKind::Main);

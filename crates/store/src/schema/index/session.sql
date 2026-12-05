@@ -49,6 +49,7 @@ CREATE TABLE session (
   live_commit_number INTEGER,                -- index commit of the last change to its live columns
   live_facts        TEXT,                    -- model LiveFacts as JSON
   live_last_at      INTEGER,
+  tool_error_counts TEXT,                    -- [tool or null, count] pairs from the tool failures summary
   CHECK ((title IS NULL) = (title_source IS NULL)),
   CHECK ((started_at IS NULL) = (started_precision IS NULL)),
   CHECK (started_until IS NULL OR started_until > started_at),

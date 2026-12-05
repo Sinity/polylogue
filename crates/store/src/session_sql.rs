@@ -84,6 +84,15 @@ pub fn counts_as_action(t: &str) -> String {
     )
 }
 
+/// Failed calls in the default shown population, before session visibility.
+pub(crate) fn failed_calls(t: &str, m: &str) -> String {
+    format!(
+        "{t}.outcome='error' AND {} AND {}",
+        own_messages(m, None),
+        counts_as_action(t)
+    )
+}
+
 /// The title a session is shown with, everywhere: its current authored
 /// `title` annotations (several current families are a conflict, shown as
 /// every value joined by ` | `), else the recorded title, else the derived

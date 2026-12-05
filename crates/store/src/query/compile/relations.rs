@@ -5,6 +5,7 @@ use polylogue_query::filter::Filter;
 use polylogue_query::transform_spans::{TransformSpan, TransformSpanKind};
 
 mod order;
+mod tool_failures;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct RowSource {
@@ -218,6 +219,11 @@ impl<'a> Compiler<'a> {
         }
         let mut compiler = self.nested(self.text);
         let unit_stages = &query.transforms[selection.stages_from.min(first)..first];
+        let grouped_failures = purpose.answer
+            && preset.is_none()
+            && bound.source_condition.is_none()
+            && selection.stages_from == first
+            && self.opts.fields.is_empty();
         // The stages read the selection's rows whole.
         let purpose = RowPurpose {
             answer: false,
@@ -226,18 +232,32 @@ impl<'a> Compiler<'a> {
         let mut program = self.unit_rows_program_with(selection, unit_stages, preset, purpose)?;
         compiler.params = std::mem::take(&mut program.params);
         compiler.similar_text = program.near.clone();
-        let relation = Relation::new(program);
+        let mut relation = Relation::new(program);
         let after = selection
             .stages
             .iter()
             .position(|stage| stage.transforms.start >= first)
             .unwrap_or(selection.stages.len());
-        compiler.finish_relations(
-            bound,
-            &selection.stages[after..],
-            relation,
-            bound.source_condition.as_ref(),
-        )
+        let mut stages = &selection.stages[after..];
+        if grouped_failures
+            && compiler.params.is_empty()
+            && let Some((stage, remaining)) = stages.split_first()
+            && let Some((keys, aggregates, at)) =
+                tool_failures::grouping(selection, &query.transforms[stage.transforms.clone()])
+        {
+            relation.program.derived_mut().rows = tool_failures::rows();
+            compiler.relation_aggregate(
+                &mut relation,
+                Some(keys),
+                aggregates,
+                at,
+                "sum(r._failure_count)",
+            )?;
+            relation.program.derived_mut().count = None;
+            relation.program.derived_mut().members = None;
+            stages = remaining;
+        }
+        compiler.finish_relations(bound, stages, relation, bound.source_condition.as_ref())
     }
 
     /// Lowers `stages` over `relation`, each to one step reading the step
@@ -296,6 +316,7 @@ impl<'a> Compiler<'a> {
                             Some(keys),
                             aggregates,
                             then.span.start,
+                            "count(*)",
                         )?,
                         _ => unreachable!("a per-group stage ends with first or agg"),
                     }
@@ -501,10 +522,10 @@ impl<'a> Compiler<'a> {
             TransformKind::Distinct => self.relation_distinct(relation),
             // `| group by K` alone is one row per group with its count.
             TransformKind::Group { keys } => {
-                self.relation_aggregate(relation, Some(keys), &[], at)?
+                self.relation_aggregate(relation, Some(keys), &[], at, "count(*)")?
             }
             TransformKind::Aggregate { aggregates } => {
-                self.relation_aggregate(relation, None, aggregates, at)?
+                self.relation_aggregate(relation, None, aggregates, at, "count(*)")?
             }
             TransformKind::Join { on, .. } => {
                 let inner = Relation::new(self.other_query(other()?, at, None)?);
@@ -899,6 +920,7 @@ impl Compiler<'_> {
         group: Option<&[query_language::ast::Column]>,
         aggregates: &[Aggregate],
         at: usize,
+        rows_count: &str,
     ) -> Result<(), QueryError> {
         let step = self.input(relation);
         let input = relation.clone();
@@ -948,7 +970,7 @@ impl Compiler<'_> {
                 .iter()
                 .any(|a| matches!(a.function, AggregateFunction::Count))
         {
-            values.push(("count".into(), "count(*)".into(), ColKind::Number, None));
+            values.push(("count".into(), rows_count.into(), ColKind::Number, None));
         }
         for aggregate in aggregates {
             let lineage = if matches!(
@@ -975,6 +997,11 @@ impl Compiler<'_> {
                 })?
             };
             for (name, expression, kind) in values_for_aggregate {
+                let expression = if expression == "count(*)" {
+                    rows_count.to_owned()
+                } else {
+                    expression
+                };
                 values.push((name, expression, kind, lineage));
             }
         }

@@ -63,4 +63,10 @@ pub const STEPS: &[InPlaceStep] = &[
         unless_index: None,
         sql: super::groups::SESSION_RECOMPUTE,
     },
+    InPlaceStep {
+        name: "store the failure counts by tool",
+        group: "session",
+        unless_index: None,
+        sql: "ALTER TABLE session ADD COLUMN tool_error_counts TEXT;",
+    },
 ];
