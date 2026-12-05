@@ -206,10 +206,16 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
                     .filter(|s| s.group == group.name && !applied.iter().any(|a| a == s.name))
                     .collect();
                 for step in pending {
-                    let already_present = match step.unless_index {
-                        Some(index) => tx.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='index' AND name=?1)",
-                            [index],
+                    use super::steps::SchemaElement;
+                    let already_present = match step.unless_present {
+                        Some(SchemaElement::Object(name)) => tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name=?1)",
+                            [name],
+                            |row| row.get(0),
+                        )?,
+                        Some(SchemaElement::Column { table, name }) => tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo(?1, 'main') WHERE name=?2)",
+                            [table, name],
                             |row| row.get(0),
                         )?,
                         None => false,
