@@ -12,6 +12,8 @@ Type-check a package and its tests with `cargo check --locked -p PACKAGE --tests
 
 Focused jobs use incremental compilation in the checkout's persistent target. The first build writes compiler state and later edits reuse it. The development shell calls rustc directly for these builds. Use `--cached` before the test selection for a shared compiler-cache build or `--target-dir /path/to/target` to select another target. Broad checks use the shared compiler cache.
 
+AgentCTL jobs that use the default development shell share its cached Nix environment within each checkout. The shell hook still runs for every job and selects the target and compiler wrapper. On machines without AgentCTL, the launcher uses `nix develop`.
+
 Use `-p` and `--exclude` with package names or quoted globs. This package selection intersects the packages selected by `--changed` (against `origin/master`) or `--base REF`. Both compare against the merge base and include local changes. Use `-E` to choose tests within those packages. Without package or base filters, every package is selected. Put xtask options before test-name filters and other nextest arguments. Use `--partition hash:K/N` to run one shard, and `--junit PATH` for results even when tests fail. Empty shards pass. `cargo xtask scenarios` selects the real-daemon integration target. See [Testing](testing.md) for fixtures and test design.
 
 Run `cargo fmt --all` (`fmt`) and stage the formatted files. The commit hook checks staged whitespace and Rust formatting, including partial staging and renames. When the origin registry changes, use `cargo xtask extension-providers` to regenerate `extension/src/background/providers.js`. A sources test compares the table with the registry.
