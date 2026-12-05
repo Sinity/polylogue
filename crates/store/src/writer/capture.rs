@@ -555,8 +555,7 @@ impl WriterSender {
             if let Some(reads) = replay_reads
                 && let Ok(Some(stored)) = read_replay_receipts(reads, through, group)
             {
-                self.record_unparsed_batches(group);
-                return Ok(stored);
+                return self.stored_group(group, stored);
             }
         }
         for item in group.iter() {
@@ -593,19 +592,24 @@ impl WriterSender {
         })();
         staged.finish(committed.is_ok())?;
         let committed = committed?;
-        crate::fault::check("capture.after_commit", "")?;
         let Outcome::Stored(stored) = committed.outcome else {
             return Err(StoreError::internal("a captured group restored a record"));
         };
-        self.record_unparsed_batches(group);
-        Ok(stored)
+        self.stored_group(group, stored)
     }
 
-    fn record_unparsed_batches(&self, group: &[PreparedBatch]) {
+    /// The source is durable and its parsed rows are about to be handed on.
+    fn stored_group(
+        &self,
+        group: &[PreparedBatch],
+        stored: Vec<StoredInput>,
+    ) -> Result<Vec<StoredInput>> {
+        crate::fault::check("capture.after_commit", "")?;
         self.archive.report().locked().batches += group
             .iter()
             .filter(|item| item.batch.parse.is_empty())
             .count() as u64;
+        Ok(stored)
     }
 
     /// For each batch that starts a chain of an input with earlier chains,
