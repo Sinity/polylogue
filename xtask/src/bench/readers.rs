@@ -55,6 +55,8 @@ struct Served {
     log: PathBuf,
     daemon: Option<Child>,
     _runtime: tempfile::TempDir,
+    _copy: tempfile::TempDir,
+    _index: Option<tempfile::TempDir>,
 }
 
 impl Drop for Served {
@@ -73,7 +75,7 @@ struct Call {
 }
 
 impl Served {
-    /// Copies the side's archive under `out` and prepares its environment.
+    /// Prepares the report log and the private, writable archive it measures.
     fn prepare(side: &Side, out: &Path, index_root: Option<&Path>) -> Result<Self, String> {
         let run = out.join(&side.label);
         if run.exists() {
@@ -84,21 +86,18 @@ impl Served {
         // reflink needs the same of the directory it copies into; where
         // that cannot be set the copy is a full one.
         let _ = Command::new("chattr").arg("+C").arg(&run).status();
-        let archive = run.join("archive");
+        let copy = tempfile::tempdir_in(&run).map_err(|e| e.to_string())?;
+        let archive = copy.path().join("archive");
         let index = super::cold::copy_archive(
             &side.archive,
             &archive,
             index_root.map(|root| (root, "readers")),
         )?;
-        let home = run.join("home");
+        let home = copy.path().join("home");
         fs::create_dir_all(&home).map_err(|e| e.to_string())?;
-        let mut environment = daemon::environment(&run, &home)?;
+        let mut environment = daemon::environment(copy.path(), &home)?;
         environment.push(("POLYLOGUE_LOG_PERFORMANCE".into(), "1".into()));
         let runtime = daemon::short_runtime(&mut environment)?;
-        // The report retains each private archive for subsequent reads.
-        if let Some(index) = index {
-            let _ = index.keep();
-        }
         Ok(Self {
             client: daemon::Client {
                 binary: side.binary.clone(),
@@ -108,6 +107,8 @@ impl Served {
             log: run.join("daemon.log"),
             daemon: None,
             _runtime: runtime,
+            _copy: copy,
+            _index: index,
         })
     }
 
@@ -129,7 +130,14 @@ impl Served {
             .map_err(|e| format!("{}: {e}", self.client.binary.display()))?;
         self.daemon = Some(child);
         let started = Instant::now();
+        let child = self.daemon.as_mut().expect("started above");
         loop {
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                return Err(format!(
+                    "the daemon exited at startup ({status}); see {}",
+                    self.log.display()
+                ));
+            }
             let reply = self.client.request(&["status"]);
             if reply.answered()
                 && reply
@@ -152,10 +160,12 @@ impl Served {
 
     fn stop(&mut self) {
         if let Some(mut daemon) = self.daemon.take() {
-            let _ = Command::new("kill")
-                .arg("-TERM")
-                .arg(daemon.id().to_string())
-                .status();
+            if matches!(daemon.try_wait(), Ok(None)) {
+                let _ = Command::new("kill")
+                    .arg("-TERM")
+                    .arg(daemon.id().to_string())
+                    .status();
+            }
             let _ = daemon.wait();
         }
     }
@@ -869,6 +879,40 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reader_comparison_releases_its_copies_and_keeps_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let source = root.join("source");
+        let index_root = root.join("indexes");
+        let out = root.join("reports");
+        fs::create_dir_all(source.join("archive")).unwrap();
+        fs::write(source.join("archive/archive.json"), "{}").unwrap();
+        fs::create_dir_all(source.join("index")).unwrap();
+        fs::write(source.join("index/index.db"), "source pages").unwrap();
+        fs::create_dir(&index_root).unwrap();
+        let side = Side {
+            label: "before".into(),
+            binary: "polylogue".into(),
+            archive: source.clone(),
+        };
+
+        let served = Served::prepare(&side, &out, Some(&index_root)).unwrap();
+        let copied_archive = served.client.archive.clone();
+        let copied_index = copied_archive.join("index").canonicalize().unwrap();
+        let log = served.log.clone();
+        assert_eq!(
+            fs::read(copied_index.join("index.db")).unwrap(),
+            b"source pages"
+        );
+        fs::write(&log, "daemon log").unwrap();
+        drop(served);
+        assert!(!copied_archive.exists());
+        assert!(!copied_index.exists());
+        assert!(source.join("index/index.db").is_file());
+        assert!(log.is_file());
+    }
 
     #[test]
     fn stable_view_comparison_reaches_a_difference_after_the_first_page() {

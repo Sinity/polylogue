@@ -127,7 +127,5 @@ pub fn run(
         figures,
         detail: serde_json::Value::Object(detail),
     };
-    let path = results.write(&run.out)?;
-    run.clean(false);
-    Ok(path)
+    results.write(&run.out)
 }
