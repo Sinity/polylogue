@@ -265,6 +265,49 @@ fn a_session_recompute_equals_a_fresh_fill() {
 }
 
 #[test]
+fn session_recompute_resumes_with_each_stated_session_scheduled_once() {
+    let mut w = test_archive();
+    for (input, sessions, activity) in [
+        ("new", &["shared"][..], 3),
+        ("middle", &["other"][..], 2),
+        ("old", &["shared"][..], 1),
+    ] {
+        let mut read = batch(input, Route::Live, 0, Vec::new(), sessions);
+        read.observation.as_mut().unwrap().seen_at_ms = activity;
+        w.store_reading(read, Some(&SOURCE_RECORD)).unwrap();
+    }
+    w.writer.again(Again::Group("session".into())).unwrap();
+    assert_eq!(w.writer.recompute_step(1).unwrap().unwrap().done, 1);
+    w.writer.stop();
+    let TestArchive {
+        writer,
+        archive,
+        _lock,
+        _dir,
+    } = w;
+    let root = archive.root.clone();
+    let index = archive.index_db();
+    drop((writer, archive, _lock));
+    let conn = Connection::open(index).unwrap();
+    let remaining: String = conn
+        .query_row("SELECT session_id FROM session_recompute", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(remaining, sid("other").to_string());
+    conn.execute(
+        "UPDATE catch_up_order SET observed_at = 4 WHERE input = 'middle'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let (archive, _lock) = Archive::open_or_create(&root).unwrap();
+    let mut writer = Writer::start(&archive).unwrap();
+    assert_eq!(writer.recompute_step(1).unwrap().unwrap().done, 2);
+    assert!(writer.recompute_step(1).unwrap().is_none());
+    writer.stop();
+}
+
+#[test]
 fn a_summary_recompute_equals_a_fresh_fill() {
     check("summary", &["summary"]);
 }

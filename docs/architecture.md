@@ -603,7 +603,10 @@ What a change costs:
 | anything else in an archive file | not done: archive files only gain tables, indexes and nullable columns | — |
 
 A group recompute runs at idle priority after live inputs. A stop during it
-leaves the group partly filled, and the next start continues it.
+leaves the group partly filled, and the next start continues it. A session
+group recompute schedules each stated session once by its newest input
+activity when the recompute starts. Each step composes its sessions from the
+parses present and removes that work in the same commit.
 
 ### Targets
 

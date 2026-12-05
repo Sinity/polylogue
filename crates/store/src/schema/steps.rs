@@ -57,4 +57,10 @@ pub const STEPS: &[InPlaceStep] = &[
         sql: "CREATE INDEX tool_call_failure_time ON tool_call((result_message_id IS NULL), at)
               WHERE NULLIF(outcome, 'unknown') IN ('error');",
     },
+    InPlaceStep {
+        name: "keep pending session recomputes",
+        group: "session",
+        unless_index: None,
+        sql: super::groups::SESSION_RECOMPUTE,
+    },
 ];

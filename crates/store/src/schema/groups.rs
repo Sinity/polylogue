@@ -18,6 +18,8 @@ pub const BASE_VERSION: u32 = 1;
 pub const PARSE_ROWS_VERSION: u32 = 1;
 /// `writer/compose.rs`, `writer/shown.rs`: how session rows are composed.
 pub const COMPOSITION_VERSION: u32 = 1;
+pub(crate) const SESSION_RECOMPUTE_DONE: &str = "session_recompute_done";
+pub(super) const SESSION_RECOMPUTE: &str = include_str!("index/session_recompute.sql");
 /// `summary.rs`: the summary tables; each session summary keeps its own version there.
 pub const SUMMARY_TABLES_VERSION: u32 = 1;
 /// `summary/live.rs`: what live events make of running sessions.
@@ -55,7 +57,11 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         name: "session",
-        sql: include_str!("index/session.sql"),
+        sql: concat!(
+            include_str!("index/session.sql"),
+            "\n",
+            include_str!("index/session_recompute.sql")
+        ),
         rule: COMPOSITION_VERSION,
         depends_on: &["parse"],
     },
@@ -105,7 +111,10 @@ pub fn identity(group: &Group) -> GroupIdentity {
 /// filled again from the first commit. The import members, their asset
 /// metadata and sidecars (`parse`) come from the import observations after
 /// this position; `repository` refills as its chains are parsed again.
-const GROUP_CURSORS: &[(&str, &str)] = &[("parse", crate::assets::IMPORT_SCAN)];
+const GROUP_CURSORS: &[(&str, &str)] = &[
+    ("parse", crate::assets::IMPORT_SCAN),
+    ("session", SESSION_RECOMPUTE_DONE),
+];
 
 const GROUP_VERSIONS: &str = "group_versions";
 const IN_PLACE_STEPS: &str = "in_place_steps";
