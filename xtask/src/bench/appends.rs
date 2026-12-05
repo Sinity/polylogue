@@ -494,11 +494,8 @@ pub fn run(
         }),
     };
     let path = results.write(&run.out)?;
-    if args.keep_archive
-        && let Some(index) = external_index
-    {
-        let _ = index.keep();
+    if args.keep_archive {
+        run.keep_archive(external_index);
     }
-    run.clean(args.keep_archive);
     Ok(path)
 }

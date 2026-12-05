@@ -516,6 +516,29 @@ pub struct Run {
     pub limits: Limits,
     pub wrapper: Wrapper,
     pub segments: usize,
+    copies: RunCopies,
+}
+
+/// The disposable part of a run, apart from its report and logs.
+struct RunCopies {
+    dir: PathBuf,
+    retained: bool,
+}
+
+impl Drop for RunCopies {
+    fn drop(&mut self) {
+        if self.retained {
+            return;
+        }
+        for name in ["archive", "home", "exports", "imports", "env"] {
+            let path = self.dir.join(name);
+            if let Err(error) = fs::remove_dir_all(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("removing benchmark copy {}: {error}", path.display());
+            }
+        }
+    }
 }
 
 fn reflink(source: &Path, destination: &Path) -> Result<(), String> {
@@ -612,8 +635,13 @@ impl Run {
         let dir = out.join(&id);
         // Copies of private inputs and their archive: readable by their
         // owner only.
+        fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+        fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let copies = RunCopies {
+            dir: dir.clone(),
+            retained: false,
+        };
         for private in [&out, &dir] {
-            fs::create_dir_all(private).map_err(|e| format!("{}: {e}", private.display()))?;
             fs::set_permissions(private, std::os::unix::fs::PermissionsExt::from_mode(0o700))
                 .map_err(|e| format!("{}: {e}", private.display()))?;
         }
@@ -651,6 +679,7 @@ impl Run {
             limits,
             wrapper,
             segments: 0,
+            copies,
         })
     }
 
@@ -698,14 +727,12 @@ impl Run {
         Err(format!("the daemon did not answer status within {limit:?}"))
     }
 
-    /// Removes the run's archive, home and export copies unless kept.
-    pub fn clean(&self, keep_archive: bool) {
-        if keep_archive {
-            return;
+    /// Keeps the archive for another benchmark after this run reports.
+    pub fn keep_archive(&mut self, external_index: Option<tempfile::TempDir>) {
+        if let Some(index) = external_index {
+            let _ = index.keep();
         }
-        for name in ["archive", "home", "exports", "imports", "env"] {
-            let _ = fs::remove_dir_all(self.dir.join(name));
-        }
+        self.copies.retained = true;
     }
 
     pub fn conditions(&self, extra: Value) -> Value {
@@ -1436,11 +1463,8 @@ pub fn run(
         }),
     };
     let path = results.write(&run.out)?;
-    if args.keep_archive
-        && let Some(index) = external_index
-    {
-        let _ = index.keep();
+    if args.keep_archive {
+        run.keep_archive(external_index);
     }
-    run.clean(args.keep_archive);
     Ok(path)
 }
