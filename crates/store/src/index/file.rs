@@ -11,9 +11,9 @@
 //! it with an empty index that catch-up fills, newest first. Why an index
 //! started empty is kept in its meta (`index_start`) for `status`.
 //!
-//! A crash while the open installs an empty index leaves either the earlier
-//! file (installed again at the next open), or `index/catch-up.db`
-//! (cleared with the rest of `scratch/`), or the new empty index.
+//! Replacing the selector at `index/index.db` selects a complete directory
+//! on the same filesystem. A crash leaves either the earlier index or the
+//! new index selected. Unselected generations are collected on open.
 
 use crate::archive::writer::Position;
 use crate::paths::HomePaths;

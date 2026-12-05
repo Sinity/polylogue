@@ -96,11 +96,6 @@ impl HomePaths {
         self.scratch_dir().join("staging")
     }
 
-    /// An empty index being prepared before it is renamed to `index/index.db`.
-    pub fn catch_up_db(&self) -> PathBuf {
-        self.index_dir().join("catch-up.db")
-    }
-
     /// A file of the earlier layout at the top of the home, which the open
     /// path refuses: there is no reader for it.
     pub fn earlier_layout(&self) -> Option<PathBuf> {
@@ -150,7 +145,7 @@ mod tests {
         assert!(paths.inputs_db().starts_with(paths.archive_dir()));
         assert!(paths.segment(1).starts_with(paths.archive_dir()));
         assert!(HomePaths::search_file(&paths.index_dir(), "s", 3).starts_with(paths.index_dir()));
-        assert_eq!(paths.catch_up_db().parent(), paths.index_db().parent());
+        assert_eq!(paths.index_db().parent(), Some(paths.index_dir().as_path()));
         assert_eq!(paths.lock().parent(), Some(paths.home()));
     }
 }

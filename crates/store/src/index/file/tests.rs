@@ -33,7 +33,113 @@ fn a_new_archive_opens_with_an_empty_current_index() {
         }
     );
     assert_eq!(recorded_start(&archive.paths), Some(IndexStart::NoIndex));
-    assert!(!archive.paths.catch_up_db().exists());
+    assert!(archive.paths.index_db().is_symlink());
+}
+
+#[test]
+fn opening_keeps_a_healthy_flat_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = {
+        let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+        archive.paths.clone()
+    };
+    let indexed = paths.index_db().canonicalize().unwrap();
+    let generation = indexed.parent().unwrap();
+    std::fs::remove_file(paths.index_db()).unwrap();
+    for entry in std::fs::read_dir(generation).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::rename(entry.path(), paths.index_dir().join(entry.file_name())).unwrap();
+    }
+    std::fs::remove_dir(generation).unwrap();
+    set_index_meta(&paths, "flat-marker", "present");
+
+    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    assert!(!archive.paths.index_db().is_symlink());
+    let index = archive.open_index_read().unwrap();
+    assert_eq!(
+        crate::meta_get(&index, "flat-marker").unwrap().as_deref(),
+        Some("present")
+    );
+    crate::search::files::verify_identity(&index).unwrap();
+}
+
+#[cfg(feature = "faults")]
+#[test]
+fn generation_selection_recovers_at_both_sides_of_the_rename() {
+    for selected in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = {
+            let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+            archive.paths.clone()
+        };
+        let old = paths.index_db().canonicalize().unwrap();
+        set_index_meta(&paths, ARCHIVE_ID, "0123456789abcdef0123456789abcdef");
+        let point = if selected {
+            "index.install.after_rename"
+        } else {
+            "index.install.before_rename"
+        };
+        crate::fault::arm(
+            point,
+            &dir.path().to_string_lossy(),
+            crate::fault::Action::Fail,
+            0,
+            1,
+        );
+        assert!(Archive::open_or_create(dir.path()).is_err());
+        let found = paths.index_db().canonicalize().unwrap();
+        assert_eq!(found != old, selected);
+        assert!(old.is_file());
+        let abandoned = paths.index_dir().join("generation-0123456789abcdef");
+        std::fs::create_dir(&abandoned).unwrap();
+        std::fs::write(abandoned.join("index.db"), b"partial index").unwrap();
+
+        let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+        assert!(archive.index_state().unwrap().serves());
+        let index = archive.open_index_read().unwrap();
+        crate::search::files::verify_identity(&index).unwrap();
+        assert_eq!(
+            index.path().map(Path::new),
+            Some(paths.index_db().canonicalize().unwrap().as_path())
+        );
+        assert!(!old.exists());
+        assert!(!abandoned.exists());
+        if selected {
+            assert_eq!(paths.index_db().canonicalize().unwrap(), found);
+        }
+    }
+}
+
+#[test]
+fn an_old_index_stays_on_disk_until_its_pool_releases_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = {
+        let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+        archive.paths.clone()
+    };
+    let pool = crate::ReadPool::open(&Archive::at(dir.path())).unwrap();
+    let reader = pool.reader().unwrap();
+    let old = paths.index_db().canonicalize().unwrap();
+    assert_eq!(
+        reader.conn().unwrap().path().map(Path::new),
+        Some(old.as_path())
+    );
+    open_write(&paths.index_db(), cache::SETUP)
+        .unwrap()
+        .execute_batch("PRAGMA user_version=999")
+        .unwrap();
+
+    {
+        let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+        assert_ne!(paths.index_db().canonicalize().unwrap(), old);
+        assert!(old.is_file());
+        crate::search::files::verify_identity(reader.conn().unwrap()).unwrap();
+        crate::search::files::verify_identity(&archive.open_index_read().unwrap()).unwrap();
+    }
+    drop(reader);
+    drop(pool);
+    let (_archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    assert!(!old.exists());
 }
 
 #[test]
@@ -201,7 +307,8 @@ fn invalid_search_files_queue_the_search_group_and_keep_the_index() {
         let set = crate::meta_get(&index, "search_files").unwrap().unwrap();
         drop(index);
         drop(lock);
-        let file = HomePaths::search_file(&archive.paths.index_dir(), &set, 1);
+        let selected = archive.paths.index_db().canonicalize().unwrap();
+        let file = HomePaths::search_file(selected.parent().unwrap(), &set, 1);
         match damage {
             "missing" => {
                 for suffix in ["", "-wal", "-shm"] {
