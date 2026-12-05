@@ -322,8 +322,8 @@ impl Archive {
             metadata::write(&archive.paths, &json)?;
         }
         index_build::prepare(&archive, &mut step)?;
-        step("collecting unused search files");
-        crate::search::files::sweep(&archive.root)?;
+        step("collecting unused index files");
+        index_build::sweep(&archive)?;
         Ok((archive, lock))
     }
 
@@ -370,28 +370,10 @@ impl Archive {
     pub fn staging_dir(&self) -> PathBuf {
         self.paths.staging_dir()
     }
-
-    /// Creates the index schema in an empty file or opens the one there.
-    pub(crate) fn ensure_index(&self, index: &Connection) -> Result<()> {
-        let fresh = !index.exists(
-            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='meta')",
-            [],
-        )?;
-        if fresh {
-            self.read_scope.begin_reset()?;
-        }
-        let _write = crate::write_lock::hold(&self.paths)?;
-        schema::ensure_index(index)?;
-        if fresh {
-            self.read_scope.finish_reset();
-        }
-        Ok(())
-    }
 }
 
-/// Deletes every entry in `dir` (`scratch/`): prepared encodings and the
-/// empty index being made. Only the lock holder writes there, so when the
-/// archive opens anything in it is left from a stop.
+/// Deletes work files in `scratch/`. Only the archive lock holder writes
+/// there, so anything present at open is left from a stop.
 fn clear_directory(dir: &Path) -> Result<()> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,

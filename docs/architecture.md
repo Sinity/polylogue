@@ -157,7 +157,7 @@ holds three directories and the lock:
 | Path | Holds | Can be rebuilt from |
 |---|---|---|
 | `archive/` | everything that cannot be recomputed: `archive.json` (the archive's identity, mode and the format of each file), `inputs.db`, `authored.db`, `queries.db`, `vectors.db`, and `segments/` | nothing: it is the source |
-| `index/` | `index.db`, its content file `index.db-content`, and full-text files `search/<id>/N.db`: everything parsed and derived | the archive |
+| `index/` | `index.db` and the generation it selects, containing the catalog, content and full-text files | the archive |
 | `scratch/` | work files: prepared encodings before they are stored (`staging/`), an export's scan while it is parsed | nothing needed; emptied at open |
 | `lock` | the daemon's pid, under an exclusive file lock | — |
 
@@ -275,6 +275,14 @@ meta holds the archive's identity and the commit numbers of `inputs.db` and
 | of another archive, or past its archive's commit numbers (an archive put back from an older copy) | sets it aside and starts from an empty index, with the reason in `status` |
 | a group whose identity differs from this build's | recomputes that group and the groups that depend on it, while the others serve ([index groups](#the-indexs-table-groups)) |
 | current | serves it, and catch-up takes in what the archive committed after it |
+
+An empty replacement is created in a generation directory under `index/`.
+The daemon syncs the catalog and its full-text set, then atomically replaces
+`index/index.db` with a relative link to the catalog. The content file, WAL
+and full-text files are beside that catalog. Healthy flat indexes remain in
+use until they need replacement. Read pools keep the previous files
+available for their open snapshots. Archive open collects unselected files
+once the pools using them have been dropped.
 
 Its full-text file set is checked at open as well; a mismatch recomputes the
 search group. A temporary access failure leaves the index in place and

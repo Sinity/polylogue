@@ -1,8 +1,7 @@
-//! Which index file each reader opens, and the index's open. There is one
-//! index, `index/index.db`. The archive's open installs an empty one when
-//! there is none, or when the one there cannot be read (another archive,
-//! ahead of its archive, another base schema), and catch-up fills it newest
-//! first through the ordinary writer.
+//! Which index file each reader opens, and the index's open.
+//! `index/index.db` selects the whole installed generation. Archive open
+//! installs an empty index when the existing one is missing or unusable.
+//! Catch-up fills it newest first through the ordinary writer.
 //!
 //! The files and what they mean are [`crate::index::file`]'s. This module
 //! keeps, per archive and process, the index state as the archive's holder
@@ -14,7 +13,8 @@ use crate::index::file::{self, IndexStart, IndexState, InstalledIndex};
 use crate::{Result, StoreError, archive::Archive};
 use polylogue_model::LockExt;
 use rusqlite::{Connection, OpenFlags};
-use std::fs::File;
+use std::fs::{self, File, TryLockError};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -85,6 +85,13 @@ impl State {
 }
 
 impl Archive {
+    /// Pins side files a pool can still open after connecting to the index.
+    pub(crate) fn pin_index_files(&self) -> Result<File> {
+        let directory = File::open(self.paths.index_dir())?;
+        directory.lock_shared()?;
+        Ok(directory)
+    }
+
     /// The index file: `index/index.db`.
     pub fn index_db(&self) -> PathBuf {
         self.paths.index_db()
@@ -163,7 +170,6 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
     drop(archive.index_build.take_prepared_index());
     let paths = &archive.paths;
     std::fs::create_dir_all(paths.index_dir())?;
-    file::remove_database(&paths.catch_up_db())?;
     let id = crate::archive::metadata::read(paths)?
         .ok_or_else(|| StoreError::internal("the archive was opened without archive.json"))?
         .archive_id;
@@ -188,8 +194,12 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
                 crate::archive::open_runtime_writer(&paths.index_db(), super::cache::SETUP)?;
             drop(inspected);
             step("checking the installed index groups");
-            match archive.ensure_index(&index) {
-                Ok(()) => {
+            let schema = {
+                let _write = crate::write_lock::hold(paths)?;
+                crate::schema::ensure_index(&index)
+            };
+            match schema {
+                Ok(_) => {
                     crate::fault::check("index.after_creation", "")?;
                     step("checking the index read generation");
                     crate::archive::index_instance::open(archive, &index)?;
@@ -224,8 +234,7 @@ pub(crate) fn prepare(archive: &Archive, mut step: impl FnMut(&'static str)) -> 
     Ok(())
 }
 
-/// Creates the empty current index in `index/catch-up.db`, switches it to
-/// WAL and renames it over `index/index.db`; returns the writer's connection.
+/// Builds an empty generation on the index filesystem before selecting it.
 fn install_empty(
     archive: &Archive,
     start: &IndexStart,
@@ -235,28 +244,106 @@ fn install_empty(
     let paths = &archive.paths;
     crate::log!(info, "index: starting an empty index: {start}");
     step("creating an empty index");
-    let catch_up = paths.catch_up_db();
+    let parent = paths.index_dir();
+    let generation = tempfile::Builder::new()
+        .prefix(GENERATION_PREFIX)
+        .rand_bytes(GENERATION_NAME_LENGTH)
+        .permissions(fs::metadata(&parent)?.permissions())
+        .tempdir_in(&parent)?;
+    let candidate = generation.path().join("index.db");
     {
-        let index = open_setup(&catch_up)?;
-        archive.ensure_index(&index)?;
+        let index = open_setup(&candidate)?;
+        crate::schema::ensure_index(&index)?;
         file::record_start(&index, start, id)?;
     }
     step("enabling the empty index's write-ahead log");
-    to_wal(&catch_up)?;
+    to_wal(&candidate)?;
+    let selection = generation.path().join("select");
+    let target =
+        Path::new(generation.path().file_name().expect("generation name")).join("index.db");
+    symlink(target, &selection)?;
+    file::sync_directory(generation.path())?;
+    // Make the target directory durable before the selector can name it.
+    file::sync_directory(&parent)?;
     step("installing the empty index");
+    crate::fault::check(
+        "index.install.before_rename",
+        &paths.home().to_string_lossy(),
+    )?;
     {
-        // Readers in other processes do not start a read while the file
-        // under them is replaced.
         let _publication = crate::write_lock::hold(paths)?;
-        file::remove_database(&paths.index_db())?;
-        std::fs::rename(&catch_up, paths.index_db())?;
-        file::sync_directory(&paths.index_dir())?;
+        // An index rejected for its schema still belongs to this authority.
+        // An authority change also invalidates existing local read scopes.
+        let reset_scope = !matches!(start, IndexStart::BaseChanged);
+        if reset_scope {
+            archive.read_scope.begin_reset()?;
+        }
+        let published = fs::rename(&selection, paths.index_db());
+        if reset_scope {
+            archive.read_scope.finish_reset();
+        }
+        published?;
+        // On a sync failure the selector still names this directory.
+        let _ = generation.keep();
     }
+    file::sync_directory(&parent)?;
     crate::fault::check(
         "index.install.after_rename",
         &paths.home().to_string_lossy(),
     )?;
     crate::archive::open_runtime_writer(&paths.index_db(), super::cache::SETUP)
+}
+
+const GENERATION_PREFIX: &str = "generation-";
+const GENERATION_NAME_LENGTH: usize = 16;
+
+fn generation_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix(GENERATION_PREFIX))
+        .is_some_and(|name| {
+            name.len() == GENERATION_NAME_LENGTH
+                && name.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+}
+
+/// Collects unselected index files. A pool in another process can still
+/// need these files. Its pin defers collection until a later open.
+pub(crate) fn sweep(archive: &Archive) -> Result<()> {
+    let paths = &archive.paths;
+    let root = paths.index_dir().canonicalize()?;
+    let directory = File::open(&root)?;
+    match directory.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(()),
+        Err(TryLockError::Error(error)) => return Err(error.into()),
+    }
+    let selected = paths.index_db().canonicalize()?;
+    let selected_directory = selected
+        .parent()
+        .ok_or_else(|| StoreError::internal("the selected index has no directory"))?;
+    for entry in fs::read_dir(&root)? {
+        let entry = entry?;
+        if generation_name(&entry.file_name())
+            && entry.file_type()?.is_dir()
+            && entry.path() != selected_directory
+        {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    if selected_directory.parent() == Some(root.as_path())
+        && selected_directory.file_name().is_some_and(generation_name)
+    {
+        for suffix in [crate::content::CONTENT_SUFFIX, "-journal", "-wal", "-shm"] {
+            file::remove(&file::with_suffix(&paths.index_db(), suffix))?;
+        }
+        let search = root.join("search");
+        if search.is_dir() {
+            fs::remove_dir_all(search)?;
+        }
+    }
+    // Earlier binaries staged an empty index by this name.
+    file::remove_database(&root.join("catch-up.db"))?;
+    crate::search::files::sweep(&selected)
 }
 
 /// A connection for creating the empty index: a rollback journal on disk

@@ -263,36 +263,25 @@ pub(crate) fn refill(conn: &Connection) -> Result<u64> {
     Ok(waiting as u64)
 }
 
-/// Removes the full-text sets under `home` that no index file names: left
-/// by a crash between removing an index and its files, or by an index that
-/// failed before its schema committed. The caller holds the archive lock.
-/// The index files are `index/index.db` and the catch-up index being
-/// prepared in scratch; no other store is opened. A busy or unreadable
-/// index defers collection to the next open.
-pub(crate) fn sweep(home: &Path) -> Result<()> {
-    let paths = HomePaths::of(home);
-    let mut named = std::collections::HashSet::new();
-    for index in [paths.index_db(), paths.catch_up_db()] {
-        if !index.is_file() {
-            continue;
-        }
-        match Connection::open_with_flags(
-            &index,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(StoreError::from)
-        .and_then(|conn| {
-            conn.busy_timeout(crate::index::file::INSPECTION_WAIT)?;
-            self::named(&conn)
-        }) {
-            Ok(Some(name)) => {
-                named.insert(name);
-            }
-            Ok(None) => {}
-            Err(_) => return Ok(()),
-        }
-    }
-    let sets = match std::fs::read_dir(paths.index_dir().join("search")) {
+/// Removes full-text sets the selected index no longer names. A busy or
+/// unreadable index defers collection to the next open.
+pub(crate) fn sweep(index: &Path) -> Result<()> {
+    let named = match Connection::open_with_flags(
+        index,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(StoreError::from)
+    .and_then(|conn| {
+        conn.busy_timeout(crate::index::file::INSPECTION_WAIT)?;
+        self::named(&conn)
+    }) {
+        Ok(name) => name,
+        Err(_) => return Ok(()),
+    };
+    let directory = index
+        .parent()
+        .ok_or_else(|| StoreError::internal("the index file has no directory"))?;
+    let sets = match std::fs::read_dir(directory.join("search")) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
@@ -300,7 +289,7 @@ pub(crate) fn sweep(home: &Path) -> Result<()> {
     for entry in sets {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if valid_name(&name) && entry.file_type()?.is_dir() && !named.contains(&name) {
+        if valid_name(&name) && entry.file_type()?.is_dir() && named.as_deref() != Some(&name) {
             match std::fs::remove_dir_all(entry.path()) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
