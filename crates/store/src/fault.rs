@@ -18,6 +18,7 @@ pub const DECLARED_POINTS: &[&str] = &[
     "import.rows",
     "index.after_creation",
     "index.install.after_rename",
+    "index.install.before_rename",
     "parse",
     "parser.checkpoint",
     "pass.admit",

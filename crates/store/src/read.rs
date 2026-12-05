@@ -354,6 +354,7 @@ pub struct ReadPool {
     activity_counts: snapshot_cache::SnapshotCache<status_totals::CachedTotals>,
     /// Wakes waiting checkouts when the access scope changes.
     _scope_wake: Arc<scope::ResetWake>,
+    index_files: Mutex<Option<std::fs::File>>,
     #[cfg(test)]
     changed: Condvar,
 }
@@ -640,6 +641,7 @@ impl ReadPool {
             session_counts: Default::default(),
             activity_counts: Default::default(),
             _scope_wake: scope_wake,
+            index_files: Mutex::default(),
             #[cfg(test)]
             changed: Condvar::new(),
         })
@@ -666,6 +668,12 @@ impl ReadPool {
     }
 
     fn connect(&self, path: &Path) -> Result<Connection> {
+        {
+            let mut files = self.index_files.lock().map_err(|_| pool_poisoned())?;
+            if files.is_none() {
+                *files = Some(self.archive.pin_index_files()?);
+            }
+        }
         let conn = self.archive.open_index_connection(path)?;
         // Set temp storage before creating views: changing it drops TEMP objects.
         conn.pragma_update(None, "temp_store", "file")?;
