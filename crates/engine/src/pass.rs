@@ -189,15 +189,6 @@ fn export_parser(plan: &Plan) -> Option<Box<dyn ExportParser>> {
     }
 }
 
-/// The paths of `current` and of the plans after it, which `execute` plans
-/// itself, so a pool run meanwhile leaves them to it.
-fn later_paths<'a>(current: &'a Plan, rest: &'a std::collections::VecDeque<Plan>) -> Vec<&'a Path> {
-    std::iter::once(current)
-        .chain(rest)
-        .map(|plan| plan.path.as_path())
-        .collect()
-}
-
 /// The path a stored chain's parser is chosen by: the recorded path bytes,
 /// or the recorded text when no bytes were recorded. Upkeep and the rebuild
 /// both choose by it, so both read a chain with the same parser.
@@ -1758,7 +1749,7 @@ impl Engine {
             }
             parse.push(plan);
         }
-        self.execute_pool(Vec::new(), replacements, Vec::new(), &[], pass)?;
+        self.execute_pool(Vec::new(), replacements, Vec::new(), pass)?;
         if self.yielding() {
             return Ok(());
         }
@@ -2074,8 +2065,7 @@ impl Engine {
         let mut pooled = Vec::new();
         let mut replacements = Vec::new();
         let mut exports = Vec::new();
-        let mut plans: std::collections::VecDeque<Plan> = plans.into();
-        while let Some(plan) = plans.pop_front() {
+        for plan in plans {
             if self.archive.stop().is_cancelled()
                 || self.poll_request()
                 || self.work_deadline().is_some_and(|at| Instant::now() >= at)
@@ -2084,7 +2074,7 @@ impl Engine {
             }
             let admitted = self.admit(plan, pass)?;
             activity::progressed();
-            let Some(mut plan) = admitted else {
+            let Some(plan) = admitted else {
                 continue;
             };
             if plan.storing_only {
@@ -2097,49 +2087,13 @@ impl Engine {
                 exports.push(plan);
                 continue;
             }
-            // A file read from its first byte over a chain whose parse holds
-            // records stores its new bytes first and parses the chain again
-            // as a replacement. One whose parse holds none (a first line
-            // still being written) has nothing to replace: it is read on
-            // from the first byte like any append.
-            let store_first = matches!(plan.source, pool::Bytes::File)
-                && plan.parse_pos == 0
-                && plan.stored_upto > 0
-                && !matches!(plan.change, Change::First | Change::Rewritten)
-                && self.watched_parsed_to(&plan.path)? > 0;
-            if store_first {
-                let later = later_paths(&plan, &plans);
-                self.execute_pool(
-                    std::mem::take(&mut pooled),
-                    Vec::new(),
-                    Vec::new(),
-                    &later,
-                    pass,
-                )?;
-                if self.yielding() || self.work_deadline().is_some_and(|at| Instant::now() >= at) {
-                    return Ok(());
-                }
-                if let Err(error) = self.store_plan(&mut plan, pass) {
-                    if error.source_changed() {
-                        self.retry_source(plan.path.clone(), pass);
-                        continue;
-                    }
-                    pass.errors.push(
-                        polylogue_model::Failure::new(plan.path.display(), &error)
-                            .doing("store before re-parse"),
-                    );
-                    plan.failed = true;
-                    self.finish_plan(plan, pass);
-                    continue;
-                }
-            }
-            if plan.replace || store_first {
+            if plan.replace {
                 replacements.push(plan);
                 continue;
             }
             pooled.push(plan);
         }
-        self.execute_pool(pooled, replacements, exports, &[], pass)?;
+        self.execute_pool(pooled, replacements, exports, pass)?;
         if self.archive.stop().is_cancelled() {
             return Err(EngineError::Stopped);
         }
@@ -2147,15 +2101,13 @@ impl Engine {
     }
 
     /// Runs `plans` range by range and `chains` whole on the parse pool.
-    /// Live inputs found meanwhile join it, except paths in `later`, which
-    /// the caller plans itself afterwards. `exports` run as export tasks, a
-    /// few at once ([`pool::Task::Export`]).
+    /// It takes new live inputs as it runs and dispatches a few exports at
+    /// once ([`pool::Task::Export`]).
     pub(crate) fn execute_pool(
         &mut self,
         plans: Vec<Plan>,
         chains: Vec<Plan>,
         exports: Vec<Plan>,
-        later: &[&Path],
         pass: &mut Pass,
     ) -> Result<(), EngineError> {
         if plans.is_empty()
@@ -2286,7 +2238,6 @@ impl Engine {
                         Ok(Vec::new())
                     } else {
                         busy.extend(queued.iter().map(|(path, _)| path.as_path()));
-                        busy.extend(later.iter().copied());
                         self.live_plans(&busy, pass)
                     };
                     match live {
@@ -2809,19 +2760,6 @@ impl Engine {
         if *count == 0 {
             self.reparsing.remove(path);
         }
-    }
-
-    /// How far the stored chain of the watched input at `path` is parsed,
-    /// from its committed parse state; 0 when it has none.
-    fn watched_parsed_to(&self, path: &Path) -> Result<u64, EngineError> {
-        let Some((input, chain)) = self
-            .inputs
-            .get(path)
-            .and_then(|st| st.chain.map(|chain| (st.input_id.clone(), chain)))
-        else {
-            return Ok(0);
-        };
-        Ok(self.reads.reader()?.chain_state(&input, chain)?.parsed_to())
     }
 
     /// Whether the stored chain of the watched input at `path` is pending a
