@@ -59,7 +59,7 @@ fn a_revealed_message_gets_its_lines_from_its_blocks() {
 }
 
 #[test]
-fn adjacent_messages_share_their_decoded_body_group() {
+fn adjacent_messages_read_each_shared_content_group_once() {
     use rusqlite::trace::{TraceEvent, TraceEventCodes};
     use std::cell::Cell;
 
@@ -76,15 +76,24 @@ fn adjacent_messages_share_their_decoded_body_group() {
 
     let conn = crate::archive::open_write(&world.archive.index_db(), crate::archive::cache::SETUP)
         .unwrap();
-    let (session, messages, groups): (i64, i64, i64) = conn
+    let (session, messages): (i64, i64) = conn
         .query_row(
-            "SELECT min(session_pk), count(DISTINCT message_pk), count(DISTINCT content_group)
-             FROM block",
+            "SELECT min(session_pk), count(DISTINCT message_pk) FROM block",
             [],
-            |r| <(_, _, _)>::try_from(r),
+            |r| <(_, _)>::try_from(r),
         )
         .unwrap();
-    assert_eq!((messages, groups), (2, 1));
+    let groups = conn
+        .query_row(
+            "SELECT count(*) FROM (
+            SELECT content_group FROM block
+            UNION SELECT t.group_id FROM block b JOIN text t ON t.id=b.text_id
+        )",
+            [],
+            |r| r.get::<_, u32>(0),
+        )
+        .unwrap();
+    assert_eq!((messages, groups), (2, 2));
     let expected = crate::summary::lines::computed_entries(&conn, session).unwrap();
 
     GROUP_LOADS.set(0);
@@ -101,7 +110,7 @@ fn adjacent_messages_share_their_decoded_body_group() {
     );
     let lines =
         crate::summary::lines::compute(&conn, session, &super::super::Key::start()).unwrap();
-    assert_eq!(GROUP_LOADS.get(), 1);
+    assert_eq!(GROUP_LOADS.get(), groups);
     crate::summary::lines::apply(&conn, session, &lines).unwrap();
     let actual = crate::items::stored_entries(&conn, session, 0).unwrap();
     assert_eq!(actual, expected);

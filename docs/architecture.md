@@ -147,6 +147,12 @@ every client over its socket; a command that needs the archive with no daemon
 running fails with `not_running`, naming the archive and `polylogue daemon`
 ([exit codes](interfaces.md#exit-codes)).
 
+Between requests the daemon prepares decoded content for the tails of
+recently active transcripts. This uses a bounded background read and yields
+when a foreground request starts. Readers share the prepared bytes by
+content group within one set of index files. Every request still selects
+its messages and blocks from its own read transaction.
+
 ## Stores
 
 An archive home (`$XDG_DATA_HOME/polylogue`, or the configured archive path)

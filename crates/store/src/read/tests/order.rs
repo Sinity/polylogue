@@ -3,6 +3,77 @@ use crate::fixture::writer::{WriterArchive, message_in};
 use std::ops::ControlFlow;
 
 #[test]
+fn recent_transcript_preparation_is_used_by_another_reader() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    thread_local! { static GROUP_READS: Cell<usize> = const { Cell::new(0) }; }
+    let mut fixture = WriterArchive::new();
+    let session = SessionId::parse("claude-code:recent").unwrap();
+    let message = message_in(
+        "claude-code:recent",
+        "claude-code:prompt",
+        polylogue_model::Role::User,
+        1000,
+        vec![polylogue_model::Block::Text {
+            text: "Recent text".into(),
+        }],
+    );
+    fixture.write_output(
+        "input-recent",
+        "claude-code",
+        "/p/recent",
+        polylogue_model::Output {
+            sessions: vec![polylogue_model::Session::new(
+                session.clone(),
+                polylogue_model::SessionKind::Main,
+            )],
+            messages: vec![polylogue_model::MessageRow {
+                response: None,
+                page_text: false,
+                id_kind: polylogue_model::IdKind::Native,
+                offset: 0,
+                end: 1,
+                message,
+            }],
+            ..Default::default()
+        },
+        1,
+    );
+    let reads = fixture.reads().unwrap();
+    let read = |reader: &Reader<'_>| {
+        GROUP_READS.set(0);
+        reader.conn().unwrap().trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(|event| {
+                if let TraceEvent::Stmt(statement, _) = event
+                    && statement.sql()
+                        == "SELECT pl_group_body(body,at,length) FROM content_group WHERE id=?1"
+                {
+                    GROUP_READS.set(GROUP_READS.get() + 1);
+                }
+            }),
+        );
+        let messages = reader.messages(&session, false).unwrap();
+        reader
+            .conn()
+            .unwrap()
+            .trace_v2(TraceEventCodes::empty(), None);
+        (messages, GROUP_READS.get())
+    };
+    let first = reads.reader().unwrap();
+    let (cold, loads) = read(&first);
+    assert_eq!(cold.len(), 1);
+    assert!(loads > 0);
+    let limit = crate::read::limit::ReadLimit::new(Duration::from_secs(2), Default::default());
+    reads.prepare_recent_content(0, &limit, || true).unwrap();
+    let (warm, loads) = read(&reads.reader().unwrap());
+    assert_eq!(warm, cold);
+    assert_eq!(loads, 0);
+}
+
+#[test]
 fn tied_source_positions_use_ids_in_physical_logical_and_prompt_reads() {
     // A parser's declared reading order places the two tied messages at one
     // place: equal order, input and record position.

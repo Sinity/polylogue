@@ -22,6 +22,7 @@ use crate::{Result, StoreError};
 use rusqlite::Connection;
 use std::cell::RefCell;
 use std::ops::Range;
+use std::sync::Arc;
 
 /// Uncompressed bytes a group collects before it is closed. A piece longer
 /// than this is a group of its own.
@@ -31,6 +32,47 @@ const LEVEL: i32 = 3;
 /// The decoded group a thread last read is kept for the next read when it is
 /// no larger than this, so a group holding one very large piece is not held.
 const KEPT_GROUP_BYTES: usize = 4 * GROUP_BYTES;
+
+/// Decoded groups kept by one physical index. Group keys are never reused
+/// within those files, including after a source is retracted.
+pub(crate) struct ResidentGroups(quick_cache::sync::Cache<i64, Arc<Vec<u8>>, GroupWeight>);
+
+#[derive(Clone)]
+struct GroupWeight;
+
+impl quick_cache::Weighter<i64, Arc<Vec<u8>>> for GroupWeight {
+    fn weight(&self, _: &i64, bytes: &Arc<Vec<u8>>) -> u64 {
+        bytes.capacity() as u64 + 64
+    }
+}
+
+impl Default for ResidentGroups {
+    fn default() -> Self {
+        Self(quick_cache::sync::Cache::with_weighter(
+            1024,
+            64 << 20,
+            GroupWeight,
+        ))
+    }
+}
+
+impl ResidentGroups {
+    pub(crate) fn prepare(&self, conn: &Connection, group: i64) -> Result<()> {
+        if !self.0.contains_key(&group) {
+            let body: Option<Vec<u8>> = conn.value(
+                "SELECT pl_group_body(body,at,length) FROM content_group WHERE id=?1 AND length<=?2",
+                [group, KEPT_GROUP_BYTES as i64],
+            )?;
+            if let Some(body) = body
+                && let Ok(Some(length)) = zstd::zstd_safe::get_frame_content_size(&body)
+                && length <= KEPT_GROUP_BYTES as u64
+            {
+                self.0.insert(group, Arc::new(decode(&body)?));
+            }
+        }
+        Ok(())
+    }
+}
 
 /// One compressed group and the hash that names it: two equal groups are one
 /// row.
@@ -584,10 +626,20 @@ fn matching(
 #[derive(Default)]
 pub(crate) struct Reader {
     last: Option<(i64, Vec<u8>)>,
+    prior: Option<(i64, Vec<u8>)>,
     groups: Vec<Option<(i64, Vec<u8>)>>,
+    resident: Option<Arc<ResidentGroups>>,
+    held: Option<(i64, Arc<Vec<u8>>)>,
 }
 
 impl Reader {
+    pub(crate) fn with_resident(groups: Arc<ResidentGroups>) -> Self {
+        Self {
+            resident: Some(groups),
+            ..Self::default()
+        }
+    }
+
     /// Composition reads overlapping parses in turn. Keep several small
     /// groups available, at most 4 MiB besides the current large piece.
     pub(crate) fn with_group_cache() -> Self {
@@ -614,25 +666,55 @@ impl Reader {
         let holds = |entry: &Option<(i64, Vec<u8>)>| {
             entry.as_ref().is_some_and(|(id, _)| *id == stretch.group)
         };
+        // A transcript alternates its block bodies and their text groups.
+        if holds(&self.prior) {
+            std::mem::swap(&mut self.prior, &mut self.last);
+            if self
+                .prior
+                .as_ref()
+                .is_some_and(|(_, bytes)| bytes.len() > GROUP_BYTES)
+            {
+                self.prior = None;
+            }
+        }
         let decoded = if let Some(slot) = slot
             && holds(&self.groups[slot])
         {
-            &self.groups[slot].as_ref().expect("cached group").1
+            self.groups[slot]
+                .as_ref()
+                .expect("cached group")
+                .1
+                .as_slice()
         } else if holds(&self.last) {
-            &self.last.as_ref().expect("last group").1
+            self.last.as_ref().expect("last group").1.as_slice()
+        } else if self
+            .held
+            .as_ref()
+            .is_some_and(|(id, _)| *id == stretch.group)
+        {
+            self.held.as_ref().expect("held group").1.as_slice()
+        } else if let Some(bytes) = self
+            .resident
+            .as_ref()
+            .and_then(|groups| groups.0.try_get(&stretch.group).ok().flatten())
+        {
+            self.held.insert((stretch.group, bytes)).1.as_slice()
         } else {
-            let body: Vec<u8> = conn
-                .value(
-                    "SELECT pl_group_body(body,at,length) FROM content_group WHERE id=?1",
-                    [stretch.group],
-                )?
-                .ok_or_else(|| StoreError::stored(0, "a stored piece names no group"))?;
-            let decoded = decode(&body)?;
-            let entry = match slot {
-                Some(slot) if decoded.len() <= GROUP_BYTES => &mut self.groups[slot],
-                _ => &mut self.last,
-            };
-            &entry.insert((stretch.group, decoded)).1
+            let decoded = read_group(conn, stretch.group)?;
+            if let Some(slot) = slot
+                && decoded.len() <= GROUP_BYTES
+            {
+                self.groups[slot]
+                    .insert((stretch.group, decoded))
+                    .1
+                    .as_slice()
+            } else {
+                self.prior = self
+                    .last
+                    .take()
+                    .filter(|(_, bytes)| bytes.len() <= GROUP_BYTES);
+                self.last.insert((stretch.group, decoded)).1.as_slice()
+            }
         };
         decoded
             .get(range(stretch.start, stretch.length)?)
@@ -647,6 +729,22 @@ impl Reader {
     ) -> Result<T> {
         crate::encoding::read_json(self.bytes(conn, stretch)?)
     }
+
+    pub(crate) fn text(&mut self, conn: &Connection, stretch: ContentRange) -> Result<String> {
+        Ok(std::str::from_utf8(self.bytes(conn, stretch)?)
+            .map_err(|_| StoreError::stored(0, "a stored text is not valid UTF-8"))?
+            .to_owned())
+    }
+}
+
+fn read_group(conn: &Connection, group: i64) -> Result<Vec<u8>> {
+    let body: Vec<u8> = conn
+        .value(
+            "SELECT pl_group_body(body,at,length) FROM content_group WHERE id=?1",
+            [group],
+        )?
+        .ok_or_else(|| StoreError::stored(0, "a stored piece names no group"))?;
+    decode(&body)
 }
 
 thread_local! {
