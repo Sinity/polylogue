@@ -181,8 +181,8 @@ development host's build queue is shared. In the hosted check one build
 supplies four parallel Rust shards and runs the checkout launcher test on
 the build runner. A pull request runs the parts of `cargo xtask check` as
 parallel jobs on the merge commit. The landing queue checks the full combined
-tree and can reuse successful Rust tests of the same tree and base from the
-pull request. A master push without a matching successful staged check runs
+tree and can reuse Rust tests and lint that passed on the same tree and base
+in the pull request. A master push without a matching staged check runs
 every test. Run a full local `cargo xtask check` only to
 reproduce a failure the hosted check reported. Before treating a failure as yours,
 compare with the same test on current master (`gh run list -b master`).
