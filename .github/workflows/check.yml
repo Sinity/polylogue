@@ -145,6 +145,7 @@ jobs:
         with:
           artifact-ids: ${{ needs.test-build.outputs.artifact }}
           path: ${{ runner.temp }}
+          merge-multiple: true
       - name: Run one shard of the archived build
         run: |
           TMPDIR=$(mktemp -d /dev/shm/polylogue-tests.XXXXXXXX)
