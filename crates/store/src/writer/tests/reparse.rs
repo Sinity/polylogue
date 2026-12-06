@@ -227,7 +227,7 @@ fn chain_selection_keeps_changed_readings_and_incomplete_stored_bytes() {
             .unwrap()
             .chains
             .into_iter()
-            .map(|c| (c.input, c.pending))
+            .map(|c| (c.input, c.parse_from))
             .collect();
         chains.sort_by(|a, b| a.0.cmp(&b.0));
         chains
@@ -235,17 +235,16 @@ fn chain_selection_keeps_changed_readings_and_incomplete_stored_bytes() {
     assert_eq!(
         selected(Some("synthetic=1")),
         [
-            ("changed".into(), ParseNeed::Whole),
-            ("partial".into(), ParseNeed::Whole),
-            ("unparsed".into(), ParseNeed::Whole)
+            ("changed".into(), 0),
+            ("partial".into(), 0),
+            ("unparsed".into(), 0)
         ]
     );
     // An origin with no parser is never due.
     assert_eq!(selected(None), []);
     assert_eq!(
         selected(Some("synthetic=2")),
-        ["changed", "current", "partial", "unparsed", "waiting"]
-            .map(|input| (input.into(), ParseNeed::Whole))
+        ["changed", "current", "partial", "unparsed", "waiting"].map(|input| (input.into(), 0))
     );
 }
 
