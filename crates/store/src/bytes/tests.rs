@@ -207,23 +207,8 @@ fn a_segment_past_its_record_from_a_newer_record_stops_the_open() {
     assert_eq!(std::fs::metadata(&segment).unwrap().len(), length);
 }
 
-/// A segment committed to its target length is complete: the next put goes
-/// to the next segment, whose row appears with that put's commit.
-#[test]
-fn a_full_segment_hands_the_next_put_to_the_next_segment() {
-    let directory = tempfile::tempdir().unwrap();
-    let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
-    {
-        let home = Segments::start(&archive).unwrap();
-        home.put(
-            archive
-                .prepare_bytes(&b"a synthetic first blob\n"[..])
-                .unwrap(),
-        )
-        .unwrap();
-    }
-    // The first segment as if it had reached the target: a sparse file and
-    // its record.
+/// Extend the first test segment to its target without writing GiBs.
+fn fill_first_segment(archive: &Archive) {
     std::fs::OpenOptions::new()
         .write(true)
         .open(archive.paths.segment(1))
@@ -240,6 +225,68 @@ fn a_full_segment_hands_the_next_put_to_the_next_segment() {
             ],
         )
         .unwrap();
+}
+
+#[test]
+fn an_older_catalog_preserves_later_bytes_across_rotation() {
+    for save_after_filling_first_segment in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let saved = directory.path().join("inputs-copy.db");
+        {
+            let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
+            let put = |bytes| {
+                let home = Segments::start(&archive).unwrap();
+                home.put(archive.prepare_bytes(bytes).unwrap()).unwrap();
+            };
+            put(&b"first synthetic blob\n"[..]);
+            if save_after_filling_first_segment {
+                fill_first_segment(&archive);
+            }
+            crate::archive::open_read(&archive.paths.inputs_db())
+                .unwrap()
+                .execute("VACUUM INTO ?1", [saved.to_str().unwrap()])
+                .unwrap();
+            put(&b"later committed blob\n"[..]);
+            if !save_after_filling_first_segment {
+                fill_first_segment(&archive);
+                drop(Segments::start(&archive).unwrap());
+            }
+        }
+        let paths = crate::paths::HomePaths::of(directory.path());
+        let segment = paths.segment(if save_after_filling_first_segment {
+            2
+        } else {
+            1
+        });
+        let length = std::fs::metadata(&segment).unwrap().len();
+        assert!(length > 0);
+        for suffix in ["-wal", "-shm"] {
+            let _ =
+                std::fs::remove_file(crate::index::file::with_suffix(&paths.inputs_db(), suffix));
+        }
+        std::fs::rename(&saved, paths.inputs_db()).unwrap();
+        let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
+        assert!(Segments::start(&archive).is_err());
+        assert_eq!(std::fs::metadata(&segment).unwrap().len(), length);
+    }
+}
+
+/// A segment committed to its target length is complete: the next put goes
+/// to the next segment, whose row appears with that put's commit.
+#[test]
+fn a_full_segment_hands_the_next_put_to_the_next_segment() {
+    let directory = tempfile::tempdir().unwrap();
+    let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
+    {
+        let home = Segments::start(&archive).unwrap();
+        home.put(
+            archive
+                .prepare_bytes(&b"a synthetic first blob\n"[..])
+                .unwrap(),
+        )
+        .unwrap();
+    }
+    fill_first_segment(&archive);
     let home = Segments::start(&archive).unwrap();
     let bytes = b"a synthetic second blob\n".to_vec();
     let hash = home
