@@ -172,6 +172,8 @@ pub(crate) struct PreparedMessage {
     pub(crate) hash: [u8; 32],
     /// Each block's text hash, for a block that keeps its text in `text`.
     pub(crate) texts: Vec<Option<[u8; 32]>>,
+    /// Block offsets in the packed piece, available without decoding it.
+    pub(crate) pieces: Vec<BlockPiece>,
     pub(crate) content: crate::content::PieceLocation,
 }
 
@@ -214,13 +216,15 @@ impl PreparedMessage {
         stored: &[polylogue_model::StoredField],
         packer: &mut crate::content::Packer,
     ) -> Result<Self> {
-        let content = packer.add(&message_content(message, stored)?)?;
+        let (bytes, pieces) = message_content(message, stored)?;
+        let content = packer.add(&bytes)?;
         Ok(Self {
             id: message.id.clone(),
             time: time_bytes(message.at, message.time_accuracy())?,
             hash: block_selection.source_version.0,
             texts: text_hashes(&message.blocks),
             block_selection,
+            pieces,
             content,
         })
     }
@@ -243,7 +247,7 @@ pub(crate) fn text_hashes(blocks: &[Block]) -> Vec<Option<[u8; 32]>> {
 pub(crate) fn message_content(
     message: &mut Message,
     stored: &[polylogue_model::StoredField],
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, Vec<BlockPiece>)> {
     let blocks = std::mem::take(&mut message.blocks);
     let header = serde_json::to_vec(&*message);
     message.blocks = blocks;
@@ -269,13 +273,24 @@ pub(crate) fn message_content(
                 .unwrap_or_default(),
         );
     }
-    let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
-    Ok(crate::content::join_parts(&parts))
+    let (bytes, start) = crate::content::join_parts(&parts);
+    let mut at = start + parts[0].len();
+    let pieces = parts[1..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[body, value]| {
+            let piece = BlockPiece::new(at, body.len(), value.len());
+            at += body.len() + value.len();
+            piece
+        })
+        .collect();
+    Ok((bytes, pieces))
 }
 
 /// Where one block's piece lies in its message's content: its body, then
 /// its structured value when it has one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct BlockPiece {
     pub(crate) start: usize,
     pub(crate) length: usize,
@@ -283,23 +298,13 @@ pub(crate) struct BlockPiece {
 }
 
 impl BlockPiece {
-    fn of([body, value]: &[std::ops::Range<usize>; 2]) -> Self {
+    fn new(start: usize, length: usize, data_length: usize) -> Self {
         Self {
-            start: body.start,
-            length: body.len(),
-            data_length: (!value.is_empty()).then_some(value.len()),
+            start,
+            length,
+            data_length: (data_length > 0).then_some(data_length),
         }
     }
-}
-
-/// Locate blocks in a message whose parsed values the caller already has.
-pub(crate) fn message_block_pieces(content: &[u8]) -> Result<Vec<BlockPiece>> {
-    Ok(message_parts(content)?[1..]
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(BlockPiece::of)
-        .collect())
 }
 
 /// A message's content read back ([`message_content`]): the message with its
@@ -320,7 +325,7 @@ pub(crate) fn read_message_content(
             set_data(&mut block, read_json(&content[value.clone()])?);
         }
         message.blocks.push(block);
-        pieces.push(BlockPiece::of(pair));
+        pieces.push(BlockPiece::new(body.start, body.len(), value.len()));
     }
     Ok((message, pieces))
 }

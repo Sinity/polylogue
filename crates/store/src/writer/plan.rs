@@ -103,8 +103,6 @@ pub(in crate::writer) struct FreshMessage {
 pub(in crate::writer) struct FreshBlock {
     pub facts: BlockFacts,
     pub text: Option<[u8; 32]>,
-    /// Where its piece lies in the message's own content.
-    pub piece: crate::encoding::BlockPiece,
     pub source_position: String,
     pub call: Option<CallFacts>,
     /// For a tool result, what it says of its call's outcome.
@@ -596,7 +594,7 @@ fn fresh_messages(
         }
         let decoded;
         let decoded_texts;
-        let (message, pieces, texts) = if part
+        let (message, texts) = if part
             .output
             .stored_fields
             .get(&index)
@@ -604,7 +602,7 @@ fn fresh_messages(
         {
             // Values left in source bytes are encoded as references. Use
             // those stored values when they supply fields for shown rows.
-            let (mut value, pieces) = part
+            let (mut value, _) = part
                 .prepared
                 .content
                 .with_piece(prepared.content, |bytes| {
@@ -617,15 +615,11 @@ fn fresh_messages(
             }
             decoded = value;
             decoded_texts = crate::encoding::text_hashes(&decoded.blocks);
-            (&decoded, pieces, &decoded_texts)
+            (&decoded, &decoded_texts)
         } else {
-            let pieces = part
-                .prepared
-                .content
-                .with_piece(prepared.content, crate::encoding::message_block_pieces)?;
-            (&row.message, pieces, &prepared.texts)
+            (&row.message, &prepared.texts)
         };
-        if pieces.len() != message.blocks.len() {
+        if prepared.pieces.len() != message.blocks.len() {
             continue;
         }
         selection.validate(message.blocks.len())?;
@@ -652,13 +646,11 @@ fn fresh_messages(
         let blocks = message
             .blocks
             .iter()
-            .zip(pieces)
             .zip(texts.iter().copied())
             .enumerate()
-            .map(|(n, ((block, piece), text))| FreshBlock {
+            .map(|(n, (block, text))| FreshBlock {
                 facts: session_rows::block_facts(block),
                 text,
-                piece,
                 source_position: selection.block_ordinals[n].to_string(),
                 call: session_rows::call_facts(block),
                 result: matches!(block, Block::ToolResult { .. }).then(|| ResultOutcome::of(block)),

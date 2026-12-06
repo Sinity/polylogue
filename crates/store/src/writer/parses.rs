@@ -1087,6 +1087,7 @@ fn write_new_messages(
             chain.changes,
             super::session_rows::FreshPart {
                 plan,
+                prepared: &step.prepared.messages,
                 input: chain.input.to_owned(),
                 input_pk: chain.input_pk,
                 chain: chain.chain,

@@ -51,7 +51,7 @@ fn a_group_alone_holding_an_empty_piece_is_made() {
 #[test]
 fn parts_read_back_as_written_and_damaged_parts_refuse() {
     let parts: [&[u8]; 4] = [b"{\"head\":1}", b"", &[b'a'; 300], b"[]"];
-    let joined = join_parts(&parts);
+    let (joined, _) = join_parts(&parts);
     let ranges = super::parts(&joined).unwrap();
     assert_eq!(ranges.len(), 4);
     for (part, range) in parts.iter().zip(ranges) {
