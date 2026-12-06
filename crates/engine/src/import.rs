@@ -8,7 +8,6 @@ use polylogue_model::chain::{ChainFacts, ChainState, ChainStatus, ParseNeed};
 use polylogue_sources::Parse;
 use polylogue_sources::origin::Arrival;
 use polylogue_store::staging::StoredInput;
-use std::collections::BTreeSet;
 
 mod assets;
 mod authored;
@@ -23,7 +22,6 @@ struct StoredImport {
     path: PathBuf,
     origin: &'static OriginSpec,
     stored: StoredInput,
-    executed: bool,
 }
 
 struct ImportItem {
@@ -38,11 +36,9 @@ struct ImportRun {
     package: ImportPackage,
     path: PathBuf,
     import_id: String,
-    authored_records: Vec<(PathBuf, String, polylogue_store::staging::PreparedBytes)>,
     original: Option<polylogue_model::BlobHash>,
     original_stored: bool,
     stored: Vec<StoredImport>,
-    executed: BTreeSet<String>,
     /// Members handed on, refused ones included.
     members: usize,
     /// Members kept as their bytes because they could not be read as the
@@ -74,7 +70,6 @@ impl Engine {
         options: &ImportOptions,
     ) -> Result<ImportReport, EngineError> {
         let report = self.import_paths(paths, options);
-        self.import_deadline = None;
         // What the import stored and did not parse is the sweep's.
         if report
             .as_ref()
@@ -117,6 +112,7 @@ impl Engine {
         let mut runs = Vec::<ImportRun>::new();
         let mut queued = Vec::new();
         let mut queued_bytes = 0;
+        let mut parse_deadline = None;
         for path in paths {
             let archive = self.archive.clone();
             let mut current = None;
@@ -147,6 +143,7 @@ impl Engine {
                                         &mut runs,
                                         std::mem::take(&mut queued),
                                         &mut report,
+                                        &mut parse_deadline,
                                     )
                                     .map_err(|error| {
                                         failed = Some(error);
@@ -172,16 +169,10 @@ impl Engine {
             if let Some(at) = current {
                 if runs[at].members == 0 {
                     runs.pop();
-                } else if !runs[at].authored_records.is_empty() {
-                    // Restore authored requests in the order their paths
-                    // were submitted, releasing the bundle's staged bytes.
-                    queued_bytes = 0;
-                    self.store_queued_imports(&mut runs, std::mem::take(&mut queued), &mut report)?;
-                    self.restore_import_authored(&mut runs[at], &mut report)?;
                 }
             }
         }
-        self.store_queued_imports(&mut runs, queued, &mut report)?;
+        self.store_queued_imports(&mut runs, queued, &mut report, &mut parse_deadline)?;
         let mut stored_packages = Vec::with_capacity(runs.len());
         for mut run in runs {
             if run.original_stored {
@@ -308,10 +299,8 @@ impl Engine {
                 options.authorship.as_ref(),
                 top.iter().map(|(at, hash)| (at.as_path(), *hash)),
             ),
-            authored_records: Vec::new(),
             original: None,
             stored: Vec::new(),
-            executed: BTreeSet::new(),
             original_stored: false,
             members: 0,
             not_expanded: BTreeMap::new(),
@@ -386,8 +375,6 @@ impl Engine {
             run.original = Some(member.bytes.hash());
         }
         let name = member.container_name();
-        let authored_bytes = (origin.name == polylogue_sources::polylogue_bundle::ORIGIN)
-            .then(|| member.bytes.clone());
         let mut captured = StagedImport {
             prepared: member.bytes,
             member: None,
@@ -401,13 +388,6 @@ impl Engine {
             options,
         ));
         captured.container = member.in_container;
-        if origin.name == polylogue_sources::polylogue_bundle::ORIGIN {
-            run.authored_records.push((
-                member.path.clone(),
-                captured.prepared.hash().to_string(),
-                authored_bytes.expect("bundle reader"),
-            ));
-        }
         Some(ImportItem {
             path: member.path,
             origin,
@@ -422,6 +402,7 @@ impl Engine {
         runs: &mut [ImportRun],
         queued: Vec<(usize, ImportItem)>,
         report: &mut ImportReport,
+        deadline: &mut Option<Instant>,
     ) -> Result<(), EngineError> {
         if queued.is_empty() {
             return Ok(());
@@ -434,15 +415,11 @@ impl Engine {
             .map(|members| members.len())
             .collect();
         let (paths, items): (Vec<_>, Vec<_>) = queued.into_iter().unzip();
-        let stored = self.store_import_group(items, &path_counts, report)?;
+        let stored = self.store_import_group(items, &path_counts, report, deadline)?;
         for (at, member) in paths.into_iter().zip(stored) {
             let Some(member) = member else { continue };
             let run = &mut runs[at];
             run.original_stored |= member.path == run.path;
-            if member.executed && member.origin.name == polylogue_sources::polylogue_bundle::ORIGIN
-            {
-                run.executed.insert(member.stored.input.clone());
-            }
             // The chain keeps why a damaged archive was stored as a file.
             if let Some(reason) = run.not_expanded.remove(&member.stored.input) {
                 self.record_not_expanded(&member, reason)?;
@@ -477,25 +454,12 @@ impl Engine {
         Ok(())
     }
 
-    /// Restores authored records for stored bundle files whose parse did not run.
-    fn restore_import_authored(
-        &mut self,
-        run: &mut ImportRun,
-        report: &mut ImportReport,
-    ) -> Result<(), EngineError> {
-        for (at, id, bytes) in std::mem::take(&mut run.authored_records) {
-            if !run.executed.contains(&id) && self.reads.reader()?.latest_chain(&id)?.is_some() {
-                self.restore_bundle_authored(&at, &mut bytes.reader()?, report)?;
-            }
-        }
-        Ok(())
-    }
-
     fn store_import_group(
         &mut self,
         items: Vec<ImportItem>,
         path_counts: &[usize],
         report: &mut ImportReport,
+        deadline: &mut Option<Instant>,
     ) -> Result<Vec<Option<StoredImport>>, EngineError> {
         // Every explicit import reaches the writer, including stored bytes:
         // it checks the format and records this receiver's observation.
@@ -526,7 +490,7 @@ impl Engine {
                 captured.prepared.hash(),
                 captured.prepared.len(),
             ));
-            metadata.push((at, origin, facts, batch.input.clone()));
+            metadata.push((at, origin, batch.input.clone()));
             group.push(polylogue_store::staging::PreparedBatch {
                 batch,
                 files: vec![captured.prepared],
@@ -570,14 +534,15 @@ impl Engine {
             .into_iter()
             .map(|outcome| outcome.map(|committed| committed.stored))
             .collect();
-        self.finish_import_group(metadata, outcomes, report)
+        self.finish_import_group(metadata, outcomes, report, deadline)
     }
 
     fn finish_import_group(
         &mut self,
-        metadata: Vec<(PathBuf, &'static OriginSpec, Option<FileFacts>, InputKey)>,
+        metadata: Vec<(PathBuf, &'static OriginSpec, InputKey)>,
         outcomes: Vec<polylogue_store::Result<StoredInput>>,
         report: &mut ImportReport,
+        deadline: &mut Option<Instant>,
     ) -> Result<Vec<Option<StoredImport>>, EngineError> {
         // The writer answers one outcome per batch, in order: a short or
         // long answer would pair members with other members' outcomes.
@@ -589,16 +554,15 @@ impl Engine {
             )));
         }
         // The bytes are committed: the parse gets until `live_every` from now.
-        self.import_deadline
-            .get_or_insert_with(|| Instant::now() + self.config.live_every);
+        let deadline = *deadline.get_or_insert_with(|| Instant::now() + self.config.live_every);
         let mut accepted = Vec::with_capacity(metadata.len());
         // Retain the raw group before feeding independent line streams (any
         // input its origin reads line by line) to the pool. Repeated inputs
         // or paths need the preceding parse checkpoint. Other formats keep
         // their authored and document execution order.
         const LINE_PLANS: usize = 128;
-        let mut lines: Vec<Plan> = Vec::with_capacity(LINE_PLANS);
-        for ((at, origin, facts, input), outcome) in metadata.into_iter().zip(outcomes) {
+        let mut lines: Vec<ParseWork> = Vec::with_capacity(LINE_PLANS);
+        for ((at, origin, input), outcome) in metadata.into_iter().zip(outcomes) {
             // The parser is opened once per member, to learn how it reads.
             let parser = (origin.open)(&at);
             let batch_lines = matches!(parser, Some(Parse::Lines(_)));
@@ -609,7 +573,11 @@ impl Engine {
                     .iter()
                     .any(|plan| plan.input.id == input.id || plan.path == at)
             {
-                self.execute_plans(std::mem::take(&mut lines), &mut report.pass)?;
+                self.execute_plans_until(
+                    std::mem::take(&mut lines),
+                    &mut report.pass,
+                    Some(deadline),
+                )?;
             }
             let stored = match outcome {
                 Ok(stored) => stored,
@@ -631,58 +599,88 @@ impl Engine {
                 report.imported.push(at.clone());
                 report.pass.bytes_stored += stored.length;
             }
-            let plan = self.stored_import_plan(&at, origin, parser.as_ref(), input, &stored, facts);
+            if origin.name == polylogue_sources::polylogue_bundle::ORIGIN {
+                if let Err(error) = self.restore_bundle_records(
+                    &stored.input,
+                    stored.chain,
+                    stored.length,
+                    &mut report.pass,
+                ) {
+                    self.bundles_to_restore = true;
+                    report.pass.errors.push(
+                        polylogue_model::Failure::new(at.display(), &error)
+                            .doing("restore authored records"),
+                    );
+                    accepted.push(Some(StoredImport {
+                        path: at,
+                        origin,
+                        stored,
+                    }));
+                    continue;
+                }
+            }
+            let plan = self.stored_import_plan(&at, origin, parser.as_ref(), input, &stored);
             if plan.is_err() {
-                self.execute_plans(std::mem::take(&mut lines), &mut report.pass)?;
+                self.execute_plans_until(
+                    std::mem::take(&mut lines),
+                    &mut report.pass,
+                    Some(deadline),
+                )?;
             }
             let plan = plan?;
             accepted.push(Some(StoredImport {
                 path: at,
                 origin,
                 stored,
-                executed: plan.is_some(),
             }));
             if let Some(plan) = plan {
                 if batch_lines {
                     lines.push(plan);
                 } else {
-                    self.execute_plans(vec![plan], &mut report.pass)?;
+                    self.execute_plans_until(vec![plan], &mut report.pass, Some(deadline))?;
                 }
             }
         }
-        self.execute_plans(lines, &mut report.pass)?;
+        self.execute_plans_until(lines, &mut report.pass, Some(deadline))?;
         Ok(accepted)
     }
 
-    pub(crate) fn restore_captured_authored(
-        &mut self,
-        plan: &crate::plan::Plan,
-        pass: &mut Pass,
-    ) -> Result<(), EngineError> {
-        if plan.origin.name != polylogue_sources::polylogue_bundle::ORIGIN {
+    /// A stopped import can leave its original bundle committed before
+    /// restoring its authored records. Reopen that acquisition by receipt.
+    /// Index-only workers never restore authored state.
+    pub(crate) fn resume_bundle_imports(&mut self, pass: &mut Pass) -> Result<(), EngineError> {
+        if !self.bundles_to_restore {
             return Ok(());
         }
-        let stored = self.reads.reader().and_then(|reader| {
-            let chain = match plan.change {
-                Change::Reparse { chain } => chain,
-                _ => {
-                    reader
-                        .latest_chain(&plan.input.id)?
-                        .ok_or_else(|| {
-                            polylogue_store::StoreError::internal(
-                                "a stored bundle has no committed source revision",
-                            )
-                        })?
-                        .chain
+        let pending = self.reads.reader()?.authored_bundles()?;
+        for (input, chain, length) in pending {
+            self.archive.stop().check()?;
+            match self.restore_bundle_records(&input, chain, length, pass) {
+                Ok(()) => {}
+                Err(EngineError::Chain(failure)) => {
+                    pass.errors.push(
+                        polylogue_model::Failure::new(&input, &failure)
+                            .doing("restore authored records"),
+                    );
                 }
-            };
-            reader.stored_chain(&plan.input.id, chain, plan.size)
-        })?;
-        polylogue_store::fault::check("import.before_authored_restore", &plan.input.id)?;
-        // The replay carries errors as text: a failed write is kept typed
-        // beside it, so only the bundle's own bytes count against its chain.
+                Err(error) => return Err(error),
+            }
+        }
+        self.bundles_to_restore = false;
+        Ok(())
+    }
+
+    fn restore_bundle_records(
+        &mut self,
+        input: &str,
+        chain: i64,
+        length: u64,
+        pass: &mut Pass,
+    ) -> Result<(), EngineError> {
+        let stored = self.reads.reader()?.stored_chain(input, chain, length)?;
+        polylogue_store::fault::check("import.before_authored_restore", input)?;
         let mut restore_failed = None;
-        let replayed =
+        let restored =
             authored::read_authored_log(stored.reader(Arc::clone(&self.blobs)), |entry| {
                 let outcome = entry.restore(&self.writer).map_err(|error| {
                     let text = error.to_string();
@@ -699,43 +697,8 @@ impl Engine {
         if let Some(error) = restore_failed {
             return Err(error.into());
         }
-        replayed.map_err(polylogue_model::ChainFailure::malformed)?;
-        polylogue_store::fault::check("import.after_authored_restore", &plan.input.id)?;
-        Ok(())
-    }
-
-    fn restore_bundle_authored(
-        &mut self,
-        path: &Path,
-        file: &mut impl std::io::Read,
-        report: &mut ImportReport,
-    ) -> Result<(), EngineError> {
-        let mut restore_failed = None;
-        let result = authored::read_authored_log(file, |entry| {
-            let outcome = entry.restore(&self.writer).map_err(|error| {
-                let text = error.to_string();
-                restore_failed = Some(error);
-                text
-            })?;
-            if outcome.repeat {
-                report.user_state.present += 1;
-            } else {
-                report.user_state.applied += 1;
-            }
-            Ok(())
-        });
-        if let Some(error) = restore_failed {
-            report.pass.errors.push(
-                polylogue_model::Failure::new(path.display(), &error).doing("authored restoration"),
-            );
-        } else if let Err(error) = result {
-            report.pass.errors.push(polylogue_model::Failure::stated(
-                path.display(),
-                polylogue_model::Cause::Content,
-                polylogue_model::Code::Import,
-                format!("authored restoration: {error}"),
-            ));
-        }
+        restored.map_err(polylogue_model::ChainFailure::malformed)?;
+        polylogue_store::fault::check("import.after_authored_restore", input)?;
         Ok(())
     }
 
@@ -783,8 +746,7 @@ impl Engine {
         parser: Option<&Parse>,
         input: InputKey,
         stored: &StoredInput,
-        facts: Option<FileFacts>,
-    ) -> Result<Option<Plan>, EngineError> {
+    ) -> Result<Option<ParseWork>, EngineError> {
         if origin.support != Support::Parsed {
             return Ok(None);
         }
@@ -811,8 +773,6 @@ impl Engine {
             stored.length,
             &state,
             from,
-            facts,
-            false,
             parser,
         );
         plan.input_finished = true;

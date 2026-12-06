@@ -83,6 +83,14 @@ impl StoredChain {
         ChainReader::new(self.clone(), store)
     }
 
+    /// Streams the suffix of a stored chain without reading its prefix.
+    pub fn reader_from(&self, store: Arc<Blobs>, start: u64) -> Result<ChainReader> {
+        if start > self.length {
+            return Err(StoreError::stored_data("invalid stored range"));
+        }
+        Ok(ChainReader::at(self.clone(), store, start))
+    }
+
     /// Ends the chain's read transaction until its next extent lookup. A
     /// reader calls this before it waits for anything other than bytes.
     pub fn release(&self) {

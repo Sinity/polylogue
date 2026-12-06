@@ -1,5 +1,6 @@
 use super::*;
 use crate::import::tests::engine;
+use crate::plan::ParseWork;
 use polylogue_testkit::ClaudeHome;
 use std::io::Write;
 
@@ -10,9 +11,9 @@ impl Engine {
         found: &collect::FoundFile,
         facts: FileFacts,
         pass: &mut Pass,
-    ) -> Result<Option<Plan>, EngineError> {
+    ) -> Result<Option<ParseWork>, EngineError> {
         match self.rollout_step(found, facts, pool::Priority::Bulk)? {
-            RolloutStep::Planned(plan) => Ok(plan.map(|plan| *plan)),
+            RolloutStep::Unchanged => Ok(None),
             RolloutStep::Capture(capture) => {
                 let read_memory = self.config.reader_memory_per_connection()?;
                 let mut captured = capture.run(
@@ -22,7 +23,11 @@ impl Engine {
                     read_memory,
                 );
                 captured.answered();
-                self.captured_rollout(captured, pass)
+                if self.captured_rollout(captured, pass)? {
+                    self.stored_plan(&found.path)
+                } else {
+                    Ok(None)
+                }
             }
         }
     }
@@ -872,7 +877,7 @@ fn a_moving_rollout_retries_after_other_queued_rollouts() {
         ))
         .into(),
     );
-    assert!(engine.captured_rollout(first, &mut pass).unwrap().is_none());
+    assert!(!engine.captured_rollout(first, &mut pass).unwrap());
     let paths = engine
         .rollout_captures
         .iter()

@@ -6,7 +6,7 @@
 //! One input has at most one job in flight, so its parser state passes from
 //! job to job.
 
-use crate::{EngineError, FileCaptureWork, plan::Plan, read};
+use crate::{EngineError, plan::ParseWork, read};
 use polylogue_model::{HasCause as _, Json, LockExt, spawn_named};
 use polylogue_sources::OriginSpec;
 use polylogue_sources::chain_names::SettleError;
@@ -15,7 +15,7 @@ use polylogue_store::parse::ParseSink as _;
 use polylogue_store::staging::PreparedBatch;
 use polylogue_store::writer::Replacement;
 use polylogue_store::writer::WriterSender;
-use polylogue_store::{Batch, Change, InFlight, InputKey, Observation, ParsePart};
+use polylogue_store::{Batch, Change, InFlight, InputKey, ParsePart};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -30,48 +30,26 @@ pub enum Priority {
     Bulk,
 }
 
-/// One range of one input to store and parse.
-pub struct Job {
+/// A range of an already committed chain.
+pub(crate) struct Job {
     pub path: PathBuf,
     pub origin: &'static OriginSpec,
     pub input: InputKey,
-    pub change: Change,
-    pub observation: Option<Observation>,
-    pub(crate) source_read: Option<crate::source_read::SourceReadContext>,
-    pub(crate) capture_followup: bool,
-    pub(crate) frozen_file: Option<read::FrozenFile>,
-    pub continues: bool,
-    /// Where parsing starts: after the last complete record parsed, or 0
-    /// when parser state is rebuilt by parsing the input again.
+    pub chain: i64,
     pub start: u64,
-    /// Where new bytes start; `None` when the range is only parsed again.
-    pub store_from: Option<u64>,
     pub end: u64,
-    /// This range reaches the observed source end, not merely a chunk boundary.
     pub at_end: bool,
-    /// This range reaches the end of an input that will not grow (an import,
-    /// an export member), so its last line is a record without a newline.
     pub finished: bool,
-    /// The input's stored length once this job is written.
     pub length: u64,
     pub parser_state: Option<Json>,
-    /// The names of the input's earlier ranges of this pass.
     pub(crate) names: Option<crate::chain_names::CarriedNames>,
-    pub parser_chain: Option<i64>,
-    /// The bytes are stored and not parsed: parsing waits ([`Plan`]'s
-    /// capture work).
-    pub(crate) store_only: bool,
     pub priority: Priority,
-    /// Where the bytes come from.
     pub source: Bytes,
 }
 
 /// Where a job's bytes come from.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub enum Bytes {
-    /// The file at the job's path.
-    #[default]
-    File,
     /// One complete import, stored before parsing begins.
     Import(Arc<Mutex<read::ImportedBlobReader>>),
     /// What the archive stored for the input: its file changed, moved or
@@ -134,6 +112,7 @@ pub struct JobResult {
     /// The committed chain the writer returned, never a guess.
     pub chain: Option<i64>,
     pub path: PathBuf,
+    pub input: String,
     pub start: u64,
     pub end: u64,
     /// Offset after the last complete record parsed; the next job of this
@@ -142,26 +121,26 @@ pub struct JobResult {
     pub parser_state: Option<Json>,
     /// The names of the input's ranges through this one, for its next range.
     pub(crate) names: Option<crate::chain_names::CarriedNames>,
-    pub(crate) frozen_file: Option<read::FrozenFile>,
-    pub(crate) extra_source_read: u64,
-    pub(crate) capture: FileCaptureWork,
-    native_file: bool,
-    /// Bytes the job added to the archive, as the writer reports them.
-    pub stored: u64,
     pub outcome: JobOutcome,
 }
 
 pub(crate) enum Task {
-    Range(Box<Job>, Instant),
-    Chain(Box<Plan>),
+    File(
+        Box<crate::file_capture::FileCapture>,
+        Box<crate::source_read::SourceReadContext>,
+        Instant,
+    ),
+    Range(Box<Job>),
+    Chain(Box<ParseWork>),
     /// A rollout's bytes to store; its parse is planned once they are.
     Capture(Box<crate::compressed::RolloutCapture>, Instant),
     /// An export: its file's new bytes stored, then its items parsed and
     /// delivered batch by batch ([`crate::import::exports::run_export`]).
-    Export(Box<Plan>),
+    Export(Box<ParseWork>),
 }
 
 pub(crate) enum FinishedJob {
+    File(Box<crate::file_capture::CapturedFile>),
     Range(Box<JobResult>),
     Chain(Box<ChainDone>),
     Captured(Box<crate::compressed::CapturedRollout>),
@@ -171,12 +150,12 @@ pub(crate) enum FinishedJob {
 /// What an export task did: its plan, advanced as far as it got, and the
 /// outcome of its parse.
 pub(crate) struct ExportDone {
-    pub plan: Plan,
+    pub plan: ParseWork,
     pub outcome: Result<crate::import::exports::ExportRead, EngineError>,
 }
 
 pub(crate) struct ChainDone {
-    pub plan: Plan,
+    pub plan: ParseWork,
     pub written: Result<Option<u64>, crate::EngineError>,
     pub bytes_read: u64,
 }
@@ -189,7 +168,8 @@ pub(crate) struct ChainSettings {
 impl Task {
     fn bytes(&self) -> u64 {
         match self {
-            Self::Range(job, _) => job.bytes(),
+            Self::Range(job) => job.bytes(),
+            Self::File(work, ..) => work.memory(),
             Self::Chain(plan) => plan.size - plan.parse_pos,
             // Stored bytes stream to their staging file; no parsed batch
             // waits on the writer. An export waits for each of its batches
@@ -200,7 +180,8 @@ impl Task {
 
     fn priority(&self) -> Priority {
         match self {
-            Self::Range(job, _) => job.priority,
+            Self::Range(job) => job.priority,
+            Self::File(work, ..) => work.priority,
             Self::Chain(plan) => plan.priority,
             Self::Capture(capture, _) => capture.priority,
             Self::Export(plan) => plan.priority,
@@ -328,22 +309,34 @@ impl Pool {
     /// would never end.
     #[must_use]
     pub fn submit(&self, job: Job) -> bool {
-        self.submit_task(Task::Range(Box::new(job), Instant::now()))
+        self.submit_task(Task::Range(Box::new(job)))
     }
 
     #[must_use]
-    pub(crate) fn submit_chain(&self, plan: Plan) -> bool {
+    pub(crate) fn submit_chain(&self, plan: ParseWork) -> bool {
         self.submit_task(Task::Chain(Box::new(plan)))
     }
 
     #[must_use]
-    pub(crate) fn submit_export(&self, plan: Plan) -> bool {
+    pub(crate) fn submit_export(&self, plan: ParseWork) -> bool {
         self.submit_task(Task::Export(Box::new(plan)))
     }
 
     #[must_use]
     pub(crate) fn submit_capture(&self, capture: crate::compressed::RolloutCapture) -> bool {
         self.submit_task(Task::Capture(Box::new(capture), Instant::now()))
+    }
+
+    pub(crate) fn submit_file(
+        &self,
+        work: crate::file_capture::FileCapture,
+        context: crate::source_read::SourceReadContext,
+    ) -> bool {
+        self.submit_task(Task::File(
+            Box::new(work),
+            Box::new(context),
+            Instant::now(),
+        ))
     }
 
     fn submit_task(&self, task: Task) -> bool {
@@ -360,17 +353,9 @@ impl Pool {
             q = self.shared.room.wait(q).expect("pool lock");
         }
         q.in_flight += bytes;
-        // The parse of a rollout just captured takes the capture's turn:
-        // ranges submitted after the capture began would otherwise go first.
-        let followup = matches!(&task, Task::Range(job, _) if job.capture_followup);
-        let queue = match task.priority() {
-            Priority::Live => &mut q.live,
-            Priority::Bulk => &mut q.bulk,
-        };
-        if followup {
-            queue.push_front(task);
-        } else {
-            queue.push_back(task);
+        match task.priority() {
+            Priority::Live => q.live.push_back(task),
+            Priority::Bulk => q.bulk.push_back(task),
         }
         if let Some(worker) = q.idle.pop() {
             self.shared.wake[worker].notify_one();
@@ -379,7 +364,7 @@ impl Pool {
     }
 
     /// Takes back tasks no worker has started. Started tasks finish normally.
-    pub(crate) fn cancel_queued(&self) -> Vec<PathBuf> {
+    pub(crate) fn cancel_queued(&self) -> Vec<String> {
         let mut guard = self.shared.queue.locked();
         let q = &mut *guard;
         let tasks: Vec<Task> = q.live.drain(..).chain(q.bulk.drain(..)).collect();
@@ -389,9 +374,10 @@ impl Pool {
         tasks
             .into_iter()
             .map(|task| match task {
-                Task::Range(job, _) => job.path,
-                Task::Chain(plan) | Task::Export(plan) => plan.path,
-                Task::Capture(capture, _) => capture.path,
+                Task::Range(job) => job.input.id,
+                Task::File(work, ..) => work.input.id,
+                Task::Chain(plan) | Task::Export(plan) => plan.input.id,
+                Task::Capture(capture, _) => capture.input,
             })
             .collect()
     }
@@ -580,7 +566,11 @@ fn work(
             }
         };
         let _doing = match &task {
-            Task::Range(job, _) => polylogue_store::activity::doing_on(
+            Task::File(work, ..) => polylogue_store::activity::doing_on(
+                "storing a source file",
+                work.path.display().to_string(),
+            ),
+            Task::Range(job) => polylogue_store::activity::doing_on(
                 "parsing a file",
                 job.path.display().to_string(),
             ),
@@ -597,29 +587,35 @@ fn work(
             ),
         };
         match task {
-            Task::Range(job, queued) => {
+            Task::File(work, context, queued) => {
+                let size = work.memory();
+                let waited = queued.elapsed().as_secs_f64();
+                let mut captured = work.run(archive, store, writer, *context, &chains.yielding);
+                captured.metrics.worker_queue_seconds = waited;
+                release(shared, size);
+                if acknowledge
+                    .send(PendingJob::File(Box::new(captured)))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Task::Range(job) => {
                 let size = job.bytes();
                 let live = job.priority == Priority::Live;
-                let started = Instant::now();
-                let (batch, mut result) = run(*job, archive, store, writer, true);
-                if result.native_file {
-                    result.capture.worker_queue_seconds =
-                        started.duration_since(queued).as_secs_f64();
-                    result.capture.worker_seconds = started.elapsed().as_secs_f64();
-                }
+                let (batch, result) = run(*job, archive, store, writer, true);
                 // The pool keeps the range's byte charge until the store is
                 // done with its rows. With no write, release it here and let
                 // the reply thread report the result in the usual order.
                 let write = if let Some(mut batch) = batch {
                     let pool = Arc::clone(shared);
                     batch.batch.release = InFlight::new(move || release(&pool, size));
-                    let queued_at = Instant::now();
                     let reply = if live {
                         writer.enqueue_live_group(vec![batch])
                     } else {
                         hand_over(writer, vec![batch], polylogue_store::writer::Waits::Nobody)
                     };
-                    Some((queued_at, reply))
+                    Some(reply)
                 } else {
                     release(shared, size);
                     None
@@ -678,10 +674,12 @@ fn work(
                     )
                 })
                 .unwrap_or_else(|panic| Err(polylogue_model::ChainFailure::from(panic).into()));
-                plan.source = Bytes::File;
-                if !plan.tracked {
-                    plan.parser_state = None;
-                }
+                plan.source = Bytes::Unloaded {
+                    chain: plan.chain,
+                    length: plan.size,
+                    decoded: false,
+                };
+                plan.parser_state = None;
                 // A replacement that is not ended is dropped: nothing of it
                 // reaches the index.
                 let reply = parsed.and_then(|parsed| {
@@ -726,7 +724,8 @@ impl Queue {
 
     fn take(&mut self, chain_limit: usize) -> Option<Task> {
         let chains_allowed = self.chains_running < chain_limit;
-        let eligible = |task: &Task| matches!(task, Task::Range(..)) || chains_allowed;
+        let eligible =
+            |task: &Task| matches!(task, Task::Range(..) | Task::File(..)) || chains_allowed;
         let bulk = self.bulk.iter().position(eligible);
         let live = self.live.iter().position(eligible);
         let task = match (bulk, live) {
@@ -756,14 +755,15 @@ impl Queue {
 }
 
 enum PendingJob {
+    File(Box<crate::file_capture::CapturedFile>),
     Range {
         result: Box<JobResult>,
-        write: Option<(Instant, polylogue_store::Result<Answer>)>,
+        write: Option<polylogue_store::Result<Answer>>,
     },
     Captured(Box<crate::compressed::CapturedRollout>),
     Export(Box<ExportDone>),
     Chain {
-        plan: Box<Plan>,
+        plan: Box<ParseWork>,
         reply: Result<Option<Receiver<polylogue_store::Result<u64>>>, EngineError>,
         bytes_read: u64,
     },
@@ -772,12 +772,10 @@ enum PendingJob {
 fn acknowledge_jobs(pending: Receiver<PendingJob>, done: Sender<FinishedJob>) {
     for pending in pending {
         let finished = match pending {
+            PendingJob::File(captured) => FinishedJob::File(captured),
             PendingJob::Range { mut result, write } => {
-                if let Some((queued_at, reply)) = write {
+                if let Some(reply) = write {
                     answer_range(&mut result, reply);
-                    if result.native_file {
-                        result.capture.write_ack_seconds = queued_at.elapsed().as_secs_f64();
-                    }
                 }
                 FinishedJob::Range(result)
             }
@@ -821,11 +819,9 @@ fn answer_range(result: &mut JobResult, reply: polylogue_store::Result<Answer>) 
     use polylogue_store::StoreError;
 
     let answered = reply.and_then(|rx| rx.recv().map_err(|_| StoreError::WriterGone));
-    result.stored = 0;
     match answered.map(|results| results.into_iter().next()) {
         Ok(Some(Ok(committed))) => {
             result.chain = Some(committed.stored.chain);
-            result.stored = committed.stored.bytes_written;
         }
         Ok(Some(Err(StoreError::Stopped))) => {
             if !result.outcome.is_cancelled() {
@@ -836,7 +832,6 @@ fn answer_range(result: &mut JobResult, reply: polylogue_store::Result<Answer>) 
             let content_refused = error.cause() == polylogue_model::Cause::Content;
             if let StoreError::RowsRefused { stored, .. } = &error {
                 result.chain = Some(stored.chain);
-                result.stored = stored.bytes_written;
             }
             let error = error.into();
             result.outcome = if result.outcome.is_cancelled() {
@@ -887,7 +882,7 @@ type ReplacementCommitted = Receiver<polylogue_store::Result<u64>>;
 /// replacement transaction. Decoded bytes stay with the parse, counted
 /// against the pool's bytes in flight.
 fn run_chain(
-    plan: &mut Plan,
+    plan: &mut ParseWork,
     archive: &Archive,
     blobs: &Arc<polylogue_store::blobs::Blobs>,
     settings: &ChainSettings,
@@ -895,9 +890,7 @@ fn run_chain(
     writer: &WriterSender,
     bytes_read: &mut u64,
 ) -> Result<Option<(Replacement, ReplacementCommitted)>, EngineError> {
-    let polylogue_store::Change::Reparse { chain } = plan.change else {
-        return Err(EngineError::internal("a replacement needs a stored chain"));
-    };
+    let chain = plan.chain;
     let (mut parsed, committed) = Replacement::of(writer, plan.input.clone(), chain, plan.size)?;
     if let Some(reason) = crate::compressed::rollout_refusal(&plan.input) {
         return Err(polylogue_model::ChainFailure::refused(reason).into());
@@ -942,7 +935,11 @@ fn run_chain(
                 files.extend(file);
             }
             let (step, cursor) = item.into_parse(plan, blobs)?;
-            let mut batch = crate::plan::batch(plan.input.clone(), plan.change.clone(), plan.size);
+            let mut batch = crate::plan::batch(
+                plan.input.clone(),
+                Change::Reparse { chain: plan.chain },
+                plan.size,
+            );
             batch.blobs = decoded;
             keep_decoded(&mut parsed, shared, PreparedBatch { batch, files });
             polylogue_store::timing::time(polylogue_store::timing::PassStage::Store, || {
@@ -978,7 +975,7 @@ fn run_chain(
             match done.outcome {
                 JobOutcome::Cancelled(_) => return Err(EngineError::Stopped),
                 JobOutcome::Restart => {
-                    plan.apply(done, true);
+                    plan.apply(done);
                     continue;
                 }
                 JobOutcome::Failed { error, .. } => return Err(error),
@@ -1000,7 +997,7 @@ fn run_chain(
                     parsed.part(step)
                 })?;
             }
-            plan.apply(done, true);
+            plan.apply(done);
         }
     }
     plan.names = None;
@@ -1058,61 +1055,7 @@ fn failed_step(job: &Job, failure: polylogue_model::ChainFailure, prepare: bool)
     failed
 }
 
-fn native_range(
-    job: &Job,
-    expected: Option<polylogue_store::FileFacts>,
-    archive: &Archive,
-    store: &Arc<polylogue_store::blobs::Blobs>,
-    done: &mut JobResult,
-) -> Result<(Vec<u8>, polylogue_store::source_read::FileSnapshot), EngineError> {
-    if let Some(file) = &job.frozen_file {
-        return Ok((file.read(job.start, job.end)?, file.observed.clone()));
-    }
-    let first =
-        read::read_source_range(&job.path, job.start, job.end, expected).map_err(EngineError::from);
-    match (first, expected) {
-        (Err(error), Some(facts)) if error.source_changed() => {
-            let committed = job.store_from.unwrap_or(job.length);
-            let loaded = || {
-                let chain = job.parser_chain.ok_or_else(|| {
-                    std::io::Error::other(polylogue_store::StoreError::invalid(
-                        "a continued range has no committed chain",
-                    ))
-                })?;
-                let chain = archive
-                    .stored_chain(&job.input.id, chain, committed)
-                    .map_err(std::io::Error::other)?;
-                Ok(chain.reader(Arc::clone(store)))
-            };
-            if committed > 0 && job.parser_chain.is_none() {
-                return Err(error);
-            }
-            match read::read_after_growth(
-                &job.path,
-                facts,
-                job.start..job.end,
-                committed,
-                loaded,
-                &archive.staging_dir(),
-                &mut done.capture,
-            )? {
-                Some(range) => {
-                    done.extra_source_read += range.data.len() as u64;
-                    done.frozen_file = range.snapshot;
-                    Ok((range.data, range.observed))
-                }
-                None => Err(error),
-            }
-        }
-        (first, _) => first,
-    }
-}
-
-/// Reads, stores and parses one job. The archive's stop request ends it
-/// between steps and inside each read; a stopped job keeps only the original
-/// bytes it already prepared and makes no parser progress.
-/// Names carried from the preceding job are reused. A resumed parse opens
-/// the earlier rows from the same index its writer updates.
+/// Parses one range from an immutable stored prefix and prepares its index commit.
 pub(crate) fn run(
     mut job: Job,
     archive: &polylogue_store::Archive,
@@ -1125,16 +1068,12 @@ pub(crate) fn run(
     let mut out = JobResult {
         chain: None,
         path: job.path.clone(),
+        input: job.input.id.clone(),
         start: job.start,
         end: job.end,
         parsed_upto: job.start,
         parser_state: job.parser_state.take(),
         names: None,
-        frozen_file: None,
-        extra_source_read: 0,
-        capture: FileCaptureWork::default(),
-        native_file: job.source_read.is_some() || job.capture_followup,
-        stored: 0,
         outcome: JobOutcome::Ok,
     };
     if stop.is_cancelled() {
@@ -1142,7 +1081,6 @@ pub(crate) fn run(
         return (None, out);
     }
     let started = std::time::Instant::now();
-    let mut file_snapshot = None;
     let mut forward = None;
     let read: Result<Cow<'_, [u8]>, EngineError> = match &job.source {
         Bytes::Import(source) => forward
@@ -1154,27 +1092,12 @@ pub(crate) fn run(
             .read_range(store.as_ref(), job.start, job.end)
             .map(Cow::Owned)
             .map_err(EngineError::from),
-        Bytes::File => match &job.source_read {
-            Some(context) => native_range(&job, context.facts, archive, store, &mut out).map(
-                |(bytes, observed)| {
-                    file_snapshot = Some(observed);
-                    Cow::Owned(bytes)
-                },
-            ),
-            None => read::read_range(&job.path, job.start, job.end)
-                .map(Cow::Owned)
-                .map_err(EngineError::from),
-        },
         Bytes::Unloaded { .. } => Err(EngineError::internal(
             "stored bytes were not loaded before their job",
         )),
     };
     let elapsed = started.elapsed();
     add(PassStage::Read, elapsed);
-    if out.native_file {
-        out.capture.range_read_seconds =
-            (elapsed.as_secs_f64() - out.capture.prefix_seconds).max(0.0);
-    }
     let bytes = match read {
         Ok(b) => b,
         Err(e) => {
@@ -1190,82 +1113,15 @@ pub(crate) fn run(
         }
     };
     let mut files = Vec::new();
-    // A document its source saves whole is stored as content-defined chunks,
-    // so a revision that changes one place stores only the chunks around it.
-    let rewritten_whole = job.store_from == Some(0)
-        && !job.continues
-        && matches!(job.change, Change::First | Change::Rewritten)
-        && !job.input.route.is_imported()
-        && crate::plan::whole(job.origin, &job.path);
-    let new_blob = match job.store_from {
-        Some(from) => match time(PassStage::Store, || {
-            let new = &bytes[(from - job.start) as usize..];
-            if rewritten_whole {
-                archive.prepare_chunked(new)
-            } else {
-                archive
-                    .prepare_blob(new)
-                    .map(|(blob, file)| (blob, file.into_iter().collect()))
-            }
-        }) {
-            Ok((p, prepared)) => {
-                files.extend(prepared);
-                out.stored = p.size;
-                Some(p)
-            }
-            Err(e) => {
-                out.outcome = JobOutcome::Failed {
-                    error: e.into(),
-                    recorded: false,
-                };
-                return (None, out);
-            }
-        },
-        None => None,
-    };
-    let source_read = new_blob
-        .as_ref()
-        .zip(job.source_read.as_ref())
-        .map(|(blob, context)| {
-            let range = polylogue_store::source_read::RawRange {
-                start: job.store_from.expect("new body has a source interval"),
-                end: job.store_from.expect("new body has a source interval") + blob.size,
-            };
-            let mut record = match &file_snapshot {
-                Some(observed) => context.finish_file(
-                    range,
-                    blob.hash,
-                    job.input.clone(),
-                    observed.clone(),
-                    polylogue_store::source_read::RawStreamRole::ProviderBytes,
-                    polylogue_store::source_read::RawRange {
-                        // The earlier prefix belongs to its confirmed input;
-                        // this file snapshot holds the newly read tail.
-                        start: match job.change {
-                            Change::Appended { from } => from,
-                            _ => 0,
-                        },
-                        end: context.facts.map_or(observed.size, |facts| facts.size),
-                    },
-                ),
-                None => context.finish(range, blob.hash),
-            };
-            record.chunks = blob.chunks.clone();
-            record
-        });
     if stop.is_cancelled() {
         out.outcome = JobOutcome::Cancelled(None);
     }
-    let parsed = job.origin.support == polylogue_sources::Support::Parsed;
     let mut names = job.names.take().map(|carried| carried.0);
-    if names.is_none() && parsed && !job.store_only && !out.outcome.is_cancelled() {
+    if names.is_none() && !out.outcome.is_cancelled() {
         match crate::chain_names::open(
             writer,
             &job.input.id,
-            job.parser_chain.or(match job.change {
-                Change::Reparse { chain } => Some(chain),
-                _ => None,
-            }),
+            Some(job.chain),
             &job.origin.parse_version(),
             job.start,
         ) {
@@ -1282,9 +1138,7 @@ pub(crate) fn run(
             }
         }
     }
-    if parsed
-        && !out.outcome.is_cancelled()
-        && !job.store_only
+    if !out.outcome.is_cancelled()
         && (names.is_none() || job.start > 0 && out.parser_state.is_none())
     {
         out.outcome = JobOutcome::Restart;
@@ -1301,7 +1155,7 @@ pub(crate) fn run(
                 out.outcome = JobOutcome::Cancelled(None);
                 return Vec::new();
             }
-            if parsed && (job.store_only || out.outcome.is_restart()) {
+            if out.outcome.is_restart() {
                 return Vec::new();
             }
             // A parser that panics loses only its own input: the panic
@@ -1313,9 +1167,6 @@ pub(crate) fn run(
                     parser.steps(out.parser_state.as_ref(), &bytes, job.start, job.finished);
                 let elapsed = started.elapsed();
                 add(PassStage::Parse, elapsed);
-                if out.native_file {
-                    out.capture.parse_seconds += elapsed.as_secs_f64();
-                }
                 Ok(steps.map_err(polylogue_model::ChainFailure::from))
             });
             let step = match step {
@@ -1486,24 +1337,21 @@ pub(crate) fn run(
         parse.clear();
         out.parsed_upto = job.start;
         out.parser_state = None;
-        if new_blob.is_none() && extra.is_empty() {
-            return (None, out);
-        }
+        return (None, out);
     }
-    // The input's next range of this pass settles its names against these.
-    if out.outcome.is_ok() && !job.store_only {
+    if out.outcome.is_ok() {
         out.names = names.map(crate::chain_names::CarriedNames);
     }
     let batch = Batch {
         input: job.input,
-        change: job.change,
-        observation: job.observation,
-        continues: job.continues,
-        new_blob,
+        change: Change::Reparse { chain: job.chain },
+        observation: None,
+        continues: false,
+        new_blob: None,
         blobs: extra,
         length: job.length,
         parse,
-        capture_read: source_read,
+        capture_read: None,
         release: InFlight::default(),
     };
     (Some(PreparedBatch { batch, files }), out)

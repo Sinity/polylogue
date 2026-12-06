@@ -88,6 +88,40 @@ fn every_reference_after_four_thousand_is_still_reported() {
     }
 }
 
+fn commit_rollout_before_reference_capture(engine: &mut Engine, path: &Path) -> String {
+    let found = crate::collect::FoundFile {
+        path: path.to_path_buf(),
+        origin: polylogue_sources::origin::by_name("codex").unwrap(),
+    };
+    let facts = FileFacts::of(&std::fs::metadata(path).unwrap());
+    let crate::compressed::RolloutStep::Capture(work) = engine
+        .rollout_step(&found, facts, crate::pool::Priority::Live)
+        .unwrap()
+    else {
+        panic!("a new rollout should be captured");
+    };
+    let mut captured = work.run(
+        &engine.archive,
+        &engine.blobs,
+        &engine.writer(),
+        engine.config.reader_memory_per_connection().unwrap(),
+    );
+    captured.answered();
+    let input = captured.input;
+    assert_eq!(
+        engine
+            .reads
+            .reader()
+            .unwrap()
+            .latest_stored_chain(&input)
+            .unwrap()
+            .unwrap()
+            .stored,
+        facts.size
+    );
+    input
+}
+
 #[test]
 fn reopen_observes_local_references_after_raw_commit_before_parse() {
     for remove_source in [false, true] {
@@ -101,20 +135,8 @@ fn reopen_observes_local_references_after_raw_commit_before_parse() {
         std::fs::write(&path,format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"interrupted-native\"}}}}\n{row}\n")).unwrap();
         {
             let (mut e, _lock) = engine(&w, 64);
-            let found = crate::collect::FoundFile {
-                path: path.clone(),
-                origin: polylogue_sources::origin::by_name("codex").unwrap(),
-            };
-            let plan = e
-                .capture_rollout(
-                    &found,
-                    FileFacts::of(&std::fs::metadata(&path).unwrap()),
-                    &mut Pass::default(),
-                )
-                .unwrap()
-                .unwrap();
             assert_eq!(
-                plan.input.id,
+                commit_rollout_before_reference_capture(&mut e, &path),
                 "codex:rollout:interrupted-native@test-machine"
             );
             assert_eq!(
@@ -159,17 +181,10 @@ fn a_loop_without_sources_reads_no_referenced_file() {
     .unwrap();
     {
         let (mut e, _lock) = engine(&w, 64);
-        let found = crate::collect::FoundFile {
-            path: path.clone(),
-            origin: polylogue_sources::origin::by_name("codex").unwrap(),
-        };
-        e.capture_rollout(
-            &found,
-            FileFacts::of(&std::fs::metadata(&path).unwrap()),
-            &mut Pass::default(),
-        )
-        .unwrap()
-        .unwrap();
+        assert_eq!(
+            commit_rollout_before_reference_capture(&mut e, &path),
+            "codex:rollout:no-sources-native@test-machine"
+        );
     }
     let (mut e, _lock) = engine(&w, 64);
     e.config.reads_sources = false;

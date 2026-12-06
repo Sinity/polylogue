@@ -70,52 +70,113 @@ fn directory_before(
 }
 
 impl Engine {
-    /// Source positions cannot advance before attachment observations. This
-    /// plan path also resumes a capture interrupted after byte commit.
-    pub(crate) fn observe_local_references(
+    /// Reopens a local observation whose original bytes committed before
+    /// the reference capture could finish. Only the serving source loop
+    /// does this. An index-only replay has no access to external paths.
+    pub(crate) fn resume_local_file_capture(&mut self, pass: &mut Pass) -> Result<(), EngineError> {
+        let inputs: std::collections::BTreeSet<_> = self
+            .inputs
+            .values()
+            .filter(|state| state.origin.local_references.is_some())
+            .map(|state| state.input_id.clone())
+            .collect();
+        let through = self.reads.reader()?.projected_archive_position()?.inputs;
+        let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+        for batch in inputs.chunks(128) {
+            self.archive.stop().check()?;
+            let due = self.reads.reader()?.pending_chains_for(
+                batch,
+                crate::parser_versions(),
+                through,
+            )?;
+            for chain in due {
+                if !chain.current || chain.imported {
+                    continue;
+                }
+                let Some(origin) = polylogue_sources::origin::by_name(&chain.format) else {
+                    continue;
+                };
+                if chain
+                    .state
+                    .version()
+                    .is_some_and(|version| version != origin.parse_version())
+                {
+                    continue;
+                }
+                let Some(references) = origin.local_references else {
+                    continue;
+                };
+                self.capture_chain_references(
+                    references,
+                    &chain.input,
+                    chain.chain,
+                    chain.parse_from,
+                    chain.stored,
+                    pass,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn capture_referenced_files(
         &mut self,
-        plan: &crate::plan::Plan,
+        origin: &'static OriginSpec,
+        input: &str,
+        chain: i64,
+        captured: std::ops::Range<u64>,
+        pass: &mut Pass,
+    ) {
+        let Some(references) = origin.local_references else {
+            return;
+        };
+        if captured.is_empty() || !self.config.reads_sources {
+            return;
+        }
+        if let Err(error) = self.capture_chain_references(
+            references,
+            input,
+            chain,
+            captured.start,
+            captured.end,
+            pass,
+        ) {
+            pass.errors.push(
+                polylogue_model::Failure::new(input, &error).doing("capture local references"),
+            );
+        }
+    }
+
+    fn capture_chain_references(
+        &mut self,
+        references: LocalReferences,
+        input: &str,
+        chain: i64,
+        from: u64,
+        size: u64,
         pass: &mut Pass,
     ) -> Result<Option<LocalFileScan>, EngineError> {
-        // A loop without sources reads no file outside the archive, a
-        // referenced image included.
-        let Some(references) = plan.origin.local_references else {
-            return Ok(None);
-        };
-        if !self.config.reads_sources || plan.input.route.is_imported() {
-            return Ok(None);
+        let stored = self.reads.reader()?.stored_chain(input, chain, size)?;
+        // The previous acquisition may have ended inside a record. Finish
+        // that record with the newly captured bytes.
+        let mut start = from.min(size);
+        while start > 0 {
+            let window = start.saturating_sub(1 << 16);
+            let bytes = stored.read_range(&self.blobs, window, start)?;
+            if let Some(at) = bytes.iter().rposition(|&byte| byte == b'\n') {
+                start = window + at as u64 + 1;
+                break;
+            }
+            start = window;
         }
-        let Change::Reparse { chain } = plan.change else {
-            return Ok(None);
-        };
-        let stored = self
-            .reads
-            .reader()
-            .and_then(|reader| reader.stored_chain(&plan.input.id, chain, plan.size))?;
-        // Only the records this parse parses are looked at: an append's
-        // records, or every record when the parse starts again.
-        let start = plan.parse_pos.min(plan.size);
         let blobs = Arc::clone(&self.blobs);
         let mut before = || directory_before(references, &stored, &blobs, start);
-        if start == 0 {
-            return self
-                .capture_local_files(
-                    std::io::BufReader::new(stored.reader(Arc::clone(&self.blobs))),
-                    references,
-                    0,
-                    &mut before,
-                    &plan.input.id,
-                    pass,
-                )
-                .map(Some);
-        }
-        let appended = stored.read_range(&self.blobs, start, plan.size)?;
         self.capture_local_files(
-            std::io::Cursor::new(appended),
+            std::io::BufReader::new(stored.reader_from(Arc::clone(&self.blobs), start)?),
             references,
             start,
             &mut before,
-            &plan.input.id,
+            input,
             pass,
         )
         .map(Some)

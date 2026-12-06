@@ -17,7 +17,7 @@
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 parser_modules! {
     mod fields;
@@ -764,12 +764,12 @@ impl Rollout {
                 });
             }
             parser_state.branch_point = Some(id);
-            stored_reasoning(out, ty, item, parser_state.item_at, &row);
+            stored_item_fields(out, ty, item, parser_state.item_at, &row);
             out.messages.push(row);
             return RecordOutcome::Used;
         }
         parser_state.last = Some(id);
-        stored_reasoning(out, ty, item, parser_state.item_at, &row);
+        stored_item_fields(out, ty, item, parser_state.item_at, &row);
         out.messages.push(row);
         RecordOutcome::Used
     }
@@ -810,7 +810,28 @@ impl Rollout {
             }
             "agent_message" => {
                 let content = item.get("content").unwrap_or(&Json::Null);
-                let mut blocks = items::message_blocks(content, &mut out.blobs);
+                let mut blocks = match content {
+                    Json::Array(parts) => parts
+                        .iter()
+                        .flat_map(|part| {
+                            if let Some(ciphertext) = part
+                                .str("encrypted_content")
+                                .filter(|value| !value.is_empty())
+                            {
+                                vec![Block::Other {
+                                    type_name: "encrypted_agent_message".into(),
+                                    data: serde_json::json!({"ciphertext": ciphertext}),
+                                }]
+                            } else {
+                                items::message_blocks(
+                                    &Json::Array(vec![part.clone()]),
+                                    &mut out.blobs,
+                                )
+                            }
+                        })
+                        .collect(),
+                    _ => items::message_blocks(content, &mut out.blobs),
+                };
                 blocks.insert(
                     0,
                     Block::Other {
@@ -821,7 +842,7 @@ impl Rollout {
                         }),
                     },
                 );
-                (Role::User, Some(PromptKind::Harness), blocks)
+                (Role::User, Some(PromptKind::Model), blocks)
             }
             "reasoning" => (Role::Assistant, None, vec![items::reasoning_block(item)]),
             "function_call" | "custom_tool_call" | "local_shell_call" | "tool_search_call" => {
@@ -1585,30 +1606,48 @@ impl Parser for Rollout {
 #[cfg(test)]
 mod tests;
 
-/// Encrypted reasoning stays in the stored record: the message about to be
-/// added keeps where it is (docs/archive.md, content).
-fn stored_reasoning(out: &mut Output, ty: &str, item: &Json, item_at: &str, row: &MessageRow) {
-    if ty == "reasoning"
-        && item
-            .str("encrypted_content")
-            .is_some_and(|content| !content.is_empty())
-        && matches!(
-            row.message.blocks.first(),
-            Some(Block::Thinking {
-                signature: Some(_),
-                ..
-            })
-        )
-    {
-        out.stored_fields.insert(
-            out.messages.len(),
+/// Opaque provider values stay in the original bytes. The parsed block
+/// names their location for whole-value reads.
+fn stored_item_fields(out: &mut Output, ty: &str, item: &Json, item_at: &str, row: &MessageRow) {
+    let fields = match ty {
+        "reasoning"
+            if matches!(
+                row.message.blocks.first(),
+                Some(Block::Thinking {
+                    signature: Some(_),
+                    ..
+                })
+            ) =>
+        {
             vec![polylogue_model::StoredField {
                 block: Some(0),
                 field: "/signature".into(),
                 start: row.offset,
                 end: row.end,
                 pointer: format!("{item_at}/encrypted_content"),
-            }],
-        );
+            }]
+        }
+        "agent_message" => item
+            .array("content")
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(index, part)| {
+                part.str("encrypted_content")
+                    .filter(|value| !value.is_empty())?;
+                Some(polylogue_model::StoredField {
+                    // Block zero records the sender and recipient.
+                    block: Some((index + 1) as u64),
+                    field: "/data/ciphertext".into(),
+                    start: row.offset,
+                    end: row.end,
+                    pointer: format!("{item_at}/content/{index}/encrypted_content"),
+                })
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    if !fields.is_empty() {
+        out.stored_fields.insert(out.messages.len(), fields);
     }
 }

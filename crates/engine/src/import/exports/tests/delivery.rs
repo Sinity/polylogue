@@ -9,7 +9,7 @@ fn source() -> Vec<u8> {
     serde_json::to_vec(&vec![newer, older]).unwrap()
 }
 
-fn plan(home: &ClaudeHome, bytes: &[u8]) -> (Engine, polylogue_store::ArchiveLock, Plan) {
+fn plan(home: &ClaudeHome, bytes: &[u8]) -> (Engine, polylogue_store::ArchiveLock, ParseWork) {
     let path = home.dir.path().join("conversations.json");
     fs::write(&path, bytes).unwrap();
     let (mut engine, lock) = engine(home, 16);
@@ -24,14 +24,14 @@ fn plan(home: &ClaudeHome, bytes: &[u8]) -> (Engine, polylogue_store::ArchiveLoc
     (engine, lock, plan)
 }
 
-fn parser(plan: &Plan) -> Box<dyn ExportParser> {
+fn parser(plan: &ParseWork) -> Box<dyn ExportParser> {
     let Some(polylogue_sources::Parse::Export(parser)) = (plan.origin.open)(&plan.path) else {
         panic!("native export parser missing")
     };
     parser
 }
 
-fn collect(engine: &Engine, plan: &Plan) -> Vec<ParsePart> {
+fn collect(engine: &Engine, plan: &ParseWork) -> Vec<ParsePart> {
     let mut steps = Vec::new();
     parse_export(plan, &mut *parser(plan), &engine.blobs, |item| {
         let (mut step, cursor) = item.into_parse(plan, &engine.blobs)?;
@@ -275,23 +275,21 @@ fn malformed_scan_refuses_once_without_a_checkpoint() {
         ];
         // A replacement is planned from the archive's immutable chain,
         // independently of the original import plan's capture outcome.
-        let mut replacement = Plan::stored(
+        let mut replacement = ParseWork::stored(
             plan.path,
             plan.origin,
             plan.input,
-            Change::Reparse {
-                chain: progress.chain,
-            },
-            None,
+            progress.chain,
             progress.stored,
             0,
             pool::Bytes::Stored(Arc::new(stored)),
             engine.config.chunk,
-            false,
         );
         replacement.work = crate::plan::Work::Replace;
         let mut replay = Pass::default();
-        engine.execute_pool(vec![replacement], &mut replay).unwrap();
+        engine
+            .execute_plans(vec![replacement], &mut replay)
+            .unwrap();
         assert!(replay.errors.is_empty(), "{replay:?}");
         assert_eq!(replay.bytes_stored, 0);
         assert!(pass.errors.is_empty(), "{pass:?}");

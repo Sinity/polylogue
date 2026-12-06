@@ -13,16 +13,6 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::Instant;
 
-/// Bytes `[start, end)` of a file. A file that shrank below `end` since it
-/// was looked at is an error; the next pass sees it as rewritten.
-pub fn read_range(path: &Path, start: u64, end: u64) -> io::Result<Vec<u8>> {
-    let mut f = File::open(path)?;
-    f.seek(SeekFrom::Start(start))?;
-    let mut buf = vec![0u8; (end - start) as usize];
-    read_exact_checked(&mut f, &mut buf)?;
-    Ok(buf)
-}
-
 /// Reads in 64 KiB parts, checking the thread's stop request and request
 /// limit before each ([`polylogue_store::cancellation::check_current`]).
 fn read_exact_checked(reader: &mut impl Read, bytes: &mut [u8]) -> io::Result<()> {

@@ -129,6 +129,12 @@ primary mode.
 3. **Parse.** A per-origin parser reads each pending chain into a parse:
    the sessions, messages, blocks, tool calls and attachments its records
    state ([archive](archive.md#parsing)).
+   Acquisition commits an observed file without consulting parse progress. The
+   index reads committed chain prefixes, including for watched exports and
+   growing transcripts. A capture receipt can bring a chain forward in the
+   queue. A stopped worker leaves its remaining work discoverable from the
+   archive and index. Ready work has one queue, and each index dispatches at
+   most one operation per archived input at a time.
 4. **Compose and summarize.** A session's rows are composed from every parse
    that states it ([sessions](sessions.md)), and its session summary (counts,
    spans, titles, transcript lines) is computed from those rows

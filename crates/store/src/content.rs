@@ -157,6 +157,59 @@ fn to_i64(n: u64) -> Result<i64> {
     i64::try_from(n).map_err(|_| StoreError::internal("a piece lies beyond SQLite's range"))
 }
 
+/// A prepared group packed without the pieces whose stored bytes will be
+/// shared. The original positions still identify the other prepared pieces.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RepackedGroup {
+    group: Group,
+    omitted: Vec<Range<u64>>,
+}
+
+impl RepackedGroup {
+    pub(crate) fn new(group: &Group, mut omitted: Vec<Range<u64>>) -> Result<Self> {
+        omitted.sort_unstable_by_key(|range| range.start);
+        let decoded = decode(&group.body)?;
+        let mut retained = Vec::new();
+        let mut cursor = 0;
+        for range in &omitted {
+            let start = usize::try_from(range.start)
+                .map_err(|_| StoreError::internal("piece offset is too large"))?;
+            let end = usize::try_from(range.end)
+                .map_err(|_| StoreError::internal("piece offset is too large"))?;
+            retained.extend(
+                decoded
+                    .get(cursor..start)
+                    .ok_or_else(|| StoreError::internal("omitted pieces overlap"))?,
+            );
+            if end < start || end > decoded.len() {
+                return Err(StoreError::internal("omitted piece is outside its group"));
+            }
+            cursor = end;
+        }
+        retained.extend(&decoded[cursor..]);
+        Ok(Self {
+            group: Group::compress(&retained)?,
+            omitted,
+        })
+    }
+
+    fn start(&self, piece: PieceLocation) -> Result<u64> {
+        let mut removed = 0;
+        for range in &self.omitted {
+            if range.end <= piece.start {
+                removed += range.end - range.start;
+            } else if range.start < piece.start + piece.length {
+                return Err(StoreError::internal(
+                    "a retained piece overlaps shared content",
+                ));
+            } else {
+                break;
+            }
+        }
+        Ok(piece.start - removed)
+    }
+}
+
 /// Lays pieces one after another into groups of about [`GROUP_BYTES`].
 #[derive(Default)]
 pub(crate) struct Packer {
@@ -402,6 +455,7 @@ pub(crate) fn register_group_body(conn: &Connection) -> rusqlite::Result<()> {
 pub(crate) struct StoredGroupRows<'g> {
     groups: &'g Groups,
     rows: Vec<Option<i64>>,
+    repacked: Option<&'g std::collections::HashMap<usize, RepackedGroup>>,
 }
 
 impl<'g> StoredGroupRows<'g> {
@@ -409,7 +463,15 @@ impl<'g> StoredGroupRows<'g> {
         Self {
             groups,
             rows: vec![None; groups.0.len()],
+            repacked: None,
         }
+    }
+
+    pub(crate) fn use_repacked(
+        &mut self,
+        groups: &'g std::collections::HashMap<usize, RepackedGroup>,
+    ) {
+        self.repacked = Some(groups);
     }
 
     /// The stored row of a prepared piece's group, and where the piece lies.
@@ -418,7 +480,10 @@ impl<'g> StoredGroupRows<'g> {
         conn: &Connection,
         placed: PieceLocation,
     ) -> Result<ContentRange> {
-        let group = self.groups.get(placed.group)?;
+        let (group, start) = match self.repacked.and_then(|groups| groups.get(&placed.group)) {
+            Some(group) => (&group.group, group.start(placed)?),
+            None => (self.groups.get(placed.group)?, placed.start),
+        };
         let row = match self.rows[placed.group] {
             Some(row) => row,
             None => {
@@ -429,7 +494,7 @@ impl<'g> StoredGroupRows<'g> {
         };
         Ok(ContentRange {
             group: row,
-            start: to_i64(placed.start)?,
+            start: to_i64(start)?,
             length: to_i64(placed.length)?,
         })
     }

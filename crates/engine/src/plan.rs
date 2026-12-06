@@ -4,7 +4,7 @@
 use crate::pool::{self, Job, JobResult, Priority};
 use polylogue_model::Json;
 use polylogue_sources::{OriginSpec, Parse};
-use polylogue_store::{Batch, Change, FileFacts, InputKey, LatestChain, Observation};
+use polylogue_store::{Batch, Change, FileFacts, InputKey, LatestChain};
 use std::path::{Path, PathBuf};
 
 /// What the loop knows of a watched path between passes: its input, the
@@ -101,7 +101,6 @@ pub(crate) fn chain_parse_need(
 /// How a plan is executed. Only range work returns another byte-range job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Work {
-    Capture,
     Range,
     Export,
     Replace,
@@ -118,248 +117,124 @@ impl Work {
 }
 
 /// One input's work in this pass, advanced job by job.
-pub(crate) struct Plan {
+pub(crate) struct ParseWork {
     pub(crate) path: PathBuf,
     pub(crate) origin: &'static OriginSpec,
     pub(crate) input: InputKey,
-    pub(crate) change: Change,
-    pub(crate) observation: Option<Observation>,
-    pub(crate) facts: Option<FileFacts>,
+    pub(crate) chain: i64,
     pub(crate) size: u64,
-    pub(crate) stored_upto: u64,
     pub(crate) parse_pos: u64,
-    pub(crate) storing_started: bool,
-    /// Capture continues and parsing waits: a byte read, a source not yet
-    /// confirmed, or a parse that failed after its bytes were stored.
     pub(crate) work: Work,
     pub(crate) parser_state: Option<Json>,
-    /// The names of the ranges read so far in this pass, with the parser
-    /// state they belong to.
     pub(crate) names: Option<crate::chain_names::CarriedNames>,
-    /// The chain the parse continues, kept across jobs.
-    pub(crate) parser_chain: Option<i64>,
     pub(crate) span: u64,
     pub(crate) chunk: u64,
     pub(crate) priority: Priority,
-    /// A location the loop keeps watching (not a one-off import).
-    pub(crate) tracked: bool,
-    /// Parsing follows a rollout's capture in this pass.
-    pub(crate) capture_followup: bool,
-    /// Its place in the order a turn reads new files in (newest first, the
-    /// origins taking turns); bulk work is handed to the pool in this order
-    /// across plain files, captured rollouts and exports. None for work
-    /// outside that order (live input, stored chains).
     pub(crate) turn: Option<usize>,
     pub(crate) failed: bool,
-    /// The chain's parse state records this plan's failure or refusal.
     pub(crate) failure_recorded: bool,
-    /// The parser's failure the plan recorded, and the stored length it was
-    /// recorded at.
-    pub(crate) failed_at: Option<(polylogue_model::ChainFailure, u64)>,
-    /// The bytes after `parse_pos` are an incomplete last record.
     pub(crate) waiting: bool,
-    /// The input will not grow (an import, an export member): the end of its
-    /// bytes ends its last record.
     pub(crate) input_finished: bool,
-    /// Where the input's bytes come from.
     pub(crate) source: pool::Bytes,
-    /// A private view of the sampled bytes, acquired after concurrent growth.
-    pub(crate) frozen_file: Option<crate::read::FrozenFile>,
-    /// How the file's new bytes are recorded as read, for a task that
-    /// stores them on a worker (an export's file).
-    pub(crate) source_read: Option<crate::source_read::SourceReadContext>,
 }
 
-impl Plan {
-    /// A plan that parses bytes the archive stored, from `parse_pos`, and
-    /// stores nothing: an index pending against its archive (a rebuild, a file that
-    /// moved or went, an import).
+impl ParseWork {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn stored(
         path: PathBuf,
         origin: &'static OriginSpec,
         input: InputKey,
-        change: Change,
-        facts: Option<FileFacts>,
+        chain: i64,
         size: u64,
         parse_pos: u64,
         source: pool::Bytes,
         chunk: u64,
-        tracked: bool,
-    ) -> Plan {
-        let parser_chain = match (&change, &source) {
-            (Change::First | Change::Rewritten, _) => None,
-            (Change::Reparse { chain }, _) | (_, pool::Bytes::Unloaded { chain, .. }) => {
-                Some(*chain)
-            }
-            _ => None,
-        };
+    ) -> Self {
         let work = Work::parse((origin.open)(&path).as_ref());
-        Plan {
+        Self {
             span: span(origin, &path, chunk),
             path,
             origin,
             input,
-            change,
-            observation: None,
-            facts,
+            chain,
             size,
-            stored_upto: size,
             parse_pos,
-            storing_started: false,
             work,
             parser_state: None,
             names: None,
-            parser_chain,
             chunk,
             priority: Priority::Bulk,
-            tracked,
-            capture_followup: false,
             turn: None,
             failed: false,
             failure_recorded: false,
-            failed_at: None,
             waiting: false,
             input_finished: false,
             source,
-            frozen_file: None,
-            source_read: None,
         }
     }
 
     pub(crate) fn finished(&self) -> bool {
-        self.failed
-            || (self.work == Work::Capture
-                && self.observation.is_none()
-                && self.stored_upto >= self.size)
-            || (self.observation.is_none()
-                && self.stored_upto >= self.size
-                && (self.waiting || self.parse_pos >= self.size))
+        self.failed || self.waiting || self.parse_pos >= self.size
     }
 
-    /// The byte range the next job reads.
     pub(crate) fn next_range(&self) -> (u64, u64) {
-        let start = if self.work == Work::Capture {
-            self.stored_upto
-        } else {
-            self.parse_pos
-        };
-        let end = self.size.min(start.saturating_add(self.span));
-        (start, end)
+        (
+            self.parse_pos,
+            self.size.min(self.parse_pos.saturating_add(self.span)),
+        )
     }
 
     pub(crate) fn next_job(&mut self) -> Job {
         let (start, end) = self.next_range();
-        let store_from = (end > self.stored_upto
-            || self.size == 0 && self.observation.is_some() && !self.storing_started)
-            .then_some(self.stored_upto);
-        let (change, observation, continues, length) = match store_from {
-            None if self.size == 0 && self.observation.is_some() => {
-                // An empty file still commits its revision and file facts.
-                (self.change.clone(), self.observation.take(), false, end)
-            }
-            Some(_) if !self.storing_started => {
-                (self.change.clone(), self.observation.take(), false, end)
-            }
-            Some(_) => (self.change.clone(), None, true, end),
-            None => (
-                match self.change {
-                    Change::Reparse { chain } => Change::Reparse { chain },
-                    _ => Change::Unchanged,
-                },
-                None,
-                false,
-                self.stored_upto,
-            ),
-        };
         Job {
-            source_read: None,
-            capture_followup: self.capture_followup,
-            frozen_file: self.frozen_file.clone(),
             path: self.path.clone(),
             origin: self.origin,
             input: self.input.clone(),
-            change,
-            observation,
-            continues,
+            chain: self.chain,
             start,
-            store_from,
             end,
             at_end: end == self.size,
             finished: self.input_finished && end == self.size,
-            length,
+            length: self.size,
             parser_state: self.parser_state.take(),
             names: self.names.take(),
-            parser_chain: self.parser_chain,
-            store_only: self.work == Work::Capture,
             priority: self.priority,
             source: self.source.clone(),
         }
     }
 
-    pub(crate) fn apply(&mut self, d: JobResult, parsed: bool) {
-        if let Some(file) = d.frozen_file {
-            self.frozen_file = Some(file);
-        }
-        if let Some(chain) = d.chain {
-            self.parser_chain = Some(chain);
-        }
-        // Parsing can fail after new source bytes were sent to the writer.
-        // Its rejected writes reload their checkpoints through the existing
-        // write report; a parse failure must still remember the stored prefix.
-        if (d.outcome.is_ok() || d.stored > 0) && d.end > self.stored_upto {
-            self.stored_upto = d.end;
-            self.storing_started = true;
-        }
+    pub(crate) fn apply(&mut self, d: JobResult) {
         match d.outcome {
             pool::JobOutcome::Restart => {
-                // Without the parse it continues, the chain is read again
-                // from its first byte, which gives the same parse.
                 self.parse_pos = 0;
                 self.parser_state = None;
                 self.names = None;
                 self.work = Work::Replace;
                 return;
             }
-            pool::JobOutcome::Failed { error, recorded } => {
-                if recorded && let crate::EngineError::Chain(failure) = &error {
-                    self.failed_at = Some((failure.clone(), d.end));
-                }
+            pool::JobOutcome::Failed { recorded, .. } => {
                 self.failure_recorded |= recorded;
-                if d.stored > 0 {
-                    // The parser failed after its bytes were stored. Keep its last
-                    // valid cursor while continuing byte cursor through EOF.
-                    self.work = Work::Capture;
-                    self.parser_state = d.parser_state;
-                    return;
-                }
                 self.failed = true;
-                self.parser_state = d.parser_state;
                 return;
             }
             pool::JobOutcome::Cancelled(_)
             | pool::JobOutcome::Refused(_)
             | pool::JobOutcome::WriteFailed(_) => {
                 self.failed = true;
-                self.parser_state = d.parser_state;
                 return;
             }
             pool::JobOutcome::Ok => {}
         }
         self.parser_state = d.parser_state;
         self.names = d.names;
-        if !parsed {
-            self.parse_pos = d.end;
-        } else if d.parsed_upto > d.start {
+        if d.parsed_upto > d.start {
             self.parse_pos = d.parsed_upto;
             self.span = self.chunk;
         } else if d.end < self.size {
-            // One record is longer than the range read: read more of it.
+            // The current record extends past this range.
             self.span = (d.end - d.start).saturating_mul(2);
         } else {
-            // Only an incomplete last record remains; it is parsed when the
-            // file grows, from `parse_pos`, which stays before it.
-            self.waiting = self.parse_pos < self.size;
+            self.waiting = true;
         }
     }
 }

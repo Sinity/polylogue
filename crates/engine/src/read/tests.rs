@@ -72,14 +72,6 @@ fn stored_bytes_are_opened_at_their_first_read() {
 }
 
 #[test]
-fn reads_the_selected_file_range() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("native");
-    std::fs::write(&path, b"hello world\nmore\n").unwrap();
-    assert_eq!(read_range(&path, 6, 11).unwrap(), b"world");
-}
-
-#[test]
 fn imported_ranges_decode_each_checked_frame_once_and_release_consumed_chunks() {
     let home = polylogue_testkit::ClaudeHome::new();
     let (engine, _lock) = crate::import::tests::engine(&home, 64 << 20);
@@ -164,9 +156,9 @@ fn export_scanning_uses_one_forward_pass_over_checked_frames() {
 
 #[test]
 fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
-    use crate::plan::Plan;
+    use crate::plan::ParseWork;
     use crate::pool::{Bytes, Pool};
-    use polylogue_store::{Change, InputKey};
+    use polylogue_store::InputKey;
     use std::sync::{Arc, Mutex, mpsc::channel};
 
     const CHUNK: usize = 64 << 10;
@@ -206,7 +198,7 @@ fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
         let stored = reader
             .stored_chain(&input, progress.chain, progress.stored)
             .unwrap();
-        plans.push(Plan::stored(
+        plans.push(ParseWork::stored(
             path.clone(),
             origin,
             InputKey {
@@ -214,10 +206,7 @@ fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
                 format: "claude-code".into(),
                 route: polylogue_model::Route::Live,
             },
-            Change::Reparse {
-                chain: progress.chain,
-            },
-            None,
+            progress.chain,
             progress.stored,
             0,
             Bytes::Import(Arc::new(Mutex::new(ImportedBlobReader::from_chain(
@@ -225,7 +214,6 @@ fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
                 Arc::clone(&engine.blobs),
             )))),
             CHUNK as u64,
-            false,
         ));
     }
     let (done, received) = channel();
@@ -265,6 +253,7 @@ fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
         .map(|finished| match finished {
             crate::pool::FinishedJob::Range(done) => *done,
             crate::pool::FinishedJob::Chain(_)
+            | crate::pool::FinishedJob::File(_)
             | crate::pool::FinishedJob::Captured(_)
             | crate::pool::FinishedJob::Export(_) => {
                 panic!("expected a range")
@@ -275,17 +264,14 @@ fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
     for result in completed {
         assert!(result.outcome.is_ok(), "{:?}", result.outcome);
         let plan = plans.iter_mut().find(|p| p.path == result.path).unwrap();
-        let Change::Reparse { chain } = plan.change else {
-            unreachable!()
-        };
-        assert_eq!(plan.parser_chain, Some(chain));
+        let chain = plan.chain;
         assert_eq!(
             result.chain,
             Some(chain),
             "the writer acknowledges the selected stored chain"
         );
-        plan.apply(result, true);
-        assert_eq!(plan.parser_chain, Some(chain));
+        plan.apply(result);
+        assert_eq!(plan.chain, chain);
     }
     let (done, received) = channel();
     let pool = Pool::new(
@@ -312,17 +298,14 @@ fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
         let result = *result;
         assert!(result.outcome.is_ok(), "{:?}", result.outcome);
         let plan = plans.iter_mut().find(|p| p.path == result.path).unwrap();
-        let Change::Reparse { chain } = plan.change else {
-            unreachable!()
-        };
-        assert_eq!(plan.parser_chain, Some(chain));
+        let chain = plan.chain;
         assert_eq!(
             result.chain,
             Some(chain),
             "the writer acknowledges the selected stored chain"
         );
-        plan.apply(result, true);
-        assert_eq!(plan.parser_chain, Some(chain));
+        plan.apply(result);
+        assert_eq!(plan.chain, chain);
         assert!(plan.finished());
     }
     for (_, session, first, last, _) in &expected {
@@ -340,10 +323,10 @@ fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
 /// return on the stop, and the parse already started still commits.
 #[test]
 fn a_submit_waiting_for_room_returns_when_a_stop_is_requested() {
-    use crate::plan::Plan;
+    use crate::plan::ParseWork;
     use crate::pool::{Bytes, Pool};
+    use polylogue_store::InputKey;
     use polylogue_store::fault::{self, Action};
-    use polylogue_store::{Change, InputKey};
     use std::sync::{Arc, Mutex, mpsc::channel};
     use std::time::Duration;
 
@@ -382,7 +365,7 @@ fn a_submit_waiting_for_room_returns_when_a_stop_is_requested() {
         let stored = reader
             .stored_chain(&input, progress.chain, progress.stored)
             .unwrap();
-        let mut plan = Plan::stored(
+        let mut plan = ParseWork::stored(
             path.clone(),
             origin,
             InputKey {
@@ -390,10 +373,7 @@ fn a_submit_waiting_for_room_returns_when_a_stop_is_requested() {
                 format: "claude-code".into(),
                 route: polylogue_model::Route::Live,
             },
-            Change::Reparse {
-                chain: progress.chain,
-            },
-            None,
+            progress.chain,
             progress.stored,
             0,
             Bytes::Import(Arc::new(Mutex::new(ImportedBlobReader::from_chain(
@@ -401,7 +381,6 @@ fn a_submit_waiting_for_room_returns_when_a_stop_is_requested() {
                 Arc::clone(&engine.blobs),
             )))),
             span as u64,
-            false,
         );
         jobs.push(plan.next_job());
     }
@@ -455,6 +434,7 @@ fn a_submit_waiting_for_room_returns_when_a_stop_is_requested() {
         .map(|finished| match finished {
             crate::pool::FinishedJob::Range(done) => *done,
             crate::pool::FinishedJob::Chain(_)
+            | crate::pool::FinishedJob::File(_)
             | crate::pool::FinishedJob::Captured(_)
             | crate::pool::FinishedJob::Export(_) => {
                 panic!("expected a range")
@@ -580,50 +560,36 @@ fn new_empty_file_has_body_and_eof_without_progress() {
         format: origin.name.into(),
         route: polylogue_model::Route::Live,
     };
-    let mut plan = crate::plan::Plan::stored(
-        path.clone(),
+    let file = crate::file_capture::FileCapture {
+        path: path.clone(),
         origin,
-        input.clone(),
-        polylogue_store::Change::First,
-        Some(facts),
-        0,
-        0,
-        crate::pool::Bytes::File,
-        64,
-        true,
-    );
-    plan.observation = Some(engine.observation(&path, Some(facts)));
-    plan.work = crate::plan::Work::Capture;
-    assert!(
-        !plan.finished(),
-        "an unrecorded observation is still local capture work"
-    );
-    let mut job = plan.next_job();
-    assert_eq!(job.store_from, Some(0));
+        input: input.clone(),
+        facts,
+        priority: crate::pool::Priority::Live,
+        turn: None,
+        change: polylogue_store::Change::First,
+        observation: engine.observation(&path, Some(facts)),
+        stored: 0,
+        chain: None,
+        frozen: None,
+        chunk: 64,
+    };
     let mut context = engine.source_read_context(
         &path,
         origin.name,
         polylogue_store::source_read::ReadRoute::NativeCapture,
     );
     context.facts = Some(facts);
-    job.source_read = Some(context);
-    let (prepared, done) =
-        crate::pool::run(job, &engine.archive, &engine.blobs, &engine.writer(), true);
-    assert!(done.outcome.is_ok(), "{:?}", done.outcome);
-    let prepared = prepared.unwrap();
-    assert!(prepared.batch.parse.is_empty());
-    assert_eq!(prepared.batch.new_blob.as_ref().unwrap().size, 0);
-    let source_read = prepared.batch.capture_read.as_ref().unwrap();
-    assert_eq!(
-        source_read.range,
-        polylogue_store::source_read::RawRange { start: 0, end: 0 }
+    let captured = file.run(
+        &engine.archive,
+        &engine.blobs,
+        &engine.writer(),
+        context,
+        &std::sync::atomic::AtomicBool::default(),
     );
-    assert_eq!(source_read.raw_total, Some(0));
-    assert!(
-        matches!(&source_read.file_state, Some(polylogue_store::source_read::SourceFileState::File { observed, .. }) if observed.size == 0)
-    );
-    let results = engine.writer.store_group(vec![prepared]).unwrap();
-    assert!(results.into_iter().all(|result| result.is_ok()));
+    captured.result.unwrap();
+    assert_eq!(captured.stored, 0);
+    assert!(captured.work.chain.is_some());
     let hash = hashed_blobs::Hash(*blake3::hash(b"").as_bytes());
     assert_eq!(engine.blobs.extent(&hash).unwrap().decoded_len, 0);
     let reader = engine.reads.reader().unwrap();
@@ -853,10 +819,10 @@ fn parser_error_keeps_checkpoint_and_eof_across_reopen() {
 
 #[test]
 fn a_stale_queued_continuation_preserves_the_committed_parse_on_failure() {
-    use crate::plan::Plan;
+    use crate::plan::ParseWork;
     use crate::pool::Bytes;
+    use polylogue_store::InputKey;
     use polylogue_store::fault::{self, Action};
-    use polylogue_store::{Change, InputKey};
     use polylogue_testkit::{ClaudeHome, claude_user};
 
     let home = ClaudeHome::new();
@@ -878,7 +844,7 @@ fn a_stale_queued_continuation_preserves_the_committed_parse_on_failure() {
         .unwrap()
         .unwrap();
     let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
-    let stale = Plan::stored(
+    let stale = ParseWork::stored(
         path.clone(),
         origin,
         InputKey {
@@ -886,10 +852,7 @@ fn a_stale_queued_continuation_preserves_the_committed_parse_on_failure() {
             format: origin.name.into(),
             route: polylogue_model::Route::Live,
         },
-        Change::Reparse {
-            chain: latest.chain,
-        },
-        None,
+        latest.chain,
         latest.stored,
         first.len() as u64,
         Bytes::Unloaded {
@@ -898,13 +861,12 @@ fn a_stale_queued_continuation_preserves_the_committed_parse_on_failure() {
             decoded: false,
         },
         128 << 10,
-        false,
     );
     // The plan's earlier checkpoint is gone. The first attempt to reparse
     // the whole chain fails before it can commit a replacement.
     fault::arm("reparse.prepare", &stale.input.id, Action::Fail, 0, 1);
     let mut pass = crate::Pass::default();
-    engine.execute_pool(vec![stale], &mut pass).unwrap();
+    engine.execute_plans(vec![stale], &mut pass).unwrap();
     assert_eq!(pass.errors.len(), 1, "{pass:?}");
     assert!(
         pass.errors[0]

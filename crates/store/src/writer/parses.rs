@@ -523,8 +523,11 @@ pub(crate) fn write(
     touched: &mut ChangedNames,
 ) -> Result<()> {
     let key = params![chain.input_pk, chain.chain];
-    let mut groups = crate::content::StoredGroupRows::new(&step.prepared.content);
     let plan = touched.planning.plan_for(tx, chain, batch, step)?;
+    let mut groups = crate::content::StoredGroupRows::new(&step.prepared.content);
+    if let Some(plan) = &plan {
+        groups.use_repacked(&plan.repacked);
+    }
     write_sessions(tx, chain, step, touched)?;
     let placed = write_messages(tx, chain, step, &mut groups, plan.clone(), touched)?;
     write_documents(tx, chain, step, touched)?;
@@ -994,7 +997,10 @@ fn write_new_messages(
         let (row, prepared) = (&step.output.messages[i], &step.prepared.messages[i]);
         let id = row.message.id.to_string();
         let session = row.message.session.to_string();
-        let content = groups.place(tx, prepared.content)?;
+        let content = match plan.as_ref().and_then(|plan| plan.shared_content.get(&i)) {
+            Some(&content) => content,
+            None => groups.place(tx, prepared.content)?,
+        };
         let text_keys =
             resolve_text_keys(tx, &prepared.texts, &step.prepared.texts, resolved.as_ref())?;
         let route = row.route(chain.route);
@@ -1275,7 +1281,10 @@ fn write_messages(
             None => (
                 prepared,
                 &step.prepared.texts,
-                groups.place(tx, prepared.content)?,
+                match plan.as_ref().and_then(|plan| plan.shared_content.get(&i)) {
+                    Some(&content) => content,
+                    None => groups.place(tx, prepared.content)?,
+                },
             ),
         };
         let text_keys = resolve_text_keys(tx, &prepared.texts, packed, None)?;

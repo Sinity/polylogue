@@ -450,7 +450,7 @@ fn missing_stored_export_prefix_captures_a_full_rewrite() {
     let plan = plan.unwrap().unwrap();
     assert_eq!(plan.change, Change::Rewritten);
     let mut pass = Pass::default();
-    e.execute_plans(vec![plan], &mut pass).unwrap();
+    e.execute_captures(vec![plan], &mut pass).unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(pass.bytes_stored, full.len() as u64);
     let (_, chain, length) = watched_input(&e, &path);

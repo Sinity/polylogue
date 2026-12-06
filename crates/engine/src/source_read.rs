@@ -86,37 +86,7 @@ impl SourceReadContext {
     }
 }
 
-/// What checking a planned file against the facts it was planned from found.
-pub(crate) enum PlannedFile {
-    /// The file still matches its plan.
-    Ready,
-    /// The file changed after it was planned; it is planned again.
-    Changed,
-    /// The file could not be opened or examined.
-    Unreadable(std::io::Error),
-}
 impl Engine {
-    /// Checks a planned file against the facts it was planned from. A file
-    /// that changed, or cannot be read, is that file's condition, never the
-    /// pass's.
-    pub(crate) fn check_planned_file(&self, plan: &crate::plan::Plan) -> PlannedFile {
-        if !plan.tracked
-            || plan.frozen_file.is_some()
-            || !matches!(plan.source, crate::pool::Bytes::File)
-        {
-            return PlannedFile::Ready;
-        }
-        let Some(facts) = plan.facts else {
-            return PlannedFile::Ready;
-        };
-        match std::fs::metadata(&plan.path) {
-            Ok(metadata) if FileFacts::of(&metadata) == facts => PlannedFile::Ready,
-            Ok(_) => PlannedFile::Changed,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => PlannedFile::Changed,
-            Err(error) => PlannedFile::Unreadable(error),
-        }
-    }
-
     /// The source state a plan decides from, read from committed state, so
     /// the thread that hands out parse work never waits behind the writer's
     /// queue for it; a path has one job at a time and its own writes commit

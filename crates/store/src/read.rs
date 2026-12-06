@@ -469,6 +469,14 @@ pub struct KnownInput {
     pub stored: u64,
 }
 
+/// The archive's latest revision of an input, without its index state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchivedChain {
+    pub chain: i64,
+    pub imported: bool,
+    pub stored: u64,
+}
+
 /// An input's latest chain: how much of it is stored, whether its bytes
 /// came in through `polylogue import`, and its state in the index.
 #[derive(Debug, Clone, PartialEq)]
@@ -1858,16 +1866,28 @@ impl Reader<'_> {
     ) -> Result<()> {
         let mut records = StoredRecords::default();
         for block in blocks {
-            if let Block::Thinking {
-                signature: Some(signature),
-                ..
-            } = block
-                && let Some((start, end, pointer)) = crate::content::stored_at(signature)
+            let field = match block {
+                Block::Thinking {
+                    signature: Some(signature),
+                    ..
+                } => Some(signature),
+                Block::Other { type_name, data } if type_name == "encrypted_agent_message" => {
+                    data.get_mut("ciphertext").and_then(|value| match value {
+                        serde_json::Value::String(ciphertext) => Some(ciphertext),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            };
+            if let Some(field) = field
+                && let Some((start, end, pointer)) = crate::content::stored_at(field)
             {
                 let value = records.value(self, input, chain, start, end, pointer)?;
-                *signature = value
+                *field = value
                     .as_str()
-                    .ok_or_else(|| StoreError::stored_data("a stored signature is not a string"))?
+                    .ok_or_else(|| {
+                        StoreError::stored_data("an opaque source value is not a string")
+                    })?
                     .to_owned();
             }
         }
@@ -2131,8 +2151,8 @@ impl Reader<'_> {
         Ok(out)
     }
 
-    /// The input's latest chain and its state.
-    pub fn latest_chain(&self, id: &str) -> Result<Option<LatestChain>> {
+    /// The latest committed chain, for callers comparing source bytes.
+    pub fn latest_stored_chain(&self, id: &str) -> Result<Option<ArchivedChain>> {
         let Some(LatestRevisionOf {
             length,
             produced,
@@ -2144,10 +2164,27 @@ impl Reader<'_> {
         let imported = crate::input_rows::RevisionKind::from_name(&produced)
             .ok_or_else(|| StoreError::stored(1, format!("unknown revision source: {produced}")))?
             == crate::input_rows::RevisionKind::Imported;
-        Ok(Some(LatestChain {
+        Ok(Some(ArchivedChain {
             chain,
             imported,
             stored: length,
+        }))
+    }
+
+    /// The input's latest chain and its state in this index.
+    pub fn latest_chain(&self, id: &str) -> Result<Option<LatestChain>> {
+        let Some(ArchivedChain {
+            chain,
+            imported,
+            stored,
+        }) = self.latest_stored_chain(id)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(LatestChain {
+            chain,
+            imported,
+            stored,
             state: self.chain_state(id, chain)?,
         }))
     }

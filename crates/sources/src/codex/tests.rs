@@ -1281,3 +1281,41 @@ fn encrypted_reasoning_and_restated_history_are_named_in_their_records() {
     assert_eq!(fields[0].pointer, "/encrypted_content");
     assert_eq!(pointed(&bare, &fields[0]), json!("gBBB"));
 }
+
+#[test]
+fn peer_delivery_preserves_model_authorship_and_opaque_source_content() {
+    let bytes = jsonl(&[
+        json!({"type": "session_meta", "payload": {"id": THREAD}}),
+        json!({"type": "response_item", "payload": {
+            "type": "agent_message", "id": "from-peer",
+            "author": "worker-a", "recipient": "worker-b",
+            "content": [
+                {"type": "input_text", "text": "A delivery with a readable note."},
+                {"type": "encrypted", "encrypted_content": "opaque-fixture"}
+            ]
+        }}),
+    ]);
+    let step = run(&rollout(), &mut ParserState::default(), &bytes, 0).unwrap();
+    let message = &step.output.messages[0].message;
+    assert_eq!(message.role, Role::User);
+    assert_eq!(
+        polylogue_model::WrittenBy::of(message),
+        polylogue_model::WrittenBy::Model
+    );
+    assert_eq!(
+        message.blocks[1].text(),
+        Some("A delivery with a readable note.")
+    );
+    assert!(
+        matches!(&message.blocks[2], Block::Other { type_name, .. } if type_name == "encrypted_agent_message")
+    );
+    assert_eq!(message.blocks[2].text(), None);
+    let field = &step.output.stored_fields[&0][0];
+    assert_eq!(
+        (field.block, field.field.as_str()),
+        (Some(2), "/data/ciphertext")
+    );
+    let raw: Json =
+        serde_json::from_slice(&bytes[field.start as usize..field.end as usize]).unwrap();
+    assert_eq!(raw.pointer(&field.pointer), Some(&json!("opaque-fixture")));
+}
