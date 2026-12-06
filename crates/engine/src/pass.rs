@@ -524,18 +524,7 @@ impl Engine {
             while total.more_work && self.captures.pending() {
                 progress.enter("waiting for database capture");
                 let completed = self.captures.completed(true);
-                // What the capture stored is parsed by catch-up.
-                if completed.changed || completed.bytes_stored > 0 {
-                    self.catch_up.sweep_again();
-                }
-                total.inputs_seen += completed.inputs_seen;
-                total.bytes_stored += completed.bytes_stored;
-                total.errors.extend(completed.errors);
-                self.refresh_database_progress()
-                    .map_err(|error| self.failed_read_turn(error))?;
-                if completed.finished && self.capture_checked.is_some() {
-                    self.capture_checked = Some(Instant::now());
-                }
+                self.take_database_capture(completed, &mut total);
                 let next = self.read_pass(false, true, &paths, &mut progress)?;
                 if next.watched_finished {
                     paths.clear();
@@ -1142,7 +1131,7 @@ impl Engine {
     ) -> Result<Vec<Plan>, EngineError> {
         let (mut found, unreadable) = collect::scan_paths(&self.config, paths);
         pass.unreadable_roots.extend(unreadable);
-        self.capture_databases(&found, false, pass)?;
+        let (_, database_changed) = self.capture_databases(&found, false, pass)?;
         found.retain(|file| !file.origin.is_row_dump(&file.path));
         let mut plans = Vec::new();
         let mut rollouts = HashMap::new();
@@ -1189,6 +1178,7 @@ impl Engine {
             .databases
             .keys()
             .filter(|path| !busy.contains(path.as_path()))
+            .filter(|path| database_changed || paths.contains(*path))
             .cloned()
             .collect();
         for path in databases {

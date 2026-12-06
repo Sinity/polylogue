@@ -2,9 +2,9 @@
 //! Only the writer's bounded byte queue applies backpressure to a reader.
 use crate::*;
 use polylogue_store::activity;
-use polylogue_store::staging::PreparedBatch;
+use polylogue_store::staging::{PreparedBatch, StoredInput};
 use polylogue_store::tool_databases::{DatabaseError, DatabaseReader};
-use std::sync::mpsc::{TryRecvError, sync_channel};
+use std::sync::mpsc::{TryRecvError, channel, sync_channel};
 use std::thread::JoinHandle;
 
 pub(super) struct DatabaseInput {
@@ -20,13 +20,18 @@ pub(super) struct DatabaseCaptureResult {
     pub changed: bool,
     pub inputs_seen: u64,
     pub bytes_stored: u64,
+    stored: Vec<DatabaseReceipt>,
+}
+struct DatabaseReceipt {
+    path: PathBuf,
+    input: StoredInput,
+    bytes: u64,
 }
 struct Worker {
     thread: JoinHandle<()>,
     result: Receiver<(DatabaseReader, DatabaseCaptureResult)>,
-    progress: Receiver<()>,
+    progress: Receiver<DatabaseReceipt>,
     stop: Arc<std::sync::atomic::AtomicBool>,
-    bytes: Arc<std::sync::atomic::AtomicU64>,
     scope: polylogue_store::ReadScopeToken,
 }
 #[derive(Default)]
@@ -65,12 +70,10 @@ impl Databases {
             .map(|(reader, _)| reader)
             .unwrap_or_default();
         let (tx, result) = sync_channel(1);
-        let (notify, progress) = sync_channel(1);
+        let (notify, progress) = channel();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         reader.stop_when(Arc::clone(&stop));
         let cancelled = Arc::clone(&stop);
-        let bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let captured = Arc::clone(&bytes);
         let thread = polylogue_model::spawn_named("polylogue-databases", move || {
             let mut completed = DatabaseCaptureResult::default();
             let mut pending = Vec::new();
@@ -95,14 +98,7 @@ impl Databases {
                     continue;
                 };
                 completed.inputs_seen += 1;
-                let mut queue = match InputWriter::new(
-                    &archive,
-                    &writer,
-                    source,
-                    notify.clone(),
-                    wake.clone(),
-                    Arc::clone(&captured),
-                ) {
+                let mut queue = match InputWriter::new(&archive, &writer, source) {
                     Ok(queue) => queue,
                     Err(error) => {
                         completed.errors.push(
@@ -167,7 +163,14 @@ impl Databases {
                     source.path.display().to_string(),
                 );
                 match queue.finish() {
-                    Ok(()) => {}
+                    Ok(Some(receipt)) => {
+                        if notify.send(receipt).is_ok()
+                            && let Some(wake) = &wake
+                        {
+                            let _ = wake.send(LoopMsg::Changed);
+                        }
+                    }
+                    Ok(None) => {}
                     Err(error) => {
                         reader.forget(&source.path);
                         completed.changed = true;
@@ -188,7 +191,6 @@ impl Databases {
             result,
             progress,
             stop,
-            bytes,
             scope,
         });
         Ok(())
@@ -197,14 +199,19 @@ impl Databases {
         let Some(worker) = &self.worker else {
             return DatabaseCaptureResult::default();
         };
-        let changed = worker.progress.try_recv().is_ok();
         let result = if wait {
             worker.result.recv().map_err(|_| TryRecvError::Disconnected)
         } else {
             worker.result.try_recv()
         };
-        let bytes_stored = worker.bytes.swap(0, std::sync::atomic::Ordering::Relaxed);
-        match result {
+        // The last receipt is sent before the worker reports completion.
+        let mut stored: Vec<_> = worker.progress.try_iter().collect();
+        let bytes_stored = stored.iter().map(|receipt| receipt.bytes).sum();
+        let changed = !stored.is_empty();
+        if worker.scope.check().is_err() {
+            stored.clear();
+        }
+        let mut completed = match result {
             Ok((reader, completed)) => {
                 let worker = self.worker.take().expect("active worker");
                 let _ = worker.thread.join();
@@ -212,13 +219,11 @@ impl Databases {
                 DatabaseCaptureResult {
                     finished: true,
                     changed: changed || completed.changed,
-                    bytes_stored,
                     ..completed
                 }
             }
             Err(TryRecvError::Empty) => DatabaseCaptureResult {
                 changed,
-                bytes_stored,
                 ..DatabaseCaptureResult::default()
             },
             Err(TryRecvError::Disconnected) => {
@@ -231,11 +236,13 @@ impl Databases {
                         "the database worker ended before its reply",
                     )],
                     changed: true,
-                    bytes_stored,
                     ..DatabaseCaptureResult::default()
                 }
             }
-        }
+        };
+        completed.bytes_stored = bytes_stored;
+        completed.stored = stored;
+        completed
     }
 }
 impl Drop for Databases {
@@ -259,18 +266,12 @@ struct InputWriter<'a> {
     staged: Vec<PreparedBatch>,
     acknowledgment: Option<Acknowledgment>,
     bytes: u64,
-    notify: SyncSender<()>,
-    wake: Option<crossbeam_channel::Sender<LoopMsg>>,
-    captured: Arc<std::sync::atomic::AtomicU64>,
 }
 impl<'a> InputWriter<'a> {
     fn new(
         archive: &'a Archive,
         writer: &'a polylogue_store::WriterSender,
         source: &'a DatabaseInput,
-        notify: SyncSender<()>,
-        wake: Option<crossbeam_channel::Sender<LoopMsg>>,
-        captured: Arc<std::sync::atomic::AtomicU64>,
     ) -> Result<Self, DatabaseError> {
         let reads = ReadPool::open(archive)?;
         let reader = reads.reader()?;
@@ -284,9 +285,6 @@ impl<'a> InputWriter<'a> {
             staged: Vec::new(),
             acknowledgment: None,
             bytes: 0,
-            notify,
-            wake,
-            captured,
         };
         Ok(out)
     }
@@ -378,24 +376,25 @@ impl<'a> InputWriter<'a> {
         )?);
         Ok(())
     }
-    fn finish(&mut self) -> Result<(), DatabaseError> {
+    fn finish(&mut self) -> Result<Option<DatabaseReceipt>, DatabaseError> {
         let Some(ack) = self.acknowledgment.take() else {
-            return Ok(());
+            return Ok(None);
         };
         let results = ack
             .recv()
             .map_err(|_| polylogue_store::StoreError::WriterGone)?;
+        let mut input = None;
         for result in results {
-            result?;
+            input = Some(result?.stored);
         }
-        self.captured
-            .fetch_add(self.bytes, std::sync::atomic::Ordering::Relaxed);
-        if self.notify.try_send(()).is_ok()
-            && let Some(wake) = &self.wake
-        {
-            let _ = wake.send(LoopMsg::Changed);
-        }
-        Ok(())
+        let input = input.ok_or_else(|| {
+            polylogue_store::StoreError::internal("a database commit returned no input")
+        })?;
+        Ok(Some(DatabaseReceipt {
+            path: self.source.path.clone(),
+            input,
+            bytes: self.bytes,
+        }))
     }
 }
 
@@ -410,25 +409,34 @@ impl Engine {
             .unwrap_or_else(|| self.location_id(path))
     }
 
-    pub(super) fn refresh_database_progress(&mut self) -> Result<(), EngineError> {
-        let reader = self.reads.reader()?;
-        for (path, &origin) in &self.databases {
-            let input_id = self.database_input_id(path, origin);
-            let Some(progress) = reader.latest_chain(&input_id)? else {
+    pub(super) fn take_database_capture(
+        &mut self,
+        completed: DatabaseCaptureResult,
+        pass: &mut Pass,
+    ) -> bool {
+        if completed.finished || completed.changed {
+            activity::progressed();
+        }
+        pass.inputs_seen += completed.inputs_seen;
+        pass.bytes_stored += completed.bytes_stored;
+        pass.errors.extend(completed.errors);
+        if completed.finished && self.capture_checked.is_some() {
+            self.capture_checked = Some(Instant::now());
+        }
+        for DatabaseReceipt { path, input, .. } in completed.stored {
+            let Some(&origin) = self.databases.get(&path) else {
                 continue;
             };
             self.inputs
-                .entry(path.clone())
-                .or_insert_with(|| InputState::new(input_id.clone(), origin))
-                .adopt_confirmed(
-                    &input_id,
-                    origin,
-                    None,
-                    Some(progress.chain),
-                    progress.stored,
-                );
+                .entry(path)
+                .or_insert_with(|| InputState::new(input.input.clone(), origin))
+                .adopt_confirmed(&input.input, origin, None, Some(input.chain), input.length);
         }
-        Ok(())
+        // The archive's committed chains determine which bytes need parsing.
+        if completed.changed || completed.bytes_stored > 0 {
+            self.catch_up.sweep_again();
+        }
+        completed.changed
     }
 
     pub(super) fn capture_databases(
@@ -442,22 +450,7 @@ impl Engine {
             new_database |= self.databases.insert(f.path.clone(), f.origin).is_none();
         }
         let completed = self.captures.completed(false);
-        if completed.finished || completed.changed {
-            activity::progressed();
-        }
-        pass.inputs_seen += completed.inputs_seen;
-        pass.bytes_stored += completed.bytes_stored;
-        pass.errors.extend(completed.errors);
-        if completed.finished && self.capture_checked.is_some() {
-            self.capture_checked = Some(Instant::now());
-        }
-        if completed.changed {
-            self.refresh_database_progress()?;
-        }
-        // What a capture stored is parsed by catch-up.
-        if completed.changed || completed.bytes_stored > 0 {
-            self.catch_up.sweep_again();
-        }
+        let changed = self.take_database_capture(completed, pass);
         let capture_due = force
             || new_database
             || self
@@ -515,7 +508,7 @@ impl Engine {
                 self.capture_checked = Some(Instant::now());
             }
         }
-        Ok((deferred_database, completed.changed))
+        Ok((deferred_database, changed))
     }
 }
 

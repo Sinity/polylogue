@@ -128,6 +128,16 @@ fn completed_records_wake_the_loop_and_unchanged_sources_need_no_archive_read() 
     assert!(done.errors.is_empty(), "{:?}", done.errors);
     let reads = ReadPool::open(&archive).unwrap();
     let reader = reads.reader().unwrap();
+    let [receipt] = done.stored.as_slice() else {
+        panic!("one database commit must produce one receipt");
+    };
+    let known = reader.latest_chain("synthetic-input").unwrap().unwrap();
+    assert_eq!(receipt.path, db);
+    assert_eq!(receipt.input.input, "synthetic-input");
+    assert_eq!(
+        (receipt.input.chain, receipt.input.length),
+        (known.chain, known.stored)
+    );
     assert_eq!(
         reader
             .query("SELECT count(*) AS n FROM tool_database_row", &[])
@@ -297,8 +307,6 @@ fn capture_continues_the_input_at_the_observed_path() {
     assert_eq!(commit[0]["chain"], initial_chain);
     assert!(commit[0]["committed"].as_u64().unwrap() > 0);
     drop(reader);
-    engine.refresh_database_progress().unwrap();
-    engine.refresh_database_progress().unwrap();
     let quiet = engine.run_pass().unwrap();
     assert!(quiet.errors.is_empty(), "{quiet:?}");
     assert_eq!(quiet.bytes_stored, 0);
