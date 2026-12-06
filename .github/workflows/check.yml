@@ -25,6 +25,7 @@ env:
   # A fresh runner gains nothing from incremental state; the dev profile
   # keeps Cargo's default for local type checks.
   CARGO_INCREMENTAL: "0"
+  CHECKOUT_TEST: 'test(=sandbox::cargo_xtask_run_serves_its_scratch_archive_and_stops_with_its_daemon)'
 
 concurrency:
   group: check-${{ inputs.rev || github.ref }}
@@ -32,7 +33,6 @@ concurrency:
   # commit's run is the one that says whether master is green.
   cancel-in-progress: true
 
-# Each job runs one xtask command that `cargo xtask check` also runs locally.
 jobs:
   verified:
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'land-queue-'))
@@ -100,9 +100,44 @@ jobs:
             target
           key: check-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
 
-  test:
+  test-build:
     needs: verified
     if: ${{ !cancelled() && (needs.verified.result != 'success' || needs.verified.outputs.run == '') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.rev || github.sha }}
+      - uses: ./.github/actions/rust
+        with:
+          rev: ${{ inputs.rev || github.sha }}
+      - run: cargo xtask test-archive "$RUNNER_TEMP/tests.tar.zst"
+      # This scenario invokes `cargo xtask run` in the checkout. Keep it
+      # with the compiler artifacts it needs for that real Cargo invocation.
+      - name: Exercise the development launcher with the warm build
+        run: cargo xtask test -E "$CHECKOUT_TEST" --junit "$RUNNER_TEMP/launcher.xml"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-launcher
+          path: ${{ runner.temp }}/launcher.xml
+          if-no-files-found: ignore
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        id: upload
+        with:
+          name: rust-tests-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tests.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  test:
+    needs: test-build
+    if: ${{ !cancelled() && needs.test-build.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -117,15 +152,37 @@ jobs:
       - uses: ./.github/actions/rust
         with:
           rev: ${{ inputs.rev || github.sha }}
-      - run: cargo xtask test --partition hash:${{ matrix.shard }}/4 --junit "$RUNNER_TEMP/junit.xml"
+          restore-build: 'false'
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.test-build.outputs.artifact }}
+          path: ${{ runner.temp }}
+          merge-multiple: true
+      - name: Run one shard of the archived build
+        run: |
+          TMPDIR=$(mktemp -d /dev/shm/polylogue-tests.XXXXXXXX)
+          export TMPDIR
+          export TEST_DURABLE_TMPDIR="$RUNNER_TEMP/durable"
+          export XDG_STATE_HOME="$RUNNER_TEMP/test-state"
+          mkdir -p "$TEST_DURABLE_TMPDIR" "$XDG_STATE_HOME"
+          cat > "$RUNNER_TEMP/nextest-junit.toml" <<'JUNIT'
+          [profile.default.junit]
+          path = "junit.xml"
+          report-skipped = "all"
+          JUNIT
+          cargo nextest run --tool-config-file "ci:$RUNNER_TEMP/nextest-junit.toml" \
+            --archive-file "$RUNNER_TEMP/tests.tar.zst" \
+            --extract-to "$GITHUB_WORKSPACE" --workspace-remap "$GITHUB_WORKSPACE" \
+            --partition hash:${{ matrix.shard }}/4 --no-tests=fail -E "!($CHECKOUT_TEST)"
       # The report names every test's outcome and duration, so a flaky test
       # can be traced across recorded runs.
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: junit-${{ matrix.shard }}
-          path: ${{ runner.temp }}/junit.xml
+          path: target/nextest/default/junit.xml
           if-no-files-found: ignore
+          overwrite: true
 
   nix:
     needs: verified

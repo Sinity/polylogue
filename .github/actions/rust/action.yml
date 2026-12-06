@@ -7,6 +7,9 @@ inputs:
   rev:
     description: The exact commit a manual run checks; empty otherwise.
     default: ''
+  restore-build:
+    description: Restore master's Cargo target for a job that compiles Rust.
+    default: 'true'
 
 runs:
   using: composite
@@ -21,6 +24,7 @@ runs:
         printf 'requested commit: %s\nchecked commit: %s\n' "$EXPECTED_REV" "$actual"
         test "$actual" = "$EXPECTED_REV"
     - name: Free disk space for the test build
+      if: inputs.restore-build == 'true'
       shell: bash
       run: |
         sudo rm -rf /usr/share/dotnet /opt/ghc
@@ -51,6 +55,7 @@ runs:
     # dated now: Cargo rebuilds the packages those files belong to and the
     # ones depending on them, and reuses the rest.
     - name: Restore master's build
+      if: inputs.restore-build == 'true'
       uses: actions/cache/restore@v4
       with:
         path: |
@@ -60,6 +65,7 @@ runs:
         key: check-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
         restore-keys: check-${{ hashFiles('rust-toolchain.toml') }}-
     - name: Date sources against the restored build
+      if: inputs.restore-build == 'true'
       shell: bash
       run: |
         built=$(cat target/source-commit 2>/dev/null) || exit 0

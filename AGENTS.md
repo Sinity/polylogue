@@ -177,9 +177,9 @@ that.
 
 **Verify scoped to the change.** Commit first, so a result belongs to a
 commit. Locally, run only the tests the change writes or changes: the
-development host's build queue is shared, while the hosted check runs
-the full Rust suite in four parallel shards. A pull request is
-verified by GitHub Actions, which runs the parts of `cargo xtask check` as
+development host's build queue is shared. In the hosted check one build
+supplies four parallel Rust shards and runs the checkout launcher test on
+the build runner. A pull request runs the parts of `cargo xtask check` as
 parallel jobs on the merge commit. The landing queue checks the full combined
 tree and can reuse successful Rust tests of the same tree and base from the
 pull request. A master push without a matching successful staged check runs
