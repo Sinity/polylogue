@@ -454,7 +454,7 @@ pub fn serve(
             None
         }
     };
-    steps.finish();
+    drop(steps);
     supervisor
         .run(runtime, server, web)
         .map_err(ServeFailure::Run)?;
