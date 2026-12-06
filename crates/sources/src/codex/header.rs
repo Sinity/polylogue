@@ -13,15 +13,21 @@ use std::io::BufRead;
 /// identity; file names and conversation text do not.
 pub fn rollout_id(mut reader: impl BufRead) -> std::io::Result<RecordedId> {
     let mut line = Vec::new();
+    let mut first = true;
     loop {
         line.clear();
         if reader.read_until(b'\n', &mut line)? == 0 {
             return Ok(RecordedId::Incomplete);
         }
-        if line.iter().all(u8::is_ascii_whitespace) {
+        let record = if std::mem::take(&mut first) {
+            crate::document::after_byte_order_mark(&line)
+        } else {
+            &line
+        };
+        if record.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let Ok(value) = serde_json::from_slice::<Json>(&line) else {
+        let Ok(value) = serde_json::from_slice::<Json>(record) else {
             return Ok(if line.ends_with(b"\n") {
                 RecordedId::Unrecognized
             } else {
