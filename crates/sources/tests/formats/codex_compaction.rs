@@ -142,11 +142,16 @@ fn compaction_keeps_parent_history_and_branch_point() {
     assert_eq!(authored[0]["session"], format!("codex:{SID}"));
     assert_eq!(authored[0]["id"], "codex:child-message");
     let links = parsed["output"]["links"].as_array().unwrap();
-    assert_eq!(links.len(), 1);
-    assert_eq!(links[0]["kind"], "fork");
-    assert_eq!(links[0]["parent"], "codex:parent-session");
-    assert_eq!(links[0]["child"], format!("codex:{SID}"));
-    assert_eq!(links[0]["branch_point"], "codex:parent-message");
+    let [header, located] = links.as_slice() else {
+        panic!("expected the header and compaction observations: {links:?}");
+    };
+    for link in [header, located] {
+        assert_eq!(link["kind"], "fork");
+        assert_eq!(link["parent"], "codex:parent-session");
+        assert_eq!(link["child"], format!("codex:{SID}"));
+    }
+    assert!(header["branch_point"].is_null());
+    assert_eq!(located["branch_point"], "codex:parent-message");
 }
 
 #[test]
