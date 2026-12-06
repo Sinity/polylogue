@@ -2178,7 +2178,7 @@ impl IndexWriterThread {
                                 chain: *chain,
                                 source_commit: &source_commit,
                                 inputs: archive,
-                                replacement: false,
+                                mode: rows::AppendMode::Step,
                                 changes,
                             },
                             touched,

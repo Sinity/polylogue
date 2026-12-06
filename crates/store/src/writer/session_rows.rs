@@ -434,9 +434,9 @@ impl<'c> CompositionWork<'_, 'c> {
             .map(|event| (event, WithContentPlace::default()))
             .collect();
         let mut link_work = links;
-        for ((_, message), place) in messages {
+        for ((_, message), change) in messages {
             let work = message_ids.entry(self.ids.message(&message)?).or_default();
-            if let Some(place) = place {
+            if let Some(place) = change.place {
                 work.record(place);
             }
         }

@@ -16,12 +16,12 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct ChangedNames {
     /// Sessions whose parses changed, as stated.
     pub sessions: BTreeSet<String>,
-    /// Sessions to compose whole: a parse of theirs was replaced, or which
-    /// session a copy's name names may have changed.
+    /// Sessions to compose whole because the replacement did not compare
+    /// its events, or because a copy's name may now name another session.
     pub whole: BTreeSet<String>,
     /// Messages by (stated session, stated message ID), with a stored piece
     /// to visit in content order when the change wrote one.
-    pub messages: BTreeMap<(String, String), Option<(i64, i64)>>,
+    pub messages: BTreeMap<(String, String), ChangedMessage>,
     /// Events, as (stated session, stated event ID).
     pub events: BTreeSet<(Option<String>, String)>,
     /// Link statements, as stated.
@@ -44,6 +44,12 @@ pub(crate) struct ChangedNames {
     pub planning: Planning,
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct ChangedMessage {
+    pub place: Option<(i64, i64)>,
+    pub previous: Option<([u8; 32], crate::content::ContentRange)>,
+}
+
 impl ChangedNames {
     fn wrote_message(
         &mut self,
@@ -51,7 +57,7 @@ impl ChangedNames {
         id: String,
         content: crate::content::ContentRange,
     ) {
-        let place = self.messages.entry((session, id)).or_default();
+        let place = &mut self.messages.entry((session, id)).or_default().place;
         let written = (content.group, content.start);
         *place = Some(place.map_or(written, |before| before.min(written)));
     }
@@ -80,6 +86,7 @@ impl Planning {
         chain: &Chain<'_>,
         batch: &Batch,
         step: &ParsePart,
+        replaced: Option<&BTreeMap<(String, String), ChangedMessage>>,
     ) -> Result<Option<std::sync::Arc<super::PartPlan>>> {
         let names = super::plan::PartNames::of(step);
         let written_to = (chain.input, chain.chain);
@@ -89,7 +96,8 @@ impl Planning {
             Some(_) if crate::fault::check("write.unplanned", chain.input).is_err() => None,
             Some(recent) => match &step.planned {
                 Some(plan)
-                    if plan.route == batch.input.route
+                    if replaced.is_none()
+                        && plan.route == batch.input.route
                         && plan.chain.is_none_or(|planned| planned == chain.chain)
                         && recent.current(plan, &names, &self.tx, written_to) =>
                 {
@@ -103,6 +111,7 @@ impl Planning {
                         &batch.input,
                         Some(chain.chain),
                         step,
+                        replaced,
                     )?;
                     if made.is_some() {
                         super::record::plan(false);
@@ -138,6 +147,7 @@ pub(crate) struct Chain<'a> {
     /// input's set of parsed chains, which a plan of any of its parts
     /// read, changes.
     pub chains_change: bool,
+    pub comparing_replacement: bool,
 }
 
 /// The coordinates of a link as its chain states them: its natural key.
@@ -232,18 +242,48 @@ pub(crate) fn delete(
         "SELECT session_id FROM session_parse WHERE input_pk=?1 AND chain=?2
          UNION SELECT session_id FROM message_parse WHERE input_pk=?1 AND chain=?2",
     )? {
-        touched.whole.insert(session);
+        if compare_events
+            && !tx.exists(
+                "SELECT EXISTS(SELECT 1 FROM session_alias WHERE alias=?1 AND session_id<>?1)
+                 OR EXISTS(SELECT 1 FROM session_alias WHERE session_id=?1 AND alias<>?1)",
+                [&session],
+            )?
+        {
+            // Old and new records give the affected IDs. A copy whose
+            // name changed still needs the whole session below.
+            touched.planning.tx.sessions.insert(session.clone());
+            touched.sessions.insert(session);
+        } else {
+            touched.whole.insert(session);
+        }
     }
     for alias in strings("SELECT alias FROM session_alias WHERE input_pk=?1 AND chain=?2")? {
         touch_copy(tx, &alias, touched)?;
     }
     for row in tx
         .prepare_cached(
-            "SELECT session_id,message_id FROM message_parse WHERE input_pk=?1 AND chain=?2",
+            "SELECT session_id,message_id,hash,content_group,content_start,content_length
+             FROM message_parse WHERE input_pk=?1 AND chain=?2",
         )?
-        .query_map(key, |row| <(String, String)>::try_from(row))?
+        .query_map(key, |row| {
+            let key = (row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+            let previous = if compare_events {
+                Some((
+                    row.get(2)?,
+                    crate::content::ContentRange {
+                        group: row.get(3)?,
+                        start: row.get(4)?,
+                        length: row.get(5)?,
+                    },
+                ))
+            } else {
+                None
+            };
+            Ok((key, previous))
+        })?
     {
-        touched.messages.entry(row?).or_default();
+        let (key, previous) = row?;
+        touched.messages.entry(key).or_default().previous = previous;
     }
     if !compare_events {
         for row in tx
@@ -523,7 +563,10 @@ pub(crate) fn write(
     touched: &mut ChangedNames,
 ) -> Result<()> {
     let key = params![chain.input_pk, chain.chain];
-    let plan = touched.planning.plan_for(tx, chain, batch, step)?;
+    let replaced = chain.comparing_replacement.then_some(&touched.messages);
+    let plan = touched
+        .planning
+        .plan_for(tx, chain, batch, step, replaced)?;
     let mut groups = crate::content::StoredGroupRows::new(&step.prepared.content);
     if let Some(plan) = &plan {
         groups.use_repacked(&plan.repacked);

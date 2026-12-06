@@ -15,12 +15,13 @@
 //! already) is composed by [`super::session_rows`] from every parse present.
 
 use super::identity::{Identities, message_session};
+use super::parses::ChangedMessage;
 use super::session_rows::{self, BlockFacts, CallFacts, ResultOutcome, text_words};
 use crate::Result;
 use polylogue_model::{Block, FinishState, Timestamp};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 /// The index a plan was read from: its instance, and its commit number
@@ -265,7 +266,7 @@ pub(in crate::writer) fn plan_batch(
         let read = PlanRead::of(&tx)?;
         for part in &mut batch.parse {
             if part.planned.is_none() {
-                part.planned = plan(&tx, &read, &batch.input, chain, part)?.map(Arc::new);
+                part.planned = plan(&tx, &read, &batch.input, chain, part, None)?.map(Arc::new);
             }
         }
         Ok(())
@@ -285,6 +286,7 @@ pub(in crate::writer) fn plan(
     input: &super::InputKey,
     chain: Option<i64>,
     part: &super::ParsePart,
+    replaced: Option<&BTreeMap<(String, String), ChangedMessage>>,
 ) -> Result<Option<PartPlan>> {
     if !part.prepared.released || (part.output.messages.is_empty() && part.output.events.is_empty())
     {
@@ -303,43 +305,92 @@ pub(in crate::writer) fn plan(
         fresh_events: Vec::new(),
         followed: HashMap::new(),
     };
+    if let Some(replaced) = replaced {
+        let mut reader = crate::content::Reader::with_group_cache();
+        for (index, row) in part.output.messages.iter().enumerate() {
+            let key = (row.message.session.to_string(), row.message.id.to_string());
+            let prior = replaced.get(&key).and_then(|change| change.previous);
+            if let Some(prior) = prior
+                && let Some(content) = matching_content(conn, &mut reader, part, index, [prior])?
+            {
+                plan.shared_content.insert(index, content);
+            }
+        }
+    }
     if composed_alone(conn, input, chain, part, &mut plan)? {
         let mut plain = PlainSessions {
             identities: Identities::new(conn),
             known: HashMap::new(),
         };
         fresh_messages(conn, input, part, &mut plan, &mut plain)?;
-        let mut omitted: HashMap<usize, Vec<std::ops::Range<u64>>> = HashMap::new();
-        for &index in plan.shared_content.keys() {
-            let source = part.prepared.messages[index].content;
-            omitted
-                .entry(source.group)
-                .or_default()
-                .push(source.start..source.start + source.length);
+        if replaced.is_none() {
+            fresh_events(conn, part, &mut plan, &mut plain)?;
         }
-        for (group, ranges) in omitted {
-            let kept_message = part
-                .prepared
-                .messages
-                .iter()
-                .enumerate()
-                .any(|(index, value)| {
-                    value.content.group == group && !plan.shared_content.contains_key(&index)
-                });
-            let kept_event = part
-                .prepared
-                .events
-                .iter()
-                .any(|event| event.content.group == group);
-            if kept_message || kept_event {
-                let repacked =
-                    crate::content::RepackedGroup::new(part.prepared.content.get(group)?, ranges)?;
-                plan.repacked.insert(group, repacked);
-            }
-        }
-        fresh_events(conn, part, &mut plan, &mut plain)?;
     }
+    repack_shared_content(part, &mut plan)?;
     Ok(Some(plan))
+}
+
+fn repack_shared_content(part: &super::ParsePart, plan: &mut PartPlan) -> Result<()> {
+    if plan.shared_content.is_empty() {
+        return Ok(());
+    }
+    let mut kept: HashSet<usize> = part
+        .prepared
+        .events
+        .iter()
+        .map(|event| event.content.group)
+        .collect();
+    let mut omitted: HashMap<usize, Vec<std::ops::Range<u64>>> = HashMap::new();
+    for (index, value) in part.prepared.messages.iter().enumerate() {
+        let piece = value.content;
+        if plan.shared_content.contains_key(&index) {
+            omitted
+                .entry(piece.group)
+                .or_default()
+                .push(piece.start..piece.start + piece.length);
+        } else {
+            kept.insert(piece.group);
+        }
+    }
+    for (group, ranges) in omitted {
+        if kept.contains(&group) {
+            let repacked =
+                crate::content::RepackedGroup::new(part.prepared.content.get(group)?, ranges)?;
+            plan.repacked.insert(group, repacked);
+        }
+    }
+    Ok(())
+}
+
+fn matching_content(
+    conn: &Connection,
+    reader: &mut crate::content::Reader,
+    part: &super::ParsePart,
+    index: usize,
+    candidates: impl IntoIterator<Item = ([u8; 32], crate::content::ContentRange)>,
+) -> Result<Option<crate::content::ContentRange>> {
+    let incoming = &part.prepared.messages[index];
+    if !incoming.has_all_blocks() || part.output.stored_fields.contains_key(&index) {
+        return Ok(None);
+    }
+    let mut packed = None;
+    for (hash, content) in candidates {
+        if hash != incoming.hash
+            || u64::try_from(content.length).ok() != Some(incoming.content.length)
+        {
+            continue;
+        }
+        if packed.is_none() {
+            packed = Some(part.prepared.content.read(incoming.content)?);
+        }
+        // Version equality alone does not establish packed-byte equality.
+        // Some packs contain source-local references.
+        if reader.bytes(conn, content)? == packed.as_deref().expect("decoded incoming value") {
+            return Ok(Some(content));
+        }
+    }
+    Ok(None)
 }
 
 /// Keys listed per statement: a statement's list is one JSON parameter.
@@ -595,28 +646,17 @@ fn fresh_messages(
     let mut content_reader = crate::content::Reader::default();
     for (index, row) in part.output.messages.iter().enumerate() {
         let id = &ids[index];
-        if let Some(candidates) = claims.get(id) {
-            let incoming = &part.prepared.messages[index];
-            if incoming.has_all_blocks() && !part.output.stored_fields.contains_key(&index) {
-                let mut packed: Option<Vec<u8>> = None;
-                for &(hash, content) in candidates {
-                    if hash != incoming.hash
-                        || u64::try_from(content.length).ok() != Some(incoming.content.length)
-                    {
-                        continue;
-                    }
-                    if packed.is_none() {
-                        packed = Some(part.prepared.content.read(incoming.content)?);
-                    }
-                    let bytes = packed.as_deref().expect("decoded incoming value");
-                    // Version equality alone does not establish packed-byte
-                    // equality. Some packs contain source-local references.
-                    if content_reader.bytes(conn, content)? == bytes {
-                        plan.shared_content.insert(index, content);
-                        break;
-                    }
-                }
-            }
+        if !plan.shared_content.contains_key(&index)
+            && let Some(candidates) = claims.get(id)
+            && let Some(content) = matching_content(
+                conn,
+                &mut content_reader,
+                part,
+                index,
+                candidates.iter().copied(),
+            )?
+        {
+            plan.shared_content.insert(index, content);
         }
         if times[id.as_str()] > 1 || taken.contains(id) {
             continue;

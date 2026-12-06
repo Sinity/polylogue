@@ -356,7 +356,13 @@ impl ChainAppends {
         }
         self.remember(w, step)?;
         attachments::normalize_known(step, &self.known)?;
-        let replacement = self.first && step.delivery.is_none();
+        let mode = if step.delivery.is_some() {
+            rows::AppendMode::Step
+        } else if self.first {
+            rows::AppendMode::ReplacementStart
+        } else {
+            rows::AppendMode::ReplacementPart
+        };
         self.first = false;
         let source_commit = crate::source::parse_commit(
             w.inputs,
@@ -372,7 +378,7 @@ impl ChainAppends {
                 chain: self.chain,
                 source_commit: &source_commit,
                 inputs: w.inputs,
-                replacement,
+                mode,
                 changes: w.changes,
             },
             touched,

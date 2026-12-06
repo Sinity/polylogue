@@ -199,3 +199,63 @@ fn identical_complete_observations_share_content_without_sharing_source_coordina
         serde_json::json!({"observations":2,"places":2,"storage_values":1})
     );
 }
+
+#[test]
+fn replacing_a_parse_preserves_equal_values_and_updates_their_source_positions() {
+    let w = test_archive();
+    let same = structured_message(false);
+    let initial = batch(
+        "source",
+        Route::Live,
+        0,
+        vec![row(1, same.clone())],
+        &["hash-order"],
+    );
+    let stored = w.store_reading(initial, Some(&SOURCE_RECORD)).unwrap();
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let location = || {
+        pool.reader()
+            .unwrap()
+            .query(
+                "SELECT source_start,content_group,content_start,content_length
+                 FROM message_parse WHERE message_id='claude-code:hash-order'",
+                &[],
+            )
+            .unwrap()
+            .remove(0)
+    };
+    let before = location();
+    let added = text_message(
+        "earlier",
+        "hash-order",
+        Role::User,
+        "A new record in the same prepared group",
+        None,
+    );
+    let mut after = batch(
+        "source",
+        Route::Live,
+        0,
+        vec![row(1, added.clone()), row(2, same.clone())],
+        &["hash-order"],
+    );
+    let mut replacement = Replacement::new().unwrap();
+    replacement.push(&mut after.parse[0]).unwrap();
+    w.writer
+        .replace_chain(after.input, stored.chain, after.length, replacement)
+        .unwrap();
+    w.writer.flush().unwrap();
+
+    let after = location();
+    assert_ne!(before["source_start"], after["source_start"]);
+    for column in ["content_group", "content_start", "content_length"] {
+        assert_eq!(before[column], after[column], "{column}");
+    }
+    assert_eq!(
+        pool.reader()
+            .unwrap()
+            .messages(&sid("hash-order"), false)
+            .unwrap(),
+        [added, same],
+    );
+}
