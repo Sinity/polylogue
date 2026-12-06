@@ -62,7 +62,7 @@ impl Engine {
         self.stored_import_plan(
             path,
             origin,
-            super::ParserKind::of(origin, path),
+            (origin.open)(path).as_ref(),
             input,
             &stored,
             facts,
@@ -159,6 +159,7 @@ fn commit_import_prefix(
         .import_plan(path, origin, captured, None, &mut ImportReport::default())
         .unwrap()
         .unwrap();
+    engine.load_stored(&mut plan).unwrap();
     let job = plan.next_job();
     assert_eq!((job.start, job.end), (0, cursor));
     let (batch, done) = pool::run(job, &engine.archive, &engine.blobs, true, None);
