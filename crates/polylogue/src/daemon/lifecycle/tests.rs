@@ -298,6 +298,12 @@ fn the_service_manager_sees_each_phase_and_its_steps() {
     let status =
         serde_json::from_value::<crate::protocol::status::Answer>(status.value().unwrap().clone())
             .unwrap();
+    let opening_stage = status
+        .work
+        .iter()
+        .rfind(|stage| stage.name == polylogue_store::activity::names::OPENING)
+        .expect("status reports the completed opening stage");
+    assert!(opening_stage.ended.is_some());
     let opening = status
         .recent_log
         .iter()
