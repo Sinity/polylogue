@@ -347,27 +347,6 @@ fn stored_texts(conn: &Connection, part: &super::ParsePart) -> Result<HashMap<[u
     crate::row_keys::find_merged(conn, crate::row_keys::Keyed::Text, &hashes)
 }
 
-/// The part's own parse of message `index` as the writer would read it
-/// back: its prepared content decoded, with its texts.
-fn own_value(
-    part: &super::ParsePart,
-    index: usize,
-) -> Result<(polylogue_model::Message, Vec<crate::encoding::BlockPiece>)> {
-    let prepared = &part.prepared.messages[index];
-    let bytes = part.prepared.content.read(prepared.content)?;
-    let (mut message, pieces) = crate::encoding::read_message_content(&bytes, true)?;
-    for (block, stated) in message
-        .blocks
-        .iter_mut()
-        .zip(&part.output.messages[index].message.blocks)
-    {
-        if let Some(text) = crate::encoding::block_text(stated) {
-            crate::encoding::restore_text(block, text.to_owned());
-        }
-    }
-    Ok((message, pieces))
-}
-
 /// Which sessions are shown under their own ID and show no copy, as one
 /// read found them.
 struct PlainSessions<'c> {
@@ -609,22 +588,52 @@ fn fresh_messages(
             continue;
         }
         let prepared = &part.prepared.messages[index];
-        let (message, pieces) = own_value(part, index)?;
         let selection = &prepared.block_selection;
         // A parse holding some of its version's blocks shows the blocks
         // other parses of the version hold.
-        if selection.block_count != message.blocks.len() as u64
-            || pieces.len() != message.blocks.len()
+        if selection.block_count != row.message.blocks.len() as u64 {
+            continue;
+        }
+        let decoded;
+        let decoded_texts;
+        let (message, pieces, texts) = if part
+            .output
+            .stored_fields
+            .get(&index)
+            .is_some_and(|fields| !fields.is_empty())
         {
+            // Values left in source bytes are encoded as references. Use
+            // those stored values when they supply fields for shown rows.
+            let (mut value, pieces) = part
+                .prepared
+                .content
+                .with_piece(prepared.content, |bytes| {
+                    crate::encoding::read_message_content(bytes, true)
+                })?;
+            for (block, stated) in value.blocks.iter_mut().zip(&row.message.blocks) {
+                if let Some(text) = crate::encoding::block_text(stated) {
+                    crate::encoding::restore_text(block, text.to_owned());
+                }
+            }
+            decoded = value;
+            decoded_texts = crate::encoding::text_hashes(&decoded.blocks);
+            (&decoded, pieces, &decoded_texts)
+        } else {
+            let pieces = part
+                .prepared
+                .content
+                .with_piece(prepared.content, crate::encoding::message_block_pieces)?;
+            (&row.message, pieces, &prepared.texts)
+        };
+        if pieces.len() != message.blocks.len() {
             continue;
         }
         selection.validate(message.blocks.len())?;
         let route = row.route(input.route);
         let start = to_i64(row.offset)?;
         let layout = session_rows::layout_column(selection)?;
-        let texts = crate::encoding::text_hashes(&message.blocks);
         let columns = session_rows::message_columns(
-            &message,
+            message,
             session_rows::MainRouteParse {
                 session_pk: 0,
                 order: &[],
@@ -633,10 +642,10 @@ fn fresh_messages(
                 start,
                 end: to_i64(row.end.max(row.offset))?,
                 in_progress: FinishState::of(&row.message, route) == FinishState::InProgress,
-                time: crate::encoding::time_bytes(message.at, message.time_accuracy())?,
+                time: prepared.time.clone(),
                 version: &prepared.hash,
                 layout: layout.as_deref(),
-                words: text_words(&message),
+                words: text_words(message),
             },
         )?;
         let at = message.at.map(Timestamp::unix_ms);
@@ -644,7 +653,7 @@ fn fresh_messages(
             .blocks
             .iter()
             .zip(pieces)
-            .zip(texts)
+            .zip(texts.iter().copied())
             .enumerate()
             .map(|(n, ((block, piece), text))| FreshBlock {
                 facts: session_rows::block_facts(block),

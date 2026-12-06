@@ -282,6 +282,24 @@ pub(crate) struct BlockPiece {
     pub(crate) data_length: Option<usize>,
 }
 
+impl BlockPiece {
+    fn of(body: &std::ops::Range<usize>, value: &std::ops::Range<usize>) -> Self {
+        Self {
+            start: body.start,
+            length: body.len(),
+            data_length: (!value.is_empty()).then_some(value.len()),
+        }
+    }
+}
+
+/// Locate blocks in a message whose parsed values the caller already has.
+pub(crate) fn message_block_pieces(content: &[u8]) -> Result<Vec<BlockPiece>> {
+    Ok(message_parts(content)?[1..]
+        .chunks_exact(2)
+        .map(|pair| BlockPiece::of(&pair[0], &pair[1]))
+        .collect())
+}
+
 /// A message's content read back ([`message_content`]): the message with its
 /// texts still moved out, its blocks' structured values restored when `data`,
 /// and where each block's piece lies in the content.
@@ -293,18 +311,14 @@ pub(crate) fn read_message_content(
     let mut message: Message = read_json(&content[parts[0].clone()])?;
     let mut pieces = Vec::with_capacity(parts.len() / 2);
     message.blocks = Vec::with_capacity(parts.len() / 2);
-    for pair in parts[1..].chunks(2) {
+    for pair in parts[1..].chunks_exact(2) {
         let (body, value) = (pair[0].clone(), pair[1].clone());
         let mut block: Block = read_json(&content[body.clone()])?;
         if data && !value.is_empty() {
             set_data(&mut block, read_json(&content[value.clone()])?);
         }
         message.blocks.push(block);
-        pieces.push(BlockPiece {
-            start: body.start,
-            length: body.len(),
-            data_length: (!value.is_empty()).then_some(value.len()),
-        });
+        pieces.push(BlockPiece::of(&body, &value));
     }
     Ok((message, pieces))
 }

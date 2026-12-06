@@ -91,8 +91,23 @@ impl Groups {
 
     /// The bytes of a prepared piece.
     pub(crate) fn read(&self, placed: PieceLocation) -> Result<Vec<u8>> {
+        self.with_piece(placed, |piece| Ok(piece.to_vec()))
+    }
+
+    /// Inspect a prepared piece while its group is decoded. The callback
+    /// must use the given bytes without reading another content group.
+    pub(crate) fn with_piece<T>(
+        &self,
+        placed: PieceLocation,
+        read: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
         let group = self.get(placed.group)?;
-        slice(&group.body, to_i64(placed.start)?, to_i64(placed.length)?)
+        with_slice(
+            &group.body,
+            to_i64(placed.start)?,
+            to_i64(placed.length)?,
+            read,
+        )
     }
 }
 
@@ -647,17 +662,26 @@ thread_local! {
 /// The bytes at `start..start + length` of the group `body`. Consecutive
 /// reads from one group decode it once.
 pub(crate) fn slice(body: &[u8], start: i64, length: i64) -> Result<Vec<u8>> {
+    with_slice(body, start, length, |piece| Ok(piece.to_vec()))
+}
+
+fn with_slice<T>(
+    body: &[u8],
+    start: i64,
+    length: i64,
+    read: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<T> {
     let range = range(start, length)?;
     LAST_GROUP.with(|last| {
         let mut last = last.borrow_mut();
         if last.0 != body {
             let decoded = decode(body)?;
             if decoded.len() > KEPT_GROUP_BYTES {
-                return within(&decoded, range).map(<[u8]>::to_vec);
+                return read(within(&decoded, range)?);
             }
             *last = (body.to_vec(), decoded);
         }
-        within(&last.1, range).map(<[u8]>::to_vec)
+        read(within(&last.1, range)?)
     })
 }
 
