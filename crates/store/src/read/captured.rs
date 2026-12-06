@@ -89,9 +89,11 @@ impl Reader<'_> {
     pub fn stored_files(&self, session: &polylogue_model::SessionId) -> Result<Vec<StoredFile>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare_cached(
-            "SELECT b.content_group,b.content_start,b.content_length,b.data_length FROM block b
-             JOIN session s ON s.pk = b.session_pk
-             WHERE s.id = ?1 AND b.kind IN ('image', 'file', 'tool_result')",
+            "SELECT b.content_group,b.content_start,b.content_length,b.data_length
+             FROM session s CROSS JOIN message m ON m.session_pk = s.pk
+             CROSS JOIN block b ON b.message_pk = m.pk AND b.session_pk = s.pk
+             WHERE s.id = ?1 AND b.kind IN ('image', 'file', 'tool_result')
+             ORDER BY b.pk",
         )?;
         let mut rows = stmt.query([session.to_string()])?;
         let mut found: BTreeMap<String, StoredFile> = BTreeMap::new();
