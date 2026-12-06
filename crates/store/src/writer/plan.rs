@@ -586,10 +586,9 @@ fn fresh_messages(
             continue;
         }
         let prepared = &part.prepared.messages[index];
-        let selection = &prepared.block_selection;
         // A parse holding some of its version's blocks shows the blocks
         // other parses of the version hold.
-        if selection.block_count != row.message.blocks.len() as u64 {
+        if !prepared.has_all_blocks() {
             continue;
         }
         let decoded;
@@ -622,10 +621,8 @@ fn fresh_messages(
         if prepared.pieces.len() != message.blocks.len() {
             continue;
         }
-        selection.validate(message.blocks.len())?;
         let route = row.route(input.route);
         let start = to_i64(row.offset)?;
-        let layout = session_rows::layout_column(selection)?;
         let columns = session_rows::message_columns(
             message,
             session_rows::MainRouteParse {
@@ -638,7 +635,7 @@ fn fresh_messages(
                 in_progress: FinishState::of(&row.message, route) == FinishState::InProgress,
                 time: prepared.time.clone(),
                 version: &prepared.hash,
-                layout: layout.as_deref(),
+                layout: None,
                 words: text_words(message),
             },
         )?;
@@ -651,7 +648,7 @@ fn fresh_messages(
             .map(|(n, (block, text))| FreshBlock {
                 facts: session_rows::block_facts(block),
                 text,
-                source_position: selection.block_ordinals[n].to_string(),
+                source_position: n.to_string(),
                 call: session_rows::call_facts(block),
                 result: matches!(block, Block::ToolResult { .. }).then(|| ResultOutcome::of(block)),
             })

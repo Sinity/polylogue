@@ -121,22 +121,14 @@ impl PreparedRows {
             ));
         }
         for (index, prepared) in self.messages.iter().enumerate() {
-            prepared.block_selection.validate(prepared.texts.len())?;
-            if prepared.block_selection.source_version.0 != prepared.hash {
-                return Err(polylogue_model::bundle::BundleError::SourceVersionMismatch.into());
-            }
             match output.block_selections.get(&index) {
-                Some(block_selection) if block_selection != &prepared.block_selection => {
+                Some(block_selection) if block_selection.source_version.0 != prepared.hash => {
+                    return Err(polylogue_model::bundle::BundleError::SourceVersionMismatch.into());
+                }
+                Some(block_selection) if block_selection != &prepared.selection() => {
                     return Err(polylogue_model::bundle::BundleError::BlockSelectionConflict.into());
                 }
-                None if prepared.block_selection.block_count != prepared.texts.len() as u64
-                    || prepared
-                        .block_selection
-                        .block_ordinals
-                        .iter()
-                        .copied()
-                        .ne(0..prepared.texts.len() as u64) =>
-                {
+                None if !prepared.has_all_blocks() => {
                     return Err(polylogue_model::bundle::BundleError::InvalidBlockSelection.into());
                 }
                 _ => {}

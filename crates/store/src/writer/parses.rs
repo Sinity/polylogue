@@ -848,7 +848,7 @@ fn new_messages(
         let chosen = &step.prepared.messages[winner];
         for &other in statements {
             let other = &step.prepared.messages[other];
-            if other.hash == chosen.hash && other.block_selection != chosen.block_selection {
+            if other.hash == chosen.hash && !other.same_layout(chosen) {
                 return Ok(None);
             }
         }
@@ -1023,7 +1023,7 @@ fn write_new_messages(
                 .to_owned(),
             ),
             Value::Blob(prepared.hash.to_vec()),
-            Value::Blob(crate::encoding::message_layout(&prepared.block_selection)?),
+            Value::Blob(prepared.layout()?),
             row.response.clone().map_or(Value::Null, Value::Text),
             crate::chain_names::unnumbered_message_id(row)
                 .map_or(Value::Null, |name| Value::Text(name.to_owned())),
@@ -1226,9 +1226,7 @@ fn write_messages(
         let merged = match &stored {
             Some(stored)
                 if stored.hash == prepared.hash
-                    && (prepared.block_selection.block_count != prepared.texts.len() as u64
-                        || stored.layout
-                            != crate::encoding::message_layout(&prepared.block_selection)?) =>
+                    && (!prepared.has_all_blocks() || stored.layout != prepared.layout()?) =>
             {
                 let previous = read_message(tx, chain.input_pk, chain.chain, &id)?
                     .ok_or_else(|| StoreError::Invalid("a stored parse has no body".into()))?;
@@ -1240,7 +1238,7 @@ fn write_messages(
                 )?;
                 let (message, selection) = previous
                     .1
-                    .merge(&previous.0, &prepared.block_selection, &incoming)?
+                    .merge(&previous.0, &prepared.selection(), &incoming)?
                     .ok_or(polylogue_model::bundle::BundleError::SourceVersionMismatch)?;
                 Some((message, selection))
             }
@@ -1281,7 +1279,7 @@ fn write_messages(
             ),
         };
         let text_keys = resolve_text_keys(tx, &prepared.texts, packed, None)?;
-        let layout = crate::encoding::message_layout(&prepared.block_selection)?;
+        let layout = prepared.layout()?;
         if let Some(stored) = &stored {
             if stored.group != content.group {
                 touched.released_groups.insert(stored.group);

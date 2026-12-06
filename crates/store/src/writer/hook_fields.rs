@@ -1,6 +1,6 @@
 //! Stated hook fields are checked independently of message content.
 use crate::encoding::PreparedMessage;
-use crate::{OptionExt as _, Result, ResultExt as _, StoreError};
+use crate::{OptionExt as _, Result, StoreError};
 use polylogue_model::{Block, Output, ParsedHookField};
 use std::collections::BTreeMap;
 
@@ -17,9 +17,7 @@ pub(super) fn validate(output: &Output, messages: &[PreparedMessage]) -> Result<
         let mut by_pointer = BTreeMap::new();
         for field in stated {
             let selected = prepared
-                .block_selection
-                .block_ordinals
-                .binary_search(&field.block)
+                .block_index(field.block)
                 .or_invalid("stated hook field names a block its message did not select")?;
             if !matches!(row.message.blocks.get(selected), Some(Block::Text { .. })) {
                 return Err(StoreError::invalid(
@@ -63,8 +61,9 @@ pub(super) fn validate(output: &Output, messages: &[PreparedMessage]) -> Result<
         let prepared = messages
             .get(index)
             .or_invalid("declared injection names a message the step did not prepare")?;
+        let selection = prepared.selection();
         for injection in injections {
-            injection.validate_for(&row.message.id, &prepared.block_selection)?;
+            injection.validate_for(&row.message.id, &selection)?;
         }
     }
     Ok(())

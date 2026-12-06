@@ -90,6 +90,31 @@ fn text_bodies_read_any_compression_level() {
 }
 
 #[test]
+fn prepared_full_and_sparse_messages_write_the_existing_layout() {
+    let mut message: Message = serde_json::from_value(json!({
+        "id":"claude-code:message", "session":"claude-code:session", "role":"assistant",
+        "blocks":[{"type":"text","text":"one"},{"type":"text","text":"two"},{"type":"text","text":"three"}]
+    })).unwrap();
+    let mut packer = crate::content::Packer::default();
+    let whole = PreparedMessage::new(&mut message, &[], &mut packer).unwrap();
+    assert_eq!(whole.layout().unwrap(), b"[3,[0,1,2]]");
+    assert_eq!(whole.block_index(2), Some(2));
+    assert_eq!(whole.block_index(3), None);
+
+    let selection = ShownBlocks {
+        source_version: message.content_hash().unwrap(),
+        block_count: 3,
+        block_ordinals: vec![1, 2],
+    };
+    message.blocks.remove(0);
+    let sparse = PreparedMessage::projected(&mut message, &selection, &[], &mut packer).unwrap();
+    assert_eq!(sparse.layout().unwrap(), b"[3,[1,2]]");
+    assert_eq!(sparse.selection(), selection);
+    assert_eq!(sparse.block_index(2), Some(1));
+    assert_eq!(sparse.block_index(0), None);
+}
+
+#[test]
 fn row_frames_and_message_content_read_back_across_sizes() {
     let mut packer = RowPacker::new().unwrap();
     for size in [0, 64 * 1024, 3, 1024 * 1024, 1] {
