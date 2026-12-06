@@ -180,7 +180,6 @@ fn write(w: &TestArchive, batches: impl IntoIterator<Item = Batch>) {
 
 #[test]
 fn chain_selection_keeps_changed_readings_and_incomplete_stored_bytes() {
-    use polylogue_model::chain::ParseNeed;
     let w = test_archive();
     write(
         &w,

@@ -1553,7 +1553,6 @@ impl Engine {
             input_finished: false,
             source: pool::Bytes::File,
             frozen_file,
-            read_to: 0,
             source_read: None,
         }))
     }
@@ -1816,7 +1815,6 @@ impl Engine {
                 && let Some(resume) = state.resume()
             {
                 plan.parser_state = Some(resume.0.clone().unwrap_or(polylogue_model::Json::Null));
-                plan.read_to = plan.parse_pos;
                 decoded = false;
             } else {
                 plan.parse_pos = 0;

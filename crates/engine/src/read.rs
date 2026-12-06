@@ -367,7 +367,8 @@ impl ImportedBlobReader {
         }
     }
 
-    pub fn read_range(&mut self, start: u64, end: u64) -> io::Result<Vec<u8>> {
+    /// The next parser range, borrowed until the caller consumes its prefix.
+    pub fn read_range(&mut self, start: u64, end: u64) -> io::Result<&[u8]> {
         if start != self.start || end < start {
             return Err(io::Error::other(polylogue_store::StoreError::internal(
                 "import ranges must advance in parser order",
@@ -375,7 +376,7 @@ impl ImportedBlobReader {
         }
         let length = (end - start) as usize;
         if length <= self.pending.len() {
-            return Ok(self.pending[..length].to_vec());
+            return Ok(&self.pending[..length]);
         }
         let previous = self.pending.len();
         self.pending.resize(length, 0);
@@ -386,7 +387,7 @@ impl ImportedBlobReader {
             chain.release();
         }
         read?;
-        Ok(self.pending.clone())
+        Ok(&self.pending)
     }
 
     pub fn consume(&mut self, upto: u64) {
