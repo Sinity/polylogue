@@ -26,7 +26,7 @@ impl std::fmt::Debug for CarriedNames {
 /// `None` when the run starts past the first byte but the chain's committed
 /// reading does not stand there: it must be read from its start.
 pub(crate) fn open(
-    archive: &polylogue_store::Archive,
+    writer: &polylogue_store::WriterSender,
     input: &str,
     chain: Option<i64>,
     parse_version: &str,
@@ -38,10 +38,9 @@ pub(crate) fn open(
     let Some(chain) = chain else {
         return Ok(None);
     };
-    Ok(
-        ChainRows::open(archive, input, chain, parse_version, start)?
-            .map(|rows| ChainNames::new(CommittedChainRows(Some(rows)))),
-    )
+    Ok(writer
+        .chain_rows(input, chain, parse_version, start)?
+        .map(|rows| ChainNames::new(CommittedChainRows(Some(rows)))))
 }
 
 impl EarlierRows for CommittedChainRows {

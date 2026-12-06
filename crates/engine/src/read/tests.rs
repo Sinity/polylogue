@@ -607,7 +607,8 @@ fn new_empty_file_has_body_and_eof_without_progress() {
     );
     context.facts = Some(facts);
     job.source_read = Some(context);
-    let (prepared, done) = crate::pool::run(job, &engine.archive, &engine.blobs, true, None);
+    let (prepared, done) =
+        crate::pool::run(job, &engine.archive, &engine.blobs, &engine.writer(), true);
     assert!(done.outcome.is_ok(), "{:?}", done.outcome);
     let prepared = prepared.unwrap();
     assert!(prepared.batch.parse.is_empty());

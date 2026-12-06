@@ -113,7 +113,13 @@ fn missing_parser_state_reads_the_chain_again_from_its_start() {
         let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
         let first = job(&engine, &path, origin, prefix);
         input = first.input.id.clone();
-        let (batch, done) = crate::pool::run(first, &engine.archive, &engine.blobs, true, None);
+        let (batch, done) = crate::pool::run(
+            first,
+            &engine.archive,
+            &engine.blobs,
+            &engine.writer(),
+            true,
+        );
         assert!(done.outcome.is_ok());
         let mut batch = batch.unwrap();
         // A stored source parse whose parser control is unavailable.
@@ -176,8 +182,8 @@ fn one_call_multiple_capture_steps_only_checkpoints_its_final_cursor() {
         job(&engine, &path, origin, bytes.len() as u64),
         &engine.archive,
         &engine.blobs,
+        &engine.writer(),
         false,
-        None,
     );
     assert!(done.outcome.is_ok(), "{done:?}");
     let steps = batch.unwrap().batch.parse;
