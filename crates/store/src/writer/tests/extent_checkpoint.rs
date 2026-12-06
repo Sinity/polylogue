@@ -78,12 +78,11 @@ fn a_continued_read_keeps_the_earlier_cut() {
     );
     let census = reader.chain_census_at_position(&contracts).unwrap();
     assert_eq!(census.bytes.values().sum::<u64>(), 6);
-    let versions = [("claude-code".to_owned(), "synthetic=1".to_owned())];
-    for (at, length) in [(cut, 3), (through, 6)] {
-        let page = reader.pending_chains(&versions, None, at, 10).unwrap();
-        assert_eq!(page.chains.len(), 1);
-        assert_eq!(page.chains[0].stored, length);
-    }
+    let conn = reader.conn().unwrap();
+    let commit =
+        |length| crate::source::committed_through(conn, "input", first.chain, length).unwrap();
+    assert_eq!(commit(3), Some(cut));
+    assert_eq!(commit(6), Some(through));
 }
 
 /// The input's latest revision read back from its stored extents.

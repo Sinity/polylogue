@@ -188,18 +188,6 @@ fn parser<'a>(versions: &'a [(String, String)], origin: &str) -> Option<&'a str>
         .map(|(_, version)| version.as_str())
 }
 
-/// Each chain of the revisions `revisions` (a table or subquery) with its
-/// length: that of its latest revision among them, the rule of
-/// [`crate::source::chain_length`] over a set of revisions (a sweep's are
-/// bounded by its inputs commit). SQLite reads a bare column from the row
-/// that holds `max(number)`.
-fn latest_lengths(revisions: &str) -> String {
-    format!(
-        "SELECT input, chain, length FROM
-         (SELECT input, chain, length, max(number) FROM {revisions} GROUP BY input, chain)"
-    )
-}
-
 fn import_formats(observations: &str) -> String {
     use crate::source::{IMPORT_FORMAT, IMPORT_FORMAT_ORDER, STATES_IMPORT_FORMAT};
     format!(
@@ -262,10 +250,10 @@ impl Reader<'_> {
     /// The next `inputs` inputs in catch-up order after `after` (newest
     /// activity first, then input, both descending), with every chain of
     /// theirs that is pending under the parser `versions`: an input's
-    /// current chain first, then its older chains. Only archive rows
-    /// committed through inputs commit `through` count, so one sweep sees
-    /// one population. An input with nothing pending still moves the page
-    /// on (docs/architecture.md, catch-up).
+    /// current chain first, then its older chains. `through` admits chains
+    /// in existence at that inputs commit. The work for those chains uses
+    /// their latest facts and parse state in this read. An input with nothing
+    /// pending still moves the page on.
     pub fn pending_chains(
         &self,
         versions: &[(String, String)],
@@ -336,35 +324,6 @@ impl Reader<'_> {
             .and_then(|row| row.into_pending(versions)))
     }
 
-    /// Refresh the admitted chains of a catch-up page at this reader's position.
-    /// Keep the page's order and membership even when newer inputs or chains
-    /// have arrived. Chains that have since caught up drop out.
-    pub fn refresh_pending_chains(
-        &self,
-        admitted: &[PendingChain],
-        versions: &[(String, String)],
-    ) -> Result<Vec<PendingChain>> {
-        let mut selected = admitted
-            .iter()
-            .map(|chain| chain.input.as_str())
-            .collect::<Vec<_>>();
-        selected.sort_unstable();
-        selected.dedup();
-        let mut current = HashMap::<String, HashMap<i64, PendingChain>>::new();
-        for row in self.chain_rows(&selected, None)? {
-            if let Some(chain) = row.into_pending(versions) {
-                current
-                    .entry(chain.input.clone())
-                    .or_default()
-                    .insert(chain.chain, chain);
-            }
-        }
-        Ok(admitted
-            .iter()
-            .filter_map(|chain| current.get_mut(&chain.input)?.remove(&chain.chain))
-            .collect())
-    }
-
     /// Inputs whose revisions, extents or observations committed in `(after, through]`,
     /// ordered newest first by `catch_up_order`. Catch-up and the parsing census
     /// use this range to refresh only inputs whose stored facts changed.
@@ -394,8 +353,7 @@ impl Reader<'_> {
         Ok(inputs)
     }
 
-    /// Pending chains of `selected` inputs through `through`, under `versions`,
-    /// in catch-up order.
+    /// Like [`Self::pending_chains`] for a page of known inputs.
     pub fn pending_chains_for(
         &self,
         selected: &[&str],
@@ -417,58 +375,39 @@ impl Reader<'_> {
         Ok(chains)
     }
 
-    /// Every chain of `selected` with its parse state, in catch-up order;
-    /// with `through`, only archive rows committed through that inputs
-    /// commit.
+    /// Current facts and parse state of each admitted chain, in catch-up order.
     fn chain_rows(&self, selected: &[&str], through: Option<i64>) -> Result<Vec<ChainRow>> {
         if selected.is_empty() {
             return Ok(Vec::new());
         }
         let token = self.scope_token();
-        let bound = |column: &str| match through {
-            Some(_) => format!(" AND {column} <= ?2"),
-            None => String::new(),
+        let admitted = if through.is_some() {
+            "HAVING count(*) FILTER (WHERE commit_number <= ?2) > 0"
+        } else {
+            ""
         };
-        let (revisions, extents, observations) = (
-            bound("r.commit_number"),
-            bound("e.commit_number"),
-            bound("o.commit_number"),
-        );
         let formats = import_formats("observations");
-        let latest = latest_lengths("revisions");
         let state = crate::parse_state::PLANNED_COLUMNS;
         let sql = format!(
             "WITH chosen AS MATERIALIZED (SELECT value AS input FROM json_each(?1)),
              revisions AS MATERIALIZED (
-                 SELECT r.* FROM chosen CROSS JOIN inputs.revision r ON r.input = chosen.input
-                 WHERE 1{revisions}
+                 SELECT r.input, r.chain, r.number, r.length, r.kind, r.commit_number
+                 FROM chosen CROSS JOIN inputs.revision r ON r.input = chosen.input
              ),
              observations AS MATERIALIZED (
-                 SELECT o.* FROM chosen CROSS JOIN inputs.observation o ON o.input = chosen.input
-                 WHERE 1{observations}
+                 SELECT o.input, o.path_bytes, o.id, o.kind, o.commit_number, o.details_json
+                 FROM chosen CROSS JOIN inputs.observation o ON o.input = chosen.input
              ),
-             -- One row per input each, so every chain row below joins them
-             -- by input without scanning the input's history again. A bare
-             -- column comes from the row holding the one max().
+             -- SQLite takes bare columns from the row holding the one max().
              latest AS MATERIALIZED (
-                 SELECT input, chain AS current_chain, max(number) AS number
+                 SELECT input, chain AS current_chain, max(number) AS number,
+                     count(*) FILTER (WHERE kind = 'imported') > 0 AS imported
                  FROM revisions GROUP BY input
              ),
-             imports AS MATERIALIZED (
-                 SELECT input, max(kind = 'imported') AS imported FROM revisions GROUP BY input
-             ),
-             -- Another chunk of the same read extends a revision in place
-             -- without moving its commit: a chain is as long as the extents
-             -- committed through the bound.
-             extents AS (
-                 SELECT e.input, e.chain, max(e.chain_offset + e.length) AS length
-                 FROM chosen CROSS JOIN inputs.extent e ON e.input = chosen.input
-                 WHERE 1{extents} GROUP BY e.input, e.chain
-             ),
              chains AS (
-                 SELECT c.input, c.chain, min(c.length, coalesce(x.length, c.length)) AS length
-                 FROM ({latest}) c
-                 LEFT JOIN extents x USING (input, chain)
+                 SELECT input, chain, length, max(number) AS number
+                 FROM revisions GROUP BY input, chain
+                 {admitted}
              ),
              first_paths AS MATERIALIZED (
                  SELECT input, path_bytes, min(id) AS observation FROM observations GROUP BY input
@@ -476,12 +415,11 @@ impl Reader<'_> {
              formats AS MATERIALIZED (
                  SELECT input, format, path_bytes FROM ({formats}) WHERE choice = 1
              )
-             SELECT c.input, c.chain, c.length, s.current_chain = c.chain, m.imported,
+             SELECT c.input, c.chain, c.length, s.current_chain = c.chain, s.imported,
                  COALESCE(f.format, i.origin), COALESCE(f.path_bytes, fp.path_bytes), w.observed_at,
                  {state}
              FROM chains c JOIN inputs.input i ON i.id = c.input
              JOIN latest s ON s.input = c.input
-             JOIN imports m ON m.input = c.input
              LEFT JOIN catch_up_order w ON w.input = c.input
              LEFT JOIN formats f ON f.input = c.input
              LEFT JOIN first_paths fp ON fp.input = c.input

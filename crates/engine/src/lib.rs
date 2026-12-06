@@ -81,17 +81,20 @@ pub fn parser_contracts() -> Vec<polylogue_store::ParserContract> {
 
 /// Each parsed origin's name and current parse version: the origins whose
 /// chains planning judges due.
-pub(crate) fn parser_versions() -> Vec<(String, String)> {
-    parser_contracts()
-        .into_iter()
-        .filter_map(|contract| match contract {
-            polylogue_store::ParserContract::Expected { origin, version } => {
-                Some((origin, version))
-            }
-            polylogue_store::ParserContract::Kept { .. }
-            | polylogue_store::ParserContract::RawOnly { .. } => None,
-        })
-        .collect()
+pub(crate) fn parser_versions() -> &'static [(String, String)] {
+    static VERSIONS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+    VERSIONS.get_or_init(|| {
+        parser_contracts()
+            .into_iter()
+            .filter_map(|contract| match contract {
+                polylogue_store::ParserContract::Expected { origin, version } => {
+                    Some((origin, version))
+                }
+                polylogue_store::ParserContract::Kept { .. }
+                | polylogue_store::ParserContract::RawOnly { .. } => None,
+            })
+            .collect()
+    })
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -4,8 +4,7 @@
 //! input's older chains right after its current one. One sweep walks the
 //! order once, bounded by the inputs commit the index had taken in when it
 //! began. A sweep runs with each walk of every source (at the start, after
-//! a missed event and every few minutes), when the parser versions differ
-//! from the last sweep's, when an import leaves chains to it, and when a
+//! a missed event and every few minutes), when an import leaves chains to it, and when a
 //! sweep that met a failure not of a chain's own bytes is pending to be tried
 //! again. A turn whose file work met such a failure runs no sweep: the
 //! chains it left pending are tried again in a later turn, not at once. Files that change while the loop runs are parsed by the
@@ -27,16 +26,15 @@ const RETRY_AFTER: Duration = Duration::from_secs(60);
 /// Where the sweep stands. Kept in memory only: a restarted daemon begins a
 /// new sweep at the newest input, and the index's parse states make every
 /// chain parsed already cost one read. Once a sweep finishes cleanly through
-/// an inputs commit, later checks inspect only inputs committed after it
-/// unless parser versions change or a full restart is requested.
+/// an inputs commit, later checks inspect only inputs committed after it.
+/// A new executable starts a full sweep with its own parser versions.
 #[derive(Debug, Default)]
 pub(crate) struct CatchUp {
     /// The index was empty when the engine opened, before it took live files.
     first_turn_due: bool,
-    /// The sweep in progress: its bound, the parser versions it plans for,
-    /// and its progress cursor.
+    /// The in-progress sweep's bound and progress cursor.
     running: Option<Sweep>,
-    /// The bound and parser versions of the last sweep that finished cleanly.
+    /// The last sweep that finished cleanly.
     finished: Option<FinishedSweep>,
     /// When a sweep that met a failure not of a chain's bytes may run again.
     retry_at: Option<Instant>,
@@ -50,13 +48,11 @@ struct FinishedSweep {
     through: u64,
     index_instance: String,
     parsing_position: i64,
-    versions: Vec<(String, String)>,
 }
 
 #[derive(Debug)]
 struct Sweep {
     through: u64,
-    versions: Vec<(String, String)>,
     kind: SweepKind,
     failed: bool,
 }
@@ -102,21 +98,19 @@ impl CatchUp {
             .is_some_and(|sweep| sweep.through >= inputs)
     }
 
-    fn has_pending(&self, versions: &[(String, String)]) -> bool {
+    fn has_pending(&self) -> bool {
         self.running.is_some()
             || self.again
-            || self.retry_at.is_some_and(|at| Instant::now() >= at)
             || self
-                .finished
-                .as_ref()
-                .is_none_or(|done| done.versions.as_slice() != versions)
+                .retry_at
+                .map_or(self.finished.is_none(), |at| Instant::now() >= at)
     }
 }
 
 impl Engine {
     /// Whether the catch-up sweep has work to look at.
-    pub(crate) fn catch_up_pending(&self) -> Result<bool, EngineError> {
-        Ok(self.catch_up.has_pending(&crate::parser_versions()))
+    pub(crate) fn catch_up_pending(&self) -> bool {
+        self.catch_up.has_pending()
     }
 
     /// Parses pending stored chains, a page of inputs at a time, newest
@@ -124,10 +118,10 @@ impl Engine {
     /// pass ends so the change is captured first, and the sweep goes on
     /// after the last page it finished.
     pub(crate) fn catch_up(&mut self, pass: &mut Pass) -> Result<bool, EngineError> {
-        let versions = crate::parser_versions();
-        if !self.catch_up.has_pending(&versions) {
+        if !self.catch_up.has_pending() {
             return Ok(false);
         }
+        let versions = crate::parser_versions();
         if self.catch_up.running.is_none() {
             let reader = self.reads.reader()?;
             let through = reader.projected_archive_position()?.inputs;
@@ -139,8 +133,7 @@ impl Engine {
                 .finished
                 .as_ref()
                 .filter(|done| {
-                    done.versions == versions
-                        && done.index_instance == index_instance
+                    done.index_instance == index_instance
                         && done.through <= through
                         && (done.through < through || done.parsing_position == parsing_position)
                 })
@@ -163,7 +156,7 @@ impl Engine {
                     }
                 }
                 None if self.catch_up.first_turn_due || parsing_position == 0 => SweepKind::First {
-                    remaining: reader.first_inputs_by_format(&versions)?.into(),
+                    remaining: reader.first_inputs_by_format(versions)?.into(),
                 },
                 None => SweepKind::Full { after: None },
             };
@@ -171,7 +164,6 @@ impl Engine {
             self.catch_up.first_turn_due = false;
             self.catch_up.running = Some(Sweep {
                 through,
-                versions: versions.clone(),
                 kind,
                 failed: false,
             });
@@ -193,7 +185,7 @@ impl Engine {
                 match &mut sweep.kind {
                     SweepKind::Full { after } => {
                         let page = reader.pending_chains(
-                            &sweep.versions,
+                            versions,
                             after.as_ref(),
                             sweep.through,
                             page_inputs,
@@ -205,8 +197,7 @@ impl Engine {
                         let take = remaining.len().min(page_inputs);
                         let refs: Vec<&str> =
                             remaining.iter().take(take).map(String::as_str).collect();
-                        let chains =
-                            reader.pending_chains_for(&refs, &sweep.versions, sweep.through)?;
+                        let chains = reader.pending_chains_for(&refs, versions, sweep.through)?;
                         let done = remaining.len() == take;
                         (chains, done, None, take)
                     }
@@ -224,16 +215,7 @@ impl Engine {
                     .and_then(polylogue_model::Timestamp::from_unix_ms)
             };
             stage.add(page_chains.len() as u64);
-            // The page names the chains the sweep's bound admits; each is
-            // planned from its state now. A chain the live path read further
-            // meanwhile is planned from there, or not at all once it is
-            // parsed, so catch-up never replaces a newer parse with a
-            // shorter one.
-            let chains = self
-                .reads
-                .reader()?
-                .refresh_pending_chains(&page_chains, &sweep.versions)?;
-            self.reparse_chains(chains, pass)?;
+            self.reparse_chains(page_chains, pass)?;
             if let Some(reached) = reached {
                 stage.reached(reached);
             }
@@ -268,7 +250,6 @@ impl Engine {
                         through: sweep.through,
                         index_instance,
                         parsing_position,
-                        versions: sweep.versions,
                     });
                 }
                 return Ok(false);
@@ -277,5 +258,20 @@ impl Engine {
                 return Ok(true);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unsuccessful_first_sweep_waits_for_its_retry() {
+        let mut catch_up = CatchUp::default();
+        assert!(catch_up.has_pending());
+        catch_up.retry_at = Some(Instant::now() + RETRY_AFTER);
+        assert!(!catch_up.has_pending());
+        catch_up.retry_at = Some(Instant::now());
+        assert!(catch_up.has_pending());
     }
 }
