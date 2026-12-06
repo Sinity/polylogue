@@ -325,6 +325,26 @@ impl Reader<'_> {
         Ok(inputs)
     }
 
+    /// The committed bytes of imported bundles, in their original
+    /// acquisition order. Their authored records can be restored without
+    /// consulting any particular index's parse state.
+    pub fn authored_bundles(&self) -> Result<Vec<(String, i64, u64)>> {
+        let token = self.scope_token();
+        let conn = self.conn()?;
+        let bundles = conn
+            .prepare_cached(
+                "SELECT i.id, r.chain, r.length FROM inputs.input i
+             JOIN inputs.revision r ON r.input=i.id
+                AND r.number=(SELECT max(n.number) FROM inputs.revision n WHERE n.input=i.id)
+             WHERE i.origin='polylogue-bundle'
+             ORDER BY r.commit_number, i.id",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        token.check()?;
+        Ok(bundles)
+    }
+
     /// Like [`Self::pending_chains`] for a page of known inputs.
     pub fn pending_chains_for(
         &self,

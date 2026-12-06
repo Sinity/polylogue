@@ -135,17 +135,14 @@ impl ExportState for StateLookup<'_> {
 /// export and delivers its items: the whole of an export's work, run as one
 /// task on a parse worker so it never holds the loop or other origins.
 pub(crate) fn run_export(
-    plan: &mut Plan,
+    plan: &mut ParseWork,
     archive: &polylogue_store::Archive,
     blobs: &Arc<polylogue_store::blobs::Blobs>,
     writer: &polylogue_store::WriterSender,
     settings: &pool::ChainSettings,
 ) -> Result<ExportRead, EngineError> {
     let reads = writer.read_pool(1, settings.read_memory)?;
-    let (mut bytes_read, mut bytes_stored) = (0, 0);
-    if matches!(plan.source, pool::Bytes::File) {
-        (bytes_read, bytes_stored) = store_export(plan, archive, writer, &reads)?;
-    } else if let pool::Bytes::Unloaded { chain, length, .. } = plan.source {
+    if let pool::Bytes::Unloaded { chain, length, .. } = plan.source {
         plan.source = pool::Bytes::Stored(Arc::new(reads.reader()?.stored_chain(
             &plan.input.id,
             chain,
@@ -157,7 +154,7 @@ pub(crate) fn run_export(
             "an export task's origin reads no export",
         ));
     };
-    let mut read = deliver_export(
+    let read = deliver_export(
         plan,
         &mut *parser,
         archive,
@@ -165,8 +162,6 @@ pub(crate) fn run_export(
         writer,
         &settings.yielding,
     )?;
-    read.bytes_read += bytes_read;
-    read.bytes_stored = bytes_stored;
     if read.complete {
         plan.parse_pos = plan.size;
     } else {
@@ -176,68 +171,13 @@ pub(crate) fn run_export(
     Ok(read)
 }
 
-/// Stores the bytes of an export's file past what is stored, and points the
-/// plan at the stored chain.
-fn store_export(
-    plan: &mut Plan,
-    archive: &polylogue_store::Archive,
-    writer: &polylogue_store::WriterSender,
-    reads: &polylogue_store::ReadPool,
-) -> Result<(u64, u64), EngineError> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = match &plan.frozen_file {
-        Some(snapshot) => snapshot.open()?,
-        None => std::fs::File::open(&plan.path)?,
-    };
-    if let (None, Some(expected)) = (&plan.frozen_file, plan.facts) {
-        read::check_source(&file, &plan.path, expected)?;
-    }
-    file.seek(SeekFrom::Start(plan.stored_upto))?;
-    let prepared = archive.prepare_bytes((&mut file).take(plan.size - plan.stored_upto))?;
-    if let (None, Some(expected)) = (&plan.frozen_file, plan.facts) {
-        read::check_source(&file, &plan.path, expected)?;
-    }
-    if prepared.len() != plan.size - plan.stored_upto {
-        return Err(polylogue_store::StoreError::SourceChanged(
-            "source ended during export capture",
-        )
-        .into());
-    }
-    let read = prepared.len();
-    let mut batch = crate::plan::batch(plan.input.clone(), plan.change.clone(), plan.size);
-    batch.capture_read = plan.source_read.take().map(|context| {
-        context.finish(
-            polylogue_store::source_read::RawRange {
-                start: plan.stored_upto,
-                end: plan.size,
-            },
-            prepared.hash(),
-        )
-    });
-    batch.observation = plan.observation.take();
-    let stored = writer.store_bytes(prepared, batch)?;
-    let chain = reads
-        .reader()?
-        .stored_chain(&plan.input.id, stored.chain, plan.size)?;
-    plan.frozen_file = None;
-    plan.source = pool::Bytes::Stored(Arc::new(chain));
-    plan.change = Change::Reparse {
-        chain: stored.chain,
-    };
-    plan.parser_chain = Some(stored.chain);
-    plan.stored_upto = plan.size;
-    plan.storing_started = true;
-    plan.parse_pos = 0;
-    Ok((read, stored.bytes_written))
-}
-
 /// Parses a stored export and delivers its items batch by batch. Items join
 /// a batch until it covers `chunk` bytes of the export, the unit a line
 /// input is read and committed in; each batch commits, with the export's
 /// cursor, before the next is sent, so a commit never holds part of a record
 /// and a later parse resumes after the last committed delivery.
 pub(crate) fn deliver_export(
-    plan: &Plan,
+    plan: &ParseWork,
     parser: &mut dyn ExportParser,
     archive: &polylogue_store::Archive,
     blobs: &Arc<polylogue_store::blobs::Blobs>,
@@ -298,7 +238,7 @@ pub(crate) fn deliver_export(
 /// previous batch's failure is reported before a later delivery, which
 /// extends its cursor, is handed over.
 fn send_export_batch(
-    plan: &Plan,
+    plan: &ParseWork,
     pending: ExportBatch,
     writer: &polylogue_store::WriterSender,
     in_flight: &mut InFlightDelivery,
@@ -306,7 +246,11 @@ fn send_export_batch(
     if let Some(answer) = in_flight.0.take() {
         committed(answer)?;
     }
-    let mut batch = crate::plan::batch(plan.input.clone(), plan.change.clone(), plan.size);
+    let mut batch = crate::plan::batch(
+        plan.input.clone(),
+        Change::Reparse { chain: plan.chain },
+        plan.size,
+    );
     batch.blobs = pending.blobs;
     batch.parse = pending.steps;
     let answer = pool::hand_over(
@@ -386,7 +330,7 @@ impl ExportStep {
     /// for a replacement parse.
     pub(crate) fn into_parse(
         self,
-        plan: &Plan,
+        plan: &ParseWork,
         blobs: &Arc<polylogue_store::blobs::Blobs>,
     ) -> Result<(ParsePart, Option<ExportCursor>), EngineError> {
         let compare: Option<Box<dyn std::io::Read + '_>> =
@@ -439,12 +383,10 @@ impl ExportStep {
 pub(crate) struct ExportRead {
     pub(crate) bytes_read: u64,
     pub(crate) complete: bool,
-    /// Bytes of the export's file the task added to the archive.
-    pub(crate) bytes_stored: u64,
 }
 
 pub(crate) fn parse_export(
-    plan: &Plan,
+    plan: &ParseWork,
     parser: &mut dyn ExportParser,
     blobs: &Arc<polylogue_store::blobs::Blobs>,
     emit: impl FnMut(ExportStep) -> Result<Option<ExportCursor>, EngineError>,
@@ -524,7 +466,6 @@ pub(crate) fn parse_export_from<R: std::io::Read>(
         return Ok(ExportRead {
             bytes_read: reader.count,
             complete: false,
-            bytes_stored: 0,
         });
     }
     let mut next = next_record(&mut scratch)?;
@@ -641,7 +582,6 @@ pub(crate) fn parse_export_from<R: std::io::Read>(
     Ok(ExportRead {
         bytes_read: reader.count,
         complete: true,
-        bytes_stored: 0,
     })
 }
 

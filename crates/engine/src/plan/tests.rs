@@ -64,38 +64,30 @@ fn job(
     origin: &'static polylogue_sources::OriginSpec,
     size: u64,
 ) -> crate::pool::Job {
-    crate::pool::Job {
-        source_read: None,
-        capture_followup: false,
-        frozen_file: None,
-        path: path.to_path_buf(),
+    let input = input_key(engine.location_id(path), origin, false);
+    let prepared = engine
+        .archive
+        .prepare_bytes(std::fs::File::open(path).unwrap())
+        .unwrap();
+    let mut batch = batch(input.clone(), Change::First, size);
+    batch.observation =
+        Some(engine.observation(path, Some(FileFacts::of(&std::fs::metadata(path).unwrap()))));
+    let receipt = engine.writer.store_bytes(prepared, batch).unwrap();
+    let stored = engine
+        .archive
+        .stored_chain(&input.id, receipt.chain, size)
+        .unwrap();
+    ParseWork::stored(
+        path.to_path_buf(),
         origin,
-        input: polylogue_store::InputKey {
-            id: engine.location_id(path),
-            format: origin.name.into(),
-            route: origin.route,
-        },
-        change: polylogue_store::Change::First,
-        observation: Some(engine.observation(
-            path,
-            Some(polylogue_store::FileFacts::of(
-                &std::fs::metadata(path).unwrap(),
-            )),
-        )),
-        continues: false,
-        start: 0,
-        store_from: Some(0),
-        end: size,
-        at_end: true,
-        finished: false,
-        length: size,
-        parser_state: None,
-        names: None,
-        parser_chain: None,
-        store_only: false,
-        priority: crate::pool::Priority::Bulk,
-        source: crate::pool::Bytes::File,
-    }
+        input,
+        receipt.chain,
+        size,
+        0,
+        pool::Bytes::Stored(std::sync::Arc::new(stored)),
+        size,
+    )
+    .next_job()
 }
 
 #[test]

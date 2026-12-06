@@ -1,6 +1,6 @@
 //! Rollouts share recorded identities across locations and encodings. Decoding
 //! streams into compressed preparation; no plaintext transcript is staged.
-use crate::plan::{InputState, Plan};
+use crate::plan::InputState;
 use crate::*;
 use polylogue_sources::origin::{InputIdentity, RecordedId};
 use polylogue_store::staging::{PreparedBatch, PreparedBytes};
@@ -143,7 +143,7 @@ fn matching_revision(
 /// What the feeder decides for a found rollout: a plan over what is already
 /// stored, or a capture of its bytes for a parse worker to run.
 pub(crate) enum RolloutStep {
-    Planned(Option<Box<Plan>>),
+    Unchanged,
     Capture(Box<RolloutCapture>),
 }
 
@@ -168,11 +168,7 @@ pub(crate) struct RolloutCapture {
     pub(crate) facts: FileFacts,
     context: crate::source_read::SourceReadContext,
     observation: Observation,
-    /// A build's storing turn stores the rollout and leaves its parse to
-    /// the build's workers, as it does for every other found file
-    /// ([`Plan::storing_only`]).
-    pub(crate) storing_only: bool,
-    /// Its place in the turn's reading order ([`Plan::turn`]).
+    /// Its place in discovery order.
     pub(crate) turn: Option<usize>,
 }
 
@@ -181,10 +177,8 @@ pub(crate) struct CapturedRollout {
     pub(crate) path: PathBuf,
     pub(crate) input: String,
     pub(crate) capture: crate::FileCaptureWork,
-    priority: pool::Priority,
     found_origin: &'static OriginSpec,
     facts: FileFacts,
-    storing_only: bool,
     /// None when the file changed before or while it was read: nothing was
     /// stored, and the capture is prepared again from the new file facts.
     outcome: Result<Option<RolloutCaptureState>, EngineError>,
@@ -235,7 +229,7 @@ impl RolloutCapture {
         read_memory: u64,
     ) -> CapturedRollout {
         let (path, input, facts) = (self.path.clone(), self.input.clone(), self.facts);
-        let (found_origin, storing_only) = (self.found_origin, self.storing_only);
+        let found_origin = self.found_origin;
         let mut capture = crate::FileCaptureWork::default();
         let started = std::time::Instant::now();
         let stored =
@@ -284,10 +278,8 @@ impl RolloutCapture {
             path,
             input,
             capture,
-            priority: self.priority,
             found_origin,
             facts,
-            storing_only,
             outcome,
             reply,
         }
@@ -348,7 +340,7 @@ impl RolloutCapture {
         // read ends before the file's bytes are compared or prepared.
         let (previous, chain) = {
             let reader = reads.reader()?;
-            let previous = reader.latest_chain(id)?;
+            let previous = reader.latest_stored_chain(id)?;
             let chain = match &previous {
                 Some(previous) => Some(reader.stored_chain(id, previous.chain, previous.stored)?),
                 _ => None,
@@ -572,7 +564,7 @@ impl Engine {
             .get(path)
             .is_some_and(|s| s.facts == Some(facts))
         {
-            return Ok(RolloutStep::Planned(self.stored_plan(path)?.map(Box::new)));
+            return Ok(RolloutStep::Unchanged);
         }
         // A rollout with an incomplete first record is tried again when it
         // grows. Keep complete files without a provider ID at their location.
@@ -580,7 +572,7 @@ impl Engine {
         let read_id = provider_id(found).expect("a rollout states its ID").read;
         let recorded = read_id(&mut decoded(&source, compressed)?)?;
         let Some(input) = rollout_input(recorded, &self.config.machine, path, compressed) else {
-            return Ok(RolloutStep::Planned(None));
+            return Ok(RolloutStep::Unchanged);
         };
         Ok(RolloutStep::Capture(Box::new(RolloutCapture {
             path: path.clone(),
@@ -590,33 +582,28 @@ impl Engine {
             facts,
             context,
             observation: self.observation(path, Some(facts)),
-            storing_only: false,
             turn: None,
         })))
     }
 
-    /// Records a worker's rollout capture and plans the parse of what it
-    /// stored, unless the capture only stores.
+    /// Acknowledges the archive capture and acquires external references
+    /// from the captured range. The index separately checks what is due.
     pub(crate) fn captured_rollout(
         &mut self,
         captured: CapturedRollout,
         pass: &mut Pass,
-    ) -> Result<Option<Plan>, EngineError> {
+    ) -> Result<bool, EngineError> {
         let CapturedRollout {
             path,
             input: id,
             capture,
-            priority,
             found_origin,
             facts,
-            storing_only,
             outcome,
             reply,
         } = captured;
         debug_assert!(reply.is_none(), "a capture is recorded once answered");
         pass.file_capture.add(capture);
-        // A storage condition that passes (the index file held by a long
-        // write) and a file that changed are both captured again.
         let outcome = match outcome {
             Err(error) if error.source_changed() => Ok(None),
             Err(EngineError::Store(error))
@@ -629,26 +616,33 @@ impl Engine {
         };
         let Some(captured) = outcome? else {
             self.retry_source(path, pass);
-            return Ok(None);
+            return Ok(false);
         };
         pass.bytes_read += captured.read;
         pass.bytes_stored += captured.added;
-        let progress = self.reads.reader()?.latest_chain(&id)?.ok_or_else(|| {
-            EngineError::internal("captured rollout input has no current revision")
-        })?;
-        let mut state = InputState::new(id, read_as(found_origin));
-        state.facts = Some(facts);
-        if storing_only {
-            state.take_progress(&progress);
-            self.inputs.insert(path, state);
-            return Ok(None);
+        let progress = self
+            .reads
+            .reader()?
+            .latest_stored_chain(&id)?
+            .ok_or_else(|| {
+                EngineError::internal("captured rollout input has no current revision")
+            })?;
+        let origin = read_as(found_origin);
+        if captured.added > 0 {
+            self.capture_referenced_files(
+                origin,
+                &id,
+                progress.chain,
+                progress.stored.saturating_sub(captured.added)..progress.stored,
+                pass,
+            );
         }
-        self.inputs.insert(path.clone(), state);
-        Ok(self.plan_current_chain(&path, &progress).map(|mut plan| {
-            plan.priority = priority;
-            plan.capture_followup = true;
-            plan
-        }))
+        let mut state = InputState::new(id, origin);
+        state.facts = Some(facts);
+        state.stored = progress.stored;
+        state.chain = Some(progress.chain);
+        self.inputs.insert(path, state);
+        Ok(true)
     }
 
     fn rollout_batch(

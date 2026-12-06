@@ -2,15 +2,15 @@
 //! pending a parse, newest first ([`crate::catch_up`]); and the loop that
 //! runs passes.
 
-use crate::plan::{InputState, Plan, Work, batch, input_key, span};
-use crate::source_read::PlannedFile;
+use crate::file_capture::{CapturedFile, FileCapture, Framing};
+use crate::plan::{InputState, ParseWork, Work, batch, input_key};
 use crate::*;
 use crossbeam_channel::RecvTimeoutError;
 use polylogue_store::{
     Batch,
     activity::{self, ActivityGuard},
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 /// Result of one watched-source and catch-up turn.
 struct TurnOutcome {
@@ -24,29 +24,87 @@ struct TurnOutcome {
     watched_finished: bool,
 }
 
-/// Work handed to the pool holds its path until cancellation or its reply.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "keep range continuations in the existing map allocation"
-)]
+/// A pool submission holds its archived input until cancellation or completion.
 enum ActiveJob {
-    Range(Plan),
+    Range(Box<ParseWork>),
     Replace,
     Export,
-    Capture { input: String, turn: Option<usize> },
+    File { holds_worker: bool },
+    Rollout(Priority, Option<usize>),
 }
 
-impl ActiveJob {
-    fn range(&self) -> Option<&Plan> {
-        if let Self::Range(plan) = self {
-            Some(plan)
-        } else {
-            None
+enum Ready {
+    Parse(Box<ParseWork>),
+    File(Box<FileCapture>),
+    Rollout(Box<compressed::RolloutCapture>),
+}
+
+impl Ready {
+    fn input(&self) -> &str {
+        match self {
+            Self::Parse(work) => &work.input.id,
+            Self::File(work) => &work.input.id,
+            Self::Rollout(work) => &work.input,
         }
     }
 
-    fn captures(&self, input: &str) -> bool {
-        matches!(self, Self::Capture { input: active, .. } if active == input)
+    fn path(&self) -> &Path {
+        match self {
+            Self::Parse(work) => &work.path,
+            Self::File(work) => &work.path,
+            Self::Rollout(work) => &work.path,
+        }
+    }
+
+    fn priority(&self) -> Priority {
+        match self {
+            Self::Parse(work) => work.priority,
+            Self::File(work) => work.priority,
+            Self::Rollout(work) => work.priority,
+        }
+    }
+
+    fn turn(&self) -> Option<usize> {
+        match self {
+            Self::Parse(work) => work.turn,
+            Self::File(work) => work.turn,
+            Self::Rollout(work) => work.turn,
+        }
+    }
+
+    fn capture(&self) -> bool {
+        matches!(self, Self::File(_) | Self::Rollout(_))
+    }
+
+    fn capture_holds_worker(&self) -> bool {
+        match self {
+            Self::File(file) => file.holds_worker(),
+            Self::Rollout(_) => true,
+            Self::Parse(_) => false,
+        }
+    }
+}
+
+// Capture can have an entire discovery walk waiting. Parse work is a
+// page of stored chains or a recent capture. Keep it accessible without
+// scanning the outstanding observations to dispatch or supersede it.
+#[derive(Default)]
+struct ReadyLane {
+    parse: VecDeque<Ready>,
+    capture: VecDeque<Ready>,
+}
+
+impl ReadyLane {
+    fn eligible(&mut self, fits: impl Fn(&Ready) -> bool) -> Option<(&mut VecDeque<Ready>, usize)> {
+        if let Some(at) = self.parse.iter().position(&fits) {
+            Some((&mut self.parse, at))
+        } else {
+            // Discovery orders the first file of each origin ahead of older
+            // rounds. If a stream needs a slot, let an active job finish
+            // before admitting later captures in this lane.
+            self.capture.front().filter(|work| fits(work))?;
+            Some((&mut self.capture, 0))
+        }
     }
 }
 
@@ -204,40 +262,6 @@ impl FileNotices {
     }
 }
 
-/// Ready work, separated only by the worker admission rules.
-#[derive(Default)]
-struct ParseQueue {
-    waiting: std::collections::VecDeque<Plan>,
-    chains: std::collections::VecDeque<Plan>,
-    exports: std::collections::VecDeque<Plan>,
-}
-
-impl ParseQueue {
-    fn lane(&mut self, plan: &Plan) -> &mut std::collections::VecDeque<Plan> {
-        match plan.work {
-            Work::Capture | Work::Range => &mut self.waiting,
-            Work::Export => &mut self.exports,
-            Work::Replace => &mut self.chains,
-        }
-    }
-
-    fn discard_input(&mut self, input: &str) {
-        self.waiting.retain(|plan| plan.input.id != input);
-        self.chains.retain(|plan| plan.input.id != input);
-        self.exports.retain(|plan| plan.input.id != input);
-    }
-
-    fn push_front(&mut self, plan: Plan) {
-        self.lane(&plan).push_front(plan);
-    }
-
-    fn push_back(&mut self, plan: Plan) {
-        self.lane(&plan).push_back(plan);
-    }
-}
-
-/// Why `origin`'s parser does not read the bytes recorded at `path`, when
-/// it does not.
 pub(crate) fn unread_path(origin: &OriginSpec, path: &Path) -> Option<String> {
     (origin.support == Support::Parsed && (origin.open)(path).is_none()).then(|| {
         format!(
@@ -379,21 +403,13 @@ impl Engine {
         })
     }
 
-    fn work_deadline(&self) -> Option<Instant> {
-        self.import_deadline.or_else(|| {
-            self.requests
-                .as_ref()
-                .and_then(|requests| requests.live_until)
-        })
-    }
-
     /// Fails `plan` with the parser's `failure` of its bytes and records it
     /// as its chain's state, at the position the chain was parsed to.
     /// Recording needs stored bytes; when it cannot be made, the failure
     /// stays the loop's own.
     pub(crate) fn record_failure(
         &mut self,
-        plan: &mut Plan,
+        plan: &mut ParseWork,
         failure: polylogue_model::ChainFailure,
         pass: &mut Pass,
     ) {
@@ -408,7 +424,7 @@ impl Engine {
     /// leaves the chain pending, to be read again.
     pub(crate) fn chain_failed(
         &mut self,
-        plan: &mut Plan,
+        plan: &mut ParseWork,
         doing: &str,
         error: EngineError,
         pass: &mut Pass,
@@ -426,11 +442,11 @@ impl Engine {
     /// Records the chain failed at the plan's existing source cursor.
     pub(crate) fn record_stop(
         &mut self,
-        plan: &mut Plan,
+        plan: &mut ParseWork,
         failure: polylogue_model::ChainFailure,
         pass: &mut Pass,
     ) {
-        if plan.failure_recorded || plan.stored_upto == 0 {
+        if plan.failure_recorded || plan.size == 0 {
             return;
         }
         match self.send_failure(plan, failure, pass) {
@@ -446,7 +462,7 @@ impl Engine {
     /// plan has stored.
     fn send_failure(
         &mut self,
-        plan: &Plan,
+        plan: &ParseWork,
         failure: polylogue_model::ChainFailure,
         pass: &mut Pass,
     ) -> Result<(), EngineError> {
@@ -455,11 +471,8 @@ impl Engine {
         step.parse_version = plan.origin.parse_version();
         step.prepare();
         // The bytes are stored: the record names the chain they are in.
-        let change = match plan.change {
-            Change::Reparse { chain } => Change::Reparse { chain },
-            _ => Change::Unchanged,
-        };
-        let mut batch = batch(plan.input.clone(), change, plan.stored_upto);
+        let change = Change::Reparse { chain: plan.chain };
+        let mut batch = batch(plan.input.clone(), change, plan.size);
         batch.parse = vec![step];
         self.writer.send(batch)?;
         let mut report = self.flush_writes()?;
@@ -731,6 +744,7 @@ impl Engine {
         progress: &mut PassProgress,
     ) -> Result<TurnOutcome, EngineError> {
         progress.enter("loading source state");
+        let resume_capture = self.config.reads_sources && !self.watched_loaded;
         self.load()?;
         // A walk of every source (at the start, after a missed event, every
         // few minutes) also checks every stored chain once.
@@ -784,6 +798,9 @@ impl Engine {
             errors,
             ..Pass::default()
         };
+        if resume_capture {
+            self.resume_local_file_capture(&mut pass)?;
+        }
         let (deferred_database, database_changed) = if sources {
             progress.enter("checking database captures");
             self.capture_databases(&found, discover, &mut pass)?
@@ -844,7 +861,7 @@ impl Engine {
         if !changed_plans.is_empty() || !self.rollout_captures.is_empty() {
             progress.enter("storing and reading changed files");
             changed_paths_for_yield = changed_plans.iter().map(|plan| plan.path.clone()).collect();
-            self.execute_plans(changed_plans, &mut pass)?;
+            self.execute_captures(changed_plans, &mut pass)?;
         }
         if self.poll_request() {
             let mut remaining: HashSet<PathBuf> = fresh
@@ -872,8 +889,8 @@ impl Engine {
         // times order them, newest first.
         fresh.sort_by(|a, b| {
             b.facts
-                .map(|facts| facts.mtime_ns)
-                .cmp(&a.facts.map(|facts| facts.mtime_ns))
+                .mtime_ns
+                .cmp(&a.facts.mtime_ns)
                 .then_with(|| a.path.cmp(&b.path))
         });
         fresh = collect::interleave_origins(fresh, |plan| plan.origin.name);
@@ -883,7 +900,7 @@ impl Engine {
             fresh.iter().map(|plan| plan.path.clone()).collect();
         if !fresh.is_empty() || !self.rollout_captures.is_empty() {
             progress.enter("storing and reading new files");
-            self.execute_plans(fresh, &mut pass)?;
+            self.execute_captures(fresh, &mut pass)?;
         }
         if self.poll_request() {
             // The files found and not yet planned go to the next pass.
@@ -963,7 +980,7 @@ impl Engine {
         }
         let errors_before = pass.errors.len();
         let plan_paths: HashSet<PathBuf> = plans.iter().map(|plan| plan.path.clone()).collect();
-        self.execute_plans(plans, &mut pass)?;
+        self.execute_captures(plans, &mut pass)?;
         // Chains this turn's file work failed on for something other than
         // their bytes are tried again in a later turn, not by this turn's
         // sweep.
@@ -985,6 +1002,7 @@ impl Engine {
         let live_waiting = if plans_failed || self.poll_request() {
             false
         } else {
+            self.resume_bundle_imports(&mut pass)?;
             progress.enter("parsing stored files");
             self.catch_up(&mut pass)?
         };
@@ -1015,10 +1033,10 @@ impl Engine {
 
     /// Numbers the bulk work of a turn's new files in the order it is read:
     /// newest first, the origins taking turns, plain files, captured
-    /// rollouts and exports alike (`Plan::turn`).
-    fn order_new_work(&mut self, fresh: &mut [Plan]) {
+    /// rollouts and exports alike (`ParseWork::turn`).
+    fn order_new_work(&mut self, fresh: &mut [FileCapture]) {
         enum Work {
-            Plan(usize),
+            ParseWork(usize),
             Capture(usize),
         }
         let base = self
@@ -1030,8 +1048,8 @@ impl Engine {
         let mut work: Vec<(i128, &'static str, Work)> = Vec::new();
         for (index, plan) in fresh.iter().enumerate() {
             if plan.priority == Priority::Bulk {
-                let time = plan.facts.map_or(i128::MIN, |facts| facts.mtime_ns);
-                work.push((time, plan.origin.name, Work::Plan(index)));
+                let time = plan.facts.mtime_ns;
+                work.push((time, plan.origin.name, Work::ParseWork(index)));
             }
         }
         for (index, capture) in self.rollout_captures.iter().enumerate() {
@@ -1047,7 +1065,7 @@ impl Engine {
         let ordered = collect::interleave_origins(work, |(_, origin, _)| origin);
         for (turn, (_, _, work)) in ordered.into_iter().enumerate() {
             match work {
-                Work::Plan(index) => fresh[index].turn = Some(base + turn),
+                Work::ParseWork(index) => fresh[index].turn = Some(base + turn),
                 Work::Capture(index) => self.rollout_captures[index].turn = Some(base + turn),
             }
         }
@@ -1060,9 +1078,8 @@ impl Engine {
         priority: Priority,
         pass: &mut Pass,
         seen: &mut HashSet<PathBuf>,
-    ) -> Result<Vec<Plan>, EngineError> {
+    ) -> Result<Vec<FileCapture>, EngineError> {
         let mut plans = Vec::new();
-        let mut rollouts = HashMap::new();
         for f in found {
             seen.insert(f.path.clone());
             let metadata = std::fs::metadata(&f.path);
@@ -1074,19 +1091,7 @@ impl Engine {
             let now = FileFacts::of(&meta);
             if compressed::is_rollout(&f) {
                 match self.rollout_step(&f, now, priority) {
-                    Ok(compressed::RolloutStep::Planned(Some(plan))) => {
-                        let mut plan = *plan;
-                        if priority == Priority::Live {
-                            plan.priority = Priority::Live;
-                        }
-                        if let Some(&previous) = rollouts.get(&plan.input.id) {
-                            plans[previous] = plan;
-                        } else {
-                            rollouts.insert(plan.input.id.clone(), plans.len());
-                            plans.push(plan);
-                        }
-                    }
-                    Ok(compressed::RolloutStep::Planned(None)) => {}
+                    Ok(compressed::RolloutStep::Unchanged) => {}
                     Ok(compressed::RolloutStep::Capture(capture)) => {
                         self.rollout_captures.push_back(*capture);
                     }
@@ -1113,23 +1118,6 @@ impl Engine {
         Ok(plans)
     }
 
-    /// Reads the path's committed progress again after a write failed or
-    /// an unfinished plan dropped its checkpoint.
-    pub(crate) fn refresh_confirmed_input(&mut self, path: &Path) -> Result<(), EngineError> {
-        let known = self
-            .reads
-            .reader()?
-            .known_watched_input_at(&self.config.machine, path.as_os_str().as_encoded_bytes())?;
-        if let Some(known) = known {
-            self.adopt_watched_input(path, known);
-        } else if let Some(state) = self.inputs.get_mut(path) {
-            state.adopt_confirmed(&state.input_id.clone(), state.origin, None, None, 0);
-        }
-        Ok(())
-    }
-
-    /// Starts tracking a found path its origin recognizes; false when it
-    /// does not.
     fn track(&mut self, f: &collect::FoundFile) -> bool {
         if self.inputs.contains_key(&f.path) {
             return true;
@@ -1145,11 +1133,11 @@ impl Engine {
 
     /// Admits inputs the watcher observed while the pool was working.
     /// Queued and running paths are reconciled in the following pass.
-    pub(crate) fn live_plans(
+    fn live_captures(
         &mut self,
         busy: &HashSet<&Path>,
         pass: &mut Pass,
-    ) -> Result<Vec<Plan>, EngineError> {
+    ) -> Result<Vec<FileCapture>, EngineError> {
         if !self.config.reads_sources {
             return Ok(Vec::new());
         }
@@ -1161,74 +1149,24 @@ impl Engine {
             .into_iter()
             .map(|path| collect::database_path(&self.config, &path).unwrap_or(path))
             .collect();
-        self.plan_live_paths(&paths, busy, pass)
+        self.capture_live_paths(&paths, busy, pass)
     }
 
-    fn plan_live_paths(
+    fn capture_live_paths(
         &mut self,
-        paths: &std::collections::BTreeSet<PathBuf>,
+        paths: &BTreeSet<PathBuf>,
         busy: &HashSet<&Path>,
         pass: &mut Pass,
-    ) -> Result<Vec<Plan>, EngineError> {
+    ) -> Result<Vec<FileCapture>, EngineError> {
         let (mut found, unreadable) = collect::scan_paths(&self.config, paths);
         pass.unreadable_roots.extend(unreadable);
-        let (_, database_changed) = self.capture_databases(&found, false, pass)?;
-        found.retain(|file| !file.origin.is_row_dump(&file.path));
-        let mut plans = Vec::new();
-        let mut rollouts = HashMap::new();
-        for f in &found {
-            if busy.contains(f.path.as_path()) || self.source_retries.contains(&f.path) {
-                continue;
-            }
-            let Ok(meta) = std::fs::metadata(&f.path) else {
-                continue;
-            };
-            let now = FileFacts::of(&meta);
-            if compressed::is_rollout(f) {
-                match self.rollout_step(f, now, Priority::Live) {
-                    // Paths already queued or being captured are busy.
-                    Ok(compressed::RolloutStep::Capture(capture)) => {
-                        self.rollout_captures.push_front(*capture);
-                    }
-                    Ok(compressed::RolloutStep::Planned(Some(plan))) => {
-                        let mut plan = *plan;
-                        plan.priority = Priority::Live;
-                        if let Some(&previous) = rollouts.get(&plan.input.id) {
-                            plans[previous] = plan;
-                        } else {
-                            rollouts.insert(plan.input.id.clone(), plans.len());
-                            plans.push(plan);
-                        }
-                    }
-                    Ok(compressed::RolloutStep::Planned(None)) => {}
-                    Err(error) => pass.errors.push(
-                        polylogue_model::Failure::new(f.path.display(), &error).doing("capture"),
-                    ),
-                }
-                continue;
-            }
-            if !self.track(f) {
-                continue;
-            }
-            if let Some(mut plan) = self.plan_observed_file(&f.path, now, pass)? {
-                plan.priority = Priority::Live;
-                plans.push(plan);
-            }
-        }
-        let databases: Vec<_> = self
-            .databases
-            .keys()
-            .filter(|path| !busy.contains(path.as_path()))
-            .filter(|path| database_changed || paths.contains(*path))
-            .cloned()
-            .collect();
-        for path in databases {
-            if let Some(mut plan) = self.stored_plan(&path)? {
-                plan.priority = Priority::Live;
-                plans.push(plan);
-            }
-        }
-        Ok(plans)
+        self.capture_databases(&found, false, pass)?;
+        found.retain(|file| {
+            !file.origin.is_row_dump(&file.path)
+                && !busy.contains(file.path.as_path())
+                && !self.source_retries.contains(&file.path)
+        });
+        self.plan_found(found, Priority::Live, pass, &mut HashSet::new())
     }
 
     /// The chain a file holds fewer bytes of, each equal to the stored byte
@@ -1242,7 +1180,7 @@ impl Engine {
     ) -> Result<Option<i64>, EngineError> {
         let st = &self.inputs[path];
         let reader = self.reads.reader()?;
-        let Some(progress) = reader.latest_chain(&st.input_id)? else {
+        let Some(progress) = reader.latest_stored_chain(&st.input_id)? else {
             return Ok(None);
         };
         if progress.stored <= now.size || progress.stored < st.stored {
@@ -1276,7 +1214,7 @@ impl Engine {
         path: &Path,
         now: FileFacts,
         chain: i64,
-    ) -> Result<Option<Plan>, EngineError> {
+    ) -> Result<Option<FileCapture>, EngineError> {
         let state = &self.inputs[path];
         let mut batch = batch(
             input_key(state.input_id.clone(), state.origin, false),
@@ -1297,7 +1235,7 @@ impl Engine {
         path: &Path,
         now: FileFacts,
         change: Change,
-    ) -> Result<Option<Plan>, EngineError> {
+    ) -> Result<Option<FileCapture>, EngineError> {
         let state = &self.inputs[path];
         let mut batch = batch(
             input_key(state.input_id.clone(), state.origin, false),
@@ -1327,7 +1265,7 @@ impl Engine {
         path: &Path,
         now: FileFacts,
         pass: &mut Pass,
-    ) -> Result<Option<Plan>, EngineError> {
+    ) -> Result<Option<FileCapture>, EngineError> {
         let state = &self.inputs[path];
         // Unchanged bytes are parsed by catch-up, in its order.
         let plan = if state.facts == Some(now) && state.stored >= now.size {
@@ -1350,7 +1288,7 @@ impl Engine {
         path: &Path,
         now: FileFacts,
         pass: &mut Pass,
-    ) -> Result<Option<Plan>, EngineError> {
+    ) -> Result<Option<FileCapture>, EngineError> {
         let mut capture = FileCaptureWork::default();
         let plan = self.plan(path, now, &mut capture);
         pass.bytes_read += capture.prefix_bytes;
@@ -1374,15 +1312,13 @@ impl Engine {
         pass.more_work = true;
     }
 
-    /// Plans capture of a tracked path. A capture hands its committed chain
-    /// to the stored parser. A streaming export captures its remaining bytes
-    /// on the same worker that delivers its items.
+    /// Compares an observed file with its last committed archive revision.
     pub(crate) fn plan(
         &mut self,
         path: &Path,
         now: FileFacts,
         work: &mut FileCaptureWork,
-    ) -> Result<Option<Plan>, EngineError> {
+    ) -> Result<Option<FileCapture>, EngineError> {
         let st = self.inputs.get_mut(path).expect("tracked input");
         if st.unread == Some(now) {
             return Ok(None);
@@ -1449,13 +1385,15 @@ impl Engine {
                 && st.origin.owned_append_only
                 && path.starts_with(self.config.spool_dir(st.origin.name));
             let reader = self.reads.reader()?;
-            let progress = reader.latest_chain(&st.input_id)?.filter(|progress| {
-                progress.stored > 0
+            let progress = reader
+                .latest_stored_chain(&st.input_id)?
+                .filter(|progress| {
+                    progress.stored > 0
                     && progress.stored <= now.size
                     // A snapshot behind this engine's stored cursor cannot
                     // prove the bytes the engine would reuse.
                     && progress.stored >= st.stored
-            });
+                });
             let owned_tail = if owned_append {
                 progress.as_ref().and_then(|progress| {
                     let tail_len = progress.stored.min(read::OWNED_APPEND_TAIL_BYTES);
@@ -1532,22 +1470,6 @@ impl Engine {
         if change == Change::Unchanged && st.facts != Some(now) {
             st.facts = Some(now);
         }
-        let exporting = matches!(
-            (st.origin.open)(path),
-            Some(polylogue_sources::Parse::Export(_))
-        );
-        // Finish a partially captured export before starting its first parse.
-        let storing_only = !exporting
-            || source_uncertain
-            || st.stored > 0
-                && has_parse(st.origin)
-                && match st.chain {
-                    Some(chain) => {
-                        self.reads.reader()?.chain_state(&st.input_id, chain)?
-                            == polylogue_model::chain::ChainState::Unparsed
-                    }
-                    None => true,
-                };
         let (stored_upto, priority) = match &change {
             Change::First | Change::Rewritten => (0, Priority::Bulk),
             Change::Appended { .. } => (st.stored, Priority::Live),
@@ -1557,43 +1479,24 @@ impl Engine {
                 unreachable!()
             }
         };
-        let parser_chain = match change {
+        let chain = match change {
             Change::Appended { .. } => st.chain,
             _ => None,
         };
-        Ok(Some(Plan {
+        Ok(Some(FileCapture {
             path: path.to_path_buf(),
             origin: st.origin,
             input: input_key(st.input_id.clone(), st.origin, false),
             change,
-            observation: Some(obs),
-            facts: Some(now),
-            size: now.size,
-            stored_upto,
-            parse_pos: 0,
-            storing_started: false,
-            work: if storing_only {
-                Work::Capture
-            } else {
-                Work::Export
-            },
-            parser_state: None,
-            names: None,
-            parser_chain,
-            span: span(st.origin, path, self.config.chunk),
-            chunk: self.config.chunk,
+            observation: obs,
+            facts: now,
+            stored: stored_upto,
+            chain,
             priority,
-            tracked: true,
-            capture_followup: false,
             turn: None,
-            failed: false,
-            failure_recorded: false,
-            failed_at: None,
-            waiting: false,
-            input_finished: false,
-            source: pool::Bytes::File,
-            frozen_file,
-            source_read: None,
+            chunk: self.config.chunk,
+            frozen: frozen_file,
+            framing: Framing::of(st.origin, path),
         }))
     }
 
@@ -1601,7 +1504,7 @@ impl Engine {
     /// is left, a request comes or a watched source changes; true when it
     /// stopped for a changed source. Each step is newest first and commits
     /// on its own, so a stop loses at most one step.
-    fn recompute_groups(&mut self, pass: &mut Pass) -> Result<bool, EngineError> {
+    pub(crate) fn recompute_groups(&mut self, pass: &mut Pass) -> Result<bool, EngineError> {
         const STEP_ROWS: usize = 2_000;
         let mut stage: Option<polylogue_store::activity::StageHandle> = None;
         loop {
@@ -1675,8 +1578,6 @@ impl Engine {
                     &c.state,
                     c.state.parsed_to(),
                     None,
-                    false,
-                    None,
                 );
                 pass.errors.push(refused_input(&plan.input.id, reason));
                 self.record_stop(
@@ -1696,7 +1597,6 @@ impl Engine {
                     && st.origin.name == origin.name
                     && st.unread.is_none()
             });
-            let facts = watched.and_then(|st| st.facts);
             let tracked = watched.is_some();
             let parser = (origin.open)(&path);
             let mut plan = self.reparse_plan(
@@ -1707,8 +1607,6 @@ impl Engine {
                 c.stored,
                 &c.state,
                 c.parse_from,
-                facts,
-                tracked,
                 parser.as_ref(),
             );
             plan.input_finished = c.imported;
@@ -1717,33 +1615,12 @@ impl Engine {
             }
             parse.push(plan);
         }
-        // Group stored chains into rounds with at most one chain per path,
-        // preserving order within each path for the parse pool.
-        let mut rounds: Vec<Vec<Plan>> = Vec::new();
-        let mut chains_per_path: HashMap<PathBuf, usize> = HashMap::new();
-        for plan in parse {
-            let round = chains_per_path.entry(plan.path.clone()).or_default();
-            if *round == rounds.len() {
-                rounds.push(Vec::new());
-            }
-            rounds[*round].push(plan);
-            *round += 1;
-        }
-        for round in rounds {
-            if self.poll_request() {
-                break;
-            }
-            self.execute_plans(round, pass)?;
-            if self.yielding() {
-                break;
-            }
-        }
-        Ok(())
+        self.execute_plans(parse, pass)
     }
 
     /// The plan for a watched location whose current chain the index is
     /// behind while its file is gone, moved or unchanged.
-    pub(crate) fn stored_plan(&mut self, path: &Path) -> Result<Option<Plan>, EngineError> {
+    pub(crate) fn stored_plan(&mut self, path: &Path) -> Result<Option<ParseWork>, EngineError> {
         let Some(st) = self.inputs.get(path) else {
             return Ok(None);
         };
@@ -1766,13 +1643,13 @@ impl Engine {
         &mut self,
         path: &Path,
         latest: &polylogue_store::LatestChain,
-    ) -> Option<Plan> {
+    ) -> Option<ParseWork> {
         let st = self.inputs.get_mut(path)?;
         st.take_progress(latest);
         if st.stored == 0 || !has_parse(st.origin) || st.unread.is_some() {
             return None;
         }
-        let (input_id, origin, facts) = (st.input_id.clone(), st.origin, st.facts);
+        let (input_id, origin) = (st.input_id.clone(), st.origin);
         let from = match crate::plan::chain_parse_need(origin, latest) {
             polylogue_model::chain::ParseNeed::Extend { from } => from,
             polylogue_model::chain::ParseNeed::Whole => 0,
@@ -1792,8 +1669,6 @@ impl Engine {
             latest.stored,
             &latest.state,
             from,
-            facts,
-            true,
             (origin.open)(path).as_ref(),
         );
         plan.input_finished = latest.imported;
@@ -1816,19 +1691,16 @@ impl Engine {
         stored: u64,
         state: &polylogue_model::chain::ChainState<Continuation>,
         from: u64,
-        facts: Option<FileFacts>,
-        tracked: bool,
         parser: Option<&polylogue_sources::Parse>,
-    ) -> Plan {
+    ) -> ParseWork {
         let resumes = parser.is_some_and(polylogue_sources::Parse::reads_in_order);
         let parse_pos = if resumes { from } else { 0 };
         let export = matches!(parser, Some(polylogue_sources::Parse::Export(_)));
-        let mut plan = Plan::stored(
+        let mut plan = ParseWork::stored(
             path,
             origin,
             input,
-            Change::Reparse { chain },
-            facts,
+            chain,
             stored,
             parse_pos,
             pool::Bytes::Unloaded {
@@ -1837,7 +1709,6 @@ impl Engine {
                 decoded: parse_pos == 0 && !export,
             },
             self.config.chunk,
-            tracked,
         );
         plan.work = if replaces(state, origin) && parse_pos == 0 {
             Work::Replace
@@ -1848,7 +1719,7 @@ impl Engine {
     }
 
     /// Opens stored bytes and restores the parser's state, when resuming.
-    pub(super) fn load_stored(&self, plan: &mut Plan) -> Result<(), EngineError> {
+    pub(super) fn load_stored(&self, plan: &mut ParseWork) -> Result<(), EngineError> {
         let pool::Bytes::Unloaded {
             chain,
             length,
@@ -1886,18 +1757,17 @@ impl Engine {
         Ok(())
     }
 
-    /// Readies a plan for reading: the captured authored records and local
-    /// references are recorded first.
-    /// None when nothing is left to read, or the plan is refused or failed.
-    fn admit(&mut self, plan: Plan, pass: &mut Pass) -> Result<Option<Plan>, EngineError> {
+    /// Records a refused stored input before submitting readable chains.
+    fn admit(
+        &mut self,
+        plan: ParseWork,
+        pass: &mut Pass,
+    ) -> Result<Option<ParseWork>, EngineError> {
         polylogue_store::fault::check("pass.admit", &plan.path.to_string_lossy())?;
-        let Some(mut plan) = self.current_plan(plan, pass)? else {
-            return Ok(None);
-        };
-        if matches!(plan.change, Change::Reparse { .. })
-            && let Some(reason) = compressed::rollout_refusal(&plan.input)
-                .map(str::to_owned)
-                .or_else(|| unread_path(plan.origin, &plan.path))
+        let mut plan = plan;
+        if let Some(reason) = compressed::rollout_refusal(&plan.input)
+            .map(str::to_owned)
+            .or_else(|| unread_path(plan.origin, &plan.path))
         {
             // Stored bytes at a path this build's parser does not read
             // (an earlier build captured it): refused with the reason,
@@ -1909,687 +1779,452 @@ impl Engine {
                 polylogue_model::ChainFailure::refused(reason),
                 pass,
             );
-            self.finish_plan(plan, pass);
-            return Ok(None);
-        }
-        if let Err(error) = self.restore_captured_authored(&plan, pass) {
-            self.chain_failed(&mut plan, "authored restoration", error, pass);
-            self.finish_plan(plan, pass);
-            return Ok(None);
-        }
-        // A transcript's local files are looked at for the bytes a plan
-        // reads first; a replacement of a parse that read them before does
-        // not read the whole chain for them again.
-        if plan.work != Work::Replace
-            && let Err(error) = self.observe_local_references(&plan, pass)
-        {
-            self.chain_failed(&mut plan, "local references", error, pass);
-            self.finish_plan(plan, pass);
             return Ok(None);
         }
         Ok(Some(plan))
     }
 
-    /// The plan of a file as it is now. A file that changed after it was
-    /// planned (a session being written) is planned again from its current
-    /// state; one that changes again before it is read waits for the next
-    /// pass, and one that cannot be read fails alone. The pass goes on with
-    /// every other file either way.
-    fn current_plan(
+    pub(crate) fn execute_captures(
         &mut self,
-        mut plan: Plan,
-        pass: &mut Pass,
-    ) -> Result<Option<Plan>, EngineError> {
-        let mut planned_again = false;
-        loop {
-            match self.check_planned_file(&plan) {
-                PlannedFile::Ready => return Ok(Some(plan)),
-                PlannedFile::Unreadable(error) => {
-                    pass.errors.push(
-                        polylogue_model::Failure::new(plan.path.display(), &EngineError::Io(error))
-                            .doing("read"),
-                    );
-                    plan.failed = true;
-                    self.finish_plan(plan, pass);
-                    return Ok(None);
-                }
-                PlannedFile::Changed => {}
-            }
-            let now = match std::fs::metadata(&plan.path) {
-                Ok(metadata) if !planned_again && self.inputs.contains_key(&plan.path) => {
-                    FileFacts::of(&metadata)
-                }
-                // Changing still, or gone: the next pass finds it as it is then.
-                _ => {
-                    self.retry_source(plan.path.clone(), pass);
-                    return Ok(None);
-                }
-            };
-            planned_again = true;
-            let Some(mut again) = self.plan_file(&plan.path, now, pass)? else {
-                return Ok(None);
-            };
-            again.priority = plan.priority;
-            if plan.work == Work::Capture {
-                again.work = Work::Capture;
-            }
-            plan = again;
-        }
-    }
-
-    /// Runs plans on the parse pool, one job per input at a time, until
-    /// every input is stored and parsed up to its size; then waits for the
-    /// writer to commit. Live work goes first, the newest file first.
-    pub(crate) fn execute_plans(
-        &mut self,
-        plans: Vec<Plan>,
+        files: Vec<FileCapture>,
         pass: &mut Pass,
     ) -> Result<(), EngineError> {
-        if plans.is_empty() && self.rollout_captures.is_empty() {
-            return Ok(());
-        }
-        // Live files first, the newest first; every other plan keeps the
-        // order its caller gave it (catch-up order, newest first).
-        let mut plans = plans;
-        plans.sort_by_key(|plan| {
-            let source_mtime = plan
-                .facts
-                .filter(|_| {
-                    plan.priority == Priority::Live && matches!(plan.source, pool::Bytes::File)
-                })
-                .map(|facts| facts.mtime_ns);
-            (
-                plan.priority == Priority::Bulk,
-                std::cmp::Reverse(source_mtime),
-            )
-        });
-        let mut admitted = Vec::new();
+        self.run_ready(
+            files
+                .into_iter()
+                .map(|file| Ready::File(Box::new(file)))
+                .collect(),
+            pass,
+            None,
+        )
+    }
+
+    pub(crate) fn execute_plans(
+        &mut self,
+        plans: Vec<ParseWork>,
+        pass: &mut Pass,
+    ) -> Result<(), EngineError> {
+        self.execute_plans_until(plans, pass, None)
+    }
+
+    pub(crate) fn execute_plans_until(
+        &mut self,
+        plans: Vec<ParseWork>,
+        pass: &mut Pass,
+        deadline: Option<Instant>,
+    ) -> Result<(), EngineError> {
+        let mut ready = Vec::with_capacity(plans.len());
         for plan in plans {
-            if self.archive.stop().is_cancelled()
-                || self.poll_request()
-                || self.work_deadline().is_some_and(|at| Instant::now() >= at)
-            {
+            if self.poll_request() || deadline.is_some_and(|at| Instant::now() >= at) {
                 break;
             }
-            let plan = self.admit(plan, pass)?;
-            activity::progressed();
-            admitted.extend(plan);
+            if let Some(plan) = self.admit(plan, pass)? {
+                ready.push(Ready::Parse(Box::new(plan)));
+            }
         }
-        self.execute_pool(admitted, pass)?;
+        self.run_ready(ready, pass, deadline)
+    }
+
+    fn run_ready(
+        &mut self,
+        mut ready: Vec<Ready>,
+        pass: &mut Pass,
+        deadline: Option<Instant>,
+    ) -> Result<(), EngineError> {
+        self.take_rollouts(&mut ready);
+        if ready.is_empty() {
+            return Ok(());
+        }
+        ready.sort_by_key(Ready::turn);
+        let mut live = ReadyLane::default();
+        let mut bulk = ReadyLane::default();
+        for work in ready {
+            let lane = if work.priority() == Priority::Live {
+                &mut live
+            } else {
+                &mut bulk
+            };
+            if work.capture() {
+                lane.capture.push_back(work);
+            } else {
+                lane.parse.push_back(work);
+            }
+        }
+        let mut active: HashMap<String, (PathBuf, ActiveJob)> = HashMap::new();
+        let deadline = deadline.or_else(|| {
+            self.requests
+                .as_ref()
+                .and_then(|requests| requests.live_until)
+        });
+        let workers = self.parse_workers()?;
+        let pool = &workers.pool;
+        let room = self.config.workers.max(1) * IN_POOL_PER_WORKER;
+        let capture_room = (self.config.workers / 2).max(1);
+        let export_room = (self.config.workers / 4).max(1);
+        let every = self.config.live_every;
+        let mut last_live = Instant::now();
+        let mut live_streak = 0;
+        let mut draining = false;
+        let mut refused = Vec::new();
+        loop {
+            let stopped = self.archive.stop().is_cancelled();
+            let expired = deadline.is_some_and(|at| Instant::now() >= at);
+            if !draining && (stopped || expired || self.poll_request()) {
+                draining = true;
+                if expired {
+                    workers
+                        .yielding
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                live = ReadyLane::default();
+                bulk = ReadyLane::default();
+                for input in pool.cancel_queued() {
+                    active.remove(&input);
+                }
+            }
+            if !draining && last_live.elapsed() >= every {
+                last_live = Instant::now();
+                let busy = active
+                    .values()
+                    .map(|(path, _)| path.as_path())
+                    .chain(live.capture.iter().chain(&bulk.capture).map(Ready::path))
+                    .collect();
+                let mut fresh: Vec<_> = self
+                    .live_captures(&busy, pass)?
+                    .into_iter()
+                    .map(|file| Ready::File(Box::new(file)))
+                    .collect();
+                self.take_rollouts(&mut fresh);
+                for work in fresh.into_iter().rev() {
+                    let queue = if work.priority() == Priority::Live {
+                        &mut live
+                    } else {
+                        &mut bulk
+                    };
+                    queue.capture.push_front(work);
+                }
+            }
+            while !draining && active.len() < room {
+                let captures = active
+                    .values()
+                    .filter(|(_, job)| {
+                        matches!(
+                            job,
+                            ActiveJob::File { holds_worker: true } | ActiveJob::Rollout(..)
+                        )
+                    })
+                    .count();
+                let exports = active
+                    .values()
+                    .filter(|(_, job)| matches!(job, ActiveJob::Export))
+                    .count();
+                let live_range = active.values().any(|(_, job)| matches!(job, ActiveJob::Range(parse) if parse.priority == Priority::Live));
+                let eligible = |work: &Ready| {
+                    !active.contains_key(work.input())
+                        && (!work.capture_holds_worker() || captures < capture_room)
+                        && (!matches!(work, Ready::Parse(plan) if plan.work == Work::Export)
+                            || exports < export_room
+                                && (work.priority() == Priority::Live
+                                    || !live_range
+                                    || live_streak >= LIVE_BURST))
+                };
+                let (first, second) = if live_streak >= LIVE_BURST {
+                    (&mut bulk, &mut live)
+                } else {
+                    (&mut live, &mut bulk)
+                };
+                let Some((queue, at)) = first
+                    .eligible(eligible)
+                    .or_else(|| second.eligible(eligible))
+                else {
+                    break;
+                };
+                let mut work = queue.remove(at).expect("a ready input");
+                let priority = work.priority();
+                let input = work.input().to_owned();
+                let path = work.path().to_path_buf();
+                let bytes = match &mut work {
+                    Ready::File(file) => file.memory(),
+                    Ready::Rollout(_) => 0,
+                    Ready::Parse(plan) => {
+                        if plan.work == Work::Range {
+                            self.load_stored(plan)?;
+                        }
+                        if plan.finished() {
+                            continue;
+                        }
+                        match plan.work {
+                            Work::Range => {
+                                let (from, to) = plan.next_range();
+                                to - from
+                            }
+                            Work::Replace => plan.size,
+                            Work::Export => 0,
+                        }
+                    }
+                };
+                if !pool.has_room(bytes) {
+                    queue.insert(at, work);
+                    break;
+                }
+                let (submitted, job) = match work {
+                    Ready::File(file) => {
+                        let mut context = self.source_read_context(
+                            &path,
+                            file.origin.name,
+                            polylogue_store::source_read::ReadRoute::NativeCapture,
+                        );
+                        context.facts = Some(file.facts);
+                        let holds_worker = file.holds_worker();
+                        (
+                            pool.submit_file(*file, context),
+                            ActiveJob::File { holds_worker },
+                        )
+                    }
+                    Ready::Rollout(capture) => {
+                        let turn = capture.turn;
+                        (
+                            pool.submit_capture(*capture),
+                            ActiveJob::Rollout(priority, turn),
+                        )
+                    }
+                    Ready::Parse(mut plan) => match plan.work {
+                        Work::Export => (pool.submit_export(*plan), ActiveJob::Export),
+                        Work::Replace => (pool.submit_chain(*plan), ActiveJob::Replace),
+                        Work::Range => {
+                            let submitted = pool.submit(plan.next_job());
+                            if submitted {
+                                pass.bytes_read += bytes;
+                            }
+                            (submitted, ActiveJob::Range(plan))
+                        }
+                    },
+                };
+                if !submitted {
+                    break;
+                }
+                active.insert(input, (path, job));
+                live_streak = if priority == Priority::Live {
+                    (live_streak + 1).min(LIVE_BURST)
+                } else {
+                    0
+                };
+            }
+            if active.is_empty() {
+                break;
+            }
+            let done = match workers
+                .done
+                .recv_timeout(every.max(Duration::from_millis(10)))
+            {
+                Ok(done) => done,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(EngineError::internal("the worker reply channel closed"));
+                }
+            };
+            activity::progressed();
+            let captured = matches!(
+                done,
+                pool::FinishedJob::File(_) | pool::FinishedJob::Captured(_)
+            );
+            let completion = match done {
+                pool::FinishedJob::File(file) => {
+                    active.remove(&file.work.input.id);
+                    self.finish_capture(*file, pass, draining)?
+                }
+                pool::FinishedJob::Captured(capture) => {
+                    let Some((path, ActiveJob::Rollout(priority, turn))) =
+                        active.remove(&capture.input)
+                    else {
+                        return Err(EngineError::internal(
+                            "rollout capture answered without active work",
+                        ));
+                    };
+                    match self.captured_rollout(*capture, pass) {
+                        Ok(true) if !draining => {
+                            let ready = self.stored_plan(&path)?;
+                            if let Some(mut plan) = ready {
+                                plan.priority = priority;
+                                plan.turn = turn;
+                                self.admit(plan, pass)?.map(Box::new)
+                            } else {
+                                None
+                            }
+                        }
+                        Ok(_) => None,
+                        Err(error) => {
+                            pass.errors.push(
+                                polylogue_model::Failure::new(path.display(), &error)
+                                    .doing("capture"),
+                            );
+                            None
+                        }
+                    }
+                }
+                pool::FinishedJob::Chain(done) => {
+                    active.remove(&done.plan.input.id);
+                    pass.bytes_read += done.bytes_read;
+                    self.finish_chain(done.plan, done.written, pass);
+                    None
+                }
+                pool::FinishedJob::Export(done) => {
+                    let pool::ExportDone { mut plan, outcome } = *done;
+                    active.remove(&plan.input.id);
+                    match outcome {
+                        Ok(read) => pass.bytes_read += read.bytes_read,
+                        Err(EngineError::Stopped) => {}
+                        Err(error) => self.chain_failed(&mut plan, "parse", error, pass),
+                    }
+                    None
+                }
+                pool::FinishedJob::Range(done) => {
+                    let Some((_, ActiveJob::Range(mut plan))) = active.remove(&done.input) else {
+                        return Err(EngineError::internal("range answered without active work"));
+                    };
+                    match &done.outcome {
+                        pool::JobOutcome::Cancelled(error)
+                        | pool::JobOutcome::WriteFailed(error) => {
+                            if let Some(error) = error {
+                                pass.errors.push(polylogue_model::Failure::new(
+                                    done.path.display(),
+                                    error,
+                                ));
+                            }
+                            None
+                        }
+                        pool::JobOutcome::Refused(error) => {
+                            let reason = error.as_ref().map_or_else(
+                                || "the writer refused its rows".to_owned(),
+                                |error| format!("the writer refused its rows: {error}"),
+                            );
+                            refused.push((plan, polylogue_model::ChainFailure::malformed(reason)));
+                            None
+                        }
+                        _ => {
+                            if let pool::JobOutcome::Failed { error, .. } = &done.outcome {
+                                pass.errors.push(polylogue_model::Failure::new(
+                                    done.path.display(),
+                                    error,
+                                ));
+                            }
+                            plan.apply(*done);
+                            (!plan.finished() && !draining).then_some(plan)
+                        }
+                    }
+                }
+            };
+            if let Some(plan) = completion {
+                // A fresh receipt may supersede a queued view of the same
+                // chain. Different chains of one input still keep their work.
+                if captured {
+                    let still_due = |work: &Ready| {
+                        !matches!(work, Ready::Parse(other)
+                        if other.input.id == plan.input.id && other.chain == plan.chain
+                            && other.size <= plan.size)
+                    };
+                    live.parse.retain(still_due);
+                    bulk.parse.retain(still_due);
+                }
+                let queue = if plan.priority == Priority::Live {
+                    &mut live
+                } else {
+                    &mut bulk
+                };
+                queue.parse.push_front(Ready::Parse(plan));
+            }
+        }
+        if deadline.is_some() {
+            workers
+                .yielding
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        pass.record_writes(self.flush_writes()?);
+        for (mut plan, failure) in refused {
+            self.record_failure(&mut plan, failure, pass);
+        }
+        self.parse_workers = Some(workers);
         if self.archive.stop().is_cancelled() {
             return Err(EngineError::Stopped);
         }
         Ok(())
     }
 
-    /// Runs admitted work on the pool, taking new live inputs between jobs.
-    pub(crate) fn execute_pool(
+    fn take_rollouts(&mut self, ready: &mut Vec<Ready>) {
+        ready.extend(
+            self.rollout_captures
+                .drain(..)
+                .map(|rollout| Ready::Rollout(Box::new(rollout))),
+        );
+    }
+
+    fn finish_capture(
         &mut self,
-        plans: Vec<Plan>,
+        captured: CapturedFile,
         pass: &mut Pass,
-    ) -> Result<(), EngineError> {
-        if plans.is_empty() && self.rollout_captures.is_empty() {
-            return Ok(());
+        draining: bool,
+    ) -> Result<Option<Box<ParseWork>>, EngineError> {
+        let CapturedFile {
+            work,
+            read,
+            stored,
+            metrics,
+            result,
+            from,
+            ..
+        } = captured;
+        pass.bytes_read += read + metrics.prefix_bytes;
+        pass.bytes_stored += stored;
+        pass.file_capture.add(metrics);
+        let state = self
+            .inputs
+            .get_mut(&work.path)
+            .expect("a captured file is tracked");
+        if let Some(chain) = work.chain {
+            state.stored = work.stored;
+            state.chain = Some(chain);
         }
-        let mut queues = ParseQueue::default();
-        for plan in plans {
-            queues.push_back(plan);
-        }
-        queues
-            .chains
-            .make_contiguous()
-            .sort_by_key(|plan| plan.priority == Priority::Bulk);
-        let deadline = self.work_deadline();
-        let workers = self.parse_workers()?;
-        let result = (|| {
-            let pool = &workers.pool;
-            let done_rx = &workers.done;
-            // Plans wait here and enter the pool a few at a time, so live inputs
-            // that arrive meanwhile can go ahead of what is still waiting.
-            let mut initial_paths: HashSet<_> = queues
-                .waiting
-                .iter()
-                .chain(&queues.chains)
-                .chain(&queues.exports)
-                .map(|plan| plan.path.clone())
-                .chain(
-                    self.rollout_captures
-                        .iter()
-                        .map(|capture| capture.path.clone()),
-                )
-                .collect();
-            let mut active: HashMap<PathBuf, ActiveJob> = HashMap::new();
-            let mut live_captures = 0;
-            let mut live_ranges = 0;
-            let mut live_chains = 0;
-            let mut ranges_since_chain = 0;
-            // Plans whose range the writer refused for its content; their
-            // failures are recorded once the pool's writes are flushed.
-            let mut refused: Vec<(Plan, polylogue_model::ChainFailure)> = Vec::new();
-            let mut checked = Instant::now();
-            let room = self.config.workers.max(1) * IN_POOL_PER_WORKER;
-            let every = self.config.live_every;
-            let mut stopping = false;
-            let mut yielding = false;
-            // Storing runs beside parsing: up to half the workers store
-            // rollouts while the rest parse, so stored bytes do not wait for
-            // the parse backlog and parsing does not wait for every input to
-            // be stored.
-            let capture_room = (self.config.workers / 2).max(1);
-            // Let the newest rollouts start before a serial export without
-            // delaying that export for the entire compressed backlog.
-            let mut bulk_captures = usize::MAX;
-            // Exports on workers, by path; at most a quarter of the workers.
-            let export_room = (self.config.workers / 4).max(1);
-            'work: loop {
-                let expired = deadline.is_some_and(|at| Instant::now() >= at);
-                if !yielding && (expired || self.poll_request()) {
-                    yielding = true;
-                    if expired {
-                        workers
-                            .yielding
-                            .store(true, std::sync::atomic::Ordering::Release);
-                    }
-                    // Retain the paths whose earlier ranges were stored.
-                    // Reload only their acknowledged state after draining.
-                    queues
-                        .waiting
-                        .retain(|plan| plan.tracked && plan.storing_started);
-                    queues.chains.clear();
-                    queues.exports.clear();
-                    self.rollout_captures.clear();
-                    // No worker read these jobs. The next turn revalidates them;
-                    // chunks already in hand keep their normal commit and ACK.
-                    Self::cancel_pool(pool, &mut active, &mut queues.waiting);
-                }
-                if !stopping && self.archive.stop().is_cancelled() {
-                    // What workers are parsing commits; nothing else starts.
-                    stopping = true;
-                    queues.waiting.clear();
-                    queues.chains.clear();
-                    queues.exports.clear();
-                    self.rollout_captures.clear();
-                    Self::cancel_pool(pool, &mut active, &mut queues.waiting);
-                }
-                if !stopping && !yielding && !initial_paths.is_empty() && checked.elapsed() >= every
-                {
-                    checked = Instant::now();
-                    // Drain the work this run was started to do, even when
-                    // there is a steady supply of new live input.
-                    let queued: Vec<_> = self
-                        .rollout_captures
-                        .iter()
-                        .map(|capture| (capture.path.clone(), capture.priority))
-                        .collect();
-                    let mut busy: HashSet<_> = active
-                        .keys()
-                        .map(PathBuf::as_path)
-                        .chain(queues.waiting.iter().map(|plan| plan.path.as_path()))
-                        .chain(queues.chains.iter().map(|plan| plan.path.as_path()))
-                        .chain(queues.exports.iter().map(|plan| plan.path.as_path()))
-                        .chain(queued.iter().filter_map(|(path, priority)| {
-                            (bulk_captures > 0 || *priority == Priority::Live)
-                                .then_some(path.as_path())
-                        }))
-                        .collect();
-                    initial_paths.retain(|path| busy.contains(path.as_path()));
-                    let live = if initial_paths.is_empty() {
-                        Ok(Vec::new())
-                    } else {
-                        busy.extend(queued.iter().map(|(path, _)| path.as_path()));
-                        self.live_plans(&busy, pass)
-                    };
-                    match live {
-                        Ok(live) => {
-                            for plan in live.into_iter().rev() {
-                                queues.push_front(plan);
-                            }
-                        }
-                        Err(e) => pass
-                            .errors
-                            .push(polylogue_model::Failure::new("live inputs", &e)),
-                    }
-                }
-                // A bulk export waits while live work is waiting or running:
-                // live inputs go before bulk work.
-                let live_pending = queues
-                    .waiting
-                    .iter()
-                    .chain(active.values().filter_map(ActiveJob::range))
-                    .chain(queues.chains.iter())
-                    .any(|plan| plan.priority == Priority::Live);
-                while !stopping
-                    && !yielding
-                    && active.len() < room
-                    && active
-                        .values()
-                        .filter(|job| matches!(job, ActiveJob::Export))
-                        .count()
-                        < export_room
-                {
-                    let first = first_turn(
-                        &queues.waiting,
-                        &queues.exports,
-                        &self.rollout_captures,
-                        &active,
+        match result {
+            Ok(()) => {
+                state.unread = None;
+                state.facts = Some(work.facts);
+                if let Some(chain) = work.chain {
+                    self.capture_referenced_files(
+                        work.origin,
+                        &work.input.id,
+                        chain,
+                        from..work.stored,
+                        pass,
                     );
-                    let Some(index) = queues.exports.iter().position(|plan| {
-                        (plan.priority == Priority::Live || !live_pending)
-                            && in_turn(plan.turn, first)
-                            && !active.contains_key(&plan.path)
-                            && !active.values().any(|job| job.captures(&plan.input.id))
-                    }) else {
-                        break;
-                    };
-                    let mut plan = queues.exports.remove(index).expect("a waiting export");
-                    if matches!(plan.source, pool::Bytes::File) {
-                        let mut context = self.source_read_context(
-                            &plan.path,
-                            plan.origin.name,
-                            polylogue_store::source_read::ReadRoute::NativeCapture,
-                        );
-                        context.facts = plan.facts;
-                        plan.source_read = Some(context);
-                    }
-                    let path = plan.path.clone();
-                    if !pool.submit_export(plan) {
-                        break;
-                    }
-                    active.insert(path, ActiveJob::Export);
                 }
-                while !stopping
-                    && !yielding
-                    && active.len() < room
-                    && active
-                        .values()
-                        .filter(|job| matches!(job, ActiveJob::Capture { .. }))
-                        .count()
-                        < capture_room
-                {
-                    // One input is captured or read by one worker at a time.
-                    let first = first_turn(
-                        &queues.waiting,
-                        &queues.exports,
-                        &self.rollout_captures,
-                        &active,
-                    );
-                    let eligible = |capture: &compressed::RolloutCapture| {
-                        (bulk_captures > 0 || capture.priority == Priority::Live)
-                            && in_turn(capture.turn, first)
-                            && !active.contains_key(&capture.path)
-                            && !active.values().any(|job| {
-                                job.captures(&capture.input)
-                                    || job
-                                        .range()
-                                        .is_some_and(|plan| plan.input.id == capture.input)
-                            })
-                    };
-                    let initial = || {
-                        self.rollout_captures.iter().position(|capture| {
-                            initial_paths.contains(&capture.path) && eligible(capture)
-                        })
-                    };
-                    let index = if live_captures >= LIVE_BURST && !initial_paths.is_empty() {
-                        initial().or_else(|| self.rollout_captures.iter().position(eligible))
-                    } else {
-                        self.rollout_captures.iter().position(eligible)
-                    };
-                    let Some(index) = index else {
-                        break;
-                    };
-                    let capture = self
-                        .rollout_captures
-                        .remove(index)
-                        .expect("a queued capture");
-                    let (path, input) = (capture.path.clone(), capture.input.clone());
-                    let turn = capture.turn;
-                    if capture.priority == Priority::Bulk {
-                        bulk_captures -= 1;
-                    }
-                    live_captures = if initial_paths.contains(&path) {
-                        0
-                    } else {
-                        (live_captures + 1).min(LIVE_BURST)
-                    };
-                    if !pool.submit_capture(capture) {
-                        break;
-                    }
-                    active.insert(path, ActiveJob::Capture { input, turn });
+                if !draining && let Some(mut plan) = self.stored_plan(&work.path)? {
+                    plan.priority = work.priority;
+                    plan.turn = work.turn;
+                    return Ok(self.admit(plan, pass)?.map(Box::new));
                 }
-                // Plans of an input being captured wait for its new bytes.
-                while !stopping && !yielding && active.len() < room {
-                    let first = first_turn(
-                        &queues.waiting,
-                        &queues.exports,
-                        &self.rollout_captures,
-                        &active,
-                    );
-                    let range_eligible = |plan: &Plan| {
-                        !active.contains_key(&plan.path)
-                            && !active.values().any(|job| job.captures(&plan.input.id))
-                            && in_turn(plan.turn, first)
-                    };
-                    let initial = || {
-                        queues.waiting.iter().position(|plan| {
-                            initial_paths.contains(&plan.path) && range_eligible(plan)
-                        })
-                    };
-                    let range = if live_ranges >= LIVE_BURST && !initial_paths.is_empty() {
-                        initial().or_else(|| queues.waiting.iter().position(range_eligible))
-                    } else {
-                        queues.waiting.iter().position(range_eligible)
-                    };
-                    let chain = if range.is_none() || ranges_since_chain >= LIVE_BURST {
-                        let eligible = |chain: &Plan| {
-                            !active.contains_key(&chain.path)
-                                && !queues.waiting.iter().any(|range| range.path == chain.path)
-                                && !active.values().any(|job| job.captures(&chain.input.id))
-                        };
-                        let initial = || {
-                            queues.chains.iter().position(|chain| {
-                                initial_paths.contains(&chain.path) && eligible(chain)
-                            })
-                        };
-                        if live_chains >= LIVE_BURST && !initial_paths.is_empty() {
-                            initial().or_else(|| queues.chains.iter().position(eligible))
-                        } else {
-                            queues.chains.iter().position(eligible)
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(index) = chain {
-                        let plan = &queues.chains[index];
-                        // As older work waits for space, let submitted jobs drain.
-                        if !active.is_empty() && !pool.has_room(plan.size - plan.parse_pos) {
-                            break;
-                        }
-                        let plan = queues.chains.remove(index).expect("waiting chain");
-                        let path = plan.path.clone();
-                        if !pool.submit_chain(plan) {
-                            break;
-                        }
-                        live_chains = if initial_paths.contains(&path) {
-                            0
-                        } else {
-                            (live_chains + 1).min(LIVE_BURST)
-                        };
-                        active.insert(path, ActiveJob::Replace);
-                        ranges_since_chain = 0;
-                        continue;
-                    }
-                    let Some(index) = range else {
-                        break;
-                    };
-                    let mut plan = queues.waiting.remove(index).expect("a waiting plan");
-                    if self.poll_request() {
-                        queues.waiting.push_front(plan);
-                        continue 'work;
-                    }
-                    if plan.finished() {
-                        self.finish_plan(plan, pass);
-                        continue;
-                    }
-                    // Leave the loop free to take a writer reply or notice a
-                    // changed path whenever another range occupies the memory.
-                    // This also applies to later ranges of an already started
-                    // file, whose next record may be larger than the last.
-                    let (start, end) = plan.next_range();
-                    if !active.is_empty() && !pool.has_room(end - start) {
-                        queues.waiting.insert(index, plan);
-                        break;
-                    }
-                    self.load_stored(&mut plan)?;
-                    if plan.work == Work::Replace {
-                        queues.push_front(plan);
-                        continue;
-                    }
-                    if plan.finished() {
-                        self.finish_plan(plan, pass);
-                        continue;
-                    }
-                    let (start, end) = plan.next_range();
-                    if !active.is_empty() && !pool.has_room(end - start) {
-                        queues.waiting.insert(index, plan);
-                        break;
-                    }
-                    let mut job = plan.next_job();
-                    if matches!(job.source, pool::Bytes::File) {
-                        let mut context = self.source_read_context(
-                            &job.path,
-                            &job.input.format,
-                            polylogue_store::source_read::ReadRoute::NativeCapture,
-                        );
-                        context.facts = plan.facts;
-                        job.source_read = Some(context);
-                    }
-                    let bytes = job.end - job.start;
-                    if !pool.submit(job) {
-                        // Stopped while waiting for room; the loop's next turn
-                        // takes back what is queued.
-                        break;
-                    }
-                    pass.bytes_read += bytes;
-                    ranges_since_chain = (ranges_since_chain + 1).min(LIVE_BURST);
-                    live_ranges = if initial_paths.contains(&plan.path) {
-                        0
-                    } else {
-                        (live_ranges + 1).min(LIVE_BURST)
-                    };
-                    active.insert(plan.path.clone(), ActiveJob::Range(plan));
-                }
-                if active.is_empty() {
-                    break;
-                }
-                let d = match done_rx.recv_timeout(every.max(Duration::from_millis(10))) {
-                    Ok(d) => d,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                };
-                activity::progressed();
-                let d = match d {
-                    pool::FinishedJob::Range(done) => *done,
-                    pool::FinishedJob::Chain(done) => {
-                        let finished = active.remove(&done.plan.path);
-                        debug_assert!(matches!(finished, Some(ActiveJob::Replace)));
-                        pass.bytes_read += done.bytes_read;
-                        self.finish_chain(done.plan, done.written, pass);
-                        continue;
-                    }
-                    pool::FinishedJob::Export(done) => {
-                        let pool::ExportDone { mut plan, outcome } = *done;
-                        let finished = active.remove(&plan.path);
-                        debug_assert!(matches!(finished, Some(ActiveJob::Export)));
-                        match outcome {
-                            Ok(read) => {
-                                pass.bytes_read += read.bytes_read;
-                                pass.bytes_stored += read.bytes_stored;
-                                self.finish_plan(plan, pass);
-                            }
-                            // Its committed deliveries stay; the next parse
-                            // continues after them.
-                            Err(EngineError::Stopped) => {}
-                            Err(error) if error.source_changed() => {
-                                self.retry_source(plan.path.clone(), pass);
-                            }
-                            Err(error) => {
-                                self.chain_failed(&mut plan, "parse", error, pass);
-                                self.finish_plan(plan, pass);
-                            }
-                        }
-                        continue;
-                    }
-                    pool::FinishedJob::Captured(captured) => {
-                        let Some(ActiveJob::Capture { turn, .. }) = active.remove(&captured.path)
-                        else {
-                            return Err(EngineError::internal(
-                                "rollout capture answered without an active job",
-                            ));
-                        };
-                        let path = captured.path.clone();
-                        let plan = match self.captured_rollout(*captured, pass) {
-                            Ok(Some(plan)) if !stopping && !yielding => plan,
-                            Ok(_) => continue,
-                            Err(error) => {
-                                pass.errors.push(
-                                    polylogue_model::Failure::new(path.display(), &error)
-                                        .doing("capture"),
-                                );
-                                continue;
-                            }
-                        };
-                        // Its bytes are durable: its parse goes next, in
-                        // place of any older plan of the same input, and
-                        // takes the capture's turn.
-                        let mut plan = plan;
-                        plan.turn = turn;
-                        queues.discard_input(&plan.input.id);
-                        if let Some(plan) = self.admit(plan, pass)? {
-                            queues.push_front(plan);
-                        }
-                        continue;
-                    }
-                };
-                let Some(ActiveJob::Range(mut plan)) = active.remove(&d.path) else {
-                    return Err(EngineError::internal(
-                        "range answered without an active job",
-                    ));
-                };
-                pass.bytes_read += d.capture.prefix_bytes;
-                pass.file_capture.add(d.capture);
-                match &d.outcome {
-                    pool::JobOutcome::Cancelled(error) => {
-                        pass.bytes_stored += d.stored;
-                        if let Some(error) = error {
-                            pass.errors
-                                .push(polylogue_model::Failure::new(d.path.display(), error));
-                        }
-                        continue;
-                    }
-                    pool::JobOutcome::Refused(error) => {
-                        // Reading this range again is refused again: the chain stops
-                        // at its cursor, failed with the writer's reason, until the
-                        // bytes or the parse change.
-                        if let Some(chain) = d.chain {
-                            plan.parser_chain = Some(chain);
-                            if d.end > plan.stored_upto {
-                                plan.stored_upto = d.end;
-                                plan.storing_started = true;
-                            }
-                        }
-                        let failure = polylogue_model::ChainFailure::malformed(match error {
-                            Some(error) => format!("the writer refused its rows: {error}"),
-                            None => "the writer refused its rows".to_owned(),
-                        });
-                        refused.push((plan, failure));
-                        continue;
-                    }
-                    pool::JobOutcome::WriteFailed(error) => {
-                        if let Some(error) = error {
-                            pass.errors
-                                .push(polylogue_model::Failure::new(d.path.display(), error));
-                        }
-                        if plan.tracked {
-                            self.refresh_confirmed_input(&plan.path)?;
-                        }
-                        continue;
-                    }
-                    pool::JobOutcome::Failed { error, .. } => {
-                        pass.bytes_stored += d.stored;
-                        pass.bytes_read += d.extra_source_read;
-                        // Replaced or rewritten since it was planned: the file is
-                        // planned again, from what it then holds, by the next
-                        // pass, which starts at once.
-                        if error.source_changed() {
-                            self.retry_source(d.path.clone(), pass);
-                        } else {
-                            pass.errors
-                                .push(polylogue_model::Failure::new(d.path.display(), error));
-                        }
-                    }
-                    pool::JobOutcome::Ok | pool::JobOutcome::Restart => {
-                        pass.bytes_stored += d.stored;
-                        pass.bytes_read += d.extra_source_read;
-                    }
-                }
-                let parsed = has_parse(plan.origin);
-                plan.apply(d, parsed);
-                if plan.finished() {
-                    let handoff = plan.work == Work::Capture
-                        && plan.tracked
-                        && !plan.failed
-                        && matches!(plan.source, pool::Bytes::File)
-                        && parsed;
-                    let handoff_path = handoff.then(|| plan.path.clone());
-                    let handoff_priority = plan.priority;
-                    let handoff_turn = plan.turn;
-                    self.finish_plan(plan, pass);
-                    if let Some(path) = handoff_path
-                        && !stopping
-                        && !yielding
-                        && let Some(mut stored) = self.stored_plan(&path)?
-                    {
-                        stored.priority = handoff_priority;
-                        stored.turn = handoff_turn;
-                        if stored.work != Work::Range {
-                            queues.push_front(stored);
-                        } else {
-                            let order = |plan: &Plan| {
-                                let mtime = plan.facts.map(|facts| facts.mtime_ns);
-                                (
-                                    plan.priority == Priority::Bulk,
-                                    plan.turn.unwrap_or(usize::MAX),
-                                    std::cmp::Reverse(mtime),
-                                )
-                            };
-                            let stored_order = order(&stored);
-                            let pos = queues
-                                .waiting
-                                .iter()
-                                .position(|other| {
-                                    matches!(other.source, pool::Bytes::File)
-                                        || order(other) > stored_order
-                                })
-                                .unwrap_or(queues.waiting.len());
-                            queues.waiting.insert(pos, stored);
-                        }
-                    }
+            }
+            Err(EngineError::Stopped) => self.retry_source(work.path, pass),
+            Err(error) if error.source_changed() => self.retry_source(work.path, pass),
+            Err(error) => {
+                // Archive rejection can pass even if the source has not
+                // changed. A failed source read waits for a new observation.
+                if matches!(error, EngineError::Store(_)) {
+                    self.retry_source(work.path.clone(), pass);
                 } else {
-                    // A rejected checkpoint can turn a continuation into a replacement.
-                    queues.push_front(plan);
+                    state.unread = Some(work.facts);
                 }
+                pass.errors.push(
+                    polylogue_model::Failure::new(work.path.display(), &error).doing("capture"),
+                );
             }
-            if deadline.is_some() {
-                workers
-                    .yielding
-                    .store(false, std::sync::atomic::Ordering::Release);
-            }
-            pass.record_writes(self.flush_writes()?);
-            if yielding && !stopping {
-                for plan in queues.waiting {
-                    if plan.tracked && plan.storing_started {
-                        self.refresh_confirmed_input(&plan.path)?;
-                    }
-                }
-            }
-            for (mut plan, failure) in refused {
-                self.record_failure(&mut plan, failure, pass);
-                self.finish_plan(plan, pass);
-            }
-            Ok(())
-        })();
-        // Workers kept after a run that drained them; a run that failed with
-        // tasks still out drops its workers, which finish them unread.
-        if result.is_ok() {
-            self.parse_workers = Some(workers);
         }
-        result
+        Ok(None)
     }
 
     /// The engine's parse pool, kept between runs. A loop answering
     /// requests shares its yield flag with the workers, so a pool made
     /// before that loop is replaced.
-    fn parse_workers(&mut self) -> Result<pool::Workers, EngineError> {
+    pub(crate) fn parse_workers(&mut self) -> Result<pool::Workers, EngineError> {
         let yielding = self.requests.as_ref().map(|requests| &requests.yielding);
         if let Some(workers) = self.parse_workers.take()
             && yielding.is_none_or(|flag| Arc::ptr_eq(flag, &workers.yielding))
@@ -2620,33 +2255,15 @@ impl Engine {
         })
     }
 
-    fn cancel_pool(
-        pool: &Pool,
-        active: &mut HashMap<PathBuf, ActiveJob>,
-        refresh: &mut std::collections::VecDeque<Plan>,
-    ) {
-        for path in pool.cancel_queued() {
-            if let Some(ActiveJob::Range(plan)) = active.remove(&path)
-                && plan.tracked
-                && plan.storing_started
-            {
-                // A cancelled range did not capture anything, but earlier
-                // ranges of this plan may have committed bytes.
-                refresh.push_back(plan);
-            }
-        }
-    }
-
     fn finish_chain(
         &mut self,
-        plan: Plan,
+        plan: ParseWork,
         written: Result<Option<u64>, EngineError>,
         pass: &mut Pass,
     ) {
         match written {
             Ok(Some(written)) => {
                 pass.messages_written += written;
-                self.finish_plan(plan, pass);
             }
             Ok(None) | Err(EngineError::Stopped) => {}
             Err(error) => {
@@ -2674,54 +2291,6 @@ impl Engine {
             polylogue_model::chain::ParseNeed::Extend { .. }
                 | polylogue_model::chain::ParseNeed::Whole
         ))
-    }
-
-    /// Records what a finished plan stored for its watched input.
-    pub(crate) fn finish_plan(&mut self, plan: Plan, pass: &mut Pass) {
-        // A parse that failed before the plan stored the rest of the file
-        // fails at the length the plan left stored: reading those bytes
-        // again would meet the same failure.
-        if let Some((failure, at)) = plan.failed_at.clone()
-            && plan.stored_upto > at
-            && let Err(error) = self.send_failure(&plan, failure, pass)
-        {
-            polylogue_store::log!(
-                warning,
-                "{}: recording the failure at the stored length: {error}",
-                plan.path.display()
-            );
-        }
-        if !plan.tracked {
-            return;
-        }
-        if let Some(st) = self.inputs.get_mut(&plan.path) {
-            let new_chain = matches!(plan.change, Change::First | Change::Rewritten);
-            if new_chain && plan.failed && !plan.storing_started {
-                // Planning a rewrite does not replace the committed checkpoint.
-                // A failed first read leaves its facts and parser intact.
-                st.unread = plan.facts;
-                return;
-            }
-            if new_chain {
-                st.stored = plan.stored_upto;
-                st.chain = plan.parser_chain;
-            } else {
-                st.stored = plan.stored_upto.max(st.stored);
-                if let Some(chain) = plan.parser_chain {
-                    st.chain = Some(chain);
-                }
-            }
-            if plan.failed && !plan.failure_recorded {
-                // Tried again when the bytes change; the facts stay old, so
-                // a change is still seen as one.
-                st.unread = plan.facts;
-                return;
-            }
-            // A failure the parse state records waits, like a record still
-            // being written, for changed bytes or a new parser version.
-            st.unread = None;
-            st.facts = plan.facts;
-        }
     }
 
     /// Runs passes after changes under watched locations, until stopped or,
@@ -3254,8 +2823,8 @@ impl Engine {
                 self.source_retries.remove(path);
             }
             let result = self
-                .plan_live_paths(&paths, &HashSet::new(), &mut pass)
-                .and_then(|plans| self.execute_plans(plans, &mut pass));
+                .capture_live_paths(&paths, &HashSet::new(), &mut pass)
+                .and_then(|files| self.execute_captures(files, &mut pass));
             self.requests.as_mut().expect("running inbox").live_until = None;
             pass.record_writes(self.flush_writes()?);
             scope.check()?;
@@ -3329,30 +2898,4 @@ fn refused_input(input: &str, reason: &str) -> polylogue_model::Failure {
         polylogue_model::Code::Import,
         reason,
     )
-}
-
-/// The earliest reading-order turn of bulk work not yet handed to the pool,
-/// counting a capture on a worker as its parse still to come.
-fn first_turn(
-    waiting: &std::collections::VecDeque<Plan>,
-    exports: &std::collections::VecDeque<Plan>,
-    captures: &std::collections::VecDeque<compressed::RolloutCapture>,
-    active: &HashMap<PathBuf, ActiveJob>,
-) -> Option<usize> {
-    waiting
-        .iter()
-        .chain(exports)
-        .filter_map(|plan| plan.turn)
-        .chain(captures.iter().filter_map(|capture| capture.turn))
-        .chain(active.values().filter_map(|job| match job {
-            ActiveJob::Capture { turn, .. } => *turn,
-            _ => None,
-        }))
-        .min()
-}
-
-/// Work outside the reading order goes when it can; ordered work goes in its
-/// turn.
-fn in_turn(turn: Option<usize>, first: Option<usize>) -> bool {
-    turn.is_none_or(|turn| first.is_none_or(|first| turn <= first))
 }

@@ -155,3 +155,47 @@ fn distinct_structured_values_remain_inspectable_versions() {
         );
     }
 }
+
+#[test]
+fn identical_complete_observations_share_content_without_sharing_source_coordinates() {
+    let w = test_archive();
+    let message = structured_message(false);
+    let first = batch(
+        "first",
+        Route::Live,
+        0,
+        vec![row(1, message.clone())],
+        &["hash-order"],
+    );
+    w.store_reading(first, Some(&SOURCE_RECORD)).unwrap();
+    // Place another message before the repeated value so packing the whole
+    // group cannot by itself give these observations the same address.
+    let earlier = text_message(
+        "earlier",
+        "hash-order",
+        Role::User,
+        "independent record",
+        None,
+    );
+    let mut second = batch(
+        "second",
+        Route::Capture,
+        0,
+        vec![row(1, earlier), row(2, message)],
+        &["hash-order"],
+    );
+    second.parse[0].prepare();
+    w.store_reading(second, Some(&SOURCE_RECORD)).unwrap();
+    w.writer.flush().unwrap();
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let rows = reader.query(
+        "SELECT count(*) AS observations, count(DISTINCT source_start) AS places,
+         count(DISTINCT printf('%d/%d/%d',content_group,content_start,content_length)) AS storage_values
+         FROM message_parse WHERE message_id='claude-code:hash-order'", &[],
+    ).unwrap();
+    assert_eq!(
+        rows[0],
+        serde_json::json!({"observations":2,"places":2,"storage_values":1})
+    );
+}

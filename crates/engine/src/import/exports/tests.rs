@@ -8,7 +8,7 @@ impl Engine {
     /// Delivers a stored export through the real writer with a test parser.
     pub(crate) fn execute_export(
         &self,
-        plan: &mut Plan,
+        plan: &mut ParseWork,
         parser: &mut dyn ExportParser,
         pass: &mut Pass,
     ) -> Result<(), EngineError> {

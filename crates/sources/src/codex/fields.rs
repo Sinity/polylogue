@@ -209,10 +209,7 @@ static AGENT_MESSAGE: Fields = Fields::new(
         ("content", Read(T::StringOrArray)),
         ("content[].type", Read(T::String)),
         ("content[].text", Read(T::String)),
-        (
-            "content[].encrypted_content",
-            Excluded("a message between agents only the API can read"),
-        ),
+        ("content[].encrypted_content", Read(T::String)),
         PASSTHROUGH,
     ],
 )

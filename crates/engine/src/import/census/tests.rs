@@ -211,7 +211,7 @@ fn a_census_counts_claude_code_messages_and_sessions_as_the_index_holds_them() {
             "user",
             "u1",
             None,
-            serde_json::json!({"message": {"role": "user", "content": "Plan it"}}),
+            serde_json::json!({"message": {"role": "user", "content": "ParseWork it"}}),
         ),
     );
     for (uuid, parent, block) in [

@@ -1,7 +1,7 @@
 //! A private run of the normal catch-up loop, followed by a switch at a
 //! serving turn boundary. Only the index and its workers change owners.
 
-use super::{Engine, EngineError, Lifetime, LoopMsg, SharedLoopStatus};
+use super::{Engine, EngineError, LoopMsg, Pass};
 use polylogue_store::archive::{MemoryBudget, writer::Position};
 use polylogue_store::{StoreError, WriterSender, activity};
 use std::sync::{Arc, RwLock, mpsc::SyncSender};
@@ -42,6 +42,7 @@ impl Engine {
         config.reads_sources = false;
         let writer = polylogue_store::Writer::start_prepared(&archive, prepared)?;
         let mut engine = Self::with_writer(config, archive, writer)?;
+        engine.resume_bundle_imports(&mut Pass::default())?;
         loop {
             let (mut candidate, replayed) = engine.replay_index()?;
             if candidate.writer.publish_prepared(replayed)? {
@@ -124,12 +125,20 @@ impl Engine {
             &self.archive.root.to_string_lossy(),
         )?;
         self.catch_up.sweep_again();
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let status = Arc::new(SharedLoopStatus::new(Default::default()));
-        let run = self.run(tx, rx, &status, Lifetime::UntilIdle, || {})?;
-        self.archive.stop().check()?;
-        if let Some(failure) = run
-            .work
+        let mut pass = Pass::default();
+        let stop = self.archive.stop().clone();
+        polylogue_store::cancellation::under(&stop, || -> Result<(), EngineError> {
+            if self.config.workers > 1 {
+                self.parse_workers = Some(self.parse_workers()?);
+            }
+            self.refresh_import_assets(&mut pass)?;
+            self.catch_up(&mut pass)?;
+            self.recompute_groups(&mut pass)?;
+            self.writer.derive()?;
+            Ok(())
+        })?;
+        stop.check()?;
+        if let Some(failure) = pass
             .errors
             .iter()
             .find(|failure| failure.cause != polylogue_model::Cause::Content)
@@ -140,11 +149,10 @@ impl Engine {
             ))
             .into());
         }
-        if run.work.more_work || !self.catch_up.covers(replay_through.inputs) {
-            return Err(StoreError::Invalid(
-                "index replay ended with unfinished work or an error".into(),
-            )
-            .into());
+        if !self.catch_up.covers(replay_through.inputs) {
+            return Err(
+                StoreError::Invalid("index replay ended with unfinished work".into()).into(),
+            );
         }
         let current = self.writer.archive_position();
         if current.index_covers(&replay_through) && replay_through.index_covers(&current) {

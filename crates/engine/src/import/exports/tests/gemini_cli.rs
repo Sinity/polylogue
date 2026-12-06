@@ -11,7 +11,7 @@ fn watched_gemini_turns_keep_tools_notices_and_header_facts_through_rewrites_and
             json!({"id":"u1","type":"user","content":if edited{"revised question"}else{"question"},"timestamp":"2026-05-17T12:00:00Z"}),
             json!({"id":"g1","type":"gemini","content":"Listing.","model":"example","timestamp":"2026-05-17T12:00:05Z",
                 "tokens":{"input":100,"output":7,"cached":60,"thoughts":20},
-                "thoughts":[{"subject":"Plan","description":"inspect files"}],
+                "thoughts":[{"subject":"ParseWork","description":"inspect files"}],
                 "toolCalls":[{"id":"call-1","name":"run_shell_command","args":{"command":"ls"},"status":"success",
                 "result":[{"functionResponse":{"response":{"output":"a\nb"}}}]}]}),
             json!({"id":"notice","type":"info","content":"Request cancelled."}),

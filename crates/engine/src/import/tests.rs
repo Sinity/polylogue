@@ -38,7 +38,7 @@ impl Engine {
         captured: StagedImport,
         facts: Option<FileFacts>,
         report: &mut ImportReport,
-    ) -> Result<Option<Plan>, EngineError> {
+    ) -> Result<Option<ParseWork>, EngineError> {
         let size = captured.prepared.len();
         let hash = captured.prepared.hash();
         let batch = self.import_batch(path, origin, captured.member, facts, hash, size);
@@ -59,14 +59,7 @@ impl Engine {
             report.imported.push(path.to_path_buf());
             report.pass.bytes_stored += size;
         }
-        self.stored_import_plan(
-            path,
-            origin,
-            (origin.open)(path).as_ref(),
-            input,
-            &stored,
-            facts,
-        )
+        self.stored_import_plan(path, origin, (origin.open)(path).as_ref(), input, &stored)
     }
 }
 
@@ -123,7 +116,7 @@ fn a_registered_import_retries_after_restart_without_storing_part_blobs() {
             .import_plan(&path, origin, captured, None, &mut report)
             .unwrap()
             .unwrap();
-        assert_eq!(plan.stored_upto, original.len() as u64);
+        assert_eq!(plan.size, original.len() as u64);
     }
     let (mut engine, _lock) = engine(&w, 64);
     let retry = engine
@@ -169,9 +162,7 @@ fn commit_import_prefix(
         result.unwrap();
     }
     let reader = engine.reads.reader().unwrap();
-    let state = reader
-        .chain_state(&plan.input.id, plan.parser_chain.unwrap())
-        .unwrap();
+    let state = reader.chain_state(&plan.input.id, plan.chain).unwrap();
     assert_eq!(state.version(), Some(origin.parse_version().as_str()));
     assert_eq!(state.parsed_to(), cursor);
     assert!(state.resume().is_some());
@@ -195,13 +186,8 @@ fn reimport_replaces_the_parse_written_by_an_older_parser() {
         .import_plan(&path, origin, captured, None, &mut ImportReport::default())
         .unwrap()
         .unwrap();
-    let mut batch = crate::plan::batch(
-        plan.input,
-        Change::Reparse {
-            chain: plan.parser_chain.unwrap(),
-        },
-        plan.size,
-    );
+    let mut batch =
+        crate::plan::batch(plan.input, Change::Reparse { chain: plan.chain }, plan.size);
     let obsolete = SessionId::parse("claude-code:obsolete").unwrap();
     let mut part = ParsePart::new(
         Output {
@@ -768,7 +754,7 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
     let mut report = ImportReport::default();
     for item in group(&reference) {
         reference
-            .store_import_group(vec![item], &[1], &mut report)
+            .store_import_group(vec![item], &[1], &mut report, &mut None)
             .unwrap();
     }
     assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
@@ -783,7 +769,7 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
         }
         let mut report = ImportReport::default();
         receiver
-            .store_import_group(items, &[1, 1], &mut report)
+            .store_import_group(items, &[1, 1], &mut report, &mut None)
             .unwrap();
         assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
         assert_eq!(batched.texts("session"), expected);

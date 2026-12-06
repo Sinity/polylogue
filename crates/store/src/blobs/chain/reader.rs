@@ -8,7 +8,11 @@ pub struct ChainReader {
 }
 impl ChainReader {
     pub(super) fn new(chain: StoredChain, store: Arc<Blobs>) -> Self {
-        let cursor = Cursor::forward(chain.length);
+        Self::at(chain, store, 0)
+    }
+
+    pub(super) fn at(chain: StoredChain, store: Arc<Blobs>, start: u64) -> Self {
+        let cursor = Cursor::range(start, chain.length);
         Self {
             chain,
             store,
@@ -36,9 +40,6 @@ pub(super) struct Cursor {
     left: u64,
 }
 impl Cursor {
-    pub fn forward(end: u64) -> Self {
-        Self::range(0, end)
-    }
     pub fn range(position: u64, end: u64) -> Self {
         Self {
             position,

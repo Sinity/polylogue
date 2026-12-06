@@ -21,7 +21,7 @@ pub mod resources;
 mod watch;
 
 use databases::Databases;
-use plan::{InputState, Plan};
+use plan::{InputState, ParseWork};
 use polylogue_model::LockExt;
 use polylogue_sources::{ORIGINS, OriginSpec, Support};
 use polylogue_store::{
@@ -40,6 +40,7 @@ mod chain_names;
 mod collectors;
 mod databases;
 mod failure_log;
+mod file_capture;
 mod import;
 mod source_read;
 pub use import::census::{
@@ -775,6 +776,8 @@ pub struct Engine {
     writer: Writer,
     reads: Arc<ReadPool>,
     import_reads: ReadPool,
+    /// Authored acquisition resumes once at open and after a failed import.
+    bundles_to_restore: bool,
     /// The existing archive scope that committed the cached confirmed state.
     read_scope: Option<polylogue_store::ReadScopeToken>,
     blobs: Arc<polylogue_store::blobs::Blobs>,
@@ -786,7 +789,6 @@ pub struct Engine {
     /// Where the catch-up sweep of pending stored chains stands.
     catch_up: catch_up::CatchUp,
     /// When an import's parse stops waiting and the import answers.
-    import_deadline: Option<Instant>,
     captures: Databases,
     /// Rollout captures waiting for a parse worker, the live ones first
     /// ([`compressed::RolloutCapture`]).
@@ -857,13 +859,13 @@ impl Engine {
             writer,
             reads,
             import_reads,
+            bundles_to_restore: true,
             read_scope: None,
             blobs,
             inputs: BTreeMap::new(),
             watched_loaded: false,
             unconfirmed_observations: Default::default(),
             catch_up: catch_up::CatchUp::new(parsing_position == 0),
-            import_deadline: None,
             captures: Databases::default(),
             rollout_captures: Default::default(),
             source_retries: Default::default(),
