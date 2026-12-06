@@ -11,7 +11,7 @@ use polylogue_store::{
     Batch,
     activity::{self, ActivityGuard},
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// Result of one watched-source and catch-up turn.
 struct TurnOutcome {
