@@ -8,7 +8,7 @@
     "d45d8b9e745b127f491ccc90d1ab03c74be904ed7a96684cf16436958c2f6bc7"
   ],
   "antigravity": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::antigravity::VERSION=1,crate::antigravity::cli::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1",
+    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::antigravity::VERSION=1,crate::antigravity::cli::VERSION=2,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1",
     "4782a10352c13ddce87d12b788b7183ef08be8ef35cfa1beafdf95c8eb3a00c0"
   ],
   "antigravity-database": [
@@ -16,7 +16,7 @@
     "f8a5181b0b459bcf64dd6ac43c60f0353d88a90a1ba244a976fc7f5772ec74ef"
   ],
   "antigravity-exports": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::antigravity::VERSION=1,crate::antigravity::cli::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1",
+    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::antigravity::VERSION=1,crate::antigravity::cli::VERSION=2,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1",
     "772aeaf490963ed1d9ba12440682a9730f823105dc2a36129b8433e3fe71cd64"
   ],
   "browser-capture": [
