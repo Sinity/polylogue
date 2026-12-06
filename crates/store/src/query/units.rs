@@ -1156,8 +1156,13 @@ pub(crate) fn import_job_holder(a: &Aliases, now: i64) -> String {
 /// Where a chat action stands at `now`, or its holder, by the model's rule.
 pub(crate) fn chat_action_part(a: &Aliases, now: i64, part: &str) -> String {
     let fold = a.expand(&format!(
-        "(SELECT pl_chat_action('{part}',{now},{{r}}.needs_approval,{{r}}_ev.kind,{{r}}_ev.phase,{{r}}_ev.by,{{r}}_ev.at ORDER BY {{r}}_ev.at, {{r}}_ev.request) \
-         FROM authored.chat_action_event {{r}}_ev WHERE {{r}}_ev.action={{r}}.id)"
+        concat!(
+            "(SELECT pl_chat_action('{part}',{now},{{r}}.needs_approval,{{r}}_ev.kind,{{r}}_ev.phase,{{r}}_ev.by,{{r}}_ev.at ORDER BY {order}) ",
+            "FROM authored.chat_action_event {{r}}_ev WHERE {{r}}_ev.action={{r}}.id)",
+        ),
+        order = crate::chat_actions::event_order!("{r}.execution", "{r}_ev", ""),
+        part = part,
+        now = now,
     ));
     if part == "state" {
         a.expand(&format!(
@@ -1176,8 +1181,16 @@ pub(crate) fn chat_action_holder(a: &Aliases, now: i64) -> String {
 pub(crate) const IMPORT_JOB_POSITION: &str = "(SELECT {r}_ev.provider_position FROM authored.import_job_event {r}_ev WHERE {r}_ev.job={r}.id AND {r}_ev.provider_position IS NOT NULL ORDER BY {r}_ev.at DESC, {r}_ev.request DESC LIMIT 1)";
 pub(crate) const IMPORT_JOB_UPDATED: &str = "coalesce((SELECT max({r}_ev.at) FROM authored.import_job_event {r}_ev WHERE {r}_ev.job={r}.id),{r}.created_at)";
 pub(crate) const CHAT_ACTION_UPDATED: &str = "coalesce((SELECT max({r}_ev.at) FROM authored.chat_action_event {r}_ev WHERE {r}_ev.action={r}.id),{r}.created_at)";
-pub(crate) const CHAT_ACTION_PHASE: &str = "coalesce((SELECT {r}_ev.phase FROM authored.chat_action_event {r}_ev WHERE {r}_ev.action={r}.id ORDER BY {r}_ev.at DESC, {r}_ev.request DESC LIMIT 1),'queued')";
-pub(crate) const CHAT_ACTION_DETAIL: &str = "(SELECT {r}_ev.detail FROM authored.chat_action_event {r}_ev WHERE {r}_ev.action={r}.id ORDER BY {r}_ev.at DESC, {r}_ev.request DESC LIMIT 1)";
+pub(crate) const CHAT_ACTION_PHASE: &str = concat!(
+    "coalesce((SELECT {r}_ev.phase FROM authored.chat_action_event {r}_ev WHERE {r}_ev.action={r}.id ORDER BY ",
+    crate::chat_actions::event_order!("{r}.execution", "{r}_ev", " DESC"),
+    " LIMIT 1),'queued')"
+);
+pub(crate) const CHAT_ACTION_DETAIL: &str = concat!(
+    "(SELECT {r}_ev.detail FROM authored.chat_action_event {r}_ev WHERE {r}_ev.action={r}.id ORDER BY ",
+    crate::chat_actions::event_order!("{r}.execution", "{r}_ev", " DESC"),
+    " LIMIT 1)"
+);
 pub(crate) const CHAT_ACTION_KIND: &str = "CASE WHEN {r}.stage_only THEN 'draft' ELSE 'submit' END";
 
 /// One of a job's counts as its latest event reports it.

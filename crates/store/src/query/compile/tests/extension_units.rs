@@ -199,12 +199,12 @@ fn chat_actions_unit_lists_turns() {
     );
     // A submit into an existing conversation waits for the operator.
     at(&mut f, 900_000, action("held", Some("conv-9"), true));
-    // Sending began, then the extension went quiet past its claim.
+    // Sending began after the clock stepped back, then the claim expired.
     at(&mut f, 800_000, action("sent", None, true));
     at(&mut f, 790_000, claim_action("tab-b"));
     at(
         &mut f,
-        780_000,
+        790_001,
         report_action("sent", "tab-b", "progress", "sending"),
     );
     // Claimed once the sending claim lapsed, before sending, and quiet

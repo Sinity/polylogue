@@ -39,6 +39,49 @@ fn new(id: &str, key: &str, needs_approval: bool) -> NewChatAction {
 }
 
 #[test]
+fn a_committed_send_cannot_be_reclaimed_after_the_clock_steps_back() {
+    for sending_at in [1_000, 999] {
+        let (_dir, _archive, _lock, writer, reads) = setup();
+        let write_at = |id: &str, at, change| {
+            let mut request = crate::fixture::authored::operator_request(id.into(), change);
+            request.at = polylogue_model::Timestamp::from_unix_ms(at).unwrap();
+            writer.archive().user(request)
+        };
+        let mut action = new("send", "send-once", false);
+        action.stage_only = false;
+        write_at("enqueue", 0, UserWrite::ChatEnqueue(action)).unwrap();
+        write_at("z-claim", 1_000, UserWrite::ChatClaim { by: "a".into() }).unwrap();
+        write_at(
+            "a-send",
+            sending_at,
+            UserWrite::ChatReport {
+                action: "send".into(),
+                by: "a".into(),
+                outcome: "progress".into(),
+                phase: "sending".into(),
+                detail: None,
+                receipt: None,
+            },
+        )
+        .unwrap();
+
+        let expired = 1_000 + CHAT_CLAIM_MS + 1;
+        assert!(matches!(
+            write_at("next", expired, UserWrite::ChatClaim { by: "b".into() }),
+            Err(StoreError::NotFound(_))
+        ));
+        let action = reads
+            .reader()
+            .unwrap()
+            .chat_action("send")
+            .unwrap()
+            .unwrap();
+        assert_eq!(action.status(expired), (ChatStatus::OutcomeUnknown, None));
+        assert_eq!(action.unconfirmed_submitter(expired), Some("a"));
+    }
+}
+
+#[test]
 fn one_action_is_out_at_a_time_and_a_resent_request_is_the_same_action() {
     let (_dir, _archive, _lock, writer, reads) = setup();
     let first = write(&writer, UserWrite::ChatEnqueue(new("a1", "k1", false))).unwrap();
