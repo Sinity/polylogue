@@ -16,6 +16,7 @@ use polylogue_store::staging::PreparedBatch;
 use polylogue_store::writer::Replacement;
 use polylogue_store::writer::WriterSender;
 use polylogue_store::{Batch, Change, InFlight, InputKey, Observation, ParsePart};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -1198,22 +1199,27 @@ pub(crate) fn run(
     }
     let started = std::time::Instant::now();
     let mut file_snapshot = None;
-    let read: Result<_, EngineError> = match &job.source {
-        Bytes::Import(source) => source
-            .locked()
+    let mut forward = None;
+    let read: Result<Cow<'_, [u8]>, EngineError> = match &job.source {
+        Bytes::Import(source) => forward
+            .insert(source.locked())
             .read_range(job.start, job.end)
+            .map(Cow::Borrowed)
             .map_err(EngineError::from),
         Bytes::Stored(chain) => chain
             .read_range(store.as_ref(), job.start, job.end)
+            .map(Cow::Owned)
             .map_err(EngineError::from),
         Bytes::File => match &job.source_read {
             Some(context) => native_range(&job, context.facts, archive, store, &mut out).map(
                 |(bytes, observed)| {
                     file_snapshot = Some(observed);
-                    bytes
+                    Cow::Owned(bytes)
                 },
             ),
-            None => read::read_range(&job.path, job.start, job.end).map_err(EngineError::from),
+            None => read::read_range(&job.path, job.start, job.end)
+                .map(Cow::Owned)
+                .map_err(EngineError::from),
         },
         Bytes::Unloaded { .. } => Err(EngineError::internal(
             "stored bytes were not loaded before their job",
@@ -1531,14 +1537,14 @@ pub(crate) fn run(
             vec![step]
         });
     if !out.outcome.is_cancelled()
-        && let Bytes::Import(source) = &job.source
+        && let Some(source) = &mut forward
     {
         let upto = if job.origin.support != polylogue_sources::Support::Kept {
             out.parsed_upto
         } else {
             job.end
         };
-        source.locked().consume(upto);
+        source.consume(upto);
     }
     if out.outcome.is_cancelled() {
         parse.clear();

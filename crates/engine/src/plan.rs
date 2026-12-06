@@ -148,9 +148,6 @@ pub(crate) struct Plan {
     pub(crate) source: pool::Bytes,
     /// A private view of the sampled bytes, acquired after concurrent growth.
     pub(crate) frozen_file: Option<crate::read::FrozenFile>,
-    /// The end of the last range parsed: once it reaches a copy's stop, the
-    /// parse has read every complete record the shared bytes hold.
-    pub(crate) read_to: u64,
     /// How the file's new bytes are recorded as read, for a task that
     /// stores them on a worker (an export's file).
     pub(crate) source_read: Option<crate::source_read::SourceReadContext>,
@@ -209,7 +206,6 @@ impl Plan {
             input_finished: false,
             source,
             frozen_file: None,
-            read_to: parse_pos,
             source_read: None,
         }
     }
@@ -301,7 +297,6 @@ impl Plan {
                 // Without the parse it continues, the chain is read again
                 // from its first byte, which gives the same parse.
                 self.parse_pos = 0;
-                self.read_to = 0;
                 self.parser_state = None;
                 self.names = None;
                 self.replace = true;
@@ -334,9 +329,6 @@ impl Plan {
         }
         self.parser_state = d.parser_state;
         self.names = d.names;
-        if parsed {
-            self.read_to = d.end;
-        }
         if !parsed {
             self.parse_pos = d.end;
         } else if d.parsed_upto > d.start {

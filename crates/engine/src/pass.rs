@@ -189,18 +189,6 @@ fn export_parser(plan: &Plan) -> Option<Box<dyn ExportParser>> {
     }
 }
 
-/// The path a stored chain's parser is chosen by: the recorded path bytes,
-/// or the recorded text when no bytes were recorded. Upkeep and the rebuild
-/// both choose by it, so both read a chain with the same parser.
-pub(crate) fn recorded_path(source: &polylogue_store::read::StoredSource) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
-    source
-        .path_bytes
-        .clone()
-        .map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes)))
-        .or_else(|| source.path.clone().map(PathBuf::from))
-}
-
 /// Why `origin`'s parser does not read the bytes recorded at `path`, when
 /// it does not.
 pub(crate) fn unread_path(origin: &OriginSpec, path: &Path) -> Option<String> {
@@ -1565,7 +1553,6 @@ impl Engine {
             input_finished: false,
             source: pool::Bytes::File,
             frozen_file,
-            read_to: 0,
             source_read: None,
         }))
     }
@@ -1626,97 +1613,65 @@ impl Engine {
         pass: &mut Pass,
     ) -> Result<(), EngineError> {
         let mut parse = Vec::new();
-        let watched: HashMap<String, PathBuf> =
-            if self.config.reads_sources && pending.iter().any(|chain| !chain.imported) {
-                self.inputs
-                    .iter()
-                    .map(|(path, st)| (st.input_id.clone(), path.clone()))
-                    .collect()
-            } else {
-                HashMap::new()
-            };
         for c in pending {
             if self.poll_request() {
                 break;
             }
             activity::progressed();
-            let stored_source =
-                c.imported || !self.config.reads_sources || !watched.contains_key(&c.input);
-            // Where the parse starts: on from the stored state, or from the
-            // first byte replacing the parse whole.
-            let from = match c.pending {
-                polylogue_model::chain::ParseNeed::Extend { from } => Some(from),
-                _ => None,
-            };
-            let (path, origin) = if stored_source {
-                let source = &c.source;
-                let Some(origin) = polylogue_sources::origin::by_name(&source.format)
-                    .filter(|origin| has_parse(origin))
-                else {
-                    continue;
-                };
-                // The recorded path chooses the parser. Without one, this
-                // input is refused with its reason and the pass goes on.
-                match recorded_path(source) {
-                    Some(path) => (path, origin),
-                    None => {
-                        let reason = "the stored input has no recorded path";
-                        let mut plan = self.reparse_plan(
-                            PathBuf::new(),
-                            origin,
-                            input_key(c.input.clone(), origin, c.imported),
-                            c.chain,
-                            c.stored,
-                            &c.state,
-                            c.state.parsed_to(),
-                            None,
-                            false,
-                            None,
-                        );
-                        pass.errors.push(refused_input(&c.input, reason));
-                        self.record_stop(
-                            &mut plan,
-                            polylogue_model::ChainFailure::refused(reason),
-                            pass,
-                        );
-                        continue;
-                    }
-                }
-            } else {
-                let Some(path) = watched.get(&c.input) else {
-                    continue;
-                };
-                let st = &self.inputs[path];
-                if c.current && st.unread.is_some() {
-                    continue;
-                }
-                (path.clone(), st.origin)
-            };
-            if !has_parse(origin) {
+            let Some(origin) =
+                polylogue_sources::origin::by_name(&c.format).filter(|origin| has_parse(origin))
+            else {
                 continue;
-            }
-            let tracked = self.config.reads_sources
-                && c.current
-                && !c.imported
-                && watched.get(&c.input) == Some(&path);
-            let facts = tracked
-                .then(|| self.inputs.get(&path).and_then(|st| st.facts))
-                .flatten();
+            };
+            let input = input_key(c.input, origin, c.imported);
+            let Some(path) = c.path else {
+                let reason = "the stored input has no recorded path";
+                let mut plan = self.reparse_plan(
+                    PathBuf::new(),
+                    origin,
+                    input,
+                    c.chain,
+                    c.stored,
+                    &c.state,
+                    c.state.parsed_to(),
+                    None,
+                    false,
+                    None,
+                );
+                pass.errors.push(refused_input(&plan.input.id, reason));
+                self.record_stop(
+                    &mut plan,
+                    polylogue_model::ChainFailure::refused(reason),
+                    pass,
+                );
+                continue;
+            };
+            // Live scheduling and watched-file bookkeeping are optional.
+            // They cannot change how the archive's bytes are parsed.
+            let watched = self.inputs.get(&path).filter(|st| {
+                self.config.reads_sources
+                    && c.current
+                    && !c.imported
+                    && st.input_id == input.id
+                    && st.origin.name == origin.name
+                    && st.unread.is_none()
+            });
+            let facts = watched.and_then(|st| st.facts);
+            let tracked = watched.is_some();
             let parser = (origin.open)(&path);
             let mut plan = self.reparse_plan(
                 path,
                 origin,
-                input_key(c.input.clone(), origin, c.imported),
+                input,
                 c.chain,
                 c.stored,
                 &c.state,
-                from.unwrap_or(0),
+                c.parse_from,
                 facts,
                 tracked,
                 parser.as_ref(),
             );
             plan.input_finished = c.imported;
-            // Replaying an unwatched chain is catch-up, even for a live source.
             if tracked && origin.arrival == polylogue_sources::Arrival::Live {
                 plan.priority = Priority::Live;
             }
@@ -1860,7 +1815,6 @@ impl Engine {
                 && let Some(resume) = state.resume()
             {
                 plan.parser_state = Some(resume.0.clone().unwrap_or(polylogue_model::Json::Null));
-                plan.read_to = plan.parse_pos;
                 decoded = false;
             } else {
                 plan.parse_pos = 0;

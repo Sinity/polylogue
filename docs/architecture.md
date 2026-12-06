@@ -553,8 +553,9 @@ the batch covers 200,000 rows, 512 MB of input or 20 seconds. A live change
 arriving while a catch-up batch is open is written into it and commits it,
 so it is readable as fast as with no catch-up running.
 
-Stored parsing keeps live commit priority for a current chain the daemon
-is watching. A rebuild from stored inputs groups those parses as catch-up.
+Stored parsing selects the parser from the archive's format and recorded
+path. It keeps live commit priority when that path is still watched for the
+current input. A rebuild from stored inputs groups those parses as catch-up.
 The capture relay validates groups that only replay stored ranges in one read
 of the durable inputs, then hands their parsed rows to the index writer.
 Groups that add bytes, including decoded attachments, use the capture writer.
