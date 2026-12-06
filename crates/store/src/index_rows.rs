@@ -182,6 +182,10 @@ fn column_expression(table: &str, column: &str) -> Option<String> {
         (_, "event_pk") => named("(SELECT id FROM event WHERE pk = t.{c})"),
         (_, "document_pk") => named("(SELECT id FROM document WHERE pk = t.{c})"),
         (_, "text_id") => named("(SELECT hex(hash) FROM text WHERE id = t.{c})"),
+        ("message_parse" | "document_parse", "text_keys") => named(
+            "(SELECT json_group_object(k.key, hex(x.hash) ORDER BY CAST(k.key AS INTEGER))
+              FROM json_each(t.{c}) k LEFT JOIN text x ON x.id=k.value)",
+        ),
         (_, "content_group" | "group_id") => {
             named("(SELECT hex(hash) FROM content_group WHERE id = t.{c})")
         }

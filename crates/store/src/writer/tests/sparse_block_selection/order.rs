@@ -245,7 +245,7 @@ fn metadata_order_has_an_id_tiebreak_and_never_reads_message_bodies() {
         .unwrap()
         .authorizer(Some(|context: AuthContext<'_>| match context.action {
             AuthAction::Read {
-                table_name: "block" | "text" | "message_parse" | "parse_text",
+                table_name: "block" | "text" | "message_parse",
                 ..
             } => Authorization::Deny,
             _ => Authorization::Allow,
