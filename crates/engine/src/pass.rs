@@ -25,6 +25,12 @@ struct TurnOutcome {
     watched_finished: bool,
 }
 
+struct ActiveCapture {
+    input: String,
+    /// The parse takes this place when the capture's bytes are stored.
+    turn: Option<usize>,
+}
+
 impl TurnOutcome {
     fn watched_done(pass: Pass) -> Self {
         Self {
@@ -2059,12 +2065,8 @@ impl Engine {
             // Exports on workers, by path; at most a quarter of the workers.
             let export_room = (self.config.workers / 4).max(1);
             let mut exporting: HashSet<PathBuf> = HashSet::new();
-            // Rollout captures on workers, by path, with the input each names.
-            let mut capturing: HashMap<PathBuf, String> = HashMap::new();
-            // The parse-order turn of each capture on a worker: its
-            // reading takes that turn once the capture is stored, so later
-            // turns wait for it (`Plan::turn`).
-            let mut capture_turns: HashMap<PathBuf, usize> = HashMap::new();
+            // The input and its place in parse order belong to one capture.
+            let mut capturing: HashMap<PathBuf, ActiveCapture> = HashMap::new();
             'work: loop {
                 let expired = deadline.is_some_and(|at| Instant::now() >= at);
                 if !yielding && (expired || self.poll_request()) {
@@ -2154,14 +2156,13 @@ impl Engine {
                     .any(|plan| plan.priority == Priority::Live);
                 while !stopping && !yielding && outstanding < room && exporting.len() < export_room
                 {
-                    let first =
-                        first_turn(&waiting, &exports, &self.rollout_captures, &capture_turns);
+                    let first = first_turn(&waiting, &exports, &self.rollout_captures, &capturing);
                     let Some(index) = exports.iter().position(|plan| {
                         (plan.priority == Priority::Live || !live_pending)
                             && in_turn(plan.turn, first)
                             && !running.contains_key(&plan.path)
                             && !exporting.contains(&plan.path)
-                            && !capturing.values().any(|input| *input == plan.input.id)
+                            && !capturing.values().any(|job| job.input == plan.input.id)
                     }) else {
                         break;
                     };
@@ -2185,13 +2186,12 @@ impl Engine {
                 while !stopping && !yielding && outstanding < room && capturing.len() < capture_room
                 {
                     // One input is captured or read by one worker at a time.
-                    let first =
-                        first_turn(&waiting, &exports, &self.rollout_captures, &capture_turns);
+                    let first = first_turn(&waiting, &exports, &self.rollout_captures, &capturing);
                     let eligible = |capture: &compressed::RolloutCapture| {
                         (bulk_captures > 0 || capture.priority == Priority::Live)
                             && in_turn(capture.turn, first)
                             && !capturing.contains_key(&capture.path)
-                            && !capturing.values().any(|input| *input == capture.input)
+                            && !capturing.values().any(|job| job.input == capture.input)
                             && !active_chains.contains(&capture.path)
                             && !running.contains_key(&capture.path)
                             && !running.values().any(|plan| plan.input.id == capture.input)
@@ -2226,18 +2226,14 @@ impl Engine {
                     if !pool.submit_capture(capture) {
                         break;
                     }
-                    if let Some(turn) = turn {
-                        capture_turns.insert(path.clone(), turn);
-                    }
-                    capturing.insert(path, input);
+                    capturing.insert(path, ActiveCapture { input, turn });
                     outstanding += 1;
                 }
                 // Plans of an input being captured wait for its new bytes.
                 while !stopping && !yielding && outstanding < room {
-                    let first =
-                        first_turn(&waiting, &exports, &self.rollout_captures, &capture_turns);
+                    let first = first_turn(&waiting, &exports, &self.rollout_captures, &capturing);
                     let range_eligible = |plan: &Plan| {
-                        !capturing.values().any(|input| *input == plan.input.id)
+                        !capturing.values().any(|job| job.input == plan.input.id)
                             && in_turn(plan.turn, first)
                     };
                     let initial = || {
@@ -2255,7 +2251,7 @@ impl Engine {
                             !active_chains.contains(&chain.path)
                                 && !running.contains_key(&chain.path)
                                 && !waiting.iter().any(|range| range.path == chain.path)
-                                && !capturing.values().any(|input| *input == chain.input.id)
+                                && !capturing.values().any(|job| job.input == chain.input.id)
                         };
                         let initial = || {
                             chains.iter().position(|chain| {
@@ -2390,8 +2386,7 @@ impl Engine {
                         continue;
                     }
                     pool::FinishedJob::Captured(captured) => {
-                        capturing.remove(&captured.path);
-                        let turn = capture_turns.remove(&captured.path);
+                        let turn = capturing.remove(&captured.path).and_then(|job| job.turn);
                         let path = captured.path.clone();
                         let plan = match self.captured_rollout(*captured, pass) {
                             Ok(Some(plan)) if !stopping && !yielding => plan,
@@ -2591,7 +2586,7 @@ impl Engine {
     fn cancel_pool(
         pool: &Pool,
         active_chains: &mut HashSet<PathBuf>,
-        capturing: &mut HashMap<PathBuf, String>,
+        capturing: &mut HashMap<PathBuf, ActiveCapture>,
         exporting: &mut HashSet<PathBuf>,
     ) -> usize {
         let cancelled = pool.cancel_queued();
@@ -3313,14 +3308,14 @@ fn first_turn(
     waiting: &std::collections::VecDeque<Plan>,
     exports: &std::collections::VecDeque<Plan>,
     captures: &std::collections::VecDeque<compressed::RolloutCapture>,
-    running: &HashMap<PathBuf, usize>,
+    running: &HashMap<PathBuf, ActiveCapture>,
 ) -> Option<usize> {
     waiting
         .iter()
         .chain(exports)
         .filter_map(|plan| plan.turn)
         .chain(captures.iter().filter_map(|capture| capture.turn))
-        .chain(running.values().copied())
+        .chain(running.values().filter_map(|job| job.turn))
         .min()
 }
 
