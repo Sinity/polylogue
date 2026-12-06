@@ -181,7 +181,7 @@ impl<'a> Compiler<'a> {
         };
         let cx = LoweringContext {
             measured,
-            top: Some(&top_level),
+            site: ranking::FilterSite::Answer(&top_level),
             similar: similar.as_ref().map(|(near, _)| near.text.as_str()),
             alternates: alternates.as_deref(),
         };

@@ -45,9 +45,7 @@ impl RowPurpose {
 pub(crate) struct LoweringContext<'l> {
     /// A measured population keeps the sessions a default would hide.
     pub measured: bool,
-    /// At the top level, where the first term over the search leg's index
-    /// ranks the rows.
-    pub top: Option<&'l TopLevel>,
+    pub(super) site: FilterSite<'l>,
     /// The `similar:` text the selection ranks by: a query in its
     /// conditions may rank by no other.
     pub similar: Option<&'l str>,
@@ -57,11 +55,18 @@ pub(crate) struct LoweringContext<'l> {
     pub alternates: Option<&'l [String]>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum FilterSite<'l> {
+    Answer(&'l TopLevel),
+    SearchScope,
+    Nested,
+}
+
 impl<'l> LoweringContext<'l> {
     pub fn plain(measured: bool) -> Self {
         Self {
             measured,
-            top: None,
+            site: FilterSite::Nested,
             similar: None,
             alternates: None,
         }
@@ -70,11 +75,23 @@ impl<'l> LoweringContext<'l> {
     /// The same selection below its top level: under OR, NOT, a relation
     /// or another unit's rows.
     pub fn inner(self) -> Self {
-        Self { top: None, ..self }
+        Self {
+            site: FilterSite::Nested,
+            ..self
+        }
     }
 
-    pub fn is_top(&self) -> bool {
-        self.top.is_some()
+    pub fn answer(self) -> Option<&'l TopLevel> {
+        match self.site {
+            FilterSite::Answer(top) => Some(top),
+            _ => None,
+        }
+    }
+
+    /// The outer WHERE only needs to distinguish matches. Nested conditions
+    /// preserve unknowns because an enclosing NOT can observe them.
+    pub fn requires_match(self) -> bool {
+        !matches!(self.site, FilterSite::Nested)
     }
 }
 
