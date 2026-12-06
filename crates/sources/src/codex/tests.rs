@@ -737,6 +737,8 @@ fn files_are_told_apart_by_name() {
     assert_eq!(f("history.jsonl"), Some(File::History));
     assert_eq!(f("session_index.jsonl"), Some(File::SessionIndex));
     assert_eq!(f("sessions/notes.jsonl"), None);
+    let non_ascii = format!("rollout-{}x.jsonl", "é".repeat(18));
+    assert_eq!(f(&non_ascii), Some(File::Rollout { thread: None }));
 }
 
 #[test]
@@ -1169,6 +1171,12 @@ fn a_rollout_is_named_by_its_header_in_either_shape() {
     assert_eq!(
         rollout_id(meta.as_bytes()).unwrap(),
         RecordedId::Named(THREAD.into())
+    );
+    let marked = format!("\u{feff}\n{meta}\n");
+    let read = ROLLOUT_ID.read;
+    assert_eq!(
+        read(&mut marked.as_bytes()).unwrap(),
+        RecordedId::Named(format!("codex:rollout:{THREAD}"))
     );
     let item = b"{\"type\":\"message\",\"id\":\"m1\",\"role\":\"user\"}\n";
     assert_eq!(

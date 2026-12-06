@@ -212,11 +212,11 @@ impl File {
             "session_index.jsonl" => Some(Self::SessionIndex),
             _ => {
                 let stem = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
-                // `rollout-<time>-<uuid>`: the UUID is the last 36 characters.
+                // `rollout-<time>-<uuid>`: the ASCII UUID occupies the last 36 bytes.
                 let thread = stem
                     .len()
                     .checked_sub(36)
-                    .map(|at| &stem[at..])
+                    .and_then(|at| stem.get(at..))
                     .filter(|t| t.chars().filter(|&c| c == '-').count() == 4)
                     .map(str::to_owned);
                 Some(Self::Rollout { thread })
