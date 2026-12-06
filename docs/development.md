@@ -30,7 +30,7 @@ GitHub runs these jobs in parallel for pull requests, pushes to master and manua
 | `nix` | `cargo xtask nix` checks Nix formatting, settings rendering and module evaluation. |
 | `browser` | `npm --prefix extension run check` runs lint, manifest validation and the JavaScript suite, including generating and checking release archives. |
 
-A pull request runs the full Rust suite on GitHub's merge commit. Its Nix job uses `--base HEAD^1` and runs Nix checks for changes to `nix/`, `flake.nix` or `flake.lock`. Protected staging can reuse the full Rust result when its tree, base and source head match a successful pull request attempt. Staging runs lint, Nix and browser checks on its own commit. Other exact-revision dispatches check everything.
+A pull request runs the full Rust suite on GitHub's merge commit. Its Nix job uses `--base HEAD^1` and runs Nix checks for changes to `nix/`, `flake.nix` or `flake.lock`. Protected staging can reuse the full Rust result and lint when its tree, base and source head match a successful pull request attempt. Staging runs Nix and browser checks on its own commit. Other exact-revision dispatches check everything.
 
 On a master push, `check` links to the successful staging attempt when its final pull request and Git tree match the push. Direct pushes, different trees and unavailable results run every check. Master still runs lint and publishes the shared build cache for subsequent runs.
 
