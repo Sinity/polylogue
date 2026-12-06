@@ -5,6 +5,7 @@
 use super::*;
 use polylogue_model::HasCause;
 use polylogue_model::chain::{ChainFacts, ChainState, ChainStatus, ParseNeed};
+use polylogue_sources::Parse;
 use polylogue_sources::origin::Arrival;
 use polylogue_store::staging::StoredInput;
 use std::collections::BTreeSet;
@@ -30,24 +31,6 @@ struct ImportItem {
     origin: &'static OriginSpec,
     facts: Option<FileFacts>,
     staged: StagedImport,
-}
-
-/// How an origin's parser reads a file.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ParserKind {
-    Lines,
-    Export,
-    Other,
-}
-
-impl ParserKind {
-    fn of(origin: &OriginSpec, path: &Path) -> Self {
-        match (origin.open)(path) {
-            Some(polylogue_sources::Parse::Lines(_)) => Self::Lines,
-            Some(polylogue_sources::Parse::Export(_)) => Self::Export,
-            _ => Self::Other,
-        }
-    }
 }
 
 /// One path of an import while its members arrive.
@@ -617,8 +600,8 @@ impl Engine {
         let mut lines: Vec<Plan> = Vec::with_capacity(LINE_PLANS);
         for ((at, origin, facts, input), outcome) in metadata.into_iter().zip(outcomes) {
             // The parser is opened once per member, to learn how it reads.
-            let reads = ParserKind::of(origin, &at);
-            let batch_lines = reads == ParserKind::Lines;
+            let parser = (origin.open)(&at);
+            let batch_lines = matches!(parser, Some(Parse::Lines(_)));
             if !batch_lines
                 || outcome.is_err()
                 || lines.len() == LINE_PLANS
@@ -648,7 +631,7 @@ impl Engine {
                 report.imported.push(at.clone());
                 report.pass.bytes_stored += stored.length;
             }
-            let plan = self.stored_import_plan(&at, origin, reads, input, &stored, facts);
+            let plan = self.stored_import_plan(&at, origin, parser.as_ref(), input, &stored, facts);
             if plan.is_err() {
                 self.execute_plans(std::mem::take(&mut lines), &mut report.pass)?;
             }
@@ -797,12 +780,11 @@ impl Engine {
         &self,
         path: &Path,
         origin: &'static OriginSpec,
-        reads: ParserKind,
+        parser: Option<&Parse>,
         input: InputKey,
         stored: &StoredInput,
         facts: Option<FileFacts>,
     ) -> Result<Option<Plan>, EngineError> {
-        let size = stored.length;
         if origin.support != Support::Parsed {
             return Ok(None);
         }
@@ -816,54 +798,23 @@ impl Engine {
             polylogue_model::chain::ChainState::Unparsed
         };
         let need = polylogue_model::chain::parse_need(&state, &import_chain_facts(origin, stored));
-        if need == ParseNeed::No {
-            return Ok(None);
-        }
-        // A line import interrupted at a record boundary goes on from there.
-        let resume_from = match need {
-            ParseNeed::Extend { from }
-                if reads == ParserKind::Lines && (1..size).contains(&from) =>
-            {
-                from
-            }
-            _ => 0,
+        let from = match need {
+            ParseNeed::Extend { from } => from,
+            ParseNeed::Whole => 0,
+            ParseNeed::No | ParseNeed::Remove => return Ok(None),
         };
-        let interrupted_lines = resume_from > 0;
-        let source = if interrupted_lines {
-            // The ordinary stored-input loader reopens this checkpoint and
-            // starts range reads at its confirmed cursor.
-            pool::Bytes::Unloaded {
-                chain: stored.chain,
-                length: size,
-                decoded: false,
-            }
-        } else {
-            let chain = self
-                .import_reads
-                .reader()?
-                .stored_chain(&input.id, stored.chain, size)?;
-            if reads == ParserKind::Export {
-                pool::Bytes::Stored(Arc::new(chain))
-            } else {
-                pool::Bytes::Import(Arc::new(Mutex::new(read::ImportedBlobReader::from_chain(
-                    chain,
-                    Arc::clone(&self.blobs),
-                ))))
-            }
-        };
-        let mut plan = Plan::stored(
+        let mut plan = self.reparse_plan(
             path.to_path_buf(),
             origin,
             input,
-            Change::Unchanged,
+            stored.chain,
+            stored.length,
+            &state,
+            from,
             facts,
-            size,
-            resume_from,
-            source,
-            self.config.chunk,
             false,
+            parser,
         );
-        plan.parser_chain = Some(stored.chain);
         plan.input_finished = true;
         // The operator is waiting on an import.
         plan.priority = Priority::Live;

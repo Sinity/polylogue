@@ -16,10 +16,11 @@ fn plan(home: &ClaudeHome, bytes: &[u8]) -> (Engine, polylogue_store::ArchiveLoc
     let captured =
         StagedImport::stream(&engine.archive, &mut fs::File::open(&path).unwrap()).unwrap();
     let origin = polylogue_sources::origin::by_name("chatgpt").unwrap();
-    let plan = engine
+    let mut plan = engine
         .import_plan(&path, origin, captured, None, &mut ImportReport::default())
         .unwrap()
         .unwrap();
+    engine.load_stored(&mut plan).unwrap();
     (engine, lock, plan)
 }
 

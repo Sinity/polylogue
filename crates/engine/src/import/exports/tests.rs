@@ -12,6 +12,7 @@ impl Engine {
         parser: &mut dyn ExportParser,
         pass: &mut Pass,
     ) -> Result<(), EngineError> {
+        self.load_stored(plan)?;
         let read = deliver_export(
             plan,
             parser,

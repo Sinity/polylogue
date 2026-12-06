@@ -1637,7 +1637,6 @@ impl Engine {
         pending: Vec<polylogue_store::read::PendingChain>,
         pass: &mut Pass,
     ) -> Result<(), EngineError> {
-        let mut replacements = Vec::new();
         let mut parse = Vec::new();
         let watched: HashMap<String, PathBuf> =
             if self.config.reads_sources && pending.iter().any(|chain| !chain.imported) {
@@ -1670,21 +1669,12 @@ impl Engine {
                 };
                 // The recorded path chooses the parser. Without one, this
                 // input is refused with its reason and the pass goes on.
-                let path = match recorded_path(source) {
-                    None => Err((
-                        PathBuf::new(),
-                        "the stored input has no recorded path".to_owned(),
-                    )),
-                    Some(path) => match unread_path(origin, &path) {
-                        Some(reason) => Err((path, reason)),
-                        None => Ok(path),
-                    },
-                };
-                match path {
-                    Ok(path) => (path, origin),
-                    Err((path, reason)) => {
+                match recorded_path(source) {
+                    Some(path) => (path, origin),
+                    None => {
+                        let reason = "the stored input has no recorded path";
                         let mut plan = self.reparse_plan(
-                            path,
+                            PathBuf::new(),
                             origin,
                             input_key(c.input.clone(), origin, c.imported),
                             c.chain,
@@ -1693,8 +1683,9 @@ impl Engine {
                             c.state.parsed_to(),
                             None,
                             false,
+                            None,
                         );
-                        pass.errors.push(refused_input(&c.input, &reason));
+                        pass.errors.push(refused_input(&c.input, reason));
                         self.record_stop(
                             &mut plan,
                             polylogue_model::ChainFailure::refused(reason),
@@ -1723,6 +1714,7 @@ impl Engine {
             let facts = tracked
                 .then(|| self.inputs.get(&path).and_then(|st| st.facts))
                 .flatten();
+            let parser = (origin.open)(&path);
             let mut plan = self.reparse_plan(
                 path,
                 origin,
@@ -1733,22 +1725,14 @@ impl Engine {
                 from.unwrap_or(0),
                 facts,
                 tracked,
+                parser.as_ref(),
             );
             plan.input_finished = c.imported;
             // Replaying an unwatched chain is catch-up, even for a live source.
             if tracked && origin.arrival == polylogue_sources::Arrival::Live {
                 plan.priority = Priority::Live;
             }
-            if from.is_none() && replaces(&c.state, origin) {
-                plan.replace = true;
-                replacements.push(plan);
-                continue;
-            }
             parse.push(plan);
-        }
-        self.execute_pool(Vec::new(), replacements, Vec::new(), pass)?;
-        if self.yielding() {
-            return Ok(());
         }
         // Group stored chains into rounds with at most one chain per path,
         // preserving order within each path for the parse pool.
@@ -1836,6 +1820,7 @@ impl Engine {
             from,
             facts,
             true,
+            (origin.open)(path).as_ref(),
         );
         // A watched path planned to be read counts as looked at.
         self.planned.insert(path.to_path_buf());
@@ -1848,7 +1833,7 @@ impl Engine {
     /// reads whole documents always starts at 0. The parser state itself is
     /// restored as the plan starts ([`Engine::load_stored`]).
     #[allow(clippy::too_many_arguments)]
-    fn reparse_plan(
+    pub(super) fn reparse_plan(
         &self,
         path: PathBuf,
         origin: &'static OriginSpec,
@@ -1859,10 +1844,9 @@ impl Engine {
         from: u64,
         facts: Option<FileFacts>,
         tracked: bool,
+        parser: Option<&polylogue_sources::Parse>,
     ) -> Plan {
-        let parser = (origin.open)(&path);
-        let resumes = matches!(parser, Some(polylogue_sources::Parse::Lines(_)))
-            || parser.as_ref().is_some_and(|p| p.is_capture_log());
+        let resumes = parser.is_some_and(polylogue_sources::Parse::reads_in_order);
         let parse_pos = if resumes { from } else { 0 };
         let export = matches!(parser, Some(polylogue_sources::Parse::Export(_)));
         let mut plan = Plan::stored(
@@ -1886,7 +1870,7 @@ impl Engine {
     }
 
     /// Opens stored bytes and restores the parser's state, when resuming.
-    fn load_stored(&self, plan: &mut Plan) -> Result<(), EngineError> {
+    pub(super) fn load_stored(&self, plan: &mut Plan) -> Result<(), EngineError> {
         if matches!(plan.source, pool::Bytes::File) {
             if plan.parser_state.is_none()
                 && plan.parse_pos > 0

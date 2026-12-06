@@ -62,7 +62,7 @@ impl Engine {
         self.stored_import_plan(
             path,
             origin,
-            super::ParserKind::of(origin, path),
+            (origin.open)(path).as_ref(),
             input,
             &stored,
             facts,
@@ -159,6 +159,7 @@ fn commit_import_prefix(
         .import_plan(path, origin, captured, None, &mut ImportReport::default())
         .unwrap()
         .unwrap();
+    engine.load_stored(&mut plan).unwrap();
     let job = plan.next_job();
     assert_eq!((job.start, job.end), (0, cursor));
     let (batch, done) = pool::run(job, &engine.archive, &engine.blobs, true, None);
@@ -174,6 +175,86 @@ fn commit_import_prefix(
     assert_eq!(state.version(), Some(origin.parse_version().as_str()));
     assert_eq!(state.parsed_to(), cursor);
     assert!(state.resume().is_some());
+}
+
+#[test]
+fn reimport_replaces_the_parse_written_by_an_older_parser() {
+    use polylogue_model::{Output, Session, SessionId, SessionKind};
+    use polylogue_store::staging::PreparedBatch;
+    use polylogue_store::writer::ParsePart;
+    use polylogue_testkit::{ClaudeHome, claude_user};
+
+    let home = ClaudeHome::new();
+    let path = home.dir.path().join("old-parser.jsonl");
+    let original = claude_user("user", "correct", "original from the archive");
+    std::fs::write(&path, &original).unwrap();
+    let (mut engine, _lock) = engine(&home, 64);
+    let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
+    let captured = StagedImport::stream(&engine.archive, original.as_bytes()).unwrap();
+    let plan = engine
+        .import_plan(&path, origin, captured, None, &mut ImportReport::default())
+        .unwrap()
+        .unwrap();
+    let mut batch = crate::plan::batch(
+        plan.input,
+        Change::Reparse {
+            chain: plan.parser_chain.unwrap(),
+        },
+        plan.size,
+    );
+    let obsolete = SessionId::parse("claude-code:obsolete").unwrap();
+    let mut part = ParsePart::new(
+        Output {
+            sessions: vec![Session::new(obsolete.clone(), SessionKind::Main)],
+            ..Default::default()
+        },
+        Default::default(),
+        0..plan.size,
+        true,
+    );
+    part.parse_version = "obsolete-parser".into();
+    batch.parse.push(part);
+    for result in engine
+        .writer
+        .store_group(vec![PreparedBatch {
+            batch,
+            files: Vec::new(),
+        }])
+        .unwrap()
+    {
+        result.unwrap();
+    }
+    assert!(
+        engine
+            .reads
+            .reader()
+            .unwrap()
+            .session(&obsolete)
+            .unwrap()
+            .is_some()
+    );
+
+    let report = engine
+        .import_with_options(
+            std::slice::from_ref(&path),
+            &ImportOptions {
+                origin: Some("claude-code".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+    assert_eq!(report.already_stored, [path]);
+    assert_eq!(home.texts("correct"), ["original from the archive"]);
+    assert!(
+        engine
+            .reads
+            .reader()
+            .unwrap()
+            .session(&obsolete)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
