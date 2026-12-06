@@ -340,16 +340,40 @@ impl Writer {
     /// Starts the archive writer and the index writer of `archive` with
     /// `bytes` as its byte store.
     pub fn start_with(archive: &Archive, bytes: Arc<dyn crate::bytes::Bytes>) -> Result<Self> {
+        let files = archive.index_files_at(&archive.index_db())?;
+        Self::start_on(archive, bytes, files)
+    }
+
+    /// Starts the ordinary writers with the catalog still private.
+    pub fn start_prepared(
+        archive: &Archive,
+        prepared: crate::archive::index_build::PreparedReplacement,
+    ) -> Result<Self> {
+        let files = prepared.0;
+        if files.path.parent().and_then(std::path::Path::parent)
+            != Some(&archive.paths.index_dir().canonicalize()?)
+        {
+            return Err(StoreError::invalid(
+                "the prepared index belongs to another location",
+            ));
+        }
+        Self::start_on(
+            archive,
+            Arc::new(crate::bytes::Segments::start(archive)?),
+            files,
+        )
+    }
+
+    fn start_on(
+        archive: &Archive,
+        bytes: Arc<dyn crate::bytes::Bytes>,
+        files: Arc<IndexFiles>,
+    ) -> Result<Self> {
         let commits = crate::completion::CommitEvents::default();
         let archive_writer =
             crate::archive::writer::ArchiveWriter::start(archive, commits.clone())?;
         let archive_sender = archive_writer.sender();
-        let index = IndexWriter::start(
-            archive,
-            archive.index_files_at(&archive.index_db())?,
-            archive_writer.commit_reader(),
-            commits,
-        )?;
+        let index = IndexWriter::start(archive, files, archive_writer.commit_reader(), commits)?;
         let capture =
             capture::CaptureQueue::start(archive, archive_sender.clone(), Arc::clone(&bytes))?;
         let sender = WriterSender {
@@ -364,6 +388,25 @@ impl Writer {
             archive: Some(archive_writer),
             index,
         })
+    }
+
+    /// Selects this writer's prepared index once it has read the archive
+    /// through the same position the writer has committed.
+    pub fn publish_prepared(&self, replayed: Position) -> Result<bool> {
+        self.sender.capture.wait_handed_on();
+        let current = self.archive_position();
+        if !current.index_covers(&replayed) || !replayed.index_covers(&current) {
+            return Ok(false);
+        }
+        if !self.sender.followed_position().index_covers(&replayed) {
+            return Ok(false);
+        }
+        let archive = &self.index.queue.location;
+        if archive.index_db().canonicalize().ok().as_ref() == Some(&self.index.files.path) {
+            return Ok(true);
+        }
+        self.sync_index()?;
+        archive.publish_replacement(&self.index.files, replayed, || {})
     }
 
     /// A cheap handle the parse pool's threads send through.

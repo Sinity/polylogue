@@ -31,6 +31,28 @@ impl Drop for WakeOnExit {
 }
 
 impl Engine {
+    /// Starts the writers on a prepared index, replays intervening commits
+    /// and selects it before the daemon starts accepting requests.
+    pub fn open_prepared_index(
+        mut config: super::Config,
+        archive: polylogue_store::Archive,
+        prepared: polylogue_store::archive::index_build::PreparedReplacement,
+    ) -> Result<Self, EngineError> {
+        let reads_sources = config.reads_sources;
+        config.reads_sources = false;
+        let writer = polylogue_store::Writer::start_prepared(&archive, prepared)?;
+        let mut engine = Self::with_writer(config, archive, writer)?;
+        loop {
+            let (mut candidate, replayed) = engine.replay_index()?;
+            if candidate.writer.publish_prepared(replayed)? {
+                candidate.config.reads_sources = reads_sources;
+                candidate.collect_indexes = true;
+                return Ok(candidate);
+            }
+            engine = candidate;
+        }
+    }
+
     pub(super) fn replacement_ready(&self) -> bool {
         self.replacement
             .as_ref()

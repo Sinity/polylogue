@@ -261,16 +261,17 @@ impl Archive {
         root: &Path,
         step: impl FnMut(&'static str),
     ) -> Result<(Self, ArchiveLock)> {
-        Self::open_with_prepared_index(root, None, step)
+        let (archive, lock, _) = Self::open_with_prepared_index(root, None, step)?;
+        Ok((archive, lock))
     }
 
-    /// Opens the archive's writer and optionally selects a prepared index
-    /// directory. The old selector remains in place until validation and sync.
+    /// Opens the archive's writer and optionally checks a prepared index
+    /// directory. Its writer will catch up before selecting it.
     pub fn open_with_prepared_index(
         root: &Path,
         prepared: Option<&std::ffi::OsStr>,
         mut step: impl FnMut(&'static str),
-    ) -> Result<(Self, ArchiveLock)> {
+    ) -> Result<(Self, ArchiveLock, Option<index_build::PreparedReplacement>)> {
         let archive = Self::at(root);
         step("locking the archive");
         metadata::check_layout(&archive.paths)?;
@@ -328,14 +329,16 @@ impl Archive {
         if changed {
             metadata::write(&archive.paths, &json)?;
         }
-        if let Some(directory) = prepared {
-            step("selecting the prepared index");
-            index_build::adopt_prepared(&archive, directory)?;
-        }
-        index_build::prepare(&archive, &mut step)?;
-        step("collecting unused index files");
-        index_build::sweep(&archive)?;
-        Ok((archive, lock))
+        let replacement = if let Some(directory) = prepared {
+            step("checking the prepared index");
+            Some(index_build::open_prepared(&archive, directory)?)
+        } else {
+            index_build::prepare(&archive, &mut step)?;
+            step("collecting unused index files");
+            index_build::sweep(&archive)?;
+            None
+        };
+        Ok((archive, lock, replacement))
     }
 
     /// The archive's recorded mode, read without opening or creating a database.

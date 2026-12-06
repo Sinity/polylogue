@@ -147,15 +147,36 @@ fn selecting_a_prepared_index_keeps_started_readers_and_accepts_a_restarted_sele
         "[\"session\"]",
     )
     .unwrap();
-    assert!(adopt_prepared(&archive, &candidate).is_err());
+    assert!(open_prepared(&archive, &candidate).is_err());
     assert_eq!(archive.index_db().canonicalize().unwrap(), old);
     crate::meta_set(&conn, crate::schema::groups::RECOMPUTE_QUEUE, "[]").unwrap();
     drop(conn);
     drop(lock);
     drop(replacement);
 
-    let (selected, lock) =
+    let (selected, lock, prepared) =
         Archive::open_with_prepared_index(dir.path(), Some(&candidate), |_| {}).unwrap();
+    assert_eq!(selected.index_db().canonicalize().unwrap(), old);
+    let writer = crate::Writer::start_prepared(&selected, prepared.unwrap()).unwrap();
+    let replayed = writer.archive_position();
+    crate::fault::arm(
+        "index.install.before_rename",
+        &dir.path().to_string_lossy(),
+        crate::fault::Action::Fail,
+        0,
+        1,
+    );
+    assert!(writer.publish_prepared(replayed).is_err());
+    assert_eq!(selected.index_db().canonicalize().unwrap(), old);
+    crate::fault::arm(
+        "index.install.after_rename",
+        &dir.path().to_string_lossy(),
+        crate::fault::Action::Fail,
+        0,
+        1,
+    );
+    assert!(writer.publish_prepared(replayed).is_err());
+    drop(writer);
     let next = pool.reader().unwrap().read_position().unwrap();
     assert_eq!(
         selected.index_db().canonicalize().unwrap(),
@@ -166,8 +187,10 @@ fn selecting_a_prepared_index_keeps_started_readers_and_accepts_a_restarted_sele
     assert!(old.exists());
 
     drop(lock);
-    let (again, _lock) =
+    let (again, _lock, prepared) =
         Archive::open_with_prepared_index(dir.path(), Some(&candidate), |_| {}).unwrap();
+    let writer = crate::Writer::start_prepared(&again, prepared.unwrap()).unwrap();
+    assert!(writer.publish_prepared(writer.archive_position()).unwrap());
     assert_eq!(again.index_db().canonicalize().unwrap(), replacement_path);
     assert_eq!(pool.reader().unwrap().read_position().unwrap(), next);
 }

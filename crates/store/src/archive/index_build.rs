@@ -219,9 +219,9 @@ impl Archive {
         position: Position,
         on_selected: impl FnOnce(),
     ) -> Result<bool> {
-        let InstalledIndex::Current { archive, .. } = self.index_state()?.installed else {
-            return Err(StoreError::internal("there is no serving index to replace"));
-        };
+        let archive = super::metadata::read(&self.paths)?
+            .ok_or_else(|| StoreError::internal("the archive has no metadata"))?
+            .archive_id;
         let selection = prepare_selector(&self.paths, &files.path)?;
         let published = select(self, &selection, false, Some(position), || {
             {
@@ -325,10 +325,16 @@ pub struct IndexStatus {
     pub files: IndexState,
 }
 
-/// Selects an index built by this release against the archive. The archive
-/// writer lock prevents either release from changing the selection or the
-/// archive while we check it. Reader pins still protect the previous files.
-pub(super) fn adopt_prepared(archive: &Archive, directory: &std::ffi::OsStr) -> Result<()> {
+/// The checked files of a prepared index. Its pin keeps them available
+/// through startup replay and publication.
+pub struct PreparedReplacement(pub(crate) Arc<IndexFiles>);
+
+/// Checks an index built by this release against the archive. The archive
+/// writer lock excludes another publisher. The old selection is untouched.
+pub(super) fn open_prepared(
+    archive: &Archive,
+    directory: &std::ffi::OsStr,
+) -> Result<PreparedReplacement> {
     let paths = &archive.paths;
     let root = paths.index_dir().canonicalize()?;
     let path = root.join(directory).join("index.db");
@@ -357,20 +363,13 @@ pub(super) fn adopt_prepared(archive: &Archive, directory: &std::ffi::OsStr) -> 
         crate::search::files::attach(&index)?;
         crate::search::files::verify_identity(&index)?;
     }
-    if file_identity(&paths.index_db()) == Some(files.identity) {
-        // A previous start already selected these files.
-        return Ok(());
-    }
-    {
+    if file_identity(&paths.index_db()) != Some(files.identity) {
         let index = super::open_runtime_writer(&path, super::cache::SETUP)?;
         let tx = index.unchecked_transaction()?;
         super::index_instance::rotate(&tx)?;
         tx.commit()?;
     }
-    files.sync()?;
-    let selection = prepare_selector(paths, &path)?;
-    select(archive, &selection, false, None, || {})?;
-    finish_selection(paths)
+    Ok(PreparedReplacement(files))
 }
 
 /// Opens the index at archive open. The caller holds the archive lock, and
