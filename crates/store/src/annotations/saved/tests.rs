@@ -184,12 +184,19 @@ fn saved_revision_history_diagnoses_missing_parents_and_cycles() {
     super::super::apply(
         &cycle,
         &[
-            fact("cycle-a", "cycle", 1, Some("annotation:family@cycle-b")),
+            fact("cycle-a", "cycle", 1, None),
             fact("cycle-b", "cycle", 2, Some("annotation:family@cycle-a")),
         ],
         1,
     )
     .unwrap();
+    // Emulate an archive written before the restore path refused cycles.
+    cycle
+        .execute_batch(
+            "INSERT INTO authored.annotation_link(annotation,role,ref)
+         VALUES ('cycle-a','revises','annotation:family@cycle-b');",
+        )
+        .unwrap();
     match named_revisions(&cycle, "cycle").unwrap_err() {
         StoreError::StoredValue {
             column: None,

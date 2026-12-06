@@ -142,6 +142,88 @@ fn annotation_graph_shows_forks_in_every_import_order() {
         );
     }
 }
+
+#[test]
+fn restore_checks_the_kind_of_a_base_that_arrives_after_its_revision() {
+    use polylogue_model::Reason;
+    let fixture = crate::fixture::writer::WriterArchive::new();
+    let writer = fixture.writer.archive();
+    let child = annotation(
+        "base",
+        "child",
+        AnnotationKind::Note,
+        &[(LinkRole::Revises, "annotation:base@base")],
+    );
+    writer.restore_annotation(child, None).unwrap();
+    let wrong = annotation("base", "base", AnnotationKind::Claim, &[]);
+    let outcome = writer.restore_annotation(wrong, None);
+    assert!(
+        matches!(
+            outcome,
+            Err(StoreError::Refused(Reason::RevisionChangesKind {}))
+        ),
+        "{outcome:?}"
+    );
+
+    let base = annotation("base", "base", AnnotationKind::Note, &[]);
+    writer.restore_annotation(base, None).unwrap();
+    let reads = fixture.reads().unwrap();
+    let current = reads
+        .reader()
+        .unwrap()
+        .annotation_family_state(&RevisionReference {
+            root: "base".into(),
+            revision: None,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.heads, vec![r("annotation:base@child")]);
+}
+
+#[test]
+fn restore_refuses_the_link_that_would_close_a_revision_cycle() {
+    use polylogue_model::Reason;
+    let fixture = crate::fixture::writer::WriterArchive::new();
+    let writer = fixture.writer.archive();
+    let first = annotation(
+        "first",
+        "first",
+        AnnotationKind::Note,
+        &[(LinkRole::Revises, "annotation:first@last")],
+    );
+    writer.restore_annotation(first, None).unwrap();
+    let middle = annotation(
+        "first",
+        "middle",
+        AnnotationKind::Note,
+        &[(LinkRole::Revises, "annotation:first@first")],
+    );
+    writer.restore_annotation(middle, None).unwrap();
+    let last = annotation(
+        "first",
+        "last",
+        AnnotationKind::Note,
+        &[(LinkRole::Revises, "annotation:first@middle")],
+    );
+    assert!(matches!(
+        writer.restore_annotation(last, None),
+        Err(StoreError::Refused(Reason::BadAnnotation { problem })) if problem.contains("form a cycle")
+    ));
+
+    let last = annotation("first", "last", AnnotationKind::Note, &[]);
+    writer.restore_annotation(last, None).unwrap();
+    let reads = fixture.reads().unwrap();
+    let current = reads
+        .reader()
+        .unwrap()
+        .annotation_family_state(&RevisionReference {
+            root: "first".into(),
+            revision: None,
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.heads, vec![r("annotation:first@middle")]);
+}
 #[test]
 fn withdrawals_cover_alternate_roots_and_restore_together() {
     let conn = archive();
