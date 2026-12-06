@@ -605,5 +605,5 @@ fn catch_up_pause_does_not_requeue_unchanged_watched_files() {
     let mut pass = Pass::default();
     assert!(!engine.catch_up(&mut pass).unwrap());
     assert!(!engine.catch_up.running());
-    assert!(!engine.catch_up_pending().unwrap());
+    assert!(!engine.catch_up_pending());
 }

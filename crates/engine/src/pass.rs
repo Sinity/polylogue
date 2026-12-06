@@ -774,7 +774,7 @@ impl Engine {
         found.sort_by(|a, b| a.path.cmp(&b.path));
         found.dedup_by(|a, b| a.path == b.path);
         if !discover
-            && !self.catch_up_pending()?
+            && !self.catch_up_pending()
             && !continuing
             && paths.is_empty()
             && !pass.more_work
