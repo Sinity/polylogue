@@ -6,7 +6,7 @@
 //! right after a commit shows what the commit wrote.
 use crate::ConnExt as _;
 use crate::read::SessionMessageSource;
-use crate::row::Columns as _;
+use crate::row::Rows as _;
 use crate::summary::lines::LineState;
 use crate::{Reader, Result, StoreError};
 use entry_bytes::{EntryOf, decode};
