@@ -30,6 +30,8 @@ pub const DATA_DIRS: &[&str] = &["antigravity", "antigravity-ide"];
 pub const LOCATIONS: &[&str] = &[
     ".gemini/antigravity/conversations/**/*.pb",
     ".gemini/antigravity-ide/conversations/**/*.pb",
+    ".gemini/antigravity/brain/*/.system_generated/logs/transcript_full.jsonl",
+    ".gemini/antigravity-ide/brain/*/.system_generated/logs/transcript_full.jsonl",
     cli::LOCATION,
 ];
 

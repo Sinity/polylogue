@@ -1,4 +1,4 @@
-//! Native Antigravity CLI step transcripts. Provider step numbers are local
+//! Native Antigravity CLI and IDE step transcripts. Provider step numbers are local
 //! to a conversation; stored message identities include that conversation.
 use crate::document::{message_id, session_id};
 use crate::fields::{ExpectedType as T, Fields, KnownKinds, Rule};
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 parser_modules! {}
 pub const LOCATION: &str =
@@ -42,6 +42,7 @@ static FIELDS: Fields = Fields::new(
         ("created_at", Rule::Read(T::String)),
         ("content", Rule::Read(T::String)),
         ("thinking", Rule::Read(T::String)),
+        ("model", Rule::Read(T::String)),
         ("tool_calls", Rule::Read(T::Array)),
         ("tool_calls[].name", Rule::Read(T::String)),
         (
@@ -291,7 +292,10 @@ impl Parser for Transcript {
                 at_quality: evidence.quality,
                 at_precision: evidence.precision,
                 at_until: evidence.until,
-                model: None,
+                model: value
+                    .str("model")
+                    .filter(|model| !model.is_empty())
+                    .map(str::to_owned),
                 prompt_kind,
                 blocks,
                 usage: Default::default(),

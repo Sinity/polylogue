@@ -109,6 +109,38 @@ fn antigravity_cli_transcripts_append_repeat_and_rebuild_with_scoped_step_ids() 
 }
 
 #[test]
+fn antigravity_ide_transcripts_are_watched_with_model_identity() {
+    let w = ClaudeHome::new();
+    for name in ["antigravity", "antigravity-ide"] {
+        let dir = w.home.join(format!(
+            ".gemini/{name}/brain/{name}/.system_generated/logs"
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("transcript_full.jsonl"),
+            transcript_line(
+                0,
+                "MODEL",
+                "PLANNER_RESPONSE",
+                json!({"content":"A fixture response", "model":"gemini-4-neon-high"}),
+            ),
+        )
+        .unwrap();
+    }
+    let (mut engine, _lock) = w.engine(64 << 20);
+    let pass = engine.run_pass().unwrap();
+    assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+    let pool = w.reads();
+    let reader = pool.reader().unwrap();
+    for name in ["antigravity", "antigravity-ide"] {
+        let id = SessionId::parse(&format!("antigravity:{name}")).unwrap();
+        let messages = reader.messages(&id, false).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].model.as_deref(), Some("gemini-4-neon-high"));
+    }
+}
+
+#[test]
 fn antigravity_transcript_and_summary_preserve_parent_evidence_in_both_orders() {
     for summary_first in [false, true] {
         let w = ClaudeHome::new();
