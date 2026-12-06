@@ -5,7 +5,9 @@ use polylogue_sources::{OriginSpec, Parse};
 use polylogue_store::blobs::Blobs;
 use polylogue_store::source_read::{RawRange, RawStreamRole};
 use polylogue_store::staging::PreparedBatch;
-use polylogue_store::{Archive, Change, FileFacts, InputKey, Observation, WriterSender};
+use polylogue_store::{
+    Archive, Change, FileFacts, InFlight, InputKey, NewBlob, Observation, WriterSender,
+};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,6 +25,24 @@ pub(crate) struct FileCapture {
     pub chain: Option<i64>,
     pub frozen: Option<read::FrozenFile>,
     pub chunk: u64,
+    pub framing: Framing,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Framing {
+    Ranges,
+    Document,
+    Export,
+}
+
+impl Framing {
+    pub(crate) fn of(origin: &OriginSpec, path: &std::path::Path) -> Self {
+        match (origin.open)(path) {
+            Some(Parse::Export(_)) => Self::Export,
+            Some(parser) if parser.is_document() => Self::Document,
+            _ => Self::Ranges,
+        }
+    }
 }
 
 pub(crate) struct CapturedFile {
@@ -32,15 +52,64 @@ pub(crate) struct CapturedFile {
     pub stored: u64,
     pub metrics: FileCaptureWork,
     pub result: Result<(), EngineError>,
+    reply: Option<CaptureWrite>,
+}
+
+struct CaptureWrite {
+    through: u64,
+    queued: std::time::Instant,
+    reply: crate::pool::Answer,
+}
+
+impl CaptureWrite {
+    fn answer(
+        self,
+        file: &mut FileCapture,
+        stored: &mut u64,
+        metrics: &mut FileCaptureWork,
+    ) -> Result<(), EngineError> {
+        let committed = self
+            .reply
+            .recv()
+            .map_err(|_| polylogue_store::StoreError::WriterGone)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| EngineError::internal("capture answered without a receipt"))??;
+        metrics.write_ack_seconds += self.queued.elapsed().as_secs_f64();
+        *stored += committed.stored.bytes_written;
+        file.stored = self.through;
+        file.chain = Some(committed.stored.chain);
+        Ok(())
+    }
+}
+
+impl CapturedFile {
+    // The pool already has a thread for writer replies. It owns the final
+    // acknowledgment, so the worker can prepare another independent file.
+    pub(crate) fn answered(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            self.result = reply.answer(&mut self.work, &mut self.stored, &mut self.metrics);
+        }
+    }
 }
 
 impl FileCapture {
     /// Charge one range at a time. An export streams directly to staging.
     pub(crate) fn memory(&self) -> u64 {
-        match (self.origin.open)(&self.path) {
-            Some(Parse::Export(_)) => 0,
-            Some(parser) if parser.is_document() => self.facts.size - self.stored,
-            _ => self.chunk.min(self.facts.size - self.stored),
+        match self.framing {
+            Framing::Export => 0,
+            Framing::Document => self.facts.size - self.stored,
+            Framing::Ranges => self.chunk.min(self.facts.size - self.stored),
+        }
+    }
+
+    /// A stream or a multi-write file may keep a worker occupied even
+    /// when a small file could be admitted by the memory budget.
+    pub(crate) fn holds_worker(&self) -> bool {
+        match self.framing {
+            Framing::Export => true,
+            Framing::Document => false,
+            Framing::Ranges => self.facts.size - self.stored > self.chunk,
         }
     }
 
@@ -51,6 +120,7 @@ impl FileCapture {
         writer: &WriterSender,
         context: crate::source_read::SourceReadContext,
         yielding: &std::sync::atomic::AtomicBool,
+        charge: InFlight,
     ) -> CapturedFile {
         let start = std::time::Instant::now();
         let from = self.stored;
@@ -66,8 +136,13 @@ impl FileCapture {
             &mut read,
             &mut stored,
             &mut metrics,
+            charge,
         );
         metrics.worker_seconds = start.elapsed().as_secs_f64();
+        let (result, reply) = match result {
+            Ok(reply) => (Ok(()), Some(reply)),
+            Err(error) => (Err(error), None),
+        };
         CapturedFile {
             work: self,
             from,
@@ -75,6 +150,7 @@ impl FileCapture {
             stored,
             metrics,
             result,
+            reply,
         }
     }
 
@@ -89,32 +165,28 @@ impl FileCapture {
         read: &mut u64,
         stored: &mut u64,
         metrics: &mut FileCaptureWork,
-    ) -> Result<(), EngineError> {
+        mut charge: InFlight,
+    ) -> Result<CaptureWrite, EngineError> {
         use polylogue_store::timing::{PassStage, time};
-        let parser = (self.origin.open)(&self.path);
-        let export = matches!(parser, Some(Parse::Export(_)));
-        let document = parser.as_ref().is_some_and(Parse::is_document);
         let start = self.stored;
         let total = self.facts.size;
         let mut first = true;
-        while first || self.stored < total {
+        loop {
             archive.stop().check()?;
             if yielding.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(EngineError::Stopped);
             }
             let from = self.stored;
-            let end = if document || export {
-                total
-            } else {
-                total.min(from.saturating_add(self.chunk))
+            let end = match self.framing {
+                Framing::Document | Framing::Export => total,
+                Framing::Ranges => total.min(from.saturating_add(self.chunk)),
             };
             let mut batch = crate::plan::batch(self.input.clone(), self.change.clone(), end);
             batch.continues = !first;
             if first {
                 batch.observation = Some(self.observation.clone());
             }
-            let write_start;
-            let committed = if export {
+            let (blob, files, record) = if matches!(self.framing, Framing::Export) {
                 let mut file = match &self.frozen {
                     Some(snapshot) => snapshot.open()?,
                     None => std::fs::File::open(&self.path)?,
@@ -136,17 +208,16 @@ impl FileCapture {
                     .into());
                 }
                 *read += prepared.len();
-                batch.capture_read =
-                    Some(context.finish(RawRange { start: from, end }, prepared.hash()));
-                write_start = std::time::Instant::now();
-                writer.store_bytes(prepared, batch)?
+                let blob = NewBlob::whole(prepared.hash(), prepared.len());
+                let record = context.finish(RawRange { start: from, end }, prepared.hash());
+                (blob, vec![prepared], record)
             } else {
                 let started = std::time::Instant::now();
                 let (bytes, observed) = self.read_range(archive, blobs, from, end, metrics)?;
                 metrics.range_read_seconds += started.elapsed().as_secs_f64();
                 *read += bytes.len() as u64;
                 let (blob, files) = time(PassStage::Store, || {
-                    if document
+                    if matches!(self.framing, Framing::Document)
                         && from == 0
                         && matches!(self.change, Change::First | Change::Rewritten)
                     {
@@ -166,30 +237,39 @@ impl FileCapture {
                     RawRange { start, end: total },
                 );
                 record.chunks = blob.chunks.clone();
-                batch.new_blob = Some(blob);
-                batch.capture_read = Some(record);
-                write_start = std::time::Instant::now();
-                let group = vec![PreparedBatch { batch, files }];
-                let reply = if self.priority == Priority::Live {
-                    writer.enqueue_live_group(group)?
-                } else {
-                    writer.enqueue_group(group, polylogue_store::writer::Waits::Sender)?
-                };
-                reply
-                    .recv()
-                    .map_err(|_| polylogue_store::StoreError::WriterGone)?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| EngineError::internal("capture answered without a receipt"))??
-                    .stored
+                (blob, files, record)
             };
-            metrics.write_ack_seconds += write_start.elapsed().as_secs_f64();
-            *stored += committed.bytes_written;
-            self.stored = end;
-            self.chain = Some(committed.chain);
+            batch.new_blob = Some(blob);
+            batch.capture_read = Some(record);
+            if end == total {
+                batch.release = std::mem::take(&mut charge);
+            }
+            let group = vec![PreparedBatch { batch, files }];
+            let queued = std::time::Instant::now();
+            let reply = if self.priority == Priority::Live {
+                writer.enqueue_live_group(group)?
+            } else {
+                use polylogue_store::writer::Waits;
+                writer.enqueue_group(
+                    group,
+                    if end == total {
+                        Waits::Nobody
+                    } else {
+                        Waits::Sender
+                    },
+                )?
+            };
+            let pending = CaptureWrite {
+                through: end,
+                queued,
+                reply,
+            };
+            if end == total {
+                return Ok(pending);
+            }
+            pending.answer(self, stored, metrics)?;
             first = false;
         }
-        Ok(())
     }
 
     fn read_range(

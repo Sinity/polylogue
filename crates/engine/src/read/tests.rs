@@ -573,6 +573,7 @@ fn new_empty_file_has_body_and_eof_without_progress() {
         chain: None,
         frozen: None,
         chunk: 64,
+        framing: crate::file_capture::Framing::Ranges,
     };
     let mut context = engine.source_read_context(
         &path,
@@ -580,13 +581,15 @@ fn new_empty_file_has_body_and_eof_without_progress() {
         polylogue_store::source_read::ReadRoute::NativeCapture,
     );
     context.facts = Some(facts);
-    let captured = file.run(
+    let mut captured = file.run(
         &engine.archive,
         &engine.blobs,
         &engine.writer(),
         context,
         &std::sync::atomic::AtomicBool::default(),
+        polylogue_store::InFlight::default(),
     );
+    captured.answered();
     captured.result.unwrap();
     assert_eq!(captured.stored, 0);
     assert!(captured.work.chain.is_some());

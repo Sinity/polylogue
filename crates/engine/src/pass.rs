@@ -2,7 +2,7 @@
 //! pending a parse, newest first ([`crate::catch_up`]); and the loop that
 //! runs passes.
 
-use crate::file_capture::{CapturedFile, FileCapture};
+use crate::file_capture::{CapturedFile, FileCapture, Framing};
 use crate::plan::{InputState, ParseWork, Work, batch, input_key};
 use crate::*;
 use crossbeam_channel::RecvTimeoutError;
@@ -10,7 +10,7 @@ use polylogue_store::{
     Batch,
     activity::{self, ActivityGuard},
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 /// Result of one watched-source and catch-up turn.
 struct TurnOutcome {
@@ -29,7 +29,7 @@ enum ActiveJob {
     Range(Box<ParseWork>),
     Replace,
     Export,
-    File,
+    File { holds_worker: bool },
     Rollout(Priority, Option<usize>),
 }
 
@@ -74,6 +74,34 @@ impl Ready {
 
     fn capture(&self) -> bool {
         matches!(self, Self::File(_) | Self::Rollout(_))
+    }
+
+    fn capture_holds_worker(&self) -> bool {
+        match self {
+            Self::File(file) => file.holds_worker(),
+            Self::Rollout(_) => true,
+            Self::Parse(_) => false,
+        }
+    }
+}
+
+// Capture can have an entire discovery walk waiting. Parse work is a
+// page of stored chains or a recent capture. Keep it accessible without
+// scanning the outstanding observations to dispatch or supersede it.
+#[derive(Default)]
+struct ReadyLane {
+    parse: VecDeque<Ready>,
+    capture: VecDeque<Ready>,
+}
+
+impl ReadyLane {
+    fn eligible(&mut self, fits: impl Fn(&Ready) -> bool) -> Option<(&mut VecDeque<Ready>, usize)> {
+        if let Some(at) = self.parse.iter().position(&fits) {
+            Some((&mut self.parse, at))
+        } else {
+            let at = self.capture.iter().position(fits)?;
+            Some((&mut self.capture, at))
+        }
     }
 }
 
@@ -1465,6 +1493,7 @@ impl Engine {
             turn: None,
             chunk: self.config.chunk,
             frozen: frozen_file,
+            framing: Framing::of(st.origin, path),
         }))
     }
 
@@ -1799,13 +1828,25 @@ impl Engine {
         pass: &mut Pass,
         deadline: Option<Instant>,
     ) -> Result<(), EngineError> {
-        use std::collections::VecDeque;
         self.take_rollouts(&mut ready);
         if ready.is_empty() {
             return Ok(());
         }
-        ready.sort_by_key(|work| (work.priority() == Priority::Bulk, work.turn()));
-        let mut ready = VecDeque::from(ready);
+        ready.sort_by_key(Ready::turn);
+        let mut live = ReadyLane::default();
+        let mut bulk = ReadyLane::default();
+        for work in ready {
+            let lane = if work.priority() == Priority::Live {
+                &mut live
+            } else {
+                &mut bulk
+            };
+            if work.capture() {
+                lane.capture.push_back(work);
+            } else {
+                lane.parse.push_back(work);
+            }
+        }
         let mut active: HashMap<String, (PathBuf, ActiveJob)> = HashMap::new();
         let deadline = deadline.or_else(|| {
             self.requests
@@ -1832,7 +1873,8 @@ impl Engine {
                         .yielding
                         .store(true, std::sync::atomic::Ordering::Release);
                 }
-                ready.clear();
+                live = ReadyLane::default();
+                bulk = ReadyLane::default();
                 for input in pool.cancel_queued() {
                     active.remove(&input);
                 }
@@ -1842,7 +1884,7 @@ impl Engine {
                 let busy = active
                     .values()
                     .map(|(path, _)| path.as_path())
-                    .chain(ready.iter().filter(|work| work.capture()).map(Ready::path))
+                    .chain(live.capture.iter().chain(&bulk.capture).map(Ready::path))
                     .collect();
                 let mut fresh: Vec<_> = self
                     .live_captures(&busy, pass)?
@@ -1851,13 +1893,23 @@ impl Engine {
                     .collect();
                 self.take_rollouts(&mut fresh);
                 for work in fresh.into_iter().rev() {
-                    ready.push_front(work);
+                    let queue = if work.priority() == Priority::Live {
+                        &mut live
+                    } else {
+                        &mut bulk
+                    };
+                    queue.capture.push_front(work);
                 }
             }
             while !draining && active.len() < room {
                 let captures = active
                     .values()
-                    .filter(|(_, job)| matches!(job, ActiveJob::File | ActiveJob::Rollout(..)))
+                    .filter(|(_, job)| {
+                        matches!(
+                            job,
+                            ActiveJob::File { holds_worker: true } | ActiveJob::Rollout(..)
+                        )
+                    })
                     .count();
                 let exports = active
                     .values()
@@ -1866,27 +1918,25 @@ impl Engine {
                 let live_range = active.values().any(|(_, job)| matches!(job, ActiveJob::Range(parse) if parse.priority == Priority::Live));
                 let eligible = |work: &Ready| {
                     !active.contains_key(work.input())
-                        && (!work.capture() || captures < capture_room)
+                        && (!work.capture_holds_worker() || captures < capture_room)
                         && (!matches!(work, Ready::Parse(plan) if plan.work == Work::Export)
                             || exports < export_room
                                 && (work.priority() == Priority::Live
                                     || !live_range
                                     || live_streak >= LIVE_BURST))
                 };
-                let bulk = ready
-                    .iter()
-                    .position(|work| work.priority() == Priority::Bulk && eligible(work));
-                let live = ready
-                    .iter()
-                    .position(|work| work.priority() == Priority::Live && eligible(work));
-                let Some(at) = (if live_streak >= LIVE_BURST {
-                    bulk.or(live)
+                let (first, second) = if live_streak >= LIVE_BURST {
+                    (&mut bulk, &mut live)
                 } else {
-                    live.or(bulk)
-                }) else {
+                    (&mut live, &mut bulk)
+                };
+                let Some((queue, at)) = first
+                    .eligible(eligible)
+                    .or_else(|| second.eligible(eligible))
+                else {
                     break;
                 };
-                let mut work = ready.remove(at).expect("a ready input");
+                let mut work = queue.remove(at).expect("a ready input");
                 let priority = work.priority();
                 let input = work.input().to_owned();
                 let path = work.path().to_path_buf();
@@ -1911,7 +1961,7 @@ impl Engine {
                     }
                 };
                 if !pool.has_room(bytes) {
-                    ready.insert(at, work);
+                    queue.insert(at, work);
                     break;
                 }
                 let (submitted, job) = match work {
@@ -1922,7 +1972,11 @@ impl Engine {
                             polylogue_store::source_read::ReadRoute::NativeCapture,
                         );
                         context.facts = Some(file.facts);
-                        (pool.submit_file(*file, context), ActiveJob::File)
+                        let holds_worker = file.holds_worker();
+                        (
+                            pool.submit_file(*file, context),
+                            ActiveJob::File { holds_worker },
+                        )
                     }
                     Ready::Rollout(capture) => {
                         let turn = capture.turn;
@@ -1967,6 +2021,10 @@ impl Engine {
                 }
             };
             activity::progressed();
+            let captured = matches!(
+                done,
+                pool::FinishedJob::File(_) | pool::FinishedJob::Captured(_)
+            );
             let completion = match done {
                 pool::FinishedJob::File(file) => {
                     active.remove(&file.work.input.id);
@@ -2056,12 +2114,21 @@ impl Engine {
             if let Some(plan) = completion {
                 // A fresh receipt may supersede a queued view of the same
                 // chain. Different chains of one input still keep their work.
-                ready.retain(|work| {
-                    !matches!(work, Ready::Parse(other)
-                    if other.input.id == plan.input.id && other.chain == plan.chain
-                        && other.size <= plan.size)
-                });
-                ready.push_front(Ready::Parse(plan));
+                if captured {
+                    let still_due = |work: &Ready| {
+                        !matches!(work, Ready::Parse(other)
+                        if other.input.id == plan.input.id && other.chain == plan.chain
+                            && other.size <= plan.size)
+                    };
+                    live.parse.retain(still_due);
+                    bulk.parse.retain(still_due);
+                }
+                let queue = if plan.priority == Priority::Live {
+                    &mut live
+                } else {
+                    &mut bulk
+                };
+                queue.parse.push_front(Ready::Parse(plan));
             }
         }
         if deadline.is_some() {
@@ -2101,6 +2168,7 @@ impl Engine {
             metrics,
             result,
             from,
+            ..
         } = captured;
         pass.bytes_read += read + metrics.prefix_bytes;
         pass.bytes_stored += stored;

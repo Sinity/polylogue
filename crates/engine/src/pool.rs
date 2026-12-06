@@ -134,8 +134,7 @@ pub(crate) enum Task {
     Chain(Box<ParseWork>),
     /// A rollout's bytes to store; its parse is planned once they are.
     Capture(Box<crate::compressed::RolloutCapture>, Instant),
-    /// An export: its file's new bytes stored, then its items parsed and
-    /// delivered batch by batch ([`crate::import::exports::run_export`]).
+    /// An archived export's items, parsed and delivered batch by batch.
     Export(Box<ParseWork>),
 }
 
@@ -590,9 +589,11 @@ fn work(
             Task::File(work, context, queued) => {
                 let size = work.memory();
                 let waited = queued.elapsed().as_secs_f64();
-                let mut captured = work.run(archive, store, writer, *context, &chains.yielding);
+                let pool = Arc::clone(shared);
+                let charge = InFlight::new(move || release(&pool, size));
+                let mut captured =
+                    work.run(archive, store, writer, *context, &chains.yielding, charge);
                 captured.metrics.worker_queue_seconds = waited;
-                release(shared, size);
                 if acknowledge
                     .send(PendingJob::File(Box::new(captured)))
                     .is_err()
@@ -772,7 +773,10 @@ enum PendingJob {
 fn acknowledge_jobs(pending: Receiver<PendingJob>, done: Sender<FinishedJob>) {
     for pending in pending {
         let finished = match pending {
-            PendingJob::File(captured) => FinishedJob::File(captured),
+            PendingJob::File(mut captured) => {
+                captured.answered();
+                FinishedJob::File(captured)
+            }
             PendingJob::Range { mut result, write } => {
                 if let Some(reply) = write {
                     answer_range(&mut result, reply);
