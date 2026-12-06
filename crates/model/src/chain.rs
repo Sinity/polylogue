@@ -43,8 +43,10 @@ impl Outcomes {
 }
 
 /// A chain's state in the index: one row of `parse_state`, or none.
+/// A planning read uses `()` for continuation presence. A resuming read
+/// carries the actual parser state.
 #[derive(Debug, Clone, PartialEq, Default)]
-pub enum ChainState {
+pub enum ChainState<Continuation = ParserState> {
     /// No row: never parsed, or its parse left because a newer chain of
     /// its input repeats it.
     #[default]
@@ -56,7 +58,7 @@ pub enum ChainState {
         version: String,
         parsed_to: u64,
         seen_to: u64,
-        resume: Option<ParserState>,
+        resume: Option<Continuation>,
         counts: Outcomes,
     },
     /// The parser could not go on at `parsed_to` over the `seen_to` stored
@@ -71,7 +73,7 @@ pub enum ChainState {
     },
 }
 
-impl ChainState {
+impl<Continuation> ChainState<Continuation> {
     /// The byte after the last complete record the index holds.
     pub fn parsed_to(&self) -> u64 {
         match self {
@@ -105,7 +107,7 @@ impl ChainState {
 
     /// The parser's carried state at `parsed_to`, when the chain can go on
     /// from there.
-    pub fn resume(&self) -> Option<&ParserState> {
+    pub fn resume(&self) -> Option<&Continuation> {
         match self {
             Self::Parsed { resume, .. } => resume.as_ref(),
             _ => None,
@@ -147,7 +149,7 @@ pub enum ParseNeed {
 /// The one answer to whether a chain is pending. A chain is read when its
 /// stored length or its parser's version differs from what its state
 /// names, and for no other cause; a repeated chain has no parse.
-pub fn parse_need(state: &ChainState, facts: &ChainFacts) -> ParseNeed {
+pub fn parse_need<Continuation>(state: &ChainState<Continuation>, facts: &ChainFacts) -> ParseNeed {
     if facts.repeated_by.is_some() {
         return match state {
             ChainState::Unparsed => ParseNeed::No,
@@ -232,7 +234,7 @@ impl ChainStatus {
 
 /// How a chain is shown: due is `parsing` whatever its state; otherwise
 /// its state at the stored length.
-pub fn status(state: &ChainState, facts: &ChainFacts) -> ChainStatus {
+pub fn status<Continuation>(state: &ChainState<Continuation>, facts: &ChainFacts) -> ChainStatus {
     if facts.repeated_by.is_some() {
         return ChainStatus::Repeated;
     }

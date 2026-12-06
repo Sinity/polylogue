@@ -1757,14 +1757,14 @@ impl Engine {
     /// reads whole documents always starts at 0. The parser state itself is
     /// restored as the plan starts ([`Engine::load_stored`]).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn reparse_plan(
+    pub(super) fn reparse_plan<Continuation>(
         &self,
         path: PathBuf,
         origin: &'static OriginSpec,
         input: InputKey,
         chain: i64,
         stored: u64,
-        state: &polylogue_model::chain::ChainState,
+        state: &polylogue_model::chain::ChainState<Continuation>,
         from: u64,
         facts: Option<FileFacts>,
         tracked: bool,
@@ -3281,7 +3281,10 @@ fn changed_since_read(path: &Path, st: &InputState) -> bool {
 /// A parse at the current version that holds no complete record yet (a
 /// first line still being written) has nothing to replace: reading from the
 /// first byte continues it, where its state already stands.
-fn replaces(state: &polylogue_model::chain::ChainState, origin: &OriginSpec) -> bool {
+fn replaces<Continuation>(
+    state: &polylogue_model::chain::ChainState<Continuation>,
+    origin: &OriginSpec,
+) -> bool {
     match state {
         polylogue_model::chain::ChainState::Unparsed => false,
         polylogue_model::chain::ChainState::Parsed {

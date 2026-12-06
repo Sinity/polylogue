@@ -29,7 +29,7 @@ pub struct PendingChain {
     pub stored: u64,
     /// Its state; a kept parser state is read as present only
     /// ([`Reader::chain_state`] reads it whole).
-    pub state: ChainState,
+    pub state: ChainState<()>,
     /// The byte to resume at, or 0 for a whole parse.
     pub parse_from: u64,
     /// The input's latest activity (Unix ms) that orders catch-up; `None`
@@ -545,7 +545,7 @@ impl Reader<'_> {
 struct CensusInput {
     id: String,
     origin: String,
-    chains: BTreeMap<i64, (u64, ChainState)>,
+    chains: BTreeMap<i64, (u64, ChainState<()>)>,
 }
 
 impl CensusInput {
@@ -616,7 +616,7 @@ struct ChainRow {
     format: String,
     path: Option<PathBuf>,
     observed_at: Option<i64>,
-    state: ChainState,
+    state: ChainState<()>,
 }
 
 impl ChainRow {

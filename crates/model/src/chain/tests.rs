@@ -126,7 +126,10 @@ fn a_new_parser_version_reads_every_state_again_whole() {
 fn a_repeated_chain_has_no_parse_and_no_parser_reads_nothing() {
     let mut repeated = facts(100);
     repeated.repeated_by = Some(7);
-    assert_eq!(parse_need(&ChainState::Unparsed, &repeated), ParseNeed::No);
+    assert_eq!(
+        parse_need(&ChainState::<()>::Unparsed, &repeated),
+        ParseNeed::No
+    );
     assert_eq!(
         parse_need(&parsed(100, 100, true), &repeated),
         ParseNeed::Remove
@@ -137,9 +140,12 @@ fn a_repeated_chain_has_no_parse_and_no_parser_reads_nothing() {
     );
     let mut no_parser = facts(100);
     no_parser.parser = None;
-    assert_eq!(parse_need(&ChainState::Unparsed, &no_parser), ParseNeed::No);
     assert_eq!(
-        status(&ChainState::Unparsed, &no_parser),
+        parse_need(&ChainState::<()>::Unparsed, &no_parser),
+        ParseNeed::No
+    );
+    assert_eq!(
+        status(&ChainState::<()>::Unparsed, &no_parser),
         ChainStatus::NoParser
     );
 }

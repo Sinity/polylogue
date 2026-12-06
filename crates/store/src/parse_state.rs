@@ -5,7 +5,7 @@
 
 use crate::row::{Rows as _, row};
 use crate::{Result, StoreError};
-use polylogue_model::chain::{ChainState, Outcomes, ParserState};
+use polylogue_model::chain::{ChainState, Outcomes};
 use polylogue_model::{ChainFailure, ChainFailureKind};
 use rusqlite::{Connection, params};
 
@@ -63,9 +63,8 @@ pub(crate) const PLANNED_COLUMNS: &str = "p.input_pk, p.chain, p.state, p.parser
 impl ParseStateRow {
     /// The state of a joined `parse_state` row whose [`PLANNED_COLUMNS`]
     /// start at column `first` of `row`; a chain with no row reads as
-    /// unparsed. A kept resume state reads as an empty one: the caller
-    /// reads it from [`state`] when it goes on from it.
-    pub(crate) fn planned(row: &rusqlite::Row<'_>, first: usize) -> Result<ChainState> {
+    /// unparsed. The planning read records only whether it can resume.
+    pub(crate) fn planned(row: &rusqlite::Row<'_>, first: usize) -> Result<ChainState<()>> {
         use crate::row::read;
         if read::<Option<i64>>(row, first, "input_pk")?.is_none() {
             return Ok(ChainState::Unparsed);
@@ -85,19 +84,20 @@ impl ParseStateRow {
             failure_kind: read(row, first + 10, "failure_kind")?,
             failure_detail: read(row, first + 11, "failure_detail")?,
         }
-        .state()
-        .map(|mut state| {
-            if let ChainState::Parsed { resume, .. } = &mut state
-                && kept
-            {
-                *resume = Some(ParserState::default());
-            }
-            state
-        })
+        .state_with(kept.then_some(()), Ok)
     }
 
-    /// The state this row stores.
-    pub(crate) fn state(self) -> Result<ChainState> {
+    /// The state this row stores, including the checkpoint when present.
+    pub(crate) fn state(mut self) -> Result<ChainState> {
+        let resume = self.parser_state.take();
+        self.state_with(resume, |bytes| crate::encoding::unpack_json(&bytes))
+    }
+
+    fn state_with<Resume, Stored>(
+        self,
+        resume: Option<Stored>,
+        read_resume: impl FnOnce(Stored) -> Result<Resume>,
+    ) -> Result<ChainState<Resume>> {
         let counts = Outcomes {
             used: self.used,
             skipped: self.skipped,
@@ -112,14 +112,10 @@ impl ParseStateRow {
                 version: self.parser_version,
                 parsed_to: self.parsed_length,
                 seen_to,
-                resume: self
-                    .parser_state
-                    .as_deref()
-                    .map(crate::encoding::unpack_json::<ParserState>)
-                    .transpose()?,
+                resume: resume.map(read_resume).transpose()?,
                 counts,
             },
-            (StateWord::Failed, Some(kind), Some(detail)) if self.parser_state.is_none() => {
+            (StateWord::Failed, Some(kind), Some(detail)) if resume.is_none() => {
                 ChainState::Failed {
                     version: self.parser_version,
                     parsed_to: self.parsed_length,
