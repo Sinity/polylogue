@@ -248,6 +248,24 @@ fn a_copied_session_finds_its_parses_through_both_renamed_id_forms() {
             ),
         ]
     );
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    for (id, _, _) in found {
+        let (message, selection) = reader
+            .message_with_block_selection(&MessageId::parse(&id).unwrap())
+            .unwrap()
+            .unwrap();
+        let expected = if id.ends_with("#scoped") {
+            "scoped form"
+        } else {
+            "tilde form"
+        };
+        assert_eq!(
+            crate::encoding::block_text(&message.blocks[0]),
+            Some(expected)
+        );
+        assert_eq!(selection.block_ordinals, [0]);
+    }
 }
 
 /// A session whose last line moves to another session keeps no line state

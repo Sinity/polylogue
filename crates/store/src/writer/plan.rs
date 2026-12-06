@@ -621,7 +621,6 @@ fn fresh_messages(
             continue;
         }
         let route = row.route(input.route);
-        let start = to_i64(row.offset)?;
         let columns = session_rows::message_columns(
             message,
             session_rows::MainRouteParse {
@@ -629,8 +628,7 @@ fn fresh_messages(
                 order: &[],
                 input_pk: 0,
                 chain: 0,
-                start,
-                end: to_i64(row.end.max(row.offset))?,
+                source_message_id: None,
                 in_progress: FinishState::of(&row.message, route) == FinishState::InProgress,
                 time: prepared.time.clone(),
                 version: &prepared.hash,
@@ -664,12 +662,6 @@ fn fresh_messages(
         super::record::reused_planned_messages(reused);
     }
     session_facts(conn, plan, &background)
-}
-
-fn to_i64(value: u64) -> Result<i64> {
-    i64::try_from(value).map_err(|_| {
-        crate::StoreError::Invalid("a source position exceeds SQLite's integer range".into())
-    })
 }
 
 /// Reads, for each session the fresh messages are in, the stored rows

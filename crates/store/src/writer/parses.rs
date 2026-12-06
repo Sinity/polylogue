@@ -1922,32 +1922,6 @@ pub(crate) fn remove_released_texts(tx: &Connection, released: &BTreeSet<i64>) -
     Ok(())
 }
 
-/// The value a shown message shows: its version as its parses hold it.
-pub(crate) fn session_message(
-    conn: &Connection,
-    message_pk: i64,
-) -> Result<Option<(Message, polylogue_model::bundle::ShownBlocks)>> {
-    let version = conn
-        .prepare_cached(
-            "SELECT r.message_id,m.id,r.hash FROM message m JOIN message_parse r
-             ON r.input_pk=m.input_pk AND r.chain=m.source_chain AND r.source_start=m.source_start
-                AND r.hash=m.version_hash
-             WHERE m.pk=?1 ORDER BY r.message_id=m.id DESC LIMIT 1",
-        )?
-        .query_row([message_pk], |row| {
-            <(String, String, Vec<u8>)>::try_from(row)
-        })
-        .optional()?;
-    let Some((id, shown, hash)) = version else {
-        return Ok(None);
-    };
-    let mut ids = vec![id];
-    if shown != ids[0] {
-        ids.push(shown);
-    }
-    read_version(conn, &ids, &hash)
-}
-
 /// A message version as its parses hold it: parses of one version that
 /// each hold some of its blocks (sparse exports) together hold every block
 /// any of them holds. `ids` are the message's IDs as its parses name it.

@@ -41,8 +41,6 @@ pub(crate) struct SessionMessageParse {
     /// The message and session as the chain names them.
     pub message: String,
     pub session: String,
-    pub start: i64,
-    pub end: i64,
     pub seq: i64,
     pub position: i64,
     pub order_time: Option<i64>,
@@ -689,7 +687,7 @@ impl<'c> CompositionWork<'_, 'c> {
         let mut all = Vec::new();
         let mut statement = self.context.tx
             .prepare_cached(
-                    "SELECT r.input_pk,i.id,r.chain,r.message_id,r.session_id,r.source_start,r.source_start+r.source_length,r.position,
+                    "SELECT r.input_pk,i.id,r.chain,r.message_id,r.session_id,r.position,
                          r.record_position,r.order_time,r.route,r.finish_state,r.id_kind='content',r.hash,
                          r.content_group,r.content_start,r.content_length,r.layout,r.text_keys
                      FROM message_parse r JOIN input_key i ON i.pk=r.input_pk WHERE r.message_id=?1",
@@ -705,22 +703,20 @@ impl<'c> CompositionWork<'_, 'c> {
                     chain: r.get(2)?,
                     message: r.get(3)?,
                     session: r.get(4)?,
-                    start: r.get(5)?,
-                    end: r.get(6)?,
-                    seq: r.get(7)?,
-                    position: r.get(8)?,
-                    order_time: r.get(9)?,
-                    route: r.name(10)?,
-                    completion: r.name(11)?,
-                    content: r.get(12)?,
-                    hash: r.get(13)?,
+                    seq: r.get(5)?,
+                    position: r.get(6)?,
+                    order_time: r.get(7)?,
+                    route: r.name(8)?,
+                    completion: r.name(9)?,
+                    content: r.get(10)?,
+                    hash: r.get(11)?,
                     stored: crate::content::ContentRange {
-                        group: r.get(14)?,
-                        start: r.get(15)?,
-                        length: r.get(16)?,
+                        group: r.get(12)?,
+                        start: r.get(13)?,
+                        length: r.get(14)?,
                     },
-                    layout: r.get(17)?,
-                    text_keys: r.get(18)?,
+                    layout: r.get(15)?,
+                    text_keys: r.get(16)?,
                 })
             })?;
             for row in rows {
@@ -785,7 +781,7 @@ impl<'c> CompositionWork<'_, 'c> {
             }
             return Ok(None);
         }
-        if parses.len() == 1 && self.unchanged(&parses[0], stored)? {
+        if parses.len() == 1 && self.unchanged(shown, &parses[0], stored)? {
             return Ok(Some(self.ids.session(&parses[0].session)?));
         }
         let (main, groups, mut value) = if parses.len() == 1 {
@@ -889,8 +885,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 order: &order,
                 input_pk: r.input_pk,
                 chain: r.chain,
-                start: r.start,
-                end: r.end,
+                source_message_id: (r.message != shown).then_some(r.message.as_str()),
                 in_progress,
                 time: crate::encoding::time_bytes(message.at, message.time_accuracy())?,
                 version: &r.hash,
@@ -990,7 +985,12 @@ impl<'c> CompositionWork<'_, 'c> {
     /// A message shown whole from one parse is unchanged when its row
     /// already shows that parse, in its session and place, and its blocks
     /// name that parse's stored content: nothing is read or written for it.
-    fn unchanged(&mut self, r: &SessionMessageParse, stored: Option<(i64, i64)>) -> Result<bool> {
+    fn unchanged(
+        &mut self,
+        shown: &str,
+        r: &SessionMessageParse,
+        stored: Option<(i64, i64)>,
+    ) -> Result<bool> {
         let Some((pk, session_pk)) = stored else {
             return Ok(false);
         };
@@ -1008,19 +1008,18 @@ impl<'c> CompositionWork<'_, 'c> {
         let in_progress = r.completion == FinishState::InProgress;
         let same = self.tx().exists(
             "SELECT EXISTS(SELECT 1 FROM message WHERE pk=?1 AND version_hash IS ?2 AND layout IS ?3
-                 AND input_pk=?4 AND source_chain=?5 AND source_start=?6 AND source_length=?7
-                 AND session_order=?8 AND in_progress=?9)
+                 AND input_pk=?4 AND source_chain=?5 AND source_message_id IS ?6
+                 AND session_order=?7 AND in_progress=?8)
              AND NOT EXISTS(SELECT 1 FROM message_route WHERE message_pk=?1)
-             AND NOT EXISTS(SELECT 1 FROM block WHERE message_pk=?1 AND (content_group IS NOT ?10
-                 OR content_start < ?11 OR content_start >= ?11 + ?12))",
+             AND NOT EXISTS(SELECT 1 FROM block WHERE message_pk=?1 AND (content_group IS NOT ?9
+                 OR content_start < ?10 OR content_start >= ?10 + ?11))",
             params![
                 pk,
                 r.hash,
                 layout,
                 r.input_pk,
                 r.chain,
-                r.start,
-                r.end - r.start,
+                (r.message != shown).then_some(r.message.as_str()),
                 order,
                 in_progress,
                 r.stored.group,
@@ -2134,8 +2133,7 @@ pub(super) struct MainRouteParse<'a> {
     pub order: &'a [u8],
     pub input_pk: i64,
     pub chain: i64,
-    pub start: i64,
-    pub end: i64,
+    pub source_message_id: Option<&'a str>,
     pub in_progress: bool,
     pub time: Vec<u8>,
     pub version: &'a [u8],
@@ -2175,8 +2173,7 @@ const MESSAGE_COLUMNS: &[&str] = &[
     "session_order",
     "input_pk",
     "source_chain",
-    "source_start",
-    "source_length",
+    "source_message_id",
     "in_progress",
 ];
 // A changed message start must rewrite its calls' copies of that start.
@@ -2270,8 +2267,7 @@ pub(super) fn message_columns(m: &Message, main: MainRouteParse<'_>) -> Result<V
         Value::Blob(main.order.to_owned()),
         Value::Integer(main.input_pk),
         Value::Integer(main.chain),
-        Value::Integer(main.start),
-        Value::Integer(main.end - main.start),
+        text(main.source_message_id.map(str::to_owned)),
         Value::Integer(i64::from(main.in_progress)),
     ])
 }

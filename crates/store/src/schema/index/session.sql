@@ -110,8 +110,6 @@ CREATE TABLE message (
   version_hash      BLOB,
   layout            BLOB,
   source_chain      INTEGER,
-  source_start      INTEGER,
-  source_length     INTEGER,                 -- was source_end; length = end - start
   in_progress       INTEGER NOT NULL DEFAULT 0,
   on_active_path    INTEGER,
   duplicate_of      TEXT,
@@ -131,6 +129,7 @@ CREATE TABLE message (
   stop_reason       TEXT,
   duration_ms       INTEGER,
   words             INTEGER NOT NULL DEFAULT 0,
+  source_message_id TEXT,                    -- NULL when the parse uses id
   CHECK ((at IS NULL) = (at_precision IS NULL)),
   CHECK (at_until IS NULL OR at_until > at)
 ) STRICT;

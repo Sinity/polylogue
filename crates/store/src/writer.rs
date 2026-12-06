@@ -50,7 +50,7 @@ pub(crate) mod fragment;
 mod hook_fields;
 pub(crate) mod identity;
 mod log_copy;
-pub(crate) use parses::{read_message, session_message};
+pub(crate) use parses::read_message;
 pub(crate) mod parses;
 mod plan;
 mod recompute;
