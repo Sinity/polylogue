@@ -2,7 +2,7 @@
 //! pending a parse, newest first ([`crate::catch_up`]); and the loop that
 //! runs passes.
 
-use crate::plan::{InputState, Plan, batch, input_key, span, whole};
+use crate::plan::{InputState, Plan, batch, input_key, span};
 use crate::source_read::PlannedFile;
 use crate::*;
 use crossbeam_channel::RecvTimeoutError;
@@ -820,7 +820,7 @@ impl Engine {
         if !changed_plans.is_empty() || !self.rollout_captures.is_empty() {
             progress.enter("storing and reading changed files");
             changed_paths_for_yield = changed_plans.iter().map(|plan| plan.path.clone()).collect();
-            self.capture_and_parse_watched(changed_plans, &mut pass)?;
+            self.execute_plans(changed_plans, &mut pass)?;
         }
         if self.poll_request() {
             let mut remaining: HashSet<PathBuf> = fresh
@@ -859,7 +859,7 @@ impl Engine {
             fresh.iter().map(|plan| plan.path.clone()).collect();
         if !fresh.is_empty() || !self.rollout_captures.is_empty() {
             progress.enter("storing and reading new files");
-            self.capture_and_parse_watched(fresh, &mut pass)?;
+            self.execute_plans(fresh, &mut pass)?;
         }
         if self.poll_request() {
             // The files found and not yet planned go to the next pass.
@@ -939,7 +939,7 @@ impl Engine {
         }
         let errors_before = pass.errors.len();
         let plan_paths: HashSet<PathBuf> = plans.iter().map(|plan| plan.path.clone()).collect();
-        self.capture_and_parse_watched(plans, &mut pass)?;
+        self.execute_plans(plans, &mut pass)?;
         // Chains this turn's file work failed on for something other than
         // their bytes are tried again in a later turn, not by this turn's
         // sweep.
@@ -1188,9 +1188,6 @@ impl Engine {
             }
             if let Some(mut plan) = self.plan_observed_file(&f.path, now, pass)? {
                 plan.priority = Priority::Live;
-                if matches!(plan.source, pool::Bytes::File) && export_parser(&plan).is_none() {
-                    plan.storing_only = true;
-                }
                 plans.push(plan);
             }
         }
@@ -1352,7 +1349,9 @@ impl Engine {
         pass.more_work = true;
     }
 
-    /// Decides what to read for one tracked path.
+    /// Plans capture of a tracked path. A capture hands its committed chain
+    /// to the stored parser. A streaming export captures its remaining bytes
+    /// on the same worker that delivers its items.
     pub(crate) fn plan(
         &mut self,
         path: &Path,
@@ -1413,8 +1412,6 @@ impl Engine {
         let snapshot = self.source_snapshot(source)?;
         let source_uncertain = snapshot.status != polylogue_store::source_read::SourceStatus::Ready;
         let obs = self.observation(path, Some(now));
-        let st = self.inputs.get_mut(path).expect("tracked input");
-        let parsed = has_parse(st.origin);
         let was_grown = matches!(change, Change::Appended { .. });
         let may_rejoin = matches!(change, Change::First | Change::Rewritten) && !source_uncertain;
         if may_rejoin && let Some(chain) = self.shorter_prefix(path, now, work)? {
@@ -1510,39 +1507,30 @@ impl Engine {
         if change == Change::Unchanged && st.facts != Some(now) {
             st.facts = Some(now);
         }
-        // How far the input's stored chain is parsed, from its stored parse
-        // state: where an append goes on, and whether stored bytes were
-        // ever parsed.
-        let state = match (parsed, st.chain) {
-            (true, Some(chain)) => self.reads.reader()?.chain_state(&st.input_id, chain)?,
-            _ => polylogue_model::chain::ChainState::Unparsed,
-        };
-        let never_parsed = parsed && state == polylogue_model::chain::ChainState::Unparsed;
-        let (stored_upto, parse_pos, parser_state, priority) = match &change {
-            Change::First | Change::Rewritten => (0, 0, None, Priority::Bulk),
-            Change::Appended { .. } => (
-                st.stored,
-                if !parsed {
-                    st.stored
-                } else if never_parsed {
-                    0
-                } else {
-                    state.parsed_to()
-                },
-                None,
-                Priority::Live,
-            ),
+        let exporting = matches!(
+            (st.origin.open)(path),
+            Some(polylogue_sources::Parse::Export(_))
+        );
+        // Finish a partially captured export before starting its first parse.
+        let storing_only = !exporting
+            || source_uncertain
+            || st.stored > 0
+                && has_parse(st.origin)
+                && match st.chain {
+                    Some(chain) => {
+                        self.reads.reader()?.chain_state(&st.input_id, chain)?
+                            == polylogue_model::chain::ChainState::Unparsed
+                    }
+                    None => true,
+                };
+        let (stored_upto, priority) = match &change {
+            Change::First | Change::Rewritten => (0, Priority::Bulk),
+            Change::Appended { .. } => (st.stored, Priority::Live),
             // Unchanged bytes are parsed by catch-up, in its order.
             Change::Unchanged | Change::Disappeared => return Ok(None),
             Change::Reparse { .. } | Change::Observed { .. } | Change::Shorter { .. } => {
                 unreachable!()
             }
-        };
-        // A document is parsed whole: any change parses it from its start.
-        let (parse_pos, parser_state) = if whole(st.origin, path) {
-            (0, None)
-        } else {
-            (parse_pos, parser_state)
         };
         let parser_chain = match change {
             Change::Appended { .. } => st.chain,
@@ -1557,10 +1545,10 @@ impl Engine {
             facts: Some(now),
             size: now.size,
             stored_upto,
-            parse_pos,
+            parse_pos: 0,
             storing_started: false,
-            storing_only: source_uncertain || never_parsed && st.stored > 0,
-            parser_state,
+            storing_only,
+            parser_state: None,
             names: None,
             parser_chain,
             span: span(st.origin, path, self.config.chunk),
@@ -1577,7 +1565,7 @@ impl Engine {
             input_finished: false,
             source: pool::Bytes::File,
             frozen_file,
-            read_to: parse_pos,
+            read_to: 0,
             source_read: None,
         }))
     }
@@ -1758,25 +1746,6 @@ impl Engine {
         Ok(())
     }
 
-    /// Captures watched-file bytes to `inputs.db` first; as each file's capture
-    /// completes in [`Self::execute_pool`], its committed chain is handed off to
-    /// the single stored-bytes parse driver with the same priority and turn.
-    /// A notification that a chain changed is disposable once its bytes and
-    /// observation are durable in `inputs.db`: if stopped before parsing,
-    /// catch-up finds and parses the chain on restart.
-    fn capture_and_parse_watched(
-        &mut self,
-        mut plans: Vec<Plan>,
-        pass: &mut Pass,
-    ) -> Result<(), EngineError> {
-        for plan in &mut plans {
-            if matches!(plan.source, pool::Bytes::File) && export_parser(plan).is_none() {
-                plan.storing_only = true;
-            }
-        }
-        self.execute_plans(plans, pass)
-    }
-
     /// The plan for a watched location whose current chain the index is
     /// behind while its file is gone, moved or unchanged.
     pub(crate) fn stored_plan(&mut self, path: &Path) -> Result<Option<Plan>, EngineError> {
@@ -1871,24 +1840,6 @@ impl Engine {
 
     /// Opens stored bytes and restores the parser's state, when resuming.
     pub(super) fn load_stored(&self, plan: &mut Plan) -> Result<(), EngineError> {
-        if matches!(plan.source, pool::Bytes::File) {
-            if plan.parser_state.is_none()
-                && plan.parse_pos > 0
-                && !plan.storing_only
-                && has_parse(plan.origin)
-                && let Some(chain) = plan.parser_chain
-            {
-                let reader = self.reads.reader()?;
-                plan.parser_state = self.restored_parser_state(
-                    &reader,
-                    &plan.input.id,
-                    chain,
-                    plan.parse_pos,
-                    &plan.origin.parse_version(),
-                )?;
-            }
-            return Ok(());
-        }
         let pool::Bytes::Unloaded {
             chain,
             length,
@@ -1898,25 +1849,24 @@ impl Engine {
             return Ok(());
         };
         let reader = self.reads.reader()?;
-        if plan.parse_pos > 0 && !whole(plan.origin, &plan.path) {
-            // Planned to go on from the stored state: the parser's carried
-            // state there is restored, or the chain is parsed from its start.
-            plan.parser_state = self.restored_parser_state(
-                &reader,
-                &plan.input.id,
-                chain,
-                plan.parse_pos,
-                &plan.origin.parse_version(),
-            )?;
-            if plan.parser_state.is_none() {
-                plan.parse_pos = 0;
-                plan.replace = true;
-            } else {
+        // This snapshot validates the whole range, including any prefix a
+        // saved parser state has already read.
+        let stored = reader.stored_chain(&plan.input.id, chain, length)?;
+        if plan.parse_pos > 0 {
+            let state = reader.chain_state(&plan.input.id, chain)?;
+            if state.version() == Some(plan.origin.parse_version().as_str())
+                && state.parsed_to() == plan.parse_pos
+                && plan.parse_pos <= stored.length
+                && let Some(resume) = state.resume()
+            {
+                plan.parser_state = Some(resume.0.clone().unwrap_or(polylogue_model::Json::Null));
                 plan.read_to = plan.parse_pos;
                 decoded = false;
+            } else {
+                plan.parse_pos = 0;
+                plan.replace = true;
             }
         }
-        let stored = reader.stored_chain(&plan.input.id, chain, length)?;
         plan.source = if decoded {
             pool::Bytes::Import(Arc::new(Mutex::new(read::ImportedBlobReader::from_chain(
                 stored,
@@ -3327,7 +3277,7 @@ impl Engine {
             }
             let result = self
                 .plan_live_paths(&paths, &HashSet::new(), &mut pass)
-                .and_then(|plans| self.capture_and_parse_watched(plans, &mut pass));
+                .and_then(|plans| self.execute_plans(plans, &mut pass));
             self.requests.as_mut().expect("running inbox").live_until = None;
             pass.record_writes(self.flush_writes()?);
             scope.check()?;
