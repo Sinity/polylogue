@@ -132,6 +132,15 @@ fn capture_logs_verify_complete_captures_and_wait_on_incomplete_suffixes() {
         .steps(None, &bytes[end..], end as u64, false)
         .unwrap();
     assert_eq!(waiting[0].consumed, 0);
+    for truncated in [&MAGIC[..1], &b"{"[..]] {
+        let (waiting, _) = parser.steps(None, truncated, 0, false).unwrap();
+        assert_eq!((waiting[0].consumed, waiting[0].counts.records), (0, 0));
+        let (finished, _) = parser.steps(None, truncated, 0, true).unwrap();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].consumed, truncated.len() as u64);
+        assert_eq!(finished[0].counts.records, 1);
+        assert_eq!(finished[0].counts.unreadable.values().sum::<u64>(), 1);
+    }
 }
 
 #[test]
