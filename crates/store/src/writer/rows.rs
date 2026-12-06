@@ -11,6 +11,13 @@ use polylogue_model::chain::ChainState;
 
 mod state;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppendMode {
+    Step,
+    ReplacementStart,
+    ReplacementPart,
+}
+
 /// How a step's rows are written.
 pub(crate) struct AppendWrite<'a> {
     /// The chain the step's bytes were stored in.
@@ -21,9 +28,7 @@ pub(crate) struct AppendWrite<'a> {
     /// the writer's open batch nothing reads the attached archive files,
     /// whose state the transaction would then keep for its whole length.
     pub inputs: &'a Connection,
-    /// The first step of a complete replacement replaces the chain's wire
-    /// shapes rather than adding to them.
-    pub replacement: bool,
+    pub mode: AppendMode,
     pub changes: &'a ChangeSummary,
 }
 
@@ -73,7 +78,8 @@ pub(crate) fn write_append(
             (pk, ChainState::Unparsed)
         }
     };
-    if w.replacement && previous.seen_to() > b.length {
+    let first_replacement = w.mode == AppendMode::ReplacementStart;
+    if first_replacement && previous.seen_to() > b.length {
         return Err(StoreError::SourceChanged(
             "a longer reading of this chain committed before its replacement",
         ));
@@ -87,7 +93,7 @@ pub(crate) fn write_append(
     // A new input has no parse rows to retract. A known input can have
     // rows to retract even when its chain has no saved parse position.
     if p.reset && known.is_some() {
-        parses::delete(tx, w.changes, input_pk, chain, w.replacement, touched)?;
+        parses::delete(tx, w.changes, input_pk, chain, first_replacement, touched)?;
     }
     let committed = Some(source_commit.sequence).filter(|n| *n > 0);
     parses::write(
@@ -103,12 +109,13 @@ pub(crate) fn write_append(
                 != matches!(next, ChainState::Parsed { .. }),
             chains_change: matches!(previous, ChainState::Unparsed)
                 != matches!(next, ChainState::Unparsed),
+            comparing_replacement: w.mode != AppendMode::Step,
         },
         b,
         p,
         touched,
     )?;
-    let apply_wire = if w.replacement {
+    let apply_wire = if first_replacement {
         crate::wire_shapes::replace
     } else {
         crate::wire_shapes::apply

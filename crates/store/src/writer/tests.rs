@@ -76,7 +76,7 @@ fn write_test_rows(
             chain,
             source_commit: &fixture_commit(),
             inputs: tx,
-            replacement: false,
+            mode: rows::AppendMode::Step,
             changes: &changes,
         },
         &mut touched,
