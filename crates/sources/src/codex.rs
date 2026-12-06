@@ -17,7 +17,7 @@
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 parser_modules! {
     mod fields;
@@ -263,12 +263,9 @@ pub(crate) struct ParserState {
     /// ordinal where the subagent's own records begin.
     copied_from: Option<String>,
     copied_until: Option<u64>,
-    /// The explicit relation whose later context can supply its branch point.
+    /// The relation that the copied history or a first compaction can locate.
     #[serde(default)]
     branch_relation: Option<Link>,
-    /// The relation was stated with its branch point.
-    #[serde(default)]
-    relation_stated: bool,
     #[serde(default)]
     copied_history_complete: bool,
     /// The last copied item, where the child branched.
@@ -508,8 +505,8 @@ impl Rollout {
             parser_state.copied_from = forked.or(parent).map(str::to_owned);
         }
         // The thread this one branched from: the fork source, or for a copied
-        // history its parent when no fork source is named. That relation is
-        // stated once, with its branch point, when the copied history ends.
+        // history its parent when no fork source is named. The header states
+        // a plain fork; subsequent evidence can locate the branch point.
         let (kind, evidence) = if forked.is_some_and(|f| Some(f) != parent) {
             (LinkKind::Fork, "forked_from_id")
         } else {
@@ -520,9 +517,11 @@ impl Rollout {
         } else {
             forked
         };
-        if let Some(from) = branched_from.and_then(session_id) {
-            parser_state.relation_stated = false;
-            parser_state.branch_relation = Some(Link {
+        if let Some(from) = branched_from
+            .and_then(session_id)
+            .filter(|from| *from != id)
+        {
+            let relation = Link {
                 kind,
                 copies_prefix: copies_history.is_some(),
                 reason: None,
@@ -531,10 +530,13 @@ impl Rollout {
                 branch_point: None,
                 call_id: None,
                 evidence: evidence.into(),
-            });
+            };
             if copies_history.is_some() {
                 Self::unknown_boundaries(from, out);
+            } else {
+                out.links.push(relation.clone());
             }
+            parser_state.branch_relation = Some(relation);
         }
         // The other relations this record names are stated now.
         let named = [
@@ -1526,8 +1528,14 @@ impl Parser for Rollout {
                         .iter()
                         .rev()
                         .find_map(|i| i.str("id").filter(|s| !s.is_empty()))
+                    && let Some(point) = message_id(at)
                 {
-                    parser_state.branch_point = message_id(at);
+                    if parser_state.copied_until.is_some() {
+                        parser_state.branch_point = Some(point);
+                    } else if let Some(mut relation) = parser_state.branch_relation.take() {
+                        relation.branch_point = Some(point);
+                        out.links.push(relation);
+                    }
                 }
                 let outcome = self.event(parser_state, &Json::Null, "compaction", rec.at, out);
                 let mut boundary = polylogue_model::CompactionBoundary {
@@ -1588,16 +1596,12 @@ impl Parser for Rollout {
             Self::unknown_boundaries(session, out);
             parser_state.scope_recorded = true;
         }
-        // A partial copied prefix cannot establish its final branch point. Once
-        // complete, emit the statement even if its header was in an earlier append.
-        if (parser_state.copied_until.is_none() || parser_state.copied_history_complete)
-            && !parser_state.relation_stated
-            && let Some(mut relation) = parser_state.branch_relation.clone()
-            && relation.parent != relation.child
+        // A partial copied prefix cannot locate its final point.
+        if parser_state.copied_history_complete
+            && let Some(mut relation) = parser_state.branch_relation.take()
         {
             relation.branch_point = parser_state.branch_point.clone();
             out.links.push(relation);
-            parser_state.relation_stated = true;
         }
         out.sessions = parser_state.session.iter().cloned().collect();
     }
