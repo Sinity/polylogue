@@ -1922,37 +1922,25 @@ pub(crate) fn remove_released_texts(tx: &Connection, released: &BTreeSet<i64>) -
     Ok(())
 }
 
-/// The parse a shown message shows: its main parse's input, chain and
-/// the message's ID there (a copy's message is named otherwise in its
-/// session).
-pub(crate) fn main_parse(conn: &Connection, message_pk: i64) -> Result<Option<(i64, i64, String)>> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT r.input_pk,r.chain,r.message_id FROM message m JOIN message_parse r
-             ON r.input_pk=m.input_pk AND r.chain=m.source_chain AND r.source_start=m.source_start
-                AND r.hash=m.version_hash
-             WHERE m.pk=?1 ORDER BY r.message_id=m.id DESC LIMIT 1",
-        )?
-        .query_row([message_pk], |row| <(i64, i64, String)>::try_from(row))
-        .optional()?)
-}
-
 /// The value a shown message shows: its version as its parses hold it.
 pub(crate) fn session_message(
     conn: &Connection,
     message_pk: i64,
 ) -> Result<Option<(Message, polylogue_model::bundle::ShownBlocks)>> {
-    let Some((input, chain, id)) = main_parse(conn, message_pk)? else {
+    let version = conn
+        .prepare_cached(
+            "SELECT r.message_id,m.id,r.hash FROM message m JOIN message_parse r
+             ON r.input_pk=m.input_pk AND r.chain=m.source_chain AND r.source_start=m.source_start
+                AND r.hash=m.version_hash
+             WHERE m.pk=?1 ORDER BY r.message_id=m.id DESC LIMIT 1",
+        )?
+        .query_row([message_pk], |row| {
+            <(String, String, Vec<u8>)>::try_from(row)
+        })
+        .optional()?;
+    let Some((id, shown, hash)) = version else {
         return Ok(None);
     };
-    let hash: Vec<u8> = conn
-        .prepare_cached(
-            "SELECT hash FROM message_parse WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
-        )?
-        .query_row(params![input, chain, id], |row| row.get(0))?;
-    let shown: String = conn
-        .prepare_cached("SELECT id FROM message WHERE pk=?1")?
-        .query_row([message_pk], |row| row.get(0))?;
     let mut ids = vec![id];
     if shown != ids[0] {
         ids.push(shown);
@@ -1982,27 +1970,49 @@ pub(crate) fn read_version_parse(
     ids: &[String],
     hash: &[u8],
 ) -> Result<Option<StoredParse>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT i.id,r.chain,r.input_pk,r.text_keys,r.layout,r.content_group,r.content_start,r.content_length
+         FROM message_parse r JOIN input_key i ON i.pk=r.input_pk
+         WHERE r.message_id=?1 AND r.hash=?2",
+    )?;
     let mut found = Vec::new();
     for id in ids {
-        let rows = conn
-            .prepare_cached(
-                "SELECT i.id,r.input_pk,r.chain FROM message_parse r JOIN input_key i ON i.pk=r.input_pk
-                 WHERE r.message_id=?1 AND r.hash=?2",
-            )?
-            .query_map(params![id, hash], |row| <(String, i64, i64)>::try_from(row))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        found.extend(
-            rows.into_iter()
-                .map(|(input, pk, chain)| (input, chain, pk, id.clone())),
-        );
+        let rows = statement.query_map(params![id, hash], |row| {
+            Ok((
+                (
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    id,
+                ),
+                (
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Vec<u8>>(4)?,
+                    crate::content::ContentRange {
+                        group: row.get(5)?,
+                        start: row.get(6)?,
+                        length: row.get(7)?,
+                    },
+                ),
+            ))
+        })?;
+        for row in rows {
+            found.push(row?);
+        }
     }
-    found.sort();
+    found.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut versions = found.into_iter().map(|(_, (keys, layout, content))| {
+        read_known_parse(conn, reader, &keys, &layout, hash, content)
+    });
+    let Some(mut stored) = versions.next().transpose()? else {
+        return Ok(None);
+    };
+    if stored.selection.block_count == stored.message.blocks.len() as u64 {
+        return Ok(Some(stored));
+    }
     let mut merged: Option<(Message, polylogue_model::bundle::ShownBlocks)> = None;
     let mut blocks = HashMap::new();
-    for (_, chain, input_pk, id) in found {
-        let Some(stored) = read_parse(conn, reader, input_pk, chain, &id)? else {
-            continue;
-        };
+    loop {
         for ((&ordinal, piece), text_id) in stored
             .selection
             .block_ordinals
@@ -2032,6 +2042,10 @@ pub(crate) fn read_version_parse(
         {
             break;
         }
+        let Some(next) = versions.next().transpose()? else {
+            break;
+        };
+        stored = next;
     }
     merged
         .map(|(message, selection)| {
