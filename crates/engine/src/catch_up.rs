@@ -67,8 +67,7 @@ enum SweepKind {
     Full { after: Option<OrderKey> },
     /// On an empty index, let recent formats publish their first inputs.
     First { remaining: VecDeque<String> },
-    /// Check only inputs whose revisions or observations committed after the
-    /// last clean sweep's bound.
+    /// Check only inputs whose stored facts changed after the last clean sweep.
     Since { remaining: VecDeque<String> },
 }
 
