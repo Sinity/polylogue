@@ -1245,14 +1245,14 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
         exact: true,
         next: None,
     };
-    drop(
-        archive
-            .writer
-            .archive()
-            .finish_query_run(completed.clone())
-            .unwrap(),
-    );
-    assert!(archive.writer.flush_rows().unwrap().errors.is_empty());
+    archive
+        .writer
+        .archive()
+        .finish_query_run(completed.clone())
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
     let finished = read(&archive, "runs where outcome:ok");
     assert_eq!(finished.len(), 1);
     assert_eq!(finished[0]["count"], 7);
@@ -1264,14 +1264,14 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
         .archive()
         .begin_query_run(None, expected.clone(), None)
         .unwrap();
-    drop(
-        archive
-            .writer
-            .archive()
-            .finish_query_run(completed)
-            .unwrap(),
-    );
-    assert!(archive.writer.flush_rows().unwrap().errors.is_empty());
+    archive
+        .writer
+        .archive()
+        .finish_query_run(completed)
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
     assert_eq!(
         read(&archive, "runs"),
         finished,
