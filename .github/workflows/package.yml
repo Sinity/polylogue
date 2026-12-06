@@ -10,6 +10,18 @@ name: package
 on:
   push:
     branches: [master]
+    # These files belong to verification and development. Keep the exclusions
+    # to exact paths so GitHub's bounded diff still sees any product changes.
+    paths-ignore:
+      - '.config/nextest.toml'
+      - '.github/actions/rust/action.yml'
+      - '.github/scripts/staged_check.py'
+      - '.github/scripts/test_staged_check.py'
+      - '.github/workflows/check.yml'
+      - '.github/workflows/package.yml'
+      - 'AGENTS.md'
+      - 'docs/development.md'
+      - 'xtask/src/main.rs'
   workflow_dispatch:
     inputs:
       rev:
