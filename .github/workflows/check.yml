@@ -153,7 +153,13 @@ jobs:
           export TEST_DURABLE_TMPDIR="$RUNNER_TEMP/durable"
           export XDG_STATE_HOME="$RUNNER_TEMP/test-state"
           mkdir -p "$TEST_DURABLE_TMPDIR" "$XDG_STATE_HOME"
-          cargo nextest run --profile ci --archive-file "$RUNNER_TEMP/tests.tar.zst" \
+          cat > "$RUNNER_TEMP/nextest-junit.toml" <<'JUNIT'
+          [profile.default.junit]
+          path = "junit.xml"
+          report-skipped = "all"
+          JUNIT
+          cargo nextest run --tool-config-file "ci:$RUNNER_TEMP/nextest-junit.toml" \
+            --archive-file "$RUNNER_TEMP/tests.tar.zst" \
             --extract-to "$GITHUB_WORKSPACE" --workspace-remap "$GITHUB_WORKSPACE" \
             --partition hash:${{ matrix.shard }}/4 --no-tests=fail
       # The report names every test's outcome and duration, so a flaky test
@@ -162,7 +168,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: junit-${{ matrix.shard }}
-          path: target/nextest/ci/junit.xml
+          path: target/nextest/default/junit.xml
           if-no-files-found: ignore
           overwrite: true
 

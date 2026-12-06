@@ -6,7 +6,3 @@
 # terminate it after four periods.
 slow-timeout = { period = "30s", terminate-after = 4 }
 fail-fast = false
-
-[profile.ci.junit]
-path = "junit.xml"
-report-skipped = "all"
