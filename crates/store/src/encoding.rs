@@ -275,23 +275,83 @@ impl PreparedMessage {
         }
     }
 
-    /// Writes the existing index layout, streaming dense ordinals without
-    /// allocating another vector beside the prepared blocks.
-    pub(crate) fn layout(&self) -> Result<Vec<u8>> {
-        if let Some(selection) = &self.sparse_blocks {
-            return Ok(serde_json::to_vec(&(selection.count, &selection.ordinals))?);
+    pub(crate) fn layout(&self) -> ParseLayout {
+        match &self.sparse_blocks {
+            Some(selection) => ParseLayout::Sparse(selection.count, selection.ordinals.clone()),
+            None => ParseLayout::Complete(self.pieces.len()),
         }
-        struct Ordinals(usize);
-        impl serde::Serialize for Ordinals {
-            fn serialize<S: serde::Serializer>(
-                &self,
-                serializer: S,
-            ) -> std::result::Result<S::Ok, S::Error> {
-                serializer.collect_seq(0..self.0)
+    }
+}
+
+/// A complete parse needs only its block count. Partial exports keep the
+/// original ordinals they actually state, including holes and large ordinals.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ParseLayout {
+    Complete(usize),
+    Sparse(u64, Vec<u64>),
+}
+
+impl ParseLayout {
+    pub(crate) fn is_complete(&self) -> bool {
+        matches!(self, Self::Complete(_))
+    }
+
+    pub(crate) fn check_count(&self, blocks: usize) -> Result<()> {
+        let count = match self {
+            Self::Complete(count) => *count,
+            Self::Sparse(_, ordinals) => ordinals.len(),
+        };
+        if count != blocks {
+            return Err(crate::StoreError::stored_data(
+                "a message's layout differs from its stored blocks",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn selection(&self, hash: &[u8]) -> Result<ShownBlocks> {
+        match self {
+            Self::Complete(count) => Ok(ShownBlocks {
+                source_version: source_version(hash)?,
+                block_count: *count as u64,
+                block_ordinals: (0..*count as u64).collect(),
+            }),
+            Self::Sparse(count, ordinals) => {
+                let selection = ShownBlocks {
+                    source_version: source_version(hash)?,
+                    block_count: *count,
+                    block_ordinals: ordinals.clone(),
+                };
+                selection.validate(ordinals.len())?;
+                Ok(selection)
             }
         }
-        let count = self.pieces.len();
-        Ok(serde_json::to_vec(&(count, Ordinals(count)))?)
+    }
+
+    pub(crate) fn value(&self) -> Result<rusqlite::types::Value> {
+        use rusqlite::types::Value;
+        Ok(match self {
+            Self::Complete(count) => Value::Integer(i64::try_from(*count).map_err(|_| {
+                crate::StoreError::invalid("a message's block count exceeds SQLite's range")
+            })?),
+            Self::Sparse(count, ordinals) => Value::Blob(serde_json::to_vec(&(count, ordinals))?),
+        })
+    }
+}
+
+impl rusqlite::types::FromSql for ParseLayout {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        use rusqlite::types::{FromSqlError, ValueRef};
+        match value {
+            ValueRef::Integer(count) => usize::try_from(count)
+                .map(Self::Complete)
+                .map_err(|_| FromSqlError::OutOfRange(count)),
+            ValueRef::Blob(bytes) => serde_json::from_slice(bytes)
+                .map(|(count, ordinals)| Self::Sparse(count, ordinals))
+                .map_err(|error| FromSqlError::Other(Box::new(error))),
+            _ => Err(FromSqlError::InvalidType),
+        }
     }
 }
 
@@ -844,34 +904,18 @@ pub(crate) const ORDER_LENGTH: usize = 1 + 8 + 16 + 8 + 8;
 #[cfg(test)]
 mod tests;
 
-/// A message parse's block layout: the original block count and the
-/// ordinals of the blocks it holds.
-pub(crate) fn message_layout(block_selection: &ShownBlocks) -> Result<Vec<u8>> {
-    Ok(serde_json::to_vec(&(
-        block_selection.block_count,
-        &block_selection.block_ordinals,
-    ))?)
+pub(crate) fn source_version(hash: &[u8]) -> Result<polylogue_model::BlobHash> {
+    Ok(polylogue_model::BlobHash(hash.try_into().map_err(
+        |_| crate::StoreError::stored_data("a message source version is not a BLAKE3 hash"),
+    )?))
 }
 
-/// The block selection a stored layout states for version `hash`; no layout
-/// means every one of `blocks` blocks.
-pub(crate) fn message_block_selection(
-    hash: &[u8],
-    layout: Option<&[u8]>,
-    blocks: usize,
-) -> Result<ShownBlocks> {
-    let source_version = polylogue_model::BlobHash(hash.try_into().map_err(|_| {
-        crate::StoreError::stored_data("a message source version is not a BLAKE3 hash")
-    })?);
-    let (block_count, block_ordinals) = match layout {
-        Some(layout) => read_json::<(u64, Vec<u64>)>(layout)?,
-        None => (blocks as u64, (0..blocks as u64).collect()),
-    };
-    let block_selection = ShownBlocks {
-        source_version,
-        block_count,
-        block_ordinals,
-    };
-    block_selection.validate(block_selection.block_ordinals.len())?;
-    Ok(block_selection)
+pub(crate) fn source_ordinal(value: &str) -> Result<u64> {
+    value
+        .parse()
+        .ok()
+        .filter(|n: &u64| n.to_string() == value)
+        .ok_or_else(|| {
+            crate::StoreError::stored_data(format!("invalid source block number {value:?}"))
+        })
 }

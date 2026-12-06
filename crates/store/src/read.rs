@@ -211,9 +211,7 @@ macro_rules! message_columns {
         "SELECT m.pk, m.id, m.role, m.prompt_kind, m.model, m.at_time, m.parent_id,
             m.input_tokens, m.cache_read_tokens, m.cache_write_tokens, m.output_tokens,
             m.reasoning_tokens, m.service_tier, m.stop_reason, m.duration_ms, m.attrs_json,
-            m.cache_write_1h_tokens, m.speed, m.version_hash, m.layout,
-            CASE WHEN m.layout IS NULL THEN
-                (SELECT count(*) FROM block WHERE message_pk=m.pk) ELSE 0 END AS stored_block_count,
+            m.cache_write_1h_tokens, m.speed, m.version_hash, m.original_blocks,
             CASE WHEN m.version_hash IS NOT NULL THEN source_input.id END AS source_input,
             CASE WHEN m.version_hash IS NOT NULL THEN m.source_chain END AS source_chain,
             m.on_active_path,
@@ -243,8 +241,7 @@ row! {
         cache_write_1h_tokens: Option<u64>,
         speed: Option<String>,
         version_hash: Option<Vec<u8>>,
-        layout: Option<Vec<u8>>,
-        stored_block_count: i64,
+        original_blocks: Option<String>,
         source_input: Option<String>,
         source_chain: Option<i64>,
         on_active_path: Option<bool>,
@@ -1716,23 +1713,18 @@ impl Reader<'_> {
             let block_selection = row
                 .version_hash
                 .map(|hash| {
-                    let mut block_selection = crate::encoding::message_block_selection(
-                        &hash,
-                        row.layout.as_deref(),
-                        if visible {
-                            message.blocks.len()
-                        } else {
-                            usize::try_from(row.stored_block_count).map_err(|_| {
-                                StoreError::stored(0, "a message has an invalid stored block count")
-                            })?
-                        },
-                    )?;
-                    if visible {
-                        block_selection.validate(message.blocks.len())?;
-                    } else {
-                        block_selection.block_ordinals.clear();
-                    }
-                    Ok::<_, StoreError>(block_selection)
+                    let stored = match (visible, &row.original_blocks) {
+                        (true, _) => message.blocks.len(),
+                        (false, Some(_)) => 0,
+                        (false, None) => self.conn()?.query_row(
+                            "SELECT count(*) FROM block WHERE message_pk=?1",
+                            [pk],
+                            |row| row.get(0),
+                        )?,
+                    };
+                    crate::ordered_blocks::selection(
+                        self.conn()?, pk.0, &hash, row.original_blocks.as_deref(), stored, visible,
+                    )
                 })
                 .transpose()?;
             let commit = MessageArrival {

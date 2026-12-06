@@ -219,9 +219,9 @@ impl Archive {
         position: Position,
         on_selected: impl FnOnce(),
     ) -> Result<bool> {
-        let InstalledIndex::Current { archive, .. } = self.index_state()?.installed else {
-            return Err(StoreError::internal("there is no serving index to replace"));
-        };
+        let archive = super::metadata::read(&self.paths)?
+            .ok_or_else(|| StoreError::internal("the archive has no metadata"))?
+            .archive_id;
         let selection = prepare_selector(&self.paths, &files.path)?;
         let published = select(self, &selection, false, Some(position), || {
             {
@@ -323,6 +323,53 @@ impl Archive {
 pub struct IndexStatus {
     #[serde(flatten)]
     pub files: IndexState,
+}
+
+/// The checked files of a prepared index. Its pin keeps them available
+/// through startup replay and publication.
+pub struct PreparedReplacement(pub(crate) Arc<IndexFiles>);
+
+/// Checks an index built by this release against the archive. The archive
+/// writer lock excludes another publisher. The old selection is untouched.
+pub(super) fn open_prepared(
+    archive: &Archive,
+    directory: &std::ffi::OsStr,
+) -> Result<PreparedReplacement> {
+    let paths = &archive.paths;
+    let root = paths.index_dir().canonicalize()?;
+    let path = root.join(directory).join("index.db");
+    if !generation_name(directory) || path.canonicalize()? != path {
+        return Err(StoreError::invalid(
+            "the prepared index must be a generation directory in index/",
+        ));
+    }
+    let archive_id = super::metadata::read(paths)?
+        .ok_or_else(|| StoreError::internal("the archive was opened without archive.json"))?
+        .archive_id;
+    let position = file::archive_position(paths)?;
+    if !file::installed(&path, Some((&archive_id, position)))?.is_current() {
+        return Err(StoreError::invalid(
+            "the prepared index does not match this archive",
+        ));
+    }
+    let files = archive.index_files_at(&path)?;
+    {
+        let index = super::open_read_connection(&path)?;
+        if !crate::schema::groups::prepared(&index)? {
+            return Err(StoreError::invalid(
+                "the prepared index does not match this release",
+            ));
+        }
+        crate::search::files::attach(&index)?;
+        crate::search::files::verify_identity(&index)?;
+    }
+    if file_identity(&paths.index_db()) != Some(files.identity) {
+        let index = super::open_runtime_writer(&path, super::cache::SETUP)?;
+        let tx = index.unchecked_transaction()?;
+        super::index_instance::rotate(&tx)?;
+        tx.commit()?;
+    }
+    Ok(PreparedReplacement(files))
 }
 
 /// Opens the index at archive open. The caller holds the archive lock, and

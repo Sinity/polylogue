@@ -345,36 +345,42 @@ fn serving_status(daemon: &super::service::Daemon) -> String {
 pub(crate) enum Signal {
     Terminate,
     Interrupt,
+    Handoff,
 }
 impl Signal {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Terminate => "SIGTERM",
             Self::Interrupt => "SIGINT",
+            Self::Handoff => "SIGUSR2",
         }
     }
     fn number(self) -> i32 {
         match self {
             Self::Terminate => libc::SIGTERM,
             Self::Interrupt => libc::SIGINT,
+            Self::Handoff => libc::SIGUSR2,
         }
     }
 }
 struct Signals {
     terminate: tokio::signal::unix::Signal,
     interrupt: tokio::signal::unix::Signal,
+    handoff: tokio::signal::unix::Signal,
 }
 impl Signals {
     fn new() -> io::Result<Self> {
         Ok(Self {
             terminate: signal(SignalKind::terminate())?,
             interrupt: signal(SignalKind::interrupt())?,
+            handoff: signal(SignalKind::user_defined2())?,
         })
     }
     async fn next(&mut self) -> io::Result<Signal> {
         let (received, kind) = tokio::select! {
             received = self.terminate.recv() => (received, Signal::Terminate),
             received = self.interrupt.recv() => (received, Signal::Interrupt),
+            received = self.handoff.recv() => (received, Signal::Handoff),
         };
         received
             .map(|()| kind)
@@ -575,7 +581,8 @@ async fn supervise(
     // An opening step reported after startup ended is not a stopping step.
     steps.mark_unchanged();
     reports.reset();
-    let mut drained = tokio::task::spawn_blocking(move || drain(app));
+    let handoff = matches!(stop, Stop::Signal(Signal::Handoff));
+    let mut drained = tokio::task::spawn_blocking(move || drain(app, handoff));
     let result = loop {
         tokio::select! { biased;
             signal = signals.next() => {
@@ -763,10 +770,14 @@ async fn probe(daemon: &crate::client::Address, budget: Duration) -> bool {
     .unwrap_or(false)
 }
 
-fn drain(mut app: StartedServers) -> io::Result<()> {
+fn drain(mut app: StartedServers, handoff: bool) -> io::Result<()> {
     let started = Instant::now();
     let mut steps = app.runtime.progress.steps(LifecycleStage::Stopping);
     steps.next("refusing new requests");
+    if handoff {
+        steps.next("finishing admitted requests for the next index");
+        app.runtime.finish_requests();
+    }
     app.runtime.stop_accepting();
     steps.next("socket drain");
     let mut failure = app.socket.shutdown().err();

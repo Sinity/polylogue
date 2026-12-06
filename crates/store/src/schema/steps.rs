@@ -109,4 +109,25 @@ pub const STEPS: &[InPlaceStep] = &[
         unless_present: Some(SchemaElement::Column { table: "message", name: "source_message_id" }),
         sql: include_str!("index/message_source.sql"),
     },
+    InPlaceStep {
+        name: "store complete source block layouts as counts",
+        group: "parse",
+        unless_present: Some(SchemaElement::Column { table: "message_parse", name: "block_shape" }),
+        sql: "ALTER TABLE message_parse ADD COLUMN block_shape ANY NOT NULL DEFAULT 0;
+              UPDATE message_parse SET block_shape = CASE
+                WHEN json_extract(CAST(layout AS TEXT), '$[0]') =
+                     json_array_length(CAST(layout AS TEXT), '$[1]')
+                THEN json_extract(CAST(layout AS TEXT), '$[0]')
+                ELSE layout END;
+              ALTER TABLE message_parse DROP COLUMN layout;",
+    },
+    InPlaceStep {
+        name: "read displayed block ordinals from the blocks",
+        group: "session",
+        unless_present: Some(SchemaElement::Column { table: "message", name: "original_blocks" }),
+        sql: "ALTER TABLE message ADD COLUMN original_blocks TEXT;
+              UPDATE message SET original_blocks = CAST(layout AS TEXT) -> '$[0]'
+                WHERE layout IS NOT NULL;
+              ALTER TABLE message DROP COLUMN layout;",
+    },
 ];

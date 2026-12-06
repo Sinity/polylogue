@@ -632,7 +632,7 @@ fn fresh_messages(
                 in_progress: FinishState::of(&row.message, route) == FinishState::InProgress,
                 time: prepared.time.clone(),
                 version: &prepared.hash,
-                layout: None,
+                original_blocks: None,
                 words: text_words(message),
             },
         )?;

@@ -133,6 +133,14 @@ Run `polylogue rebuild-index` with the daemon running to rebuild a usable index.
 
 If there is no usable index at startup, the daemon installs an empty one and fills it with the same catch-up loop. This happens with a missing index, one from another archive, one that contains commits the archive lacks, or one whose `base` group the running version cannot read. The daemon starts with recent inputs across source formats, then walks older inputs ([catch-up](architecture.md#one-path)). Sessions and search results become readable as they commit. A stop keeps the work already installed. Rebuilds preserve original input bytes, authored records and paid vectors.
 
+### Preparing an index for a newer release
+
+Run the new binary with `daemon --no-sources --until-idle` against an atomic archive snapshot while the current daemon serves. Use a copied index for a schema conversion or an empty index directory for a rebuild. The copy must keep the archive's identity and recorded inputs and authored state. A copied archive with independent changes cannot supply a prepared index.
+
+Stop the current daemon and place the closed index and its side files in one `generation-…` directory inside the serving archive's `index/` directory. A daemon with handoff support accepts `SIGUSR2` to finish admitted requests before stopping. Run the new daemon with `--prepared-index NAME`, where `NAME` is the directory name. The daemon checks the archive positions, table groups and search files, gives the index a fresh cursor identity, and uses the ordinary catch-up loop to take in archive commits that arrived after the snapshot. It syncs before selecting the index. Capture spools continue across the handoff.
+
+A failure before selection leaves the previous index selected. Once selection succeeds, later starts of the new release use that selection. A reader that already pinned the previous files keeps them until it finishes. New requests resume when the new daemon starts listening.
+
 ### Moving to a new layout
 
 When a release changes the archive's layout (which files exist and what their tables are), it does not convert an existing archive: the open path refuses a home in an earlier layout, unchanged. The move is fresh capture into a new home:

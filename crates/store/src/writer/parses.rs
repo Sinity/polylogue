@@ -509,7 +509,7 @@ fn touch_copy(tx: &Connection, alias: &str, touched: &mut ChangedNames) -> Resul
 struct StoredMessageParse {
     start: i64,
     hash: Vec<u8>,
-    layout: Vec<u8>,
+    layout: crate::encoding::ParseLayout,
     group: i64,
     text_keys: String,
 }
@@ -1023,7 +1023,7 @@ fn write_new_messages(
                 .to_owned(),
             ),
             Value::Blob(prepared.hash.to_vec()),
-            Value::Blob(prepared.layout()?),
+            prepared.layout().value()?,
             row.response.clone().map_or(Value::Null, Value::Text),
             crate::chain_names::unnumbered_message_id(row)
                 .map_or(Value::Null, |name| Value::Text(name.to_owned())),
@@ -1052,7 +1052,7 @@ fn write_new_messages(
     insert_rows(
         tx,
         "INSERT INTO message_parse(input_pk,chain,message_id,session_id,source_start,source_length,
-             position,record_position,at,order_time,route,finish_state,id_kind,hash,layout,
+             position,record_position,at,order_time,route,finish_state,id_kind,hash,block_shape,
              response_key,content_name,content_group,content_start,content_length,text_keys)",
         21,
         &parses,
@@ -1199,7 +1199,7 @@ fn write_messages(
         };
         let stored: Option<StoredMessageParse> = tx
             .prepare_cached(
-                "SELECT source_start,hash,layout,content_group,text_keys FROM message_parse WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
+                "SELECT source_start,hash,block_shape,content_group,text_keys FROM message_parse WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
             )?
             .query_row(params![chain.input_pk, chain.chain, id], |r| {
                 Ok(StoredMessageParse {
@@ -1226,7 +1226,7 @@ fn write_messages(
         let merged = match &stored {
             Some(stored)
                 if stored.hash == prepared.hash
-                    && (!prepared.has_all_blocks() || stored.layout != prepared.layout()?) =>
+                    && (!prepared.has_all_blocks() || !stored.layout.is_complete()) =>
             {
                 let previous = read_message(tx, chain.input_pk, chain.chain, &id)?
                     .ok_or_else(|| StoreError::Invalid("a stored parse has no body".into()))?;
@@ -1279,7 +1279,7 @@ fn write_messages(
             ),
         };
         let text_keys = resolve_text_keys(tx, &prepared.texts, packed, None)?;
-        let layout = prepared.layout()?;
+        let layout = prepared.layout().value()?;
         if let Some(stored) = &stored {
             if stored.group != content.group {
                 touched.released_groups.insert(stored.group);
@@ -1293,14 +1293,14 @@ fn write_messages(
             let message = &row.message;
             tx.prepare_cached(
                 "INSERT INTO message_parse(input_pk,chain,message_id,session_id,source_start,source_length,position,record_position,
-                     at,route,finish_state,id_kind,hash,layout,response_key,content_name,
+                     at,route,finish_state,id_kind,hash,block_shape,response_key,content_name,
                      content_group,content_start,content_length,text_keys)
                  VALUES (?1,?2,?3,?4,?5,?6-?5,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
                  ON CONFLICT(input_pk,chain,message_id) DO UPDATE SET session_id=excluded.session_id,
                      source_start=excluded.source_start,source_length=excluded.source_length,position=excluded.position,
                      record_position=excluded.record_position,at=excluded.at,route=excluded.route,
                      finish_state=excluded.finish_state,id_kind=excluded.id_kind,hash=excluded.hash,
-                     layout=excluded.layout,response_key=excluded.response_key,content_name=excluded.content_name,
+                     block_shape=excluded.block_shape,response_key=excluded.response_key,content_name=excluded.content_name,
                      content_group=excluded.content_group,
                      content_start=excluded.content_start,content_length=excluded.content_length,
                      text_keys=excluded.text_keys",
@@ -1330,7 +1330,7 @@ fn write_messages(
             kept.entry(session.clone()).or_default().push(place);
         } else {
             tx.prepare_cached(
-                "UPDATE message_parse SET layout=?4,content_group=?5,content_start=?6,content_length=?7,text_keys=?8
+                "UPDATE message_parse SET block_shape=?4,content_group=?5,content_start=?6,content_length=?7,text_keys=?8
                  WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
             )?
             .execute(params![chain.input_pk, chain.chain, id, layout, content.group, content.start, content.length, text_keys])?;
@@ -1783,9 +1783,9 @@ pub(crate) fn read_parse(
     chain: i64,
     message: &str,
 ) -> Result<Option<StoredParse>> {
-    let stored: Option<(Vec<u8>, Vec<u8>, crate::content::ContentRange, String)> = conn
+    let stored: Option<(crate::encoding::ParseLayout, Vec<u8>, crate::content::ContentRange, String)> = conn
         .prepare_cached(
-            "SELECT layout,hash,content_group,content_start,content_length,text_keys FROM message_parse
+            "SELECT block_shape,hash,content_group,content_start,content_length,text_keys FROM message_parse
              WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
         )?
         .query_row(params![input_pk, chain, message], |r| {
@@ -1812,7 +1812,7 @@ pub(crate) fn read_known_parse(
     conn: &Connection,
     reader: &mut crate::content::Reader,
     text_keys: &str,
-    layout: &[u8],
+    layout: &crate::encoding::ParseLayout,
     hash: &[u8],
     content: crate::content::ContentRange,
 ) -> Result<StoredParse> {
@@ -1820,8 +1820,8 @@ pub(crate) fn read_known_parse(
         crate::encoding::read_message_content(reader.bytes(conn, content)?, true)?;
     let mut text_ids = vec![None; message.blocks.len()];
     restore_texts(conn, text_keys, &mut message.blocks, &mut text_ids)?;
-    let selection =
-        crate::encoding::message_block_selection(hash, Some(layout), message.blocks.len())?;
+    layout.check_count(message.blocks.len())?;
+    let selection = layout.selection(hash)?;
     selection.validate(message.blocks.len())?;
     Ok(StoredParse {
         message,
@@ -1945,7 +1945,7 @@ pub(crate) fn read_version_parse(
     hash: &[u8],
 ) -> Result<Option<StoredParse>> {
     let mut statement = conn.prepare_cached(
-        "SELECT i.id,r.chain,r.input_pk,r.text_keys,r.layout,r.content_group,r.content_start,r.content_length
+        "SELECT i.id,r.chain,r.input_pk,r.text_keys,r.block_shape,r.content_group,r.content_start,r.content_length
          FROM message_parse r JOIN input_key i ON i.pk=r.input_pk
          WHERE r.message_id=?1 AND r.hash=?2",
     )?;
@@ -1961,7 +1961,7 @@ pub(crate) fn read_version_parse(
                 ),
                 (
                     row.get::<_, String>(3)?,
-                    row.get::<_, Vec<u8>>(4)?,
+                    row.get::<_, crate::encoding::ParseLayout>(4)?,
                     crate::content::ContentRange {
                         group: row.get(5)?,
                         start: row.get(6)?,

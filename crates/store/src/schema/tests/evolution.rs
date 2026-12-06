@@ -663,3 +663,74 @@ fn recorder_appends_changed_sql_and_preserves_the_previous_layout() {
     assert!(!root.join("3/index/parse.sql").exists());
     assert!(snapshots(&root)[2].same_layout(&next));
 }
+
+#[test]
+fn block_layout_upgrade_preserves_source_positions_and_unsigned_counts() {
+    let snapshot = snapshots(&snapshots_dir())
+        .into_iter()
+        .find(|snapshot| snapshot.number == 13)
+        .unwrap();
+    let conn = Connection::open_in_memory().unwrap();
+    crate::sql_functions::register(&conn).unwrap();
+    let mut versions = BTreeMap::new();
+    for (name, rule, sql) in snapshot.groups {
+        conn.execute_batch(&sql).unwrap();
+        versions.insert(
+            name.clone(),
+            GroupIdentity {
+                sql: blake3::hash(statement(&sql).as_bytes()).to_hex()[..32].to_owned(),
+                rule,
+            },
+        );
+    }
+    crate::meta_set(
+        &conn,
+        "group_versions",
+        serde_json::to_string(&versions).unwrap(),
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO input_key(pk,id) VALUES (1,'capture');
+         INSERT INTO session(pk,id,origin,native_id,kind,commit_number)
+            VALUES (1,'codex:s','codex','s','main',1);
+         INSERT INTO content_group(id,hash,length,body) VALUES (1,X'01',1,X'00');
+         INSERT INTO message_parse(input_pk,chain,message_id,session_id,source_start,source_length,
+             position,record_position,route,finish_state,id_kind,hash,layout,content_group,content_start,content_length)
+         VALUES (1,1,'codex:a','codex:s',0,1,0,0,'live','complete','native',X'02',CAST('[2,[0,1]]' AS BLOB),1,0,1),
+                (1,1,'codex:b','codex:s',1,1,1,0,'live','complete','native',X'03',CAST('[18446744073709551615,[18446744073709551614]]' AS BLOB),1,0,1);
+         INSERT INTO message(pk,id,session_pk,session_order,role,written_by,input_pk,layout)
+         VALUES (1,'codex:a',1,X'00','user','human',1,NULL),
+                (2,'codex:b',1,X'01','user','human',1,CAST('[18446744073709551615,[18446744073709551614]]' AS BLOB));
+         INSERT INTO block(message_pk,session_pk,position,kind,content_group,content_start,content_length,source_position)
+         VALUES (2,1,0,'text',1,0,1,'18446744073709551614');",
+    )
+    .unwrap();
+    assert_eq!(check_groups(&conn).unwrap(), GroupCheck::Current);
+    let dense: i64 = conn
+        .query_row(
+            "SELECT block_shape FROM message_parse WHERE message_id='codex:a'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(dense, 2);
+    let sparse: crate::encoding::ParseLayout = conn
+        .query_row(
+            "SELECT block_shape FROM message_parse WHERE message_id='codex:b'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let shown =
+        crate::ordered_blocks::selection(&conn, 2, &[1; 32], Some("18446744073709551615"), 1, true)
+            .unwrap();
+    assert_eq!(sparse.selection(&[1; 32]).unwrap(), shown);
+    let count: String = conn
+        .query_row(
+            "SELECT original_blocks FROM message WHERE pk=2",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, u64::MAX.to_string());
+}

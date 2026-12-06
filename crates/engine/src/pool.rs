@@ -59,7 +59,7 @@ pub struct Job {
     pub(crate) names: Option<crate::chain_names::CarriedNames>,
     pub parser_chain: Option<i64>,
     /// The bytes are stored and not parsed: parsing waits ([`Plan`]'s
-    /// `storing_only`).
+    /// capture work).
     pub(crate) store_only: bool,
     pub priority: Priority,
     /// Where the bytes come from.
@@ -184,13 +184,6 @@ pub(crate) struct ChainDone {
 pub(crate) struct ChainSettings {
     pub read_memory: u64,
     pub yielding: Arc<std::sync::atomic::AtomicBool>,
-}
-
-pub(crate) struct CancelledJobs {
-    pub ranges: usize,
-    pub chains: Vec<PathBuf>,
-    pub captures: Vec<crate::compressed::RolloutCapture>,
-    pub exports: Vec<Plan>,
 }
 
 impl Task {
@@ -386,28 +379,21 @@ impl Pool {
     }
 
     /// Takes back tasks no worker has started. Started tasks finish normally.
-    pub(crate) fn cancel_queued(&self) -> CancelledJobs {
+    pub(crate) fn cancel_queued(&self) -> Vec<PathBuf> {
         let mut guard = self.shared.queue.locked();
         let q = &mut *guard;
         let tasks: Vec<Task> = q.live.drain(..).chain(q.bulk.drain(..)).collect();
         q.in_flight -= tasks.iter().map(Task::bytes).sum::<u64>();
         drop(guard);
         self.shared.room.notify_all();
-        let mut cancelled = CancelledJobs {
-            ranges: 0,
-            chains: Vec::new(),
-            captures: Vec::new(),
-            exports: Vec::new(),
-        };
-        for task in tasks {
-            match task {
-                Task::Range(..) => cancelled.ranges += 1,
-                Task::Chain(plan) => cancelled.chains.push(plan.path),
-                Task::Capture(capture, _) => cancelled.captures.push(*capture),
-                Task::Export(plan) => cancelled.exports.push(*plan),
-            }
-        }
-        cancelled
+        tasks
+            .into_iter()
+            .map(|task| match task {
+                Task::Range(job, _) => job.path,
+                Task::Chain(plan) | Task::Export(plan) => plan.path,
+                Task::Capture(capture, _) => capture.path,
+            })
+            .collect()
     }
 }
 

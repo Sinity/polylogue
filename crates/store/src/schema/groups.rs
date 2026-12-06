@@ -170,6 +170,25 @@ pub enum GroupCheck {
     BaseChanged,
 }
 
+/// A staged index must already have this release's schema and finished
+/// group construction. Opening it for the first time must not convert it.
+pub(crate) fn prepared(conn: &Connection) -> Result<bool> {
+    if super::format_id(conn, "main")? != FORMAT_ID || super::user_version(conn, "main")? != 0 {
+        return Ok(false);
+    }
+    let stored: Option<String> = crate::meta_get(conn, GROUP_VERSIONS)?;
+    let expected: BTreeMap<&str, GroupIdentity> = GROUPS
+        .iter()
+        .map(|group| (group.name, identity(group)))
+        .collect();
+    let matches = stored
+        .as_deref()
+        .map(serde_json::from_str::<BTreeMap<&str, GroupIdentity>>)
+        .transpose()?
+        .is_some_and(|stored| stored == expected);
+    Ok(matches && crate::meta_get(conn, RECOMPUTE_QUEUE)?.as_deref() == Some("[]"))
+}
+
 /// Brings an existing index's groups to this build's, in one transaction
 /// (layout/OPEN.md step 7). Never changes the base group.
 pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {

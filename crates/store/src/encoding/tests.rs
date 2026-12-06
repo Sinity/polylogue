@@ -90,14 +90,17 @@ fn text_bodies_read_any_compression_level() {
 }
 
 #[test]
-fn prepared_full_and_sparse_messages_write_the_existing_layout() {
+fn prepared_full_and_sparse_messages_preserve_original_positions() {
     let mut message: Message = serde_json::from_value(json!({
         "id":"claude-code:message", "session":"claude-code:session", "role":"assistant",
         "blocks":[{"type":"text","text":"one"},{"type":"text","text":"two"},{"type":"text","text":"three"}]
     })).unwrap();
     let mut packer = crate::content::Packer::default();
     let whole = PreparedMessage::new(&mut message, &[], &mut packer).unwrap();
-    assert_eq!(whole.layout().unwrap(), b"[3,[0,1,2]]");
+    assert_eq!(
+        whole.layout().selection(&whole.hash).unwrap(),
+        whole.selection()
+    );
     assert_eq!(whole.block_index(2), Some(2));
     assert_eq!(whole.block_index(3), None);
 
@@ -108,7 +111,7 @@ fn prepared_full_and_sparse_messages_write_the_existing_layout() {
     };
     message.blocks.remove(0);
     let sparse = PreparedMessage::projected(&mut message, &selection, &[], &mut packer).unwrap();
-    assert_eq!(sparse.layout().unwrap(), b"[3,[1,2]]");
+    assert_eq!(sparse.layout().selection(&sparse.hash).unwrap(), selection);
     assert_eq!(sparse.selection(), selection);
     assert_eq!(sparse.block_index(2), Some(1));
     assert_eq!(sparse.block_index(0), None);

@@ -329,10 +329,10 @@ fn trace_seeks_only_the_message_and_its_unique_aliases() {
             "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2000)
              INSERT INTO message_parse(
                 input_pk,chain,message_id,session_id,source_start,source_length,position,
-                record_position,route,finish_state,id_kind,hash,layout,content_group,content_start,content_length
+                record_position,route,finish_state,id_kind,hash,block_shape,content_group,content_start,content_length
              )
              SELECT p.input_pk,p.chain,'claude-code:unrelated-'||x,p.session_id,p.source_start,p.source_length,
-                p.position,p.record_position,p.route,p.finish_state,p.id_kind,p.hash,p.layout,
+                p.position,p.record_position,p.route,p.finish_state,p.id_kind,p.hash,p.block_shape,
                 p.content_group,p.content_start,p.content_length
              FROM n CROSS JOIN message_parse p WHERE p.message_id='claude-code:other~answer';",
         )

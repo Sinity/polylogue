@@ -108,7 +108,6 @@ CREATE TABLE message (
   parent_id         TEXT,
   input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
   version_hash      BLOB,
-  layout            BLOB,
   source_chain      INTEGER,
   in_progress       INTEGER NOT NULL DEFAULT 0,
   on_active_path    INTEGER,
@@ -130,6 +129,7 @@ CREATE TABLE message (
   duration_ms       INTEGER,
   words             INTEGER NOT NULL DEFAULT 0,
   source_message_id TEXT,                    -- NULL when the parse uses id
+  original_blocks   TEXT,                  -- source count when some original blocks are absent
   CHECK ((at IS NULL) = (at_precision IS NULL)),
   CHECK (at_until IS NULL OR at_until > at)
 ) STRICT;

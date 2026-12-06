@@ -327,11 +327,8 @@ fn hidden_current_blocks_never_fall_back_to_old_bodies() {
     drop(reader);
     let conn = index(&archive);
     conn.execute(
-        "UPDATE message SET layout=?1 WHERE id=?2",
-        params![
-            serde_json::to_vec(&(8u64, vec![6u64])).unwrap(),
-            result.id.to_string()
-        ],
+        "UPDATE message SET original_blocks='7' WHERE id=?1",
+        [result.id.to_string()],
     )
     .unwrap();
     crate::content::poison_bodies(

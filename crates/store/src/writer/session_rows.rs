@@ -51,7 +51,7 @@ pub(crate) struct SessionMessageParse {
     /// Where the parse's content is stored.
     pub stored: crate::content::ContentRange,
     /// The original block count and the ordinals stored by this parse.
-    pub layout: Vec<u8>,
+    pub layout: crate::encoding::ParseLayout,
     pub text_keys: String,
 }
 
@@ -689,7 +689,7 @@ impl<'c> CompositionWork<'_, 'c> {
             .prepare_cached(
                     "SELECT r.input_pk,i.id,r.chain,r.message_id,r.session_id,r.position,
                          r.record_position,r.order_time,r.route,r.finish_state,r.id_kind='content',r.hash,
-                         r.content_group,r.content_start,r.content_length,r.layout,r.text_keys
+                         r.content_group,r.content_start,r.content_length,r.block_shape,r.text_keys
                      FROM message_parse r JOIN input_key i ON i.pk=r.input_pk WHERE r.message_id=?1",
             )?;
         for stated in self.ids.stated_messages(shown)? {
@@ -793,13 +793,11 @@ impl<'c> CompositionWork<'_, 'c> {
             }
             let mut candidates = Vec::with_capacity(parses.len());
             for r in &parses {
-                let selection =
-                    crate::encoding::message_block_selection(&r.hash, Some(&r.layout), 0)?;
-                let candidate = if selection.block_count == selection.block_ordinals.len() as u64 {
+                let candidate = if r.layout.is_complete() {
                     let (message, blocks) = crate::encoding::read_message_fields(
                         self.reader.bytes(self.context.tx, r.stored)?,
                     )?;
-                    selection.validate(blocks)?;
+                    r.layout.check_count(blocks)?;
                     MessageCandidate::Fields(message, blocks > 0)
                 } else {
                     MessageCandidate::Sparse(self.value(r)?)
@@ -876,7 +874,6 @@ impl<'c> CompositionWork<'_, 'c> {
             .map(|(group, n)| (*group, parses[*n].input_pk, parses[*n].chain))
             .collect();
         routes.sort();
-        let layout = layout_column(&value.selection)?;
         let message = &value.message;
         let row = message_columns(
             message,
@@ -889,7 +886,8 @@ impl<'c> CompositionWork<'_, 'c> {
                 in_progress,
                 time: crate::encoding::time_bytes(message.at, message.time_accuracy())?,
                 version: &r.hash,
-                layout: layout.as_deref(),
+                original_blocks: (value.selection.block_count != value.pieces.len() as u64)
+                    .then_some(value.selection.block_count),
                 words: value.words,
             },
         )?;
@@ -998,25 +996,22 @@ impl<'c> CompositionWork<'_, 'c> {
         if self.session_pk(&session)? != Some(session_pk) {
             return Ok(false);
         }
-        let selection = crate::encoding::message_block_selection(&r.hash, Some(&r.layout), 0)?;
-        // A parse holding some blocks shows blocks other parses hold.
-        if selection.block_count != selection.block_ordinals.len() as u64 {
+        // A sparse parse can show blocks its other sources hold.
+        if !r.layout.is_complete() {
             return Ok(false);
         }
-        let layout = layout_column(&selection)?;
         let order = crate::encoding::message_order_key(r.order_time, &r.input, r.seq, r.position);
         let in_progress = r.completion == FinishState::InProgress;
         let same = self.tx().exists(
-            "SELECT EXISTS(SELECT 1 FROM message WHERE pk=?1 AND version_hash IS ?2 AND layout IS ?3
-                 AND input_pk=?4 AND source_chain=?5 AND source_message_id IS ?6
-                 AND session_order=?7 AND in_progress=?8)
+            "SELECT EXISTS(SELECT 1 FROM message WHERE pk=?1 AND version_hash IS ?2 AND original_blocks IS NULL
+                 AND input_pk=?3 AND source_chain=?4 AND source_message_id IS ?5
+                 AND session_order=?6 AND in_progress=?7)
              AND NOT EXISTS(SELECT 1 FROM message_route WHERE message_pk=?1)
-             AND NOT EXISTS(SELECT 1 FROM block WHERE message_pk=?1 AND (content_group IS NOT ?9
-                 OR content_start < ?10 OR content_start >= ?10 + ?11))",
+             AND NOT EXISTS(SELECT 1 FROM block WHERE message_pk=?1 AND (content_group IS NOT ?8
+                 OR content_start < ?9 OR content_start >= ?9 + ?10))",
             params![
                 pk,
                 r.hash,
-                layout,
                 r.input_pk,
                 r.chain,
                 (r.message != shown).then_some(r.message.as_str()),
@@ -2137,7 +2132,7 @@ pub(super) struct MainRouteParse<'a> {
     pub in_progress: bool,
     pub time: Vec<u8>,
     pub version: &'a [u8],
-    pub layout: Option<&'a [u8]>,
+    pub original_blocks: Option<u64>,
 }
 
 /// The message columns composition writes. The first [`CONTENT_COLUMNS`]
@@ -2145,7 +2140,7 @@ pub(super) struct MainRouteParse<'a> {
 const MESSAGE_COLUMNS: &[&str] = &[
     "session_pk",
     "version_hash",
-    "layout",
+    "original_blocks",
     "role",
     "written_by",
     "prompt_kind",
@@ -2185,23 +2180,6 @@ const ORDER_COLUMN: usize = 27;
 const INPUT_COLUMN: usize = 28;
 const CHAIN_COLUMN: usize = 29;
 
-/// A block layout worth storing: `None` for a message holding every block.
-pub(super) fn layout_column(
-    selection: &polylogue_model::bundle::ShownBlocks,
-) -> Result<Option<Vec<u8>>> {
-    let dense = selection.block_count == selection.block_ordinals.len() as u64
-        && selection
-            .block_ordinals
-            .iter()
-            .enumerate()
-            .all(|(n, ordinal)| *ordinal == n as u64);
-    if dense {
-        Ok(None)
-    } else {
-        Ok(Some(crate::encoding::message_layout(selection)?))
-    }
-}
-
 pub(super) fn message_columns(m: &Message, main: MainRouteParse<'_>) -> Result<Vec<Value>> {
     let author = polylogue_model::WrittenBy::of(m);
     let attrs = {
@@ -2229,7 +2207,7 @@ pub(super) fn message_columns(m: &Message, main: MainRouteParse<'_>) -> Result<V
     Ok(vec![
         Value::Integer(main.session_pk),
         Value::Blob(main.version.to_vec()),
-        main.layout.map_or(Value::Null, |l| Value::Blob(l.to_vec())),
+        text(main.original_blocks.map(|n| n.to_string())),
         Value::Text(name(&m.role)),
         Value::Text(author.as_str().to_owned()),
         text(m.prompt_kind.map(|k| name(&k))),

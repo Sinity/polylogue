@@ -620,13 +620,14 @@ fn isolated_signal_child() {
             panic!("worker exit was not a failure")
         };
         assert_eq!(error.to_string(), "signal worker terminated");
-        drain(app).unwrap();
+        drain(app, false).unwrap();
         println!("observed:{error}");
         return;
     }
     super::super::server::serve(
         &startup,
         super::super::server::DaemonRun {
+            prepared_index: None,
             reads_sources: true,
             lifetime: polylogue_engine::Lifetime::UntilStopped,
         },
@@ -663,4 +664,40 @@ fn probe_fits_the_watchdog_budget_during_a_vector_load() {
             Duration::from_millis(500)
         ));
     }
+}
+
+#[test]
+fn handoff_finishes_an_admitted_reader_before_releasing_the_archive() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = crate::test_daemon::engine_config(directory.path().to_owned());
+    config.tool_dirs.clear();
+    config.workers = 1;
+    let runtime =
+        crate::test_daemon::start_runtime(&directory.path().join("archive"), config).unwrap();
+    let daemon = std::sync::Arc::clone(&runtime.daemon);
+    let socket = Server::start(std::sync::Arc::clone(&daemon)).unwrap();
+    let admitted = daemon.requests.enter().unwrap();
+    let reader = daemon.reads.reader().unwrap();
+    let position = reader.read_position().unwrap();
+    let stopping = std::thread::spawn(move || {
+        drain(
+            StartedServers {
+                socket,
+                web: None,
+                runtime,
+            },
+            true,
+        )
+    });
+    let until = Instant::now() + Duration::from_secs(5);
+    while !daemon.is_stopping() {
+        assert!(Instant::now() < until, "handoff did not stop admission");
+        std::thread::yield_now();
+    }
+    assert!(daemon.requests.enter().is_err());
+    assert!(daemon.archive.lock_held());
+    assert_eq!(reader.read_position().unwrap(), position);
+    drop((reader, admitted));
+    stopping.join().unwrap().unwrap();
+    assert!(!daemon.archive.lock_held());
 }

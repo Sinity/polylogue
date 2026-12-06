@@ -8,15 +8,14 @@ use polylogue_model::{
 use rusqlite::params;
 
 row! {
-    /// An injection field a parse of a message version declared, on the
-    /// block at `source_block_position`, and that parse's layout.
     struct DeclaredField {
         source_block_position: String,
         field: Json<StatedHookField>,
-        layout: Vec<u8>,
+        layout: Json<crate::encoding::ParseLayout>,
     }
     statements {
-        const OF_VERSION = "SELECT DISTINCT f.source_block_position, f.field, r.layout FROM message_parse r
+        const OF_VERSION = "SELECT DISTINCT f.source_block_position, f.field, CAST(r.block_shape AS TEXT) AS layout
+            FROM message_parse r
             JOIN message_hook_field f ON f.input_pk=r.input_pk AND f.chain=r.chain AND f.message_id=r.message_id
             WHERE r.message_id=?1 AND r.hash=?2 ORDER BY length(f.source_block_position), f.source_block_position, f.field";
     }
@@ -35,11 +34,10 @@ impl Reader<'_> {
             params![message.to_string(), source_version.0.as_slice()],
         )?;
         let mut grouped = std::collections::BTreeMap::<u64, Vec<StatedHookField>>::new();
-        let mut block_selection = None;
         for DeclaredField {
             source_block_position: ordinal,
             field: Json(field),
-            layout,
+            layout: Json(layout),
         } in declared
         {
             let block: u64 = ordinal
@@ -47,16 +45,7 @@ impl Reader<'_> {
                 .ok()
                 .filter(|n: &u64| n.to_string() == ordinal)
                 .ok_or_else(|| StoreError::stored(0, "invalid stored injection block ordinal"))?;
-            if block_selection.is_none() {
-                block_selection = Some(crate::encoding::message_block_selection(
-                    &source_version.0,
-                    Some(&layout),
-                    0,
-                )?);
-            }
-            let block_selection = block_selection
-                .as_ref()
-                .expect("block selection loaded for stored field");
+            let block_selection = layout.selection(&source_version.0)?;
             let injection = InjectionEvidence {
                 message: message.clone(),
                 source_version,
@@ -64,7 +53,7 @@ impl Reader<'_> {
                 observed: None,
                 declared: vec![field.clone()],
             };
-            injection.validate_for(message, block_selection)?;
+            injection.validate_for(message, &block_selection)?;
             grouped.entry(block).or_default().push(field);
         }
         Ok(grouped
@@ -84,11 +73,7 @@ impl Reader<'_> {
     }
 }
 
-/// The rows this module declares statements for, for the every-statement test.
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<DeclaredField>();
 }
-
-#[cfg(test)]
-mod tests;

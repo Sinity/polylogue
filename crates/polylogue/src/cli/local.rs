@@ -22,6 +22,7 @@ pub fn daemon(
         serde_json::from_value(v.request.arguments.clone()).unwrap_or_default();
     let run = crate::daemon::server::DaemonRun {
         reads_sources: !arguments.no_sources,
+        prepared_index: arguments.prepared_index,
         lifetime: if arguments.until_idle {
             polylogue_engine::Lifetime::UntilIdle
         } else {
