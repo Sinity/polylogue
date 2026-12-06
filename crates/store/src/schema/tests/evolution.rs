@@ -496,6 +496,71 @@ fn every_recorded_schema_snapshot_opens_with_this_build() {
 }
 
 #[test]
+fn message_source_upgrade_keeps_the_parse_named_by_the_old_byte_range() {
+    let old = snapshots(&snapshots_dir())
+        .into_iter()
+        .find(|s| s.number == 12)
+        .unwrap();
+    let conn = Connection::open_in_memory().unwrap();
+    crate::sql_functions::register(&conn).unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    for (_, _, sql) in old.groups {
+        conn.execute_batch(&sql).unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO input_key(pk, id) VALUES (1, 'capture');
+         INSERT INTO session(pk, id, origin, native_id, kind, commit_number)
+            VALUES (1, 'codex:shown', 'codex', 'shown', 'main', 1);
+         INSERT INTO session_alias(input_pk, chain, session_id, alias)
+            VALUES (1, 1, 'codex:shown', 'codex:original');
+         INSERT INTO content_group(id, hash, length, body) VALUES (1, X'AB', 1, X'00');
+         INSERT INTO message_parse(input_pk, chain, message_id, session_id, source_start, source_length,
+             position, record_position, route, finish_state, id_kind, hash, layout, content_group,
+             content_start, content_length)
+         VALUES (1, 1, 'codex:original~answer', 'codex:original', 10, 3, 1, 1, 'live', 'complete', 'native', X'01', X'', 1, 0, 1),
+                (1, 1, 'codex:shown~answer', 'codex:shown', 20, 3, 2, 2, 'live', 'complete', 'native', X'01', X'', 1, 0, 1),
+                (1, 1, 'codex:ordinary', 'codex:shown', 20, 3, 3, 3, 'live', 'complete', 'native', X'02', X'', 1, 0, 1),
+                (1, 1, 'codex:8:original#answer', 'codex:original', 40, 3, 4, 4, 'live', 'complete', 'native', X'03', X'', 1, 0, 1);
+         INSERT INTO message(pk, id, session_pk, session_order, role, written_by, input_pk,
+             version_hash, source_chain, source_start, source_length)
+         VALUES (1, 'codex:shown~answer', 1, X'00', 'user', 'human', 1, X'01', 1, 10, 3),
+                (2, 'codex:ordinary', 1, X'01', 'user', 'human', 1, X'02', 1, 20, 3),
+                (3, 'codex:5:shown#answer', 1, X'02', 'user', 'human', 1, X'03', 1, 40, 3);",
+    )
+    .unwrap();
+    conn.execute_batch(include_str!("../index/message_source.sql"))
+        .unwrap();
+    let selected = conn
+        .prepare(
+            "SELECT m.source_message_id, p.message_id, p.source_start
+             FROM message m JOIN message_parse p ON p.input_pk=m.input_pk AND p.chain=m.source_chain
+                AND p.message_id=coalesce(m.source_message_id, m.id) AND p.hash=m.version_hash
+             ORDER BY m.pk",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<(Option<String>, String, i64)>>>()
+        .unwrap();
+    assert_eq!(
+        selected,
+        [
+            (
+                Some("codex:original~answer".into()),
+                "codex:original~answer".into(),
+                10
+            ),
+            (None, "codex:ordinary".into(), 20),
+            (
+                Some("codex:8:original#answer".into()),
+                "codex:8:original#answer".into(),
+                40
+            ),
+        ],
+    );
+}
+
+#[test]
 fn the_newest_snapshot_is_the_current_schema() {
     let mut all = snapshots(&snapshots_dir());
     let newest = all.pop().expect("no schema snapshot is recorded");

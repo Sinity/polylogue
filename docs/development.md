@@ -25,15 +25,16 @@ GitHub runs these jobs in parallel for pull requests, pushes to master and manua
 | Job | Command |
 |---|---|
 | `lint` | `cargo xtask fast` checks formatting, the workspace-hack crate and Clippy. |
-| `test` | `cargo xtask test --partition hash:K/4` runs one of four nextest shards. |
+| `test-build` | `cargo xtask test-archive FILE` builds the suite once. The checkout launcher test runs on this runner because it invokes Cargo. |
+| `test` | Nextest runs four hash partitions from that archive. |
 | `nix` | `cargo xtask nix` checks Nix formatting, settings rendering and module evaluation. |
 | `browser` | `npm --prefix extension run check` runs lint, manifest validation and the JavaScript suite, including generating and checking release archives. |
 
-On a pull request, the test and Nix jobs add `--base HEAD^1` to compare GitHub's merge commit with the base branch tip it was tested against. Rust tests cover changed packages and their dependents, with narrower selection where the changed files or test functions allow it. Workspace-wide inputs can select every test. Markdown outside packages selects tests only when a test declares it as an input. Nix checks run when changes touch `nix/`, `flake.nix` or `flake.lock`. Exact-revision dispatches check everything, including the landing queue's combined tree.
+A pull request runs the full Rust suite on GitHub's merge commit. Its Nix job uses `--base HEAD^1` and runs Nix checks for changes to `nix/`, `flake.nix` or `flake.lock`. Protected staging can reuse the full Rust result when its tree, base and source head match a successful pull request attempt. Staging runs lint, Nix and browser checks on its own commit. Other exact-revision dispatches check everything.
 
 On a master push, `check` links to the successful staging attempt when its final pull request and Git tree match the push. Direct pushes, different trees and unavailable results run every check. Master still runs lint and publishes the shared build cache for subsequent runs.
 
-Read the test job summary for failed tests and tests taking at least 10 s. Logs include failure output, and artifacts `junit-K` record outcomes and durations when nextest writes a report. Use `gh run view RUN --log-failed` to open the failing logs and compare with the same test on master. For local results use `cargo xtask status` and `cargo xtask history runs`.
+Read the test job summary for failed tests and tests taking at least 10 s. Logs include failure output, and artifacts `junit-K` and `junit-launcher` record outcomes and durations when Nextest writes a report. Use `gh run view RUN --log-failed` to open the failing logs and compare with the same test on master. For local results use `cargo xtask status` and `cargo xtask history runs`.
 
 Use `cargo xtask check` locally to reproduce a hosted failure. It runs formatting, workspace-hack verification when unlinked, Nix checks, Clippy and Rust tests in sequence. Add `--changed` or `--base REF` to narrow the Nix checks and tests. With either flag a diff confined to Nix inputs selects the Nix checks in place of Clippy and Rust tests.
 

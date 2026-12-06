@@ -103,4 +103,10 @@ pub const STEPS: &[InPlaceStep] = &[
                 WHERE source_position IS NOT NULL AND source_position IS NOT CAST(position AS TEXT);
               DROP INDEX block_source_position;",
     },
+    InPlaceStep {
+        name: "keep message byte ranges on their parse",
+        group: "session",
+        unless_present: Some(SchemaElement::Column { table: "message", name: "source_message_id" }),
+        sql: include_str!("index/message_source.sql"),
+    },
 ];

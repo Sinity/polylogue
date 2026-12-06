@@ -165,14 +165,22 @@ row! {
 
 row! {
     /// The shown message and the input and chain its parse came from.
-    struct SessionMessageSource {
-        pk: MessagePk,
-        input: String,
-        source_chain: Option<i64>,
+    pub(crate) struct SessionMessageSource {
+        pub(crate) input_pk: i64,
+        pub(crate) input: String,
+        pub(crate) source_chain: Option<i64>,
+        source_message_id: Option<String>,
+        version_hash: Option<Vec<u8>>,
+        pub(crate) source_start: Option<i64>,
+        pub(crate) source_end: Option<i64>,
     }
     statements {
-        const OF_MESSAGE = "SELECT m.pk, i.id AS input, m.source_chain FROM message m
-            JOIN input_key i ON i.pk=m.input_pk WHERE m.id=?1";
+        pub(crate) const OF_MESSAGE = "SELECT m.input_pk, i.id AS input, m.source_chain, m.source_message_id,
+            r.hash AS version_hash, r.source_start, r.source_start+r.source_length AS source_end
+            FROM message m JOIN input_key i ON i.pk=m.input_pk
+            LEFT JOIN message_parse r ON r.input_pk=m.input_pk AND r.chain=m.source_chain
+                AND r.message_id=coalesce(m.source_message_id, m.id) AND r.hash=m.version_hash
+            WHERE m.id=?1";
     }
 }
 
@@ -1477,22 +1485,24 @@ impl Reader<'_> {
     ) -> Result<Option<(Message, ShownBlocks)>> {
         let conn = self.conn()?;
         let id = crate::chain_names::resolved_message(conn, id)?;
-        let Some(SessionMessageSource {
-            pk,
-            input,
-            source_chain: chain,
-        }) = conn.maybe(&SessionMessageSource::OF_MESSAGE, [id.to_string()])?
-        else {
+        let Some(source) = conn.maybe(&SessionMessageSource::OF_MESSAGE, [id.to_string()])? else {
             return Ok(None);
         };
-        let (mut message, selection) = crate::writer::session_message(conn, pk.0)?
-            .ok_or_else(|| StoreError::stored(0, "the message has no source parse"))?;
+        let missing = || StoreError::stored(0, "the message has no source parse");
+        let hash = source.version_hash.ok_or_else(missing)?;
+        let mut ids = vec![id.to_string()];
+        if let Some(stated) = source.source_message_id {
+            ids.push(stated);
+        }
+        let (mut message, selection) =
+            crate::writer::parses::read_version(conn, &ids, &hash)?.ok_or_else(missing)?;
         // A message read whole shows what its parse left in the stored
         // bytes. Reading a message does not depend on those bytes being at
         // hand (docs/archive.md, text): without them the value keeps its
         // place, which still reads as encrypted reasoning or restated history.
-        if let Some(chain) = chain
-            && let Err(error) = self.resolve_stored_blocks(&input, chain, &mut message.blocks)
+        if let Some(chain) = source.source_chain
+            && let Err(error) =
+                self.resolve_stored_blocks(&source.input, chain, &mut message.blocks)
         {
             crate::log!(
                 warning,

@@ -5,6 +5,8 @@
 //! summary worker for that session first and waits for it, so a read made
 //! right after a commit shows what the commit wrote.
 use crate::ConnExt as _;
+use crate::read::SessionMessageSource;
+use crate::row::Rows as _;
 use crate::summary::lines::LineState;
 use crate::{Reader, Result, StoreError};
 use entry_bytes::{EntryOf, decode};
@@ -435,27 +437,32 @@ impl Reader<'_> {
     /// same input chain, or to how far that chain was parsed.
     pub fn stored_record(&self, table: RecordTable, id: &str) -> Result<Option<StoredRecord>> {
         let conn = self.conn()?;
-        let (table, filter, key) = match table {
-            RecordTable::Message => ("message", "x.id = ?1", std::borrow::Cow::Borrowed(id)),
-            RecordTable::Event => (
-                "event",
-                "x.pk IN (SELECT value FROM json_each(?1))",
-                std::borrow::Cow::Owned(crate::row_keys::read_rows(
-                    conn,
-                    crate::row_keys::Keyed::Event,
-                    id,
-                )?),
-            ),
-        };
-        // input pk, input ID, then the record's chain, start and end.
+        // Input pk, input ID, then the record's chain, start and end.
         type LocatedRow = (i64, String, Option<i64>, Option<i64>, Option<i64>);
-        let found: Option<LocatedRow> = conn
-            .prepare_cached(&format!(
-                "SELECT x.input_pk, i.id, x.source_chain, x.source_start, x.source_start + x.source_length
-                 FROM {table} x JOIN input_key i ON i.pk = x.input_pk WHERE {filter}"
-            ))?
-            .query_row([key.as_ref()], |row| <(_, _, _, _, _)>::try_from(row))
-            .optional()?;
+        let found: Option<LocatedRow> = match table {
+            RecordTable::Message => {
+                conn.maybe(&SessionMessageSource::OF_MESSAGE, [id])?
+                    .map(|row| {
+                        (
+                            row.input_pk,
+                            row.input,
+                            row.source_chain,
+                            row.source_start,
+                            row.source_end,
+                        )
+                    })
+            }
+            RecordTable::Event => {
+                let key = crate::row_keys::read_rows(conn, crate::row_keys::Keyed::Event, id)?;
+                conn.prepare_cached(
+                    "SELECT e.input_pk, i.id, e.source_chain, e.source_start, e.source_start+e.source_length
+                     FROM event e JOIN input_key i ON i.pk=e.input_pk
+                     WHERE e.pk IN (SELECT value FROM json_each(?1))",
+                )?
+                .query_row([key], |row| <(_, _, _, _, _)>::try_from(row))
+                .optional()?
+            }
+        };
         let Some((input_pk, input, Some(chain), Some(start), end)) = found else {
             return Ok(None);
         };
