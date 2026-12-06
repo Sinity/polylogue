@@ -329,7 +329,6 @@ impl Plan {
         }
         self.parser_state = d.parser_state;
         self.names = d.names;
-        if parsed {}
         if !parsed {
             self.parse_pos = d.end;
         } else if d.parsed_upto > d.start {
