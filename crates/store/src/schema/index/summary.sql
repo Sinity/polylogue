@@ -126,19 +126,12 @@ CREATE TABLE transcript_line (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX transcript_line_message ON transcript_line(message_pk) WHERE message_pk IS NOT NULL;
 CREATE INDEX transcript_line_event ON transcript_line(event_pk) WHERE event_pk IS NOT NULL;
+CREATE INDEX transcript_line_call ON transcript_line(session_pk, call_id, position, class)
+  WHERE call_id IS NOT NULL;
 CREATE INDEX transcript_line_row ON transcript_line(session_pk, row_key) WHERE row_key IS NOT NULL;
 CREATE INDEX transcript_line_prompt ON transcript_line(session_pk, position) WHERE class & 63 = 32;
 CREATE INDEX transcript_line_compaction ON transcript_line(session_pk, position) WHERE class & 15 = 9;
 CREATE INDEX transcript_line_microcompaction ON transcript_line(session_pk, position) WHERE class & 15 = 10;
-
--- One transcript line that carries a provider call ID.
-CREATE TABLE transcript_call (
-  session_pk        INTEGER NOT NULL REFERENCES session(pk),
-  call_id           TEXT NOT NULL,
-  position          INTEGER NOT NULL,
-  class             INTEGER NOT NULL,
-  PRIMARY KEY (session_pk, call_id, position)
-) STRICT, WITHOUT ROWID;
 
 -- One git commit a session's records link it to.
 CREATE TABLE commit_link (

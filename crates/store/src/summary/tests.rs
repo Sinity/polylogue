@@ -1137,23 +1137,50 @@ fn a_transcript_read_after_a_commit_shows_the_new_lines() {
     );
 }
 
-/// A call's lines are found through `transcript_call`, by the session and
-/// the call ID, without reading the session's lines.
+/// Locating calls uses the covering index without reading line bodies.
 #[test]
 fn a_call_lookup_reads_no_line_of_its_session() {
     let mut w = WriterArchive::new();
     w.write("s", prose("s", 0, 1_000, "a question"));
+    w.write("s", bash("s", 1, 2_000, "true", true, "done"));
+    w.write("other", bash("other", 1, 3_000, "false", false, "failed"));
+    let reads = w.reads().unwrap();
+    let reader = reads.reader().unwrap();
+    let index = reader.item_index(&sid("s")).unwrap().unwrap();
+    let entries = reader.item_calls(index.session_pk, "t1").unwrap();
+    use polylogue_model::read::EntryKind::{Call, Result};
+    assert_eq!(
+        entries.iter().map(|row| row.entry.kind).collect::<Vec<_>>(),
+        [Call, Result]
+    );
+    assert!(
+        entries
+            .iter()
+            .all(|row| row.entry.call_id.as_deref() == Some("t1"))
+    );
+    assert_eq!(
+        reader
+            .item_call_places(index.session_pk, &["t1", "missing"])
+            .unwrap(),
+        [("t1".to_owned(), entries[0].seq)].into()
+    );
+    assert!(
+        reader
+            .item_calls(index.session_pk, "missing")
+            .unwrap()
+            .is_empty()
+    );
     let index = rusqlite::Connection::open(w.archive.index_db()).unwrap();
     for (sql, wanted) in [
         (
-            "SELECT position FROM transcript_call WHERE session_pk = ?1 AND call_id = ?2 ORDER BY position",
-            "SEARCH transcript_call USING PRIMARY KEY (session_pk=? AND call_id=?)",
+            "SELECT position FROM transcript_line WHERE session_pk = ?1 AND call_id = ?2 ORDER BY position",
+            "SEARCH transcript_line USING COVERING INDEX transcript_line_call (session_pk=? AND call_id=?)",
         ),
         (
             "SELECT c.call_id, c.position, c.class
-             FROM json_each(?2) j CROSS JOIN transcript_call c
+             FROM json_each(?2) j CROSS JOIN transcript_line c
              WHERE c.session_pk = ?1 AND c.call_id = j.value",
-            "SEARCH c USING PRIMARY KEY (session_pk=? AND call_id=?)",
+            "SEARCH c USING COVERING INDEX transcript_line_call (session_pk=? AND call_id=?)",
         ),
     ] {
         let plan: Vec<String> = index
@@ -1164,10 +1191,6 @@ fn a_call_lookup_reads_no_line_of_its_session() {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert!(plan.iter().any(|step| step == wanted), "{plan:?}");
-        assert!(
-            !plan.iter().any(|step| step.contains("transcript_line")),
-            "{plan:?}"
-        );
     }
 }
 

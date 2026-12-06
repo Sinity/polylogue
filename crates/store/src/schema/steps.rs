@@ -77,4 +77,12 @@ pub const STEPS: &[InPlaceStep] = &[
         unless_present: Some(SchemaElement::Column { table: "session", name: "tool_error_counts" }),
         sql: "ALTER TABLE session ADD COLUMN tool_error_counts TEXT;",
     },
+    InPlaceStep {
+        name: "index transcript call lines directly",
+        group: "summary",
+        unless_present: Some(SchemaElement::Object("transcript_line_call")),
+        sql: "CREATE INDEX transcript_line_call ON transcript_line(session_pk, call_id, position, class)
+                WHERE call_id IS NOT NULL;
+              DROP TABLE transcript_call;",
+    },
 ];

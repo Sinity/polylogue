@@ -1,4 +1,4 @@
-//! Transcript lines (`transcript_line`, `transcript_call`): per session,
+//! Transcript lines (`transcript_line`): per session,
 //! the ordered lines a transcript can show, with token estimates and
 //! running counts, written by the session summary from the session's
 //! assembled rows. The writer only marks the session pending with the earliest
@@ -132,24 +132,8 @@ pub(crate) fn apply(tx: &Connection, session_pk: i64, lines: &Lines) -> Result<(
     }
     drop(update_head);
     if let Some(from) = lines.from {
-        let calls: Vec<(String, i64)> = tx
-            .prepare_cached(
-                "SELECT call_id, position FROM transcript_line
-                 WHERE session_pk = ?1 AND position >= ?2 AND call_id IS NOT NULL",
-            )?
-            .query_map(params![session_pk, from], |r| <(String, i64)>::try_from(r))?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut forget = tx.prepare_cached(
-            "DELETE FROM transcript_call WHERE session_pk = ?1 AND call_id = ?2 AND position = ?3",
-        )?;
-        for (call, seq) in calls {
-            forget.execute(params![session_pk, call, seq])?;
-        }
         tx.prepare_cached("DELETE FROM transcript_line WHERE session_pk = ?1 AND position >= ?2")?
             .execute(params![session_pk, from])?;
-        let mut call = tx.prepare_cached(
-            "INSERT INTO transcript_call(session_pk, call_id, position, class) VALUES (?1, ?2, ?3, ?4)",
-        )?;
         let mut rows = Vec::with_capacity(lines.lines.len().min(ROWS_PER_INSERT));
         for chunk in lines.lines.chunks(ROWS_PER_INSERT) {
             rows.extend(chunk.iter().map(|line| {
@@ -179,11 +163,6 @@ pub(crate) fn apply(tx: &Connection, session_pk: i64, lines: &Lines) -> Result<(
                 &rows,
             )?;
             rows.clear();
-            for line in chunk {
-                if let Some(id) = &line.call_id {
-                    call.execute(params![session_pk, id, line.seq, line.class])?;
-                }
-            }
         }
     }
     // A session without lines keeps no line state, however it came to have
