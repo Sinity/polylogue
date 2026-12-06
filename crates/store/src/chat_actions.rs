@@ -5,6 +5,30 @@
 //! ([`crate::user_writes`]), so two extension instances never claim the
 //! same action.
 
+/// Live events take effect in archive commit order. Transferred history can
+/// arrive in any order, so its event times and request IDs order its display.
+macro_rules! event_order {
+    ($execution:literal, $alias:literal, $direction:literal) => {
+        concat!(
+            "CASE WHEN ",
+            $execution,
+            "='live' THEN ",
+            $alias,
+            ".commit_number ELSE 0 END",
+            $direction,
+            ", ",
+            $alias,
+            ".at",
+            $direction,
+            ", ",
+            $alias,
+            ".request",
+            $direction
+        )
+    };
+}
+pub(crate) use event_order;
+
 /// The report fields recorded for one chat action event.
 pub(crate) struct ChatEventReport<'a> {
     pub request: &'a str,
@@ -107,9 +131,12 @@ pub(crate) fn read(conn: &Connection, id: &str) -> Result<Option<ChatAction>> {
         })
         .collect::<Result<_>>()?;
     let events = conn
-        .prepare_cached("SELECT at, kind, phase, detail, by, receipt_json, request FROM authored.chat_action_event
-             WHERE action = ?1 ORDER BY at, request")?
-        .query_map([id], |r| <(i64, String, String, Option<String>, Option<String>, Option<String>, String)>::try_from(r))?
+        .prepare_cached(concat!(
+            "SELECT at, kind, phase, detail, by, receipt_json, request FROM authored.chat_action_event ev
+             WHERE action = ?1 ORDER BY ",
+            event_order!("?2", "ev", ""),
+        ))?
+        .query_map(params![id, execution], |r| <(i64, String, String, Option<String>, Option<String>, Option<String>, String)>::try_from(r))?
         .map(|row| {
             let (at, kind, phase, detail, by, receipt, request) = row?;
             Ok(ChatEvent {
