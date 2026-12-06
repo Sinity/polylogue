@@ -2,13 +2,15 @@
 //! parses again from the archive, for watched and imported inputs alike,
 //! page by page in `catch_up_order` (newest activity first). One query
 //! joins the archive's chains with their `parse_state` rows, and the
-//! model's [`due`] judges each; nothing here decides by itself whether a
+//! model's [`parse_need`] judges each; nothing here decides by itself whether a
 //! chain is caught up.
 use super::*;
 use polylogue_model::chain::{
     ChainFacts, ChainState, ChainStatusName, ParseNeed, parse_need, status,
 };
 use polylogue_model::missing::MissingKind;
+use std::os::unix::ffi::OsStringExt as _;
+use std::path::PathBuf;
 
 /// One revision chain the index has not parsed to its stored length or
 /// under its parser's version, in catch-up order.
@@ -17,8 +19,9 @@ pub struct PendingChain {
     pub input: String,
     /// The chain holds the input's latest revision.
     pub current: bool,
-    /// The selected parser format and recorded path, independent of local discovery.
-    pub source: StoredSource,
+    pub format: String,
+    /// The recorded path selects a parser for the archived bytes.
+    pub path: Option<PathBuf>,
     pub chain: i64,
     /// The chain's bytes came in through `polylogue import`.
     pub imported: bool,
@@ -27,8 +30,8 @@ pub struct PendingChain {
     /// Its state; a kept parser state is read as present only
     /// ([`Reader::chain_state`] reads it whole).
     pub state: ChainState,
-    /// What the chain needs ([`due`]); never [`Due::No`].
-    pub pending: ParseNeed,
+    /// The byte to resume at, or 0 for a whole parse.
+    pub parse_from: u64,
     /// The input's latest activity (Unix ms) that orders catch-up; `None`
     /// when unknown, which sorts after every known time.
     pub observed_at: Option<i64>,
@@ -47,16 +50,6 @@ pub struct OrderKey {
 pub struct Page {
     pub chains: Vec<PendingChain>,
     pub next: Option<OrderKey>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredSource {
-    pub format: String,
-    /// The path the parser reads the bytes as, never a file to open.
-    pub path: Option<String>,
-    /// The path's raw bytes from the same observation, when recorded.
-    /// This is a parser hint, never permission to reopen a source file.
-    pub path_bytes: Option<Vec<u8>>,
 }
 
 /// Every chain of the archive by origin and by how it is shown, and the
@@ -268,13 +261,7 @@ impl Reader<'_> {
             .flatten()
             .map(|(input, observed_at)| OrderKey { observed_at, input });
         let selected: Vec<&str> = page.iter().map(|(input, _)| input.as_str()).collect();
-        let through = i64::try_from(through)
-            .map_err(|_| StoreError::internal("inputs commit exceeds SQLite's integer range"))?;
-        let chains = self
-            .chain_rows(&selected, Some(through))?
-            .into_iter()
-            .filter_map(|row| row.into_pending(versions))
-            .collect();
+        let chains = self.pending_chains_for(&selected, versions, through)?;
         token.check()?;
         Ok(Page { chains, next })
     }
@@ -307,21 +294,6 @@ impl Reader<'_> {
         }
         inputs.sort_unstable();
         Ok(inputs.into_iter().map(|(_, _, input)| input).collect())
-    }
-
-    /// One chain, if it is pending under the parser `versions`: the live
-    /// queue and import members ask for the chain they just stored.
-    pub fn pending_chain(
-        &self,
-        input: &str,
-        chain: i64,
-        versions: &[(String, String)],
-    ) -> Result<Option<PendingChain>> {
-        Ok(self
-            .chain_rows(&[input], None)?
-            .into_iter()
-            .find(|row| row.chain == chain)
-            .and_then(|row| row.into_pending(versions)))
     }
 
     /// Inputs whose revisions, extents or observations committed in `(after, through]`,
@@ -367,7 +339,7 @@ impl Reader<'_> {
         let through = i64::try_from(through)
             .map_err(|_| StoreError::internal("inputs commit exceeds SQLite's integer range"))?;
         let chains = self
-            .chain_rows(selected, Some(through))?
+            .chain_rows(selected, through)?
             .into_iter()
             .filter_map(|row| row.into_pending(versions))
             .collect();
@@ -376,16 +348,11 @@ impl Reader<'_> {
     }
 
     /// Current facts and parse state of each admitted chain, in catch-up order.
-    fn chain_rows(&self, selected: &[&str], through: Option<i64>) -> Result<Vec<ChainRow>> {
+    fn chain_rows(&self, selected: &[&str], through: i64) -> Result<Vec<ChainRow>> {
         if selected.is_empty() {
             return Ok(Vec::new());
         }
         let token = self.scope_token();
-        let admitted = if through.is_some() {
-            "HAVING count(*) FILTER (WHERE commit_number <= ?2) > 0"
-        } else {
-            ""
-        };
         let formats = import_formats("observations");
         let state = crate::parse_state::PLANNED_COLUMNS;
         let sql = format!(
@@ -407,7 +374,7 @@ impl Reader<'_> {
              chains AS (
                  SELECT input, chain, length, max(number) AS number
                  FROM revisions GROUP BY input, chain
-                 {admitted}
+                 HAVING count(*) FILTER (WHERE commit_number <= ?2) > 0
              ),
              first_paths AS MATERIALIZED (
                  SELECT input, path_bytes, min(id) AS observation FROM observations GROUP BY input
@@ -431,10 +398,7 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let mut statement = conn.prepare_cached(&sql)?;
         let selected = serde_json::to_string(selected)?;
-        let mut rows = match through {
-            Some(through) => statement.query(params![selected, through])?,
-            None => statement.query(params![selected])?,
-        };
+        let mut rows = statement.query(params![selected, through])?;
         let mut found = Vec::new();
         while let Some(row) = rows.next()? {
             token.check()?;
@@ -445,13 +409,8 @@ impl Reader<'_> {
                 stored: row.get(2)?,
                 current: row.get(3)?,
                 imported: row.get(4)?,
-                source: StoredSource {
-                    format: row.get(5)?,
-                    path: path_bytes
-                        .as_deref()
-                        .map(|bytes| String::from_utf8_lossy(bytes).into_owned()),
-                    path_bytes,
-                },
+                format: row.get(5)?,
+                path: path_bytes.map(|bytes| std::ffi::OsString::from_vec(bytes).into()),
                 observed_at: row.get(7)?,
                 state: crate::parse_state::ParseStateRow::planned(row, 8)?,
             });
@@ -654,30 +613,32 @@ struct ChainRow {
     stored: u64,
     current: bool,
     imported: bool,
-    source: StoredSource,
+    format: String,
+    path: Option<PathBuf>,
     observed_at: Option<i64>,
     state: ChainState,
 }
 
 impl ChainRow {
     fn into_pending(self, versions: &[(String, String)]) -> Option<PendingChain> {
-        let pending = parse_need(
+        let parse_from = match parse_need(
             &self.state,
-            &facts(
-                self.stored,
-                parser(versions, &self.source.format),
-                self.imported,
-            ),
-        );
-        (pending != ParseNeed::No).then_some(PendingChain {
+            &facts(self.stored, parser(versions, &self.format), self.imported),
+        ) {
+            ParseNeed::Extend { from } => from,
+            ParseNeed::Whole => 0,
+            ParseNeed::No | ParseNeed::Remove => return None,
+        };
+        Some(PendingChain {
             input: self.input,
             current: self.current,
-            source: self.source,
+            format: self.format,
+            path: self.path,
             chain: self.chain,
             imported: self.imported,
             stored: self.stored,
             state: self.state,
-            pending,
+            parse_from,
             observed_at: self.observed_at,
         })
     }

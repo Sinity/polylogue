@@ -23,11 +23,8 @@ fn expected(
     PendingChain {
         input: input.into(),
         current,
-        source: StoredSource {
-            format: source.0.into(),
-            path: source.1.map(str::to_owned),
-            path_bytes: source.1.map(|path| path.as_bytes().to_vec()),
-        },
+        format: source.0.into(),
+        path: source.1.map(PathBuf::from),
         chain,
         imported,
         stored: length,
@@ -38,7 +35,7 @@ fn expected(
             resume: None,
             counts: Default::default(),
         }),
-        pending: ParseNeed::Whole,
+        parse_from: 0,
         observed_at,
     }
 }
@@ -314,13 +311,14 @@ fn pending_chains_preserve_revision_import_and_parser_choices() {
     for per_page in [1, 2, 10] {
         assert_eq!(sweep(&reader, &versions, ALL, per_page), all, "{per_page}");
     }
-    assert_eq!(
-        reader.pending_chain("a", 2, &versions).unwrap(),
-        Some(all[3].clone())
-    );
     // Waiting at its stored length, and parsed to its end: nothing pending.
-    assert_eq!(reader.pending_chain("a", 3, &versions).unwrap(), None);
-    assert_eq!(reader.pending_chain("a", 4, &versions).unwrap(), None);
+    let selected = reader.pending_chains_for(&["a"], &versions, ALL).unwrap();
+    assert_eq!(
+        selected,
+        all.into_iter()
+            .filter(|chain| chain.input == "a")
+            .collect::<Vec<_>>()
+    );
 }
 
 fn history_work(revisions: usize) -> usize {
@@ -469,9 +467,9 @@ fn a_chain_waiting_at_its_stored_length_is_due_once_the_length_changes() {
         (
             pending[0].state.parsed_to(),
             pending[0].stored,
-            pending[0].pending
+            pending[0].parse_from
         ),
-        (40, 140, ParseNeed::Whole)
+        (40, 140, 0)
     );
     assert_eq!(shown(&fresh), ChainStatus::Parsing);
 }
@@ -517,16 +515,13 @@ fn failed_and_refused_chains_wait_for_new_bytes_or_a_new_parser_version() {
             10,
         )
         .into_iter()
-        .map(|chain| (chain.input, chain.pending))
+        .map(|chain| (chain.input, chain.parse_from))
         .collect::<Vec<_>>()
     };
     assert_eq!(pending("v"), vec![]);
     assert_eq!(
         pending("v2"),
-        vec![
-            ("failed".into(), ParseNeed::Whole),
-            ("refused".into(), ParseNeed::Whole)
-        ]
+        vec![("failed".into(), 0), ("refused".into(), 0)]
     );
     store(
         &fixture,
@@ -537,7 +532,7 @@ fn failed_and_refused_chains_wait_for_new_bytes_or_a_new_parser_version() {
         &[b'r'; 10],
         20,
     );
-    assert_eq!(pending("v"), vec![("failed".into(), ParseNeed::Whole)]);
+    assert_eq!(pending("v"), vec![("failed".into(), 0)]);
 }
 
 #[test]
@@ -583,14 +578,7 @@ fn pages_follow_activity_then_input_and_go_on_past_inputs_with_nothing_pending()
         pages.push(
             page.chains
                 .iter()
-                .map(|c| {
-                    (
-                        c.input.clone(),
-                        c.chain,
-                        c.current,
-                        c.pending == ParseNeed::Whole,
-                    )
-                })
+                .map(|c| (c.input.clone(), c.chain, c.current, c.parse_from == 0))
                 .collect::<Vec<_>>(),
         );
         match page.next {
@@ -620,7 +608,7 @@ fn pages_follow_activity_then_input_and_go_on_past_inputs_with_nothing_pending()
     for size in [2, 3, 5, 10] {
         let actual: Vec<_> = sweep(&reader, &versions, ALL, size)
             .into_iter()
-            .map(|c| (c.input, c.chain, c.current, c.pending == ParseNeed::Whole))
+            .map(|c| (c.input, c.chain, c.current, c.parse_from == 0))
             .collect();
         assert_eq!(actual, all, "page size {size}");
     }
@@ -795,43 +783,24 @@ fn parser_paths_keep_raw_bytes_of_one_observation() {
     let reader = pool.reader().unwrap();
     let versions = versions(&["claude-code", "claude-export"]);
     let rows = sweep(&reader, &versions, ALL, 10);
-    let one = |id: &str| reader.pending_chain(id, 1, &versions).unwrap().unwrap();
-    for id in ["native", "manual", "fallback"] {
-        assert_eq!(
-            rows.iter().find(|row| row.input == id).unwrap().source,
-            one(id).source
-        );
-    }
-    let source = |id| {
-        rows.iter()
-            .find(|row| row.input == id)
-            .unwrap()
-            .source
-            .clone()
+    let selected = reader
+        .pending_chains_for(&["native", "manual", "fallback"], &versions, ALL)
+        .unwrap();
+    assert_eq!(rows, selected);
+    let find = |id| rows.iter().find(|row| row.input == id).unwrap();
+    let path = |id| {
+        find(id)
+            .path
+            .as_deref()
+            .map(|path| path.as_os_str().as_encoded_bytes())
     };
-    // The path shown is the bytes read, as text.
+    assert_eq!(path("native"), Some(b"/native/\xff.jsonl".as_slice()));
+    assert_eq!(path("manual"), Some(b"/selected.json".as_slice()));
     assert_eq!(
-        source("native").path.as_deref(),
-        Some("/native/\u{fffd}.jsonl")
-    );
-    assert_eq!(
-        source("native").path_bytes.as_deref(),
-        Some(b"/native/\xff.jsonl".as_slice())
-    );
-    assert_eq!(source("manual").path.as_deref(), Some("/selected.json"));
-    assert_eq!(
-        source("manual").path_bytes.as_deref(),
-        Some(b"/selected.json".as_slice())
-    );
-    assert_eq!(
-        source("fallback").path.as_deref(),
-        Some("/selected-without-bytes.json")
-    );
-    assert_eq!(
-        source("fallback").path_bytes.as_deref(),
+        path("fallback"),
         Some(b"/selected-without-bytes.json".as_slice())
     );
-    assert_eq!(source("fallback").format, "claude-export");
+    assert_eq!(find("fallback").format, "claude-export");
 }
 
 #[test]
