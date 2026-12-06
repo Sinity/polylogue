@@ -25,6 +25,7 @@ env:
   # A fresh runner gains nothing from incremental state; the dev profile
   # keeps Cargo's default for local type checks.
   CARGO_INCREMENTAL: "0"
+  CHECKOUT_TEST: 'test(=sandbox::cargo_xtask_run_serves_its_scratch_archive_and_stops_with_its_daemon)'
 
 concurrency:
   group: check-${{ inputs.rev || github.ref }}
@@ -114,6 +115,17 @@ jobs:
         with:
           rev: ${{ inputs.rev || github.sha }}
       - run: cargo xtask test-archive "$RUNNER_TEMP/tests.tar.zst"
+      # This scenario invokes `cargo xtask run` in the checkout. Keep it
+      # with the compiler artifacts it needs for that real Cargo invocation.
+      - name: Exercise the development launcher with the warm build
+        run: cargo xtask test -E "$CHECKOUT_TEST" --junit "$RUNNER_TEMP/launcher.xml"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-launcher
+          path: ${{ runner.temp }}/launcher.xml
+          if-no-files-found: ignore
+          overwrite: true
       - uses: actions/upload-artifact@v4
         id: upload
         with:
@@ -161,7 +173,7 @@ jobs:
           cargo nextest run --tool-config-file "ci:$RUNNER_TEMP/nextest-junit.toml" \
             --archive-file "$RUNNER_TEMP/tests.tar.zst" \
             --extract-to "$GITHUB_WORKSPACE" --workspace-remap "$GITHUB_WORKSPACE" \
-            --partition hash:${{ matrix.shard }}/4 --no-tests=fail
+            --partition hash:${{ matrix.shard }}/4 --no-tests=fail -E "!($CHECKOUT_TEST)"
       # The report names every test's outcome and duration, so a flaky test
       # can be traced across recorded runs.
       - if: ${{ !cancelled() }}
