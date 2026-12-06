@@ -1,4 +1,4 @@
-//! Reading transcript lines (`transcript_line`, `transcript_call`), which the
+//! Reading transcript lines (`transcript_line`), which the
 //! session summary writes ([`crate::summary::lines`]): a session's lines in
 //! a range either way, their counts before a place, the lines of one kind,
 //! and a call's lines. A read of a session whose summary is pending asks the
@@ -765,39 +765,27 @@ impl Reader<'_> {
             .collect()
     }
 
-    /// The lines of a session with a provider call ID: its call and the
-    /// call's results, found through `transcript_call` and read by place.
+    /// The lines of a session with a provider call ID, read in transcript order.
     pub fn item_calls(&self, session_pk: i64, call_id: &str) -> Result<Vec<StoredEntry>> {
         let conn = self.conn()?;
-        let seqs: Vec<i64> = conn
-            .prepare_cached(
-                "SELECT position FROM transcript_call WHERE session_pk = ?1 AND call_id = ?2 ORDER BY position",
-            )?
-            .query_map(params![session_pk, call_id], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
         let mut line = conn.prepare_cached(&format!(
-            "{ENTRY_SELECT} {ENTRY_JOINS} WHERE i.session_pk = ?1 AND i.position = ?2"
+            "{ENTRY_SELECT} {ENTRY_JOINS}
+             WHERE i.session_pk = ?1 AND i.call_id = ?2 ORDER BY i.position"
         ))?;
+        let mut rows = line.query(params![session_pk, call_id])?;
         let mut out = Vec::new();
-        // The lines are apart, so each is its own run.
-        for seq in seqs {
+        // Gaps between call lines can contain other messages.
+        while let Some(row) = rows.next()? {
             #[cfg(any(test, feature = "fixture"))]
             ENTRIES_DECODED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let mut rows = line.query(params![session_pk, seq])?;
-            let row = rows.next()?.ok_or_else(|| {
-                StoreError::stored_data(format!("transcript call line {seq} is not stored"))
-            })?;
             let mut run = ItemRun::new(conn, session_pk);
             run.visit(row, &|_| true)?;
-            drop(rows);
             out.extend(run.finish()?);
         }
         Ok(out)
     }
 
-    /// Where the call with each of `call_ids` sits in a session's lines, for
-    /// those the session holds: one statement over `transcript_call`, and no
-    /// line is read.
+    /// Where each of `call_ids` sits, from the call index alone.
     pub fn item_call_places(
         &self,
         session_pk: i64,
@@ -810,7 +798,7 @@ impl Reader<'_> {
         let conn = self.conn()?;
         let mut statement = conn.prepare_cached(
             "SELECT c.call_id, c.position, c.class
-             FROM json_each(?2) j CROSS JOIN transcript_call c
+             FROM json_each(?2) j CROSS JOIN transcript_line c
              WHERE c.session_pk = ?1 AND c.call_id = j.value",
         )?;
         let mut rows = statement.query(params![session_pk, serde_json::to_string(call_ids)?])?;
