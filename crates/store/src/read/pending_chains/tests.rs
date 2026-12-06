@@ -872,7 +872,7 @@ fn the_first_turn_reads_recent_formats_before_a_second_input_of_each() {
 }
 
 #[test]
-fn a_sweep_bound_excludes_later_bytes_and_observations() {
+fn a_sweep_admits_existing_chains_and_uses_current_facts() {
     // `b` is an export file seen at one path, rewritten there, and its new
     // bytes imported from another path as a Codex rollout; `c` comes after
     // both bounds.
@@ -936,39 +936,21 @@ fn a_sweep_bound_excludes_later_bytes_and_observations() {
     let versions = versions(&["native", "codex-rollout", "export-file"]);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let original = ("export-file", Some("/home/op/original"));
+    let later = ("codex-rollout", Some("/home/op/later"));
     let a = ("native", Some("/home/op/a"));
     assert_eq!(
         sweep(&reader, &versions, first, 1),
         [
-            expected(("a", Some(3)), 1, 10, true, a, false, None),
-            expected(("b", Some(2)), 1, 30, true, original, false, None),
+            expected(("a", Some(3)), 1, 20, true, a, false, None),
+            expected(("b", Some(2)), 1, 30, false, later, false, None),
         ],
     );
-    let admitted = reader
-        .pending_chains(&versions, None, first, 10)
-        .unwrap()
-        .chains;
-    let refreshed = reader.refresh_pending_chains(&admitted, &versions).unwrap();
-    let individual = admitted
-        .iter()
-        .map(|chain| {
-            reader
-                .pending_chain(&chain.input, chain.chain, &versions)
-                .unwrap()
-                .unwrap()
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(refreshed, individual);
     assert_eq!(
-        refreshed
-            .iter()
-            .map(|chain| (chain.chain, chain.stored))
-            .collect::<Vec<_>>(),
-        [(1, 20), (1, 30)]
+        reader
+            .pending_chains_for(&["a", "b", "c"], &versions, first)
+            .unwrap(),
+        sweep(&reader, &versions, first, 1),
     );
-    assert_eq!(refreshed[1].source.format, "codex-rollout");
-    let later = ("codex-rollout", Some("/home/op/later"));
     assert_eq!(
         sweep(&reader, &versions, second, 1),
         [

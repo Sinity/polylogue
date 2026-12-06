@@ -476,6 +476,9 @@ and no private index file.
   follows. Earlier and undated inputs stay due until that walk reaches them.
   Replies describe partial results while catch-up runs. A restart keeps the
   completed parses and resumes the ordered walk when there are committed parses.
+  Each sweep admits chains that existed when the index took in its starting
+  archive commit. A page uses the current stored length, parser declaration
+  and parse state of those chains from the same read.
 - **Live files go first.** A file being written now is stored and parsed
   ahead of every chain catch-up has queued; catch-up never holds the last
   worker, so a live change waits at most for one task.

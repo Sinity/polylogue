@@ -224,16 +224,7 @@ impl Engine {
                     .and_then(polylogue_model::Timestamp::from_unix_ms)
             };
             stage.add(page_chains.len() as u64);
-            // The page names the chains the sweep's bound admits; each is
-            // planned from its state now. A chain the live path read further
-            // meanwhile is planned from there, or not at all once it is
-            // parsed, so catch-up never replaces a newer parse with a
-            // shorter one.
-            let chains = self
-                .reads
-                .reader()?
-                .refresh_pending_chains(&page_chains, &sweep.versions)?;
-            self.reparse_chains(chains, pass)?;
+            self.reparse_chains(page_chains, pass)?;
             if let Some(reached) = reached {
                 stage.reached(reached);
             }
