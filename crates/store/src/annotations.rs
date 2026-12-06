@@ -93,12 +93,15 @@ row! {
 }
 
 row! {
-    struct WithdrawalRow {
+    struct OutgoingLinkRow {
         reference: String,
+        created_at: Option<i64>,
+        commit_number: i64,
     }
     statements {
-        const OF_ANNOTATION = "SELECT ref AS reference FROM authored.annotation_link
-            WHERE annotation=?1 AND role='withdraws' ORDER BY ref";
+        const OF_ANNOTATION = "SELECT l.ref AS reference,a.created_at,a.commit_number
+            FROM authored.annotation_link l JOIN authored.annotation a ON a.id=l.annotation
+            WHERE l.annotation=?1 AND l.role=?2 AND a.root=?3 ORDER BY l.ref";
     }
 }
 
@@ -120,6 +123,7 @@ row! {
     statements {
         const OF_ROOT = "SELECT id FROM authored.alternate WHERE root=?1 ORDER BY id";
         const OF_BASE = "SELECT id FROM authored.alternate WHERE root=?1 AND base=?2 ORDER BY id";
+        const BASE_OF = "SELECT base AS id FROM authored.alternate WHERE root=?1 AND id=?2 AND base IS NOT NULL";
     }
 }
 
@@ -587,6 +591,29 @@ impl<'a> StoredLinks<'a> {
         )?;
         Ok(incoming)
     }
+
+    fn outgoing(&self, record: &Revision, role: LinkRole) -> Result<Vec<RevisionReference>> {
+        check_read()?;
+        let mut references = Vec::new();
+        let _ = self.conn.each(
+            &OutgoingLinkRow::OF_ANNOTATION,
+            params![record.rev, role.as_str(), record.root],
+            |row| {
+                let text = row.reference;
+                if self.in_view(row.created_at)
+                    && self.committed(row.commit_number)
+                    && let Reference::Annotation(revision) =
+                        Reference::parse(&text).map_err(|error| {
+                            StoreError::stored(0, format!("reference {text:?}: {error}"))
+                        })?
+                {
+                    references.push(revision);
+                }
+                Ok(ControlFlow::Continue(()))
+            },
+        )?;
+        Ok(references)
+    }
 }
 
 impl Links for StoredLinks<'_> {
@@ -608,23 +635,19 @@ impl Links for StoredLinks<'_> {
     fn withdrawers(&mut self, target: &Target) -> Result<Vec<Revision>> {
         self.incoming(&target_reference(target), LinkRole::Withdraws)
     }
+    fn revises(&mut self, record: &Revision) -> Result<Vec<Revision>> {
+        Ok(self
+            .outgoing(record, LinkRole::Revises)?
+            .into_iter()
+            .filter_map(|base| base.revision.map(|rev| Revision::new(base.root, rev)))
+            .collect())
+    }
     fn withdraws(&mut self, record: &Revision) -> Result<Vec<Target>> {
-        check_read()?;
-        let mut targets = Vec::new();
-        let _ = self
-            .conn
-            .each(&WithdrawalRow::OF_ANNOTATION, [&record.rev], |row| {
-                let text = row.reference;
-                if let Reference::Annotation(revision) =
-                    Reference::parse(&text).map_err(|error| {
-                        StoreError::stored(0, format!("reference {text:?}: {error}"))
-                    })?
-                {
-                    targets.push(target(&revision));
-                }
-                Ok(ControlFlow::Continue(()))
-            })?;
-        Ok(targets)
+        Ok(self
+            .outgoing(record, LinkRole::Withdraws)?
+            .iter()
+            .map(target)
+            .collect())
     }
 }
 
@@ -711,6 +734,22 @@ impl Links for AlternateLinks<'_> {
         self.annotations
             .incoming(&Self::alternate_reference(target), LinkRole::Withdraws)
     }
+    fn revises(&mut self, revision: &Revision) -> Result<Vec<Revision>> {
+        if !self.alternate(&revision.root)? {
+            return self.annotations.revises(revision);
+        }
+        check_read()?;
+        Ok(self
+            .annotations
+            .conn
+            .all(
+                &AlternateIdRow::BASE_OF,
+                params![revision.root, revision.rev],
+            )?
+            .into_iter()
+            .map(|row| Revision::new(&revision.root, row.id))
+            .collect())
+    }
     fn withdraws(&mut self, record: &Revision) -> Result<Vec<Target>> {
         self.annotations.withdraws(record)
     }
@@ -771,7 +810,7 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<AnnotationLinkRow>();
     check.row::<IncomingLinkRow>();
     check.row::<RevisionRow>();
-    check.row::<WithdrawalRow>();
+    check.row::<OutgoingLinkRow>();
     check.row::<SlotHolderRow>();
     check.row::<AlternateIdRow>();
     saved::declared_rows(check);
