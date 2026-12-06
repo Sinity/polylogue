@@ -123,6 +123,26 @@ fn another_index_follows_the_existing_archive_writer() {
     assert!(writer.flush_rows().unwrap().errors.is_empty());
     let reader = private.reader().unwrap();
     assert!(reader.item_state(&session).unwrap().unwrap().entries > 0);
+    let checkpoint = reader.chain_state("input-during", source.chain).unwrap();
+    let mut names = writer
+        .chain_rows(
+            "input-during",
+            source.chain,
+            checkpoint.version().unwrap(),
+            checkpoint.parsed_to(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        names
+            .latest_opened(&session)
+            .unwrap()
+            .unwrap()
+            .native()
+            .as_str(),
+        "replayed"
+    );
+    drop(names);
     assert!(candidate_events.try_recv().unwrap().content);
     assert!(matches!(
         serving_events.try_recv(),

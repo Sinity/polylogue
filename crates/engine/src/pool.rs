@@ -615,7 +615,7 @@ fn work(
                 let size = job.bytes();
                 let live = job.priority == Priority::Live;
                 let started = Instant::now();
-                let (batch, mut result) = run(*job, archive, store, true, None);
+                let (batch, mut result) = run(*job, archive, store, writer, true);
                 if result.native_file {
                     result.capture.worker_queue_seconds =
                         started.duration_since(queued).as_secs_f64();
@@ -913,40 +913,13 @@ fn run_chain(
         return Err(EngineError::internal("a replacement needs a stored chain"));
     };
     let (mut parsed, committed) = Replacement::of(writer, plan.input.clone(), chain, plan.size)?;
-    let read = read_chain(
-        plan,
-        archive,
-        blobs,
-        settings,
-        bytes_read,
-        &mut parsed,
-        |parsed, batch, _parts| {
-            keep_decoded(parsed, shared, batch);
-            Ok(())
-        },
-    )?;
-    Ok(read.then_some((parsed, committed)))
-}
-
-/// Parses a stored chain end to end into `sink`, step by step; decoded
-/// bytes go to `keep` before the steps that name them. False when the read
-/// yields to a request before the chain's end.
-pub(crate) fn read_chain<S: polylogue_store::parse::ParseSink>(
-    plan: &mut Plan,
-    archive: &Archive,
-    blobs: &Arc<polylogue_store::blobs::Blobs>,
-    settings: &ChainSettings,
-    bytes_read: &mut u64,
-    sink: &mut S,
-    mut keep: impl FnMut(&mut S, PreparedBatch, &[ParsePart]) -> polylogue_store::Result<()>,
-) -> Result<bool, EngineError> {
     if let Some(reason) = crate::compressed::rollout_refusal(&plan.input) {
         return Err(polylogue_model::ChainFailure::refused(reason).into());
     }
     let stop = archive.stop();
     let yielding = &settings.yielding;
     if yielding.load(std::sync::atomic::Ordering::Acquire) {
-        return Ok(false);
+        return Ok(None);
     }
     if let Bytes::Unloaded {
         chain,
@@ -985,13 +958,9 @@ pub(crate) fn read_chain<S: polylogue_store::parse::ParseSink>(
             let (step, cursor) = item.into_parse(plan, blobs)?;
             let mut batch = crate::plan::batch(plan.input.clone(), plan.change.clone(), plan.size);
             batch.blobs = decoded;
-            keep(
-                sink,
-                PreparedBatch { batch, files },
-                std::slice::from_ref(&step),
-            )?;
+            keep_decoded(&mut parsed, shared, PreparedBatch { batch, files });
             polylogue_store::timing::time(polylogue_store::timing::PassStage::Store, || {
-                sink.part(step)
+                parsed.part(step)
             })?;
             Ok(cursor)
         });
@@ -999,7 +968,7 @@ pub(crate) fn read_chain<S: polylogue_store::parse::ParseSink>(
             Err(EngineError::Stopped)
                 if !stop.is_cancelled() && yielding.load(std::sync::atomic::Ordering::Acquire) =>
             {
-                return Ok(false);
+                return Ok(None);
             }
             result => result?,
         };
@@ -1011,30 +980,18 @@ pub(crate) fn read_chain<S: polylogue_store::parse::ParseSink>(
             plan.failure_recorded = true;
         }
     } else {
-        let mut names = None;
         while !plan.finished() {
             if yielding.load(std::sync::atomic::Ordering::Acquire) {
-                return Ok(false);
+                return Ok(None);
             }
             stop.check()?;
             let job = plan.next_job();
-            if names.is_none() {
-                names = crate::chain_names::open(
-                    archive,
-                    &plan.input.id,
-                    plan.parser_chain,
-                    &plan.origin.parse_version(),
-                    job.start,
-                )?;
-            }
             let bytes = job.end - job.start;
             *bytes_read += bytes;
-            let (batch, done) = run(job, archive, blobs, false, names.as_mut());
+            let (batch, done) = run(job, archive, blobs, writer, false);
             match done.outcome {
                 JobOutcome::Cancelled(_) => return Err(EngineError::Stopped),
                 JobOutcome::Restart => {
-                    // Nothing was staged yet: the parse starts again at byte 0.
-                    names = None;
                     plan.apply(done, true);
                     continue;
                 }
@@ -1051,16 +1008,17 @@ pub(crate) fn read_chain<S: polylogue_store::parse::ParseSink>(
                 return Err(EngineError::internal("a replacement returned no rows"));
             };
             let steps = std::mem::take(&mut batch.batch.parse);
-            keep(sink, batch, &steps)?;
+            keep_decoded(&mut parsed, shared, batch);
             for step in steps {
                 polylogue_store::timing::time(polylogue_store::timing::PassStage::Store, || {
-                    sink.part(step)
+                    parsed.part(step)
                 })?;
             }
             plan.apply(done, true);
         }
     }
-    Ok(true)
+    plan.names = None;
+    Ok(Some((parsed, committed)))
 }
 
 fn keep_decoded(parsed: &mut Replacement, shared: &Arc<PoolShared>, mut batch: PreparedBatch) {
@@ -1167,14 +1125,14 @@ fn native_range(
 /// Reads, stores and parses one job. The archive's stop request ends it
 /// between steps and inside each read; a stopped job keeps only the original
 /// bytes it already prepared and makes no parser progress.
-/// `names` settles the chain-local names of a run of jobs over one chain;
-/// a job on its own (`None`) settles against the chain's committed rows.
+/// Names carried from the preceding job are reused. A resumed parse opens
+/// the earlier rows from the same index its writer updates.
 pub(crate) fn run(
     mut job: Job,
     archive: &polylogue_store::Archive,
     store: &Arc<polylogue_store::blobs::Blobs>,
+    writer: &WriterSender,
     prepare: bool,
-    names: Option<&mut crate::chain_names::Names>,
 ) -> (Option<PreparedBatch>, JobResult) {
     let stop = archive.stop();
     use polylogue_store::timing::{PassStage, add, time};
@@ -1313,13 +1271,10 @@ pub(crate) fn run(
         out.outcome = JobOutcome::Cancelled(None);
     }
     let parsed = job.origin.support == polylogue_sources::Support::Parsed;
-    let mut own_names = job.names.take().map(|carried| carried.0);
-    let names = match names {
-        Some(names) => Some(names),
-        None if out.outcome.is_cancelled() || job.store_only || !parsed => None,
-        None if own_names.is_some() => own_names.as_mut(),
-        None => match crate::chain_names::open(
-            archive,
+    let mut names = job.names.take().map(|carried| carried.0);
+    if names.is_none() && parsed && !job.store_only && !out.outcome.is_cancelled() {
+        match crate::chain_names::open(
+            writer,
             &job.input.id,
             job.parser_chain.or(match job.change {
                 Change::Reparse { chain } => Some(chain),
@@ -1328,13 +1283,9 @@ pub(crate) fn run(
             &job.origin.parse_version(),
             job.start,
         ) {
-            Ok(names) => {
-                own_names = names;
-                own_names.as_mut()
-            }
+            Ok(earlier) => names = earlier,
             Err(polylogue_store::StoreError::Stopped) => {
                 out.outcome = JobOutcome::Cancelled(None);
-                None
             }
             Err(error) => {
                 out.outcome = JobOutcome::Failed {
@@ -1343,8 +1294,8 @@ pub(crate) fn run(
                 };
                 return (None, out);
             }
-        },
-    };
+        }
+    }
     if parsed
         && !out.outcome.is_cancelled()
         && !job.store_only
@@ -1352,7 +1303,6 @@ pub(crate) fn run(
     {
         out.outcome = JobOutcome::Restart;
     }
-    let mut names = names;
     let mut extra = Vec::new();
     let parser = (job.origin.open)(&job.path).or_else(|| {
         job.origin
@@ -1556,7 +1506,7 @@ pub(crate) fn run(
     }
     // The input's next range of this pass settles its names against these.
     if out.outcome.is_ok() && !job.store_only {
-        out.names = own_names.map(crate::chain_names::CarriedNames);
+        out.names = names.map(crate::chain_names::CarriedNames);
     }
     let batch = Batch {
         input: job.input,

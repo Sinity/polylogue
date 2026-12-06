@@ -600,6 +600,24 @@ impl WriterSender {
         self.index.read_pool(readers, memory_bytes)
     }
 
+    /// The committed rows used when this writer continues a chain.
+    pub fn chain_rows(
+        &self,
+        input: &str,
+        chain: i64,
+        version: &str,
+        cursor: u64,
+    ) -> Result<Option<crate::chain_names::ChainRows>> {
+        crate::chain_names::ChainRows::open(
+            &self.index.location,
+            self.index.files()?,
+            input,
+            chain,
+            version,
+            cursor,
+        )
+    }
+
     /// The archive writer: user writes, restorations and the groups the
     /// archive commits.
     pub fn archive(&self) -> &crate::archive::writer::ArchiveSender {

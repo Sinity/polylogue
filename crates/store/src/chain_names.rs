@@ -7,9 +7,11 @@
 //! content name of a content-named message (`message_parse.content_name`)
 //! and the alias rows (`message_alias`).
 use crate::ConnExt as _;
+use crate::archive::index_build::IndexFiles;
 use crate::{Archive, Result, StoreError};
 use polylogue_model::{IdKind, MessageId, MessageRow, SessionId};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::sync::Arc;
 
 /// The committed rows of one chain whose reading stands at a cursor.
 pub struct ChainRows {
@@ -17,20 +19,23 @@ pub struct ChainRows {
     input_pk: i64,
     chain: i64,
     has_aliases: Option<bool>,
+    _files: Arc<IndexFiles>,
 }
 
 impl ChainRows {
     /// The rows of `chain` of `input`, when its committed parse is under
     /// `parse_version` and stands exactly at `cursor`. `None` otherwise:
     /// the step does not continue that parse and is read from the start.
-    pub fn open(
+    pub(crate) fn open(
         archive: &Archive,
+        files: Arc<IndexFiles>,
         input: &str,
         chain: i64,
         parse_version: &str,
         cursor: u64,
     ) -> Result<Option<Self>> {
-        let conn = archive.open_index_read()?;
+        let conn = archive.open_index_connection(&files.path)?;
+        conn.pragma_update(None, "query_only", true)?;
         let cursor = i64::try_from(cursor)
             .map_err(|_| StoreError::internal("a cursor exceeds SQLite's integer range"))?;
         let input_pk = conn
@@ -46,6 +51,7 @@ impl ChainRows {
             input_pk,
             chain,
             has_aliases: None,
+            _files: files,
         }))
     }
 
