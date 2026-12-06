@@ -1,6 +1,9 @@
 name: check
-# The landing controller uses this title to verify the dispatch input.
-run-name: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'land-queue-') && format('Staging {0}', inputs.rev) || '' }}
+# The titles identify the checked commit for verification reuse and landing.
+run-name: >-
+  ${{ github.event_name == 'pull_request' && format('Full check {0}', github.sha)
+  || github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'land-queue-') && format('Staging {0}', inputs.rev)
+  || '' }}
 
 on:
   pull_request:
@@ -22,10 +25,6 @@ env:
   # A fresh runner gains nothing from incremental state; the dev profile
   # keeps Cargo's default for local type checks.
   CARGO_INCREMENTAL: "0"
-  # A pull request's checkout is its merge commit; the first parent is the
-  # base branch's tip, which selects the tests the change can affect. On
-  # other events any test job that runs checks the full suite.
-  BASE: ${{ github.event_name == 'pull_request' && '--base HEAD^1' || '' }}
 
 concurrency:
   group: check-${{ inputs.rev || github.ref }}
@@ -35,8 +34,8 @@ concurrency:
 
 # Each job runs one xtask command that `cargo xtask check` also runs locally.
 jobs:
-  staging:
-    if: github.event_name == 'push'
+  verified:
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'land-queue-'))
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -53,12 +52,18 @@ jobs:
         name: Find a successful check of this exact tree
         env:
           GH_TOKEN: ${{ github.token }}
+          EXPECTED_REV: ${{ inputs.rev }}
         run: |
+          mode=master
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            test "$EXPECTED_REV" = "$GITHUB_SHA"
+            mode=staging
+          fi
           tree=$(git rev-parse "$GITHUB_SHA^{tree}")
-          if run=$(timeout 20s python3 .github/scripts/staged_check.py "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$tree") && [ -n "$run" ]; then
+          if run=$(timeout 20s python3 .github/scripts/staged_check.py "$mode" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$tree") && [ -n "$run" ]; then
             echo "run=$run" >> "$GITHUB_OUTPUT"
           else
-            echo "No matching staged check found; running full verification."
+            echo "No matching check found. Running full verification."
           fi
 
   lint:
@@ -96,8 +101,8 @@ jobs:
           key: check-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
 
   test:
-    needs: staging
-    if: ${{ !cancelled() && (needs.staging.result != 'success' || needs.staging.outputs.run == '') }}
+    needs: verified
+    if: ${{ !cancelled() && (needs.verified.result != 'success' || needs.verified.outputs.run == '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -108,11 +113,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
-          ref: ${{ inputs.rev || '' }}
+          ref: ${{ inputs.rev || github.sha }}
       - uses: ./.github/actions/rust
         with:
-          rev: ${{ inputs.rev || '' }}
-      - run: cargo xtask test $BASE --partition hash:${{ matrix.shard }}/4 --junit "$RUNNER_TEMP/junit.xml"
+          rev: ${{ inputs.rev || github.sha }}
+      - run: cargo xtask test --partition hash:${{ matrix.shard }}/4 --junit "$RUNNER_TEMP/junit.xml"
       # The report names every test's outcome and duration, so a flaky test
       # can be traced across recorded runs.
       - if: ${{ !cancelled() }}
@@ -123,8 +128,8 @@ jobs:
           if-no-files-found: ignore
 
   nix:
-    needs: staging
-    if: ${{ !cancelled() && (needs.staging.result != 'success' || needs.staging.outputs.run == '') }}
+    needs: verified
+    if: ${{ !cancelled() && (github.event_name != 'push' || needs.verified.result != 'success' || needs.verified.outputs.run == '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -135,11 +140,11 @@ jobs:
       - uses: ./.github/actions/rust
         with:
           rev: ${{ inputs.rev || '' }}
-      - run: cargo xtask nix $BASE
+      - run: cargo xtask nix ${{ github.event_name == 'pull_request' && '--base HEAD^1' || '' }}
 
   browser:
-    needs: staging
-    if: ${{ !cancelled() && (needs.staging.result != 'success' || needs.staging.outputs.run == '') }}
+    needs: verified
+    if: ${{ !cancelled() && (github.event_name != 'push' || needs.verified.result != 'success' || needs.verified.outputs.run == '') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -170,10 +175,10 @@ jobs:
           npm --prefix extension ci
           npm --prefix extension run check
 
-  # The one required status. A master build can reuse verification only
-  # when it has a successful staged check of the same tree.
+  # The one required status. A staged check can reuse full Rust tests from
+  # a pull request. A master check can also reuse staged Nix and browser checks.
   check:
-    needs: [staging, lint, test, nix, browser]
+    needs: [verified, lint, test, nix, browser]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
@@ -188,7 +193,7 @@ jobs:
           echo "::notice title=tested base::$base"
       - name: Require verification and lint
         env:
-          STAGED_RUN: ${{ needs.staging.result == 'success' && needs.staging.outputs.run || '' }}
+          VERIFIED_RUN: ${{ needs.verified.result == 'success' && needs.verified.outputs.run || '' }}
           LINT: ${{ needs.lint.result }}
           TEST: ${{ needs.test.result }}
           NIX: ${{ needs.nix.result }}
@@ -196,9 +201,15 @@ jobs:
         run: |
           echo "lint: $LINT; test: $TEST; nix: $NIX; browser: $BROWSER"
           test "$LINT" = success
-          expected=success
-          if [ -n "$STAGED_RUN" ]; then
-            expected=skipped
-            echo "Tests, Nix, and browser already passed on this tree: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$STAGED_RUN" | tee -a "$GITHUB_STEP_SUMMARY"
+          tests=success
+          other=success
+          if [ -n "$VERIFIED_RUN" ]; then
+            tests=skipped
+            reused='Rust tests'
+            if [ "$GITHUB_EVENT_NAME" = push ]; then
+              other=skipped
+              reused='Rust tests, Nix, and browser checks'
+            fi
+            echo "$reused already passed on this tree. $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$VERIFIED_RUN" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
-          test "$TEST" = "$expected" && test "$NIX" = "$expected" && test "$BROWSER" = "$expected"
+          test "$TEST" = "$tests" && test "$NIX" = "$other" && test "$BROWSER" = "$other"

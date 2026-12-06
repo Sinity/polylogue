@@ -2,7 +2,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from staged_check import checked_run, staging_identity
+from staged_check import checked_pull_request, checked_run, staging_identity
 
 
 REPOSITORY = "example/archives"
@@ -29,6 +29,16 @@ RUN = {
     "display_title": f"Staging {STAGED}",
 }
 COMMIT = {"tree": {"sha": TREE}, "message": "#28\n\nSource head: " + "d" * 40}
+HEAD = "d" * 40
+MERGE = "e" * 40
+PULL_RUN = RUN | {
+    "event": "pull_request",
+    "head_sha": HEAD,
+    "display_title": f"Full check {MERGE}",
+    "pull_requests": [{"number": 28, "head": {"sha": HEAD}, "base": {"ref": "master"}}],
+}
+STAGING_COMMIT = COMMIT | {"message": COMMIT["message"] + "\n\nDispatch: 1-2", "parents": [{"sha": MASTER}]}
+MERGE_COMMIT = {"tree": {"sha": TREE}, "parents": [{"sha": MASTER}, {"sha": HEAD}]}
 
 
 class StagedCheck(unittest.TestCase):
@@ -93,6 +103,52 @@ class StagedCheck(unittest.TestCase):
         error = subprocess.CalledProcessError(1, ["gh", "api"])
         with self.assertRaises(subprocess.CalledProcessError):
             self.find([PR], {"workflow_runs": [RUN]}, COMMIT, error)
+
+
+class PullRequestCheck(unittest.TestCase):
+    def find(self, *replies):
+        with patch("staged_check.api", side_effect=replies) as api:
+            result = checked_pull_request(REPOSITORY, STAGED, TREE)
+        return result, [call.args for call in api.call_args_list]
+
+    def test_reuses_full_suite_from_matching_pull_request_merge_commit(self):
+        result, calls = self.find(STAGING_COMMIT, {"workflow_runs": [PULL_RUN]}, MERGE_COMMIT, PULL_RUN)
+        self.assertEqual(result, (36, 2))
+        self.assertIn(f"head_sha={HEAD}", calls[1])
+        self.assertEqual(calls[2:], [
+            (f"repos/{REPOSITORY}/git/commits/{MERGE}",),
+            (f"repos/{REPOSITORY}/actions/runs/36/attempts/2",),
+        ])
+
+    def test_refuses_affected_tests_forks_bad_heads_and_unrelated_runs(self):
+        for run in (
+            PULL_RUN | {"display_title": "Older affected-only check"},
+            PULL_RUN | {"head_repository": {"full_name": "another/archives"}},
+            PULL_RUN | {"head_sha": MASTER},
+            PULL_RUN | {"pull_requests": []},
+            PULL_RUN | {"pull_requests": [PULL_RUN["pull_requests"][0] | {"number": 29}]},
+        ):
+            with self.subTest(run=run):
+                result, calls = self.find(STAGING_COMMIT, {"workflow_runs": [run]})
+                self.assertIsNone(result)
+                self.assertEqual(len(calls), 2)
+
+    def test_refuses_different_trees_and_a_batch_with_a_different_parent(self):
+        runs = {"workflow_runs": [PULL_RUN]}
+        for commit in (
+            MERGE_COMMIT | {"tree": {"sha": HEAD}},
+            MERGE_COMMIT | {"parents": [{"sha": STAGED}, {"sha": HEAD}]},
+            MERGE_COMMIT | {"parents": [{"sha": MASTER}, {"sha": STAGED}]},
+        ):
+            with self.subTest(commit=commit):
+                result, calls = self.find(STAGING_COMMIT, runs, commit)
+                self.assertIsNone(result)
+                self.assertEqual(len(calls), 3)
+
+    def test_requires_the_successful_attempt_to_confirm_the_same_result(self):
+        for run in (PULL_RUN | {"run_attempt": 1}, PULL_RUN | {"conclusion": "failure"}):
+            result, _ = self.find(STAGING_COMMIT, {"workflow_runs": [PULL_RUN]}, MERGE_COMMIT, run)
+            self.assertIsNone(result)
 
 
 if __name__ == "__main__":
