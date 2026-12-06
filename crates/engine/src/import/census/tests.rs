@@ -351,10 +351,18 @@ fn a_session_that_repeats_another_s_history_counts_as_a_session() {
     )
     .unwrap();
     std::fs::write(home.file("c.jsonl"), claude_user("u1", "c", "first")).unwrap();
+    // The census sees the newest input first. Give the copied prefix an
+    // older time so the fixture exercises a session that adds no messages.
+    for (name, modified) in [("a.jsonl", 3), ("b.jsonl", 2), ("c.jsonl", 1)] {
+        std::fs::File::open(home.file(name))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(modified))
+            .unwrap();
+    }
     let census = census(std::slice::from_ref(&home.home), &[], &config(&home), 1).unwrap();
     let claude = &census.origins["claude-code"];
     assert_eq!(claude.rows.messages, 3);
     assert_eq!(claude.copies, 3);
     assert_eq!(claude.sessions.count, 3);
-    assert!(claude.sessions.adding_messages < 3, "{:?}", claude.sessions);
+    assert_eq!(claude.sessions.adding_messages, 2, "{:?}", claude.sessions);
 }
