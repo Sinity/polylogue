@@ -1,37 +1,7 @@
 use super::*;
 use crate::import::tests::engine;
-use crate::plan::ParseWork;
 use polylogue_testkit::ClaudeHome;
 use std::io::Write;
-
-impl Engine {
-    /// Captures a rollout on this thread, as the pass does on a worker.
-    pub(crate) fn capture_rollout(
-        &mut self,
-        found: &collect::FoundFile,
-        facts: FileFacts,
-        pass: &mut Pass,
-    ) -> Result<Option<ParseWork>, EngineError> {
-        match self.rollout_step(found, facts, pool::Priority::Bulk)? {
-            RolloutStep::Unchanged => Ok(None),
-            RolloutStep::Capture(capture) => {
-                let read_memory = self.config.reader_memory_per_connection()?;
-                let mut captured = capture.run(
-                    &self.archive,
-                    &self.blobs,
-                    &self.writer.sender(),
-                    read_memory,
-                );
-                captured.answered();
-                if self.captured_rollout(captured, pass)? {
-                    self.stored_plan(&found.path)
-                } else {
-                    Ok(None)
-                }
-            }
-        }
-    }
-}
 
 pub(super) fn rollout(session_id: &str) -> String {
     format!(
