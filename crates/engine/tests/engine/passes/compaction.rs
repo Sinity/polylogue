@@ -2,6 +2,60 @@
 use super::*;
 use polylogue_model::read::{CompositionPart, CompositionPlace, EntryKind, context_at};
 
+#[test]
+fn codex_fork_keeps_its_first_compaction_branch_point_across_appends() {
+    use std::io::Write as _;
+
+    let header = serde_json::json!({"type":"session_meta", "payload":{
+        "id":"child", "forked_from_id":"parent", "timestamp":"2026-11-21T10:00:00Z"
+    }});
+    let compaction = |id| {
+        serde_json::json!({"type":"compacted", "payload":{
+            "replacement_history":[{"type":"message", "id":id, "role":"assistant"}]
+        }})
+    };
+    let links = |home: &ClaudeHome| {
+        home.read(|reader| reader.links(&SessionId::parse("codex:child").unwrap()))
+    };
+    let run = |split| {
+        let home = ClaudeHome::new();
+        let dir = home.home.join(".codex/sessions/2026/11/21");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-2026-11-21T10-00-00-child.jsonl");
+        let mut file = fs::File::create(&path).unwrap();
+        writeln!(file, "{header}").unwrap();
+        let (mut engine, _lock) = home.engine(64 << 20);
+        let pass = |engine: &mut Engine| {
+            let result = engine.run_pass().unwrap();
+            assert!(result.errors.is_empty(), "{result:?}");
+        };
+        if split {
+            pass(&mut engine);
+            let header_links = links(&home);
+            assert_eq!(header_links.len(), 1);
+            assert!(header_links[0].branch_point.is_none());
+        }
+        for point in ["parent-last", "later-compaction"] {
+            writeln!(file, "{}", compaction(point)).unwrap();
+            if split {
+                pass(&mut engine);
+            }
+        }
+        if !split {
+            pass(&mut engine);
+        }
+        links(&home)
+    };
+    let complete = run(false);
+    assert_eq!(complete.len(), 1);
+    assert_eq!(complete[0].kind, polylogue_model::LinkKind::Fork);
+    assert_eq!(
+        complete[0].branch_point.as_ref().unwrap().native().as_str(),
+        "parent-last"
+    );
+    assert_eq!(run(true), complete);
+}
+
 fn matched(home: &ClaudeHome, text: &str) -> u64 {
     let options = polylogue_store::query::Options {
         clock: query_language::time::Clock::new(
