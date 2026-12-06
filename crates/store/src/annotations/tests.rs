@@ -225,6 +225,62 @@ fn restore_refuses_the_link_that_would_close_a_revision_cycle() {
     assert_eq!(current.heads, vec![r("annotation:first@middle")]);
 }
 #[test]
+fn restoring_a_withdrawal_brings_back_a_merge_base_in_another_family() {
+    let fixture = crate::fixture::writer::WriterArchive::new();
+    let writer = fixture.writer.archive();
+    let about = (LinkRole::About, "session:codex:subject");
+    for fact in [
+        annotation("left", "left", AnnotationKind::Title, &[about]),
+        annotation("right", "right", AnnotationKind::Title, &[about]),
+        annotation(
+            "left",
+            "merge",
+            AnnotationKind::Title,
+            &[
+                about,
+                (LinkRole::Revises, "annotation:left@left"),
+                (LinkRole::Revises, "annotation:right@right"),
+            ],
+        ),
+    ] {
+        writer.restore_annotation(fact, None).unwrap();
+    }
+    let reads = fixture.reads().unwrap();
+    let right = RevisionReference {
+        root: "right".into(),
+        revision: None,
+    };
+    let heads = || {
+        reads
+            .reader()
+            .unwrap()
+            .annotation_family_state(&right)
+            .unwrap()
+            .unwrap()
+            .heads
+    };
+    assert!(heads().is_empty());
+
+    let withdrawal = annotation(
+        "withdraw",
+        "withdraw",
+        AnnotationKind::Withdrawal,
+        &[(LinkRole::Withdraws, "annotation:left@merge")],
+    );
+    writer.restore_annotation(withdrawal, None).unwrap();
+    assert_eq!(heads(), vec![r("annotation:right@right")]);
+
+    let reinstatement = annotation(
+        "reinstate",
+        "reinstate",
+        AnnotationKind::Withdrawal,
+        &[(LinkRole::Withdraws, "annotation:withdraw@withdraw")],
+    );
+    writer.restore_annotation(reinstatement, None).unwrap();
+    assert!(heads().is_empty());
+}
+
+#[test]
 fn withdrawals_cover_alternate_roots_and_restore_together() {
     let conn = archive();
     let alternate = Alternate {
