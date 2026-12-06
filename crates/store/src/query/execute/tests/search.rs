@@ -873,6 +873,75 @@ fn a_narrow_search_scope_does_not_expand_shared_bodies_outside_it() {
 }
 
 #[test]
+fn project_search_with_a_time_bound_skips_older_messages() {
+    let query = "messages where needle repo:project since:1970-01-01T00:00:02Z";
+    let program = crate::query::compile(query, &options_for_search()).unwrap();
+    let mut work = Vec::new();
+    for older in [512, 4096] {
+        let mut fixture = WriterArchive::new();
+        let mut session = session_of("test:project", SessionKind::Main);
+        session.repo = Some("/work/project".into());
+        let messages = (0..older)
+            .map(|n| {
+                said(
+                    "test:project",
+                    &format!("test:old-{n}"),
+                    Role::Assistant,
+                    Some(1000),
+                    "unrelated history",
+                )
+            })
+            .chain([
+                said(
+                    "test:project",
+                    "test:recent",
+                    Role::Assistant,
+                    Some(3000),
+                    "needle",
+                ),
+                said(
+                    "test:project",
+                    "test:untimed",
+                    Role::Assistant,
+                    None,
+                    "needle",
+                ),
+            ])
+            .collect();
+        fixture.write_session(session, messages);
+        // The first plan probe sees a frequent word, so the time-bounded
+        // scope is considered. Keep the number of sessions and hits fixed.
+        fixture.write_session(
+            session_of("test:outside", SessionKind::Main),
+            (0..300)
+                .map(|n| {
+                    said(
+                        "test:outside",
+                        &format!("test:outside-{n}"),
+                        Role::Assistant,
+                        Some(1000),
+                        "needle",
+                    )
+                })
+                .collect(),
+        );
+        analyze(&fixture);
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let (page, steps) = counted(&reader, || reader.query_page(&program, None).unwrap().rows);
+        assert_eq!(
+            page.iter().map(|row| &row["id"]).collect::<Vec<_>>(),
+            ["test:recent"]
+        );
+        work.push(steps);
+    }
+    assert!(
+        work[1] * 2 < work[0] * 3,
+        "512 to 4096 older messages: {work:?}"
+    );
+}
+
+#[test]
 fn ranked_pages_do_not_repeat_many_hit_sessions() {
     for output in [false, true] {
         let fixture = many_hits(384, output);

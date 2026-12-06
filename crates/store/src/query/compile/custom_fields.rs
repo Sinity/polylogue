@@ -229,7 +229,7 @@ pub(crate) fn since(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
         return since_seen(c, x);
     }
     let t = x.time(c)?;
-    if x.cx.is_top() && x.unit == Unit::Sessions {
+    if x.cx.answer().is_some() && x.unit == Unit::Sessions {
         // Conditions joined by AND narrow: the latest start wins. The
         // window rounds as the condition does, so a measure reads the
         // messages of the sessions it selects.
@@ -246,7 +246,7 @@ pub(crate) fn since(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
                 since: Some(t.start()),
                 until: None,
             },
-            x.cx.is_top(),
+            x.cx.requires_match(),
         );
         return Ok(if x.unit == Unit::ToolCalls {
             format!("({test} OR {}.result_message_id IS NULL)", x.scope.a.t)
@@ -262,7 +262,7 @@ pub(crate) fn since(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
 
 pub(crate) fn until(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
     let t = x.time(c)?;
-    if x.cx.is_top() && x.unit == Unit::Sessions {
+    if x.cx.answer().is_some() && x.unit == Unit::Sessions {
         let bound = time::ceil_ms(t.until_bound());
         c.session_window.1 = Some(c.session_window.1.map_or(bound, |u| u.min(bound)));
     }
@@ -276,7 +276,7 @@ pub(crate) fn until(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
                 since: None,
                 until: Some(t.until_bound()),
             },
-            x.cx.is_top(),
+            x.cx.requires_match(),
         ));
     }
     let bound = time::ceil_ms(t.until_bound());

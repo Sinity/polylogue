@@ -108,7 +108,11 @@ impl Compiler<'_> {
         }
         let mut conditions = defaults.to_vec();
         if let Some(filter) = filter {
-            conditions.push(self.lower(&filter, scope, LoweringContext::plain(measured))?);
+            let cx = LoweringContext {
+                site: ranking::FilterSite::SearchScope,
+                ..LoweringContext::plain(measured)
+            };
+            conditions.push(self.lower(&filter, scope, cx)?);
         }
         Ok(Some(SearchScope {
             from: self.from(scope, ranking),

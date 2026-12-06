@@ -42,6 +42,8 @@ For this cost decision, the word's frequency counts eligible block occurrences b
 
 When scope drives a batch of snippets, eligible block identities are computed and stored once for the text probes and source selection. The planning probe streams those identities so deciding the plan does not first read the whole scope.
 
+Time bounds on the whole search scope use the same indexed ranges as the answer. Predicates inside `OR` and `NOT` keep their three-valued semantics.
+
 For a frequent word in a direct newest-first session or message sort, candidate parent rows stream in the requested time order. Bounded current batches use the same scoped best-source selection. Reading continues until the page fills or the candidates end; a batch size never limits the reply. Shared descendants cannot return a parent row outside the current batch or repeat one from an earlier batch. Only the returned order values enter the continuation.
 
 ## Counts

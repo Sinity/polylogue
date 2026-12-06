@@ -7,7 +7,7 @@ use polylogue_query::filter::{FieldTest, Filter, SpecialCondition, Test, TimeTes
 
 impl<'a> Compiler<'a> {
     /// A bound condition over `scope`'s rows. At the selection's top level
-    /// (`cx.top`), the first text term over the search leg's index puts
+    /// of the answer, the first text term over the search leg's index puts
     /// its ranking there.
     pub(super) fn lower(
         &mut self,
@@ -191,7 +191,7 @@ impl<'a> Compiler<'a> {
             parts.push(self.time_test(
                 &stored,
                 time::TimePredicate::Overlap { since, until },
-                cx.is_top(),
+                cx.requires_match(),
             ));
         }
         if !words.is_empty() {
@@ -259,7 +259,7 @@ impl<'a> Compiler<'a> {
             Index::Thinking => None,
         };
         // The first top-level term over the search leg's index ranks.
-        let top = cx.top.filter(|top| {
+        let top = cx.answer().filter(|top| {
             snippet_index.is_some() && snippet_index == top.index && top.ranking.borrow().is_none()
         });
         let alternate_languages = (scope.unit == Unit::Messages && index == Index::Prose)
@@ -605,13 +605,13 @@ impl<'a> Compiler<'a> {
         let expr = rule
             .expr(&a, self.opts.clock.now.as_millisecond())
             .expect("non-special fields have SQL");
-        if cx.is_top() && t.test.is_comparison() {
+        if cx.answer().is_some() && t.test.is_comparison() {
             self.show(def.name, &expr, def.column_kind(), def.column_reference());
         }
         if def.kind == Kind::Time
             && let Some(stored) = fields::stored_time(def.unit, def.name, &a)
         {
-            return self.time_condition(&stored, &t.test, t.span, cx.is_top());
+            return self.time_condition(&stored, &t.test, t.span, cx.requires_match());
         }
         // A structured value matches by its JSON scalar, so a string value
         // matches its text rather than its quoted JSON spelling.
