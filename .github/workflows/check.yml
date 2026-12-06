@@ -32,7 +32,6 @@ concurrency:
   # commit's run is the one that says whether master is green.
   cancel-in-progress: true
 
-# Each job runs one xtask command that `cargo xtask check` also runs locally.
 jobs:
   verified:
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'land-queue-'))
@@ -100,9 +99,32 @@ jobs:
             target
           key: check-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
 
-  test:
+  test-build:
     needs: verified
     if: ${{ !cancelled() && (needs.verified.result != 'success' || needs.verified.outputs.run == '') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.rev || github.sha }}
+      - uses: ./.github/actions/rust
+        with:
+          rev: ${{ inputs.rev || github.sha }}
+      - run: cargo xtask test-archive "$RUNNER_TEMP/tests.tar.zst"
+      - uses: actions/upload-artifact@v4
+        id: upload
+        with:
+          name: rust-tests-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tests.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  test:
+    needs: test-build
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -117,15 +139,30 @@ jobs:
       - uses: ./.github/actions/rust
         with:
           rev: ${{ inputs.rev || github.sha }}
-      - run: cargo xtask test --partition hash:${{ matrix.shard }}/4 --junit "$RUNNER_TEMP/junit.xml"
+          restore-build: 'false'
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.test-build.outputs.artifact }}
+          path: ${{ runner.temp }}
+      - name: Run one shard of the archived build
+        run: |
+          TMPDIR=$(mktemp -d /dev/shm/polylogue-tests.XXXXXXXX)
+          export TMPDIR
+          export TEST_DURABLE_TMPDIR="$RUNNER_TEMP/durable"
+          export XDG_STATE_HOME="$RUNNER_TEMP/test-state"
+          mkdir -p "$TEST_DURABLE_TMPDIR" "$XDG_STATE_HOME"
+          cargo nextest run --profile ci --archive-file "$RUNNER_TEMP/tests.tar.zst" \
+            --extract-to "$GITHUB_WORKSPACE" --workspace-remap "$GITHUB_WORKSPACE" \
+            --partition hash:${{ matrix.shard }}/4 --no-tests=fail
       # The report names every test's outcome and duration, so a flaky test
       # can be traced across recorded runs.
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: junit-${{ matrix.shard }}
-          path: ${{ runner.temp }}/junit.xml
+          path: target/nextest/ci/junit.xml
           if-no-files-found: ignore
+          overwrite: true
 
   nix:
     needs: verified

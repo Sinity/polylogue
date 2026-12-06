@@ -79,6 +79,8 @@ enum Cli {
         #[command(flatten)]
         selection: Box<Selection>,
     },
+    /// Build the full suite once for hosted test shards.
+    TestArchive { file: std::path::PathBuf },
     /// The flake's formatting, settings and module checks. With a base, they
     /// run only when the changes touch `nix/`, `flake.nix` or `flake.lock`.
     Nix {
@@ -447,6 +449,22 @@ fn main() -> ExitCode {
             )
         }),
         Cli::Test { no_run: true, .. } => run("test", &["--no-run".into()], build_tests),
+        Cli::TestArchive { file } => run("test archive", &[], |run| {
+            let mut cargo = devkit::cargo_command();
+            cargo
+                .args([
+                    "nextest",
+                    "archive",
+                    "--locked",
+                    "--workspace",
+                    "--features",
+                    FEATURES,
+                    "--tests",
+                    "--archive-file",
+                ])
+                .arg(&file);
+            run.command("archive test binaries", &mut cargo)
+        }),
         Cli::Test {
             base, selection, ..
         } => {
