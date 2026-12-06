@@ -99,8 +99,11 @@ impl ReadyLane {
         if let Some(at) = self.parse.iter().position(&fits) {
             Some((&mut self.parse, at))
         } else {
-            let at = self.capture.iter().position(fits)?;
-            Some((&mut self.capture, at))
+            // Discovery orders the first file of each origin ahead of older
+            // rounds. If a stream needs a slot, let an active job finish
+            // before admitting later captures in this lane.
+            self.capture.front().filter(|work| fits(work))?;
+            Some((&mut self.capture, 0))
         }
     }
 }
