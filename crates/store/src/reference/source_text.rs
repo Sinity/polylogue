@@ -143,7 +143,14 @@ impl ReferenceText<'_> {
                     return Ok(true);
                 }
                 let from = if let Some(first) = first {
-                    let index: Option<i64> = conn.scalar_optional("SELECT position FROM block WHERE message_pk=?1 AND coalesce(source_position,cast(position AS TEXT))=?2", params![pk, first.to_string()])?;
+                    let index: Option<i64> = conn.scalar_optional(
+                        concat!(
+                            "SELECT position FROM block WHERE pk IN (",
+                            crate::ordered_blocks::block_ids_at_source_position!("?1"),
+                            ")",
+                        ),
+                        params![pk, first.to_string(), i64::try_from(first).ok()],
+                    )?;
                     index.ok_or_else(|| {
                         unavailable(reference, "the bound source block is unavailable")
                     })?
@@ -194,7 +201,14 @@ impl ReferenceText<'_> {
                     .scalar_optional("SELECT pk FROM message WHERE id=?1", [message.to_string()])?;
                 let Some(pk) = pk else { return Ok(false) };
                 let selection = self.source_block_selection(pk, reference)?;
-                let block: Option<i64> = conn.scalar_optional("SELECT pk FROM block WHERE message_pk=?1 AND coalesce(source_position,cast(position AS TEXT))=?2", params![pk,n.to_string()])?;
+                let block: Option<i64> = conn.scalar_optional(
+                    concat!(
+                        "SELECT pk FROM block WHERE pk IN (",
+                        crate::ordered_blocks::block_ids_at_source_position!("?1"),
+                        ")",
+                    ),
+                    params![pk, n.to_string(), i64::try_from(*n).ok()],
+                )?;
                 let Some(block) = block else {
                     return if *n < selection.block_count {
                         Err(unavailable(

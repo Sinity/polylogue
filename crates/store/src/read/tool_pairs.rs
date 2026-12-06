@@ -168,8 +168,9 @@ row! {
             "SELECT ",
             block_columns!("b", "m", "s", ""),
             " FROM message m JOIN session s ON s.pk=m.session_pk
-            JOIN block b ON b.message_pk=m.pk AND b.session_pk=m.session_pk
-            WHERE m.id=?1 AND m.duplicate_of IS NULL AND coalesce(b.source_position,cast(b.position AS TEXT))=?2"
+            JOIN block b ON b.session_pk=m.session_pk AND b.pk IN (",
+            crate::ordered_blocks::block_ids_at_source_position!("m.pk"),
+            ") WHERE m.id=?1 AND m.duplicate_of IS NULL"
         );
     }
 }
@@ -488,7 +489,11 @@ fn tool_pair_fact(
     let mut blocks = conn
         .all(
             &BlockAt::OF_MESSAGE,
-            params![message.to_string(), ordinal.to_string()],
+            params![
+                message.to_string(),
+                ordinal.to_string(),
+                i64::try_from(ordinal).ok()
+            ],
         )?
         .into_iter();
     let Some(input) = blocks.next() else {

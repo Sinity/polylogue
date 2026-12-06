@@ -15,6 +15,27 @@ pub(crate) const COLUMNS: &str =
 /// A block's text, joined to `block b`.
 pub(crate) const TEXT_JOIN: &str = "LEFT JOIN text t ON t.id=b.text_id";
 
+/// Rows at an original block ordinal. Bind its decimal text as parameter 2
+/// and its signed integer, if it fits SQLite's range, as parameter 3.
+/// Complete messages use the existing position index. Only blocks whose
+/// original position differs from their stored position need another index.
+/// Older rows can state a position that already matches, so the two queries
+/// distinguish equal and different positions without rewriting those rows.
+macro_rules! block_ids_at_source_position {
+    ($message:literal) => {
+        concat!(
+            "SELECT pk FROM block WHERE message_pk=",
+            $message,
+            " AND position=?3 AND (source_position IS NULL OR source_position=?2)
+             UNION ALL
+             SELECT pk FROM block WHERE message_pk=",
+            $message,
+            " AND source_position=?2 AND source_position IS NOT CAST(position AS TEXT)"
+        )
+    };
+}
+pub(crate) use block_ids_at_source_position;
+
 /// Visits the text, thinking and tool-result blocks of `session`'s messages
 /// in session order, duplicate messages left out, until `visit` breaks.
 pub(crate) fn visit_text(

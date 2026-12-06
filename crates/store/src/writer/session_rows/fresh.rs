@@ -128,7 +128,6 @@ pub(crate) fn insert(
                     call_id.map_or(Value::Null, |id| Value::Text(id.to_owned())),
                 ];
                 row.extend(block.facts.tail.iter().cloned());
-                row.push(Value::Text(block.source_position.clone()));
                 blocks.push(row);
                 if let Some(call) = &block.call {
                     match call_id {
@@ -265,8 +264,8 @@ pub(crate) fn insert(
             tx,
             "INSERT INTO block(pk, message_pk, session_pk, position, kind, text_id, content_group,
                  content_start, content_length, data_length, call_id, blob_hash, media_type,
-                 file_name, size, url, direction, encrypted, other_type, source_position)",
-            20,
+                 file_name, size, url, direction, encrypted, other_type)",
+            19,
             &blocks,
         )?;
         parses::insert_rows(

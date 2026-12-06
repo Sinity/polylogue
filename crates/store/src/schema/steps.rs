@@ -95,4 +95,12 @@ pub const STEPS: &[InPlaceStep] = &[
             include_str!("index/parse_text_holds.sql"),
         ),
     },
+    InPlaceStep {
+        name: "index only distinct source block positions",
+        group: "session",
+        unless_present: Some(SchemaElement::Object("block_sparse_source_position")),
+        sql: "CREATE INDEX block_sparse_source_position ON block(message_pk, source_position)
+                WHERE source_position IS NOT NULL AND source_position IS NOT CAST(position AS TEXT);
+              DROP INDEX block_source_position;",
+    },
 ];
