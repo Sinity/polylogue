@@ -100,9 +100,11 @@ def checked_pull_request(repository, staging_sha, staging_tree):
         return None
     number, head = int(match[1]), match[2]
     base = staged["parents"][0]["sha"]
+    # GitHub's success-filtered list can lag behind the completed run which
+    # admitted the PR. Verify completion from the run and attempt records.
     runs = api(
         f"{root}/actions/workflows/check.yml/runs",
-        "event=pull_request", f"head_sha={head}", "status=success", "per_page=12",
+        "event=pull_request", f"head_sha={head}", "per_page=12",
     )
     for run in runs["workflow_runs"]:
         identity = pull_request_identity(run, repository, number, head)
