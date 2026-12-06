@@ -123,7 +123,14 @@ impl Reader<'_> {
                     conn.scalar_optional("SELECT pk FROM message WHERE id=?1", [id.to_string()])?;
                 let Some(pk) = pk else { return Ok(None) };
                 if let Reference::Block { n, .. } = reference {
-                    let present = conn.exists("SELECT EXISTS(SELECT 1 FROM block WHERE message_pk=?1 AND coalesce(source_position,cast(position AS TEXT))=?2)", params![pk, n.to_string()])?;
+                    let present = conn.exists(
+                        concat!(
+                            "SELECT EXISTS(",
+                            crate::ordered_blocks::block_ids_at_source_position!("?1"),
+                            ")",
+                        ),
+                        params![pk, n.to_string(), i64::try_from(*n).ok()],
+                    )?;
                     if !present {
                         return Err(StoreError::ReferenceUnavailable {
                             reference: reference.to_string(),

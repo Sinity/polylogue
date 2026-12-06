@@ -1174,6 +1174,8 @@ impl<'c> CompositionWork<'_, 'c> {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         )?;
         for (idx, (block, piece)) in m.blocks.iter().zip(&value.pieces).enumerate() {
+            let ordinal = value.selection.block_ordinals[idx];
+            let source_position = (ordinal != idx as u64).then(|| ordinal.to_string());
             let facts = block_facts(block);
             let call_id = facts
                 .call_id
@@ -1209,7 +1211,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 direction,
                 encrypted,
                 other_type,
-                value.selection.block_ordinals[idx].to_string(),
+                source_position,
             ])?;
             let block_pk = self.tx().last_insert_rowid();
             if let Some(call_id) = &call_id {

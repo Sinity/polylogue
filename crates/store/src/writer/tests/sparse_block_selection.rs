@@ -182,6 +182,16 @@ fn compatible_partials_union_without_downgrading_full_or_pinned_readings() {
     let reader = pool.reader().unwrap();
     assert_eq!(
         reader
+            .query(
+                "SELECT position,source_position FROM block ORDER BY position",
+                &[]
+            )
+            .unwrap(),
+        [0, 1, 2, 3]
+            .map(|position| { serde_json::json!({"position":position,"source_position":null}) })
+    );
+    assert_eq!(
+        reader
             .query("SELECT count(DISTINCT hash) AS n FROM message_parse", &[])
             .unwrap()[0]["n"],
         1

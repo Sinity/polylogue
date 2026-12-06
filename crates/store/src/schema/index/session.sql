@@ -176,7 +176,8 @@ CREATE TABLE block (
 CREATE UNIQUE INDEX block_message ON block(message_pk, position);
 CREATE INDEX block_text ON block(text_id) WHERE text_id IS NOT NULL;
 CREATE INDEX block_call ON block(session_pk, call_id) WHERE call_id IS NOT NULL;
-CREATE INDEX block_source_position ON block(message_pk, coalesce(source_position, cast(position AS TEXT)));
+CREATE INDEX block_sparse_source_position ON block(message_pk, source_position)
+  WHERE source_position IS NOT NULL AND source_position IS NOT CAST(position AS TEXT);
 
 -- One tool call paired with its result inside its session.
 CREATE TABLE tool_call (

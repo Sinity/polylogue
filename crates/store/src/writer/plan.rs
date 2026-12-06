@@ -103,7 +103,6 @@ pub(in crate::writer) struct FreshMessage {
 pub(in crate::writer) struct FreshBlock {
     pub facts: BlockFacts,
     pub text: Option<[u8; 32]>,
-    pub source_position: String,
     pub call: Option<CallFacts>,
     /// For a tool result, what it says of its call's outcome.
     pub result: Option<Option<ResultOutcome>>,
@@ -644,11 +643,9 @@ fn fresh_messages(
             .blocks
             .iter()
             .zip(texts.iter().copied())
-            .enumerate()
-            .map(|(n, (block, text))| FreshBlock {
+            .map(|(block, text)| FreshBlock {
                 facts: session_rows::block_facts(block),
                 text,
-                source_position: n.to_string(),
                 call: session_rows::call_facts(block),
                 result: matches!(block, Block::ToolResult { .. }).then(|| ResultOutcome::of(block)),
             })
