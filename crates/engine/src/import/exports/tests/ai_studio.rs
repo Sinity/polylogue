@@ -441,26 +441,22 @@ fn missing_stored_export_prefix_captures_a_full_rewrite() {
     let held = segment.with_extension("held-prefix");
     fs::write(&path, full).unwrap();
     let facts = FileFacts::of(&fs::metadata(&path).unwrap());
-    let origin = polylogue_sources::origin::by_name("ai-studio").unwrap();
     fs::rename(&segment, &held).unwrap();
     let mut capture = crate::FileCaptureWork::default();
-    let mut plan = e.plan(&path, facts, &mut capture).unwrap().unwrap();
+    let plan = e.plan(&path, facts, &mut capture);
+    // The original bytes become readable again before the worker stores
+    // and parses the replacement.
+    fs::rename(&held, &segment).unwrap();
+    let plan = plan.unwrap().unwrap();
     assert_eq!(plan.change, Change::Rewritten);
     let mut pass = Pass::default();
-    let result = e.store_plan(&mut plan, &mut pass);
-    // Restore the synthetic segment's name before decoding either stored body.
-    fs::rename(&held, &segment).unwrap();
-    result.unwrap();
+    e.execute_plans(vec![plan], &mut pass).unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(pass.bytes_stored, full.len() as u64);
     let (_, chain, length) = watched_input(&e, &path);
     assert_ne!(chain, old_chain);
     assert_eq!(kept(&e, &input, old_chain, old_length), incomplete);
     assert_eq!(kept(&e, &input, chain, length), full);
-    let Some(polylogue_sources::Parse::Export(mut parser)) = (origin.open)(&path) else {
-        panic!("export parser")
-    };
-    e.execute_export(&mut plan, &mut *parser, &mut pass)
-        .unwrap();
     assert_eq!(texts(&w, "ai-studio:missing"), ["complete"]);
     assert_eq!(
         w.count("SELECT sum(length) AS n FROM inputs.extent"),

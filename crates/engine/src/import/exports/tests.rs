@@ -5,17 +5,13 @@ use serde_json::json;
 use std::fs;
 
 impl Engine {
-    /// Stores an export's new bytes and delivers its items on this thread,
-    /// as an export task does on a worker.
+    /// Delivers a stored export through the real writer with a test parser.
     pub(crate) fn execute_export(
-        &mut self,
+        &self,
         plan: &mut Plan,
         parser: &mut dyn ExportParser,
         pass: &mut Pass,
     ) -> Result<(), EngineError> {
-        if matches!(plan.source, pool::Bytes::File) {
-            self.store_plan(plan, pass)?;
-        }
         let read = deliver_export(
             plan,
             parser,
