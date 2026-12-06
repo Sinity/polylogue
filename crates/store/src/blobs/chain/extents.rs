@@ -174,10 +174,7 @@ pub(super) fn open(catalog: &Path) -> Result<Connection> {
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_URI,
     )?;
-    conn.execute(
-        "ATTACH DATABASE ?1 AS inputs",
-        [format!("file:{}?mode=ro", catalog.display())],
-    )?;
+    crate::source::attach_readonly(&conn, catalog, crate::source::ArchiveSchema::Inputs)?;
     conn.busy_timeout(std::time::Duration::from_secs(30))?;
     conn.execute_batch(&format!(
         "PRAGMA inputs.cache_size=-{CHAIN_CACHE_KIB}; PRAGMA mmap_size=0"

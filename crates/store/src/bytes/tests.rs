@@ -157,6 +157,36 @@ fn puts_waiting_together_share_one_sync() {
 }
 
 #[test]
+fn reads_use_the_literal_archive_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let location = directory.path().join("archive%23?#");
+    let (archive, _lock) = Archive::open_or_create(&location).unwrap();
+    let home = Segments::start(&archive).unwrap();
+    let bytes = b"one synthetic blob";
+    let hash = home
+        .put(archive.prepare_bytes(&bytes[..]).unwrap())
+        .unwrap();
+    assert_eq!(read(&home, &hash, 0..bytes.len() as u64), bytes);
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    crate::source::attach(
+        &conn,
+        &archive.paths,
+        &[crate::source::ArchiveSchema::Inputs],
+    )
+    .unwrap();
+    let error = conn
+        .execute(
+            "CREATE TABLE inputs.should_be_read_only (value INTEGER)",
+            [],
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::ReadOnly)
+    );
+}
+
+#[test]
 fn a_segment_past_its_record_from_a_newer_record_stops_the_open() {
     let directory = tempfile::tempdir().unwrap();
     let saved = directory.path().join("archive-copy.db");
