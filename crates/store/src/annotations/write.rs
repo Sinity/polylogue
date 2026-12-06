@@ -41,49 +41,16 @@ fn exact_fact(conn: &Connection, reference: &Reference) -> Result<AnnotationFact
         .ok_or_else(|| StoreError::NotFound(reference.to_string()))
 }
 
-/// The one check of settings only the operator changes
-/// ([`polylogue_model::settings::Declaration::operator_only`]): a statement setting one, or
-/// revising or withdrawing a revision of one, by any other author is
-/// refused, naming the line the operator runs.
-fn operator_only_settings(
-    conn: &Connection,
-    request: &UserRequest,
-    statement: &NewAnnotation,
-) -> Result<()> {
-    if request.authorship.author == polylogue_model::Author::Operator {
-        return Ok(());
-    }
-    let refuse = |key: &str| -> Result<()> {
-        match polylogue_model::settings::declaration(key)
-            .ok()
-            .and_then(|spec| spec.operator_only)
-        {
-            Some(reason) => Err(Reason::OperatorOnlySetting {
-                key: key.into(),
-                reason: reason.into(),
-            }
-            .into()),
-            None => Ok(()),
-        }
-    };
-    if statement.kind == AnnotationKind::Setting
-        && let Some(key) = statement.key.as_deref()
+fn require_operator_for_setting(key: &str) -> Result<()> {
+    if let Some(reason) = polylogue_model::settings::declaration(key)
+        .ok()
+        .and_then(|spec| spec.operator_only)
     {
-        refuse(key)?;
-    }
-    for link in &statement.links {
-        if !matches!(link.role, LinkRole::Withdraws | LinkRole::Revises) {
-            continue;
+        return Err(Reason::OperatorOnlySetting {
+            key: key.into(),
+            reason: reason.into(),
         }
-        if let Reference::Annotation(RevisionReference {
-            revision: Some(id), ..
-        }) = &link.reference
-            && let Some(row) = get(conn, id)?
-            && row.fact.kind == AnnotationKind::Setting
-            && let Some(key) = row.fact.key.as_deref()
-        {
-            refuse(key)?;
-        }
+        .into());
     }
     Ok(())
 }
@@ -384,6 +351,7 @@ fn accept(
     if statements.is_empty() {
         return Err(Reason::NoStatements {}.into());
     }
+    let operator = request.authorship.author == polylogue_model::Author::Operator;
     // Each write is checked against the archive as it stands after the
     // request's earlier writes, so a later write may name an earlier one (a
     // saved query using one defined before it, an annotation of a rubric
@@ -442,7 +410,12 @@ fn accept(
                     });
                 }
             }
-            operator_only_settings(conn, request, &statement)?;
+            if !operator
+                && statement.kind == AnnotationKind::Setting
+                && let Some(key) = statement.key.as_deref()
+            {
+                require_operator_for_setting(key)?;
+            }
             let (value, rubric) =
                 validate_value(conn, request, &mut statement, live_value, mode, saved)?;
             check_alternate_targets(conn, &statement)?;
@@ -544,6 +517,23 @@ fn accept(
     let planned = plan
         .finish()
         .map_err(|refused| refusal(statements.first().expect("a nonempty request"), refused))?;
+    if !operator
+        && planned
+            .records
+            .iter()
+            .any(|record| !record.header.revises.is_empty() || !record.header.withdraws.is_empty())
+    {
+        // A family withdrawal or a withdrawal of a withdrawal can change
+        // the current setting. Check the same roots we will recompute.
+        let mut settings = conn.prepare_cached(
+            "SELECT DISTINCT key FROM authored.annotation WHERE root=?1 AND kind='setting' AND key IS NOT NULL",
+        )?;
+        for root in &planned.affected_roots {
+            for key in settings.query_map([root], |row| row.get::<_, String>(0))? {
+                require_operator_for_setting(&key?)?;
+            }
+        }
+    }
     for record in &planned.records {
         let header = &record.header;
         let statement = &record.body;

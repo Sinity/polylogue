@@ -371,6 +371,78 @@ fn bulk_tag_keeps_existing_target_and_writes_each_untagged_target() {
 }
 
 #[test]
+fn only_the_operator_can_withdraw_or_restore_a_protected_setting() {
+    let mut conn = db();
+    write_one(
+        &conn,
+        "protected-setting",
+        statement(
+            AnnotationKind::Setting,
+            Some("browser.actions"),
+            serde_json::to_value(values::Setting {
+                machine: None,
+                value: polylogue_model::settings::Value::Boolean(true),
+            })
+            .unwrap(),
+            None,
+        ),
+        1,
+    );
+    let mut withdraw = |id: &str, target: &str, operator: bool, seq| {
+        let mut request = request(id);
+        if !operator {
+            request.authorship.author = Author::Agent(None);
+            request.authorship.via = Channel::Mcp;
+        }
+        request.write = UserWrite::WithdrawAnnotations {
+            targets: vec![reference(target)],
+            reason: None,
+        };
+        let tx = conn.transaction().unwrap();
+        let result = crate::user_writes::tests::apply(&tx, &request, seq);
+        if result.is_ok() {
+            tx.commit().unwrap();
+        }
+        result
+    };
+    for (id, target, seq) in [
+        ("agent-root", "annotation:protected-setting", 2),
+        (
+            "agent-revision",
+            "annotation:protected-setting@protected-setting",
+            3,
+        ),
+    ] {
+        assert!(matches!(
+            withdraw(id, target, false, seq),
+            Err(StoreError::Refused(Reason::OperatorOnlySetting { key, .. })) if key == "browser.actions"
+        ));
+    }
+    withdraw(
+        "operator-withdraws",
+        "annotation:protected-setting",
+        true,
+        4,
+    )
+    .unwrap();
+    assert!(matches!(
+        withdraw("agent-restores", "annotation:operator-withdraws", false, 5),
+        Err(StoreError::Refused(Reason::OperatorOnlySetting { key, .. })) if key == "browser.actions"
+    ));
+    withdraw(
+        "operator-restores",
+        "annotation:operator-withdraws",
+        true,
+        6,
+    )
+    .unwrap();
+    assert_eq!(
+        heads(&conn, &reference("annotation:protected-setting")).unwrap(),
+        vec![reference("annotation:protected-setting@protected-setting")]
+    );
+}
+
+#[test]
 fn withdrawal_of_conflicted_or_already_withdrawn_root_needs_no_text_winner() {
     let mut conn = db();
     write_one(
