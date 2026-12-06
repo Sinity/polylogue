@@ -131,6 +131,7 @@ Seen marks contain `{position: {item, at}}`, where `item` is the last displayed 
 - **Markup and imports never refuse; they fork** into a visible conflict, so the order of arrival cannot change the result.
 - **Across machines** no host sees another's unconfirmed writes; concurrent revisions become two heads by the same rule. No winner is chosen by timestamp.
 - **A revision inherits** the kind, key and links of its base unless the write gives new ones.
+- A restored revision can arrive before its base. When both ends of a revision link have arrived, they must have the same kind and the link must not close a cycle.
 
 **Withdrawal.** A `withdrawal` links `withdraws` to one or more annotation revisions, roots (all their revisions), alternate revisions or roots, or other withdrawals. An annotation is withdrawn while a non-withdrawn withdrawal names it or its root. Withdrawing the newest revision makes the one it revised current again; restoring is withdrawing the withdrawal. A withdrawal is never edited: an edited withdrawal would go on withdrawing what the old one named, so `edit` of a withdrawal is refused. One withdrawal may name many annotations, so a whole pass or a whole request is withdrawn at once. Withdrawn annotations leave results, briefs and current revisions unless a query asks for them (`withdrawn:true`, `withdrawn:*`).
 

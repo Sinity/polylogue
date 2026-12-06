@@ -360,10 +360,11 @@ pub(crate) fn apply(conn: &Connection, annotations: &[AnnotationFact], counter: 
             }
             continue;
         }
-        check_bases(conn, &annotation)?;
+        let record = header(&annotation);
+        check_revision_links(conn, &record)?;
         let slots = slots_of(conn, &annotation)?;
         insert(conn, &annotation, &slots, counter)?;
-        written.push(header(&annotation));
+        written.push(record);
     }
     let mut stored = StoredLinks::new(conn)?;
     let mut roots = BTreeSet::new();
@@ -373,39 +374,59 @@ pub(crate) fn apply(conn: &Connection, annotations: &[AnnotationFact], counter: 
     current_revisions::recompute(conn, roots)
 }
 
-/// A recorded revision obeys the rules a new one is accepted under
-/// (`write::accept`): each stored base it revises is stored under the root
-/// its reference names and has the revision's kind. Bases may span families
-/// (a revision that resolves a slot conflict). A base not stored yet (it
-/// arrives later in a bundle or the stream) is not judged.
-fn check_bases(conn: &Connection, fact: &AnnotationFact) -> Result<()> {
-    for link in &fact.links {
-        let (
-            LinkRole::Revises,
-            Reference::Annotation(RevisionReference {
-                root,
-                revision: Some(id),
-            }),
-        ) = (link.role, &link.reference)
+/// Check each link when both ends are known, whichever end arrived last.
+/// Existing revisions can already name this record after an out-of-order
+/// import. Walking those links checks whether a new base closes a cycle.
+fn check_revision_links(conn: &Connection, record: &authored::Header) -> Result<()> {
+    use rusqlite::OptionalExtension as _;
+    let kind_mismatch = || polylogue_model::Reason::RevisionChangesKind {};
+    let mut identity =
+        conn.prepare_cached("SELECT root,kind FROM authored.annotation WHERE id=?1")?;
+    for base in &record.revises {
+        let Some((root, kind)) = identity
+            .query_row([&base.rev], |row| <(String, String)>::try_from(row))
+            .optional()?
         else {
             continue;
         };
-        let Some(base) = get(conn, id)? else {
-            continue;
-        };
-        if base.fact.root != *root {
+        if root != base.root {
             return Err(polylogue_model::Reason::BadAnnotation {
                 problem: format!(
                     "revision {} names base {} stored in family {}",
-                    exact(&fact.root, &fact.id),
-                    link.reference,
-                    base.fact.root
+                    exact(&record.root, &record.rev),
+                    reference(base),
+                    root,
                 ),
             }
             .into());
         }
-        if base.fact.kind != fact.kind {
-            return Err(polylogue_model::Reason::RevisionChangesKind {}.into());
+        if kind != record.kind {
+            return Err(kind_mismatch().into());
+        }
+    }
+    let arriving = Revision::new(&record.root, &record.rev);
+    let mut links = StoredLinks::new(conn)?;
+    let mut pending = links.revisers(&arriving)?;
+    for child in &pending {
+        let (_, kind) =
+            identity.query_row([&child.rev], |row| <(String, String)>::try_from(row))?;
+        if kind != record.kind {
+            return Err(kind_mismatch().into());
+        }
+    }
+    if !record.revises.is_empty() {
+        pending.push(arriving.clone());
+        let mut visited = BTreeSet::from([arriving]);
+        while let Some(child) = pending.pop() {
+            if record.revises.contains(&child) {
+                return Err(polylogue_model::Reason::BadAnnotation {
+                    problem: format!("revision links form a cycle at {}", reference(&child)),
+                }
+                .into());
+            }
+            if visited.insert(child.clone()) {
+                pending.extend(links.revisers(&child)?);
+            }
         }
     }
     Ok(())
