@@ -66,12 +66,8 @@ unit_properties = ["MemoryHigh=8G"]
 description = "Run selected tests with the checkout's incremental target. Use --cached for a compiler-cache build or --target-dir PATH to override the target, then pass -p, a test target and -E"
 exec = ["dev/focused"]
 arguments = "required"
-# Test builds run beside type checks (compile pool); admission holds
-# either while the job plane lacks memory for it.
 pool = "normal"
 environment = { CARGO_INCREMENTAL = "1" }
-# Measured peak of a focused run of the largest crate: 2.8 GiB.
-admission = { memory_mib = 3072 }
 result = "exit"
 timeout_seconds = 3600
 scratch = "tmpfs"
@@ -110,7 +106,7 @@ cache = "none"
 unit_properties = ["MemoryHigh=8G"]
 
 [operations.measure]
-description = "A measurement in the one-at-a-time measure queue: a benchmark (cargo run --locked --release -p xtask -- bench ...), an archive rebuild with a prebuilt binary, or a measurement driver; admitted at 6 GiB and held below 7 GiB"
+description = "A measurement in the one-at-a-time measure queue: a benchmark (cargo run --locked --release -p xtask -- bench ...), an archive rebuild with a prebuilt binary, or a measurement driver; with a 6 GiB memory high watermark and a 7 GiB ceiling"
 # Paid embedding calls stay off; measurements yield to interactive work.
 exec = ["dev/shell", "env", "-u", "VOYAGE_API_KEY", "ionice", "-c", "2", "-n", "7", "nice", "-n", "10"]
 arguments = "required"
@@ -120,10 +116,6 @@ result = "exit"
 timeout_seconds = 10800
 scratch = "nvme"
 cache = "none"
-# Admission waits for the memory the unit's limits allow it to grow to, so
-# the job plane can admit it; a measurement that needs more needs the host's
-# ceiling raised.
-admission = { memory_mib = 6144 }
 unit_properties = ["CPUWeight=20", "IOWeight=20", "MemoryHigh=6G", "MemoryMax=7G", "MemorySwapMax=2G"]
 
 [operations.fmt]
