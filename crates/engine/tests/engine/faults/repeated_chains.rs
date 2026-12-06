@@ -236,6 +236,9 @@ fn natural_key(table: &str, column: &str) -> Option<String> {
         }
         "message_pk" => "(SELECT x.id FROM message x WHERE x.pk=t.message_pk)".to_owned(),
         "text_id" => "(SELECT hex(x.hash) FROM text x WHERE x.id=t.text_id)".to_owned(),
+        "text_keys" if matches!(table, "message_parse" | "document_parse") =>
+            "(SELECT json_group_object(k.key, hex(x.hash) ORDER BY CAST(k.key AS INTEGER))
+              FROM json_each(t.text_keys) k LEFT JOIN text x ON x.id=k.value)".to_owned(),
         "input_pk" => "(SELECT x.id FROM input_key x WHERE x.pk=t.input_pk)".to_owned(),
         "call_block_pk" => "(SELECT m.id||'/'||b.position FROM block b JOIN message m ON m.pk=b.message_pk WHERE b.pk=t.call_block_pk)".to_owned(),
         "event_pk" => "(SELECT x.id FROM event x WHERE x.pk=t.event_pk)".to_owned(),

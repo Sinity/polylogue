@@ -465,12 +465,10 @@ fn a_response_growing_across_appends_is_joined_from_the_chains_rows() {
     // The earlier parses of the growing response leave.
     assert_eq!(
         index
-            .query_row(
-                "SELECT count(*) FROM text t
-                 WHERE NOT EXISTS(SELECT 1 FROM parse_text r WHERE r.text_id=t.id)",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
+            .query_row("SELECT count(*) FROM text WHERE parse_holds=0", [], |r| r
+                .get::<_, i64>(
+                0
+            ))
             .unwrap(),
         0
     );
