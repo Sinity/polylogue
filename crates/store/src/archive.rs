@@ -259,6 +259,16 @@ impl Archive {
     /// [`Self::open_or_create`], reporting each step before it starts.
     pub fn open_for_serving_with_progress(
         root: &Path,
+        step: impl FnMut(&'static str),
+    ) -> Result<(Self, ArchiveLock)> {
+        Self::open_with_prepared_index(root, None, step)
+    }
+
+    /// Opens the archive's writer and optionally selects a prepared index
+    /// directory. The old selector remains in place until validation and sync.
+    pub fn open_with_prepared_index(
+        root: &Path,
+        prepared: Option<&std::ffi::OsStr>,
         mut step: impl FnMut(&'static str),
     ) -> Result<(Self, ArchiveLock)> {
         let archive = Self::at(root);
@@ -317,6 +327,10 @@ impl Archive {
         }
         if changed {
             metadata::write(&archive.paths, &json)?;
+        }
+        if let Some(directory) = prepared {
+            step("selecting the prepared index");
+            index_build::adopt_prepared(&archive, directory)?;
         }
         index_build::prepare(&archive, &mut step)?;
         step("collecting unused index files");

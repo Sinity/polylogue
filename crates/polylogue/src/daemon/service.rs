@@ -8,6 +8,7 @@ mod wait;
 
 use crate::daemon::Failure;
 pub(crate) use answers::*;
+pub(crate) use start::start_with_prepared_index;
 pub use start::{ModeRefused, Runtime, start};
 pub use state::Daemon;
 pub(crate) use state::{RunningRequest, STOP_WAIT};

@@ -114,17 +114,20 @@ impl<'a> ReferenceText<'a> {
         reference: &Reference,
     ) -> Result<polylogue_model::bundle::ShownBlocks> {
         let conn = self.original;
-        let (hash, layout, blocks): (Option<Vec<u8>>, Option<Vec<u8>>, i64) = conn.query_row(
-            "SELECT m.version_hash,m.layout,(SELECT count(*) FROM block WHERE message_pk=m.pk) FROM message m WHERE m.pk=?1",
+        let (hash, original_blocks, blocks): (Option<Vec<u8>>, Option<String>, i64) = conn.query_row(
+            "SELECT m.version_hash,m.original_blocks,(SELECT count(*) FROM block WHERE message_pk=m.pk) FROM message m WHERE m.pk=?1",
             [message], |row| <(_, _, _)>::try_from(row),
         )?;
         let hash =
             hash.ok_or_else(|| unavailable(reference, "the source version is unavailable"))?;
-        crate::encoding::message_block_selection(
+        crate::ordered_blocks::selection(
+            conn,
+            message,
             &hash,
-            layout.as_deref(),
+            original_blocks.as_deref(),
             usize::try_from(blocks)
                 .map_err(|_| crate::StoreError::stored(2, "invalid stored block count"))?,
+            true,
         )
     }
     pub(crate) fn require_complete_message(

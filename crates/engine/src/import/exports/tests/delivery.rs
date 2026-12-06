@@ -275,7 +275,7 @@ fn malformed_scan_refuses_once_without_a_checkpoint() {
         ];
         // A replacement is planned from the archive's immutable chain,
         // independently of the original import plan's capture outcome.
-        let replacement = Plan::stored(
+        let mut replacement = Plan::stored(
             plan.path,
             plan.origin,
             plan.input,
@@ -289,10 +289,9 @@ fn malformed_scan_refuses_once_without_a_checkpoint() {
             engine.config.chunk,
             false,
         );
+        replacement.work = crate::plan::Work::Replace;
         let mut replay = Pass::default();
-        engine
-            .execute_pool(Vec::new(), vec![replacement], Vec::new(), &mut replay)
-            .unwrap();
+        engine.execute_pool(vec![replacement], &mut replay).unwrap();
         assert!(replay.errors.is_empty(), "{replay:?}");
         assert_eq!(replay.bytes_stored, 0);
         assert!(pass.errors.is_empty(), "{pass:?}");

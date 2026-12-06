@@ -3,7 +3,7 @@
 
 use crate::pool::{self, Job, JobResult, Priority};
 use polylogue_model::Json;
-use polylogue_sources::OriginSpec;
+use polylogue_sources::{OriginSpec, Parse};
 use polylogue_store::{Batch, Change, FileFacts, InputKey, LatestChain, Observation};
 use std::path::{Path, PathBuf};
 
@@ -84,19 +84,37 @@ impl InputState {
 /// parse state ([`polylogue_model::chain::due`]).
 pub(crate) fn chain_parse_need(
     origin: &OriginSpec,
-    stored: u64,
     latest: &LatestChain,
 ) -> polylogue_model::chain::ParseNeed {
     polylogue_model::chain::parse_need(
         &latest.state,
         &polylogue_model::chain::ChainFacts {
-            stored,
+            stored: latest.stored,
             repeated_by: None,
             own_from: 0,
             parser: Some(origin.parse_version()),
             finished: latest.imported || origin.route.is_imported(),
         },
     )
+}
+
+/// How a plan is executed. Only range work returns another byte-range job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Work {
+    Capture,
+    Range,
+    Export,
+    Replace,
+}
+
+impl Work {
+    pub(crate) fn parse(parser: Option<&Parse>) -> Self {
+        if matches!(parser, Some(Parse::Export(_))) {
+            Self::Export
+        } else {
+            Self::Range
+        }
+    }
 }
 
 /// One input's work in this pass, advanced job by job.
@@ -113,7 +131,7 @@ pub(crate) struct Plan {
     pub(crate) storing_started: bool,
     /// Capture continues and parsing waits: a byte read, a source not yet
     /// confirmed, or a parse that failed after its bytes were stored.
-    pub(crate) storing_only: bool,
+    pub(crate) work: Work,
     pub(crate) parser_state: Option<Json>,
     /// The names of the ranges read so far in this pass, with the parser
     /// state they belong to.
@@ -138,7 +156,6 @@ pub(crate) struct Plan {
     /// The parser's failure the plan recorded, and the stored length it was
     /// recorded at.
     pub(crate) failed_at: Option<(polylogue_model::ChainFailure, u64)>,
-    pub(crate) replace: bool,
     /// The bytes after `parse_pos` are an incomplete last record.
     pub(crate) waiting: bool,
     /// The input will not grow (an import, an export member): the end of its
@@ -177,6 +194,7 @@ impl Plan {
             }
             _ => None,
         };
+        let work = Work::parse((origin.open)(&path).as_ref());
         Plan {
             span: span(origin, &path, chunk),
             path,
@@ -189,7 +207,7 @@ impl Plan {
             stored_upto: size,
             parse_pos,
             storing_started: false,
-            storing_only: false,
+            work,
             parser_state: None,
             names: None,
             parser_chain,
@@ -201,7 +219,6 @@ impl Plan {
             failed: false,
             failure_recorded: false,
             failed_at: None,
-            replace: false,
             waiting: false,
             input_finished: false,
             source,
@@ -212,7 +229,9 @@ impl Plan {
 
     pub(crate) fn finished(&self) -> bool {
         self.failed
-            || (self.storing_only && self.observation.is_none() && self.stored_upto >= self.size)
+            || (self.work == Work::Capture
+                && self.observation.is_none()
+                && self.stored_upto >= self.size)
             || (self.observation.is_none()
                 && self.stored_upto >= self.size
                 && (self.waiting || self.parse_pos >= self.size))
@@ -220,7 +239,7 @@ impl Plan {
 
     /// The byte range the next job reads.
     pub(crate) fn next_range(&self) -> (u64, u64) {
-        let start = if self.storing_only {
+        let start = if self.work == Work::Capture {
             self.stored_upto
         } else {
             self.parse_pos
@@ -272,7 +291,7 @@ impl Plan {
             parser_state: self.parser_state.take(),
             names: self.names.take(),
             parser_chain: self.parser_chain,
-            store_only: self.storing_only,
+            store_only: self.work == Work::Capture,
             priority: self.priority,
             source: self.source.clone(),
         }
@@ -299,7 +318,7 @@ impl Plan {
                 self.parse_pos = 0;
                 self.parser_state = None;
                 self.names = None;
-                self.replace = true;
+                self.work = Work::Replace;
                 return;
             }
             pool::JobOutcome::Failed { error, recorded } => {
@@ -310,7 +329,7 @@ impl Plan {
                 if d.stored > 0 {
                     // The parser failed after its bytes were stored. Keep its last
                     // valid cursor while continuing byte cursor through EOF.
-                    self.storing_only = true;
+                    self.work = Work::Capture;
                     self.parser_state = d.parser_state;
                     return;
                 }

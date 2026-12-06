@@ -620,13 +620,14 @@ fn isolated_signal_child() {
             panic!("worker exit was not a failure")
         };
         assert_eq!(error.to_string(), "signal worker terminated");
-        drain(app).unwrap();
+        drain(app, false).unwrap();
         println!("observed:{error}");
         return;
     }
     super::super::server::serve(
         &startup,
         super::super::server::DaemonRun {
+            prepared_index: None,
             reads_sources: true,
             lifetime: polylogue_engine::Lifetime::UntilStopped,
         },

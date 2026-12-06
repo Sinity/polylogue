@@ -442,7 +442,7 @@ fn a_submit_waiting_for_room_returns_when_a_stop_is_requested() {
     submitter.join().unwrap();
     assert!(!queued, "a job submitted after the stop is not queued");
     assert_eq!(
-        pool.cancel_queued().ranges,
+        pool.cancel_queued().len(),
         1,
         "the queued job is taken back"
     );
@@ -593,7 +593,7 @@ fn new_empty_file_has_body_and_eof_without_progress() {
         true,
     );
     plan.observation = Some(engine.observation(&path, Some(facts)));
-    plan.storing_only = true;
+    plan.work = crate::plan::Work::Capture;
     assert!(
         !plan.finished(),
         "an unrecorded observation is still local capture work"
@@ -849,4 +849,67 @@ fn parser_error_keeps_checkpoint_and_eof_across_reopen() {
         drop(engine);
         drop(lock);
     }
+}
+
+#[test]
+fn a_stale_queued_continuation_preserves_the_committed_parse_on_failure() {
+    use crate::plan::Plan;
+    use crate::pool::Bytes;
+    use polylogue_store::fault::{self, Action};
+    use polylogue_store::{Change, InputKey};
+    use polylogue_testkit::{ClaudeHome, claude_user};
+
+    let home = ClaudeHome::new();
+    let first = claude_user("first", "s", "one");
+    home.append(
+        "s.jsonl",
+        &(first.clone() + &claude_user("last", "s", "two")),
+    );
+    let path = home.file("s.jsonl");
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 128 << 10);
+    assert!(engine.run_pass().unwrap().errors.is_empty());
+    std::fs::remove_file(&path).unwrap();
+    let input = engine.location_id(&path);
+    let latest = engine
+        .reads
+        .reader()
+        .unwrap()
+        .latest_chain(&input)
+        .unwrap()
+        .unwrap();
+    let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
+    let stale = Plan::stored(
+        path.clone(),
+        origin,
+        InputKey {
+            id: input,
+            format: origin.name.into(),
+            route: polylogue_model::Route::Live,
+        },
+        Change::Reparse {
+            chain: latest.chain,
+        },
+        None,
+        latest.stored,
+        first.len() as u64,
+        Bytes::Unloaded {
+            chain: latest.chain,
+            length: latest.stored,
+            decoded: false,
+        },
+        128 << 10,
+        false,
+    );
+    // The plan's earlier checkpoint is gone. The first attempt to reparse
+    // the whole chain fails before it can commit a replacement.
+    fault::arm("reparse.prepare", &stale.input.id, Action::Fail, 0, 1);
+    let mut pass = crate::Pass::default();
+    engine.execute_pool(vec![stale], &mut pass).unwrap();
+    assert_eq!(pass.errors.len(), 1, "{pass:?}");
+    assert!(
+        pass.errors[0]
+            .to_string()
+            .contains("injected fault at reparse.prepare")
+    );
+    assert_eq!(home.texts("s"), ["one", "two"]);
 }

@@ -36,6 +36,44 @@ macro_rules! block_ids_at_source_position {
 }
 pub(crate) use block_ids_at_source_position;
 
+/// The ordinals are the blocks' own positions. Only a partial occurrence
+/// needs an extra read to recover where its holes and source count were.
+pub(crate) fn selection(
+    conn: &Connection,
+    message: i64,
+    version: &[u8],
+    original_blocks: Option<&str>,
+    stored_blocks: usize,
+    visible: bool,
+) -> Result<polylogue_model::bundle::ShownBlocks> {
+    let source_version = crate::encoding::source_version(version)?;
+    let block_count = original_blocks
+        .map(crate::encoding::source_ordinal)
+        .transpose()?
+        .unwrap_or(stored_blocks as u64);
+    let ordinals = match (visible, original_blocks) {
+        (false, _) => Vec::new(),
+        (true, None) => (0..block_count).collect(),
+        (true, Some(_)) => conn
+            .prepare_cached(
+                "SELECT coalesce(source_position, CAST(position AS TEXT)) FROM block
+             WHERE message_pk=?1 ORDER BY position",
+            )?
+            .query_map([message], |row| row.get::<_, String>(0))?
+            .map(|value| crate::encoding::source_ordinal(&value?))
+            .collect::<Result<_>>()?,
+    };
+    let selection = polylogue_model::bundle::ShownBlocks {
+        source_version,
+        block_count,
+        block_ordinals: ordinals,
+    };
+    if visible {
+        selection.validate(stored_blocks)?;
+    }
+    Ok(selection)
+}
+
 /// Visits the text, thinking and tool-result blocks of `session`'s messages
 /// in session order, duplicate messages left out, until `visit` breaks.
 pub(crate) fn visit_text(

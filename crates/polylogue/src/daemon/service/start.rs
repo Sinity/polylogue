@@ -89,6 +89,19 @@ impl Runtime {
         self.daemon.reads.close();
     }
 
+    /// A planned index handoff lets already admitted requests finish while
+    /// their files and the writers that record their results are still open.
+    pub(crate) fn finish_requests(&self) {
+        self.daemon.requests.refuse();
+        let remaining = self.daemon.requests.wait();
+        if remaining > 0 {
+            polylogue_store::log!(
+                warning,
+                "index handoff: {remaining} requests reached the drain deadline"
+            );
+        }
+    }
+
     pub(crate) fn worker_events(&self) -> tokio::sync::watch::Receiver<Option<&'static str>> {
         self.worker_events.subscribe()
     }
@@ -229,6 +242,16 @@ pub fn start(
     lifetime: Lifetime,
     progress: &Progress,
 ) -> std::io::Result<Runtime> {
+    start_with_prepared_index(deployment, config, lifetime, progress, None)
+}
+
+pub(crate) fn start_with_prepared_index(
+    deployment: Arc<crate::config::Config>,
+    config: Config,
+    lifetime: Lifetime,
+    progress: &Progress,
+    prepared_index: Option<&std::ffi::OsStr>,
+) -> std::io::Result<Runtime> {
     let mut steps = progress.steps(LifecycleStage::Opening);
     steps.next("checking archive startup settings");
     let root = deployment.archive.as_path();
@@ -241,8 +264,9 @@ pub fn start(
     let settings = config.clone();
     // The open refuses an archive recorded in another mode, so it is left
     // as it was.
-    let (archive, lock) = Archive::open_for_serving_with_progress(root, |what| steps.next(what))
-        .map_err(std::io::Error::other)?;
+    let (archive, lock) =
+        Archive::open_with_prepared_index(root, prepared_index, |what| steps.next(what))
+            .map_err(std::io::Error::other)?;
     let archive = archive.with_memory_budget(settings.memory_budget);
     // The engine starts the archive's writers (one per archive file) and the
     // index writer.

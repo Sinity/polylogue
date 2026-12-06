@@ -572,13 +572,6 @@ impl Engine {
             .get(path)
             .is_some_and(|s| s.facts == Some(facts))
         {
-            let id = self.inputs[path].input_id.clone();
-            if let Some(progress) = self.reads.reader()?.latest_chain(&id)? {
-                self.inputs
-                    .get_mut(path)
-                    .expect("known rollout")
-                    .take_progress(&progress);
-            }
             return Ok(RolloutStep::Planned(self.stored_plan(path)?.map(Box::new)));
         }
         // A rollout with an incomplete first record is tried again when it
@@ -645,12 +638,13 @@ impl Engine {
         })?;
         let mut state = InputState::new(id, read_as(found_origin));
         state.facts = Some(facts);
-        state.take_progress(&progress);
-        self.inputs.insert(path.clone(), state);
         if storing_only {
+            state.take_progress(&progress);
+            self.inputs.insert(path, state);
             return Ok(None);
         }
-        Ok(self.stored_plan(&path)?.map(|mut plan| {
+        self.inputs.insert(path.clone(), state);
+        Ok(self.plan_current_chain(&path, &progress).map(|mut plan| {
             plan.priority = priority;
             plan.capture_followup = true;
             plan

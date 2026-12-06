@@ -372,9 +372,10 @@ fn raise_open_file_limit() {
 
 /// How `polylogue daemon` runs: whether its loop reads capture sources,
 /// and whether it stops once its loop is idle.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct DaemonRun {
     pub reads_sources: bool,
+    pub prepared_index: Option<String>,
     pub lifetime: polylogue_engine::Lifetime,
 }
 
@@ -415,11 +416,12 @@ pub fn serve(
     let root = &startup.config.archive;
     let mut engine = startup.engine.clone();
     engine.reads_sources = run.reads_sources;
-    let runtime = service::start(
+    let runtime = service::start_with_prepared_index(
         Arc::clone(&startup.config),
         engine,
         run.lifetime,
         supervisor.progress(),
+        run.prepared_index.as_deref().map(std::ffi::OsStr::new),
     )
     .map_err(ServeFailure::Start)?;
     let idle = runtime.idle();

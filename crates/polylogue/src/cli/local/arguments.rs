@@ -19,6 +19,8 @@ pub struct Daemon {
     /// Read no root locations, spools, tool databases or collectors: parse and derive only what the archive stores, and import what is given
     #[serde(default)]
     pub no_sources: bool,
+    /// Select this prepared index directory inside the archive's index directory
+    pub prepared_index: Option<String>,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

@@ -66,13 +66,13 @@ CREATE TABLE message_parse (
   finish_state      TEXT NOT NULL,           -- complete | in_progress | ... (model Completion)
   id_kind           TEXT NOT NULL,
   hash              BLOB NOT NULL,
-  layout            BLOB NOT NULL,
   response_key      TEXT,
   content_name      TEXT,
   content_group     INTEGER NOT NULL REFERENCES content_group(id),
   content_start     INTEGER NOT NULL,
   content_length    INTEGER NOT NULL,
   text_keys         TEXT NOT NULL DEFAULT '{}', -- local block positions to text keys
+  block_shape       ANY NOT NULL DEFAULT 0,  -- complete block count, or sparse block layout
   PRIMARY KEY (input_pk, chain, message_id)
 ) STRICT;
 CREATE INDEX message_parse_id ON message_parse(message_id);

@@ -5,7 +5,6 @@ use crate::row::{BlockPk, Rows as _, row};
 use crate::{Reader, Result, StoreError};
 use polylogue_model::{
     Block, ErrorReason, MessageId, Reference, SessionId, ToolOutcome,
-    bundle::ShownBlocks,
     read::{Source, SourceBlock, ToolPair, ValueState},
 };
 use rusqlite::{Connection, params};
@@ -138,14 +137,9 @@ macro_rules! block_columns {
             $as,
             "version, ",
             $message,
-            ".layout AS ",
+            ".original_blocks AS ",
             $as,
-            "layout, ",
-            "(SELECT count(*) FROM block WHERE message_pk=",
-            $message,
-            ".pk) AS ",
-            $as,
-            "blocks"
+            "original_blocks"
         )
     };
 }
@@ -160,8 +154,7 @@ row! {
         session: SessionId,
         call_id: Option<String>,
         version: Option<Vec<u8>>,
-        layout: Option<Vec<u8>>,
-        blocks: usize,
+        original_blocks: Option<String>,
     }
     statements {
         const OF_MESSAGE = concat!(
@@ -186,8 +179,7 @@ row! {
         session: SessionId,
         call_id: Option<String>,
         version: Option<Vec<u8>>,
-        layout: Option<Vec<u8>>,
-        blocks: usize,
+        original_blocks: Option<String>,
         result_pk: Option<BlockPk>,
         result_position: Option<usize>,
         result_ordinal: Option<String>,
@@ -195,8 +187,7 @@ row! {
         result_session: Option<SessionId>,
         result_call_id: Option<String>,
         result_version: Option<Vec<u8>>,
-        result_layout: Option<Vec<u8>>,
-        result_blocks: usize,
+        result_original_blocks: Option<String>,
         matched: Option<bool>,
     }
     statements {
@@ -229,8 +220,7 @@ struct BlockFact {
     session: SessionId,
     call_id: Option<String>,
     version: Option<Vec<u8>>,
-    layout: Option<Vec<u8>>,
-    blocks: usize,
+    original_blocks: Option<String>,
 }
 impl BlockFact {
     fn of(block: BlockAt) -> Result<Self> {
@@ -245,26 +235,19 @@ impl BlockFact {
             session: block.session,
             call_id: block.call_id,
             version: block.version,
-            layout: block.layout,
-            blocks: block.blocks,
+            original_blocks: block.original_blocks,
         })
     }
-    fn block_selection(&self) -> Result<Option<ShownBlocks>> {
-        self.version
-            .as_ref()
-            .map(|version| {
-                crate::encoding::message_block_selection(
-                    version,
-                    self.layout.as_deref(),
-                    self.blocks,
-                )
-            })
-            .transpose()
-    }
     fn visible(&self) -> Result<bool> {
-        Ok(self.block_selection()?.is_some_and(|block_selection| {
-            block_selection.block_ordinals.get(self.index) == Some(&self.ordinal)
-        }))
+        if let Some(version) = &self.version {
+            crate::encoding::source_version(version)?;
+        } else {
+            return Ok(false);
+        }
+        match &self.original_blocks {
+            Some(count) => Ok(self.ordinal < crate::encoding::source_ordinal(count)?),
+            None => Ok(self.ordinal == self.index as u64),
+        }
     }
     fn source(&self) -> Source {
         Source::block(&self.message, &self.session, self.ordinal, false)
@@ -530,8 +513,7 @@ fn tool_pair_fact(
                 session,
                 call_id: pair.result_call_id,
                 version: pair.result_version,
-                layout: pair.result_layout,
-                blocks: pair.result_blocks,
+                original_blocks: pair.result_original_blocks,
             })?)
         }
         _ => None,
@@ -544,8 +526,7 @@ fn tool_pair_fact(
         session: pair.session,
         call_id: pair.call_id,
         version: pair.version,
-        layout: pair.layout,
-        blocks: pair.blocks,
+        original_blocks: pair.original_blocks,
     })?;
     let matched = matched_row
         && result
