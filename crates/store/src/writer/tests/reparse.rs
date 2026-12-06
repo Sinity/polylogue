@@ -1258,14 +1258,22 @@ fn status_totals_equal_a_recount_across_imports_reparses_and_retractions() {
     assert_totals(&w, &[("no_parser", 2), ("parsing", 2)], 0);
 }
 
-/// Texts that no parse holds.
-fn unreferenced(w: &TestArchive) -> Json {
+/// Texts that have no owner or whose stored count disagrees with the parses.
+fn text_custody(w: &TestArchive) -> Json {
     let pool = ReadPool::open(&w.archive).unwrap();
     let r = pool.reader().unwrap();
     json!(
         r.query(
-            "SELECT (SELECT count(*) FROM text t
-                WHERE NOT EXISTS(SELECT 1 FROM parse_text r WHERE r.text_id = t.id)) AS texts",
+            "WITH owners AS (
+               SELECT DISTINCT p.input_pk,p.chain,p.message_id,0 AS document,k.value AS id
+               FROM message_parse p CROSS JOIN json_each(p.text_keys) k
+               UNION ALL
+               SELECT DISTINCT p.input_pk,p.chain,p.document_id,1,k.value
+               FROM document_parse p CROSS JOIN json_each(p.text_keys) k
+             ), held AS (SELECT id,count(*) AS n FROM owners GROUP BY id)
+             SELECT (SELECT count(*) FROM text t WHERE t.id NOT IN (SELECT id FROM held)) AS texts,
+                    (SELECT count(*) FROM held LEFT JOIN text t ON t.id=held.id
+                         WHERE t.parse_holds IS NOT held.n) AS wrong_owner_counts",
             &[]
         )
         .unwrap()
@@ -1274,13 +1282,17 @@ fn unreferenced(w: &TestArchive) -> Json {
 
 #[test]
 fn no_unreferenced_versions_after_each_operation() {
-    let none = json!([{"texts":0}]);
+    let none = json!([{"texts":0,"wrong_owner_counts":0}]);
     let w = test_archive();
     // Each commit, with no derive between them, leaves nothing unreferenced:
     // the first parses, parses that replace another input's shown
     // version, and replacements of whole chains that drop messages, events,
     // documents and links.
-    for mut b in fixture(false) {
+    for (index, mut b) in fixture(false).into_iter().enumerate() {
+        if index == 0 {
+            let blocks = &mut b.parse[0].output.messages[0].message.blocks;
+            blocks.push(blocks[0].clone());
+        }
         for step in &mut b.parse {
             step.prepare();
         }
@@ -1292,13 +1304,13 @@ fn no_unreferenced_versions_after_each_operation() {
         w.store_reading(b, Some(bytes)).unwrap();
         let report = w.writer.flush().unwrap();
         assert!(report.errors.is_empty(), "{report:?}");
-        assert_eq!(unreferenced(&w), none);
+        assert_eq!(text_custody(&w), none);
     }
     for mut b in fixture(true) {
         let mut parse = Replacement::new().unwrap();
         parse.push(&mut b.parse[0]).unwrap();
         w.writer.replace_chain(b.input, 1, b.length, parse).unwrap();
-        assert_eq!(unreferenced(&w), none);
+        assert_eq!(text_custody(&w), none);
     }
 }
 

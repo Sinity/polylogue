@@ -16,7 +16,7 @@ use super::parses::{self, ChangedNames};
 use super::*;
 use crate::change_summary::ChangeSummary;
 use crate::row::Columns as _;
-use polylogue_model::{Document, FieldGroup, FinishState, MessageId, Route, SessionKind};
+use polylogue_model::{FieldGroup, FinishState, MessageId, Route, SessionKind};
 use rusqlite::types::{ToSqlOutput, Value, ValueRef};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -54,6 +54,7 @@ pub(crate) struct SessionMessageParse {
     pub stored: crate::content::ContentRange,
     /// The original block count and the ordinals stored by this parse.
     pub layout: Vec<u8>,
+    pub text_keys: String,
 }
 
 /// What composition takes from a parse's value: its message and where its
@@ -690,7 +691,7 @@ impl<'c> CompositionWork<'_, 'c> {
             .prepare_cached(
                     "SELECT r.input_pk,i.id,r.chain,r.message_id,r.session_id,r.source_start,r.source_start+r.source_length,r.position,
                          r.record_position,r.order_time,r.route,r.finish_state,r.id_kind='content',r.hash,
-                         r.content_group,r.content_start,r.content_length,r.layout
+                         r.content_group,r.content_start,r.content_length,r.layout,r.text_keys
                      FROM message_parse r JOIN input_key i ON i.pk=r.input_pk WHERE r.message_id=?1",
             )?;
         for stated in self.ids.stated_messages(shown)? {
@@ -719,6 +720,7 @@ impl<'c> CompositionWork<'_, 'c> {
                         length: r.get(16)?,
                     },
                     layout: r.get(17)?,
+                    text_keys: r.get(18)?,
                 })
             })?;
             for row in rows {
@@ -749,7 +751,7 @@ impl<'c> CompositionWork<'_, 'c> {
         let stored = parses::read_known_parse(
             self.context.tx,
             &mut self.reader,
-            (r.input_pk, r.chain, &r.message),
+            &r.text_keys,
             &r.layout,
             &r.hash,
             r.stored,
@@ -1941,7 +1943,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 .execute(params![pk, input_pk, chain, start, length, self.context.counter])?;
             return Ok(());
         }
-        let document: Document = parses::read_document(self.tx(), input_pk, chain, id)?
+        let (document, text_ids) = parses::read_document(self.tx(), input_pk, chain, id)?
             .ok_or_else(|| StoreError::Invalid("a document parse has no body".into()))?;
         let prepared = PreparedDocument::new(&document)?;
         let time = crate::encoding::TimeColumns::of(document.source_time, document.time_accuracy());
@@ -1972,7 +1974,6 @@ impl<'c> CompositionWork<'_, 'c> {
         };
         self.tx()
             .execute("DELETE FROM document_block WHERE document_pk=?1", [pk])?;
-        let text_ids = parses::text_ids(self.tx(), input_pk, chain, true, id)?;
         for (idx, ((block, body), data)) in document
             .blocks
             .iter()
@@ -1983,7 +1984,7 @@ impl<'c> CompositionWork<'_, 'c> {
             let text = prepared.texts[idx]
                 .as_ref()
                 .map(|_| {
-                    text_ids.get(&idx).copied().ok_or_else(|| {
+                    text_ids[idx].ok_or_else(|| {
                         StoreError::Invalid("a document parse's text reference is missing".into())
                     })
                 })

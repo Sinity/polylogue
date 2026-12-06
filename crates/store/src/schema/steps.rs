@@ -85,4 +85,14 @@ pub const STEPS: &[InPlaceStep] = &[
                 WHERE call_id IS NOT NULL;
               DROP TABLE transcript_call;",
     },
+    InPlaceStep {
+        name: "keep text keys with their parse",
+        group: "parse",
+        unless_present: Some(SchemaElement::Column { table: "message_parse", name: "text_keys" }),
+        sql: concat!(
+            include_str!("index/pack_parse_text.sql"),
+            "\n",
+            include_str!("index/parse_text_holds.sql"),
+        ),
+    },
 ];

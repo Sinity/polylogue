@@ -188,7 +188,10 @@ fn compatible_partials_union_without_downgrading_full_or_pinned_readings() {
     );
     assert_eq!(
         reader
-            .query("SELECT count(*) AS n FROM parse_text", &[])
+            .query(
+                "SELECT count(*) AS n FROM message_parse p CROSS JOIN json_each(p.text_keys)",
+                &[]
+            )
             .unwrap()[0]["n"],
         2
     );

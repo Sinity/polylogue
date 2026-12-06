@@ -72,6 +72,7 @@ CREATE TABLE message_parse (
   content_group     INTEGER NOT NULL REFERENCES content_group(id),
   content_start     INTEGER NOT NULL,
   content_length    INTEGER NOT NULL,
+  text_keys         TEXT NOT NULL DEFAULT '{}', -- local block positions to text keys
   PRIMARY KEY (input_pk, chain, message_id)
 ) STRICT;
 CREATE INDEX message_parse_id ON message_parse(message_id);
@@ -92,18 +93,6 @@ WHERE NOT (r.id_kind = 'content' AND EXISTS(SELECT 1 FROM parse_state p
     AND coalesce(p.latest_revision, p.chain) > coalesce(
       (SELECT q.latest_revision FROM parse_state q WHERE q.input_pk = r.input_pk AND q.chain = r.chain),
       r.chain)));
-
--- One block's text in a parse's message or document body.
-CREATE TABLE parse_text (
-  input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
-  chain             INTEGER NOT NULL,
-  document          INTEGER NOT NULL CHECK (document IN (0, 1)),
-  item              TEXT NOT NULL,
-  position          INTEGER NOT NULL,
-  text_id           INTEGER NOT NULL REFERENCES text(id),
-  PRIMARY KEY (input_pk, chain, document, item, position)
-) STRICT, WITHOUT ROWID;
-CREATE INDEX parse_text_id ON parse_text(text_id);
 
 -- One record that stands in a chain of parents without being a message.
 CREATE TABLE message_alias (
@@ -173,6 +162,7 @@ CREATE TABLE document_parse (
   at_details        BLOB NOT NULL,
   hash              BLOB NOT NULL,
   body              BLOB NOT NULL,           -- the model Document with text moved to `text`
+  text_keys         TEXT NOT NULL DEFAULT '{}', -- local block positions to text keys
   PRIMARY KEY (input_pk, chain, document_id)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX document_parse_id ON document_parse(document_id);
@@ -399,7 +389,8 @@ CREATE TABLE text (
   indexed           INTEGER NOT NULL DEFAULT 0, -- bit 1: in text_fts; bit 2: in output_fts
   group_id          INTEGER NOT NULL REFERENCES content_group(id),
   start             INTEGER NOT NULL,
-  length            INTEGER NOT NULL
+  length            INTEGER NOT NULL,
+  parse_holds       INTEGER NOT NULL DEFAULT 0 CHECK (parse_holds >= 0)
 ) STRICT;
 CREATE INDEX text_group_member ON text(group_id);
 

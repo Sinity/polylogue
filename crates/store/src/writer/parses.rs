@@ -197,7 +197,6 @@ const READING_TABLES: &[&str] = &[
     "session_parse",
     "session_alias",
     "message_parse",
-    "parse_text",
     "message_alias",
     "event_parse",
     "link_parse",
@@ -276,7 +275,12 @@ pub(crate) fn delete(
         touched.calls.insert(row?);
     }
     for id in tx
-        .prepare_cached("SELECT DISTINCT text_id FROM parse_text WHERE input_pk=?1 AND chain=?2")?
+        .prepare_cached(
+            "SELECT k.value FROM message_parse p CROSS JOIN json_each(p.text_keys) k
+             WHERE p.input_pk=?1 AND p.chain=?2
+             UNION SELECT k.value FROM document_parse p CROSS JOIN json_each(p.text_keys) k
+             WHERE p.input_pk=?1 AND p.chain=?2",
+        )?
         .query_map(key, |row| row.get::<_, i64>(0))?
     {
         touched.released_texts.insert(id?);
@@ -507,6 +511,7 @@ struct StoredMessageParse {
     hash: Vec<u8>,
     layout: Vec<u8>,
     group: i64,
+    text_keys: String,
 }
 
 /// Writes the rows one parse step states into its chain's parse.
@@ -746,38 +751,30 @@ fn write_sessions(
     Ok(())
 }
 
-/// Resolves the texts a body holds and writes them as the item's parse
-/// texts, releasing the ones it no longer holds.
-fn write_texts(
+/// Resolves the body's text keys in local block order. Positions with no
+/// separate text need no entry.
+fn resolve_text_keys(
     tx: &Connection,
-    chain: &Chain<'_>,
-    document: bool,
-    item: &str,
     texts: &[Option<[u8; 32]>],
     packed: &crate::text_rows::PreparedTexts,
-    touched: &mut ChangedNames,
-) -> Result<()> {
-    let key = params![chain.input_pk, chain.chain, document, item];
-    for id in tx
-        .prepare_cached(
-            "SELECT text_id FROM parse_text WHERE input_pk=?1 AND chain=?2 AND document=?3 AND item=?4",
-        )?
-        .query_map(key, |row| row.get::<_, i64>(0))?
-    {
-        touched.released_texts.insert(id?);
-    }
-    tx.prepare_cached(
-        "DELETE FROM parse_text WHERE input_pk=?1 AND chain=?2 AND document=?3 AND item=?4",
-    )?
-    .execute(key)?;
+    resolved: Option<&std::collections::HashMap<[u8; 32], i64>>,
+) -> Result<String> {
+    let mut keys = BTreeMap::new();
     for (idx, hash) in texts.iter().enumerate() {
         let Some(hash) = hash else { continue };
-        let id = crate::text_rows::resolve(tx, hash, packed.get(hash))?;
-        tx.prepare_cached(
-            "INSERT INTO parse_text(input_pk,chain,document,item,position,text_id) VALUES (?1,?2,?3,?4,?5,?6)",
-        )?
-        .execute(params![chain.input_pk, chain.chain, document, item, idx as i64, id])?;
+        let key = match resolved {
+            Some(resolved) => resolved[hash],
+            None => crate::text_rows::resolve(tx, hash, packed.get(hash))?,
+        };
+        keys.insert(idx, key);
     }
+    Ok(serde_json::to_string(&keys)?)
+}
+
+fn release_text_keys(touched: &mut ChangedNames, keys: &str) -> Result<()> {
+    touched
+        .released_texts
+        .extend(serde_json::from_str::<BTreeMap<usize, i64>>(keys)?.into_values());
     Ok(())
 }
 
@@ -993,27 +990,13 @@ fn write_new_messages(
         }
     }
     let mut parses = Vec::with_capacity(places.len());
-    let mut texts = Vec::new();
     for &i in &kept {
         let (row, prepared) = (&step.output.messages[i], &step.prepared.messages[i]);
         let id = row.message.id.to_string();
         let session = row.message.session.to_string();
         let content = groups.place(tx, prepared.content)?;
-        for (n, hash) in prepared.texts.iter().enumerate() {
-            let Some(hash) = hash else { continue };
-            let text = match &resolved {
-                Some(resolved) => resolved[hash],
-                None => crate::text_rows::resolve(tx, hash, step.prepared.texts.get(hash))?,
-            };
-            texts.push(vec![
-                Value::Integer(chain.input_pk),
-                Value::Integer(chain.chain),
-                Value::Integer(0),
-                Value::Text(id.clone()),
-                Value::Integer(n as i64),
-                Value::Integer(text),
-            ]);
-        }
+        let text_keys =
+            resolve_text_keys(tx, &prepared.texts, &step.prepared.texts, resolved.as_ref())?;
         let route = row.route(chain.route);
         let message = &row.message;
         let offset = position(row.offset)?;
@@ -1047,6 +1030,7 @@ fn write_new_messages(
             Value::Integer(content.group),
             Value::Integer(content.start),
             Value::Integer(content.length),
+            Value::Text(text_keys),
         ]);
         write_injection_fields(tx, chain, step, i, &id, false)?;
         match fresh_at.get(&i) {
@@ -1069,15 +1053,9 @@ fn write_new_messages(
         tx,
         "INSERT INTO message_parse(input_pk,chain,message_id,session_id,source_start,source_length,
              position,record_position,at,order_time,route,finish_state,id_kind,hash,layout,
-             response_key,content_name,content_group,content_start,content_length)",
-        20,
+             response_key,content_name,content_group,content_start,content_length,text_keys)",
+        21,
         &parses,
-    )?;
-    insert_rows(
-        tx,
-        "INSERT INTO parse_text(input_pk,chain,document,item,position,text_id)",
-        6,
-        &texts,
     )?;
     if let (Some(plan), Some(texts)) = (plan, resolved)
         && !placed.is_empty()
@@ -1221,7 +1199,7 @@ fn write_messages(
         };
         let stored: Option<StoredMessageParse> = tx
             .prepare_cached(
-                "SELECT source_start,hash,layout,content_group FROM message_parse WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
+                "SELECT source_start,hash,layout,content_group,text_keys FROM message_parse WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
             )?
             .query_row(params![chain.input_pk, chain.chain, id], |r| {
                 Ok(StoredMessageParse {
@@ -1229,6 +1207,7 @@ fn write_messages(
                     hash: r.get(1)?,
                     layout: r.get(2)?,
                     group: r.get(3)?,
+                    text_keys: r.get(4)?,
                 })
             })
             .optional()?;
@@ -1301,12 +1280,15 @@ fn write_messages(
                 groups.place(tx, prepared.content)?,
             ),
         };
-        write_texts(tx, chain, false, &id, &prepared.texts, packed, touched)?;
+        let text_keys = resolve_text_keys(tx, &prepared.texts, packed, None)?;
         let layout = crate::encoding::message_layout(&prepared.block_selection)?;
-        if let Some(stored) = &stored
-            && stored.group != content.group
-        {
-            touched.released_groups.insert(stored.group);
+        if let Some(stored) = &stored {
+            if stored.group != content.group {
+                touched.released_groups.insert(stored.group);
+            }
+            if stored.text_keys != text_keys {
+                release_text_keys(touched, &stored.text_keys)?;
+            }
         }
         if keep {
             let route = row.route(chain.route);
@@ -1314,15 +1296,16 @@ fn write_messages(
             tx.prepare_cached(
                 "INSERT INTO message_parse(input_pk,chain,message_id,session_id,source_start,source_length,position,record_position,
                      at,route,finish_state,id_kind,hash,layout,response_key,content_name,
-                     content_group,content_start,content_length)
-                 VALUES (?1,?2,?3,?4,?5,?6-?5,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
+                     content_group,content_start,content_length,text_keys)
+                 VALUES (?1,?2,?3,?4,?5,?6-?5,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
                  ON CONFLICT(input_pk,chain,message_id) DO UPDATE SET session_id=excluded.session_id,
                      source_start=excluded.source_start,source_length=excluded.source_length,position=excluded.position,
                      record_position=excluded.record_position,at=excluded.at,route=excluded.route,
                      finish_state=excluded.finish_state,id_kind=excluded.id_kind,hash=excluded.hash,
                      layout=excluded.layout,response_key=excluded.response_key,content_name=excluded.content_name,
                      content_group=excluded.content_group,
-                     content_start=excluded.content_start,content_length=excluded.content_length",
+                     content_start=excluded.content_start,content_length=excluded.content_length,
+                     text_keys=excluded.text_keys",
             )?
             .execute(params![
                 chain.input_pk,
@@ -1344,14 +1327,15 @@ fn write_messages(
                 content.group,
                 content.start,
                 content.length,
+                text_keys,
             ])?;
             kept.entry(session.clone()).or_default().push(place);
         } else {
             tx.prepare_cached(
-                "UPDATE message_parse SET layout=?4,content_group=?5,content_start=?6,content_length=?7
+                "UPDATE message_parse SET layout=?4,content_group=?5,content_start=?6,content_length=?7,text_keys=?8
                  WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
             )?
-            .execute(params![chain.input_pk, chain.chain, id, layout, content.group, content.start, content.length])?;
+            .execute(params![chain.input_pk, chain.chain, id, layout, content.group, content.start, content.length, text_keys])?;
         }
         write_injection_fields(tx, chain, step, i, &id, true)?;
         touched.wrote_message(session, id, content);
@@ -1481,15 +1465,15 @@ fn write_documents(
     for (row, prepared) in step.output.documents.iter().zip(&step.prepared.documents) {
         let id = row.document.id.to_string();
         let time = row.document.source_time;
-        let stored: Option<(Option<i64>, String, Vec<u8>)> = tx
+        let stored: Option<(Option<i64>, String, Vec<u8>, String)> = tx
             .prepare_cached(
-                "SELECT at,route,hash FROM document_parse WHERE input_pk=?1 AND chain=?2 AND document_id=?3",
+                "SELECT at,route,hash,text_keys FROM document_parse WHERE input_pk=?1 AND chain=?2 AND document_id=?3",
             )?
-            .query_row(params![chain.input_pk, chain.chain, id], |r| <(_, _, _)>::try_from(r))
+            .query_row(params![chain.input_pk, chain.chain, id], |r| <(_, _, _, _)>::try_from(r))
             .optional()?;
         // A chain that holds the document twice keeps the parse the
         // document choice prefers between them.
-        if let Some((stored_time, stored_route, stored_hash)) = &stored {
+        if let Some((stored_time, stored_route, stored_hash, _)) = &stored {
             let stored_route = Route::from_name(stored_route)
                 .ok_or_else(|| StoreError::stored(0, "unknown stored route"))?;
             let stored_time = stored_time.and_then(Timestamp::from_unix_ms);
@@ -1511,21 +1495,18 @@ fn write_documents(
                 continue;
             }
         }
-        write_texts(
-            tx,
-            chain,
-            true,
-            &id,
-            &prepared.texts,
-            &step.prepared.texts,
-            touched,
-        )?;
+        let text_keys = resolve_text_keys(tx, &prepared.texts, &step.prepared.texts, None)?;
+        if let Some((_, _, _, old)) = &stored
+            && *old != text_keys
+        {
+            release_text_keys(touched, old)?;
+        }
         tx.prepare_cached(
-            "INSERT INTO document_parse(input_pk,chain,document_id,route,source_start,source_length,at,at_details,hash,body)
-             VALUES (?1,?2,?3,?4,?5,?6-?5,?7,?8,?9,?10)
+            "INSERT INTO document_parse(input_pk,chain,document_id,route,source_start,source_length,at,at_details,hash,body,text_keys)
+             VALUES (?1,?2,?3,?4,?5,?6-?5,?7,?8,?9,?10,?11)
              ON CONFLICT(input_pk,chain,document_id) DO UPDATE SET route=excluded.route,source_start=excluded.source_start,
                  source_length=excluded.source_length,at=excluded.at,at_details=excluded.at_details,hash=excluded.hash,
-                 body=excluded.body",
+                 body=excluded.body,text_keys=excluded.text_keys",
         )?
         .execute(params![
             chain.input_pk,
@@ -1538,6 +1519,7 @@ fn write_documents(
             prepared.time,
             prepared.hash.as_slice(),
             prepared.body,
+            text_keys,
         ])?;
         touched.documents.insert(id);
     }
@@ -1803,9 +1785,9 @@ pub(crate) fn read_parse(
     chain: i64,
     message: &str,
 ) -> Result<Option<StoredParse>> {
-    let stored: Option<(Vec<u8>, Vec<u8>, crate::content::ContentRange)> = conn
+    let stored: Option<(Vec<u8>, Vec<u8>, crate::content::ContentRange, String)> = conn
         .prepare_cached(
-            "SELECT layout,hash,content_group,content_start,content_length FROM message_parse
+            "SELECT layout,hash,content_group,content_start,content_length,text_keys FROM message_parse
              WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
         )?
         .query_row(params![input_pk, chain, message], |r| {
@@ -1817,28 +1799,21 @@ pub(crate) fn read_parse(
                     start: r.get(3)?,
                     length: r.get(4)?,
                 },
+                r.get(5)?,
             ))
         })
         .optional()?;
-    let Some((layout, hash, content)) = stored else {
+    let Some((layout, hash, content, text_keys)) = stored else {
         return Ok(None);
     };
-    read_known_parse(
-        conn,
-        reader,
-        (input_pk, chain, message),
-        &layout,
-        &hash,
-        content,
-    )
-    .map(Some)
+    read_known_parse(conn, reader, &text_keys, &layout, &hash, content).map(Some)
 }
 
 /// Reads a parse whose layout, version and content location are known.
 pub(crate) fn read_known_parse(
     conn: &Connection,
     reader: &mut crate::content::Reader,
-    (input_pk, chain, id): (i64, i64, &str),
+    text_keys: &str,
     layout: &[u8],
     hash: &[u8],
     content: crate::content::ContentRange,
@@ -1846,15 +1821,7 @@ pub(crate) fn read_known_parse(
     let (mut message, pieces) =
         crate::encoding::read_message_content(reader.bytes(conn, content)?, true)?;
     let mut text_ids = vec![None; message.blocks.len()];
-    restore_texts(
-        conn,
-        input_pk,
-        chain,
-        false,
-        id,
-        &mut message.blocks,
-        Some(&mut text_ids),
-    )?;
+    restore_texts(conn, text_keys, &mut message.blocks, &mut text_ids)?;
     let selection =
         crate::encoding::message_block_selection(hash, Some(layout), message.blocks.len())?;
     selection.validate(message.blocks.len())?;
@@ -1883,76 +1850,53 @@ pub(crate) fn placed(
 }
 
 /// A document parse's body, with its texts restored.
-pub(crate) fn read_document(
+pub(super) fn read_document(
     conn: &Connection,
     input_pk: i64,
     chain: i64,
     document: &str,
-) -> Result<Option<polylogue_model::Document>> {
-    let body: Option<Vec<u8>> = conn.scalar_optional(
-        "SELECT body FROM document_parse WHERE input_pk=?1 AND chain=?2 AND document_id=?3",
-        params![input_pk, chain, document],
-    )?;
-    body.map(|body| {
-        let mut read: polylogue_model::Document = crate::encoding::unpack_json(&body)?;
-        restore_texts(
-            conn,
-            input_pk,
-            chain,
-            true,
-            document,
-            &mut read.blocks,
-            None,
-        )?;
-        Ok(read)
-    })
-    .transpose()
-}
-
-/// The text keys of a parse's message or document body, by block.
-pub(crate) fn text_ids(
-    conn: &Connection,
-    input_pk: i64,
-    chain: i64,
-    document: bool,
-    item: &str,
-) -> Result<BTreeMap<usize, i64>> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT position,text_id FROM parse_text WHERE input_pk=?1 AND chain=?2 AND document=?3 AND item=?4",
-        )?
-        .query_map(params![input_pk, chain, document, item], |row| {
-            Ok((row.get::<_, i64>(0)? as usize, row.get(1)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?)
+) -> Result<Option<(polylogue_model::Document, Vec<Option<i64>>)>> {
+    let stored: Option<(Vec<u8>, String)> = conn
+        .prepare_cached("SELECT body,text_keys FROM document_parse WHERE input_pk=?1 AND chain=?2 AND document_id=?3")?
+        .query_row(params![input_pk, chain, document], |r| <(_, _)>::try_from(r))
+        .optional()?;
+    stored
+        .map(|(body, keys)| {
+            let mut read: polylogue_model::Document = crate::encoding::unpack_json(&body)?;
+            let mut text_ids = vec![None; read.blocks.len()];
+            restore_texts(conn, &keys, &mut read.blocks, &mut text_ids)?;
+            Ok((read, text_ids))
+        })
+        .transpose()
 }
 
 fn restore_texts(
     conn: &Connection,
-    input_pk: i64,
-    chain: i64,
-    document: bool,
-    item: &str,
+    keys: &str,
     blocks: &mut [Block],
-    mut text_ids: Option<&mut [Option<i64>]>,
+    text_ids: &mut [Option<i64>],
 ) -> Result<()> {
+    if keys == "{}" {
+        return Ok(());
+    }
     let mut statement = conn.prepare_cached(
-        "SELECT r.position,r.text_id,pl_group_body(g.body,g.at,g.length),t.start,t.length FROM parse_text r JOIN text t ON t.id=r.text_id
-         JOIN content_group g ON g.id=t.group_id
-         WHERE r.input_pk=?1 AND r.chain=?2 AND r.document=?3 AND r.item=?4 ORDER BY r.position",
+        "SELECT k.key,k.value,pl_group_body(g.body,g.at,g.length),t.start,t.length
+         FROM json_each(?1) k LEFT JOIN text t ON t.id=k.value
+         LEFT JOIN content_group g ON g.id=t.group_id",
     )?;
-    let mut rows = statement.query(params![input_pk, chain, document, item])?;
+    let mut rows = statement.query([keys])?;
     while let Some(row) = rows.next()? {
-        let idx: usize = row.get(0)?;
+        let position: String = row.get(0)?;
+        let idx = position
+            .parse::<usize>()
+            .map_err(|_| StoreError::stored_data("a stored text has an invalid block position"))?;
         let text = crate::text_rows::joined(row, 2)?;
         let block = blocks
             .get_mut(idx)
             .ok_or_else(|| StoreError::stored(0, "a stored text names a block the body lacks"))?;
         crate::encoding::restore_text(block, text);
-        if let Some(ids) = &mut text_ids
-            && crate::encoding::block_text(block).is_some()
-        {
-            ids[idx] = Some(row.get(1)?);
+        if crate::encoding::block_text(block).is_some() {
+            text_ids[idx] = Some(row.get(1)?);
         }
     }
     Ok(())
@@ -1971,10 +1915,7 @@ pub(crate) fn remove_released_groups(tx: &Connection, released: &BTreeSet<i64>) 
 pub(crate) fn remove_released_texts(tx: &Connection, released: &BTreeSet<i64>) -> Result<()> {
     for &id in released {
         let unheld: bool = tx
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM text t WHERE t.id=?1
-                     AND NOT EXISTS(SELECT 1 FROM parse_text r WHERE r.text_id=t.id))",
-            )?
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM text WHERE id=?1 AND parse_holds=0)")?
             .query_row([id], |r| r.get(0))?;
         if unheld {
             crate::text_rows::remove(tx, id)?;

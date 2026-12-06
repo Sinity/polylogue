@@ -51,6 +51,8 @@ pub const GROUPS: &[Group] = &[
         sql: concat!(
             include_str!("index/parse.sql"),
             "\n",
+            include_str!("index/parse_text_holds.sql"),
+            "\n",
             include_str!("index/field_shape.sql")
         ),
         rule: PARSE_ROWS_VERSION,
