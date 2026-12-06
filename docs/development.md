@@ -90,7 +90,7 @@ cargo xtask bench pair --before base="$old" --after change="$new" --out "$pairs"
 cargo xtask bench compare "$pairs/pair-ID/base" "$pairs/pair-ID/change"
 ```
 
-`$lister` prints discovery's input list for a home ([Testing](testing.md#benchmarks)). Run benchmarks through the host's `measure` operation, which sets their admission and priority, and coordinate measurements that share a disk. `bench tails` and `bench reads` keep their reports and lock under `--root DIR`, by default `POLYLOGUE_BENCH_HOME` or the `polylogue-bench` directory under XDG data. Read the reports `bench reads` records with `cargo xtask bench runs` and `cargo xtask bench show`.
+`$lister` prints discovery's input list for a home ([Testing](testing.md#benchmarks)). Run benchmarks through the host's `measure` operation, which serializes measurements and gives them lower CPU priority, and coordinate measurements that share a disk. `bench tails` and `bench reads` keep their reports and lock under `--root DIR`, by default `POLYLOGUE_BENCH_HOME` or the `polylogue-bench` directory under XDG data. Read the reports `bench reads` records with `cargo xtask bench runs` and `cargo xtask bench show`.
 
 ### Profiling
 
