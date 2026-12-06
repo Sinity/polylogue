@@ -90,6 +90,11 @@ impl VectorCache {
     }
 }
 
+struct QueryVectors {
+    recent: RecentlyUsed<Arc<Vec<f32>>>,
+    loading: std::collections::HashMap<String, Arc<SharedLoad<Vec<f32>>>>,
+}
+
 /// One vector load or provider call shared by requests for the same key.
 struct SharedLoad<T> {
     result: Mutex<Option<Result<Arc<T>, String>>>,
@@ -111,8 +116,7 @@ pub struct DaemonCache {
     clock: polylogue_model::WallClock,
     archive: polylogue_store::Archive,
     vectors: Mutex<VectorCache>,
-    query_vectors: Mutex<RecentlyUsed<Arc<Vec<f32>>>>,
-    in_flight: Mutex<std::collections::HashMap<String, Arc<SharedLoad<Vec<f32>>>>>,
+    query_vectors: Mutex<QueryVectors>,
     counts: Counts,
 }
 
@@ -134,8 +138,10 @@ impl DaemonCache {
             archive: archive.clone(),
             clock,
             vectors: Mutex::default(),
-            query_vectors: Mutex::new(RecentlyUsed::new(QUERY_VECTORS)),
-            in_flight: Mutex::default(),
+            query_vectors: Mutex::new(QueryVectors {
+                recent: RecentlyUsed::new(QUERY_VECTORS),
+                loading: Default::default(),
+            }),
             counts: Counts::default(),
         }
     }
@@ -289,20 +295,21 @@ impl DaemonCache {
         let text = &crate::embeddings::query_text(text);
         // A query vector depends on the provider's model and the text only.
         let key = &format!("{}\0{text}", provider.key_prefix());
-        let cached = cache_lock(&self.query_vectors)?.get(key);
-        if let Some(vector) = cached {
-            self.counts
-                .query_vectors_reused
-                .fetch_add(1, Ordering::Relaxed);
-            return Ok(vector);
-        }
+        // Check recent results and register a load under the same lock. A
+        // completed load cannot leave a reader acting on an earlier miss.
         let (flight, leader) = {
-            let mut in_flight = cache_lock(&self.in_flight)?;
-            match in_flight.get(key) {
+            let mut cache = cache_lock(&self.query_vectors)?;
+            if let Some(vector) = cache.recent.get(key) {
+                self.counts
+                    .query_vectors_reused
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(vector);
+            }
+            match cache.loading.get(key) {
                 Some(flight) => (Arc::clone(flight), false),
                 None => {
                     let flight = Arc::new(SharedLoad::default());
-                    in_flight.insert(key.to_owned(), Arc::clone(&flight));
+                    cache.loading.insert(key.to_owned(), Arc::clone(&flight));
                     (flight, true)
                 }
             }
@@ -324,7 +331,7 @@ impl DaemonCache {
                 let mut result = self.flight.result.locked();
                 result.get_or_insert_with(|| Err("the provider call did not finish".into()));
                 drop(result);
-                self.warm.in_flight.locked().remove(self.key);
+                self.warm.query_vectors.locked().loading.remove(self.key);
                 self.flight.done.notify_all();
             }
         }
@@ -335,7 +342,9 @@ impl DaemonCache {
         };
         let result = self.stored_or_asked(provider, text).map(Arc::new);
         if let Ok(vector) = &result {
-            cache_lock(&self.query_vectors)?.put(key.to_owned(), Arc::clone(vector));
+            cache_lock(&self.query_vectors)?
+                .recent
+                .put(key.to_owned(), Arc::clone(vector));
         }
         *cache_lock(&land.flight.result)? = Some(result.clone());
         drop(land);
@@ -381,7 +390,7 @@ impl DaemonCache {
             v.loading.clear();
         }
         if let Ok(mut q) = self.query_vectors.lock() {
-            q.clear();
+            q.recent.clear();
         }
     }
 
