@@ -1412,7 +1412,6 @@ impl Engine {
         let snapshot = self.source_snapshot(source)?;
         let source_uncertain = snapshot.status != polylogue_store::source_read::SourceStatus::Ready;
         let obs = self.observation(path, Some(now));
-        let st = self.inputs.get_mut(path).expect("tracked input");
         let was_grown = matches!(change, Change::Appended { .. });
         let may_rejoin = matches!(change, Change::First | Change::Rewritten) && !source_uncertain;
         if may_rejoin && let Some(chain) = self.shorter_prefix(path, now, work)? {
