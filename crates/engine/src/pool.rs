@@ -152,10 +152,7 @@ pub struct JobResult {
 
 pub(crate) enum Task {
     Range(Box<Job>, Instant),
-    Chain {
-        id: u64,
-        plan: Box<Plan>,
-    },
+    Chain(Box<Plan>),
     /// A rollout's bytes to store; its parse is planned once they are.
     Capture(Box<crate::compressed::RolloutCapture>, Instant),
     /// An export: its file's new bytes stored, then its items parsed and
@@ -178,7 +175,6 @@ pub(crate) struct ExportDone {
 }
 
 pub(crate) struct ChainDone {
-    pub id: u64,
     pub plan: Plan,
     pub written: Result<Option<u64>, crate::EngineError>,
     pub bytes_read: u64,
@@ -191,7 +187,7 @@ pub(crate) struct ChainSettings {
 
 pub(crate) struct CancelledJobs {
     pub ranges: usize,
-    pub chains: Vec<(u64, Plan)>,
+    pub chains: Vec<PathBuf>,
     pub captures: Vec<crate::compressed::RolloutCapture>,
     pub exports: Vec<Plan>,
 }
@@ -200,7 +196,7 @@ impl Task {
     fn bytes(&self) -> u64 {
         match self {
             Self::Range(job, _) => job.bytes(),
-            Self::Chain { plan, .. } => plan.size - plan.parse_pos,
+            Self::Chain(plan) => plan.size - plan.parse_pos,
             // Stored bytes stream to their staging file; no parsed batch
             // waits on the writer. An export waits for each of its batches
             // to commit, so it holds at most one batch of its own.
@@ -211,7 +207,7 @@ impl Task {
     fn priority(&self) -> Priority {
         match self {
             Self::Range(job, _) => job.priority,
-            Self::Chain { plan, .. } => plan.priority,
+            Self::Chain(plan) => plan.priority,
             Self::Capture(capture, _) => capture.priority,
             Self::Export(plan) => plan.priority,
         }
@@ -342,11 +338,8 @@ impl Pool {
     }
 
     #[must_use]
-    pub(crate) fn submit_chain(&self, id: u64, plan: Plan) -> bool {
-        self.submit_task(Task::Chain {
-            id,
-            plan: Box::new(plan),
-        })
+    pub(crate) fn submit_chain(&self, plan: Plan) -> bool {
+        self.submit_task(Task::Chain(Box::new(plan)))
     }
 
     #[must_use]
@@ -408,7 +401,7 @@ impl Pool {
         for task in tasks {
             match task {
                 Task::Range(..) => cancelled.ranges += 1,
-                Task::Chain { id, plan } => cancelled.chains.push((id, *plan)),
+                Task::Chain(plan) => cancelled.chains.push(plan.path),
                 Task::Capture(capture, _) => cancelled.captures.push(*capture),
                 Task::Export(plan) => cancelled.exports.push(*plan),
             }
@@ -604,7 +597,7 @@ fn work(
                 "parsing a file",
                 job.path.display().to_string(),
             ),
-            Task::Chain { plan, .. } => {
+            Task::Chain(plan) => {
                 polylogue_store::activity::doing_on("parsing a chain again", plan.input.id.clone())
             }
             Task::Capture(capture, _) => polylogue_store::activity::doing_on(
@@ -679,7 +672,7 @@ fn work(
                     return;
                 }
             }
-            Task::Chain { id, mut plan } => {
+            Task::Chain(mut plan) => {
                 let bytes = plan.size - plan.parse_pos;
                 let charge = {
                     let shared = Arc::clone(shared);
@@ -720,7 +713,6 @@ fn work(
                 drop(charge);
                 let sent = acknowledge
                     .send(PendingJob::Chain {
-                        id,
                         plan,
                         reply,
                         bytes_read,
@@ -769,7 +761,7 @@ impl Queue {
             }
             (None, None) => None,
         }?;
-        if matches!(task, Task::Chain { .. }) {
+        if matches!(task, Task::Chain(_)) {
             self.chains_running += 1;
         }
         Some(task)
@@ -784,7 +776,6 @@ enum PendingJob {
     Captured(Box<crate::compressed::CapturedRollout>),
     Export(Box<ExportDone>),
     Chain {
-        id: u64,
         plan: Box<Plan>,
         reply: Result<Option<Receiver<polylogue_store::Result<u64>>>, EngineError>,
         bytes_read: u64,
@@ -809,7 +800,6 @@ fn acknowledge_jobs(pending: Receiver<PendingJob>, done: Sender<FinishedJob>) {
             }
             PendingJob::Export(exported) => FinishedJob::Export(exported),
             PendingJob::Chain {
-                id,
                 plan,
                 reply,
                 bytes_read,
@@ -828,7 +818,6 @@ fn acknowledge_jobs(pending: Receiver<PendingJob>, done: Sender<FinishedJob>) {
                             .transpose()
                     });
                 FinishedJob::Chain(Box::new(ChainDone {
-                    id,
                     plan: *plan,
                     written,
                     bytes_read,
