@@ -82,7 +82,7 @@ Use `--watch` to subscribe to source changes before the first build and restart 
 Measure on a sample of real inputs with `cargo xtask bench` (see [Testing](testing.md#benchmarks) for what each command measures and the results schema). Keep the population, samples and results private and outside the repository.
 
 ```sh
-cargo xtask bench inventory "$population" --lister "$lister" --out "$inventory"
+cargo xtask bench inventory "$population" --discover "$polylogue" --out "$inventory"
 cargo xtask bench sample --inventory "$inventory" --size 1G --seed 1 --out "$samples"
 cargo xtask bench cold --sample "$samples/1G-seed1" --binary "$polylogue" --memory-max 8G --cpus 0-7
 cargo xtask bench pair --before base="$old" --after change="$new" --out "$pairs" \
@@ -90,7 +90,7 @@ cargo xtask bench pair --before base="$old" --after change="$new" --out "$pairs"
 cargo xtask bench compare "$pairs/pair-ID/base" "$pairs/pair-ID/change"
 ```
 
-`$lister` prints discovery's input list for a home ([Testing](testing.md#benchmarks)). Run benchmarks through the host's `measure` operation, which serializes measurements and gives them lower CPU priority, and coordinate measurements that share a disk. `bench tails` and `bench reads` keep their reports and lock under `--root DIR`, by default `POLYLOGUE_BENCH_HOME` or the `polylogue-bench` directory under XDG data. Read the reports `bench reads` records with `cargo xtask bench runs` and `cargo xtask bench show`.
+Run benchmarks through the host's `measure` operation, which serializes measurements and gives them lower CPU priority, and coordinate measurements that share a disk. `bench tails` and `bench reads` keep their reports and lock under `--root DIR`, by default `POLYLOGUE_BENCH_HOME` or the `polylogue-bench` directory under XDG data. Read the reports `bench reads` records with `cargo xtask bench runs` and `cargo xtask bench show`.
 
 ### Profiling
 

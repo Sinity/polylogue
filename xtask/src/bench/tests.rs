@@ -387,10 +387,9 @@ fn zip_members_are_read_from_the_central_directory_zip64_included() {
 }
 
 /// A population root with a home, two exports of one provider sharing a
-/// member, and a stand-in lister that prints the home's listing.
+/// member, and the home's recorded discovery listing.
 #[cfg(unix)]
 fn population() -> (tempfile::TempDir, PathBuf, PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap().join("population");
     let files = [
@@ -456,26 +455,17 @@ fn population() -> (tempfile::TempDir, PathBuf, PathBuf) {
         .unwrap()
         .set_modified(old_time)
         .unwrap();
-    fs::write(temp.path().join("listing"), listing).unwrap();
-    let shell = env::var("SHELL").expect("the test environment declares SHELL");
-    let lister = temp.path().join("lister");
-    fs::write(
-        &lister,
-        format!(
-            "#!{shell}\n[ \"$1\" = --list-inputs ] || exit 2\ncat '{}'\n",
-            temp.path().join("listing").display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&lister, fs::Permissions::from_mode(0o700)).unwrap();
-    (temp, root, lister)
+    let recorded = temp.path().join("listing.jsonl");
+    fs::write(&recorded, listing).unwrap();
+    (temp, root, recorded)
 }
 
 #[cfg(unix)]
 #[test]
 fn an_inventory_lists_origins_eras_groups_and_export_overlap() {
-    let (temp, root, lister) = population();
-    let rows = inventory::list(&root, &inventory::Lister::Program(lister.clone()), &[]).unwrap();
+    let (temp, root, listing) = population();
+    let rows =
+        inventory::list(&root, &inventory::Discovery::Listing(listing.clone()), &[]).unwrap();
     let by_rel: BTreeMap<&str, &Row> = rows.iter().map(|r| (r.rel.as_str(), r)).collect();
     let session = by_rel["home/.claude/projects/-w/s1.jsonl"];
     assert_eq!(
@@ -499,7 +489,7 @@ fn an_inventory_lists_origins_eras_groups_and_export_overlap() {
     let summary = inventory::write(
         &out,
         &root,
-        &inventory::Lister::Program(lister.clone()),
+        &inventory::Discovery::Listing(listing.clone()),
         &rows,
     )
     .unwrap();
@@ -522,15 +512,16 @@ fn an_inventory_lists_origins_eras_groups_and_export_overlap() {
 
 #[cfg(unix)]
 #[test]
-fn a_lister_naming_a_file_outside_the_population_is_refused() {
-    use std::os::unix::fs::PermissionsExt;
+fn a_discovery_row_outside_the_population_is_refused() {
     let (temp, root, _) = population();
-    let shell = env::var("SHELL").unwrap();
-    let lister = temp.path().join("stray");
-    fs::write(&lister, format!("#!{shell}\necho '{{\"path\":\"/etc/hostname\",\"origin\":\"x\",\"layout\":\"x\",\"bytes\":1}}'\n")).unwrap();
-    fs::set_permissions(&lister, fs::Permissions::from_mode(0o700)).unwrap();
+    let listing = temp.path().join("stray.jsonl");
+    fs::write(
+        &listing,
+        r#"{"path":"/etc/hostname","origin":"x","layout":"x","bytes":1}"#,
+    )
+    .unwrap();
     assert!(
-        inventory::list(&root, &inventory::Lister::Program(lister.clone()), &[])
+        inventory::list(&root, &inventory::Discovery::Listing(listing), &[])
             .unwrap_err()
             .contains("outside the population")
     );
@@ -692,13 +683,14 @@ fn a_draw_marks_its_tail_exports_and_traced_groups() {
 #[cfg(unix)]
 #[test]
 fn a_sample_is_copied_with_its_layout_and_refused_once_a_copy_changes() {
-    let (temp, root, lister) = population();
-    let rows = inventory::list(&root, &inventory::Lister::Program(lister.clone()), &[]).unwrap();
+    let (temp, root, listing) = population();
+    let rows =
+        inventory::list(&root, &inventory::Discovery::Listing(listing.clone()), &[]).unwrap();
     let inventory_dir = temp.path().join("inventory");
     inventory::write(
         &inventory_dir,
         &root,
-        &inventory::Lister::Program(lister.clone()),
+        &inventory::Discovery::Listing(listing.clone()),
         &rows,
     )
     .unwrap();
@@ -1164,14 +1156,8 @@ fn a_write_is_read_at_the_first_caught_up_poll_past_its_marker() {
 
 #[cfg(unix)]
 #[test]
-fn import_items_and_a_recorded_listing_make_a_population_without_a_lister() {
-    let (temp, root, lister) = population();
-    let listing = temp.path().join("recorded.jsonl");
-    let printed = Command::new(&lister)
-        .args(["--list-inputs", "--home", "x"])
-        .output()
-        .unwrap();
-    fs::write(&listing, &printed.stdout).unwrap();
+fn import_items_and_recorded_discovery_make_one_population() {
+    let (temp, root, listing) = population();
     let outside = temp.path().join("elsewhere");
     fs::create_dir_all(outside.join("sessions/2026/01")).unwrap();
     fs::write(
@@ -1210,13 +1196,13 @@ fn import_items_and_a_recorded_listing_make_a_population_without_a_lister() {
     assert!(inventory::read_import_list(&temp.path().join("relative.txt")).is_err());
     let rows = inventory::list(
         &root,
-        &inventory::Lister::Listing(listing.clone()),
+        &inventory::Discovery::Listing(listing.clone()),
         &imports,
     )
     .unwrap();
-    let from_program =
-        inventory::list(&root, &inventory::Lister::Program(lister.clone()), &[]).unwrap();
-    assert_eq!(rows[..from_program.len()], from_program[..]);
+    let watched =
+        inventory::list(&root, &inventory::Discovery::Listing(listing.clone()), &[]).unwrap();
+    assert_eq!(rows[..watched.len()], watched[..]);
     let folder = rows
         .iter()
         .find(|r| r.rel == outside.to_string_lossy())
@@ -1227,7 +1213,7 @@ fn import_items_and_a_recorded_listing_make_a_population_without_a_lister() {
     inventory::write(
         &inventory_dir,
         &root,
-        &inventory::Lister::Listing(listing),
+        &inventory::Discovery::Listing(listing),
         &rows,
     )
     .unwrap();
@@ -1587,7 +1573,7 @@ fn the_shipped_binary_s_discovery_lists_a_population_and_marks_databases() {
         db.display(), session.display()
     )).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
-    let rows = inventory::list(&root, &inventory::Lister::Discover(binary), &[]).unwrap();
+    let rows = inventory::list(&root, &inventory::Discovery::Binary(binary), &[]).unwrap();
     let by_rel: BTreeMap<&str, &Row> = rows.iter().map(|r| (r.rel.as_str(), r)).collect();
     assert!(by_rel["home/.hermes/state.db"].database);
     assert!(!by_rel["home/.claude/projects/-w/s1.jsonl"].database);
@@ -1610,7 +1596,7 @@ fn a_home_that_links_elsewhere_keeps_its_paths_under_home() {
         session.display()
     )).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
-    let rows = inventory::list(&linked, &inventory::Lister::Discover(binary), &[]).unwrap();
+    let rows = inventory::list(&linked, &inventory::Discovery::Binary(binary), &[]).unwrap();
     assert_eq!(rows[0].rel, "home/.claude/projects/-w/s1.jsonl");
     assert_eq!(rows[0].group, "home/.claude/projects/-w/s1");
 }
@@ -1618,9 +1604,9 @@ fn a_home_that_links_elsewhere_keeps_its_paths_under_home() {
 #[cfg(unix)]
 #[test]
 fn a_file_marked_as_a_database_that_is_not_sqlite_is_copied_as_it_is() {
-    let (temp, root, lister) = population();
+    let (temp, root, listing) = population();
     let mut rows =
-        inventory::list(&root, &inventory::Lister::Program(lister.clone()), &[]).unwrap();
+        inventory::list(&root, &inventory::Discovery::Listing(listing.clone()), &[]).unwrap();
     for row in rows.iter_mut() {
         row.database = true;
     }
@@ -1628,7 +1614,7 @@ fn a_file_marked_as_a_database_that_is_not_sqlite_is_copied_as_it_is() {
     inventory::write(
         &inventory_dir,
         &root,
-        &inventory::Lister::Program(lister),
+        &inventory::Discovery::Listing(listing),
         &rows,
     )
     .unwrap();

@@ -1,10 +1,9 @@
 //! `bench inventory ROOT`: the population every sample is drawn from.
 //!
 //! ROOT holds `home/`, a home whose tools keep their default directories,
-//! and `exports/`, provider export files. The watched files are listed by
-//! a lister program printing discovery's list, one JSON line per file, run
-//! in the environment a benchmark daemon gets with `ROOT/home` as its home,
-//! so the population is what a daemon would read. Each
+//! and `exports/`, provider export files. The watched files come from
+//! Polylogue discovery, run under the benchmark daemon's environment with
+//! `ROOT/home` as its home. Each
 //! file gets its origin, its group (a Claude Code session with its
 //! subagents and tool results is one group), its format era (the first date
 //! in its name or its first 4 KiB, else its modification time), and its
@@ -311,72 +310,54 @@ pub fn provider_of(members: &[Member]) -> &'static str {
     }
 }
 
-/// The program that lists a home's inputs, run with only that home.
-/// Where the watched files' list comes from: a program that prints
-/// discovery's list for a home, or a list such a program printed earlier
-/// (JSON lines with `path`, `origin`, `bytes` and `database`).
+/// Discovery output for the benchmark home, run now or saved earlier.
 #[derive(Debug, Clone)]
-pub enum Lister {
-    Program(PathBuf),
+pub enum Discovery {
+    Binary(PathBuf),
     Listing(PathBuf),
-    /// The shipped binary's own discovery: `polylogue dev discover HOME
-    /// --json` (lines with `path`, `origin`, `bytes`, `kind`).
-    Discover(PathBuf),
 }
 
-impl Lister {
+impl Discovery {
     fn to_json(&self) -> Value {
         match self {
-            Lister::Program(path) => json!({"program": path}),
-            Lister::Listing(path) => json!({"listing": path}),
-            Lister::Discover(path) => json!({"discover": path}),
+            Self::Binary(path) => json!({"discover": path}),
+            Self::Listing(path) => json!({"listing": path}),
         }
     }
 }
 
-fn listed(root: &Path, lister: &Lister) -> Result<Vec<Value>, String> {
-    let (lister, discover) = match lister {
-        Lister::Program(program) => (program, false),
-        Lister::Discover(binary) => (binary, true),
-        Lister::Listing(listing) => {
-            let text =
-                fs::read_to_string(listing).map_err(|e| format!("{}: {e}", listing.display()))?;
-            return text
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .map(|line| serde_json::from_str(line).map_err(|e| format!("{line}: {e}")))
-                .collect();
+fn listed(root: &Path, discovery: &Discovery) -> Result<Vec<Value>, String> {
+    let text = match discovery {
+        Discovery::Listing(path) => {
+            fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?
+        }
+        Discovery::Binary(binary) => {
+            let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let home = root.join("home");
+            let environment = super::daemon::environment(scratch.path(), &home)?;
+            let output = Command::new(binary)
+                .env_clear()
+                .envs(environment)
+                .args(["dev", "discover"])
+                .arg(&home)
+                .arg("--json")
+                .output()
+                .map_err(|e| format!("{}: {e}", binary.display()))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "{} dev discover failed: {}",
+                    binary.display(),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            String::from_utf8_lossy(&output.stdout).into_owned()
         }
     };
-    let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let home = root.join("home");
-    // The environment a benchmark daemon gets, so the lister finds what it
-    // would find.
-    let environment = super::daemon::environment(scratch.path(), &home)?;
-    let mut command = Command::new(lister);
-    command.env_clear().envs(environment);
-    if discover {
-        command.args(["dev", "discover"]).arg(&home).arg("--json");
-    } else {
-        command.arg("--list-inputs").arg("--home").arg(&home);
-    }
-    let output = command
-        .output()
-        .map_err(|e| format!("{}: {e}", lister.display()))?;
-    if !output.status.success() {
-        return Err(format!(
-            "{} --list-inputs failed: {}",
-            lister.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
+    text.lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| {
             let mut value: Value =
                 serde_json::from_str(line).map_err(|e| format!("{line}: {e}"))?;
-            // Discovery names a database by its kind.
             if value["kind"] == "tool_database" {
                 value["database"] = json!(true);
             }
@@ -390,7 +371,7 @@ fn listed(root: &Path, lister: &Lister) -> Result<Vec<Value>, String> {
 /// to `polylogue import` as they are).
 pub fn list(
     root: &Path,
-    lister: &Lister,
+    discovery: &Discovery,
     imports: &[(PathBuf, Option<String>)],
 ) -> Result<Vec<Row>, String> {
     let root = fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
@@ -400,7 +381,7 @@ pub fn list(
     // Where `home` resolves to, for a home that is a link.
     let home = fs::canonicalize(root.join("home")).map_err(|e| e.to_string())?;
     let mut rows = Vec::new();
-    for line in listed(&root, lister)? {
+    for line in listed(&root, discovery)? {
         let path = PathBuf::from(line["path"].as_str().ok_or("a listed input without path")?);
         // Paths under the root as listed, or under where `home` resolves
         // to (a home that links to the live home): the file path itself is
@@ -414,12 +395,7 @@ pub fn list(
             let resolved = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
             resolved
                 .strip_prefix(&root)
-                .map_err(|_| {
-                    format!(
-                        "the lister named {}, outside the population",
-                        path.display()
-                    )
-                })?
+                .map_err(|_| format!("discovery named {}, outside the population", path.display()))?
                 .to_string_lossy()
                 .into_owned()
         };
@@ -797,7 +773,12 @@ pub fn summary(root: &Path, rows: &[Row]) -> Result<Value, String> {
 }
 
 /// Writes `inventory.jsonl`, `population.json` and `summary.json` to `out`.
-pub fn write(out: &Path, root: &Path, lister: &Lister, rows: &[Row]) -> Result<Value, String> {
+pub fn write(
+    out: &Path,
+    root: &Path,
+    discovery: &Discovery,
+    rows: &[Row],
+) -> Result<Value, String> {
     fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let mut lines = String::new();
     for row in rows {
@@ -808,7 +789,7 @@ pub fn write(out: &Path, root: &Path, lister: &Lister, rows: &[Row]) -> Result<V
     fs::write(&path, &lines).map_err(|e| format!("{}: {e}", path.display()))?;
     let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
     let population = json!({
-        "schema": SCHEMA, "root": root, "lister": lister.to_json(),
+        "schema": SCHEMA, "root": root, "lister": discovery.to_json(),
         "listed_unix": super::unix_now(), "inventory_blake3": blake3::hash(lines.as_bytes()).to_hex().to_string(),
     });
     let summary = summary(&root, rows)?;
