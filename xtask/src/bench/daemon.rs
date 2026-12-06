@@ -382,7 +382,12 @@ impl Unit {
             .map_err(|e| format!("a benchmark daemon runs in a systemd user unit: {e}"))?;
         let mut command = Command::new("systemd-run");
         command
-            .args(["--user", "--quiet", "--service-type=exec"])
+            .args([
+                "--user",
+                "--quiet",
+                "--service-type=exec",
+                "--expand-environment=no",
+            ])
             .arg(format!("--unit={name}"))
             .arg("--working-directory")
             .arg(directory)
@@ -404,13 +409,14 @@ impl Unit {
         for property in enclosing().into_iter().chain(limits.priority.properties()) {
             command.arg("-p").arg(property);
         }
+        // A user unit otherwise inherits the manager's environment, including
+        // source roots that a benchmark's sandbox never set.
+        command.args(["--", "env", "-i"]);
         for (key, value) in environment {
-            let value = value
-                .to_str()
-                .ok_or_else(|| format!("{key} is not UTF-8, which systemd requires"))?;
-            command.arg(format!("--setenv={key}={value}"));
+            let mut binding = OsString::from(format!("{key}="));
+            binding.push(value);
+            command.arg(binding);
         }
-        command.arg("--");
         if let Some(cpus) = &limits.cpus {
             // The user manager may not have the cgroup cpuset controller.
             // Inherit the requested affinity across the wrapper and daemon.

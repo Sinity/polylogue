@@ -166,10 +166,10 @@ impl Engine {
                 }
                 Err(error) => recognition::file_refused(&mut report, path, error),
             }
-            if let Some(at) = current {
-                if runs[at].members == 0 {
-                    runs.pop();
-                }
+            if let Some(at) = current
+                && runs[at].members == 0
+            {
+                runs.pop();
             }
         }
         self.store_queued_imports(&mut runs, queued, &mut report, &mut parse_deadline)?;
@@ -599,25 +599,25 @@ impl Engine {
                 report.imported.push(at.clone());
                 report.pass.bytes_stored += stored.length;
             }
-            if origin.name == polylogue_sources::polylogue_bundle::ORIGIN {
-                if let Err(error) = self.restore_bundle_records(
+            if origin.name == polylogue_sources::polylogue_bundle::ORIGIN
+                && let Err(error) = self.restore_bundle_records(
                     &stored.input,
                     stored.chain,
                     stored.length,
                     &mut report.pass,
-                ) {
-                    self.bundles_to_restore = true;
-                    report.pass.errors.push(
-                        polylogue_model::Failure::new(at.display(), &error)
-                            .doing("restore authored records"),
-                    );
-                    accepted.push(Some(StoredImport {
-                        path: at,
-                        origin,
-                        stored,
-                    }));
-                    continue;
-                }
+                )
+            {
+                self.bundles_to_restore = true;
+                report.pass.errors.push(
+                    polylogue_model::Failure::new(at.display(), &error)
+                        .doing("restore authored records"),
+                );
+                accepted.push(Some(StoredImport {
+                    path: at,
+                    origin,
+                    stored,
+                }));
+                continue;
             }
             let plan = self.stored_import_plan(&at, origin, parser.as_ref(), input, &stored);
             if plan.is_err() {
