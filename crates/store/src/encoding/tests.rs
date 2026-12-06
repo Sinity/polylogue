@@ -187,6 +187,7 @@ fn prepared_rows_preserve_values_for_every_block_kind() {
     let content = message_content(&mut stored, &[]).unwrap();
     let (read, pieces) = read_message_content(&content, false).unwrap();
     assert_eq!(pieces.len(), message.blocks.len());
+    assert_eq!(message_block_pieces(&content).unwrap(), pieces);
     for ((block, piece), read) in message.blocks.iter().zip(&pieces).zip(&read.blocks) {
         let mut body = block.clone();
         match &mut body {
