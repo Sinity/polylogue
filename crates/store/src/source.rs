@@ -7,7 +7,8 @@ use crate::OptionExt as _;
 use crate::paths::HomePaths;
 use crate::{Result, StoreError};
 use rusqlite::{Connection, OptionalExtension};
-use std::path::PathBuf;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 mod confirmed;
 
 /// One archive file, by the schema name it is attached under.
@@ -45,12 +46,27 @@ impl ArchiveSchema {
 /// Attaches archive files read-only under their schema names.
 pub fn attach(conn: &Connection, paths: &HomePaths, schemas: &[ArchiveSchema]) -> Result<()> {
     for schema in schemas {
-        let uri = format!("file:{}?mode=ro", schema.path(paths).display());
-        conn.execute(
-            "ATTACH DATABASE ?1 AS ?2",
-            rusqlite::params![uri, schema.name()],
-        )?;
+        attach_readonly(conn, &schema.path(paths), *schema)?;
     }
+    Ok(())
+}
+
+pub(crate) fn attach_readonly(conn: &Connection, path: &Path, schema: ArchiveSchema) -> Result<()> {
+    // SQLite treats the path of a file URI as encoded, even when the URI
+    // is bound as a parameter. The archive path is a literal filename.
+    let mut uri = String::from("file:");
+    for &byte in path.as_os_str().as_encoded_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_') {
+            uri.push(char::from(byte));
+        } else {
+            write!(uri, "%{byte:02X}").expect("writing to a string");
+        }
+    }
+    uri.push_str("?mode=ro");
+    conn.execute(
+        "ATTACH DATABASE ?1 AS ?2",
+        rusqlite::params![uri, schema.name()],
+    )?;
     Ok(())
 }
 

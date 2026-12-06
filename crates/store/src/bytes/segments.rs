@@ -6,20 +6,11 @@
 //! (`00000001.seg`, `00000002.seg`, ...). A group is never split across
 //! segments, so a segment can end past the target by one group.
 //!
-//! `inputs.segment_file` names how far each segment is committed, and what
-//! lies past that length when the current segment opens is cut off: the tail
-//! of a put that a crash stopped before its rows committed, which no row
-//! names and no caller was told is stored. The container cannot tell whole
-//! frames past the end from a torn one without reading its own frame format,
-//! so the open does not try: it compares the length the record names with the
-//! largest length any commit recorded, which the thread writes beside the
-//! segments (`committed-length`) after each commit, unsynced. A segment past
-//! the record's length by more than one put in flight therefore means
-//! `inputs.db` is older than its segment (put back from a copy), and the open
-//! stops, naming both lengths, instead of cutting off bytes a newer record
-//! named. That file lagging behind after a power loss only ever lets the open
-//! cut what it would have cut anyway. Older segments are complete: a file
-//! shorter than its committed length is refused as damaged.
+//! Only the segment selected for writing can have an unfinished append.
+//! Every earlier segment must match its recorded length, and no file can
+//! follow the selected segment until it has a committed group. Within the
+//! selected segment, `committed-length` helps recognize bytes committed by
+//! a newer copy of `inputs.db` before recovering an unfinished append.
 use super::{ByteStore, StoredGroup};
 use crate::paths::{HomePaths, SEGMENT_TARGET, segment_name, segment_number};
 use crate::{Archive, Result, StoreError};
@@ -127,15 +118,10 @@ impl ByteStore for SegmentHome {
         writer.acknowledge(&synced)?;
         record_length(&self.paths, synced.end)?;
         if synced.end >= SEGMENT_TARGET {
-            // The next group starts the next segment. Its committed length is
-            // 0 until a commit names it, so a crash before then cuts nothing a
-            // record names.
+            // Open the next segment when a group has bytes for it, through
+            // the same checks as startup.
             self.writer = None;
-            record_length(&self.paths, 0)?;
             crate::fault::check("segment.after_rotation", "")?;
-            let number = self.number + 1;
-            self.number = number;
-            self.writer = Some(open_writer(&self.paths, number, 0)?);
         }
         Ok(())
     }
@@ -162,24 +148,43 @@ fn open(conn: &Connection, paths: &HomePaths) -> Result<(u32, hashed_blobs::Segm
             segments.push((number, length));
         }
     }
-    let Some(&(current, end)) = segments.last() else {
-        return Ok((1, open_checked(paths, 1, 0)?));
+    let (current, end) = segments.last().copied().unwrap_or((1, 0));
+    let (next, append_at) = if end >= SEGMENT_TARGET {
+        (current + 1, 0)
+    } else {
+        (current, end)
     };
-    for &(number, length) in &segments[..segments.len() - 1] {
-        if file_length(paths, number)? < length {
-            return Err(damaged(number, length, file_length(paths, number)?));
+    for entry in std::fs::read_dir(paths.segments_dir())? {
+        let name = entry?.file_name();
+        if let Some(number) = name
+            .to_str()
+            .and_then(|name| segment_number(&format!("segments/{name}")))
+            && number > next
+        {
+            return Err(StoreError::stored_data(format!(
+                "{} exists beyond the segment {} that inputs.db can write; restore matching archive files",
+                segment_name(number),
+                segment_name(next)
+            )));
         }
     }
-    if end >= SEGMENT_TARGET {
-        // A crash after the rotation of the current segment and before any
-        // commit named the next one.
-        if file_length(paths, current)? < end {
-            return Err(damaged(current, end, file_length(paths, current)?));
+    for &(number, committed) in segments.iter().take_while(|(number, _)| *number < next) {
+        let length = file_length(paths, number)?;
+        if length < committed {
+            return Err(damaged(number, committed, length));
         }
+        if length > committed {
+            return Err(StoreError::stored_data(format!(
+                "completed segment {} holds {length} bytes and inputs.db names {committed}; restore matching archive files",
+                segment_name(number)
+            )));
+        }
+    }
+    let writer = open_checked(paths, next, append_at)?;
+    if next != current {
         record_length(paths, 0)?;
-        return Ok((current + 1, open_writer(paths, current + 1, 0)?));
     }
-    Ok((current, open_checked(paths, current, end)?))
+    Ok((next, writer))
 }
 
 /// The current segment's writer at `end`, unless bytes past it were named by

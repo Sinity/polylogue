@@ -170,10 +170,7 @@ fn open_catalog(catalog: &Path) -> Result<Connection> {
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_URI,
     )?;
-    conn.execute(
-        "ATTACH DATABASE ?1 AS inputs",
-        [format!("file:{}?mode=ro", catalog.display())],
-    )?;
+    crate::source::attach_readonly(&conn, catalog, crate::source::ArchiveSchema::Inputs)?;
     Ok(conn)
 }
 
