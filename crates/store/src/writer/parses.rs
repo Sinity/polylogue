@@ -16,8 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct ChangedNames {
     /// Sessions whose parses changed, as stated.
     pub sessions: BTreeSet<String>,
-    /// Sessions to compose whole because the replacement did not compare
-    /// its events, or because a copy's name may now name another session.
+    /// Sessions to compose whole: a parse of theirs was replaced, or which
+    /// session a copy's name names may have changed.
     pub whole: BTreeSet<String>,
     /// Messages by (stated session, stated message ID), with a stored piece
     /// to visit in content order when the change wrote one.
@@ -242,20 +242,7 @@ pub(crate) fn delete(
         "SELECT session_id FROM session_parse WHERE input_pk=?1 AND chain=?2
          UNION SELECT session_id FROM message_parse WHERE input_pk=?1 AND chain=?2",
     )? {
-        if compare_events
-            && !tx.exists(
-                "SELECT EXISTS(SELECT 1 FROM session_alias WHERE alias=?1 AND session_id<>?1)
-                 OR EXISTS(SELECT 1 FROM session_alias WHERE session_id=?1 AND alias<>?1)",
-                [&session],
-            )?
-        {
-            // Old and new records give the affected IDs. A copy whose
-            // name changed still needs the whole session below.
-            touched.planning.tx.sessions.insert(session.clone());
-            touched.sessions.insert(session);
-        } else {
-            touched.whole.insert(session);
-        }
+        touched.whole.insert(session);
     }
     for alias in strings("SELECT alias FROM session_alias WHERE input_pk=?1 AND chain=?2")? {
         touch_copy(tx, &alias, touched)?;

@@ -323,9 +323,7 @@ pub(in crate::writer) fn plan(
             known: HashMap::new(),
         };
         fresh_messages(conn, input, part, &mut plan, &mut plain)?;
-        if replaced.is_none() {
-            fresh_events(conn, part, &mut plan, &mut plain)?;
-        }
+        fresh_events(conn, part, &mut plan, &mut plain)?;
     }
     repack_shared_content(part, &mut plan)?;
     Ok(Some(plan))
