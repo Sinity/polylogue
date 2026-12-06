@@ -773,6 +773,47 @@ impl ReadPool {
         self.acquire(ConnectionClass::Ordinary, limit::ReadLimit::current())
     }
 
+    /// Prepare recent transcript content for ordinary readers of the same
+    /// index. A short background read can stop between any two groups.
+    pub fn prepare_recent_content(
+        &self,
+        since: i64,
+        limit: &limit::ReadLimit,
+        idle: impl Fn() -> bool,
+    ) -> Result<()> {
+        let reader = self.checkout(ConnectionClass::Background, limit)?;
+        let conn = reader.conn()?;
+        let groups = reader.resident_groups();
+        let sessions: Vec<i64> = conn.values(
+            "SELECT pk FROM session WHERE last_active_at>=?1 AND has_transcript=1
+             ORDER BY last_active_at DESC,id DESC LIMIT 8",
+            [since],
+        )?;
+        let mut blocks = conn.prepare_cached(
+            "WITH recent AS MATERIALIZED (
+                SELECT pk FROM message WHERE session_pk=?1 ORDER BY session_order DESC,id DESC LIMIT 64
+             )
+             SELECT b.content_group,t.group_id FROM recent m JOIN block b ON b.message_pk=m.pk
+             LEFT JOIN text t ON t.id=b.text_id LIMIT 256",
+        )?;
+        for session in sessions {
+            let mut rows = blocks.query([session])?;
+            while idle()
+                && let Some(row) = rows.next()?
+            {
+                reader.check()?;
+                groups.prepare(conn, row.get(0)?)?;
+                if let Some(group) = row.get(1)? {
+                    groups.prepare(conn, group)?;
+                }
+            }
+            if !idle() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Checks of SQLite's file structure need a new connection. FTS5's
     /// integrity check can use a cached segment list from an earlier read.
     pub(crate) fn verification_reader(&self) -> Result<Reader<'_>> {
@@ -1514,7 +1555,19 @@ impl Reader<'_> {
     /// A message's blocks; without `structured`, tool results lack their
     /// structured data (`block.data`), which is then neither read nor decoded.
     fn message_blocks(&self, message: MessagePk, structured: bool) -> Result<Vec<Block>> {
-        crate::ordered_blocks::of_message(self.conn()?, message.0, structured)
+        let conn = self.conn()?;
+        let mut reader = crate::content::Reader::with_resident(Arc::clone(self.resident_groups()));
+        crate::ordered_blocks::message(conn, message.0, structured, &mut reader)
+    }
+
+    fn resident_groups(&self) -> &Arc<crate::content::ResidentGroups> {
+        &self
+            .started
+            .get()
+            .expect("opened read connection")
+            .latest()
+            .files
+            .resident
     }
 
     /// Visits the session's messages in order, from message `from` (a key)

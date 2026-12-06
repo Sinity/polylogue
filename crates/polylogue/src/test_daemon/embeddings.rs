@@ -112,6 +112,10 @@ pub(crate) fn vector_query() -> super::Call {
 
 impl VectorLoad {
     pub(crate) fn start(daemon: &TestDaemon) -> Self {
+        Self::start_call(daemon, vector_query())
+    }
+
+    pub(crate) fn start_call(daemon: &TestDaemon, call: Call) -> Self {
         use polylogue_store::fault::{self, Action};
         drop(daemon.embedding_endpoint());
         let reader = daemon.daemon.reads.reader().unwrap();
@@ -129,7 +133,7 @@ impl VectorLoad {
         fault::clear();
         fault::arm("vectors.read", "local/synthetic/", Action::Hold, 0, 1);
         let daemon = std::sync::Arc::clone(&daemon.daemon);
-        let thread = std::thread::spawn(move || vector_query().answer(&daemon));
+        let thread = std::thread::spawn(move || call.answer(&daemon));
         let loading = Self(Some(thread));
         assert!(
             fault::wait_held_within(std::time::Duration::from_secs(10)),

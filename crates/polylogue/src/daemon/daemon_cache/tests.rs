@@ -276,6 +276,29 @@ fn cancelled_request_leaves_while_another_request_loads_vectors() {
 }
 
 #[test]
+fn cancelling_the_vector_loader_does_not_cancel_its_waiter() {
+    use crate::test_daemon::embeddings::{VectorLoad, vector_query};
+    use polylogue_store::{cancellation::Cancellation, read::limit::ReadLimit};
+    let daemon = crate::test_daemon::start("parser text");
+    let cancel = Cancellation::default();
+    let owner = ReadLimit::without_deadline(cancel.clone());
+    let waiting = ReadLimit::new(Duration::from_secs(10), Default::default());
+    let loading = VectorLoad::start_call(&daemon, vector_query().within(&owner));
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| vector_query().within(&waiting).answer(&daemon.daemon));
+        wait_for_vector_wait(&waiting);
+        cancel.cancel();
+        let ended = loading.finish();
+        let command_surface::Outcome::Error(refusal) = ended.outcome else {
+            panic!("cancelled vector loader returned {ended:?}");
+        };
+        assert_eq!(refusal.code.as_deref(), Some("cancelled"));
+        let rows = crate::test_answers::ok(crate::test_answers::listing(waiter.join().unwrap()));
+        assert_eq!(rows["rows"][0]["id"], "claude-code:u1");
+    });
+}
+
+#[test]
 fn a_request_deadline_ends_its_vector_wait() {
     use crate::test_daemon::embeddings::{VectorLoad, vector_query};
     let daemon = crate::test_daemon::start_with_sources_and_workers(

@@ -97,8 +97,15 @@ struct QueryVectors {
 
 /// One vector load or provider call shared by requests for the same key.
 struct SharedLoad<T> {
-    result: Mutex<Option<Result<Arc<T>, String>>>,
+    result: Mutex<Option<LoadResult<T>>>,
     done: std::sync::Condvar,
+}
+
+enum LoadResult<T> {
+    Finished(Result<Arc<T>, String>),
+    /// The requesting reader stopped before it could finish reading its
+    /// snapshot. A waiter may read that same revision from its own snapshot.
+    Abandoned,
 }
 
 impl<T> Default for SharedLoad<T> {
@@ -169,14 +176,18 @@ impl DaemonCache {
             .and_then(|store| store.revision(key))
             .map_err(|e| e.to_string())?;
         let address = (key.to_owned(), revision);
-        let (flight, base, count_load) = {
+        let (flight, base, count_load) = loop {
             let mut cache = cache_lock(&self.vectors)?;
             if let Some(set) = cache.exact(key, revision) {
                 return Ok(set);
             }
             if let Some(flight) = cache.loading.get(&address).cloned() {
                 drop(cache);
-                return wait_for(&flight);
+                if let Some(set) = wait_for(&flight)? {
+                    return Ok(set);
+                }
+                reader.check().map_err(|error| error.to_string())?;
+                continue;
             }
             let flight = Arc::new(SharedLoad::default());
             cache.loading.insert(address.clone(), Arc::clone(&flight));
@@ -185,7 +196,7 @@ impl DaemonCache {
                 .filter(|set| set.revision < revision)
                 .cloned();
             let count_load = cache.newest(key).is_none();
-            (flight, base, count_load)
+            break (flight, base, count_load);
         };
         // Even an unwinding load wakes the requests sharing its result.
         struct CacheLoad<'a> {
@@ -195,10 +206,9 @@ impl DaemonCache {
         }
         impl Drop for CacheLoad<'_> {
             fn drop(&mut self) {
-                self.flight
-                    .result
-                    .locked()
-                    .get_or_insert_with(|| Err("the vector load did not finish".into()));
+                self.flight.result.locked().get_or_insert_with(|| {
+                    LoadResult::Finished(Err("the vector load did not finish".into()))
+                });
                 let mut cache = self.warm.vectors.locked();
                 if cache
                     .loading
@@ -226,29 +236,40 @@ impl DaemonCache {
                     store.load(key)
                 }
             })
-            .and_then(|loaded| {
-                reader.check()?;
-                Ok(Arc::new(loaded))
-            })
-            .map_err(|e| e.to_string());
+            .map(Arc::new);
+        let abandoned = matches!(
+            result,
+            Err(polylogue_store::StoreError::ReadCancelled
+                | polylogue_store::StoreError::ReadDeadlineExceeded
+                | polylogue_store::StoreError::ScopeChanged)
+        );
+        let result = result.map_err(|error| error.to_string());
         {
             let mut cache = cache_lock(&self.vectors)?;
             // Clearing the cache disconnects existing loads from publication.
-            if let Ok(set) = &result
-                && cache
-                    .loading
-                    .get(&loading.address)
-                    .is_some_and(|flight| Arc::ptr_eq(flight, &loading.flight))
-                && cache
-                    .newest(key)
-                    .is_none_or(|newest| newest.revision < revision)
+            if cache
+                .loading
+                .get(&loading.address)
+                .is_some_and(|flight| Arc::ptr_eq(flight, &loading.flight))
             {
-                let earlier = cache.newest(key).cloned();
-                cache.sets = earlier.into_iter().chain([Arc::clone(set)]).collect();
+                cache.loading.remove(&loading.address);
+                if let Ok(set) = &result
+                    && cache
+                        .newest(key)
+                        .is_none_or(|newest| newest.revision < revision)
+                {
+                    let earlier = cache.newest(key).cloned();
+                    cache.sets = earlier.into_iter().chain([Arc::clone(set)]).collect();
+                }
             }
-            *cache_lock(&loading.flight.result)? = Some(result.clone());
+            *cache_lock(&loading.flight.result)? = Some(if abandoned {
+                LoadResult::Abandoned
+            } else {
+                LoadResult::Finished(result.clone())
+            });
         }
         drop(loading);
+        reader.check().map_err(|error| error.to_string())?;
         result
     }
 
@@ -318,7 +339,7 @@ impl DaemonCache {
             self.counts
                 .query_vectors_reused
                 .fetch_add(1, Ordering::Relaxed);
-            return wait_for(&flight);
+            return wait_for(&flight)?.ok_or_else(|| "the provider call did not finish".into());
         }
         // Waiting reads hear how the call ended, however it ends.
         struct CacheFill<'a> {
@@ -329,7 +350,9 @@ impl DaemonCache {
         impl Drop for CacheFill<'_> {
             fn drop(&mut self) {
                 let mut result = self.flight.result.locked();
-                result.get_or_insert_with(|| Err("the provider call did not finish".into()));
+                result.get_or_insert_with(|| {
+                    LoadResult::Finished(Err("the provider call did not finish".into()))
+                });
                 drop(result);
                 self.warm.query_vectors.locked().loading.remove(self.key);
                 self.flight.done.notify_all();
@@ -346,7 +369,7 @@ impl DaemonCache {
                 .recent
                 .put(key.to_owned(), Arc::clone(vector));
         }
-        *cache_lock(&land.flight.result)? = Some(result.clone());
+        *cache_lock(&land.flight.result)? = Some(LoadResult::Finished(result.clone()));
         drop(land);
         result
     }
@@ -417,7 +440,9 @@ impl DaemonCache {
 
 /// Waits for another request's vectors; the read's deadline bounds the
 /// wait and its cancellation wakes it.
-fn wait_for<T: Send + Sync + 'static>(flight: &Arc<SharedLoad<T>>) -> Result<Arc<T>, String> {
+fn wait_for<T: Send + Sync + 'static>(
+    flight: &Arc<SharedLoad<T>>,
+) -> Result<Option<Arc<T>>, String> {
     polylogue_store::read::limit::ReadLimit::set_stage("vector wait");
     let limit = polylogue_store::read::limit::ReadLimit::current();
     let _wake = limit.as_ref().map(|limit| {
@@ -429,11 +454,14 @@ fn wait_for<T: Send + Sync + 'static>(flight: &Arc<SharedLoad<T>>) -> Result<Arc
     });
     let mut result = cache_lock(&flight.result)?;
     loop {
-        if let Some(result) = result.as_ref() {
-            return result.clone();
-        }
         if let Some(limit) = &limit {
             limit.check().map_err(|error| error.to_string())?;
+        }
+        if let Some(result) = result.as_ref() {
+            return match result {
+                LoadResult::Finished(result) => result.clone().map(Some),
+                LoadResult::Abandoned => Ok(None),
+            };
         }
         result = match limit
             .as_ref()

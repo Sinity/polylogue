@@ -61,6 +61,7 @@ pub(crate) struct IndexFiles {
     pub(crate) identity: (u64, u64),
     pub(crate) census: crate::read::completeness::CensusCache,
     pub(crate) summaries: crate::summary::ask::SummaryWorkerHandle,
+    pub(crate) resident: Arc<crate::content::ResidentGroups>,
     _pin: File,
 }
 
@@ -187,6 +188,7 @@ impl Archive {
             identity,
             census: Default::default(),
             summaries: Default::default(),
+            resident: Default::default(),
             _pin: pin,
         });
         state.held_files.insert(identity, Arc::downgrade(&files));

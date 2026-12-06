@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Owns the application workers and writer lock. Transports must stop
 /// before this runtime; external daemon references cannot keep workers alive.
@@ -23,8 +23,7 @@ pub struct Runtime {
     scope: Option<crate::daemon::scope::ScopeWorker>,
     pub(super) engine: Option<JoinHandle<(std::io::Result<()>, Engine)>>,
     storage: Option<(polylogue_store::cancellation::Cancellation, JoinHandle<()>)>,
-    /// Loads the vectors `similar:` ranks by; joined at stop, since it holds
-    /// the daemon while it reads.
+    /// Prepares document vectors and recent transcript content.
     warm: Option<JoinHandle<()>>,
     lock: Option<polylogue_store::ArchiveLock>,
     pub(super) worker_events: tokio::sync::watch::Sender<Option<&'static str>>,
@@ -182,9 +181,9 @@ impl Runtime {
         }
         if let Some(warm) = self.warm.take() {
             // The closed reader pool ends its reads.
-            steps.next("vector warming");
+            steps.next("read preparation");
             if warm.join().is_err() {
-                failure.get_or_insert_with(|| std::io::Error::other("vector warming panicked"));
+                failure.get_or_insert_with(|| std::io::Error::other("read preparation panicked"));
             }
         }
         if let Some((stop, watcher)) = self.storage.take() {
@@ -419,20 +418,43 @@ pub fn start(
         );
         crate::live_events::run(daemon, paths, clock, stopped)
     })?);
-    // Load the vectors `similar:` ranks by before the first query needs them.
     let daemon = Arc::clone(&runtime.daemon);
     runtime.warm = Some(polylogue_model::spawn_named("polylogue-warm", move || {
-        let Ok(reader) = daemon.reads.reader() else {
-            return;
-        };
-        if let Ok(settings) = reader.settings_snapshot(daemon.config.requests.machine())
-            && let Ok(Some(provider)) = crate::embeddings::Provider::from_settings(
-                &settings,
-                &daemon.config.embedding_credentials,
-            )
-        {
-            let _ = daemon.warm.vectors(&reader, &provider);
-        }
+        prepare_reads(&daemon)
     })?);
     Ok(runtime)
+}
+
+fn prepare_reads(daemon: &Daemon) {
+    if let Ok(reader) = daemon.reads.reader()
+        && let Ok(settings) = reader.settings_snapshot(daemon.config.requests.machine())
+        && let Ok(Some(provider)) = crate::embeddings::Provider::from_settings(
+            &settings,
+            &daemon.config.embedding_credentials,
+        )
+    {
+        let _ = daemon.warm.vectors(&reader, &provider);
+    }
+    let stop = daemon.archive.stop();
+    let (wake, stopped) = crossbeam_channel::bounded(1);
+    let _wake = stop.on_cancel(move || {
+        let _ = wake.try_send(());
+    });
+    while !stop.is_cancelled() {
+        let limit =
+            polylogue_store::read::limit::ReadLimit::new(Duration::from_millis(150), stop.clone());
+        limit.scope(|| {
+            let Ok(_turn) = daemon.idle_gate.background() else {
+                return;
+            };
+            let week_ms = 7 * 24 * 60 * 60 * 1_000;
+            let since = daemon.clock.now_ms().saturating_sub(week_ms);
+            let _ = daemon
+                .reads
+                .prepare_recent_content(since, &limit, || !daemon.idle_gate.has_foreground());
+        });
+        if stopped.recv_timeout(Duration::from_secs(30)).is_ok() {
+            break;
+        }
+    }
 }

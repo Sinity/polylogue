@@ -25,7 +25,7 @@ form_urlencoded = { version = "1" }
 futures-channel = { version = "0.3", default-features = false, features = ["sink", "std"] }
 futures-io = { version = "0.3" }
 futures-util = { version = "0.3", features = ["channel", "io", "sink"] }
-hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
 httparse = { version = "1" }
 idna = { version = "1" }
 indexmap = { version = "2", features = ["serde"] }
@@ -58,7 +58,7 @@ zeroize = { version = "1", features = ["derive"] }
 
 [build-dependencies]
 cc = { version = "1", default-features = false, features = ["parallel"] }
-hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
 indexmap = { version = "2", features = ["serde"] }
 memchr = { version = "2" }
 proc-macro2 = { version = "1", features = ["span-locations"] }

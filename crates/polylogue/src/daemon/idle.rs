@@ -118,6 +118,10 @@ impl IdleGate {
         Ok(BackgroundTurn(self))
     }
 
+    pub(super) fn has_foreground(&self) -> bool {
+        self.state.locked().foreground != 0
+    }
+
     pub(super) fn idle(&self) -> Result<(), StoreError> {
         self.idle_releasing(|| ())
     }

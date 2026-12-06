@@ -23,6 +23,7 @@ blake3.workspace = true
 unicode-normalization.workspace = true
 sha2 = "0.10"
 zstd.workspace = true
+quick_cache = { version = "0.7", default-features = false }
 uuid.workspace = true
 serde.workspace = true
 canonical-json.workspace = true

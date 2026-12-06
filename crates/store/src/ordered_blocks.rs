@@ -3,17 +3,17 @@
 //! block's body and structured value are a piece of its message's stored
 //! content ([`crate::content`]); its text is in `text`.
 use crate::Result;
-use crate::content::{ContentPiece, Reader};
+use crate::content::{ContentPiece, ContentRange, Reader};
 use crate::encoding::restore_text;
 use polylogue_model::Block;
 use rusqlite::Connection;
 use std::ops::ControlFlow;
 
 /// The columns [`decode`] reads, from `block b` joined with [`TEXT_JOIN`].
-pub(crate) const COLUMNS: &str = "b.content_group,b.content_start,b.content_length,b.data_length,pl_group_body(g.body,g.at,g.length),t.start,t.length";
+pub(crate) const COLUMNS: &str =
+    "b.content_group,b.content_start,b.content_length,b.data_length,t.group_id,t.start,t.length";
 /// A block's text, joined to `block b`.
-pub(crate) const TEXT_JOIN: &str =
-    "LEFT JOIN text t ON t.id=b.text_id LEFT JOIN content_group g ON g.id=t.group_id";
+pub(crate) const TEXT_JOIN: &str = "LEFT JOIN text t ON t.id=b.text_id";
 
 /// Visits the text, thinking and tool-result blocks of `session`'s messages
 /// in session order, duplicate messages left out, until `visit` breaks.
@@ -59,20 +59,28 @@ pub(crate) fn of_message(
     message_pk: i64,
     structured: bool,
 ) -> Result<Vec<Block>> {
+    message(connection, message_pk, structured, &mut Reader::default())
+}
+
+pub(crate) fn message(
+    connection: &Connection,
+    message_pk: i64,
+    structured: bool,
+    reader: &mut Reader,
+) -> Result<Vec<Block>> {
     let mut statement = connection.prepare_cached(&format!(
         "SELECT {COLUMNS} FROM block b {TEXT_JOIN} WHERE b.message_pk=?1 ORDER BY b.position"
     ))?;
     let mut rows = statement.query([message_pk])?;
-    let mut reader = Reader::default();
     let mut blocks = Vec::new();
     while let Some(row) = rows.next()? {
-        blocks.push(decode(connection, &mut reader, row, 0, structured)?);
+        blocks.push(decode(connection, reader, row, 0, structured)?);
     }
     Ok(blocks)
 }
 
 /// A block from the [`COLUMNS`] of `row` starting at `at`: its piece, then
-/// its text's group body, start and length; with its structured value when
+/// its text's group key, start and length; with its structured value when
 /// `data`.
 pub(crate) fn decode(
     connection: &Connection,
@@ -83,8 +91,13 @@ pub(crate) fn decode(
 ) -> Result<Block> {
     let piece = ContentPiece::of(row, at)?;
     let mut block = body(connection, reader, piece, data)?;
-    if let Some(text) = crate::text_rows::column(row, at + 4)? {
-        restore_text(&mut block, text);
+    if let Some(group) = row.get(at + 4)? {
+        let text = ContentRange {
+            group,
+            start: row.get(at + 5)?,
+            length: row.get(at + 6)?,
+        };
+        restore_text(&mut block, reader.text(connection, text)?);
     }
     Ok(block)
 }
