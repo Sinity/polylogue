@@ -365,9 +365,9 @@ impl Reader<'_> {
             .collect())
     }
 
-    /// Inputs whose revisions or observations committed in `(after, through]`,
-    /// ordered newest first by `catch_up_order`. An incremental catch-up sweep
-    /// checks only these inputs instead of walking the whole archive.
+    /// Inputs whose revisions, extents or observations committed in `(after, through]`,
+    /// ordered newest first by `catch_up_order`. Catch-up and the parsing census
+    /// use this range to refresh only inputs whose stored facts changed.
     pub fn captured_inputs_between(&self, after: u64, through: u64) -> Result<Vec<String>> {
         if after >= through {
             return Ok(Vec::new());
@@ -380,6 +380,8 @@ impl Reader<'_> {
         let inputs = self.conn()?.values(
             "WITH touched AS (
                  SELECT r.input FROM inputs.revision r WHERE r.commit_number > ?1 AND r.commit_number <= ?2
+                 UNION
+                 SELECT e.input FROM inputs.extent e WHERE e.commit_number > ?1 AND e.commit_number <= ?2
                  UNION
                  SELECT o.input FROM inputs.observation o WHERE o.commit_number > ?1 AND o.commit_number <= ?2
              )
@@ -528,21 +530,6 @@ impl Reader<'_> {
             count.add(&mut census, &origin)
         })?;
         Ok(census)
-    }
-
-    /// Captures change chain lengths and can replace the parser declaration
-    /// chosen for an input. A SQLite export's row stream changes the original
-    /// container's declaration as well as its own. Both links and observations
-    /// are committed together with the child's newly assigned observation ID.
-    pub(super) fn captured_inputs(&self, after: i64, through: i64) -> Result<Vec<String>> {
-        if after == through {
-            return Ok(Vec::new());
-        }
-        self.conn()?.values(
-            "SELECT r.input FROM inputs.revision r WHERE r.commit_number > ?1 AND r.commit_number <= ?2
-             UNION SELECT o.input FROM inputs.observation o WHERE o.commit_number > ?1 AND o.commit_number <= ?2",
-            params![after, through],
-        )
     }
 
     pub(super) fn visit_census(

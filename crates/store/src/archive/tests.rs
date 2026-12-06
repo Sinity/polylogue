@@ -98,7 +98,9 @@ fn a_new_home_creates_every_archive_file_under_one_identity() {
 /// before recording it) is created.
 #[test]
 fn each_archive_file_absent_is_refused_unless_never_recorded() {
-    for schema in ArchiveSchema::ALL {
+    for file in schema::ARCHIVE_FILES {
+        let schema = file.schema;
+        let format = file.format();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("home");
         let paths = crate::paths::HomePaths::of(&root);
@@ -112,7 +114,7 @@ fn each_archive_file_absent_is_refused_unless_never_recorded() {
         let refused = Archive::open_or_create(&root).unwrap_err().to_string();
         assert!(
             refused.contains(&format!(
-                "{}.db at format 1, but the file is missing",
+                "{}.db at format {format}, but the file is missing",
                 schema.name()
             )),
             "{refused}"
@@ -126,9 +128,25 @@ fn each_archive_file_absent_is_refused_unless_never_recorded() {
         assert!(schema.path(&paths).exists());
         assert_eq!(
             metadata::read(&paths).unwrap().unwrap().formats.get(schema),
-            1
+            format
         );
     }
+}
+
+#[test]
+fn a_committed_addition_with_an_older_manifest_reopens() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, lock) = Archive::open_or_create(dir.path()).unwrap();
+    let paths = archive.paths.clone();
+    drop(lock);
+    let mut json = metadata::read(&paths).unwrap().unwrap();
+    let current = json.formats.get(ArchiveSchema::Inputs);
+    json.formats.set(ArchiveSchema::Inputs, current - 1);
+    metadata::write(&paths, &json).unwrap();
+
+    drop(Archive::open_or_create(dir.path()).unwrap());
+    let reopened = metadata::read(&paths).unwrap().unwrap();
+    assert_eq!(reopened.formats.get(ArchiveSchema::Inputs), current);
 }
 
 #[test]
@@ -277,19 +295,24 @@ fn a_refused_open_names_the_pid_of_the_holder() {
 /// journal mode: the format is checked before the file is switched to WAL.
 #[test]
 fn an_archive_file_newer_or_of_another_format_or_shape_is_refused_and_left_as_it_is() {
-    let mut cases: Vec<(ArchiveSchema, &str, &str)> = Vec::new();
-    for schema in ArchiveSchema::ALL {
-        cases.push((schema, "PRAGMA user_version = 2", "newer"));
-        cases.push((schema, "PRAGMA application_id = 7", "other"));
+    let mut cases = Vec::new();
+    for file in schema::ARCHIVE_FILES {
+        cases.push((
+            file,
+            format!("PRAGMA user_version = {}", file.format() + 1),
+            "newer",
+        ));
+        cases.push((file, "PRAGMA application_id = 7".to_owned(), "other"));
     }
-    cases.push((ArchiveSchema::Inputs, "DROP TABLE revision", "differs"));
-    for (schema, change, expected) in cases {
+    cases.push((&schema::INPUTS, "DROP TABLE revision".to_owned(), "differs"));
+    for (file, change, expected) in cases {
+        let schema = file.schema;
         let dir = tempfile::tempdir().unwrap();
         let (archive, lock) = Archive::open_or_create(dir.path()).unwrap();
         drop(lock);
         let path = schema.path(&archive.paths);
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(change).unwrap();
+        conn.execute_batch(&change).unwrap();
         // A rollback-journal file, as a backup copy can be: the refusal must
         // come before anything switches it to WAL.
         let mode: String = conn
@@ -303,7 +326,8 @@ fn an_archive_file_newer_or_of_another_format_or_shape_is_refused_and_left_as_it
         let refused = match expected {
             "newer" => matches!(
                 error,
-                StoreError::NewerSchema { database, found: 2, current: 1 } if database == name
+                StoreError::NewerSchema { database, found, current }
+                    if database == name && current == file.format() && found == current + 1
             ),
             "other" => {
                 matches!(error, StoreError::OtherFormat { database, .. } if database == name)

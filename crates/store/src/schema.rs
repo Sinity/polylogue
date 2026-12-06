@@ -54,7 +54,7 @@ impl ArchiveFile {
 pub const INPUTS: ArchiveFile = ArchiveFile {
     schema: ArchiveSchema::Inputs,
     base: include_str!("schema/inputs.sql"),
-    additions: &[],
+    additions: &["CREATE INDEX extent_commit_number ON extent(commit_number);"],
 };
 pub const AUTHORED: ArchiveFile = ArchiveFile {
     schema: ArchiveSchema::Authored,

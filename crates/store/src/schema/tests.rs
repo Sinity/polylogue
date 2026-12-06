@@ -89,6 +89,8 @@ fn an_archive_file_gains_an_addition_and_keeps_its_rows() {
         ["a".repeat(64)],
     )
     .unwrap();
+    let error = archive_file::open(&conn, &WITH, Some(2), &id()).unwrap_err();
+    assert!(error.to_string().contains("the file is at 1"), "{error}");
     assert_eq!(archive_file::open(&conn, &WITH, Some(1), &id()).unwrap(), 2);
     let kept: i64 = conn
         .query_row("SELECT count(*) FROM queries.query", [], |r| r.get(0))
@@ -103,7 +105,7 @@ fn an_archive_file_of_another_archive_is_refused() {
     archive_file::open(&conn, &INPUTS, None, &id()).unwrap();
     let other = ArchiveId("f".repeat(32));
     assert!(matches!(
-        archive_file::open(&conn, &INPUTS, Some(1), &other),
+        archive_file::open(&conn, &INPUTS, Some(INPUTS.format()), &other),
         Err(StoreError::OtherArchive { database: "inputs" })
     ));
 }

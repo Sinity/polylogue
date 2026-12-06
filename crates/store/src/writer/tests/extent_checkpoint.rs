@@ -44,7 +44,15 @@ fn a_continued_read_keeps_the_earlier_cut() {
     let w = test_archive();
     let reads = ReadPool::open(&w.archive).unwrap();
     let first = store(&w, bytes(&w.archive, 0, b"abc")).unwrap().stored;
-    let cut = reads.reader().unwrap().read_position().unwrap().inputs as u64;
+    let contracts = [crate::ParserContract::Expected {
+        origin: "claude-code".into(),
+        version: "synthetic=1".into(),
+    }];
+    let reader = reads.reader().unwrap();
+    let cut = reader.read_position().unwrap().inputs as u64;
+    let census = reader.chain_census_at_position(&contracts).unwrap();
+    assert_eq!(census.bytes.values().sum::<u64>(), 3);
+    drop(reader);
     let mut continuation = bytes(&w.archive, 3, b"def");
     continuation.batch.continues = true;
     continuation.batch.observation = None;
@@ -64,6 +72,12 @@ fn a_continued_read_keeps_the_earlier_cut() {
         )
         .unwrap();
     assert_eq!(counts, (1, 1));
+    assert_eq!(
+        reader.captured_inputs_between(cut, through).unwrap(),
+        ["input"]
+    );
+    let census = reader.chain_census_at_position(&contracts).unwrap();
+    assert_eq!(census.bytes.values().sum::<u64>(), 6);
     let versions = [("claude-code".to_owned(), "synthetic=1".to_owned())];
     for (at, length) in [(cut, 3), (through, 6)] {
         let page = reader.pending_chains(&versions, None, at, 10).unwrap();

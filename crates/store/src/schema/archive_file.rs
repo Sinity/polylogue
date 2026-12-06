@@ -66,10 +66,11 @@ pub fn open(
             current,
         });
     }
-    if recorded.is_some_and(|format| format != found) {
+    // The database commits before archive.json is written. Resume a verified
+    // addition after an interrupted open, and refuse a file older than recorded.
+    if let Some(format) = recorded.filter(|format| *format > found) {
         return Err(StoreError::stored_data(format!(
-            "archive.json names {schema}.db at format {}, but the file is at {found}",
-            recorded.unwrap_or_default()
+            "archive.json names {schema}.db at format {format}, but the file is at {found}"
         )));
     }
     let formats = formats_of(file)?;

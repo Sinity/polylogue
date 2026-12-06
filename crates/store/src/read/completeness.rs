@@ -24,7 +24,7 @@ pub(super) struct ParsingPosition {
 #[derive(PartialEq, Eq)]
 struct CensusPosition {
     parsing: ParsingPosition,
-    capture: i64,
+    capture: u64,
 }
 
 struct CensusKey {
@@ -252,7 +252,8 @@ impl CensusCache {
             return Ok(None);
         };
         let mut affected = affected.into_iter().collect::<BTreeSet<_>>();
-        affected.extend(reader.captured_inputs(base.position.capture, next.position.capture)?);
+        affected
+            .extend(reader.captured_inputs_between(base.position.capture, next.position.capture)?);
         let mut counts = {
             let state = self.state.locked();
             let Some(latest) = state
