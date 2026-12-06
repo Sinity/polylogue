@@ -233,6 +233,9 @@ impl ParseFacts {
         parses: &mut Vec<T>,
         key: impl Fn(&T) -> (i64, i64),
     ) -> Result<()> {
+        if parses.len() < 2 {
+            return Ok(());
+        }
         let mut newest = BTreeMap::<i64, i64>::new();
         for r in parses.iter() {
             let (input, chain) = key(r);
@@ -683,60 +686,61 @@ impl<'c> CompositionWork<'_, 'c> {
     /// Each input's latest parse of a shown message it still states.
     fn session_message_parses(&mut self, shown: &str) -> Result<Vec<SessionMessageParse>> {
         let mut all = Vec::new();
-        for stated in self.ids.stated_messages(shown)? {
-            let rows = self
-                .tx()
-                .prepare_cached(
+        let mut statement = self.context.tx
+            .prepare_cached(
                     "SELECT r.input_pk,i.id,r.chain,r.message_id,r.session_id,r.source_start,r.source_start+r.source_length,r.position,
                          r.record_position,r.order_time,r.route,r.finish_state,r.id_kind='content',r.hash,
                          r.content_group,r.content_start,r.content_length,r.layout
                      FROM message_parse r JOIN input_key i ON i.pk=r.input_pk WHERE r.message_id=?1",
-                )?
-                .query_map([&stated], |r| {
-                    Ok(SessionMessageParse {
-                        input_pk: r.get(0)?,
-                        input: r.get(1)?,
-                        chain: r.get(2)?,
-                        message: r.get(3)?,
-                        session: r.get(4)?,
-                        start: r.get(5)?,
-                        end: r.get(6)?,
-                        seq: r.get(7)?,
-                        position: r.get(8)?,
-                        order_time: r.get(9)?,
-                        route: r.name(10)?,
-                        completion: r.name(11)?,
-                        content: r.get(12)?,
-                        hash: r.get(13)?,
-                        stored: crate::content::ContentRange {
-                            group: r.get(14)?,
-                            start: r.get(15)?,
-                            length: r.get(16)?,
-                        },
-                        layout: r.get(17)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            )?;
+        for stated in self.ids.stated_messages(shown)? {
+            if self.ids.message(&stated)? != shown {
+                continue;
+            }
+            let rows = statement.query_map([&stated], |r| {
+                Ok(SessionMessageParse {
+                    input_pk: r.get(0)?,
+                    input: r.get(1)?,
+                    chain: r.get(2)?,
+                    message: r.get(3)?,
+                    session: r.get(4)?,
+                    start: r.get(5)?,
+                    end: r.get(6)?,
+                    seq: r.get(7)?,
+                    position: r.get(8)?,
+                    order_time: r.get(9)?,
+                    route: r.name(10)?,
+                    completion: r.name(11)?,
+                    content: r.get(12)?,
+                    hash: r.get(13)?,
+                    stored: crate::content::ContentRange {
+                        group: r.get(14)?,
+                        start: r.get(15)?,
+                        length: r.get(16)?,
+                    },
+                    layout: r.get(17)?,
+                })
+            })?;
             for row in rows {
-                if self.ids.message(&row.message)? == shown {
-                    all.push(row);
-                }
+                all.push(row?);
             }
         }
         let tx = self.context.tx;
         self.facts
             .keep_newest_chains(tx, &mut all, |r| (r.input_pk, r.chain))?;
-        let mut kept = Vec::with_capacity(all.len());
-        for r in all {
-            // An input's newer complete chain can stop stating a content-named
-            // message. Until that chain finishes, the earlier one still holds it.
+        let mut kept = 0;
+        for i in 0..all.len() {
+            let r = &all[i];
+            // A newer complete chain can stop stating a content-named message.
             if r.content && self.facts.newer_complete(tx, r.input_pk, r.chain)? {
                 continue;
             }
-            kept.push(r);
+            all.swap(kept, i);
+            kept += 1;
         }
-        kept.sort_by(|a, b| (&a.input, a.chain).cmp(&(&b.input, b.chain)));
-        Ok(kept)
+        all.truncate(kept);
+        all.sort_by(|a, b| (&a.input, a.chain).cmp(&(&b.input, b.chain)));
+        Ok(all)
     }
 
     /// A parse's value; a parse holding some of its version's blocks
