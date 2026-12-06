@@ -165,14 +165,18 @@ row! {
 
 row! {
     /// The shown message and the input and chain its parse came from.
-    struct SessionMessageSource {
-        input: String,
-        source_chain: Option<i64>,
+    pub(crate) struct SessionMessageSource {
+        pub(crate) input_pk: i64,
+        pub(crate) input: String,
+        pub(crate) source_chain: Option<i64>,
         source_message_id: Option<String>,
         version_hash: Option<Vec<u8>>,
+        pub(crate) source_start: Option<i64>,
+        pub(crate) source_end: Option<i64>,
     }
     statements {
-        const OF_MESSAGE = "SELECT i.id AS input, m.source_chain, m.source_message_id, r.hash AS version_hash
+        pub(crate) const OF_MESSAGE = "SELECT m.input_pk, i.id AS input, m.source_chain, m.source_message_id,
+            r.hash AS version_hash, r.source_start, r.source_start+r.source_length AS source_end
             FROM message m JOIN input_key i ON i.pk=m.input_pk
             LEFT JOIN message_parse r ON r.input_pk=m.input_pk AND r.chain=m.source_chain
                 AND r.message_id=coalesce(m.source_message_id, m.id) AND r.hash=m.version_hash
