@@ -182,17 +182,27 @@ fn the_index_follows_sessions_changed_after_its_position() {
         Some("proj"),
         NOW - 1_000,
     );
+    f.note("title", None, Some("Second"), "session:test:second");
     let changes = pool.reader().unwrap().scope_changes(held.as_ref()).unwrap();
     assert!(
         !changes.full,
         "a delta after a position of the same generation"
     );
+    let changed_second = changes.rows.iter().filter(|row| row.id == "test:second");
+    assert_eq!(changed_second.count(), 1);
     assert!(!index.is_newer_than(&changes));
     index.apply(changes);
     let dirs = vec!["/work/proj".to_owned()];
     assert_eq!(
         ids(index.sessions_under(&dirs, None)),
         ["test:second", "test:first"]
+    );
+    assert_eq!(
+        index.sessions_under(&dirs, None)[0]
+            .session
+            .title
+            .as_deref(),
+        Some("Second")
     );
     assert_eq!(index.repos_under(&dirs), ["proj"]);
 }

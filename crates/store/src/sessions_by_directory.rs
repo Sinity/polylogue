@@ -104,7 +104,7 @@ pub struct OpenBead {
 #[derive(Debug)]
 pub struct ScopeChanges {
     position: ReadPosition,
-    /// The rows are every session: the index replaces what it holds.
+    /// The rows replace the whole directory map.
     full: bool,
     rows: Vec<ScopeRow>,
     /// Sessions removed after the position, by ID.
@@ -198,10 +198,9 @@ fn scope_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScopeRow> {
 }
 
 impl Reader<'_> {
-    /// The session rows the map of sessions by directory needs after `after`: every session
-    /// when `after` is `None` or names another index instance, otherwise
-    /// the sessions whose rows or live columns changed after it and the
-    /// sessions removed after it.
+    /// Read the entire directory map when `after` is missing or names another
+    /// index instance. Otherwise read the current rows of changed sessions,
+    /// including any that left the map, and IDs of deleted sessions.
     pub fn scope_changes(&self, after: Option<&ReadPosition>) -> Result<ScopeChanges> {
         let position = self.read_position()?;
         let after = after.filter(|after| after.index_instance == position.index_instance);
@@ -211,40 +210,37 @@ impl Reader<'_> {
         let mut removed = Vec::new();
         match after {
             None => {
-                let mut statement = conn.prepare(&format!("SELECT {columns} FROM session"))?;
-                let mut found = statement.query([])?;
+                let mut statement = conn.prepare(&format!(
+                    "SELECT {columns} FROM session WHERE kind = ?1 AND has_transcript = 1"
+                ))?;
+                let mut found = statement.query([SessionKind::Main.as_str()])?;
                 while let Some(row) = found.next()? {
                     rows.push(scope_row(row)?);
                 }
             }
             Some(since) => {
-                let after = since.index;
-                for changed in [
-                    "commit_number",
-                    "live_commit_number",
-                    "summary_commit_number",
-                ] {
-                    let mut statement = conn.prepare_cached(&format!(
-                        "SELECT {columns} FROM session WHERE {changed} > ?1"
-                    ))?;
-                    let mut found = statement.query([after])?;
-                    while let Some(row) = found.next()? {
-                        rows.push(scope_row(row)?);
-                    }
-                }
-                // An authored title changes what the session is shown as.
-                let mut statement =
-                    conn.prepare_cached(&format!("SELECT {columns} FROM session WHERE id = ?1"))?;
-                for id in crate::read::retitled_sessions(conn, since.authored)? {
-                    let mut found = statement.query([id])?;
-                    while let Some(row) = found.next()? {
-                        rows.push(scope_row(row)?);
-                    }
+                // IN combines the changed keys before reading each row.
+                // UNION ALL lets each range use its own commit index.
+                let retitled = crate::read::retitled_sessions(conn, since.authored)?;
+                let mut statement = conn.prepare_cached(&format!(
+                    "SELECT {columns} FROM session WHERE pk IN (
+                         SELECT pk FROM session WHERE commit_number > ?1
+                         UNION ALL SELECT pk FROM session WHERE live_commit_number > ?1
+                         UNION ALL SELECT pk FROM session WHERE summary_commit_number > ?1
+                         UNION ALL SELECT pk FROM session WHERE id IN (SELECT value FROM json_each(?2))
+                     )"
+                ))?;
+                let mut found = statement.query(rusqlite::params![
+                    since.index,
+                    serde_json::to_string(&retitled)?,
+                ])?;
+                while let Some(row) = found.next()? {
+                    rows.push(scope_row(row)?);
                 }
                 let mut statement = conn.prepare_cached(
                     "SELECT session_id FROM removed_session WHERE commit_number > ?1",
                 )?;
-                for id in statement.query_map([after], |r| r.get::<_, String>(0))? {
+                for id in statement.query_map([since.index], |r| r.get::<_, String>(0))? {
                     removed.push(id?);
                 }
             }
