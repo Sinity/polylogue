@@ -104,9 +104,12 @@ fn row_frames_and_message_content_read_back_across_sizes() {
         }))
         .unwrap();
         let before = message.clone();
-        let content = message_content(&mut message, &[]).unwrap();
+        let (content, pieces) = message_content(&mut message, &[]).unwrap();
         assert_eq!(message, before);
-        assert_eq!(read_message_content(&content, true).unwrap().0, message);
+        assert_eq!(
+            read_message_content(&content, true).unwrap(),
+            (message.clone(), pieces)
+        );
         let (mut header, block_count) = read_message_fields(&content).unwrap();
         assert!(header.blocks.is_empty());
         assert_eq!(block_count, message.blocks.len());
@@ -184,10 +187,10 @@ fn prepared_rows_preserve_values_for_every_block_kind() {
     }))
     .unwrap();
     let mut stored = message.clone();
-    let content = message_content(&mut stored, &[]).unwrap();
+    let (content, packed_pieces) = message_content(&mut stored, &[]).unwrap();
     let (read, pieces) = read_message_content(&content, false).unwrap();
     assert_eq!(pieces.len(), message.blocks.len());
-    assert_eq!(message_block_pieces(&content).unwrap(), pieces);
+    assert_eq!(packed_pieces, pieces);
     for ((block, piece), read) in message.blocks.iter().zip(&pieces).zip(&read.blocks) {
         let mut body = block.clone();
         match &mut body {

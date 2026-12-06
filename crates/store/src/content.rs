@@ -744,17 +744,19 @@ pub(crate) fn leave_stored(
 }
 
 /// Parts laid out as one piece: the part count and each part's length as
-/// varints, then the parts one after another.
-pub(crate) fn join_parts(parts: &[&[u8]]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(parts.iter().map(|p| p.len() + 3).sum::<usize>() + 3);
+/// varints, then the parts one after another. Returns the offset of the
+/// first part along with the bytes.
+pub(crate) fn join_parts(parts: &[impl AsRef<[u8]>]) -> (Vec<u8>, usize) {
+    let mut out = Vec::with_capacity(parts.iter().map(|p| p.as_ref().len() + 3).sum::<usize>() + 3);
     crate::row::put_varint(parts.len() as u64, &mut out);
     for part in parts {
-        crate::row::put_varint(part.len() as u64, &mut out);
+        crate::row::put_varint(part.as_ref().len() as u64, &mut out);
     }
+    let start = out.len();
     for part in parts {
-        out.extend_from_slice(part);
+        out.extend_from_slice(part.as_ref());
     }
-    out
+    (out, start)
 }
 
 /// Where each part of a piece made by [`join_parts`] lies in it.

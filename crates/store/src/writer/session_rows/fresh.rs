@@ -16,8 +16,9 @@ use std::sync::Arc;
 
 /// A part's fresh messages, with what writing its parse rows settled.
 #[derive(Debug)]
-pub(crate) struct FreshPart {
+pub(crate) struct FreshPart<'a> {
     pub plan: Arc<PartPlan>,
+    pub prepared: &'a [crate::encoding::PreparedMessage],
     pub input: String,
     pub input_pk: i64,
     pub chain: i64,
@@ -51,7 +52,7 @@ struct FreshResult<'a> {
 pub(crate) fn insert(
     tx: &Connection,
     changes: &ChangeSummary,
-    part: FreshPart,
+    part: FreshPart<'_>,
     touched: &mut ChangedNames,
 ) -> Result<()> {
     {
@@ -101,7 +102,8 @@ pub(crate) fn insert(
             row[2 + INPUT_COLUMN] = Value::Integer(part.input_pk);
             row[2 + CHAIN_COLUMN] = Value::Integer(part.chain);
             messages.push(row);
-            for (position, block) in message.blocks.iter().enumerate() {
+            let pieces = &part.prepared[message.index].pieces;
+            for (position, (block, piece)) in message.blocks.iter().zip(pieces).enumerate() {
                 next_block += 1;
                 let text = match &block.text {
                     Some(hash) => Value::Integer(*part.texts.get(hash).ok_or_else(|| {
@@ -118,10 +120,9 @@ pub(crate) fn insert(
                     Value::Text(block.facts.kind.to_owned()),
                     text,
                     Value::Integer(placed.content.group),
-                    Value::Integer(placed.content.start + block.piece.start as i64),
-                    Value::Integer(block.piece.length as i64),
-                    block
-                        .piece
+                    Value::Integer(placed.content.start + piece.start as i64),
+                    Value::Integer(piece.length as i64),
+                    piece
                         .data_length
                         .map_or(Value::Null, |n| Value::Integer(n as i64)),
                     call_id.map_or(Value::Null, |id| Value::Text(id.to_owned())),

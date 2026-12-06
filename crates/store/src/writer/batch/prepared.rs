@@ -110,11 +110,11 @@ impl PreparedRows {
                 .zip(&output.documents)
                 .any(|(p, r)| p.id != r.document.id || p.blocks.len() != r.document.blocks.len())
             || self.events.len() != output.events.len()
-            || self
-                .messages
-                .iter()
-                .zip(&output.messages)
-                .any(|(p, r)| p.id != r.message.id || p.texts.len() != r.message.blocks.len())
+            || self.messages.iter().zip(&output.messages).any(|(p, r)| {
+                p.id != r.message.id
+                    || p.texts.len() != r.message.blocks.len()
+                    || p.pieces.len() != r.message.blocks.len()
+            })
         {
             return Err(StoreError::Invalid(
                 "prepared rows no longer match their parsed records".into(),
