@@ -1153,10 +1153,7 @@ impl Engine {
         let mut plans = Vec::new();
         let mut rollouts = HashMap::new();
         for f in &found {
-            if busy.contains(f.path.as_path())
-                || self.reparsing.contains_key(&f.path)
-                || self.source_retries.contains(&f.path)
-            {
+            if busy.contains(f.path.as_path()) || self.source_retries.contains(&f.path) {
                 continue;
             }
             let Ok(meta) = std::fs::metadata(&f.path) else {
@@ -2123,7 +2120,6 @@ impl Engine {
         {
             return Err(EngineError::internal("a replacement needs a stored chain"));
         }
-        let mut active_chains = HashMap::<u64, PathBuf>::new();
         let deadline = self.work_deadline();
         let workers = self.parse_workers()?;
         let result = (|| {
@@ -2147,7 +2143,9 @@ impl Engine {
                         .map(|capture| capture.path.clone()),
                 )
                 .collect();
-            let mut next_chain_id = 0u64;
+            // One replacement per path until it is cancelled before reading
+            // or the worker reports the write outcome.
+            let mut active_chains: HashSet<PathBuf> = HashSet::new();
             let mut live_captures = 0;
             let mut live_ranges = 0;
             let mut live_chains = 0;
@@ -2197,7 +2195,7 @@ impl Engine {
                     // No worker read these jobs. The next turn revalidates them;
                     // chunks already in hand keep their normal commit and ACK.
                     outstanding -=
-                        self.cancel_pool(pool, &mut active_chains, &mut capturing, &mut exporting);
+                        Self::cancel_pool(pool, &mut active_chains, &mut capturing, &mut exporting);
                 }
                 if !stopping && self.archive.stop().is_cancelled() {
                     // What workers are parsing commits; nothing else starts.
@@ -2207,7 +2205,7 @@ impl Engine {
                     exports.clear();
                     self.rollout_captures.clear();
                     outstanding -=
-                        self.cancel_pool(pool, &mut active_chains, &mut capturing, &mut exporting);
+                        Self::cancel_pool(pool, &mut active_chains, &mut capturing, &mut exporting);
                 }
                 if !stopping && !yielding && !initial_paths.is_empty() && checked.elapsed() >= every
                 {
@@ -2224,7 +2222,7 @@ impl Engine {
                         .map(PathBuf::as_path)
                         .chain(waiting.iter().map(|plan| plan.path.as_path()))
                         .chain(chains.iter().map(|plan| plan.path.as_path()))
-                        .chain(active_chains.values().map(PathBuf::as_path))
+                        .chain(active_chains.iter().map(PathBuf::as_path))
                         .chain(capturing.keys().map(PathBuf::as_path))
                         .chain(exports.iter().map(|plan| plan.path.as_path()))
                         .chain(exporting.iter().map(PathBuf::as_path))
@@ -2306,7 +2304,7 @@ impl Engine {
                             && in_turn(capture.turn, first)
                             && !capturing.contains_key(&capture.path)
                             && !capturing.values().any(|input| *input == capture.input)
-                            && !self.reparsing.contains_key(&capture.path)
+                            && !active_chains.contains(&capture.path)
                             && !running.contains_key(&capture.path)
                             && !running.values().any(|plan| plan.input.id == capture.input)
                     };
@@ -2366,7 +2364,7 @@ impl Engine {
                     };
                     let chain = if range.is_none() || ranges_since_chain >= LIVE_BURST {
                         let eligible = |chain: &Plan| {
-                            !self.reparsing.contains_key(&chain.path)
+                            !active_chains.contains(&chain.path)
                                 && !running.contains_key(&chain.path)
                                 && !waiting.iter().any(|range| range.path == chain.path)
                                 && !capturing.values().any(|input| *input == chain.input.id)
@@ -2392,18 +2390,15 @@ impl Engine {
                         }
                         let plan = chains.remove(index).expect("waiting chain");
                         let path = plan.path.clone();
-                        let id = next_chain_id;
-                        next_chain_id += 1;
-                        if !pool.submit_chain(id, plan) {
+                        if !pool.submit_chain(plan) {
                             break;
                         }
-                        *self.reparsing.entry(path.clone()).or_default() += 1;
                         live_chains = if initial_paths.contains(&path) {
                             0
                         } else {
                             (live_chains + 1).min(LIVE_BURST)
                         };
-                        active_chains.insert(id, path);
+                        active_chains.insert(path);
                         outstanding += 1;
                         ranges_since_chain = 0;
                         continue;
@@ -2478,7 +2473,8 @@ impl Engine {
                 let d = match d {
                     pool::FinishedJob::Range(done) => *done,
                     pool::FinishedJob::Chain(done) => {
-                        active_chains.remove(&done.id);
+                        let was_active = active_chains.remove(&done.plan.path);
+                        debug_assert!(was_active);
                         pass.bytes_read += done.bytes_read;
                         self.finish_chain(done.plan, done.written, pass);
                         continue;
@@ -2667,9 +2663,6 @@ impl Engine {
         if result.is_ok() {
             self.parse_workers = Some(workers);
         }
-        for path in active_chains.into_values() {
-            self.finish_chain_path(&path);
-        }
         result
     }
 
@@ -2708,9 +2701,8 @@ impl Engine {
     }
 
     fn cancel_pool(
-        &mut self,
         pool: &Pool,
-        active_chains: &mut HashMap<u64, PathBuf>,
+        active_chains: &mut HashSet<PathBuf>,
         capturing: &mut HashMap<PathBuf, String>,
         exporting: &mut HashSet<PathBuf>,
     ) -> usize {
@@ -2719,9 +2711,9 @@ impl Engine {
             + cancelled.chains.len()
             + cancelled.captures.len()
             + cancelled.exports.len();
-        for (id, plan) in cancelled.chains {
-            active_chains.remove(&id);
-            self.finish_chain_path(&plan.path);
+        for path in cancelled.chains {
+            let was_active = active_chains.remove(&path);
+            debug_assert!(was_active);
         }
         // Not yet read: the next pass finds these files again.
         for capture in cancelled.captures {
@@ -2739,7 +2731,6 @@ impl Engine {
         written: Result<Option<u64>, EngineError>,
         pass: &mut Pass,
     ) {
-        self.finish_chain_path(&plan.path);
         match written {
             Ok(Some(written)) => {
                 pass.messages_written += written;
@@ -2751,14 +2742,6 @@ impl Engine {
                     polylogue_model::Failure::new(plan.path.display(), &error).doing("re-parse"),
                 );
             }
-        }
-    }
-
-    fn finish_chain_path(&mut self, path: &Path) {
-        let count = self.reparsing.get_mut(path).expect("running chain path");
-        *count -= 1;
-        if *count == 0 {
-            self.reparsing.remove(path);
         }
     }
 

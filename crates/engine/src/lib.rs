@@ -29,7 +29,7 @@ use polylogue_store::{
 };
 use pool::{Pool, Priority};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, channel};
 use std::sync::{Arc, Mutex};
@@ -776,9 +776,6 @@ pub struct Engine {
     read_scope: Option<polylogue_store::ReadScopeToken>,
     blobs: Arc<polylogue_store::blobs::Blobs>,
     inputs: BTreeMap<PathBuf, InputState>,
-    /// Whole-chain replacements on the parse pool, counted by path: live
-    /// scans leave these paths alone until the replacement commits.
-    reparsing: HashMap<PathBuf, usize>,
     /// `inputs` holds the watched inputs the index knows, for this scope.
     watched_loaded: bool,
     /// Paths whose new file facts the loop used before their observation commits.
@@ -860,7 +857,6 @@ impl Engine {
             read_scope: None,
             blobs,
             inputs: BTreeMap::new(),
-            reparsing: HashMap::new(),
             watched_loaded: false,
             unconfirmed_observations: Default::default(),
             catch_up: catch_up::CatchUp::new(parsing_position == 0),
