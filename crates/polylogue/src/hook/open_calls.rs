@@ -160,15 +160,34 @@ impl Process {
 
     fn observe(&mut self, event: Event) {
         let tool = event.tool_use_id.or(event.payload.tool_use_id);
+        let agent = event.agent_id.or(event.payload.agent_id);
+        // The author of a tool call is the session the event belongs to for
+        // authorship, decided once for every harness; a provider with no
+        // rule there names no one.
         let session = event
             .session_id
             .or(event.payload.session_id)
-            .and_then(|native| AgentSession::new(Harness::new(event.provider)?, native));
+            .and_then(|native| {
+                let harness = super::Harness::parse(&event.provider)?;
+                let root =
+                    polylogue_model::SessionId::parse(&format!("{}:{native}", harness.origin()))
+                        .ok()?;
+                let session = super::event_session::session_for(
+                    super::EventUse::Authorship,
+                    harness,
+                    root,
+                    agent.as_deref(),
+                )?;
+                AgentSession::new(
+                    Harness::new(session.origin().as_str().to_owned())?,
+                    session.native().to_string(),
+                )
+            });
         let identity = session.map(|session| HookIdentity {
             harness_pid: event.harness_pid,
             tool_call_id: tool.clone(),
             session,
-            agent_id: event.agent_id.or(event.payload.agent_id),
+            agent_id: None,
         });
         match event.event.as_str() {
             "SessionStart" | "SessionEnd" => {

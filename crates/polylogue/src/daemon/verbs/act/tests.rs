@@ -65,18 +65,40 @@ fn send_many_reaches_running_only() {
             "line": format!("polylogue claude-code:s2 send {}", polylogue_render::shell_quote("read the 'clock' file")),
         }])
     );
-    let listed = crate::test_answers::empty(
+    // The skip is part of the accepted act, so a repeat repeats it: the
+    // ended recipient's delivery is recorded `not_sent`, and nothing resumed
+    // it (session-control.md, Send).
+    let listed = crate::test_answers::ok(
         Call::new(
             "rows",
-            json!({"selection": "deliveries where recipient:claude-code:s2"}),
+            json!({"selection": "deliveries where recipient:claude-code:s2", "fields": ["outcome"]}),
         )
         .answer(&d.daemon),
     );
-    assert_eq!(
-        listed["reply"]["count"], 0,
-        "an ended recipient has no delivery to resume"
-    );
+    assert_eq!(listed["reply"]["rows"], json!([{"outcome": "not_sent"}]));
     assert_eq!(d.daemon.acts.hosted_sessions().len(), 0);
+    // The sender among the targets is left out, and the rest are still a
+    // group: the ended session is skipped, never resumed as if named alone.
+    let me = polylogue_model::authorship::Authorship {
+        author: polylogue_model::Author::Agent(Some(
+            polylogue_model::SessionId::parse("claude-code:s1").unwrap(),
+        )),
+        via: polylogue_model::authorship::Channel::Cli,
+    };
+    let answer = Call::new(
+        "rows",
+        json!({
+            "references": ["session:claude-code:s1", "session:claude-code:s2"],
+            "steps": [{"verb": "send", "text": "pause"}],
+        }),
+    )
+    .id("self-group")
+    .authorship(me)
+    .answer(&d.daemon);
+    let (report, _) = crate::test_answers::degraded(answer);
+    let sent = &report["reply"]["steps"][0]["outcome"]["reply"]["reply"];
+    assert_eq!(sent["reached"], json!([]), "{report}");
+    assert_eq!(sent["skipped"][0]["session"], "claude-code:s2", "{report}");
 }
 
 #[test]

@@ -7,7 +7,9 @@ use crate::commands::ToolAccess;
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
 use crate::daemon::service::acts;
-use crate::protocol::acts::{ActReply, SendReport, SendTarget, SkipReason, SkippedSession};
+use crate::protocol::acts::{
+    ActReply, NotSentReason, SendReport, SendTarget, SkipReason, SkippedSession,
+};
 use crate::protocol::line::StepAnswer;
 use crate::protocol::steps::{AnswerStep, InterruptStep, SendStep};
 use command_surface::{Answer as Answered, Envelope, Outcome};
@@ -98,15 +100,11 @@ fn would_reach(
     let d = call.daemon;
     let now = d.config.requests.now().unix_ms();
     Ok(match acts::session_state(d, session, now)? {
-        Some((state, _, _)) if only_running && !state.running() => {
-            format!("skipped: {}", state.as_str())
+        Some(reach) if only_running && !reach.state.running() && !reach.subagent => {
+            format!("skipped: {}", reach.state.as_str())
         }
-        Some((state, facts, _)) => match channel(
-            act,
-            state,
-            &crate::live_acts::probe(&d.acts, session, &facts),
-        ) {
-            Ok(way) => describe(&facts, way),
+        Some(reach) => match channel(act, reach.state, &reach.probe(&d.acts, session)) {
+            Ok(way) => describe(&reach.facts, way),
             Err(reason) => format!("refused: {}: {}", reason.reason, reason.detail),
         },
         None if only_running => "skipped: ended".to_owned(),
@@ -127,12 +125,33 @@ fn session_id(text: &str) -> Result<SessionId, Failure> {
 /// `send TEXT` to each target: one session or role alone is sent to
 /// whatever its state; of several, the running ones are, and the others are
 /// skipped with the line that sends to each alone, since resuming spends.
+/// Each target's act decides and records its own skip, so a repeat of the
+/// step repeats what each target got, whatever their states are now.
 fn send(
     step: &SendStep,
     targets: &[String],
     call: &Call<'_>,
 ) -> Result<Answered<SendReport>, Failure> {
+    // Several targets are several even when the sender is among them: the
+    // rest are sent to as a group (ended ones skipped), never as one named
+    // alone, which would resume it.
     let several = targets.len() > 1;
+    // The sender is never its own recipient: among several it is left out;
+    // alone, its act refuses it.
+    let me = match &call.invocation.authorship.author {
+        polylogue_model::Author::Agent(Some(session)) => Some(session.to_string()),
+        _ => None,
+    };
+    let targets: Vec<String> = if targets.len() > 1 {
+        targets
+            .iter()
+            .filter(|target| Some(*target) != me.as_ref())
+            .cloned()
+            .collect()
+    } else {
+        targets.to_vec()
+    };
+    let targets = targets.as_slice();
     let mut report = SendReport {
         reached: Vec::new(),
         skipped: Vec::new(),
@@ -158,33 +177,6 @@ fn send(
                 )
                 .into());
             }
-            if several {
-                // The same notion of running as `would`: a session just
-                // started and still hosted has no live events yet.
-                let session = session_id(target)?;
-                let state = acts::session_state(
-                    call.daemon,
-                    &session,
-                    call.daemon.config.requests.now().unix_ms(),
-                )?;
-                let reason = match state {
-                    Some((state, _, _)) if state.running() => None,
-                    Some((state, _, _)) => Some(SkipReason::SessionNotRunning { state }),
-                    None => Some(SkipReason::SessionMissing),
-                };
-                if let Some(reason) = reason {
-                    report.skipped.push(SkippedSession {
-                        session: target.clone(),
-                        reason,
-                        line: format!(
-                            "polylogue {} send {}",
-                            target,
-                            polylogue_render::shell_quote(&step.text)
-                        ),
-                    });
-                    continue;
-                }
-            }
             acts::send(
                 one.daemon,
                 one.invocation,
@@ -196,9 +188,32 @@ fn send(
             )?
             .map(SendTarget::Session)
         };
-        report
-            .reached
-            .push(super::gather(reached, &mut outcome, &mut envelope)?);
+        let reached = super::gather(reached, &mut outcome, &mut envelope)?;
+        // Of several, a session that was not running, or missing, is listed
+        // as skipped with the line that sends to it alone.
+        if several
+            && let SendTarget::Session(sent) = &reached
+            && let [only] = sent.deliveries.as_slice()
+            && let Some(reason) = match &only.reason {
+                Some(NotSentReason::SessionNotLive { state }) => {
+                    Some(SkipReason::SessionNotRunning { state: *state })
+                }
+                Some(NotSentReason::SessionMissing) => Some(SkipReason::SessionMissing),
+                _ => None,
+            }
+        {
+            report.skipped.push(SkippedSession {
+                session: target.clone(),
+                reason,
+                line: format!(
+                    "polylogue {} send {}",
+                    target,
+                    polylogue_render::shell_quote(&step.text)
+                ),
+            });
+            continue;
+        }
+        report.reached.push(reached);
     }
     use crate::protocol::acts::ActOutcome;
     let unconfirmed = report

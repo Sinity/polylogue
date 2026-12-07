@@ -30,10 +30,6 @@ macro_rules! merge_recorded {
         join(&mut into.notes, &mut from.notes);
         join(&mut into.incomplete, &mut from.incomplete);
         join(&mut into.id_checks, &mut from.id_checks);
-        join(
-            &mut into.index_instance_changes,
-            &mut from.index_instance_changes,
-        );
         join(&mut into.annotation_cutoffs, &mut from.annotation_cutoffs);
         join(&mut into.definitions, &mut from.definitions);
     }};
@@ -154,8 +150,6 @@ pub struct Program {
     /// terms, all of them required.
     pub snippet_terms: Vec<SnippetTerms>,
     pub id_checks: Vec<IdCheck>,
-    /// Required change-feed generations, validated before any result stages.
-    pub index_instance_changes: Vec<String>,
     pub annotation_cutoffs: Vec<i64>,
     pub attach: Vec<AttachedRowsPlan>,
     pub notes: Vec<String>,
@@ -470,7 +464,6 @@ pub(crate) struct Compiler<'a> {
     incomplete: Vec<String>,
     snippet_terms: Vec<SnippetTerms>,
     id_checks: Vec<IdCheck>,
-    index_instance_changes: Vec<String>,
     annotation_cutoffs: Vec<i64>,
     /// Fields shown beside each row because a condition or sort named them.
     shown: Vec<RowColumn>,
@@ -502,7 +495,6 @@ impl<'a> Compiler<'a> {
             snippet_terms: vec![],
             resolved_times: Default::default(),
             id_checks: vec![],
-            index_instance_changes: vec![],
             annotation_cutoffs: vec![],
             shown: vec![],
             aliases: 0,

@@ -412,13 +412,6 @@ fn change_selections_are_output_arrays_not_scalar_operands() {
     ] {
         assert!(compile_err(text).contains("selection array"), "{text}");
     }
-    let generations = c("feed where after:generation:1:2:3:4 | limit 1").index_instance_changes;
-    assert!(!generations.is_empty());
-    assert!(
-        generations
-            .iter()
-            .all(|generation| generation == "generation")
-    );
 }
 
 mod documents;

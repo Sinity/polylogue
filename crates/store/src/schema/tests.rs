@@ -53,19 +53,16 @@ fn every_table_is_strict_and_no_check_lists_enum_values() {
 #[test]
 fn an_archive_file_is_created_reopened_and_refused_when_newer() {
     let dir = tempfile::tempdir().unwrap();
-    let conn = attached(dir.path(), ArchiveSchema::Authored);
+    let conn = attached(dir.path(), ArchiveSchema::Vectors);
+    assert_eq!(archive_file::open(&conn, &VECTORS, None, &id()).unwrap(), 1);
     assert_eq!(
-        archive_file::open(&conn, &AUTHORED, None, &id()).unwrap(),
+        archive_file::open(&conn, &VECTORS, Some(1), &id()).unwrap(),
         1
     );
-    assert_eq!(
-        archive_file::open(&conn, &AUTHORED, Some(1), &id()).unwrap(),
-        1
-    );
-    conn.pragma_update(Some("authored"), "user_version", 2)
+    conn.pragma_update(Some("vectors"), "user_version", 2)
         .unwrap();
     assert!(matches!(
-        archive_file::open(&conn, &AUTHORED, None, &id()),
+        archive_file::open(&conn, &VECTORS, None, &id()),
         Err(StoreError::NewerSchema {
             found: 2,
             current: 1,
@@ -257,4 +254,44 @@ fn observations_gain_the_host_name_their_machine_table_proves() {
             ("o3".to_owned(), None),
         ]
     );
+}
+
+/// Deliveries recorded before the file said where each was accepted were
+/// all accepted by its own writer (a restored one ran as live too), so the
+/// addition marks them live: a message or standing answer still pending
+/// when this build first opens the file is taken by its session as before
+/// (session-control.md, One accepted act).
+#[test]
+fn pending_deliveries_from_before_the_execution_column_stay_live() {
+    const BEFORE: ArchiveFile = ArchiveFile {
+        schema: ArchiveSchema::Authored,
+        base: include_str!("authored.sql"),
+        additions: &[],
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let conn = attached(dir.path(), ArchiveSchema::Authored);
+    assert_eq!(archive_file::open(&conn, &BEFORE, None, &id()).unwrap(), 1);
+    for (id, event, sender) in [
+        ("message-a", "message", "send"),
+        ("answer-a", "control", "act"),
+    ] {
+        conn.execute(
+            "INSERT INTO authored.delivery(id,recipient_kind,recipient_id,sender,event,at,content_hash,bytes,body,refs_json,commit_number)
+             VALUES(?1,'session','claude-code:s1',?3,?2,1,x'00',0,x'00','[]',1)",
+            [id, event, sender],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        archive_file::open(&conn, &AUTHORED, Some(1), &id()).unwrap(),
+        2
+    );
+    let executions: Vec<String> = conn
+        .prepare("SELECT execution FROM authored.delivery ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(executions, ["live", "live"]);
 }

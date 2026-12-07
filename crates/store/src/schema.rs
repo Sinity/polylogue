@@ -67,7 +67,14 @@ UPDATE observation SET host = (SELECT m.host FROM machine m WHERE m.id = observa
 pub const AUTHORED: ArchiveFile = ArchiveFile {
     schema: ArchiveSchema::Authored,
     base: include_str!("schema/authored.sql"),
-    additions: &[],
+    additions: &[
+        // Whether the delivery's act runs on this host (`live`: it was
+        // accepted here) or is history a bundle carried (`historical`). Every
+        // delivery before this column was accepted by the file's own writer
+        // or restored as if it were; both ran as live, so they stay live.
+        "ALTER TABLE delivery ADD COLUMN execution TEXT;
+UPDATE delivery SET execution = 'live';",
+    ],
 };
 pub const QUERIES: ArchiveFile = ArchiveFile {
     schema: ArchiveSchema::Queries,

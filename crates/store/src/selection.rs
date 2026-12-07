@@ -709,20 +709,6 @@ impl Reader<'_> {
         for cutoff in &program.annotation_cutoffs {
             self.prepare_annotation_history(*cutoff)?;
         }
-        let position = self.read_position()?;
-        if program
-            .index_instance_changes
-            .iter()
-            .any(|generation| generation != &position.index_instance)
-        {
-            return Err(SelectionError::Invalid {
-                kind: polylogue_model::Code::ResyncRequired,
-                message: format!(
-                    "the index generation changed to {}; read the current state again",
-                    position.index_instance
-                ),
-            });
-        }
         for check in &program.id_checks {
             let found = self.query(&check.sql, &values(&check.params))?;
             let ids = found

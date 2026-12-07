@@ -94,6 +94,22 @@ impl HostedCodex {
         &self.thread
     }
 
+    /// Ends a thread that never got its first turn: the app-server archives
+    /// it, so it is not offered as a conversation. Best effort: a thread
+    /// that cannot be archived stays empty and idle.
+    pub(crate) fn abandon(mut self) {
+        if let Err(error) = self
+            .connection
+            .call("thread/archive", json!({"threadId": self.thread}))
+        {
+            polylogue_store::log!(
+                warning,
+                "could not archive the empty Codex thread {}: {error}",
+                self.thread
+            );
+        }
+    }
+
     /// Takes in what the app-server sent since the last act.
     fn absorb(&mut self) {
         for message in self.connection.take_pending() {
@@ -123,8 +139,23 @@ impl HostedCodex {
         }
     }
 
-    /// Steers the running turn, or starts a turn when none runs.
-    pub(crate) fn send(&mut self, text: &str) -> std::io::Result<()> {
+    /// Steers the running turn, or starts a turn when none runs. A refusal
+    /// the app-server answered is `NotSent`; a connection that failed after
+    /// writing began is `Unknown`.
+    pub(crate) fn send(&mut self, text: &str) -> Result<(), SendFailure> {
+        self.submit(text).map_err(|error| {
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<CodexRefusal>())
+            {
+                SendFailure::NotSent(error.to_string())
+            } else {
+                SendFailure::Unknown(error.to_string())
+            }
+        })
+    }
+
+    fn submit(&mut self, text: &str) -> std::io::Result<()> {
         self.absorb();
         let input = json!([{"type": "text", "text": text}]);
         match self.turn.clone() {
@@ -218,16 +249,7 @@ impl HostedSession {
     /// ACP prompt, its outcome then reported when it is written.
     fn send(&mut self, text: &str, delivery: Option<&str>) -> Result<bool, SendFailure> {
         match self {
-            Self::Codex(h) => h.send(text).map(|()| true).map_err(|error| {
-                if error
-                    .get_ref()
-                    .is_some_and(|cause| cause.is::<CodexRefusal>())
-                {
-                    SendFailure::NotSent(error.to_string())
-                } else {
-                    SendFailure::Unknown(error.to_string())
-                }
-            }),
+            Self::Codex(h) => h.send(text).map(|()| true),
             Self::Stdio(h) => h.send(text, delivery),
         }
     }
@@ -247,6 +269,14 @@ impl HostedSession {
         match self {
             Self::Codex(h) => h.interrupt(),
             Self::Stdio(h) => h.interrupt(),
+        }
+    }
+
+    /// Ends a session that never got its first turn.
+    fn abandon(self) {
+        match self {
+            Self::Codex(h) => h.abandon(),
+            Self::Stdio(h) => h.stop(),
         }
     }
 
@@ -302,6 +332,32 @@ pub(crate) enum Report {
 /// act blocked on one session's adapter never delays another session.
 type Handle = Arc<Mutex<HostedSession>>;
 
+/// A recorded hosted session the daemon connected to again at start, with
+/// what its connection could tell about the start that created it.
+pub(crate) struct Reattached {
+    pub session: SessionId,
+    /// The request ID of the start that created it, from its record.
+    pub start_request: Option<String>,
+    /// Deliveries whose prompts its relay still runs.
+    pub active: Vec<String>,
+    /// Turns its relay was ever given; `None` when the protocol does not say.
+    pub submitted: Option<u64>,
+}
+
+/// Holds one request ID's act while it runs: a second call with the same
+/// request ID waits, then repeats what the first accepted.
+pub(crate) struct ActLock<'a> {
+    acts: &'a LiveActs,
+    request: String,
+}
+
+impl Drop for ActLock<'_> {
+    fn drop(&mut self) {
+        self.acts.acting.locked().remove(&self.request);
+        self.acts.acted.notify_all();
+    }
+}
+
 /// What the daemon keeps for live-session acts.
 pub(crate) struct LiveActs {
     mail: PathBuf,
@@ -313,6 +369,9 @@ pub(crate) struct LiveActs {
     /// behind it: one resumed run per session at a time, in order.
     resuming: Mutex<BTreeMap<String, VecDeque<ResumeRun>>>,
     hosted: Mutex<BTreeMap<String, Handle>>,
+    /// Request IDs whose acts run now ([`ActLock`]).
+    acting: Mutex<std::collections::BTreeSet<String>>,
+    acted: std::sync::Condvar,
     permission_hook: OnceLock<()>,
     /// The program that proxies Codex's control socket, and the socket.
     codex: Mutex<(PathBuf, PathBuf)>,
@@ -343,6 +402,8 @@ impl LiveActs {
             claimed: Mutex::new(std::collections::BTreeSet::new()),
             resuming: Mutex::new(BTreeMap::new()),
             hosted: Mutex::new(BTreeMap::new()),
+            acting: Mutex::new(std::collections::BTreeSet::new()),
+            acted: std::sync::Condvar::new(),
             permission_hook: OnceLock::new(),
             codex: Mutex::new((codex_program, codex_socket)),
             reports: Mutex::new(reports),
@@ -378,6 +439,19 @@ impl LiveActs {
 
     pub(crate) fn claim_lock(&self) -> MutexGuard<'_, ()> {
         self.claims.locked()
+    }
+
+    /// Waits until no act of `request` runs, then holds it.
+    pub(crate) fn act_lock(&self, request: &str) -> ActLock<'_> {
+        let mut acting = self.acting.locked();
+        while acting.contains(request) {
+            acting = polylogue_model::unpoisoned(self.acted.wait(acting));
+        }
+        acting.insert(request.to_owned());
+        ActLock {
+            acts: self,
+            request: request.to_owned(),
+        }
     }
 
     /// Marks deliveries handed out; returns those not handed out before.
@@ -461,12 +535,13 @@ impl LiveActs {
             })
     }
 
-    /// Takes a hosted Codex thread in, recording it for reattachment; its
-    /// thread names the session.
-    pub(crate) fn host_codex(
+    /// Records a Codex thread just created for reattachment, before its
+    /// first turn is accepted; its thread names the session.
+    pub(crate) fn record_codex(
         &self,
-        hosted: HostedCodex,
+        hosted: &HostedCodex,
         started_by: &polylogue_model::Author,
+        start_request: &str,
     ) -> std::io::Result<SessionId> {
         let session = SessionId::parse(&format!("codex:{}", hosted.thread()))
             .map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -478,10 +553,21 @@ impl LiveActs {
                 protocol: polylogue_model::live::channel::HostProtocol::CodexAppServer,
                 protocol_session: Some(hosted.thread().to_owned()),
                 started_by: started_by.clone(),
+                start_request: Some(start_request.to_owned()),
             },
         )?;
-        self.hold(&session, HostedSession::Codex(hosted));
         Ok(session)
+    }
+
+    /// Ends a hosted session that never got its first turn, with its record.
+    pub(crate) fn abandon_host(&self, session: &SessionId) {
+        let handle = self.hosted.locked().remove(&session.to_string());
+        if let Some(handle) = handle
+            && let Ok(hosted) = Arc::try_unwrap(handle)
+        {
+            polylogue_model::unpoisoned(hosted.into_inner()).abandon();
+        }
+        self.release_host(session);
     }
 
     /// Takes a hosted session's connection in.
@@ -541,11 +627,11 @@ impl LiveActs {
 
     /// Connects again to every recorded hosted session, after a daemon
     /// start; records whose host or thread is gone are removed. Returns
-    /// the submitted deliveries the surviving hosts could identify.
-    pub(crate) fn reattach(&self) -> Vec<(SessionId, String)> {
+    /// each session connected again with what its relay knows.
+    pub(crate) fn reattach(&self) -> Vec<Reattached> {
         use polylogue_model::live::channel::HostProtocol;
         let (codex_program, codex_socket) = self.codex();
-        let mut submitted = Vec::new();
+        let mut reattached = Vec::new();
         for item in crate::hosting::records(&self.hosts) {
             let (key, record) = match item {
                 Ok(item) => item,
@@ -576,17 +662,27 @@ impl LiveActs {
                     &codex_socket,
                     record.protocol_session.as_deref().unwrap_or_default(),
                 )
-                .map(|hosted| (HostedSession::Codex(hosted), Vec::new())),
+                .map(|hosted| {
+                    (
+                        HostedSession::Codex(hosted),
+                        crate::hosting::HostHello::default(),
+                    )
+                }),
                 _ => crate::hosting::HostedStdio::reattach(
                     &crate::hosting::socket_path(&self.hosts, &key),
                     &record,
                 )
-                .map(|(hosted, deliveries)| (HostedSession::Stdio(hosted), deliveries)),
+                .map(|(hosted, hello)| (HostedSession::Stdio(hosted), hello)),
             };
             match hosted {
-                Ok((hosted, deliveries)) => {
+                Ok((hosted, hello)) => {
                     self.hold(&session, hosted);
-                    submitted.extend(deliveries.into_iter().map(|id| (session.clone(), id)));
+                    reattached.push(Reattached {
+                        session,
+                        start_request: record.start_request,
+                        active: hello.active,
+                        submitted: hello.submitted,
+                    });
                 }
                 // Only a host or thread that is gone loses its record; a
                 // Codex app-server not up yet keeps it for the next start.
@@ -603,7 +699,7 @@ impl LiveActs {
                 }
             }
         }
-        submitted
+        reattached
     }
 
     /// The sessions Polylogue holds a connection to.
@@ -714,6 +810,15 @@ impl LiveActs {
         Ok(Some(wait))
     }
 
+    /// Whether a delivery waits behind its session's running resume.
+    pub(crate) fn resume_queued(&self, delivery: &str) -> bool {
+        self.resuming
+            .locked()
+            .values()
+            .flatten()
+            .any(|run| run.delivery == delivery)
+    }
+
     /// The run that follows a finished one, if any is queued.
     pub(crate) fn resume_finished(&self, session: &SessionId) -> Option<ResumeRun> {
         let mut resuming = self.resuming.locked();
@@ -730,9 +835,15 @@ impl LiveActs {
 /// Polylogue hosts it, whether its live events show the hook installed,
 /// whether the installed harness asks the permission hook, and whether it
 /// has a headless resume.
-pub(crate) fn probe(acts: &LiveActs, session: &SessionId, facts: &LiveFacts) -> Probe {
+pub(crate) fn probe(
+    acts: &LiveActs,
+    session: &SessionId,
+    facts: &LiveFacts,
+    subagent: bool,
+) -> Probe {
     let harness = session.origin().as_str().to_owned();
     Probe {
+        subagent,
         hosted: acts.is_hosted(session),
         hooks: facts.root.is_some() || facts.hook_activity.is_some(),
         permission_hook: polylogue_model::live::channel::harness(&harness)

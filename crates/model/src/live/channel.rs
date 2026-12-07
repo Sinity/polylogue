@@ -229,6 +229,9 @@ pub struct Probe {
     pub permission_hook: bool,
     /// The harness has a headless resume command.
     pub headless_resume: bool,
+    /// The session runs inside another session (a subagent): no channel
+    /// addresses it on its own.
+    pub subagent: bool,
 }
 
 /// Why an act cannot reach a session now.
@@ -247,6 +250,15 @@ fn refuse<T>(reason: &'static str, detail: String) -> Result<T, Refusal> {
 /// describes; preference: protocol, hook, resume.
 pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Channel, Refusal> {
     let harness = &probe.harness;
+    // A subagent's hooks fire inside its parent's process and its harness
+    // offers no route that addresses it alone: an act would reach the
+    // parent, or a resume of an ID the harness cannot resume.
+    if probe.subagent {
+        return refuse(
+            "unsupported",
+            "the session is a subagent, which Polylogue cannot address on its own yet; act on its parent session".into(),
+        );
+    }
     let running_channel = |what: &str| {
         if probe.hosted {
             Ok(Channel::Protocol)

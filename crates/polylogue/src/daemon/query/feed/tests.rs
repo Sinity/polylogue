@@ -50,7 +50,9 @@ fn replacement_delivers_every_reference_and_policy_before_its_only_new_checkpoin
     // The note's summaries and search work commit after it; the target
     // position is read once they have.
     fixture.writer.derive().unwrap();
-    let result = batch(&fixture, Some("old-generation:8:9:9:9"));
+    // A position from an index that was since rebuilt, before any authored
+    // commit.
+    let result = batch(&fixture, Some("old-generation:8:0:0:0"));
     assert_eq!(result[0]["type"], "begin");
     assert_eq!(result[0]["index_instance_changed"], true);
     assert_eq!(result[0]["replacement"], true);
@@ -69,7 +71,7 @@ fn replacement_delivers_every_reference_and_policy_before_its_only_new_checkpoin
     assert!(
         events
             .iter()
-            .all(|line| line["position"] == "old-generation:8:9:9:9")
+            .all(|line| line["position"] == "old-generation:8:0:0:0")
     );
     assert_eq!(
         events
@@ -88,6 +90,79 @@ fn replacement_delivers_every_reference_and_policy_before_its_only_new_checkpoin
             .map(|line| line["change"]["seq"].as_u64().unwrap())
             .collect::<Vec<_>>(),
         vec![1]
+    );
+}
+
+/// Annotations and deliveries are numbered by authored.db's commits, which
+/// an index rebuild leaves as they are: a consumer that followed them up to
+/// a position taken on the old index gets none of them again, from the SSE
+/// feed or from the `feed` unit, while the index side is listed whole.
+#[test]
+fn the_archive_side_continues_across_an_index_rebuild() {
+    let mut fixture = WriterArchive::new();
+    fixture.write_many(vec![prompted("test:a"), prompted("test:b")]);
+    fixture.note("note", None, Some("synthetic note"), "session:test:a");
+    fixture.writer.derive().unwrap();
+    let authored = fixture
+        .reads()
+        .unwrap()
+        .reader()
+        .unwrap()
+        .read_position()
+        .unwrap()
+        .authored;
+    let old = format!("old-generation:8:0:{authored}:0");
+    let result = batch(&fixture, Some(&old));
+    assert_eq!(result[0]["replacement"], true);
+    let components: Vec<&str> = result[1..result.len() - 1]
+        .iter()
+        .map(|line| line["component"].as_str().unwrap())
+        .collect();
+    assert_eq!(components, ["index", "index"]);
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let rows = |text: &str| {
+        let opts = Options {
+            clock: query_language::time::Clock::new(
+                jiff::Timestamp::from_millisecond(0).unwrap(),
+                query_language::time::DaySetting::new(
+                    jiff::tz::TimeZone::get("Etc/UTC").unwrap(),
+                    jiff::civil::Time::midnight(),
+                )
+                .unwrap(),
+            ),
+            origins: Vec::new(),
+            page_size: None,
+            random_seed: Some(0),
+            embeddings: false,
+            self_session: None,
+            here: None,
+            seen_marks_of: None,
+            saved: Default::default(),
+            fields: Vec::new(),
+            saved_results: Default::default(),
+            provider_catalog: None,
+        };
+        let program = polylogue_store::query::compile(text, &opts).unwrap();
+        reader.validate_selection(&program).unwrap();
+        let mut refs = Vec::new();
+        reader
+            .visit_query_values(&program, None, |change| -> Result<_, Failure> {
+                refs.push(change["ref"].as_str().unwrap().to_owned());
+                Ok(std::ops::ControlFlow::Continue(()))
+            })
+            .unwrap();
+        refs
+    };
+    assert!(rows(&format!("feed where kind:annotation after:{old}")).is_empty());
+    assert_eq!(
+        rows("feed where kind:annotation after:old-generation:8:0:0:0").len(),
+        1
+    );
+    assert_eq!(
+        rows(&format!("feed where kind:session after:{old}")).len(),
+        2,
+        "a position from another index names every session again"
     );
 }
 
@@ -240,4 +315,30 @@ fn prepare(
         ),
         file,
     )
+}
+
+/// Not yet: after an older authored file is restored from a backup, its
+/// commit numbers count up again from the backup's, so a consumer's
+/// position past them skips the deliveries written after the restore.
+#[test]
+#[ignore = "an authored file restored from an older backup renumbers commits a consumer already passed; fixed in a later pull request"]
+fn deliveries_after_a_restored_backup_are_not_skipped() {
+    let fixture = WriterArchive::new();
+    fixture.note("before", None, Some("before the backup"), "session:test:a");
+    // The consumer had read one commit further than the restored file has.
+    let target = fixture
+        .reads()
+        .unwrap()
+        .reader()
+        .unwrap()
+        .read_position()
+        .unwrap();
+    let passed = polylogue_model::ReadPosition {
+        authored: target.authored + 1,
+        ..target.clone()
+    };
+    fixture.note("after-1", None, Some("after the restore"), "session:test:a");
+    fixture.note("after-2", None, Some("after the restore"), "session:test:a");
+    let result = batch(&fixture, Some(&passed.to_string()));
+    assert_eq!(result.last().unwrap()["count"], 2);
 }

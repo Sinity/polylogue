@@ -150,7 +150,7 @@ pub fn update_handed_over<T>(
     create: bool,
     change: impl FnOnce(Vec<HandedOver>) -> (Vec<HandedOver>, T),
 ) -> std::io::Result<Option<T>> {
-    use std::io::{Read as _, Seek as _, Write as _};
+    use std::io::{Read as _, Write as _};
     let path = handed_over_path(dir, session);
     if !create && !path.exists() {
         return Ok(None);
@@ -171,16 +171,14 @@ pub fn update_handed_over<T>(
             Err(e) => return Err(e),
         };
         file.lock()?;
-        // Another hook may have removed the file while this one waited for
-        // the lock; its lines then live in whatever file the path names now.
+        // Another hook may have replaced or removed the file while this one
+        // waited for the lock; its lines then live in whatever file the path
+        // names now, which is opened again.
         use std::os::unix::fs::MetadataExt as _;
         let still_here = std::fs::metadata(&path)
             .is_ok_and(|now| now.ino() == file.metadata().map_or(0, |held| held.ino()));
         if still_here {
             break file;
-        }
-        if !create {
-            return Ok(None);
         }
     };
     let mut text = String::new();
@@ -198,9 +196,16 @@ pub fn update_handed_over<T>(
             out.push_str(&serde_json::to_string(entry).map_err(std::io::Error::other)?);
             out.push('\n');
         }
-        file.set_len(0)?;
-        file.rewind()?;
-        file.write_all(out.as_bytes())?;
+        // Written aside and renamed over the record while its lock is held,
+        // so a crash leaves the old lines or the new, never a part.
+        let mut aside = path.clone().into_os_string();
+        aside.push(".partial");
+        let aside = PathBuf::from(aside);
+        let mut replacement = std::fs::File::create(&aside)?;
+        replacement.write_all(out.as_bytes())?;
+        replacement.sync_all()?;
+        std::fs::rename(&aside, &path)?;
     }
+    drop(file);
     Ok(Some(value))
 }

@@ -30,6 +30,48 @@ fn message_text_parts(
     Ok(parts)
 }
 
+/// The deliveries this host may act on or put in a brief: those it accepted
+/// itself. Every read of deliveries that feeds an act (a claim, a standing
+/// answer, the sweep of ended sessions, a role's instances) or a brief (its
+/// notices) selects from this, never from the table, so a delivery a bundle
+/// restored is history and runs nowhere.
+const ACCEPTED_HERE: &str = "(SELECT * FROM authored.delivery WHERE execution = 'live')";
+
+/// An act accepted on this host that is still waiting for its channel: a
+/// message or notice for a session's mailbox, or an answer given ahead.
+/// Only the reads that select live, unresolved deliveries make one, so a
+/// delivery a bundle restored (history) can never be handed to a channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingAct {
+    id: String,
+    text: String,
+}
+
+impl PendingAct {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The text the channel hands over (for an answer, its JSON body).
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn into_parts(self) -> (String, String) {
+        (self.id, self.text)
+    }
+}
+
+/// A session Polylogue started, from its first turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartedSession {
+    /// The `first_turn` delivery's ID.
+    pub first_turn: String,
+    pub session: String,
+    /// The directory it was started in.
+    pub cwd: Option<String>,
+}
+
 /// A delivery as stored, without its text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DeliveryRow {
@@ -362,13 +404,17 @@ impl Reader<'_> {
     }
 
     fn deliveries(&self, filter: &str, arg: &str) -> Result<Vec<DeliveryRow>> {
+        self.deliveries_from("authored.delivery", filter, arg)
+    }
+
+    fn deliveries_from(&self, source: &str, filter: &str, arg: &str) -> Result<Vec<DeliveryRow>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT d.id, d.event, d.sender, d.recipient_id, d.at, d.bytes, d.commit_number,
                     (SELECT group_concat(e.outcome, ',') FROM
                         (SELECT outcome FROM authored.delivery_event e WHERE e.delivery = d.id ORDER BY at, request) e),
                     d.read_position
-               FROM authored.delivery d {filter}
+               FROM {source} d {filter}
               ORDER BY d.commit_number DESC"
         ))?;
         let rows = stmt.query_map([arg], |r| {
@@ -401,53 +447,87 @@ impl Reader<'_> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Messages and notices to `session` with no outcome yet, oldest first,
-    /// with their text: what its next context-accepting hook event takes.
-    pub fn pending_hook_deliveries(&self, session: &str) -> Result<Vec<(String, String)>> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT d.id, d.body FROM authored.delivery d
-              WHERE d.recipient_id = ?1 AND d.event IN ('message', 'notice') AND d.sender <> 'act'
+    /// Messages and notices to `session` that were accepted here and have
+    /// no outcome yet, oldest first, with their text: what its next
+    /// context-accepting hook event takes.
+    pub fn pending_hook_deliveries(&self, session: &str) -> Result<Vec<PendingAct>> {
+        self.pending_acts(
+            "WHERE d.recipient_id = ?1 AND d.event IN ('message', 'notice') AND d.sender <> 'act'
                 AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery = d.id)
               ORDER BY d.at, d.id",
-        )?;
+            session,
+        )
+    }
+
+    /// Answers given ahead (`answer --standing`) to `session` that were
+    /// accepted here and not yet taken, oldest first, with their bodies.
+    pub fn standing_answers(&self, session: &str) -> Result<Vec<PendingAct>> {
+        Ok(self
+            .pending_acts(
+                "WHERE d.recipient_id = ?1 AND d.event = 'control' AND d.sender = 'act'
+                    AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery = d.id)
+                  ORDER BY d.at, d.id",
+                session,
+            )?
+            .into_iter()
+            .filter(|act| {
+                serde_json::from_str::<serde_json::Value>(&act.text)
+                    .is_ok_and(|body| body["standing"] == true)
+            })
+            .collect())
+    }
+
+    /// Deliveries accepted here that `filter` selects, oldest first, with
+    /// their text.
+    fn pending_acts(&self, filter: &str, session: &str) -> Result<Vec<PendingAct>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT d.id, d.body FROM {ACCEPTED_HERE} d {filter}"
+        ))?;
         let rows = stmt.query_map([session], |r| <(String, Vec<u8>)>::try_from(r))?;
         let mut out = Vec::new();
         for row in rows {
             let (id, body) = row?;
-            out.push((id, crate::encoding::unpack_text(&body)?));
+            out.push(PendingAct {
+                id,
+                text: crate::encoding::unpack_text(&body)?,
+            });
         }
         Ok(out)
     }
 
     /// The sessions Polylogue started whose first turn (a `first_turn`
     /// delivery) refers to `reference`, such as `role:reviewer`, newest
-    /// first: each with the directory it was started in and when.
-    pub fn sessions_started_with(
-        &self,
-        reference: &str,
-    ) -> Result<Vec<(String, Option<String>, i64)>> {
+    /// first.
+    pub fn sessions_started_with(&self, reference: &str) -> Result<Vec<StartedSession>> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT d.recipient_id, d.cwd, d.at FROM authored.delivery d
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT d.id, d.recipient_id, d.cwd FROM {ACCEPTED_HERE} d
               WHERE d.event = 'first_turn' AND d.recipient_id IS NOT NULL
                 AND EXISTS (SELECT 1 FROM json_each(d.refs_json) r WHERE r.value = ?1)
-              ORDER BY d.at DESC, d.id DESC",
-        )?;
+              ORDER BY d.at DESC, d.id DESC"
+        ))?;
         Ok(stmt
-            .query_map([reference], |r| <(_, _, _)>::try_from(r))?
+            .query_map([reference], |r| {
+                Ok(StartedSession {
+                    first_turn: r.get(0)?,
+                    session: r.get(1)?,
+                    cwd: r.get(2)?,
+                })
+            })?
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The sessions with messages or notices that have no outcome yet.
+    /// The sessions with messages or notices accepted here that have no
+    /// outcome yet.
     pub fn sessions_with_pending_hook_deliveries(&self) -> Result<Vec<String>> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT DISTINCT d.recipient_id FROM authored.delivery d
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT DISTINCT d.recipient_id FROM {ACCEPTED_HERE} d
               WHERE d.recipient_id IS NOT NULL AND d.event IN ('message', 'notice') AND d.sender <> 'act'
                 AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery = d.id)
-              ORDER BY d.recipient_id",
-        )?;
+              ORDER BY d.recipient_id"
+        ))?;
         Ok(stmt
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<_>>()?)
@@ -529,11 +609,12 @@ impl Reader<'_> {
         let selection = serde_json::to_string(
             &serde_json::json!({"directories":directories,"session":session}),
         )?;
-        let candidates = self.deliveries(
+        let candidates = self.deliveries_from(
+            ACCEPTED_HERE,
             &format!("WHERE d.sender='notice' AND d.notice IS NULL AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery=d.id) AND (d.recipient_id=json_extract(?1,'$.session') OR (d.recipient_id IS NULL AND d.cwd IS NOT NULL AND (EXISTS (SELECT 1 FROM json_each(?1,'$.directories') scope WHERE {}))))", crate::session_sql::path_under_column("d.cwd", "scope.value")),
             &selection,
         )?;
-        let inspect_count: i64 = self.conn()?.scalar("SELECT count(*) FROM authored.delivery d WHERE d.sender='notice' AND ((d.recipient_id IS NULL AND d.cwd IS NULL) OR d.notice IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery=d.id)", [])?;
+        let inspect_count: i64 = self.conn()?.scalar(&format!("SELECT count(*) FROM {ACCEPTED_HERE} d WHERE d.sender='notice' AND ((d.recipient_id IS NULL AND d.cwd IS NULL) OR d.notice IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM authored.delivery_event e WHERE e.delivery=d.id)"), [])?;
         self.check()?;
         Ok((
             candidates,

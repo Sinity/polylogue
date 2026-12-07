@@ -326,13 +326,27 @@ async fn answer_call(
         return Err(bad_request(&format!("unknown operation {operation}")));
     };
     let home = command.tool.expect("tool operation");
-    let caller = crate::client::this_process();
-    let author = command_surface::author_of(&caller, command_surface::Via::Mcp, None).author;
+    // A call without its own request ID gets one derived from what it asks;
+    // the daemon qualifies it with the author it computes for the call
+    // ([`crate::daemon::handler::qualified`]), which this process, shared
+    // by a session and its subagents, cannot tell apart.
+    let derived = arguments.get("request_id").is_none_or(Value::is_null);
     let mut arguments = Value::Object(arguments);
     arguments["operation"] = json!(command.name);
-    let request = crate::commands::declarations()
-        .parse_mcp_call_as(home.name(), arguments, &author)
+    let mut request = crate::commands::declarations()
+        .parse_mcp_call_as(
+            home.name(),
+            arguments,
+            &command_surface::Author::UnidentifiedAgent,
+        )
         .map_err(|failure| error_text(&failure))?;
+    if derived {
+        request.request_id = format!(
+            "{}{}",
+            crate::daemon::handler::DERIVED_REQUEST,
+            request.request_id
+        );
+    }
     if request.request_id.is_empty() {
         return Err(bad_request("request_id must not be empty"));
     }

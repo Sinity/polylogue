@@ -333,7 +333,22 @@ done
 
     let queued = sent("queued", 0);
     assert_eq!(queued["outcome"], "prepared");
-    assert_eq!(sent("queued", 0), queued);
+    let repeated = sent("queued", 0);
+    assert_eq!(
+        (
+            &repeated["delivery"],
+            &repeated["outcome"],
+            &repeated["channel"]
+        ),
+        (&queued["delivery"], &queued["outcome"], &queued["channel"])
+    );
+    assert!(
+        repeated["note"]
+            .as_str()
+            .unwrap()
+            .contains("repeats the act"),
+        "{repeated}"
+    );
     assert_eq!(prompt_count(), 1);
     let lost = sent("lost", 0);
     assert_eq!(lost["outcome"], "prepared");
@@ -363,6 +378,7 @@ done
     assert_eq!(replay["delivery"], lost["delivery"]);
     assert_eq!(prompt_count(), 2);
 
+    // Only a session's own hook takes its mail; a command line cannot.
     let claim = cli(
         &env,
         &[
@@ -373,8 +389,7 @@ done
             "gemini-cli:morrow",
         ],
     );
-    assert_eq!(claim.status.code(), Some(0), "{claim:?}");
-    assert_eq!(json(&claim)["deliveries"], json!([]));
+    assert_eq!(claim.status.code(), Some(3), "{claim:?}");
 
     release_prompt();
     wait_for_state("idle");
@@ -384,7 +399,11 @@ done
     let intentional = sent("new", 0);
     assert_eq!(intentional["outcome"], "delivered");
     assert_ne!(intentional["delivery"], completed["delivery"]);
-    assert_eq!(sent("new", 0), intentional);
+    let repeated = sent("new", 0);
+    assert_eq!(
+        (&repeated["delivery"], &repeated["outcome"]),
+        (&intentional["delivery"], &intentional["outcome"])
+    );
     wait_for_prompt(3);
     release_prompt();
     wait_for_state("idle");
@@ -492,59 +511,6 @@ fn delivery_outcome(env: &crate::Fixture, delivery: &str) -> Value {
     rows.unwrap()
 }
 
-/// A message claimed by a session's hook survives the daemon being killed
-/// between the claim (the hand-over) and the hook's receipt: the restarted
-/// daemon neither offers it again nor marks it `not_sent`, its outcome
-/// stays `unknown`, and the late receipt resolves it.
-#[test]
-fn a_claimed_message_stays_unknown_and_unoffered_after_a_kill_before_its_receipt() {
-    use rustix::process::{Pid, Signal, kill_process};
-    let root = tempfile::tempdir().unwrap();
-    let (env, mut daemon) = fixture(root.path(), "claude", "#!/bin/sh\nexit 99\n");
-    let delivery = message_waiting_for_s1(root.path(), &env);
-    let claim = || {
-        let out = cli(
-            &env,
-            &[
-                "--json",
-                "internal",
-                "mail-claim",
-                "--session",
-                "claude-code:s1",
-            ],
-        );
-        assert_eq!(out.status.code(), Some(0), "{out:?}");
-        json(&out)["deliveries"].clone()
-    };
-    let outcome = || delivery_outcome(&env, &delivery);
-    // The hook takes the message: from here it may reach the model.
-    let claimed = claim();
-    assert_eq!(claimed[0]["id"], delivery.as_str(), "{claimed}");
-    assert_eq!(outcome(), json!([{"id": delivery, "outcome": "unknown"}]));
-
-    let pid = Pid::from_raw(daemon.0.id().try_into().unwrap()).unwrap();
-    kill_process(pid, Signal::KILL).unwrap();
-    daemon.0.wait().unwrap();
-    let _daemon = start_daemon_with(&env, env.command());
-
-    assert_eq!(claim(), json!([]), "a claim is never handed out twice");
-    assert_eq!(outcome(), json!([{"id": delivery, "outcome": "unknown"}]));
-    let receipt = cli(
-        &env,
-        &[
-            "--json",
-            "internal",
-            "delivery-event",
-            "--delivery",
-            &delivery,
-            "--outcome",
-            "delivered",
-        ],
-    );
-    assert_eq!(receipt.status.code(), Some(0), "{receipt:?}");
-    assert_eq!(outcome(), json!([{"id": delivery, "outcome": "delivered"}]));
-}
-
 /// Claude Code runs a subagent's hooks with its parent's `session_id` and
 /// adds `agent_id`. A message to the parent waits through its subagents'
 /// tool results and is handed over at the parent's own (session-control.md,
@@ -634,8 +600,8 @@ fn kill_daemon(daemon: &mut super::Daemon) {
 /// The start act is accepted before its first turn reaches the harness. The
 /// daemon dies after the harness took the turn and before it answered: the
 /// restarted daemon holds the accepted first turn with no outcome, and the
-/// same request repeats that record as `unknown` with no second turn and no
-/// second session (session-control.md, Start).
+/// same request repeats that record as `unknown` (a degraded reply, exit 5)
+/// with no second turn and no second session (session-control.md, Start).
 #[test]
 fn a_start_retried_after_a_crash_before_its_answer_submits_no_second_turn() {
     let root = tempfile::tempdir().unwrap();
@@ -660,12 +626,15 @@ fn a_start_retried_after_a_crash_before_its_answer_submits_no_second_turn() {
             root.path().to_str().unwrap(),
         ],
     );
-    assert_eq!(retried.status.code(), Some(0), "{retried:?}");
+    assert_eq!(retried.status.code(), Some(5), "{retried:?}");
     let reply = json(&retried);
     assert_eq!(reply["delivery"], "morrow-start", "{reply}");
     assert_eq!(reply["outcome"], "unknown", "{reply}");
-    assert_eq!(
-        reply["note"], "the previous submission has no confirmed outcome",
+    assert!(
+        reply["note"]
+            .as_str()
+            .unwrap()
+            .starts_with("accepted and handed toward the harness, but no outcome was recorded"),
         "{reply}"
     );
     std::fs::write(root.path().join("release-first-turn"), "").unwrap();
@@ -684,11 +653,12 @@ fn a_start_retried_after_a_crash_before_its_answer_submits_no_second_turn() {
     assert_eq!(rows[0]["recipient"], reply["session"], "{rows}");
 }
 
-/// The harness answered the first turn, but its outcome could not be
-/// committed before the daemon died: the outcome is lost, never the
-/// guarantee. The retry reports `unknown` and submits nothing.
+/// A start answers only once its outcome is committed: while the archive
+/// cannot take the outcome, the caller is not told `delivered`; the daemon
+/// dies before it commits, and the retry reports `unknown` and submits
+/// nothing (session-control.md, Start).
 #[test]
-fn a_start_whose_outcome_is_lost_after_the_handover_is_not_submitted_again() {
+fn a_start_whose_outcome_cannot_commit_is_never_reported_delivered() {
     let root = tempfile::tempdir().unwrap();
     let (env, mut daemon) = fixture(root.path(), "claude", FIRST_TURN_HARNESS);
     let first = start_in_background(&env, root.path(), "morrow-lost");
@@ -700,10 +670,14 @@ fn a_start_whose_outcome_is_lost_after_the_handover_is_not_submitted_again() {
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
     std::fs::write(root.path().join("release-first-turn"), "").unwrap();
-    let answered = first.wait_with_output().unwrap();
-    assert_eq!(answered.status.code(), Some(0), "{answered:?}");
-    assert_eq!(json(&answered)["outcome"], "delivered");
+    std::thread::sleep(std::time::Duration::from_millis(200));
     kill_daemon(&mut daemon);
+    let answered = first.wait_with_output().unwrap();
+    assert_ne!(answered.status.code(), Some(0), "{answered:?}");
+    assert!(
+        !String::from_utf8_lossy(&answered.stdout).contains("\"delivered\""),
+        "{answered:?}"
+    );
     drop(locked);
     let _daemon = start_daemon_with(&env, env.command());
 
@@ -721,7 +695,7 @@ fn a_start_whose_outcome_is_lost_after_the_handover_is_not_submitted_again() {
             root.path().to_str().unwrap(),
         ],
     );
-    assert_eq!(retried.status.code(), Some(0), "{retried:?}");
+    assert_eq!(retried.status.code(), Some(5), "{retried:?}");
     assert_eq!(json(&retried)["outcome"], "unknown");
     assert_eq!(first_turns(root.path()), 1);
 }

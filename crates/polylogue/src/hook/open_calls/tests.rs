@@ -158,9 +158,10 @@ fn upgrade_across_activation_and_torn_last_line_preserve_open_call_attribution()
         registry
             .identity_for_key(&key, &caller)
             .unwrap()
-            .agent_id
-            .as_deref(),
-        Some("old-worker")
+            .session
+            .native
+            .as_str(),
+        "agent-old-worker"
     );
 
     // New hook writes to the per-process-lifetime file, including a large event
@@ -174,9 +175,10 @@ fn upgrade_across_activation_and_torn_last_line_preserve_open_call_attribution()
         registry
             .identity_for_key(&key, &caller)
             .unwrap()
-            .agent_id
-            .as_deref(),
-        Some("old-worker")
+            .session
+            .native
+            .as_str(),
+        "agent-old-worker"
     );
 
     // Simulate a torn last line in the new spool, followed by a clean PostToolUse.
@@ -205,9 +207,10 @@ fn upgrade_across_activation_and_torn_last_line_preserve_open_call_attribution()
             installed
                 .identity_for_key(&key, &caller)
                 .unwrap()
-                .agent_id
-                .as_deref(),
-            Some("new-worker")
+                .session
+                .native
+                .as_str(),
+            "agent-new-worker"
         );
     }
 }
@@ -247,9 +250,10 @@ fn pid_reuse_with_different_start_time_never_inherits_prior_open_calls() {
         registry
             .identity_for_key(&old_key, &caller)
             .unwrap()
-            .agent_id
-            .as_deref(),
-        Some("old-agent")
+            .session
+            .native
+            .as_str(),
+        "agent-old-agent"
     );
     // Reused PID with a new start time must not see the prior process's open call.
     assert!(registry.identity_for_key(&new_key, &caller).is_none());
@@ -263,8 +267,37 @@ fn pid_reuse_with_different_start_time_never_inherits_prior_open_calls() {
         registry
             .identity_for_key(&new_key, &caller)
             .unwrap()
-            .agent_id
-            .as_deref(),
-        Some("new-agent")
+            .session
+            .native
+            .as_str(),
+        "agent-new-agent"
+    );
+}
+
+/// A Codex subagent's tool call is the subagent thread's own: Codex names a
+/// subagent's session by its thread ID, which the hook's `agent_id` carries.
+#[test]
+fn a_codex_subagent_call_is_the_subagent_threads() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("17.ndjson");
+    let registry = OpenCalls::new(directory.path().into());
+    append(
+        &path,
+        json!({"harness_pid":17,"provider":"codex","event":"PreToolUse","session_id":"parent-thread",
+            "payload":{"tool_use_id":"call-one","agent_id":"child-thread"}}),
+    );
+    let caller = CallerEvidence {
+        harness: Harness::new("codex"),
+        session: AgentSession::parse("codex:parent-thread"),
+        harness_pid: Some(17),
+        tool_call_id: Some("call-one".into()),
+        ..Default::default()
+    };
+    let selected = registry.identity(&caller).unwrap();
+    assert_eq!(
+        author_of(&caller, Via::Mcp, Some(&selected))
+            .author
+            .to_string(),
+        "agent:codex:child-thread"
     );
 }

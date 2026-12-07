@@ -166,7 +166,6 @@ impl Compiler<'_> {
             ranked: false,
             snippet_terms: vec![],
             id_checks: vec![],
-            index_instance_changes: vec![],
             annotation_cutoffs: vec![],
             attach: vec![],
             notes: vec![],
