@@ -608,15 +608,16 @@ pub(crate) fn sql_for(expression: &str, row: &str) -> String {
     expression.replace("{r}", row)
 }
 
-/// Removes a group once no text, message parse or event parse names it.
-/// The session rows name only pieces of the parses present, so a group no
-/// reading names is named by nothing.
+/// Removes a group once no text and no statement of a message or event
+/// names it. The session rows name only pieces of the statements present,
+/// so a group no statement names is named by nothing.
 pub(crate) fn release(conn: &Connection, group: i64) -> Result<()> {
     conn.prepare_cached(
         "DELETE FROM content_group WHERE id=?1
          AND NOT EXISTS(SELECT 1 FROM text WHERE group_id=?1)
          AND NOT EXISTS(SELECT 1 FROM message_parse WHERE content_group=?1)
-         AND NOT EXISTS(SELECT 1 FROM event_parse WHERE content_group=?1)",
+         AND NOT EXISTS(SELECT 1 FROM event WHERE content_group=?1)
+         AND NOT EXISTS(SELECT 1 FROM event_other_parse WHERE content_group=?1)",
     )?
     .execute([group])?;
     Ok(())

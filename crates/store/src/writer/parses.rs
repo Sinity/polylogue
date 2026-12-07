@@ -1,10 +1,11 @@
-//! A chain's parse in the parse tables (schema/index.sql, parses):
-//! writing the rows a parse step states, and deleting a parse. Every row
-//! carries its input and chain and holds what the chain's records say about
-//! one thing, so writing or deleting a parse touches no other parse.
-//! What a step changed is collected in [`ChangedNames`]; the session rows of those
-//! things are computed afterwards from the parses present
-//! ([`super::shown`]).
+//! A chain's parse (schema/index/parse.sql): writing the statements a parse
+//! step makes, and deleting a parse. Every statement names its input and
+//! chain and holds what the chain's records say about one thing, so writing
+//! or deleting a parse changes exactly the statements that name it. An
+//! event's statements are stored with its row ([`super::session_rows::events`]).
+//! What a step changed is collected in [`ChangedNames`]; the session rows of
+//! those things are computed afterwards from the parses present
+//! ([`super::session_rows`]).
 use super::*;
 use polylogue_model::{FinishState, IdKind, Route};
 use rusqlite::types::Value;
@@ -22,8 +23,12 @@ pub(crate) struct ChangedNames {
     /// Messages by (stated session, stated message ID), with a stored piece
     /// to visit in content order when the change wrote one.
     pub messages: BTreeMap<(String, String), ChangedMessage>,
-    /// Events, as (stated session, stated event ID).
-    pub events: BTreeSet<(Option<String>, String)>,
+    /// Events whose statements changed, by stated event ID.
+    pub events: BTreeMap<String, super::session_rows::ChangedEvent>,
+    /// Chains whose parse is being replaced, with what each has stated
+    /// again since: when the transaction's rows are finished, the
+    /// statements a chain made before and has not made again are withdrawn.
+    pub replaced: BTreeMap<(i64, i64), super::session_rows::Restated>,
     /// Link statements, as stated.
     pub links: BTreeSet<Vec<u8>>,
     pub documents: BTreeSet<String>,
@@ -208,7 +213,6 @@ const READING_TABLES: &[&str] = &[
     "session_alias",
     "message_parse",
     "message_alias",
-    "event_parse",
     "link_parse",
     "document_parse",
     "background_outcome",
@@ -220,17 +224,25 @@ const READING_TABLES: &[&str] = &[
     "repository",
 ];
 
-/// Deletes a chain's parse: its rows in every parse table. What they
-/// stated is recorded in `touched` so the session rows are computed again, and
-/// the texts they held are released.
+/// Starts the replacement of a chain's parse: deletes its rows in every
+/// parse table. What they stated is recorded in `touched` so the session
+/// rows are computed again, and the texts they held are released. Its event
+/// statements stay where they are: the steps that follow compare what they
+/// state with them, and those not stated again are withdrawn when the
+/// transaction's rows are finished ([`ChangedNames::replaced`]).
+/// `keep_previous` records each message's replaced content, for a step
+/// that states it again unchanged.
 pub(crate) fn delete(
     tx: &Connection,
     changes: &crate::change_summary::ChangeSummary,
     input_pk: i64,
     chain: i64,
-    compare_events: bool,
+    keep_previous: bool,
     touched: &mut ChangedNames,
 ) -> Result<()> {
+    touched
+        .replaced
+        .insert((input_pk, chain), Default::default());
     let key = params![input_pk, chain];
     let strings = |sql: &str| -> Result<Vec<String>> {
         Ok(tx
@@ -242,7 +254,10 @@ pub(crate) fn delete(
         "SELECT session_id FROM session_parse WHERE input_pk=?1 AND chain=?2
          UNION SELECT session_id FROM message_parse WHERE input_pk=?1 AND chain=?2",
     )? {
-        touched.whole.insert(session);
+        // Each thing the chain stated is named below and composed again by
+        // itself: replacing a chain costs what the chain holds, whatever
+        // else its sessions hold.
+        touched.sessions.insert(session);
     }
     for alias in strings("SELECT alias FROM session_alias WHERE input_pk=?1 AND chain=?2")? {
         touch_copy(tx, &alias, touched)?;
@@ -254,7 +269,7 @@ pub(crate) fn delete(
         )?
         .query_map(key, |row| {
             let key = (row.get::<_, String>(0)?, row.get::<_, String>(1)?);
-            let previous = if compare_events {
+            let previous = if keep_previous {
                 Some((
                     row.get(2)?,
                     crate::content::ContentRange {
@@ -271,18 +286,6 @@ pub(crate) fn delete(
     {
         let (key, previous) = row?;
         touched.messages.entry(key).or_default().previous = previous;
-    }
-    if !compare_events {
-        for row in tx
-            .prepare_cached(
-                "SELECT session_id,event_id FROM event_parse WHERE input_pk=?1 AND chain=?2",
-            )?
-            .query_map(key, |row| <(Option<String>, String)>::try_from(row))?
-        {
-            let (session, id) = row?;
-            touched.whole.extend(session.iter().cloned());
-            touched.events.insert((session, id));
-        }
     }
     for row in tx
         .prepare_cached("SELECT statement FROM link_parse WHERE input_pk=?1 AND chain=?2")?
@@ -313,10 +316,7 @@ pub(crate) fn delete(
         touched.released_texts.insert(id?);
     }
     for group in tx
-        .prepare_cached(
-            "SELECT content_group FROM message_parse WHERE input_pk=?1 AND chain=?2
-             UNION SELECT content_group FROM event_parse WHERE input_pk=?1 AND chain=?2",
-        )?
+        .prepare_cached("SELECT content_group FROM message_parse WHERE input_pk=?1 AND chain=?2")?
         .query_map(key, |row| row.get::<_, i64>(0))?
     {
         touched.released_groups.insert(group?);
@@ -348,172 +348,6 @@ pub(crate) fn delete(
             "DELETE FROM {table} WHERE input_pk=?1 AND chain=?2"
         ))?
         .execute(key)?;
-    }
-    Ok(())
-}
-
-/// The event parses before a chain is replaced. Compare them with the
-/// final parses so intermediate statements of the same event cannot
-/// invalidate its shown row or summaries.
-pub(crate) struct ReplacedEvents {
-    format: Option<String>,
-    events: BTreeMap<String, EventFacts>,
-}
-
-#[derive(PartialEq)]
-struct EventFacts {
-    session: Option<String>,
-    after: Option<String>,
-    route: String,
-    position: i64,
-    start: Option<i64>,
-    length: Option<i64>,
-    hash: Vec<u8>,
-    imported: String,
-    content: crate::content::ContentPiece,
-}
-
-impl ReplacedEvents {
-    pub(crate) fn load(tx: &Connection, input: &str, chain: i64) -> Result<Self> {
-        let Some((input_pk, format)) = tx
-            .prepare_cached("SELECT pk,origin FROM input_key WHERE id=?1")?
-            .query_row([input], |row| <(i64, String)>::try_from(row))
-            .optional()?
-        else {
-            return Ok(Self {
-                format: None,
-                events: BTreeMap::new(),
-            });
-        };
-        Ok(Self {
-            format: Some(format),
-            events: event_facts(tx, input_pk, chain)?,
-        })
-    }
-
-    pub(crate) fn finish(
-        mut self,
-        tx: &Connection,
-        input: &InputKey,
-        chain: i64,
-        touched: &mut ChangedNames,
-    ) -> Result<()> {
-        let input_pk: i64 = tx.scalar("SELECT pk FROM input_key WHERE id=?1", [&input.id])?;
-        let same_format = self.format.as_deref() == Some(input.format.as_str());
-        let mut reader = crate::content::Reader::default();
-        let mut identities = super::identity::Identities::new(tx);
-        // This replacement's other facts still use their normal composition.
-        touched.events.clear();
-        for (id, mut after) in event_facts(tx, input_pk, chain)? {
-            if let Some(before) = self.events.remove(&id) {
-                if before.content != after.content
-                    && same_piece_bytes(tx, &mut reader, before.content, after.content)?
-                {
-                    // Keep the piece the shown row already names even when
-                    // the new parse packed the same event in another group.
-                    tx.prepare_cached(
-                        "UPDATE event_parse SET content_group=?4,content_start=?5
-                         WHERE input_pk=?1 AND chain=?2 AND event_id=?3",
-                    )?
-                    .execute(params![
-                        input_pk,
-                        chain,
-                        id,
-                        before.content.group,
-                        before.content.start
-                    ])?;
-                    touched.released_groups.insert(after.content.group);
-                    after.content = before.content;
-                }
-                if same_format && before == after {
-                    continue;
-                }
-                touch_event(tx, &mut reader, &mut identities, &id, &before, touched)?;
-            }
-            touch_event(tx, &mut reader, &mut identities, &id, &after, touched)?;
-        }
-        for (id, before) in self.events {
-            touch_event(tx, &mut reader, &mut identities, &id, &before, touched)?;
-        }
-        Ok(())
-    }
-}
-
-fn event_facts(tx: &Connection, input_pk: i64, chain: i64) -> Result<BTreeMap<String, EventFacts>> {
-    Ok(tx
-        .prepare_cached(
-            "SELECT event_id,session_id,after_message_id,route,position,source_start,source_length,hash,imported_sources,
-                 content_group,content_start,content_length,data_length
-             FROM event_parse WHERE input_pk=?1 AND chain=?2",
-        )?
-        .query_map(params![input_pk, chain], |row| {
-            Ok((
-                row.get(0)?,
-                EventFacts {
-                    session: row.get(1)?,
-                    after: row.get(2)?,
-                    route: row.get(3)?,
-                    position: row.get(4)?,
-                    start: row.get(5)?,
-                    length: row.get(6)?,
-                    hash: row.get(7)?,
-                    imported: row.get(8)?,
-                    content: crate::content::ContentPiece::of(row, 9)?,
-                },
-            ))
-        })?
-        .collect::<rusqlite::Result<_>>()?)
-}
-
-/// Whether two stored pieces hold the same bytes, data included.
-pub(crate) fn same_piece_bytes(
-    tx: &Connection,
-    reader: &mut crate::content::Reader,
-    before: crate::content::ContentPiece,
-    after: crate::content::ContentPiece,
-) -> Result<bool> {
-    if (before.length, before.data_length) != (after.length, after.data_length) {
-        return Ok(false);
-    }
-    let whole = |piece: crate::content::ContentPiece| crate::content::ContentRange {
-        group: piece.group,
-        start: piece.start,
-        length: piece.length + piece.data_length.unwrap_or(0),
-    };
-    let before = reader.bytes(tx, whole(before))?.to_vec();
-    Ok(before == reader.bytes(tx, whole(after))?)
-}
-
-fn touch_event(
-    tx: &Connection,
-    reader: &mut crate::content::Reader,
-    identities: &mut super::identity::Identities<'_>,
-    id: &str,
-    facts: &EventFacts,
-    touched: &mut ChangedNames,
-) -> Result<()> {
-    touched
-        .events
-        .insert((facts.session.clone(), id.to_owned()));
-    if let Some(session) = &facts.session {
-        let composed_session = identities.session(session)?;
-        let renamed = composed_session != *session
-            || match &facts.after {
-                Some(after) => identities.message(after)? != *after,
-                None => false,
-            };
-        if renamed {
-            // An old shown ID still needs composing after its parse leaves.
-            let event = read_event(tx, reader, facts.content)?;
-            let (_, shown_id) = identities.event(&event, id)?;
-            touched
-                .events
-                .insert((Some(composed_session.clone()), shown_id));
-        }
-        if renamed || !identities.copies(&composed_session)?.is_empty() {
-            // Different stated IDs can name one shown event through copies.
-            touched.whole.insert(composed_session);
-        }
     }
     Ok(())
 }
@@ -559,17 +393,9 @@ pub(crate) fn write(
         groups.use_repacked(&plan.repacked);
     }
     write_sessions(tx, chain, step, touched)?;
-    let placed = write_messages(tx, chain, step, &mut groups, plan.clone(), touched)?;
+    write_messages(tx, chain, step, &mut groups, plan.clone(), touched)?;
     write_documents(tx, chain, step, touched)?;
-    write_events(
-        tx,
-        chain,
-        step,
-        &mut groups,
-        plan.as_deref(),
-        &placed,
-        touched,
-    )?;
+    super::session_rows::write_events(tx, chain, step, &mut groups, touched)?;
     for alias in &step.output.aliases {
         tx.prepare_cached(
             "INSERT INTO message_alias(input_pk,chain,name,target,source_start,source_length) VALUES (?1,?2,?3,?4,?5,?6-?5)
@@ -978,7 +804,7 @@ fn write_new_messages(
     groups: &mut crate::content::StoredGroupRows<'_>,
     plan: Option<std::sync::Arc<super::PartPlan>>,
     touched: &mut ChangedNames,
-) -> Result<PlacedOrders> {
+) -> Result<()> {
     let NewMessages {
         places,
         kept,
@@ -1005,7 +831,6 @@ fn write_new_messages(
         Default::default()
     };
     let mut placed = Vec::new();
-    let mut orders = PlacedOrders::new();
     let mut message_order_times = vec![None; places.len()];
     let mut by_session = BTreeMap::<String, Vec<usize>>::new();
     for &i in &kept {
@@ -1071,7 +896,6 @@ fn write_new_messages(
         write_injection_fields(tx, chain, step, i, &id, false)?;
         match fresh_at.get(&i) {
             Some(&fresh) if !named.contains(&id) && !touched.whole.contains(&session) => {
-                orders.insert(id.clone(), message_order_times[i]);
                 placed.push(super::session_rows::Placed {
                     fresh,
                     content,
@@ -1111,13 +935,8 @@ fn write_new_messages(
             touched,
         )?;
     }
-    Ok(orders)
+    Ok(())
 }
-
-/// The order time of each message a step inserted as planned, by ID: what
-/// an event of the step that follows one of them without a time of its
-/// own is placed by.
-type PlacedOrders = HashMap<String, Option<i64>>;
 
 /// The key of every text the kept messages of `step` hold, by hash: those
 /// the plan found stored, those stored since its read, and the rest
@@ -1205,7 +1024,7 @@ fn write_messages(
     groups: &mut crate::content::StoredGroupRows<'_>,
     plan: Option<std::sync::Arc<super::PartPlan>>,
     touched: &mut ChangedNames,
-) -> Result<PlacedOrders> {
+) -> Result<()> {
     if let Some(new) = new_messages(tx, chain, step, message_places(step)?)? {
         crate::writer::message_step(true);
         return write_new_messages(tx, chain, step, new, groups, plan, touched);
@@ -1388,7 +1207,7 @@ fn write_messages(
             touched,
         )?;
     }
-    Ok(PlacedOrders::new())
+    Ok(())
 }
 
 /// Gives the chain's parses in `session` from `first` on their order
@@ -1561,182 +1380,6 @@ fn write_documents(
         touched.documents.insert(id);
     }
     Ok(())
-}
-
-fn write_events(
-    tx: &Connection,
-    chain: &Chain<'_>,
-    step: &ParsePart,
-    groups: &mut crate::content::StoredGroupRows<'_>,
-    plan: Option<&super::PartPlan>,
-    placed: &PlacedOrders,
-    touched: &mut ChangedNames,
-) -> Result<()> {
-    if step.output.events.is_empty() {
-        return Ok(());
-    }
-    let ids = step.event_identities(chain.input, chain.chain)?;
-    let mut reader = crate::content::Reader::default();
-    // The events the plan found only this step to state go in together,
-    // with their shown rows; an event this transaction has already named
-    // for composition still shows its earlier row and is composed.
-    let fresh: HashMap<usize, &str> = plan
-        .iter()
-        .flat_map(|plan| &plan.fresh_events)
-        .map(|(index, id)| (*index, id.as_str()))
-        .collect();
-    let named: std::collections::HashSet<String> = if fresh.is_empty() {
-        Default::default()
-    } else {
-        touched.events.iter().map(|(_, id)| id.clone()).collect()
-    };
-    let mut planned = Vec::new();
-    for (i, (event, prepared)) in step
-        .output
-        .events
-        .iter()
-        .zip(&step.prepared.events)
-        .enumerate()
-    {
-        let id = &ids[i];
-        let imported = step.output.imported_events.get(&i);
-        let seq = step
-            .order_from
-            .map(|n| n as i64)
-            .or(imported
-                .is_none()
-                .then_some(event.range)
-                .flatten()
-                .map(|r| r.0 as i64))
-            .or(step
-                .repeats_whole_conversations
-                .then_some(step.start as i64));
-        let content = groups.place(tx, prepared.content)?;
-        let fields = crate::content::ContentRange {
-            length: prepared.fields_length as i64,
-            ..content
-        };
-        if fresh.get(&i) == Some(&id.as_str())
-            && !named.contains(id)
-            && let (Some(position), Some(session)) = (seq, &event.session)
-            && !touched.whole.contains(&session.to_string())
-            // An event without a time of its own is placed by the message
-            // it follows: one inserted with this step, or one stored when
-            // the plan was read. Following a message composition has yet
-            // to write, it is composed after it.
-            && let Some(order_time) = match (event.at, &event.after) {
-                (Some(at), _) => Some(Some(at.unix_ms())),
-                (None, None) => Some(None),
-                (None, Some(after)) => {
-                    let after = after.to_string();
-                    placed.get(&after).copied().or_else(|| {
-                        plan.and_then(|plan| plan.followed.get(&after))
-                            .map(|order| crate::encoding::order_time_of(order))
-                    })
-                }
-            }
-        {
-            let range = event.range.unwrap_or((step.start, step.parsed_upto));
-            let time = crate::encoding::TimeColumns::of(event.at, event.time_accuracy());
-            planned.push(super::session_rows::FreshEvent {
-                id: id.clone(),
-                session: session.to_string(),
-                position,
-                after: event.after.as_ref().map(ToString::to_string),
-                kind: event.kind.clone(),
-                at: time.at,
-                until: time.until,
-                precision: time.precision_name().map(str::to_owned),
-                stated_at: event.at.map(Timestamp::unix_ms),
-                start: range.0 as i64,
-                length: range.1 as i64 - range.0 as i64,
-                hash: prepared.hash,
-                content: crate::content::ContentPiece {
-                    group: content.group,
-                    start: content.start,
-                    length: prepared.fields_length as i64,
-                    data_length: Some(prepared.data_length() as i64),
-                },
-                order_time,
-            });
-            continue;
-        }
-        let mut original = imported
-            .map(|identity| identity.sources.clone())
-            .unwrap_or_default();
-        // A chain stating the same event again with the same value keeps
-        // the sources both statements imported.
-        let stored: Option<(Vec<u8>, crate::content::ContentRange, String)> = tx
-            .prepare_cached(
-                "SELECT hash,content_group,content_start,content_length,imported_sources FROM event_parse
-                 WHERE input_pk=?1 AND chain=?2 AND event_id=?3",
-            )?
-            .query_row(params![chain.input_pk, chain.chain, id], |r| {
-                Ok((
-                    r.get(0)?,
-                    crate::content::ContentRange {
-                        group: r.get(1)?,
-                        start: r.get(2)?,
-                        length: r.get(3)?,
-                    },
-                    r.get(4)?,
-                ))
-            })
-            .optional()?;
-        if let Some((stored_hash, stored_fields, stored_imported)) = stored {
-            if stored_fields.group != content.group {
-                touched.released_groups.insert(stored_fields.group);
-            }
-            if stored_hash == prepared.hash
-                && reader.bytes(tx, stored_fields)?.to_vec() == reader.bytes(tx, fields)?
-            {
-                original.extend(serde_json::from_str::<
-                    Vec<polylogue_model::bundle::StatedSource>,
-                >(&stored_imported)?);
-            }
-        }
-        original.sort();
-        original.dedup();
-        let range = if imported.is_some() {
-            Some((step.start, step.parsed_upto))
-        } else {
-            event.range.or(Some((step.start, step.parsed_upto)))
-        };
-        let session = event.session.as_ref().map(ToString::to_string);
-        tx.prepare_cached(
-            "INSERT INTO event_parse(input_pk,chain,event_id,session_id,route,position,source_start,source_length,
-                 after_message_id,kind,at,hash,imported_sources,
-                 content_group,content_start,content_length,data_length)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8-?7,?9,?10,?11,?12,?13,?14,?15,?16,?17)
-             ON CONFLICT(input_pk,chain,event_id) DO UPDATE SET session_id=excluded.session_id,route=excluded.route,
-                 position=excluded.position,source_start=excluded.source_start,source_length=excluded.source_length,
-                 after_message_id=excluded.after_message_id,kind=excluded.kind,at=excluded.at,hash=excluded.hash,
-                 imported_sources=excluded.imported_sources,
-                 content_group=excluded.content_group,content_start=excluded.content_start,
-                 content_length=excluded.content_length,data_length=excluded.data_length",
-        )?
-        .execute(params![
-            chain.input_pk,
-            chain.chain,
-            id,
-            session,
-            chain.route.as_str(),
-            seq.unwrap_or(-1),
-            range.map(|r| r.0 as i64),
-            range.map(|r| r.1 as i64),
-            event.after.as_ref().map(ToString::to_string),
-            event.kind,
-            event.at.map(Timestamp::unix_ms),
-            prepared.hash.as_slice(),
-            serde_json::to_string(&original)?,
-            content.group,
-            content.start,
-            prepared.fields_length as i64,
-            prepared.data_length() as i64,
-        ])?;
-        touched.events.insert((session, id.clone()));
-    }
-    super::session_rows::insert_fresh_events(tx, chain, planned, touched)
 }
 
 fn write_links(
@@ -2081,90 +1724,4 @@ pub(crate) fn read_event(
         event.data = reader.json(conn, data)?;
     }
     Ok(event)
-}
-
-/// One parse of a shown event, with its fields as shown.
-pub(crate) struct EventParse {
-    pub input: String,
-    pub format: String,
-    pub chain: i64,
-    pub start: Option<u64>,
-    pub end: Option<u64>,
-    pub imported: String,
-    pub hash: Vec<u8>,
-    pub fields: Vec<u8>,
-}
-
-/// The parses a shown event shows: those naming its ID, and those of the
-/// copies its session is shown for whose events take that ID there.
-pub(crate) fn event_parses(conn: &Connection, event_pk: i64) -> Result<Vec<EventParse>> {
-    let (id, session): (String, Option<String>) = conn
-        .prepare_cached(
-            "SELECT e.id,s.id FROM event e LEFT JOIN session s ON s.pk=e.session_pk WHERE e.pk=?1",
-        )?
-        .query_row([event_pk], |row| <(String, Option<String>)>::try_from(row))?;
-    let mut ids = super::identity::Identities::new(conn);
-    let mut stated = vec![(Some(id.clone()), None)];
-    if let Some(session) = &session {
-        for copy in ids.copies(session)? {
-            stated.push((None, Some(copy)));
-        }
-    }
-    let mut found = Vec::new();
-    let mut reader = crate::content::Reader::default();
-    for (event_id, copy) in stated {
-        let mut statement = conn.prepare_cached(
-            "SELECT i.id,i.origin,r.chain,r.source_start,r.source_start+r.source_length,r.imported_sources,r.hash,
-                 r.event_id,r.content_group,r.content_start,r.content_length,r.data_length
-             FROM event_parse r JOIN input_key i ON i.pk=r.input_pk
-             WHERE (?1 IS NOT NULL AND r.rowid IN (SELECT value FROM json_each(?1)))
-                OR (?2 IS NOT NULL AND r.session_id=?2)",
-        )?;
-        // The parses naming the ID are found by it; a copy's by its session.
-        let named = match &event_id {
-            Some(id) => Some(crate::row_keys::read_rows(
-                conn,
-                crate::row_keys::Keyed::EventParse,
-                id,
-            )?),
-            None => None,
-        };
-        let rows = statement
-            .query_map(params![named, copy], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, Option<u64>>(3)?,
-                    r.get::<_, Option<u64>>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, Vec<u8>>(6)?,
-                    r.get::<_, String>(7)?,
-                    crate::content::ContentPiece::of(r, 8)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (input, format, chain, start, end, imported, hash, stated_id, piece) in rows {
-            let mut event = read_event(conn, &mut reader, piece)?;
-            let (moved, shown) = ids.event(&event, &stated_id)?;
-            if shown != id {
-                continue;
-            }
-            if let Some(moved) = moved {
-                event = moved;
-            }
-            event.data = Json::Null;
-            found.push(EventParse {
-                input,
-                format,
-                chain,
-                start,
-                end,
-                imported,
-                hash,
-                fields: serde_json::to_vec(&event)?,
-            });
-        }
-    }
-    Ok(found)
 }

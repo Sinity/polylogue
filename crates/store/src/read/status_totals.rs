@@ -146,7 +146,7 @@ impl Reader<'_> {
                   SELECT id FROM main.session INDEXED BY session_commit_number WHERE commit_number > ?1
                   UNION ALL SELECT id FROM main.session INDEXED BY session_summary_commit_number WHERE summary_commit_number > ?1
                   UNION ALL SELECT id FROM main.session INDEXED BY session_live_commit_number WHERE live_commit_number > ?1
-                  UNION ALL SELECT session_id FROM main.removed_session INDEXED BY removed_session_commit_number WHERE commit_number > ?1
+                  UNION ALL SELECT session_id FROM main.vanished_session INDEXED BY vanished_session_commit_number WHERE commit_number > ?1
                 ) SELECT c.id,coalesce(s.message_count,0),coalesce(s.tool_call_count,0),coalesce(s.has_transcript,0),{},s.origin,s.last_active_at,s.pk
                   FROM (SELECT DISTINCT id FROM changed) c LEFT JOIN main.session s ON s.id=c.id", crate::session_sql::live_root("s"),
             )

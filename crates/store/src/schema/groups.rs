@@ -1,9 +1,14 @@
 //! The index's table groups. Each group's identity is its normalized SQL and
-//! its rule version, kept in meta `group_versions`. Opening compares them,
-//! applies pending in-place steps, and drops and recreates a group whose
-//! identity still differs, with the groups that depend on it, queueing their
-//! recompute in meta `recompute_queue` (layout/GROUPS.md).
-use super::{FORMAT_ID, declared_rows, schema_rows, statement, steps::STEPS};
+//! its rule version, kept in meta `group_versions`. Opening compares them
+//! and drops and recreates a group whose identity differs, with the groups
+//! that depend on it, queueing their recompute in meta `recompute_queue`.
+//! A stored index is never converted in place: what a group holds is
+//! computed again from the archive.
+//!
+//! The session rows are in the `parse` group: the row of a message or event
+//! holds the statement it is shown from, so the rows cannot be made again
+//! from other tables, only by parsing the chains again.
+use super::{FORMAT_ID, declared_rows, schema_rows, statement};
 use crate::Result;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -13,14 +18,11 @@ use std::collections::{BTreeMap, BTreeSet};
 // group's rows mean; a change of SQL alone is detected without it.
 /// `schema.rs`: a change starts the index empty.
 pub const BASE_VERSION: u32 = 1;
-/// `writer/parses.rs`, `content.rs`: the layout of parse rows and content groups.
-/// A parser change for one origin moves that origin's parser version instead.
-pub const PARSE_ROWS_VERSION: u32 = 1;
-/// `writer/compose.rs`, `writer/shown.rs`: how session rows are composed.
-pub const COMPOSITION_VERSION: u32 = 1;
-pub(crate) const SESSION_RECOMPUTE_DONE: &str = "session_recompute_done";
-pub(crate) const SESSION_RECORD_RECOMPUTE_CURSOR: &str = "session_record_recompute_cursor";
-pub(super) const SESSION_RECOMPUTE: &str = include_str!("index/session_recompute.sql");
+/// `writer/parses.rs`, `content.rs`, `writer/compose.rs`, `writer/session_rows.rs`:
+/// the layout of parse rows and content groups, and how session rows are
+/// composed from them. A parser change for one origin moves that origin's
+/// parser version instead.
+pub const PARSE_ROWS_VERSION: u32 = 2;
 /// `summary.rs`: the summary tables; each session summary keeps its own version there.
 pub const SUMMARY_TABLES_VERSION: u32 = 1;
 /// `summary/live.rs`: what live events make of running sessions.
@@ -53,32 +55,24 @@ pub const GROUPS: &[Group] = &[
             "\n",
             include_str!("index/parse_text_holds.sql"),
             "\n",
-            include_str!("index/field_shape.sql")
+            include_str!("index/field_shape.sql"),
+            "\n",
+            include_str!("index/session.sql")
         ),
         rule: PARSE_ROWS_VERSION,
         depends_on: &["base"],
     },
     Group {
-        name: "session",
-        sql: concat!(
-            include_str!("index/session.sql"),
-            "\n",
-            include_str!("index/session_recompute.sql")
-        ),
-        rule: COMPOSITION_VERSION,
-        depends_on: &["parse"],
-    },
-    Group {
         name: "summary",
         sql: include_str!("index/summary.sql"),
         rule: SUMMARY_TABLES_VERSION,
-        depends_on: &["session"],
+        depends_on: &["parse"],
     },
     Group {
         name: "live",
         sql: include_str!("index/live.sql"),
         rule: LIVE_VERSION,
-        depends_on: &["session"],
+        depends_on: &["parse"],
     },
     Group {
         name: "capture_facts",
@@ -90,7 +84,7 @@ pub const GROUPS: &[Group] = &[
         name: "search",
         sql: include_str!("index/search.sql"),
         rule: SEARCH_VERSION,
-        depends_on: &["session"],
+        depends_on: &["parse"],
     },
 ];
 
@@ -114,14 +108,9 @@ pub fn identity(group: &Group) -> GroupIdentity {
 /// filled again from the first commit. The import members, their asset
 /// metadata and sidecars (`parse`) come from the import observations after
 /// this position; `repository` refills as its chains are parsed again.
-const GROUP_CURSORS: &[(&str, &str)] = &[
-    ("parse", crate::assets::IMPORT_SCAN),
-    ("session", SESSION_RECOMPUTE_DONE),
-    ("session", SESSION_RECORD_RECOMPUTE_CURSOR),
-];
+const GROUP_CURSORS: &[(&str, &str)] = &[("parse", crate::assets::IMPORT_SCAN)];
 
 const GROUP_VERSIONS: &str = "group_versions";
-const IN_PLACE_STEPS: &str = "in_place_steps";
 /// Groups recreated empty whose rows the writer still has to recompute.
 pub const RECOMPUTE_QUEUE: &str = "recompute_queue";
 
@@ -153,7 +142,6 @@ pub(crate) fn create_groups(conn: &Connection) -> Result<()> {
     let versions: BTreeMap<&str, GroupIdentity> =
         GROUPS.iter().map(|g| (g.name, identity(g))).collect();
     crate::meta_set(conn, GROUP_VERSIONS, serde_json::to_string(&versions)?)?;
-    crate::meta_set(conn, IN_PLACE_STEPS, "[]")?;
     crate::meta_set(conn, RECOMPUTE_QUEUE, "[]")?;
     Ok(())
 }
@@ -211,47 +199,9 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
     // Parents and children are dropped and recreated together; a violation
     // could only be left by a group outside the dependency closure.
     tx.pragma_update(None, "defer_foreign_keys", true)?;
-    let mut applied: Vec<String> = crate::meta_get(&tx, IN_PLACE_STEPS)?
-        .map(|text| serde_json::from_str(&text))
-        .transpose()
-        .map_err(|e| crate::StoreError::stored_data(format!("meta in_place_steps: {e}")))?
-        .unwrap_or_default();
     let mut recompute: BTreeSet<&'static str> = BTreeSet::new();
     for group in &GROUPS[1..] {
-        let want = identity(group);
-        let have = stored.get(group.name);
-        let differs = match have {
-            None => true,
-            Some(have) if have.rule != want.rule => true,
-            Some(have) if have.sql != want.sql => {
-                let pending: Vec<_> = STEPS
-                    .iter()
-                    .filter(|s| s.group == group.name && !applied.iter().any(|a| a == s.name))
-                    .collect();
-                for step in pending {
-                    use super::steps::SchemaElement;
-                    let already_present = match step.unless_present {
-                        Some(SchemaElement::Object(name)) => tx.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name=?1)",
-                            [name],
-                            |row| row.get(0),
-                        )?,
-                        Some(SchemaElement::Column { table, name }) => tx.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo(?1, 'main') WHERE name=?2)",
-                            [table, name],
-                            |row| row.get(0),
-                        )?,
-                        None => false,
-                    };
-                    if !already_present {
-                        tx.execute_batch(step.sql)?;
-                    }
-                    applied.push(step.name.to_owned());
-                }
-                !group_matches(&tx, group)?
-            }
-            Some(_) => false,
-        };
+        let differs = stored.get(group.name) != Some(&identity(group));
         if differs || group.depends_on.iter().any(|d| recompute.contains(d)) {
             recompute.insert(group.name);
         }
@@ -275,7 +225,6 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
         stored.insert(group.name.to_owned(), identity(group));
     }
     crate::meta_set(&tx, GROUP_VERSIONS, serde_json::to_string(&stored)?)?;
-    crate::meta_set(&tx, IN_PLACE_STEPS, serde_json::to_string(&applied)?)?;
     let mut queue: Vec<String> = crate::meta_get(&tx, RECOMPUTE_QUEUE)?
         .map(|text| serde_json::from_str(&text))
         .transpose()
@@ -319,20 +268,19 @@ fn group_objects(group: &Group) -> Result<Vec<(String, String, String)>> {
         .collect())
 }
 
-/// Whether the index holds the group's objects exactly as declared.
-fn group_matches(conn: &Connection, group: &Group) -> Result<bool> {
-    let declared = group_objects(group)?;
-    let stored = schema_rows(conn, "main")?;
-    Ok(declared.iter().all(|row| stored.contains(row)))
-}
-
-/// Drops the objects the group declares (triggers and views go with or before
-/// their tables). Objects of an earlier version under other names are
-/// dropped by [`drop_undeclared`].
+/// Drops the objects stored under the names the group declares (triggers
+/// and views go with or before their tables), whatever kind each was stored
+/// as: a name can be a table in one release and a view in the next. Objects
+/// of an earlier version under other names are dropped by [`drop_undeclared`].
 fn drop_group(conn: &Connection, group: &Group) -> Result<()> {
     let objects = group_objects(group)?;
+    let names: BTreeSet<&str> = objects.iter().map(|object| object.1.as_str()).collect();
+    let stored = schema_rows(conn, "main")?;
     for kind in ["trigger", "view", "index", "table"] {
-        for (_, name, _) in objects.iter().filter(|o| o.0 == kind) {
+        for (_, name, _) in stored
+            .iter()
+            .filter(|object| object.0 == kind && names.contains(object.1.as_str()))
+        {
             conn.execute_batch(&format!("DROP {kind} IF EXISTS \"{name}\""))?;
         }
     }

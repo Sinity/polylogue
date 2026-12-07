@@ -1,6 +1,7 @@
--- index/index.db, group `session`: the session rows composed from the
--- parses present (writer/compose.rs, writer/shown.rs). Committed with the
--- parse rows they are composed from. Recomputed by recomposing every session.
+-- index/index.db, group `parse`, after parse.sql: the session rows composed
+-- from the parses present (writer/compose.rs, writer/session_rows.rs). The
+-- row of an event carries the statement it is shown from; the other
+-- statements of the same event are beside it in `event_other_parse`.
 
 -- One session as readers see it. The columns after `harness_version` up to
 -- `error_count` and `prompt_title`, `repo`, `repo_root`, `last_active_*` are
@@ -210,24 +211,6 @@ CREATE INDEX tool_call_result ON tool_call(result_message_id) WHERE result_messa
 CREATE INDEX tool_call_script ON tool_call(session_pk) WHERE run_by_script = 1;
 CREATE INDEX tool_call_time ON tool_call(at, call_block_pk);
 
--- One distinct statement of a link the parses make, with its winning parse's
--- evidence. Only composition reads these.
-CREATE TABLE link_statement (
-  pk                INTEGER PRIMARY KEY,
-  parent_id         TEXT NOT NULL,
-  child_id          TEXT NOT NULL,
-  kind              TEXT NOT NULL,
-  reason            TEXT,
-  copies_prefix     INTEGER NOT NULL DEFAULT 0 CHECK (copies_prefix IN (0, 1)),
-  branch_point      TEXT,
-  spawning_call     TEXT,
-  evidence          TEXT NOT NULL,
-  source_chain      INTEGER NOT NULL DEFAULT 0,
-  input_pk          INTEGER NOT NULL REFERENCES input_key(pk)
-) STRICT;
-CREATE UNIQUE INDEX link_statement_key ON link_statement(parent_id, child_id, kind, reason IS NULL, coalesce(reason, ''), branch_point IS NULL, coalesce(branch_point, ''), spawning_call IS NULL, coalesce(spawning_call, ''));
-CREATE INDEX link_statement_child ON link_statement(child_id);
-
 -- One relation between two sessions as every reader sees it.
 CREATE TABLE session_link (
   pk                INTEGER PRIMARY KEY,
@@ -245,7 +228,11 @@ CREATE TABLE session_link (
 CREATE INDEX session_link_key ON session_link(parent_id, child_id, kind, reason, branch_point, spawning_call);
 CREATE INDEX session_link_child ON session_link(child_id, kind);
 
--- One event as readers see it, naming a piece of the parse it shows.
+-- One event as readers see it, with the statement it is shown from: the
+-- input, chain, byte range, kind, time, hash and content piece are that
+-- statement's. Where the statement names the event, its session, its place or
+-- the message it follows otherwise than the row shows them, the `stated_`
+-- columns hold what it says.
 CREATE TABLE event (
   pk                INTEGER PRIMARY KEY AUTOINCREMENT,
   id                TEXT NOT NULL,
@@ -257,31 +244,24 @@ CREATE TABLE event (
   at_until          INTEGER,
   at_precision      TEXT,
   input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
-  source_chain      INTEGER,
+  source_chain      INTEGER NOT NULL,
   source_start      INTEGER,
-  source_length     INTEGER,                 -- was source_end
-  content_group     INTEGER NOT NULL,
+  source_length     INTEGER CHECK (source_length >= 0),
+  content_group     INTEGER NOT NULL REFERENCES content_group(id),
   content_start     INTEGER NOT NULL,
   content_length    INTEGER NOT NULL,
   data_length       INTEGER NOT NULL,
   session_order     BLOB,
+  route             TEXT NOT NULL,
+  hash              BLOB NOT NULL,
+  imported_sources  TEXT CHECK (json_valid(imported_sources)), -- NULL: none
+  stated_id         TEXT,                    -- NULL: id
+  stated_session    TEXT,                    -- NULL: the session of session_pk
+  stated_position   INTEGER,                 -- NULL: position
+  stated_after      TEXT,                    -- NULL: after_message_id
   CHECK ((at IS NULL) = (at_precision IS NULL)),
   CHECK (at_until IS NULL OR at_until > at)
 ) STRICT;
--- Finding an event by its ID (row_keys.rs); no two events have one ID.
-CREATE TABLE event_key (
-  key               INTEGER NOT NULL,        -- the first eight bytes of the hash of event.id
-  id                INTEGER NOT NULL,        -- event.pk
-  PRIMARY KEY (key, id)
-) STRICT, WITHOUT ROWID;
-
--- How far each key table of this group is filled: the last row merged into
--- it and how many entries it holds.
-CREATE TABLE shown_row_key_state (
-  kind              TEXT PRIMARY KEY,        -- the table whose rows the key table finds
-  through           INTEGER NOT NULL,
-  entries           INTEGER NOT NULL
-) STRICT, WITHOUT ROWID;
 CREATE INDEX event_session_order ON event(session_pk, session_order, id) WHERE session_pk IS NOT NULL;
 CREATE INDEX event_path_marker ON event(session_pk) WHERE kind IN ('active_leaf', 'active_path_empty', 'active_path_unknown');
 CREATE INDEX event_session ON event(session_pk, position);
@@ -290,6 +270,51 @@ CREATE INDEX event_after_id ON event(after_message_id) WHERE after_message_id IS
 CREATE INDEX event_kind ON event(kind, at);
 CREATE INDEX event_time ON event(at, id);
 CREATE INDEX event_period ON event(at_until - at) WHERE at_until IS NOT NULL;
+CREATE INDEX event_content_group ON event(content_group);
+CREATE INDEX event_stated_id ON event(stated_id) WHERE stated_id IS NOT NULL;
+CREATE INDEX event_stated_session ON event(stated_session) WHERE stated_session IS NOT NULL;
+
+-- One chain's statement of an event that the event is not shown from;
+-- content is the encoded event, then its data.
+CREATE TABLE event_other_parse (
+  input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
+  chain             INTEGER NOT NULL,
+  event_id          TEXT NOT NULL,
+  session_id        TEXT,
+  route             TEXT NOT NULL,
+  position          INTEGER NOT NULL,
+  source_start      INTEGER,
+  source_length     INTEGER CHECK (source_length >= 0),
+  after_message_id  TEXT,
+  kind              TEXT NOT NULL,
+  at                INTEGER,
+  hash              BLOB NOT NULL,
+  imported_sources  TEXT NOT NULL CHECK (json_valid(imported_sources)),
+  content_group     INTEGER NOT NULL REFERENCES content_group(id),
+  content_start     INTEGER NOT NULL,
+  content_length    INTEGER NOT NULL,
+  data_length       INTEGER NOT NULL,
+  PRIMARY KEY (input_pk, chain, event_id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX event_other_parse_id ON event_other_parse(event_id);
+CREATE INDEX event_other_parse_session ON event_other_parse(session_id) WHERE session_id IS NOT NULL;
+CREATE INDEX event_other_parse_group ON event_other_parse(content_group);
+
+-- Every chain's statement of an event: the one each event is shown from,
+-- and the others.
+CREATE VIEW event_parse AS
+SELECT e.input_pk, e.source_chain AS chain, coalesce(e.stated_id, e.id) AS event_id,
+       coalesce(e.stated_session, s.id) AS session_id, e.route,
+       coalesce(e.stated_position, e.position) AS position, e.source_start, e.source_length,
+       coalesce(e.stated_after, e.after_message_id) AS after_message_id, e.kind, e.at, e.hash,
+       coalesce(e.imported_sources, '[]') AS imported_sources,
+       e.content_group, e.content_start, e.content_length, e.data_length
+FROM event e LEFT JOIN session s ON s.pk = e.session_pk
+UNION ALL
+SELECT input_pk, chain, event_id, session_id, route, position, source_start, source_length,
+       after_message_id, kind, at, hash, imported_sources,
+       content_group, content_start, content_length, data_length
+FROM event_other_parse;
 
 -- One document (text that is not a conversation) as readers see it.
 CREATE TABLE document (
@@ -328,13 +353,14 @@ CREATE TABLE document_block (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX document_block_text ON document_block(text_id) WHERE text_id IS NOT NULL;
 
--- One session removed with no surviving row, for the change feed; emptied
--- when a new index instance starts.
-CREATE TABLE removed_session (
+-- One session that is no longer shown because nothing states it any more
+-- (the parse that stated it was replaced by one that does not), for the
+-- change feed; emptied when a new index instance starts.
+CREATE TABLE vanished_session (
   session_id        TEXT PRIMARY KEY,
   commit_number     INTEGER NOT NULL         -- was changed
 ) STRICT;
-CREATE INDEX removed_session_commit_number ON removed_session(commit_number);
+CREATE INDEX vanished_session_commit_number ON vanished_session(commit_number);
 
 -- Every session ID a session is shown as: its own, unless exactly one other
 -- session records it as an alias, and each alias it alone records.

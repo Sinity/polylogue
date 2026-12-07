@@ -261,9 +261,6 @@ fn planned_rows_equal_rows_composed_from_the_parses_present() {
     // both parses.
     assert_eq!(after.planned_messages - before.planned_messages, 17);
     assert_eq!(after.composed_messages - before.composed_messages, 1);
-    // Every event but the one following a message that never arrives
-    // goes in with its step: that one has no message to be placed by.
-    assert_eq!(after.planned_events - before.planned_events, 5);
     fault::arm("write.unplanned", "", Action::Fail, 0, u32::MAX);
     let composed = written(arrivals());
     assert_eq!(
@@ -478,7 +475,7 @@ fn a_recompute_step_with_nothing_queued_leaves_plans_standing() {
 /// before either is written, as an export's deliveries are while the one
 /// before commits: writing the first changes nothing the second's plan
 /// read, so both plans are taken. Two files that each state one event of
-/// one session are planned together likewise.
+/// one session have no plan and change nothing a plan read.
 #[test]
 fn a_part_of_a_parsed_chain_or_of_events_alone_leaves_other_plans_standing() {
     fault::clear();
@@ -537,8 +534,7 @@ fn a_part_of_a_parsed_chain_or_of_events_alone_leaves_other_plans_standing() {
             after.plans_taken - before.plans_taken,
             after.plans_made_again - before.plans_made_again
         ),
-        (4, 0)
+        (2, 0)
     );
     assert_eq!(after.planned_messages - before.planned_messages, 2);
-    assert_eq!(after.planned_events - before.planned_events, 2);
 }

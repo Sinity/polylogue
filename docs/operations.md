@@ -14,7 +14,7 @@ Polylogue runs as one resident daemon per archive, `polylogue daemon [--until-id
 1. raises the open-file limit;
 2. takes the archive lock, an exclusive `flock` on `<archive>/lock` opened through the resolved directory path, and writes its pid into it; a second daemon on the same archive, by any path, exits 1 naming the pid of the daemon that has the lock;
 3. reads `archive/archive.json` and opens `inputs.db`, `authored.db`, `queries.db` and `vectors.db`, adding to each the tables added since its format number, or refuses with exit 78 when a file is newer than this build or differs from every declared schema, naming the file and what differs; the refused file is left exactly as it was, and a home in an earlier layout is refused the same way ([archive.md#evolution](archive.md#evolution));
-4. opens `index/index.db` at its saved commit numbers, applying a release's in-place steps and emptying the table groups whose rules changed, or creates the empty current index when there is none ([the index file](architecture.md#durability));
+4. opens `index/index.db` at its saved commit numbers, emptying the table groups whose tables or rules changed, or creates the empty current index when there is none ([the index file](architecture.md#durability));
 5. opens the newest segment at its last recorded blob, or stops when the segment holds more than an unfinished store past it ([restoring one archive file](#restoring-one-archive-file));
 6. binds the socket, serves requests, then starts its work.
 

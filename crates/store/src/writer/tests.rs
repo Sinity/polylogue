@@ -28,6 +28,7 @@ mod batches;
 mod build_upkeep;
 mod capture_commits;
 mod empty_source;
+mod event_statements;
 mod extent_checkpoint;
 mod hook_catch_up;
 mod index_writer;

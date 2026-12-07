@@ -411,9 +411,9 @@ fn index_opens(snapshot: &Snapshot) -> std::result::Result<(), String> {
     let columns = columns_differ(&conn, "main", &fresh, "main");
     let named = |group: &str| {
         format!(
-            "index group `{group}` of schema snapshot {} changed without a new rule version or an \
-             in-place step{}. Raise its rule version in crates/store/src/schema/groups.rs or add \
-             a step to crates/store/src/schema/steps.rs, then record the next snapshot with `{RECORD}`.",
+            "index group `{group}` of schema snapshot {} changed without a new rule version{}. \
+             Raise its rule version in crates/store/src/schema/groups.rs, then record the next \
+             snapshot with `{RECORD}`.",
             snapshot.number,
             if columns.is_empty() {
                 String::new()
@@ -496,78 +496,13 @@ fn every_recorded_schema_snapshot_opens_with_this_build() {
 }
 
 #[test]
-fn message_source_upgrade_keeps_the_parse_named_by_the_old_byte_range() {
-    let old = snapshots(&snapshots_dir())
-        .into_iter()
-        .find(|s| s.number == 12)
-        .unwrap();
-    let conn = Connection::open_in_memory().unwrap();
-    crate::sql_functions::register(&conn).unwrap();
-    conn.pragma_update(None, "foreign_keys", true).unwrap();
-    for (_, _, sql) in old.groups {
-        conn.execute_batch(&sql).unwrap();
-    }
-    conn.execute_batch(
-        "INSERT INTO input_key(pk, id) VALUES (1, 'capture');
-         INSERT INTO session(pk, id, origin, native_id, kind, commit_number)
-            VALUES (1, 'codex:shown', 'codex', 'shown', 'main', 1);
-         INSERT INTO session_alias(input_pk, chain, session_id, alias)
-            VALUES (1, 1, 'codex:shown', 'codex:original');
-         INSERT INTO content_group(id, hash, length, body) VALUES (1, X'AB', 1, X'00');
-         INSERT INTO message_parse(input_pk, chain, message_id, session_id, source_start, source_length,
-             position, record_position, route, finish_state, id_kind, hash, layout, content_group,
-             content_start, content_length)
-         VALUES (1, 1, 'codex:original~answer', 'codex:original', 10, 3, 1, 1, 'live', 'complete', 'native', X'01', X'', 1, 0, 1),
-                (1, 1, 'codex:shown~answer', 'codex:shown', 20, 3, 2, 2, 'live', 'complete', 'native', X'01', X'', 1, 0, 1),
-                (1, 1, 'codex:ordinary', 'codex:shown', 20, 3, 3, 3, 'live', 'complete', 'native', X'02', X'', 1, 0, 1),
-                (1, 1, 'codex:8:original#answer', 'codex:original', 40, 3, 4, 4, 'live', 'complete', 'native', X'03', X'', 1, 0, 1);
-         INSERT INTO message(pk, id, session_pk, session_order, role, written_by, input_pk,
-             version_hash, source_chain, source_start, source_length)
-         VALUES (1, 'codex:shown~answer', 1, X'00', 'user', 'human', 1, X'01', 1, 10, 3),
-                (2, 'codex:ordinary', 1, X'01', 'user', 'human', 1, X'02', 1, 20, 3),
-                (3, 'codex:5:shown#answer', 1, X'02', 'user', 'human', 1, X'03', 1, 40, 3);",
-    )
-    .unwrap();
-    conn.execute_batch(include_str!("../index/message_source.sql"))
-        .unwrap();
-    let selected = conn
-        .prepare(
-            "SELECT m.source_message_id, p.message_id, p.source_start
-             FROM message m JOIN message_parse p ON p.input_pk=m.input_pk AND p.chain=m.source_chain
-                AND p.message_id=coalesce(m.source_message_id, m.id) AND p.hash=m.version_hash
-             ORDER BY m.pk",
-        )
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<(Option<String>, String, i64)>>>()
-        .unwrap();
-    assert_eq!(
-        selected,
-        [
-            (
-                Some("codex:original~answer".into()),
-                "codex:original~answer".into(),
-                10
-            ),
-            (None, "codex:ordinary".into(), 20),
-            (
-                Some("codex:8:original#answer".into()),
-                "codex:8:original#answer".into(),
-                40
-            ),
-        ],
-    );
-}
-
-#[test]
 fn the_newest_snapshot_is_the_current_schema() {
     let mut all = snapshots(&snapshots_dir());
     let newest = all.pop().expect("no schema snapshot is recorded");
     assert!(
         newest.same_layout(&current()),
-        "the schema files differ from schema snapshot {}. Make the change an addition, a raised \
-         rule version or a step, then record the next snapshot with `{RECORD}` (docs/archive.md, \
+        "the schema files differ from schema snapshot {}. Make the change an addition or a raised \
+         rule version, then record the next snapshot with `{RECORD}` (docs/archive.md, \
          \"How the stored layout changes\").",
         newest.number,
     );
@@ -662,75 +597,4 @@ fn recorder_appends_changed_sql_and_preserves_the_previous_layout() {
     assert!(root.join("3/index/search.sql").exists());
     assert!(!root.join("3/index/parse.sql").exists());
     assert!(snapshots(&root)[2].same_layout(&next));
-}
-
-#[test]
-fn block_layout_upgrade_preserves_source_positions_and_unsigned_counts() {
-    let snapshot = snapshots(&snapshots_dir())
-        .into_iter()
-        .find(|snapshot| snapshot.number == 13)
-        .unwrap();
-    let conn = Connection::open_in_memory().unwrap();
-    crate::sql_functions::register(&conn).unwrap();
-    let mut versions = BTreeMap::new();
-    for (name, rule, sql) in snapshot.groups {
-        conn.execute_batch(&sql).unwrap();
-        versions.insert(
-            name.clone(),
-            GroupIdentity {
-                sql: blake3::hash(statement(&sql).as_bytes()).to_hex()[..32].to_owned(),
-                rule,
-            },
-        );
-    }
-    crate::meta_set(
-        &conn,
-        "group_versions",
-        serde_json::to_string(&versions).unwrap(),
-    )
-    .unwrap();
-    conn.execute_batch(
-        "INSERT INTO input_key(pk,id) VALUES (1,'capture');
-         INSERT INTO session(pk,id,origin,native_id,kind,commit_number)
-            VALUES (1,'codex:s','codex','s','main',1);
-         INSERT INTO content_group(id,hash,length,body) VALUES (1,X'01',1,X'00');
-         INSERT INTO message_parse(input_pk,chain,message_id,session_id,source_start,source_length,
-             position,record_position,route,finish_state,id_kind,hash,layout,content_group,content_start,content_length)
-         VALUES (1,1,'codex:a','codex:s',0,1,0,0,'live','complete','native',X'02',CAST('[2,[0,1]]' AS BLOB),1,0,1),
-                (1,1,'codex:b','codex:s',1,1,1,0,'live','complete','native',X'03',CAST('[18446744073709551615,[18446744073709551614]]' AS BLOB),1,0,1);
-         INSERT INTO message(pk,id,session_pk,session_order,role,written_by,input_pk,layout)
-         VALUES (1,'codex:a',1,X'00','user','human',1,NULL),
-                (2,'codex:b',1,X'01','user','human',1,CAST('[18446744073709551615,[18446744073709551614]]' AS BLOB));
-         INSERT INTO block(message_pk,session_pk,position,kind,content_group,content_start,content_length,source_position)
-         VALUES (2,1,0,'text',1,0,1,'18446744073709551614');",
-    )
-    .unwrap();
-    assert_eq!(check_groups(&conn).unwrap(), GroupCheck::Current);
-    let dense: i64 = conn
-        .query_row(
-            "SELECT block_shape FROM message_parse WHERE message_id='codex:a'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(dense, 2);
-    let sparse: crate::encoding::ParseLayout = conn
-        .query_row(
-            "SELECT block_shape FROM message_parse WHERE message_id='codex:b'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let shown =
-        crate::ordered_blocks::selection(&conn, 2, &[1; 32], Some("18446744073709551615"), 1, true)
-            .unwrap();
-    assert_eq!(sparse.selection(&[1; 32]).unwrap(), shown);
-    let count: String = conn
-        .query_row(
-            "SELECT original_blocks FROM message WHERE pk=2",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(count, u64::MAX.to_string());
 }

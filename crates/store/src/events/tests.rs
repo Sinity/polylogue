@@ -43,11 +43,7 @@ fn unreadable_event_coordinates_are_stored_value_failures() {
             5,
             Some("negative event source coordinate"),
         ),
-        (
-            "UPDATE event_parse SET source_start=-1,source_length=2",
-            3,
-            None,
-        ),
+        ("UPDATE event SET source_start=-1,source_length=2", 3, None),
     ] {
         // An event the writer stored with its byte range and the archive
         // extent its commit is read from; the change below corrupts it.

@@ -90,7 +90,7 @@ fn finished(out: &Output, stage: &str) -> serde_json::Value {
 fn a_recomputed_group_finishes_as_a_stage_and_keeps_its_rows() {
     let (_dir, env, _daemon) = archive();
     let before = rows(&env);
-    for group in ["session", "summary"] {
+    for group in ["summary", "live"] {
         let out = cli(&env, &["--json", "dev", "recompute", group]);
         let stage = format!("recomputing the {group} tables");
         finished(&out, &stage);
@@ -130,7 +130,7 @@ fn an_unknown_group_or_origin_is_refused_with_the_valid_names() {
     let out = cli(&env, &["--json", "dev", "recompute", "everything"]);
     assert!(!out.status.success(), "{out:?}");
     let text = String::from_utf8_lossy(&out.stdout);
-    for group in ["session", "summary", "live", "capture_facts", "search"] {
+    for group in ["summary", "live", "capture_facts", "search"] {
         assert!(text.contains(group), "{group} missing from {text}");
     }
     let out = cli(&env, &["--json", "dev", "reparse", "nowhere"]);

@@ -119,8 +119,7 @@ An upgrade is a version change in `status` and, when a release changed a parser 
 |---|---|---|
 | no storage change | restart, continue from committed state | down for the restart |
 | a parser's version | that origin's chains become pending and are parsed again, newest first, with live files still first | each chain's earlier parse serves until its new parse replaces it; replies and `status` say how many files are being read again |
-| a renamed or added index column, table or index | an in-place step at open | down for the restart |
-| what an index table group's rows mean | the group and the groups that depend on it are emptied and computed again, newest first ([index groups](architecture.md#the-indexs-table-groups)) | the other groups serve; replies name what is missing and `status` shows the recompute with its time left |
+| an index table group's tables or what its rows mean | the group and the groups that depend on it are emptied and computed again, newest first ([index groups](architecture.md#the-indexs-table-groups)) | the other groups serve; replies name what is missing and `status` shows the recompute with its time left |
 | the index's `base` group | rebuilding the index: catch-up from an empty index | recent sessions across source formats appear as their rows commit |
 | a table, index or nullable column added to an archive file | added in place at open; stored rows are untouched | down for the restart |
 | an archive file newer than the binary, or in a layout the binary does not read | refused, exit 78, not restarted; the files are left as they were | down |

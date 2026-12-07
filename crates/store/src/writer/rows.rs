@@ -220,6 +220,17 @@ pub(crate) fn finish(
     if touched.capture_counts_changed {
         crate::meta_set(tx, crate::read::CAPTURE_COUNTS_POSITION, counter)?;
     }
+    // A chain replaced in this transaction has made its new statements:
+    // what it stated before and not again leaves.
+    for ((input_pk, chain), restated) in std::mem::take(&mut touched.replaced) {
+        super::session_rows::withdraw_unrestated_events(
+            tx,
+            input_pk,
+            chain,
+            &restated,
+            &mut touched,
+        )?;
+    }
     // The names the transaction wrote under beyond those its parts state
     // (a deleted parse's sessions and messages, another chain's messages,
     // sessions composed whole): a plan read before this commit was made
@@ -231,7 +242,7 @@ pub(crate) fn finish(
         wrote.sessions.insert(session.clone());
         wrote.messages.insert(message.clone());
     }
-    for (_, event) in &touched.events {
+    for event in touched.events.keys() {
         wrote.messages.insert(super::plan::event_name(event));
     }
     wrote

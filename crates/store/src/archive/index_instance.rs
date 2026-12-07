@@ -66,7 +66,7 @@ fn begin(
             scope.begin_reset()?;
         }
         rotate(&tx)?;
-        tx.execute("DELETE FROM removed_session", [])?;
+        tx.execute("DELETE FROM vanished_session", [])?;
         crate::meta_set(&tx, "boot_id", boot)?;
         tx.commit()?;
         if let Some(scope) = scope {

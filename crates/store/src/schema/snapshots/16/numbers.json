@@ -1,7 +1,7 @@
 {
   "formats": {
     "authored": 1,
-    "inputs": 1,
+    "inputs": 3,
     "queries": 1,
     "vectors": 1
   },
@@ -12,11 +12,7 @@
     ],
     [
       "parse",
-      1
-    ],
-    [
-      "session",
-      1
+      2
     ],
     [
       "summary",

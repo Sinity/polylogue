@@ -8,9 +8,9 @@
 //!
 //! The index is derived. Its tables are in groups ([`groups`]), each with an
 //! identity of its SQL and a rule version kept in the index's meta. Opening
-//! applies pending in-place steps ([`steps`]), drops and recreates a group
-//! whose identity differs (with the groups that depend on it), and queues its
-//! recompute while the other groups keep serving. A changed base group starts
+//! drops and recreates a group whose identity differs (with the groups that
+//! depend on it), and queues its recompute while the other groups keep
+//! serving. A stored group is never converted in place. A changed base group starts
 //! the index empty. No CHECK lists enum values: the row codecs check them.
 
 use crate::source::ArchiveSchema;
@@ -20,14 +20,12 @@ use std::collections::HashSet;
 
 pub mod archive_file;
 pub mod groups;
-pub mod steps;
 
 pub use groups::{
-    BASE_VERSION, CAPTURE_FACTS_VERSION, COMPOSITION_VERSION, GROUPS, Group, GroupCheck,
-    GroupIdentity, LIVE_VERSION, PARSE_ROWS_VERSION, SEARCH_VERSION, SUMMARY_TABLES_VERSION,
-    check_groups, create_index, identity,
+    BASE_VERSION, CAPTURE_FACTS_VERSION, GROUPS, Group, GroupCheck, GroupIdentity, LIVE_VERSION,
+    PARSE_ROWS_VERSION, SEARCH_VERSION, SUMMARY_TABLES_VERSION, check_groups, create_index,
+    identity,
 };
-pub use steps::{InPlaceStep, STEPS};
 
 /// The SQLite `application_id` of every Polylogue file ("PLG1").
 pub const FORMAT_ID: i32 = 0x504c_4731;

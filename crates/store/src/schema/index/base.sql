@@ -8,7 +8,6 @@
 -- (the commit numbers of inputs.db and authored.db it has taken in),
 -- `commit_number`, `index_instance`, `cursor_key` (the secret that seals read
 -- cursors), `boot_id`, `group_versions` (JSON map of group name to identity),
--- `in_place_steps` (JSON list of the in-place step names applied, OPEN.md),
 -- `search_files`, `search_set`, `summary_versions`, `parsing_position`,
 -- `import_observation_position`, `relationship_revision`,
 -- `session_ancestry_revision`, `index_rebuild` (why it replaced the index

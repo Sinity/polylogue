@@ -898,15 +898,15 @@ impl Operation for SelectionNote {
 }
 
 /// The table groups `dev recompute` refills: those with a recompute step
-/// (layout/GROUPS.md). `base` and `parse` are refilled by starting the index
-/// empty and by `dev reparse`.
-const RECOMPUTED: &[&str] = &["session", "summary", "live", "capture_facts", "search"];
+/// (layout/GROUPS.md). `base` and `parse` (which holds the session rows)
+/// are refilled by starting the index empty and by `dev reparse`.
+const RECOMPUTED: &[&str] = &["summary", "live", "capture_facts", "search"];
 
 /// `dev recompute GROUP`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecomputeArguments {
-    /// The table group: session, summary, live, capture_facts or search
+    /// The table group: summary, live, capture_facts or search
     #[schemars(extend("argument_form" = "positional"))]
     pub group: String,
 }

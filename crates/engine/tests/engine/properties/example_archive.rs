@@ -392,7 +392,6 @@ fn a_rebuild_leaves_one_index() {
             "message",
             "block",
             "tool_call",
-            "link_statement",
             "session_link",
             "event",
         ]
