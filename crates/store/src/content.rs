@@ -114,7 +114,9 @@ impl ResidentGroups {
 /// row.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Group {
+    #[serde(with = "crate::encoding::bytes_as_text")]
     pub(crate) hash: [u8; 32],
+    #[serde(with = "crate::encoding::bytes_as_text")]
     pub(crate) body: Vec<u8>,
 }
 
