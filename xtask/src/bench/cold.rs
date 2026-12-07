@@ -20,7 +20,12 @@
 //! cold run kept, with its index removed: the daemon rebuilds the index
 //! from the stored originals through its ordinary catch-up, timed to
 //! converged the same way.
-use super::daemon::{self, Accounting, Client, Limits, Unit, Wrapper};
+//!
+//! `bench reparse --archive DIR` starts from a copy of a converged archive
+//! with its index, every chain marked as parsed by another parser (the state
+//! a parser version change leaves), and times the daemon's catch-up to
+//! converged.
+use super::daemon::{self, Accounting, Client, Limits, MemoryEvents, Unit, Wrapper};
 use super::results::{self, Figures, Results};
 use super::sample::Sample;
 use serde_json::{Value, json};
@@ -104,6 +109,48 @@ pub struct ReindexArgs {
     pub cold: ColdArgs,
 }
 
+#[derive(Debug, Clone, clap::Args)]
+pub struct ReparseArgs {
+    /// A converged archive with its index, kept by `bench cold
+    /// --keep-archive` or `bench reindex --keep-archive` on the same sample.
+    /// It is copied whole.
+    #[arg(long)]
+    pub archive: PathBuf,
+    /// Only the chains of this input format (an origin name such as
+    /// `claude-code` or `claude-code-side`) are marked, as when one parser's
+    /// version moves. Repeat for several; by default every chain is.
+    #[arg(long = "origin", value_parser = origin_name)]
+    pub origins: Vec<String>,
+    #[command(flatten)]
+    pub cold: ColdArgs,
+}
+
+/// An origin name: lowercase letters, digits and hyphens.
+fn origin_name(text: &str) -> Result<String, String> {
+    if !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        Ok(text.to_owned())
+    } else {
+        Err(format!("{text:?} is not an origin name"))
+    }
+}
+
+/// What a daemon workload starts from.
+#[derive(Debug, Clone, Copy)]
+pub enum Start<'a> {
+    /// A fresh archive, the sample's files discovered and its exports
+    /// offered; with stops, a restart run.
+    Sample,
+    /// A kept archive's stored record without its index.
+    StoredRecord(&'a ReindexArgs),
+    /// A kept archive with its index, its chains marked as parsed by
+    /// another parser.
+    ParsedAgain(&'a ReparseArgs),
+}
+
 /// Whether a directory entry's name matches an index pattern.
 pub fn index_entry(name: &str, pattern: &str) -> bool {
     match pattern.strip_suffix('*') {
@@ -112,7 +159,8 @@ pub fn index_entry(name: &str, pattern: &str) -> bool {
     }
 }
 
-/// Copies the archive without its derived index, returning the omitted names.
+/// Copies the archive without its derived index, returning the omitted names
+/// (none when the archive was kept without its index).
 pub fn copy_without_index(
     source: &Path,
     destination: &Path,
@@ -128,12 +176,6 @@ pub fn copy_without_index(
         } else {
             retained.push(entry.path());
         }
-    }
-    if omitted.is_empty() {
-        return Err(format!(
-            "nothing in {} matched the index patterns {patterns:?}",
-            source.display(),
-        ));
     }
     fs::create_dir(destination).map_err(|e| format!("{}: {e}", destination.display()))?;
     let output = Command::new("cp")
@@ -891,6 +933,42 @@ fn import_all(
     *done.lock().expect("import end") = Some(started.elapsed().as_secs_f64());
 }
 
+/// Marks the chains of an index copy (of `origins`' input formats, or every
+/// chain) as parsed by another parser, the state a new parser version opens
+/// to: the parser version `dev reparse` leaves (empty), written before the
+/// daemon opens the copy so that its first catch-up sweep finds them all.
+/// Returns how many chains.
+pub fn mark_parsed_by_another_parser(index: &Path, origins: &[String]) -> Result<u64, String> {
+    let only = if origins.is_empty() {
+        String::new()
+    } else {
+        // Names are checked by `origin_name`: no quote can occur.
+        let names: Vec<String> = origins.iter().map(|o| format!("'{o}'")).collect();
+        format!(
+            " WHERE input_pk IN (SELECT pk FROM input_key WHERE origin IN ({}))",
+            names.join(",")
+        )
+    };
+    let output = Command::new("sqlite3")
+        .arg(index)
+        .arg(format!(
+            "UPDATE parse_state SET parser_version = ''{only}; SELECT changes();"
+        ))
+        .output()
+        .map_err(|e| format!("sqlite3: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "marking the chains of {} as parsed by another parser: {}",
+            index.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .map_err(|e| format!("sqlite3 counted no changed chains: {e}"))
+}
+
 /// A word worth searching for in a title: its longest alphabetic run of
 /// five letters or more.
 pub fn search_word(title: &str) -> Option<String> {
@@ -1036,6 +1114,26 @@ pub fn accounting_figures(
     );
 }
 
+/// How often the daemon's memory reached the unit's limits.
+pub fn memory_figures(figures: &mut Figures, events: MemoryEvents) {
+    figures.work("memory.max_events", Some(events.max as f64));
+    figures.work("memory.high_events", Some(events.high as f64));
+    figures.work("memory.oom_kills", Some(events.oom_kill as f64));
+}
+
+/// Where the daemon's time went, from what it printed at exit: seconds per
+/// pipeline stage, and CPU seconds per kind of thread (the index writer is
+/// `writer`, the parse workers `parse`).
+pub fn exit_timing_figures(figures: &mut Figures, log: &str) {
+    let (stages, threads) = daemon::exit_timings(log);
+    for (stage, seconds) in stages {
+        figures.time(format!("stage.{stage}_seconds"), Some(seconds));
+    }
+    for (thread, seconds) in threads {
+        figures.work(format!("thread.{thread}_cpu_seconds"), Some(seconds));
+    }
+}
+
 fn store_number(status: &Value, field: &str) -> Option<u64> {
     status["store"][field].as_u64()
 }
@@ -1094,7 +1192,7 @@ impl Regain {
 pub fn run(
     args: &ColdArgs,
     stops: &[StopAt],
-    from: Option<&ReindexArgs>,
+    start: Start<'_>,
     binary: &Path,
     wrapper: Wrapper,
     out: Option<&Path>,
@@ -1109,30 +1207,59 @@ pub fn run(
         cpus: args.cpus.clone(),
         priority: args.priority.clone(),
     };
-    let workload = match (from, stops.is_empty()) {
-        (Some(_), _) => "reindex",
-        (None, true) => "cold",
-        (None, false) => "restart",
+    let workload = match (start, stops.is_empty()) {
+        (Start::StoredRecord(_), _) => "reindex",
+        (Start::ParsedAgain(_), _) => "reparse",
+        (Start::Sample, true) => "cold",
+        (Start::Sample, false) => "restart",
     };
-    let capture_sample = from.is_none().then_some(&sample);
+    let from_sample = matches!(start, Start::Sample);
+    let capture_sample = from_sample.then_some(&sample);
     let mut run = Run::prepare(workload, capture_sample, &out, binary, limits, wrapper)?;
-    // A reindex starts from stored originals alone, including stored exports.
+    // A reindex and a reparse start from stored originals alone, including
+    // stored exports; a reparse keeps the index they were parsed into, every
+    // chain marked as parsed by another parser.
     let mut removed_index = Vec::new();
-    let daemon_args: &[&str] = if let Some(from) = from {
-        removed_index = copy_without_index(&from.archive, &run.archive, &from.index)?;
-        &["--no-sources"]
-    } else {
-        &[]
+    let mut reparsed_chains = None;
+    let external_index = match start {
+        Start::Sample => None,
+        Start::StoredRecord(from) => {
+            removed_index = copy_without_index(&from.archive, &run.archive, &from.index)?;
+            None
+        }
+        Start::ParsedAgain(from) => {
+            if !from.archive.join("index").exists() {
+                return Err(format!(
+                    "{} holds no index to parse again; keep one with `bench reindex --keep-archive`",
+                    from.archive.display()
+                ));
+            }
+            let index = copy_archive(
+                &from.archive,
+                &run.archive,
+                args.index_root
+                    .as_deref()
+                    .map(|root| (root, run.id.as_str())),
+            )?;
+            reparsed_chains = Some(mark_parsed_by_another_parser(
+                &run.archive.join("index/index.db"),
+                &from.origins,
+            )?);
+            index
+        }
     };
-    let external_index = args
-        .index_root
-        .as_ref()
-        .map(|root| place_index(&run.archive, root, &run.id))
-        .transpose()?;
-    let exports: Vec<String> = if from.is_some() {
-        Vec::new()
-    } else {
+    let daemon_args: &[&str] = if from_sample { &[] } else { &["--no-sources"] };
+    let external_index = match (external_index, &args.index_root, start) {
+        (Some(index), _, _) => Some(index),
+        (None, Some(root), Start::Sample | Start::StoredRecord(_)) => {
+            Some(place_index(&run.archive, root, &run.id)?)
+        }
+        (None, _, _) => None,
+    };
+    let exports: Vec<String> = if from_sample {
         sample.exports.clone()
+    } else {
+        Vec::new()
     };
     let binary_json = results::binary(&run.client.binary, true)?;
     let load = devkit::bench::LoadMonitor::start()?;
@@ -1186,6 +1313,8 @@ pub fn run(
     let mut restarts: Vec<Value> = Vec::new();
     let mut regain: Option<Regain> = None;
     let mut probes = 0u64;
+    // Memory limit events of the daemons that ended, and of the running one.
+    let (mut memory_ended, mut memory_now) = (MemoryEvents::default(), MemoryEvents::default());
     let outcome = loop {
         thread::sleep(Duration::from_secs(args.poll_seconds));
         let seconds = started.elapsed().as_secs_f64();
@@ -1200,6 +1329,9 @@ pub fn run(
             newest: activity.newest,
         };
         writeln!(progress, "{}", observation.to_json()).map_err(|e| e.to_string())?;
+        if let Some(events) = unit.memory_events() {
+            memory_now = events;
+        }
         let status = observation.status.clone().unwrap_or(Value::Null);
         observations.push(observation);
         if let Some(back) = &regain
@@ -1208,8 +1340,11 @@ pub fn run(
             regain = None;
         }
         if let Some(at) = pending.pop_front_if(|at| at.reached(seconds, &status, sample.bytes)) {
+            memory_now = unit.memory_events().unwrap_or(memory_now);
             signal(pid, libc::SIGKILL);
             unit.wait_exited(Duration::from_secs(60));
+            memory_ended = memory_ended.add(memory_now);
+            memory_now = MemoryEvents::default();
             unit_pressure = unit_pressure.add(unit.pressure().unwrap_or_default());
             accounting = accounting.add(unit.finish(None, Duration::from_secs(5)));
             let launched = started.elapsed().as_secs_f64();
@@ -1259,7 +1394,9 @@ pub fn run(
     let log_mark = daemon::log_length(&run.log);
     stop.store(true, Ordering::Relaxed);
     unit_pressure = unit_pressure.add(unit.pressure().unwrap_or_default());
+    memory_now = unit.memory_events().unwrap_or(memory_now);
     accounting = accounting.add(unit.finish(pid, Duration::from_secs(600)));
+    let memory_events = memory_ended.add(memory_now);
     // What else ran over the run, from the host's totals less the unit's.
     let (host_after, host_pressure_after) = (daemon::Host::now(), daemon::Pressure::host());
     let accounted_seconds = started.elapsed().as_secs_f64();
@@ -1290,13 +1427,14 @@ pub fn run(
         .find_map(|o| o.status.clone())
         .unwrap_or(Value::Null);
     let mut figures = Figures::default();
-    let input_bytes = if from.is_some() {
-        store_number(&last_status, "stored_bytes")
-    } else {
+    let input_bytes = if from_sample {
         Some(sample.bytes)
+    } else {
+        store_number(&last_status, "stored_bytes")
     }
     .filter(|bytes| *bytes > 0);
     accounting_figures(&mut figures, accounting, instructions, input_bytes);
+    memory_figures(&mut figures, memory_events);
     if let Some((files, input)) = observations
         .last()
         .map(|o| &o.archive_files)
@@ -1312,6 +1450,7 @@ pub fn run(
     // The writer's own record, with the per-message and per-byte figures
     // that compare runs of any size.
     let shutdown_log = daemon::log_after(&run.log, log_mark);
+    exit_timing_figures(&mut figures, &shutdown_log);
     let writer = daemon::writer_record(&shutdown_log);
     for (name, value) in &writer {
         if name.starts_with("time.") {
@@ -1397,6 +1536,9 @@ pub fn run(
             .map(|(r, o)| r - o);
         figures.time(format!("import.{index}.seconds"), took);
     }
+    if let Some(chains) = reparsed_chains {
+        figures.work("reparse.chains", Some(chains as f64));
+    }
     for (index, restart) in restarts.iter().enumerate() {
         figures.time(
             format!("restart.{index}.back_where_it_was_seconds"),
@@ -1439,8 +1581,9 @@ pub fn run(
             "index_removed": removed_index,
             "external_index": external_index.as_ref().map(|index| index.path()),
             "input_bytes": input_bytes,
-            "input_basis": if from.is_some() { "stored originals" } else { "sample files" },
+            "input_basis": if from_sample { "sample files" } else { "stored originals" },
             "imports": imports,
+            "chains_parsed_again": reparsed_chains,
             "imports_returned_seconds": imports_done,
             "incomplete_imports": incomplete_imports,
             "accepted_inputs_settled_seconds": found.converged.filter(|_| !complete_imports),

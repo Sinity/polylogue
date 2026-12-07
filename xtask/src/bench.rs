@@ -2,7 +2,7 @@
 //!
 //! `inventory` lists the population (a home and its exports) and `sample`
 //! draws nested, deterministic samples from it. The workloads (`cold`,
-//! `restart`, `reindex`, `appends`, `start`) drive the shipped `polylogue`
+//! `restart`, `reindex`, `reparse`, `appends`, `start`) drive the shipped `polylogue`
 //! binary as a black box through its command line and `status --json`, its
 //! daemon in a transient systemd unit under the run's limits. Each run
 //! writes one results file
@@ -89,6 +89,9 @@ pub enum Workload {
     /// A kept archive with its index removed, rebuilt by the daemon's
     /// catch-up to converged.
     Reindex(cold::ReindexArgs),
+    /// A kept archive with its index, every origin parsed again as after a
+    /// parser version change, to converged.
+    Reparse(cold::ReparseArgs),
 }
 
 impl Workload {
@@ -99,6 +102,7 @@ impl Workload {
             Workload::Appends(a) => a.binary.as_deref(),
             Workload::Start(a) => a.binary.as_deref(),
             Workload::Reindex(a) => a.cold.binary.as_deref(),
+            Workload::Reparse(a) => a.cold.binary.as_deref(),
         }
     }
 
@@ -117,13 +121,18 @@ impl Workload {
             .ok_or("--binary names the executable to measure")?;
         let measuring = daemon::Wrapper::default_for_measuring;
         match self {
-            Workload::Cold(a) => {
-                cold::run(a, &[], None, binary, wrapper.unwrap_or_else(measuring), out)
-            }
+            Workload::Cold(a) => cold::run(
+                a,
+                &[],
+                cold::Start::Sample,
+                binary,
+                wrapper.unwrap_or_else(measuring),
+                out,
+            ),
             Workload::Restart(a) => cold::run(
                 &a.cold,
                 &a.at,
-                None,
+                cold::Start::Sample,
                 binary,
                 wrapper.unwrap_or_else(measuring),
                 out,
@@ -135,7 +144,15 @@ impl Workload {
             Workload::Reindex(a) => cold::run(
                 &a.cold,
                 &a.at,
-                Some(a),
+                cold::Start::StoredRecord(a),
+                binary,
+                wrapper.unwrap_or_else(measuring),
+                out,
+            ),
+            Workload::Reparse(a) => cold::run(
+                &a.cold,
+                &[],
+                cold::Start::ParsedAgain(a),
                 binary,
                 wrapper.unwrap_or_else(measuring),
                 out,
@@ -215,6 +232,7 @@ pub enum BenchCommand {
     Appends(appends::AppendsArgs),
     Start(start::StartArgs),
     Reindex(cold::ReindexArgs),
+    Reparse(cold::ReparseArgs),
     /// Run a workload for two builds in alternation, then compare them.
     Pair {
         /// `LABEL=PATH` of the base build.
@@ -472,6 +490,9 @@ pub fn execute(options: Bench) -> ExitCode {
             .run(None, None, None)
             .and_then(|p| report(&p)),
         BenchCommand::Reindex(a) => Workload::Reindex(a)
+            .run(None, None, None)
+            .and_then(|p| report(&p)),
+        BenchCommand::Reparse(a) => Workload::Reparse(a)
             .run(None, None, None)
             .and_then(|p| report(&p)),
         BenchCommand::Pair {

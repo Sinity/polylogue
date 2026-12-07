@@ -446,6 +446,19 @@ impl Unit {
         })
     }
 
+    /// How often the unit's memory reached its limits so far (its cgroup's
+    /// `memory.events`); `None` once the cgroup is gone.
+    pub fn memory_events(&self) -> Option<MemoryEvents> {
+        let group = systemctl(&["show", &self.name, "-p", "ControlGroup", "--value"]).ok()?;
+        let path = Path::new("/sys/fs/cgroup")
+            .join(group.trim_start_matches('/'))
+            .join("memory.events");
+        (!group.is_empty())
+            .then(|| fs::read_to_string(path).ok())
+            .flatten()
+            .map(|text| MemoryEvents::parse(&text))
+    }
+
     fn show(&self) -> BTreeMap<String, String> {
         systemctl(&[
             "show",
@@ -527,6 +540,45 @@ impl Drop for Unit {
         if !self.stopped {
             self.kill("SIGKILL");
             self.unload();
+        }
+    }
+}
+
+/// Counts from a cgroup's `memory.events`: reclaim forced above
+/// `MemoryHigh`, allocations that reached `MemoryMax`, and processes the
+/// kernel killed for memory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemoryEvents {
+    pub high: u64,
+    pub max: u64,
+    pub oom_kill: u64,
+}
+
+impl MemoryEvents {
+    pub fn parse(text: &str) -> MemoryEvents {
+        let count = |key: &str| {
+            text.lines()
+                .find_map(|line| {
+                    line.strip_prefix(key)?
+                        .strip_prefix(' ')?
+                        .trim()
+                        .parse()
+                        .ok()
+                })
+                .unwrap_or(0)
+        };
+        MemoryEvents {
+            high: count("high"),
+            max: count("max"),
+            oom_kill: count("oom_kill"),
+        }
+    }
+
+    pub fn add(self, other: MemoryEvents) -> MemoryEvents {
+        MemoryEvents {
+            high: self.high + other.high,
+            max: self.max + other.max,
+            oom_kill: self.oom_kill + other.oom_kill,
         }
     }
 }
@@ -882,6 +934,38 @@ pub fn writer_record(log: &str) -> BTreeMap<String, f64> {
         );
     }
     figures
+}
+
+/// What the daemon printed at exit under `POLYLOGUE_TIMING_WORKERS`: the
+/// seconds of each pipeline stage, and the CPU seconds of its threads by
+/// kind (`polylogue-parse-3` counts as `parse`).
+pub fn exit_timings(log: &str) -> (BTreeMap<String, f64>, BTreeMap<String, f64>) {
+    let Some(record) = log.lines().rev().find_map(|line| {
+        let at = line.find("{\"pipeline_timings\"")?;
+        serde_json::from_str::<Value>(&line[at..]).ok()
+    }) else {
+        return Default::default();
+    };
+    let stages = record["pipeline_timings"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(stage, seconds)| Some((stage.clone(), seconds.as_f64()?)))
+        .collect();
+    let mut threads = BTreeMap::new();
+    for worker in record["workers"].as_array().into_iter().flatten() {
+        let (Some(name), Some(cpu)) = (worker["name"].as_str(), worker["cpu_seconds"].as_f64())
+        else {
+            continue;
+        };
+        let name = name.strip_prefix("polylogue-").unwrap_or(name);
+        let kind = name
+            .rsplit_once('-')
+            .filter(|(_, n)| n.chars().all(|c| c.is_ascii_digit()))
+            .map_or(name, |(kind, _)| kind);
+        *threads.entry(kind.to_owned()).or_insert(0.0) += cpu;
+    }
+    (stages, threads)
 }
 
 /// The size of a file's contents so far, for reading only what a daemon
