@@ -453,7 +453,8 @@ replace it.
 
 - **Newest first.** Catch-up walks the archive's inputs in order of their
   activity time, newest first: a file's modification time, an export's newest
-  message time once its scan has found it. Each page resumes at the last
+  message time once its scan has found it. That time is kept with the
+  export's parse, so the order is the same when it is computed again. Each page resumes at the last
   input and seeks to earlier times. Inputs with the same time are read in
   descending ID order, and inputs with no recorded time come last. An input's
   older chains follow right after its current one. `status` says how far back

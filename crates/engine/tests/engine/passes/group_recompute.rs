@@ -166,3 +166,51 @@ fn a_parse_group_recomputed_after_a_rule_change_equals_its_first_fill() {
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(PARSE_TABLES.map(|table| rows(&w, table)), before);
 }
+
+/// An export's place in the catch-up order is the newest message time it
+/// states. Recomputing the group that holds the order, after the export
+/// is parsed, gives the same place: the time is kept with the parse.
+#[test]
+fn an_exports_place_in_the_catch_up_order_is_the_same_after_its_group_is_recomputed() {
+    let w = ClaudeHome::new();
+    let export = w.dir.path().join("account");
+    fs::create_dir_all(&export).unwrap();
+    fs::write(
+        export.join("conversations.json"),
+        serde_json::json!([{
+            "id": "exported-session", "title": "An export", "current_node": "node",
+            "mapping": {"node": {"id": "node", "parent": null, "children": [], "message": {
+                "id": "exported-message", "author": {"role": "user"}, "create_time": 1_700_000_000,
+                "content": {"content_type": "text", "parts": ["exported text"]},
+                "metadata": {}
+            }}}
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    {
+        let (mut engine, _lock) = w.engine(64 << 20);
+        let report = engine.import(std::slice::from_ref(&export)).unwrap();
+        assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+        assert!(engine.run_pass().unwrap().errors.is_empty());
+    }
+    let before = rows(&w, "catch_up_order");
+    assert!(
+        before.iter().any(|row| row.contains("1700000000000")),
+        "the export is ordered by its newest message: {before:?}"
+    );
+    {
+        let index = rusqlite::Connection::open(w.index_db()).unwrap();
+        index
+            .execute(
+                "UPDATE meta SET value = json_set(value, '$.capture_facts.rule', 0)
+                 WHERE key = 'group_versions'",
+                [],
+            )
+            .unwrap();
+    }
+    let (mut engine, _lock) = w.engine(64 << 20);
+    assert!(engine.run_pass().unwrap().errors.is_empty());
+    drop(engine);
+    assert_eq!(rows(&w, "catch_up_order"), before);
+}

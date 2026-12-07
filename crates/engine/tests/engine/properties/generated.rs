@@ -233,8 +233,72 @@ fn run_all_at_once(c: &Corpus) -> ClaudeHome {
     let (mut e, lock) = w.engine(64 << 20);
     let pass = e.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+    settle(&e);
     drop((e, lock));
     w
+}
+
+/// Waits for the summaries and the search entries of what the engine has
+/// written.
+fn settle(e: &polylogue_engine::Engine) {
+    let report = e.writer().flush().unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+}
+
+/// What differs between the index `w` built as its files arrived and one
+/// built by a single pass over the same home, as text; empty when nothing
+/// does. The comparison is the store's own: every table by natural keys,
+/// the full-text terms and the transcript totals. Both archives hold the
+/// same bytes of the same files, so it applies when no file was rewritten
+/// on the way: a rewritten file's earlier contents are a chain only the
+/// first archive holds.
+fn differences_from_one_pass(w: &ClaudeHome, export: Option<&std::path::Path>) -> String {
+    let root = w.dir.path().join("in-one-pass");
+    {
+        let (archive, _lock) = Archive::open_or_create(&root).unwrap();
+        let mut e = polylogue_engine::Engine::new(w.config(64 << 20), archive).unwrap();
+        assert!(e.run_pass().unwrap().errors.is_empty());
+        if let Some(export) = export {
+            let report = e.import(&[export.to_owned()]).unwrap();
+            assert!(report.pass.errors.is_empty());
+            assert!(e.run_pass().unwrap().errors.is_empty());
+        }
+        settle(&e);
+    }
+    let in_one_pass = root.join("index/index.db");
+    for index in [&w.index_db(), &in_one_pass] {
+        assert_eq!(
+            polylogue_store::index_rows::pending(index).unwrap(),
+            (0, 0),
+            "summaries and search are done"
+        );
+    }
+    polylogue_store::index_rows::compare(&in_one_pass, &w.index_db(), 5)
+        .unwrap()
+        .differences
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// A ChatGPT export of one conversation in `w`'s directory.
+fn write_export(w: &ClaudeHome) -> std::path::PathBuf {
+    let export = w.dir.path().join("account");
+    fs::create_dir_all(&export).unwrap();
+    fs::write(
+        export.join("conversations.json"),
+        serde_json::json!([{
+            "id": "exported-session", "title": "An export", "current_node": "node",
+            "mapping": {"node": {"id": "node", "parent": null, "children": [], "message": {
+                "id": "exported-message", "author": {"role": "user"}, "create_time": 1_700_000_000,
+                "content": {"content_type": "text", "parts": ["exported text"]},
+                "metadata": {}
+            }}}
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    export
 }
 
 #[test]
@@ -339,13 +403,16 @@ proptest! {
         let mut idx: Vec<usize> = (0..c.files.len()).collect();
         idx.sort_by_key(|i| (order[i % order.len()], *i));
         let w = ClaudeHome::new();
-        let (mut e, _lock) = w.engine(chunk);
+        let (mut e, lock) = w.engine(chunk);
         for i in idx {
             let (name, lines) = &c.files[i];
             w.append(name, &lines.concat());
             prop_assert!(e.run_pass().unwrap().errors.is_empty());
         }
+        settle(&e);
+        drop((e, lock));
         prop_assert_eq!(&view(&w), &whole);
+        prop_assert_eq!(differences_from_one_pass(&w, None), "");
     }
 
     /// Deleting index.db and running a pass again gives the same view, even
@@ -436,8 +503,9 @@ proptest! {
     /// Files arriving one by one in any order give the view of one pass
     /// over them all when, on the way, the index is opened by a build whose
     /// rule for one table group moved (that group and the groups computed
-    /// from it are filled again), and when one file is first read with
-    /// other contents, or whole, cut short and saved back.
+    /// from it are filled again), when one file is first read with other
+    /// contents, or whole, cut short and saved back, and when an export is
+    /// imported on the way. The index rows are compared too.
     #[test]
     fn order_independence_across_rule_moves_and_rewrites(
         s in shape(),
@@ -447,9 +515,23 @@ proptest! {
             prop::sample::select(vec!["parse", "summary", "live", "capture_facts", "search"]),
         )),
         rewritten in prop::option::of((0usize..8, any::<bool>())),
+        imported in prop::option::of(0usize..8),
     ) {
         let c = corpus(&s);
-        let whole = view(&run_all_at_once(&c));
+        // An export is imported after the files, or on the way.
+        let at_once = ClaudeHome::new();
+        write_whole(&at_once, &c);
+        {
+            let (mut e, _lock) = at_once.engine(64 << 20);
+            prop_assert!(e.run_pass().unwrap().errors.is_empty());
+            if imported.is_some() {
+                let report = e.import(&[write_export(&at_once)]).unwrap();
+                prop_assert!(report.pass.errors.is_empty());
+                prop_assert!(e.run_pass().unwrap().errors.is_empty());
+            }
+            settle(&e);
+        }
+        let whole = view(&at_once);
         let mut idx: Vec<usize> = (0..c.files.len()).collect();
         idx.sort_by_key(|i| (order[i % order.len()], *i));
         let w = ClaudeHome::new();
@@ -465,6 +547,10 @@ proptest! {
             }
             let (name, lines) = &c.files[*i];
             let (e, _) = engine.as_mut().unwrap();
+            if imported.is_some_and(|at| at % idx.len() == arrival) {
+                let report = e.import(&[write_export(&w)]).unwrap();
+                prop_assert!(report.pass.errors.is_empty());
+            }
             let contents: Vec<&[String]> = match rewritten {
                 Some((file, back)) if file % c.files.len() == *i && lines.len() > 1 => {
                     let short = &lines[..lines.len() - 1];
@@ -485,7 +571,14 @@ proptest! {
                 prop_assert!(e.run_pass().unwrap().errors.is_empty());
             }
         }
+        if let Some((e, _)) = &engine {
+            settle(e);
+        }
         drop(engine);
         prop_assert_eq!(&view(&w), &whole);
+        if rewritten.is_none() {
+            let export = imported.map(|_| w.dir.path().join("account"));
+            prop_assert_eq!(differences_from_one_pass(&w, export.as_deref()), "");
+        }
     }
 }

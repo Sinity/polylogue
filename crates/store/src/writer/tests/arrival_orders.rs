@@ -55,6 +55,9 @@ struct Turn {
     parent: Option<bool>,
     /// A result names its call in the copy.
     call_in_copy: bool,
+    /// Its call has the ID the tool gave it, not one named after its
+    /// message.
+    native_call: bool,
     /// Its place in the explicit reading order of a part that has one.
     order: u64,
 }
@@ -63,7 +66,7 @@ struct Turn {
 /// own, its time, and which of a few kinds it is. An event about its input
 /// names no session and has its record's range.
 #[derive(Debug, Clone)]
-struct Follows {
+struct StatedEvent {
     after: Option<String>,
     after_in_copy: bool,
     ranged: bool,
@@ -92,15 +95,25 @@ struct Doc {
 struct Part {
     turns: Vec<Turn>,
     header: Option<Header>,
-    events: Vec<Follows>,
+    events: Vec<StatedEvent>,
     documents: Vec<Doc>,
     /// States that a session `k` continues the session.
     link: bool,
     /// The turns carry an explicit reading order.
     ordered: bool,
-    /// How many of the calls its session's messages can make have their
-    /// outcome reported here, after the result was written.
-    outcomes: usize,
+    /// Outcomes of background calls reported here, after their results
+    /// were written.
+    outcomes: Vec<Outcome>,
+    /// Facts of another session the part states beside its own.
+    other_session: Option<(&'static str, Header)>,
+}
+
+/// The outcome of the call a message of this name makes.
+#[derive(Debug, Clone)]
+struct Outcome {
+    name: String,
+    native_call: bool,
+    failed: bool,
 }
 
 /// One input's chain.
@@ -151,13 +164,13 @@ enum Op {
 /// derivation, and before which one table group is dropped and filled again
 /// as an index whose rule for it moved.
 #[derive(Debug, Clone)]
-struct Around {
+struct Schedule {
     flush: Vec<bool>,
     derive: Vec<bool>,
     recompute: Option<(usize, &'static str)>,
 }
 
-impl Around {
+impl Schedule {
     /// A flush after every arrival and nothing else.
     fn flushed() -> Self {
         Self {
@@ -169,64 +182,6 @@ impl Around {
 }
 
 impl World {
-    /// The parts stated under `s`, by every parser version.
-    fn parts_of_the_session(&mut self) -> impl Iterator<Item = &mut Part> {
-        self.inputs
-            .iter_mut()
-            .filter(|input| input.session == "s")
-            .flat_map(|input| {
-                input
-                    .parts
-                    .iter_mut()
-                    .chain(input.older.iter_mut().flatten())
-            })
-            .chain(self.rewritten.iter_mut().flat_map(|file| {
-                let revisions = &file.revisions;
-                file.contents
-                    .iter_mut()
-                    .enumerate()
-                    .filter(|(n, _)| revisions.contains(n))
-                    .map(|(_, contents)| contents)
-            }))
-    }
-
-    /// A row of `s` names a message or call of the copy only in a world
-    /// whose final parses of `s` record the copy: a name of the copy is
-    /// renamed in the sessions that record it and in the copy, and those
-    /// are the sessions composed again when a record comes or goes. A
-    /// session that names the copy without recording it is not composed
-    /// again when another session's record of the copy changes
-    /// (plnext-sjuf.148).
-    fn name_the_copy_only_where_it_is_recorded(&mut self) {
-        let records = |part: &Part| {
-            part.header
-                .as_ref()
-                .is_some_and(|header| header.records_copy)
-        };
-        let recorded = self
-            .inputs
-            .iter()
-            .filter(|input| input.session == "s")
-            .flat_map(|input| &input.parts)
-            .any(records)
-            || self
-                .rewritten
-                .as_ref()
-                .is_some_and(|file| file.revisions.iter().any(|n| records(&file.contents[*n])));
-        if recorded {
-            return;
-        }
-        for part in self.parts_of_the_session() {
-            for turn in &mut part.turns {
-                turn.parent = turn.parent.map(|_| false);
-                turn.call_in_copy = false;
-            }
-            for event in &mut part.events {
-                event.after_in_copy = false;
-            }
-        }
-    }
-
     /// The world as one build of its final parses states it.
     fn settled(&self) -> Self {
         let mut world = self.clone();
@@ -310,8 +265,12 @@ fn message_id(session: &str, name: &str) -> MessageId {
     MessageId::parse(&format!("claude-code:{session}~{name}")).unwrap()
 }
 
-fn call_id(session: &str, name: &str) -> String {
-    format!("{session}~{name}:code1")
+fn call_id(session: &str, name: &str, native: bool) -> String {
+    if native {
+        format!("toolu-{name}")
+    } else {
+        format!("{session}~{name}:code1")
+    }
 }
 
 /// The four-block message every source knows by `name`; a source states
@@ -378,7 +337,7 @@ fn message(session: &str, names: &[&str], turn: &Turn) -> (Message, Option<Shown
         Body::Call => vec![Block::ToolCall {
             written_text: None,
             run_by_script: false,
-            call_id: Some(call_id(session, &turn.name)),
+            call_id: Some(call_id(session, &turn.name, turn.native_call)),
             tool: Some("Bash".into()),
             action: polylogue_model::ToolAction::Shell,
             input: Json::Null,
@@ -390,6 +349,7 @@ fn message(session: &str, names: &[&str], turn: &Turn) -> (Message, Option<Shown
             call_id: Some(call_id(
                 in_copy(turn.call_in_copy),
                 before.unwrap_or(&turn.name),
+                turn.native_call,
             )),
             outcome: ToolOutcome::Ok,
             output: Some(format!("output of {}", turn.name)),
@@ -410,7 +370,7 @@ fn message(session: &str, names: &[&str], turn: &Turn) -> (Message, Option<Shown
     (message, None)
 }
 
-fn event(session: &str, n: usize, follows: &Follows) -> Event {
+fn event(session: &str, n: usize, follows: &StatedEvent) -> Event {
     let range = (10 * n as u64, 10 * n as u64 + 5);
     Event {
         session: (!follows.of_input).then(|| session_id(session)),
@@ -516,6 +476,16 @@ fn reading(
         }
         output.sessions.push(facts);
     }
+    if let Some((other, header)) = &part.other_session
+        && *other != session
+    {
+        let mut facts = Session::new(session_id(other), SessionKind::Main);
+        facts.title = header.title.map(|title| polylogue_model::Title {
+            text: format!("title {title}"),
+            source: TitleSource::Generated,
+        });
+        output.sessions.push(facts);
+    }
     output.events = part
         .events
         .iter()
@@ -547,18 +517,22 @@ fn reading(
             evidence: "synthetic explicit marker".into(),
         });
     }
-    output.background = SHARED
+    output.background = part
+        .outcomes
         .iter()
-        .take(part.outcomes)
         .enumerate()
-        .map(|(n, name)| polylogue_model::batch::BackgroundUpdate {
+        .map(|(n, outcome)| polylogue_model::batch::BackgroundUpdate {
             result_at: None,
             result_at_evidence: Default::default(),
             reported_duration_ms: None,
             session: session_id(session),
             task_id: format!("task-{n}"),
-            call_id: Some(call_id(session, name)),
-            outcome: ToolOutcome::Ok,
+            call_id: Some(call_id(session, &outcome.name, outcome.native_call)),
+            outcome: if outcome.failed {
+                ToolOutcome::Error { reason: None }
+            } else {
+                ToolOutcome::Ok
+            },
             output_file: None,
         })
         .collect();
@@ -723,7 +697,7 @@ impl Build<'_> {
 
 /// Stores the world through the writer: `ops` in order with what `around`
 /// puts between them.
-fn stored(world: &World, ops: &[Op], around: &Around) -> TestArchive {
+fn stored(world: &World, ops: &[Op], around: &Schedule) -> TestArchive {
     let mut build = Build {
         world,
         w: test_archive(),
@@ -764,7 +738,7 @@ pub(super) fn differences(first: &TestArchive, second: &TestArchive) -> String {
 /// One build of the world's final parses in the inputs' own order.
 fn built_once(world: &World) -> TestArchive {
     let settled = world.settled();
-    stored(&settled, &settled.ops(), &Around::flushed())
+    stored(&settled, &settled.ops(), &Schedule::flushed())
 }
 
 /// Every one of `orders` gives the rows of one build of the world's final
@@ -777,7 +751,7 @@ fn assert_orders_agree(world: &World, orders: &[Vec<Op>]) -> TestArchive {
             let other = stored(
                 world,
                 order,
-                &Around {
+                &Schedule {
                     flush: vec![flush],
                     derive: vec![flush],
                     recompute: None,
@@ -804,6 +778,7 @@ fn turn(name: &str, at: Option<i64>, body: Body) -> Turn {
         output_tokens: None,
         parent: None,
         call_in_copy: false,
+        native_call: false,
         order: 0,
     }
 }
@@ -836,8 +811,8 @@ fn input(name: &'static str, route: Route, parts: Vec<Part>) -> Input {
     }
 }
 
-fn follows(after: Option<&str>, ranged: bool, at: Option<i64>, kind: u8) -> Follows {
-    Follows {
+fn event_after(after: Option<&str>, ranged: bool, at: Option<i64>, kind: u8) -> StatedEvent {
+    StatedEvent {
         after: after.map(str::to_owned),
         after_in_copy: false,
         ranged,
@@ -876,8 +851,8 @@ fn an_event_stated_before_the_message_it_follows_takes_that_messages_position() 
                 Route::Live,
                 vec![Part {
                     events: vec![
-                        follows(Some("t1"), false, None, 0),
-                        follows(Some("t1"), true, Some(1_500), 1),
+                        event_after(Some("t1"), false, None, 0),
+                        event_after(Some("t1"), true, Some(1_500), 1),
                     ],
                     header: header(),
                     ..Part::default()
@@ -1041,7 +1016,7 @@ fn a_message_the_rewrite_dropped_is_not_shown_when_the_older_contents_are_parsed
             "b",
             Route::Live,
             vec![Part {
-                events: vec![follows(Some("user-00-0"), false, None, 0)],
+                events: vec![event_after(Some("user-00-0"), false, None, 0)],
                 header: header(),
                 ..Part::default()
             }],
@@ -1090,7 +1065,7 @@ fn a_copys_message_is_shown_in_the_session_that_names_the_copy_in_either_order()
                     "b",
                     Route::Capture,
                     vec![Part {
-                        events: vec![follows(Some("t0"), false, None, 0)],
+                        events: vec![event_after(Some("t0"), false, None, 0)],
                         ..stating(vec![turn("t0", Some(1_000), Body::Text(0))])
                     }],
                 )
@@ -1163,7 +1138,7 @@ fn turns(names: &'static [&'static str]) -> impl Strategy<Value = Vec<Turn>> {
             prop::option::weighted(0.3, 0u8..2),
             prop::option::weighted(0.3, 1u64..3),
             prop::option::weighted(0.3, rarely()),
-            rarely(),
+            (rarely(), rarely()),
             0u64..8,
         ),
         names.len(),
@@ -1174,7 +1149,20 @@ fn turns(names: &'static [&'static str]) -> impl Strategy<Value = Vec<Turn>> {
             .zip(stated)
             .filter(|(_, (held, ..))| *held)
             .map(
-                |(name, (_, at, body, stop, model, output_tokens, parent, call_in_copy, order))| {
+                |(
+                    name,
+                    (
+                        _,
+                        at,
+                        body,
+                        stop,
+                        model,
+                        output_tokens,
+                        parent,
+                        (call_in_copy, native_call),
+                        order,
+                    ),
+                )| {
                     Turn {
                         name: (*name).to_owned(),
                         content_named: name.starts_with("user-"),
@@ -1185,6 +1173,7 @@ fn turns(names: &'static [&'static str]) -> impl Strategy<Value = Vec<Turn>> {
                         output_tokens,
                         parent,
                         call_in_copy,
+                        native_call,
                         order,
                     }
                 },
@@ -1193,7 +1182,7 @@ fn turns(names: &'static [&'static str]) -> impl Strategy<Value = Vec<Turn>> {
     })
 }
 
-fn events(names: &'static [&'static str]) -> impl Strategy<Value = Vec<Follows>> {
+fn events(names: &'static [&'static str]) -> impl Strategy<Value = Vec<StatedEvent>> {
     let followed: Vec<Option<String>> = names
         .iter()
         .chain(&["stated-by-nothing"])
@@ -1215,7 +1204,7 @@ fn events(names: &'static [&'static str]) -> impl Strategy<Value = Vec<Follows>>
         events
             .into_iter()
             .map(
-                |(after, after_in_copy, ranged, at, kind, of_input)| Follows {
+                |(after, after_in_copy, ranged, at, kind, of_input)| StatedEvent {
                     after,
                     after_in_copy,
                     ranged,
@@ -1246,10 +1235,17 @@ fn stated_part(names: &'static [&'static str]) -> impl Strategy<Value = Part> {
         ),
         rarely(),
         rarely(),
-        prop_oneof![5 => Just(0usize), 1 => 1usize..4],
+        prop_oneof![
+            4 => Just(Vec::new()),
+            1 => prop::collection::vec(
+                (prop::sample::select(SHARED.to_vec()), rarely(), any::<bool>()),
+                1..4,
+            ),
+        ],
+        prop::option::weighted(0.1, prop::option::weighted(0.5, 0u8..2)),
     )
         .prop_map(
-            |(turns, header, events, documents, link, ordered, outcomes)| Part {
+            |(turns, header, events, documents, link, ordered, outcomes, other)| Part {
                 turns,
                 header: header.map(|(subagent, title, records_copy)| Header {
                     subagent,
@@ -1263,7 +1259,26 @@ fn stated_part(names: &'static [&'static str]) -> impl Strategy<Value = Part> {
                     .collect(),
                 link,
                 ordered,
-                outcomes,
+                outcomes: outcomes
+                    .into_iter()
+                    .map(|(name, native_call, failed)| Outcome {
+                        name: name.to_owned(),
+                        native_call,
+                        failed,
+                    })
+                    .collect(),
+                // Facts of `s` stated beside the part's own session: its
+                // session is then one that `s` can record as a copy.
+                other_session: other.map(|title| {
+                    (
+                        "s",
+                        Header {
+                            subagent: false,
+                            title,
+                            records_copy: false,
+                        },
+                    )
+                }),
             },
         )
 }
@@ -1302,6 +1317,7 @@ fn world() -> impl Strategy<Value = World> {
         stated_input("a", Route::Live, 2),
         stated_input("b", Route::Capture, 2),
         stated_input("b2", Route::Capture, 1),
+        stated_input("b3", Route::Capture, 1),
         stated_input("x", Route::Export, 1),
         // A second session that records the copy: the copy then belongs to
         // neither.
@@ -1322,8 +1338,8 @@ fn world() -> impl Strategy<Value = World> {
             ),
         ),
     )
-        .prop_map(|(a, b, b2, x, claimed_twice, rewritten)| {
-            let mut inputs: Vec<Input> = [a, b, b2, x].into_iter().flatten().collect();
+        .prop_map(|(a, b, b2, b3, x, claimed_twice, rewritten)| {
+            let mut inputs: Vec<Input> = [a, b, b2, b3, x].into_iter().flatten().collect();
             if claimed_twice {
                 inputs.push(Input {
                     session: "o",
@@ -1341,15 +1357,13 @@ fn world() -> impl Strategy<Value = World> {
                     )
                 });
             }
-            let mut world = World {
+            World {
                 inputs,
                 rewritten: rewritten.map(|(contents, revisions)| Rewritten {
                     contents,
                     revisions,
                 }),
-            };
-            world.name_the_copy_only_where_it_is_recorded();
-            world
+            }
         })
 }
 
@@ -1374,10 +1388,10 @@ proptest! {
         let order = world.ops_by(&priorities);
         let reversed: Vec<u32> = (0..16).rev().collect();
         for (order, around) in [
-            (order, Around { flush, derive, recompute }),
+            (order, Schedule { flush, derive, recompute }),
             (
                 world.ops_by(&reversed),
-                Around { flush: vec![false], derive: vec![false], recompute: None },
+                Schedule { flush: vec![false], derive: vec![false], recompute: None },
             ),
         ] {
             let other = stored(&world, &order, &around);

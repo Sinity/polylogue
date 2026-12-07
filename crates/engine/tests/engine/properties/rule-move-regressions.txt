@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc f21c8cfaa07d4b6dd6f492222e9551253d10563e1cdfe6caae901fc131282c59 # shrinks to s = Shape { parents: [1], children: [] }, order = [0, 103591829, 1756047830, 238427242, 1493359227, 1247675427, 2795083544, 1011280967], moved = None, rewritten = None, imported = Some(3)
+cc 8dd2582de0b0b5c7051dae3958399d887eb27a5893d2414344a5cf5c9f62d3d0 # shrinks to s = Shape { parents: [1], children: [] }, order = [3, 1774142367, 3017722794, 2085564393, 3541093589, 1143176275, 1960069952, 3593763565], moved = Some((5, "capture_facts")), rewritten = None, imported = Some(7)
