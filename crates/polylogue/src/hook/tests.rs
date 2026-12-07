@@ -1334,13 +1334,7 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
     );
     let mut runtime = crate::test_daemon::start_runtime(&archive.root, archive.config()).unwrap();
     let mut server = Server::start(std::sync::Arc::clone(&runtime.daemon)).unwrap();
-    runtime
-        .daemon
-        .status
-        .wait_for(Instant::now() + Duration::from_secs(5), |status| {
-            status.passes > 0 && !status.busy
-        })
-        .expect("the first capture finished");
+    crate::test_daemon::wait_until_idle(&runtime.daemon);
     let status = crate::protocol::into_value(crate::test_daemon::call(
         &runtime.daemon,
         "status",
@@ -1464,13 +1458,7 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
     server.shutdown().unwrap();
     runtime.shutdown().unwrap();
     let mut runtime = crate::test_daemon::start_runtime(&archive.root, archive.config()).unwrap();
-    runtime
-        .daemon
-        .status
-        .wait_for(Instant::now() + Duration::from_secs(5), |status| {
-            status.passes > 0 && !status.busy
-        })
-        .expect("the first capture finished");
+    crate::test_daemon::wait_until_idle(&runtime.daemon);
     let status = crate::protocol::into_value(crate::test_daemon::call(
         &runtime.daemon,
         "status",
@@ -1503,13 +1491,7 @@ fn a_morrow_session_start_without_context_is_stored_and_counted_after_daemon_sta
     );
     assert_eq!(text, TIMEOUT_NOTICE);
     let mut runtime = crate::test_daemon::start_runtime(&archive.root, archive.config()).unwrap();
-    runtime
-        .daemon
-        .status
-        .wait_for(Instant::now() + Duration::from_secs(5), |status| {
-            status.passes > 0 && !status.busy
-        })
-        .expect("the first capture finished");
+    crate::test_daemon::wait_until_idle(&runtime.daemon);
     let status = crate::protocol::into_value(crate::test_daemon::call(
         &runtime.daemon,
         "status",

@@ -242,6 +242,103 @@ fn read_without_budget_pages_with_next() {
     assert_eq!(text.value, original);
 }
 
+/// A read's budget is a token allowance (docs/reading.md): `none` lifts it
+/// but keeps the transfer bound, so a large session still continues, and
+/// every continuation in either direction carries `none` again; `0` still
+/// moves forward, is not the default, and its continuations keep `0`, also
+/// after the daemon restarts. One handler answers every transport, so this
+/// holds for the command line, MCP and HTTP alike.
+#[test]
+fn read_budgets_none_and_zero_carry_through_continuations_and_a_restart() {
+    let text = "λ🙂 finite transfer ".repeat(2500);
+    let mut d = test_daemon::start(&text);
+    let read = |d: &test_daemon::TestDaemon, budget: serde_json::Value| {
+        let step = serde_json::json!({"verb": "read", "budget": budget});
+        crate::test_answers::read(
+            test_daemon::Call::new(
+                "rows",
+                serde_json::json!({"selection": "session:claude-code:s1", "steps": [step]}),
+            )
+            .answer(&d.daemon),
+        )
+    };
+    let follow = |d: &test_daemon::TestDaemon, call: &polylogue_model::read::ReadyCall| {
+        crate::test_answers::read(test_daemon::Call::from_request(&call.request).answer(&d.daemon))
+    };
+    let budget_of = |call: &polylogue_model::read::ReadyCall| {
+        let step = call.request.arguments["steps"][0]
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(step.contains_key("budget"), "{step:?}");
+        step["budget"].clone()
+    };
+    let default = crate::test_answers::read(
+        test_daemon::Call::new(
+            "rows",
+            serde_json::json!({"selection": "session:claude-code:s1", "steps": [{"verb": "read"}]}),
+        )
+        .answer(&d.daemon),
+    );
+    assert!(
+        default.document.footer.next.is_some(),
+        "the default is finite"
+    );
+
+    let unlimited = read(&d, serde_json::Value::Null);
+    let next = unlimited
+        .document
+        .footer
+        .next
+        .clone()
+        .expect("none lifts tokens, not the transfer bound");
+    assert_eq!(budget_of(&next), serde_json::Value::Null);
+    let second = follow(&d, &next);
+    let previous = second
+        .document
+        .footer
+        .previous
+        .clone()
+        .expect("a previous transfer");
+    assert_eq!(budget_of(&previous), serde_json::Value::Null);
+    assert_eq!(
+        follow(&d, &previous).document.items,
+        unlimited.document.items
+    );
+    let mut whole = Text::default();
+    let mut page = unlimited;
+    loop {
+        whole.page(&page);
+        let Some(next) = page.document.footer.next.clone() else {
+            break;
+        };
+        assert_eq!(budget_of(&next), serde_json::Value::Null);
+        page = follow(&d, &next);
+    }
+    assert!(whole.item.is_empty());
+    assert_eq!(whole.value, text);
+
+    let zero = read(&d, serde_json::json!(0));
+    assert!(!zero.document.items.is_empty(), "zero still moves forward");
+    assert_ne!(
+        zero.document.items, default.document.items,
+        "zero is not the default"
+    );
+    let zero_next = zero.document.footer.next.clone().expect("zero continues");
+    assert_eq!(budget_of(&zero_next), serde_json::json!(0));
+    d.restart();
+    d.wait_for(|status| status["store"]["messages"] == 1);
+    let continued = follow(&d, &zero_next);
+    let back = continued
+        .document
+        .footer
+        .previous
+        .clone()
+        .expect("a previous zero page");
+    assert_eq!(budget_of(&back), serde_json::json!(0));
+    assert_eq!(follow(&d, &back).document.items, zero.document.items);
+}
+
 /// The session's rewrite version: what a cursor binds.
 fn selected_fingerprint(d: &test_daemon::TestDaemon, session: &str) -> String {
     let reader = d.daemon.reads.reader().unwrap();

@@ -59,6 +59,34 @@ pub(crate) fn start_with_deployment(
     Ok(runtime)
 }
 
+/// Waits until the daemon's loop has finished a pass and is idle, asking the
+/// writer after each finished pass for the summaries of every session marked
+/// so far, as a caller waiting for all summaries does (docs/measures.md,
+/// changes arriving together); without that the loop stays busy while
+/// background changes settle. A loop that never idles is ended by the test
+/// runner's timeout.
+pub(crate) fn wait_until_idle(daemon: &Daemon) {
+    let status = &daemon.status;
+    let mut summarized_after = 0;
+    loop {
+        let seen = status.changes();
+        let state = status.get();
+        if state.passes > 0 && !state.busy {
+            return;
+        }
+        if state.passes > summarized_after {
+            summarized_after = state.passes;
+            daemon.writer().derive().unwrap();
+            continue;
+        }
+        status.wait_past(
+            seen,
+            std::time::Instant::now() + Duration::from_secs(60),
+            None,
+        );
+    }
+}
+
 pub(crate) struct TestDaemon {
     pub(crate) home: PathBuf,
     /// The loop's settings the daemon was started with.
@@ -195,30 +223,36 @@ impl TestDaemon {
     }
 
     /// Waits until a caught-up `status` satisfies `ok`, as `status --wait`
-    /// does: each answer comes once the daemon has caught up, and while `ok`
-    /// does not hold the next one waits for a later change
-    /// (`after_changes`). A caught-up answer means the pass that made `ok`
-    /// hold has also derived from its rows. A state that never comes is
-    /// ended by the test runner's timeout.
+    /// does: it looks again after each change to what status reports
+    /// (`after_changes`), so nothing is polled. After each pass the loop
+    /// finishes it asks the writer for the summaries of every session marked
+    /// so far, as a caller waiting for all summaries does
+    /// (docs/measures.md, changes arriving together); otherwise background
+    /// changes settle for a quiet interval first and every test start would
+    /// wait that long. A caught-up answer means the pass that made `ok` hold
+    /// has also derived from its rows. A state that never comes is ended by
+    /// the test runner's timeout.
     pub(crate) fn wait_for(&self, ok: impl Fn(&serde_json::Value) -> bool) {
-        let mut after: Option<u64> = None;
+        let mut summarized_after = None;
         loop {
-            let mut arguments = serde_json::json!({"wait": "60s"});
-            if let Some(after) = after {
-                arguments["after_changes"] = after.into();
+            let seen = self.daemon.status.changes();
+            let passes = self.daemon.status.get().passes;
+            if passes > 0 && summarized_after != Some(passes) {
+                summarized_after = Some(passes);
+                self.daemon.writer().derive().unwrap();
             }
-            let mut request = Call::new("status", arguments);
+            let mut request = Call::new("status", serde_json::json!({}));
             request.deadline = command_surface::Deadline::None;
             let status = crate::protocol::into_value(request.answer(&self.daemon))
                 .unwrap_or_else(|failure| panic!("status failed: {failure:?}"));
-            assert_eq!(
-                status["caught_up"], true,
-                "the daemon did not catch up within a minute: {status}"
-            );
-            if ok(&status) {
+            if status["caught_up"] == true && ok(&status) {
                 return;
             }
-            after = Some(status["changes"].as_u64().unwrap());
+            self.daemon.status.wait_past(
+                seen,
+                std::time::Instant::now() + Duration::from_secs(60),
+                None,
+            );
         }
     }
 

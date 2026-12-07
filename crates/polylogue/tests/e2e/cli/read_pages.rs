@@ -160,35 +160,6 @@ fn read_without_json_on_pipe_prints_continue_command_on_stderr() {
 }
 
 #[test]
-fn read_pages_tile_with_no_gap_or_overlap() {
-    let dir = tempfile::tempdir().unwrap();
-    let (env, _daemon) = three_prompts(dir.path());
-    let mut args: Vec<String> = SMALL_PAGE.iter().map(|word| (*word).to_owned()).collect();
-    args.extend(["--format".to_owned(), "json".to_owned()]);
-    let mut joined = Items::default();
-    let mut pages = 0;
-    let mut out = cli(&env, &args.iter().map(String::as_str).collect::<Vec<_>>());
-    loop {
-        assert!(out.status.success(), "{out:?}");
-        let document: polylogue_model::read::ReadDocument =
-            serde_json::from_slice(&out.stdout).unwrap();
-        assert!(!document.items.is_empty(), "a page made no progress");
-        joined.push_document(&document);
-        pages += 1;
-        assert!(pages <= 20, "the reading did not end");
-        match continue_command(&out) {
-            Some(next) => out = printed_cli(&env, &next),
-            None => break,
-        }
-    }
-    assert!(pages > 1, "the small budget must page");
-    assert_eq!(
-        joined.text(),
-        "opening questionsecond marker betathird marker gamma"
-    );
-}
-
-#[test]
 fn read_on_terminal_shows_whole_session_through_pager() {
     use rustix::pty::{OpenptFlags, grantpt, ioctl_tiocgptpeer, openpt, unlockpt};
     use std::io::Read;
@@ -261,7 +232,7 @@ fn read_on_terminal_shows_whole_session_through_pager() {
 }
 
 #[test]
-fn read_budget_none_zero_and_default_survive_real_cli_mcp_and_reopen() {
+fn cli_flags_and_mcp_arguments_carry_read_budgets_none_zero_and_default() {
     use polylogue_model::read::ReadDocument;
     use serde_json::{Value, json};
     let dir = tempfile::tempdir().unwrap();
@@ -284,7 +255,7 @@ fn read_budget_none_zero_and_default_survive_real_cli_mcp_and_reopen() {
         &home,
         &dir.path().join("config"),
     );
-    let daemon = start_daemon(&env);
+    let _daemon = start_daemon(&env);
     wait_status(&env, |s| {
         s["store"]["messages"] == 13 && s["store"]["search_pending"] == 0
     });
@@ -331,21 +302,6 @@ fn read_budget_none_zero_and_default_survive_real_cli_mcp_and_reopen() {
     assert_eq!(zero_next.request.arguments["steps"][0]["budget"], 0);
     let zero_command = continue_command(&zero_out).unwrap();
     assert!(zero_command.contains("--budget 0"), "{zero_command}");
-    drop(daemon);
-    let _reopened = start_daemon(&env);
-    wait_status(&env, |s| s["store"]["messages"] == 13);
-    let continued = printed_cli(&env, &zero_command);
-    assert!(continued.status.success(), "{continued:?}");
-    let second: ReadDocument = serde_json::from_slice(&continued.stdout).unwrap();
-    let previous = second
-        .footer
-        .previous
-        .as_ref()
-        .expect("previous zero-budget page");
-    assert_eq!(previous.request.arguments["steps"][0]["budget"], 0);
-    let returned = followed_page(&env, previous);
-    assert_eq!(returned.document.items, zero.items);
-
     let mut mcp = super::query_surfaces::Mcp::start(&env);
     for budget in [None, Some(Value::Null), Some(json!(0)), Some(json!(4000))] {
         let mut step = json!({"verb":"read"});
@@ -416,52 +372,4 @@ fn read_budget_none_zero_and_default_survive_real_cli_mcp_and_reopen() {
         document = serde_json::from_slice(&output.stdout).unwrap();
     }
     assert_eq!(items.text(), large);
-    let mut request = command_surface::Request {
-        operation: "rows".into(),
-        arguments: json!({"selection":"session:claude-code:large", "steps":[{"verb":"read", "budget":null}]}),
-        request_id: uuid::Uuid::now_v7().to_string(),
-        deadline: command_surface::Deadline::None,
-        budget_tokens: Default::default(),
-        cursor: None,
-        fresh: false,
-        format: Default::default(),
-    };
-    let mut first_items = None;
-    for page_number in 0..3 {
-        let reply = mcp.request(
-            "tools/call",
-            json!({"name":"polylogue_read", "arguments":request}),
-        );
-        assert!(reply["error"].is_null(), "{reply}");
-        let answer: command_surface::Answer<Value> =
-            serde_json::from_value(reply["result"]["structuredContent"].clone()).unwrap();
-        assert_eq!(answer.exit_code(), 0, "{answer:?}");
-        let page = read_page(answer.value().unwrap().clone());
-        if page_number == 2 {
-            assert_eq!(page.document.items, first_items.unwrap());
-            break;
-        }
-        let call = if page_number == 0 {
-            first_items = Some(page.document.items.clone());
-            page.document
-                .footer
-                .next
-                .as_ref()
-                .expect("MCP none still has a transfer continuation")
-        } else {
-            page.document
-                .footer
-                .previous
-                .as_ref()
-                .expect("MCP previous transfer")
-        };
-        assert!(
-            call.request.arguments["steps"][0]
-                .as_object()
-                .unwrap()
-                .contains_key("budget")
-        );
-        assert_eq!(call.request.arguments["steps"][0]["budget"], Value::Null);
-        request = call.request.clone();
-    }
 }

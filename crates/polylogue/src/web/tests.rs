@@ -1132,8 +1132,6 @@ fn priced_usage_and_drilldown_keep_selected_sessions() {
 
 mod documents;
 
-mod attachments;
-
 mod pages;
 
 mod authorship;

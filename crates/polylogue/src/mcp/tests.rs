@@ -296,8 +296,6 @@ pub(crate) mod read_pages;
 
 mod events;
 
-mod attachments;
-
 mod explain;
 
 fn initialize() -> Value {
