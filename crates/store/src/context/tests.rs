@@ -290,3 +290,80 @@ fn a_delivery_keeps_the_read_position_it_was_prepared_at() {
         Some(prepared)
     );
 }
+
+#[test]
+fn last_answer_skips_blank_model_text_and_reads_back_only_that_far() {
+    use polylogue_model::{Block, Role, SessionId};
+    let mut archive = WriterArchive::new();
+    let text = |text: &str| vec![Block::Text { text: text.into() }];
+    for (session, earlier) in [("short", 2), ("long", 1_200)] {
+        let id = format!("claude-code:{session}");
+        let mut messages: Vec<_> = (0..earlier)
+            .map(|n| {
+                message_in(
+                    &id,
+                    &format!("{id}-{n}"),
+                    Role::Assistant,
+                    1_000 + n,
+                    text("old"),
+                )
+            })
+            .collect();
+        messages.push(message_in(
+            &id,
+            &format!("{id}-answer"),
+            Role::Assistant,
+            5_000,
+            text("the answer"),
+        ));
+        messages.push(message_in(
+            &id,
+            &format!("{id}-blank"),
+            Role::Assistant,
+            5_001,
+            text("  \n"),
+        ));
+        messages.push(message_in(
+            &id,
+            &format!("{id}-prompt"),
+            Role::User,
+            5_002,
+            text("thanks"),
+        ));
+        archive.write(session, messages);
+    }
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let conn = reader.conn().unwrap();
+    let steps = |session: &str| {
+        let counted = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let count = std::sync::Arc::clone(&counted);
+        conn.progress_handler(
+            10,
+            Some(move || {
+                count.fetch_add(10, std::sync::atomic::Ordering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+        let answer = reader
+            .last_answer(&SessionId::parse(session).unwrap())
+            .unwrap();
+        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+        (answer, counted.load(std::sync::atomic::Ordering::Relaxed))
+    };
+    let (short, short_steps) = steps("claude-code:short");
+    let (long, long_steps) = steps("claude-code:long");
+    assert_eq!(short.as_deref(), Some("the answer"));
+    assert_eq!(long.as_deref(), Some("the answer"));
+    assert!(
+        long_steps <= short_steps + 100,
+        "{long_steps} SQLite steps after 1,200 earlier messages, {short_steps} after 2"
+    );
+    assert_eq!(
+        reader
+            .last_answer(&SessionId::parse("claude-code:absent").unwrap())
+            .unwrap(),
+        None
+    );
+}

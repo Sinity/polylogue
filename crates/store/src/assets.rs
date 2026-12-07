@@ -72,39 +72,29 @@ row! {
 }
 
 row! {
-    struct ImportMembersExist {
-        present: bool,
-    }
-    statements {
-        const CHECK = "SELECT EXISTS(SELECT 1 FROM import_member) AS present";
-    }
-}
-
-row! {
     struct ImportChange {
         import_id: String,
         commit_number: i64,
     }
     statements {
-        const OF_SESSION = "SELECT DISTINCT im.import_id, coalesce(c.commit_number,0) AS commit_number
-             FROM session s JOIN message m ON m.session_pk=s.pk
-             JOIN input_key i ON i.pk=m.input_pk
-             JOIN import_member im ON im.input=i.id
+        const OF_SESSION = concat!("WITH ", crate::session_sql::session_names!(), ",
+             stated(pk, id, origin) AS (SELECT DISTINCT i.pk, i.id, i.origin
+                 FROM names JOIN session_parse r ON r.session_id=names.stated_id
+                 JOIN input_key i ON i.pk=r.input_pk)
+             SELECT DISTINCT im.import_id, coalesce(c.commit_number,0) AS commit_number
+             FROM stated CROSS JOIN import_member im ON im.input=stated.id
              LEFT JOIN import_change c ON c.import_id=im.import_id
-             WHERE s.id=?1
              UNION
              SELECT change.import_id,change.commit_number
-             FROM session s JOIN message m ON m.session_pk=s.pk
-             JOIN input_key i ON i.pk=m.input_pk AND i.origin='ai-studio'
-             JOIN inputs.container_member member ON member.input=i.id
+             FROM stated CROSS JOIN inputs.container_member member ON member.input=stated.id
              JOIN import_change change ON change.import_id='container:'||lower(hex(member.container))
-             WHERE s.id=?1
+             WHERE stated.origin='ai-studio'
              UNION
              SELECT 'drive-attachment:'||side.input,max(observed.commit_number)
              FROM side_file side JOIN inputs.observation observed ON observed.input=side.input
              JOIN inputs.input body ON body.id=side.input AND body.origin='ai-studio-drive-attachment'
              WHERE side.session_id=?1 GROUP BY side.input
-             ORDER BY import_id";
+             ORDER BY import_id");
     }
 }
 
@@ -337,24 +327,15 @@ pub(crate) fn pending_sidecars(
 
 impl Reader<'_> {
     /// Attachment presentation depends on every receiving namespace of the
-    /// session's shown source messages, including newly ambiguous membership.
+    /// session's inputs (those whose parses state it, as its summary reads
+    /// them), including newly ambiguous membership. It is read from those
+    /// inputs, never from the session's messages, whose number it would grow
+    /// with.
     pub fn session_attachment_version(
         &self,
         session: &polylogue_model::SessionId,
     ) -> Result<Option<polylogue_model::BlobHash>> {
         let conn = self.conn()?;
-        // Skip the message walk when the archive has no imports and this
-        // session has no watched attachment bodies.
-        if !conn.one(&ImportMembersExist::CHECK, [])?.present
-            && !conn.scalar::<bool>(
-                "SELECT EXISTS(SELECT 1 FROM side_file
-                WHERE session_id=?1 AND origin='ai-studio' AND kind='Drive attachment')",
-                [session.to_string()],
-            )?
-        {
-            self.check()?;
-            return Ok(None);
-        }
         let mut digest = blake3::Hasher::new();
         let mut any = false;
         let _ = conn.each(&ImportChange::OF_SESSION, [session.to_string()], |row| {
@@ -684,7 +665,6 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<AssetRevision>();
     check.row::<AssetExtent>();
     check.row::<AssetSidecar>();
-    check.row::<ImportMembersExist>();
     check.row::<ImportChange>();
     check.row::<ImportObservation>();
     check.row::<StoredMember>();

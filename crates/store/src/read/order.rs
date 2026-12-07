@@ -45,18 +45,30 @@ impl Reader<'_> {
 
     /// The export snapshot ordinal in the whole physical session that
     /// holds this message. It is independent of query order and inherited parent prefixes.
-    /// The count walks the session's parse-order index up to the message.
+    /// The session's transcript lines hold one header per message in this
+    /// order, each with the counts of the lines before it, so the ordinal is
+    /// read at the message's header, after the session's pending summary as
+    /// a session read reads it.
     pub fn message_order(&self, id: &MessageId) -> Result<Option<u64>> {
+        let Some(session) = self.message_session(id)? else {
+            return Ok(None);
+        };
+        let Some(state) = self.item_state(&session)? else {
+            return Ok(None);
+        };
         let id = crate::chain_names::resolved_message(self.conn()?, id)?;
-        self.conn()?
-            .value(
-                "SELECT (SELECT count(*) FROM message o WHERE o.session_pk=m.session_pk AND o.duplicate_of IS NULL
-                   AND (o.session_order,o.id)<(m.session_order,m.id))
-                 FROM message m WHERE m.id=?1 AND m.duplicate_of IS NULL",
-                [id.to_string()],
-            )?
-            .map(checked)
-            .transpose()
+        let header = polylogue_model::read::EntryKey::header(&id);
+        let Some(place) = self.item_place(state.session_pk, &header)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.item_counts_before(state.session_pk, place)?
+                .classes
+                .iter()
+                .filter(|(class, _)| class.is_header())
+                .map(|(_, count)| count)
+                .sum(),
+        ))
     }
 
     /// The messages of `first..last` in reading order, starting at ordinal

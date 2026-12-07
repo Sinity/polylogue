@@ -146,16 +146,7 @@ impl Reader<'_> {
         if !exists {
             return Ok(None);
         }
-        let last_answer: Option<i64> = conn
-            .prepare_cached(
-                "SELECT m.pk FROM message m
-                  WHERE m.session_pk = ?1 AND m.written_by = 'model' AND m.duplicate_of IS NULL
-                    AND EXISTS (SELECT 1 FROM block b WHERE b.message_pk = m.pk AND b.kind = 'text')
-                  ORDER BY m.session_order DESC, m.id DESC
-                  LIMIT 1",
-            )?
-            .query_row([pk], |r| r.get(0))
-            .optional()?;
+        let last_answer = self.last_answer_of(pk)?;
         let files: Vec<String> = conn
             .prepare_cached(
                 "SELECT path FROM tool_call
@@ -193,13 +184,6 @@ impl Reader<'_> {
             [pk],
             |r| r.get(0),
         )?;
-        let last_answer = match last_answer {
-            Some(message) => {
-                let text = message_text_parts(conn, message, || Ok(()))?.join("\n");
-                (!text.trim().is_empty()).then_some(text)
-            }
-            None => None,
-        };
         Ok(Some(SessionSummary {
             last_answer,
             files_changed: files.len() as u64,
@@ -209,6 +193,35 @@ impl Reader<'_> {
             unanswered_prompt,
             unfinished_tool_call,
         }))
+    }
+
+    /// The text of the session's newest model message whose text is not
+    /// blank. Messages are read newest first, through the session's order
+    /// index, until that one: the work grows with how far back it is, not
+    /// with the session.
+    pub fn last_answer(&self, session: &polylogue_model::SessionId) -> Result<Option<String>> {
+        match self.session_pk(session)? {
+            Some(pk) => self.last_answer_of(pk.0),
+            None => Ok(None),
+        }
+    }
+
+    fn last_answer_of(&self, pk: i64) -> Result<Option<String>> {
+        let conn = self.conn()?;
+        let mut candidates = conn.prepare_cached(
+            "SELECT m.pk FROM message m INDEXED BY message_session
+              WHERE m.session_pk = ?1 AND m.written_by = 'model' AND m.duplicate_of IS NULL
+                AND EXISTS (SELECT 1 FROM block b WHERE b.message_pk = m.pk AND b.kind = 'text')
+              ORDER BY m.session_order DESC, m.id DESC",
+        )?;
+        let mut rows = candidates.query([pk])?;
+        while let Some(row) = rows.next()? {
+            let text = message_text_parts(conn, row.get(0)?, || self.check())?.join("\n");
+            if !text.trim().is_empty() {
+                return Ok(Some(text));
+            }
+        }
+        Ok(None)
     }
 
     /// Which of these sessions a current `hidden` note hides.
