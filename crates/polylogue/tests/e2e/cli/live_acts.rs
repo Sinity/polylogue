@@ -546,7 +546,7 @@ fn a_claimed_message_stays_unknown_and_unoffered_after_a_kill_before_its_receipt
 }
 
 /// Claude Code runs a subagent's hooks with its parent's `session_id` and
-/// adds `agent_id`. A message to the parent waits through the subagent's
+/// adds `agent_id`. A message to the parent waits through its subagents'
 /// tool results and is handed over at the parent's own (session-control.md,
 /// The mailbox).
 #[test]
@@ -554,44 +554,210 @@ fn a_subagents_hook_leaves_mail_for_its_parent_session() {
     let root = tempfile::tempdir().unwrap();
     let (env, _daemon) = fixture(root.path(), "claude", "#!/bin/sh\nexit 99\n");
     let delivery = message_waiting_for_s1(root.path(), &env);
-    let tool_result = |agent: Option<&str>| {
-        let mut payload = json!({
-            "session_id": "s1",
-            "cwd": root.path(),
-            "hook_event_name": "PostToolUse",
-            "tool_name": "Bash",
-            "tool_input": {"command": "true"},
-            "tool_response": {"stdout": "", "stderr": ""},
-            "tool_use_id": "t1",
-        });
-        if let Some(agent) = agent {
-            payload["agent_id"] = json!(agent);
-            payload["agent_type"] = json!("implementer");
-        }
-        claude_code_hook(&env, "PostToolUse", &payload)
-    };
-
-    let subagent = tool_result(Some("a1"));
-    assert_eq!(
-        String::from_utf8_lossy(&subagent.stdout),
-        "",
-        "{subagent:?}"
-    );
+    // Two subagents of s1 run tools; neither takes s1's message.
+    assert_eq!(tool_result(&env, root.path(), Some("a1")), "");
+    assert_eq!(tool_result(&env, root.path(), Some("a2")), "");
     assert_eq!(
         delivery_outcome(&env, &delivery),
         json!([{"id": delivery, "outcome": "prepared"}])
     );
 
-    let own = tool_result(None);
-    let printed: Value = serde_json::from_slice(&own.stdout).unwrap();
-    let context = printed["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .unwrap();
+    let context = tool_result(&env, root.path(), None);
     assert!(
         context.contains(&format!("delivery:{delivery}")),
         "{context}"
     );
     assert!(context.contains("pick up the release notes"), "{context}");
+    assert_eq!(
+        delivery_outcome(&env, &delivery),
+        json!([{"id": delivery, "outcome": "delivered"}])
+    );
+}
+
+/// A Claude Code harness for the hosted start tests: it logs the first turn
+/// it reads, waits for `release-first-turn`, then answers with one protocol
+/// line.
+const FIRST_TURN_HARNESS: &str = r#"#!/bin/sh
+IFS= read -r line || exit 1
+printf '%s\n' "$line" >> first-turns.jsonl
+tries=0
+while [ ! -f release-first-turn ]; do
+    tries=$((tries+1))
+    [ "$tries" -lt 3000 ] || exit 4
+    sleep 0.01
+done
+printf '%s\n' '{"type":"system","subtype":"init"}'
+sleep 30
+"#;
+
+fn first_turns(root: &Path) -> usize {
+    std::fs::read_to_string(root.join("first-turns.jsonl"))
+        .map(|text| text.lines().count())
+        .unwrap_or(0)
+}
+
+/// Starts `start --request-id ID` without waiting for its answer.
+fn start_in_background(env: &crate::Fixture, root: &Path, id: &str) -> std::process::Child {
+    env.command()
+        .args([
+            "--json",
+            "--request-id",
+            id,
+            "start",
+            "Plan the release",
+            "--in",
+            "claude-code",
+            "--cwd",
+            root.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !ready() {
+        assert!(std::time::Instant::now() < until, "{what} never happened");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn kill_daemon(daemon: &mut super::Daemon) {
+    use rustix::process::{Pid, Signal, kill_process};
+    let pid = Pid::from_raw(daemon.0.id().try_into().unwrap()).unwrap();
+    kill_process(pid, Signal::KILL).unwrap();
+    daemon.0.wait().unwrap();
+}
+
+/// The start act is accepted before its first turn reaches the harness. The
+/// daemon dies after the harness took the turn and before it answered: the
+/// restarted daemon holds the accepted first turn with no outcome, and the
+/// same request repeats that record as `unknown` with no second turn and no
+/// second session (session-control.md, Start).
+#[test]
+fn a_start_retried_after_a_crash_before_its_answer_submits_no_second_turn() {
+    let root = tempfile::tempdir().unwrap();
+    let (env, mut daemon) = fixture(root.path(), "claude", FIRST_TURN_HARNESS);
+    let mut first = start_in_background(&env, root.path(), "morrow-start");
+    wait_for("the first turn", || first_turns(root.path()) == 1);
+    kill_daemon(&mut daemon);
+    let _ = first.wait();
+    let _daemon = start_daemon_with(&env, env.command());
+
+    let retried = cli(
+        &env,
+        &[
+            "--json",
+            "--request-id",
+            "morrow-start",
+            "start",
+            "Plan the release",
+            "--in",
+            "claude-code",
+            "--cwd",
+            root.path().to_str().unwrap(),
+        ],
+    );
+    assert_eq!(retried.status.code(), Some(0), "{retried:?}");
+    let reply = json(&retried);
+    assert_eq!(reply["delivery"], "morrow-start", "{reply}");
+    assert_eq!(reply["outcome"], "unknown", "{reply}");
+    assert_eq!(
+        reply["note"], "the previous submission has no confirmed outcome",
+        "{reply}"
+    );
+    std::fs::write(root.path().join("release-first-turn"), "").unwrap();
+    assert_eq!(first_turns(root.path()), 1);
+    let started = cli(
+        &env,
+        &[
+            "--json",
+            "deliveries where event:first_turn",
+            "--fields",
+            "id,recipient",
+        ],
+    );
+    let rows = query_rows(&started)["rows"].clone();
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+    assert_eq!(rows[0]["recipient"], reply["session"], "{rows}");
+}
+
+/// The harness answered the first turn, but its outcome could not be
+/// committed before the daemon died: the outcome is lost, never the
+/// guarantee. The retry reports `unknown` and submits nothing.
+#[test]
+fn a_start_whose_outcome_is_lost_after_the_handover_is_not_submitted_again() {
+    let root = tempfile::tempdir().unwrap();
+    let (env, mut daemon) = fixture(root.path(), "claude", FIRST_TURN_HARNESS);
+    let first = start_in_background(&env, root.path(), "morrow-lost");
+    wait_for("the first turn", || first_turns(root.path()) == 1);
+    // The outcome cannot commit while this connection holds the write lock.
+    let mut archive =
+        rusqlite::Connection::open(env.archive().join("archive/authored.db")).unwrap();
+    let locked = archive
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    std::fs::write(root.path().join("release-first-turn"), "").unwrap();
+    let answered = first.wait_with_output().unwrap();
+    assert_eq!(answered.status.code(), Some(0), "{answered:?}");
+    assert_eq!(json(&answered)["outcome"], "delivered");
+    kill_daemon(&mut daemon);
+    drop(locked);
+    let _daemon = start_daemon_with(&env, env.command());
+
+    let retried = cli(
+        &env,
+        &[
+            "--json",
+            "--request-id",
+            "morrow-lost",
+            "start",
+            "Plan the release",
+            "--in",
+            "claude-code",
+            "--cwd",
+            root.path().to_str().unwrap(),
+        ],
+    );
+    assert_eq!(retried.status.code(), Some(0), "{retried:?}");
+    assert_eq!(json(&retried)["outcome"], "unknown");
+    assert_eq!(first_turns(root.path()), 1);
+}
+
+/// A tool-result hook event of a running Claude Code session, optionally
+/// from inside one of its subagents; returns what the hook printed.
+fn tool_result(env: &crate::Fixture, root: &Path, agent: Option<&str>) -> String {
+    let mut payload = json!({
+        "session_id": "s1",
+        "cwd": root,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "true"},
+        "tool_response": {"stdout": "", "stderr": ""},
+        "tool_use_id": "t1",
+    });
+    if let Some(agent) = agent {
+        payload["agent_id"] = json!(agent);
+        payload["agent_type"] = json!("implementer");
+    }
+    String::from_utf8(claude_code_hook(env, "PostToolUse", &payload).stdout).unwrap()
+}
+
+/// A session with no subagents takes its mail at its next tool result, and
+/// only once.
+#[test]
+fn a_session_without_subagents_takes_its_mail_once() {
+    let root = tempfile::tempdir().unwrap();
+    let (env, _daemon) = fixture(root.path(), "claude", "#!/bin/sh\nexit 99\n");
+    let delivery = message_waiting_for_s1(root.path(), &env);
+    let printed = tool_result(&env, root.path(), None);
+    assert!(
+        printed.contains(&format!("delivery:{delivery}")),
+        "{printed}"
+    );
+    assert_eq!(tool_result(&env, root.path(), None), "");
     assert_eq!(
         delivery_outcome(&env, &delivery),
         json!([{"id": delivery, "outcome": "delivered"}])

@@ -510,38 +510,13 @@ fn previous_send(
     let channel = (prepared.sender == DeliverySender::Act).then_some(Channel::Protocol);
     let queued = channel.is_some() && d.acts.host_queued(session, delivery);
     let events = writer.archive().delivery_events(delivery)?;
-    let state = polylogue_model::delivery::state(events.iter().map(|event| event.outcome));
-    let detail = state.and_then(|state| {
-        events
-            .iter()
-            .rev()
-            .find(|event| event.outcome == state)
-            .and_then(|event| event.detail.clone())
-    });
-    let (outcome, reason, note) = match state {
-        Some(DeliveryOutcome::Delivered | DeliveryOutcome::Failed) => {
-            (ActOutcome::Delivered, None, None)
-        }
-        Some(DeliveryOutcome::NotSent) => (ActOutcome::NotSent, None, detail),
-        Some(DeliveryOutcome::Unknown) => (ActOutcome::Unknown, None, detail),
-        // `state` never answers `used`: no event decided it.
-        None | Some(DeliveryOutcome::Used) if queued => (
-            ActOutcome::Prepared,
-            None,
-            Some("waits for the running prompt; recorded when it is sent".into()),
-        ),
-        None | Some(DeliveryOutcome::Used) => (
-            ActOutcome::Unknown,
-            None,
-            Some("the previous submission has no confirmed outcome".into()),
-        ),
-    };
+    let (outcome, note) = recorded_outcome(&events, queued);
     Ok(Some(DeliveredSession {
         session: session.clone(),
         delivery: Some(delivery.into()),
         channel,
         outcome,
-        reason,
+        reason: None,
         note,
         started: None,
     }))
@@ -609,11 +584,28 @@ pub(crate) fn send(
         return Err(Reason::MessageNeedsText {}.into());
     }
     let now = now(d);
-    let sessions = match recipients(d, invocation, target, now)? {
-        Recipients::Sessions(sessions) => sessions,
-        Recipients::NewInstance(role) => {
-            return message_new_instance(d, invocation, request_id, &role, text, about.as_deref());
-        }
+    // An accepted request repeats what it did: the role instance it started,
+    // or the sessions its message went to. Resolving the address again could
+    // now name someone else.
+    if let Some(first) = recorded_first_turn(d, invocation, request_id)? {
+        let role = first.role.clone().unwrap_or_default();
+        return Ok(Answer::ok(new_instance_reply(first, request_id, &role)));
+    }
+    let sessions = match recorded_recipients(d, invocation, request_id)? {
+        Some(sessions) => sessions,
+        None => match recipients(d, invocation, target, now)? {
+            Recipients::Sessions(sessions) => sessions,
+            Recipients::NewInstance(role) => {
+                return message_new_instance(
+                    d,
+                    invocation,
+                    request_id,
+                    &role,
+                    text,
+                    about.as_deref(),
+                );
+            }
+        },
     };
     if sessions.is_empty() {
         return Ok(error(
@@ -1476,16 +1468,39 @@ struct NewSession<'a> {
     refs: Vec<String>,
 }
 
+/// What came of a first turn: the session it started and the outcome its
+/// delivery records.
+pub(crate) struct FirstTurn {
+    pub session: SessionId,
+    pub outcome: ActOutcome,
+    pub note: Option<String>,
+    /// The role whose instance it started, from the turn's references.
+    pub role: Option<String>,
+}
+
+/// A hosted session created and waiting for its first turn.
+enum Created {
+    Codex(crate::live_acts::HostedCodex),
+    Stdio(crate::hosting::CreatedStdio),
+}
+
 /// Starts a hosted session on the harness's control protocol, its first
-/// turn opening with the delivery reference, and records that turn as a
-/// `first_turn` delivery to the new session. The channel is
-/// [`polylogue_model::live::channel::host_protocol`]'s.
+/// turn opening with the delivery reference. The act is accepted before
+/// anything reaches the harness: the session is created (which names it but
+/// sends nothing), its `first_turn` delivery is committed, and only then is
+/// the turn submitted, its outcome appended as evidence. A request ID whose
+/// first turn is already recorded replays that record and starts nothing,
+/// whatever happened since, so a retry never submits a second first turn.
+/// The channel is [`polylogue_model::live::channel::host_protocol`]'s.
 fn start_session(
     d: &Daemon,
     invocation: &Invocation,
     new: NewSession<'_>,
-) -> Result<Result<SessionId, Failure>, Failure> {
+) -> Result<Result<FirstTurn, Failure>, Failure> {
     use polylogue_model::live::channel::{HostProtocol, host_protocol};
+    if let Some(recorded) = recorded_first_turn(d, invocation, new.request_id)? {
+        return Ok(Ok(recorded));
+    }
     let protocol = match host_protocol(new.harness) {
         Ok(protocol) => protocol,
         Err(refusal) => {
@@ -1500,32 +1515,35 @@ fn start_session(
             path: new.cwd.display().to_string(),
         })));
     }
+    let failed = |e: std::io::Error| Failure::io(format!("{}: {e}", protocol.as_str()));
+    let (created, session) = match protocol {
+        HostProtocol::CodexAppServer => {
+            let hosted = crate::live_acts::HostedCodex::create(
+                &d.acts.codex().0,
+                &d.acts.codex().1,
+                &new.cwd.to_string_lossy(),
+            )
+            .map_err(failed)?;
+            let session = SessionId::parse(&format!("codex:{}", hosted.thread()))
+                .map_err(Failure::internal)?;
+            (Created::Codex(hosted), session)
+        }
+        _ => {
+            let (created, session) = crate::hosting::HostedStdio::create(
+                new.harness,
+                protocol,
+                &d.acts.hosts,
+                new.cwd,
+                &d.acts.spool,
+                &invocation.authorship.author,
+            )
+            .map_err(failed)?;
+            (Created::Stdio(created), session)
+        }
+    };
     let first = format!("delivery:{}\n{}", new.request_id, new.text);
-    let session = match protocol {
-        HostProtocol::CodexAppServer => crate::live_acts::HostedCodex::start(
-            &d.acts.codex().0,
-            &d.acts.codex().1,
-            &new.cwd.to_string_lossy(),
-            &first,
-        )
-        .and_then(|hosted| d.acts.host_codex(hosted, &invocation.authorship.author)),
-        _ => crate::hosting::HostedStdio::start(
-            new.harness,
-            protocol,
-            &d.acts.hosts,
-            new.cwd,
-            &d.acts.spool,
-            &first,
-            &invocation.authorship.author,
-        )
-        .map(|(hosted, session)| {
-            d.acts
-                .hold(&session, crate::live_acts::HostedSession::Stdio(hosted));
-            session
-        }),
-    }
-    .map_err(|e| Failure::io(format!("{}: {e}", protocol.as_str())))?;
-    author(
+    let role = role_of(&new.refs);
+    let accepted = author(
         d,
         invocation,
         new.request_id.to_owned(),
@@ -1535,23 +1553,176 @@ fn start_session(
             sender: DeliverySender::Act,
             event: DeliveryEvent::FirstTurn,
             cwd: Some(new.cwd.to_string_lossy().into_owned()),
-            text: first,
+            text: first.clone(),
             refs: new.refs,
             left_out: Vec::new(),
             read_position: None,
         }),
-    )?;
-    outcome_event(
-        d,
-        invocation,
-        new.request_id,
-        DeliveryOutcome::Delivered,
-        format!(
-            "the first turn of a session hosted over {}",
-            protocol.as_str()
+    );
+    if let Err(failure) = accepted {
+        // Nothing was sent: the session goes with the act that failed.
+        if let Created::Stdio(created) = created {
+            created.abandon();
+        }
+        return Err(failure);
+    }
+    // The connection is held once the harness took the turn; a Codex
+    // thread's reattachment record is written then, and failing to write
+    // it does not undo the turn.
+    let mut held = Ok(());
+    let submitted = match created {
+        Created::Codex(mut hosted) => match hosted.send(&first) {
+            Ok(()) => {
+                held = d
+                    .acts
+                    .host_codex(hosted, &invocation.authorship.author)
+                    .map(drop);
+                Ok(())
+            }
+            Err(error) => Err(SendFailure::Unknown(error.to_string())),
+        },
+        Created::Stdio(created) => created.first_turn(&first).map(|hosted| {
+            d.acts
+                .hold(&session, crate::live_acts::HostedSession::Stdio(hosted));
+        }),
+    };
+    let (outcome, detail) = match &submitted {
+        Ok(()) => (
+            DeliveryOutcome::Delivered,
+            format!(
+                "the first turn of a session hosted over {}",
+                protocol.as_str()
+            ),
         ),
-    )?;
-    Ok(Ok(session))
+        Err(SendFailure::NotSent(message)) => (
+            DeliveryOutcome::NotSent,
+            NotSentReason::Failed {
+                message: message.clone(),
+            }
+            .to_string(),
+        ),
+        Err(SendFailure::Unknown(message)) => (
+            DeliveryOutcome::Unknown,
+            format!("the first turn could not be confirmed: {message}"),
+        ),
+    };
+    outcome_event(d, invocation, new.request_id, outcome, detail)?;
+    held.map_err(failed)?;
+    match submitted {
+        Ok(()) => Ok(Ok(FirstTurn {
+            session,
+            outcome: ActOutcome::Delivered,
+            note: None,
+            role,
+        })),
+        Err(SendFailure::NotSent(message) | SendFailure::Unknown(message)) => {
+            Err(Failure::io(format!("{}: {message}", protocol.as_str())))
+        }
+    }
+}
+
+/// The first turn a request ID already recorded, with the outcome its
+/// events decide.
+fn recorded_first_turn(
+    d: &Daemon,
+    invocation: &Invocation,
+    request_id: &str,
+) -> Result<Option<FirstTurn>, Failure> {
+    let writer = d.writer();
+    let Some(receipt) = writer.archive().committed_for(request_id)? else {
+        return Ok(None);
+    };
+    if receipt.request.authorship != invocation.authorship {
+        return Err(polylogue_store::StoreError::Conflict(request_id.into()).into());
+    }
+    let UserWrite::Deliver(prepared) = receipt.request.write else {
+        return Err(polylogue_store::StoreError::Conflict(request_id.into()).into());
+    };
+    let Some(session) = prepared
+        .recipient_id
+        .filter(|_| prepared.event == DeliveryEvent::FirstTurn)
+        .and_then(|id| SessionId::parse(&id).ok())
+    else {
+        return Err(polylogue_store::StoreError::Conflict(request_id.into()).into());
+    };
+    let events = writer.archive().delivery_events(request_id)?;
+    let (outcome, note) = recorded_outcome(&events, false);
+    Ok(Some(FirstTurn {
+        session,
+        outcome,
+        note,
+        role: role_of(&prepared.refs),
+    }))
+}
+
+/// The role a first turn's references name (`role:NAME`).
+fn role_of(refs: &[String]) -> Option<String> {
+    refs.iter()
+        .find_map(|r| r.strip_prefix("role:"))
+        .map(str::to_owned)
+}
+
+/// The sessions a request's message was addressed to when it was accepted:
+/// the message annotation's subjects. A retry sends to these, never to what
+/// the address would resolve to now.
+fn recorded_recipients(
+    d: &Daemon,
+    invocation: &Invocation,
+    request_id: &str,
+) -> Result<Option<Vec<SessionId>>, Failure> {
+    let message = format!("{request_id}-message");
+    let Some(receipt) = d.writer().archive().committed_for(&message)? else {
+        return Ok(None);
+    };
+    if receipt.request.authorship != invocation.authorship {
+        return Err(polylogue_store::StoreError::Conflict(message).into());
+    }
+    let UserWrite::Assert { annotations } = receipt.request.write else {
+        return Err(polylogue_store::StoreError::Conflict(message).into());
+    };
+    Ok(Some(
+        annotations
+            .iter()
+            .flat_map(|annotation| &annotation.links)
+            .filter(|link| link.role == polylogue_model::annotation::LinkRole::About)
+            .filter_map(|link| match &link.reference {
+                polylogue_model::Reference::Session(session) => Some(session.clone()),
+                _ => None,
+            })
+            .collect(),
+    ))
+}
+
+/// What a delivery's recorded events say came of it, for a reply that
+/// repeats an earlier act: its deciding outcome, or, with none, `prepared`
+/// while it still waits in a hosted connection's queue and `unknown`
+/// otherwise. A submission is never repeated to find out.
+fn recorded_outcome(
+    events: &[polylogue_model::authored::DeliveryEvent],
+    queued: bool,
+) -> (ActOutcome, Option<String>) {
+    let state = polylogue_model::delivery::state(events.iter().map(|event| event.outcome));
+    let detail = state.and_then(|state| {
+        events
+            .iter()
+            .rev()
+            .find(|event| event.outcome == state)
+            .and_then(|event| event.detail.clone())
+    });
+    match state {
+        Some(DeliveryOutcome::Delivered | DeliveryOutcome::Failed) => (ActOutcome::Delivered, None),
+        Some(DeliveryOutcome::NotSent) => (ActOutcome::NotSent, detail),
+        Some(DeliveryOutcome::Unknown) => (ActOutcome::Unknown, detail),
+        // `state` never answers `used`: no event decided it.
+        None | Some(DeliveryOutcome::Used) if queued => (
+            ActOutcome::Prepared,
+            Some("waits for the running prompt; recorded when it is sent".into()),
+        ),
+        None | Some(DeliveryOutcome::Used) => (
+            ActOutcome::Unknown,
+            Some("the previous submission has no confirmed outcome".into()),
+        ),
+    }
 }
 
 /// The first turn of a role's instance: the role's instructions, then the
@@ -1602,7 +1773,7 @@ fn start(
         ),
         None => (text.to_owned(), Vec::new()),
     };
-    let session = match start_session(
+    let first = match start_session(
         d,
         invocation,
         NewSession {
@@ -1613,13 +1784,15 @@ fn start(
             refs,
         },
     )? {
-        Ok(session) => session,
+        Ok(first) => first,
         Err(refused) => return Ok(refused.answer()),
     };
     Ok(Answer::ok(StartedSession {
-        session,
+        session: first.session,
         delivery: request_id.to_owned(),
         channel: Channel::Protocol,
+        outcome: first.outcome,
+        note: first.note,
         role: role.map(|r| r.name),
         undo: "none: interrupt it, or let it finish".into(),
     }))
@@ -1665,7 +1838,7 @@ fn message_new_instance(
     };
     let author_name = invocation.authorship.author.to_string();
     let pack = new_instance_message_text(request_id, &author_name, text, about);
-    let session = match start_session(
+    let first = match start_session(
         d,
         invocation,
         NewSession {
@@ -1679,22 +1852,29 @@ fn message_new_instance(
             ],
         },
     )? {
-        Ok(session) => session,
+        Ok(first) => first,
         Err(refused) => return Ok(refused.answer()),
     };
-    Ok(Answer::ok(SendReply {
+    Ok(Answer::ok(new_instance_reply(
+        first, request_id, &role.name,
+    )))
+}
+
+/// The reply to a message that started a role's instance.
+fn new_instance_reply(first: FirstTurn, request_id: &str, role: &str) -> SendReply {
+    SendReply {
         message: None,
         deliveries: vec![DeliveredSession {
-            session,
+            session: first.session,
             delivery: Some(request_id.to_owned()),
             channel: Some(Channel::Protocol),
-            outcome: ActOutcome::Delivered,
+            outcome: first.outcome,
             reason: None,
-            note: None,
-            started: Some(role.name.clone()),
+            note: first.note,
+            started: Some(role.to_owned()),
         }],
         undo: "none: a sent message cannot be taken back".into(),
-    }))
+    }
 }
 
 /// The new session `resume --in` starts: its harness, its directory, the
@@ -1806,8 +1986,9 @@ pub(crate) fn resume_in(
             ),
         ));
     };
-    let previous = d.writer().archive().committed_for(c.request_id)?;
-    let session = if let Some(previous) = previous {
+    // A request ID already used must have started this same continuation;
+    // `start_session` then replays its record.
+    if let Some(previous) = d.writer().archive().committed_for(c.request_id)? {
         let request = previous.request;
         let UserWrite::Deliver(first_turn) = request.write else {
             return Err(Reason::ContinuationRequestUsed {}.into());
@@ -1829,22 +2010,20 @@ pub(crate) fn resume_in(
         if session.origin().as_str() != c.harness {
             return Err(Reason::ContinuationRequestUsed {}.into());
         }
-        session
-    } else {
-        match start_session(
-            d,
-            invocation,
-            NewSession {
-                request_id: c.request_id,
-                harness: c.harness,
-                cwd: &cwd,
-                text: briefing.text,
-                refs: briefing.refs,
-            },
-        )? {
-            Ok(session) => session,
-            Err(refused) => return Ok(refused.answer()),
-        }
+    }
+    let session = match start_session(
+        d,
+        invocation,
+        NewSession {
+            request_id: c.request_id,
+            harness: c.harness,
+            cwd: &cwd,
+            text: briefing.text,
+            refs: briefing.refs,
+        },
+    )? {
+        Ok(first) => first.session,
+        Err(refused) => return Ok(refused.answer()),
     };
     let stop_source = if c.stop_source {
         Some(

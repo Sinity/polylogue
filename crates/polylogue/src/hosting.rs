@@ -127,6 +127,72 @@ pub(crate) fn records(dir: &Path) -> Vec<std::io::Result<(String, Record)>> {
 }
 
 /// Removes a host's record and socket.
+/// A hosted session that exists but has not had its first turn.
+pub(crate) struct CreatedStdio {
+    hosted: HostedStdio,
+    host: u32,
+    dir: PathBuf,
+    key: String,
+}
+
+impl CreatedStdio {
+    /// Stops a session that will not get its first turn.
+    pub(crate) fn abandon(self) {
+        stop_host(self.host);
+        remove(&self.dir, &self.key);
+    }
+
+    /// Sends the first turn and waits for the harness's first answer. A
+    /// harness that fails or never answers is stopped with its host; the
+    /// failure says whether the turn was known not to be written
+    /// (`NotSent`) or may have reached the harness (`Unknown`).
+    pub(crate) fn first_turn(self, text: &str) -> Result<HostedStdio, SendFailure> {
+        let answered = self.await_first_answer(text);
+        match answered {
+            Ok(()) => Ok(self.hosted),
+            Err(failure) => {
+                stop_host(self.host);
+                remove(&self.dir, &self.key);
+                Err(failure)
+            }
+        }
+    }
+
+    fn await_first_answer(&self, text: &str) -> Result<(), SendFailure> {
+        self.hosted.state.0.locked().first_prompt = true;
+        let written = self.hosted.send(text, None);
+        if let Err(SendFailure::NotSent(message)) = written {
+            // A harness that exited before its turn was written says why.
+            let ended = self.hosted.state.0.locked().ended.clone();
+            return Err(SendFailure::NotSent(ended.unwrap_or(message)));
+        }
+        let (mutex, ready) = &*self.hosted.state;
+        let mut state = mutex.locked();
+        let deadline = Instant::now() + HOST_WAIT;
+        loop {
+            if let Some(reply) = state.first_reply.take() {
+                state.first_prompt = false;
+                return reply.map_err(SendFailure::Unknown);
+            }
+            if state.closed {
+                return Err(SendFailure::Unknown(state.ended.clone().unwrap_or_else(
+                    || "the host closed before the harness answered its first turn".into(),
+                )));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(match written {
+                    Err(failure) => failure,
+                    Ok(_) => {
+                        SendFailure::Unknown("the harness did not answer its first turn".into())
+                    }
+                });
+            }
+            state = polylogue_model::unpoisoned(ready.wait_timeout(state, left)).0;
+        }
+    }
+}
+
 pub(crate) fn remove(dir: &Path, key: &str) {
     let _ = std::fs::remove_file(record_path(dir, key));
     let _ = std::fs::remove_file(socket_path(dir, key));
@@ -1026,36 +1092,47 @@ impl HostedStdio {
         }
     }
 
-    /// Starts a hosted session: its host, then the protocol's session, then
-    /// the first turn. Returns the connection and the session.
-    pub(crate) fn start(
+    /// Creates a hosted session: its host, the protocol's session and its
+    /// record, with nothing sent to the harness yet. The caller records the
+    /// first turn's delivery before giving it with [`CreatedStdio::first_turn`],
+    /// so no turn is ever submitted without its record.
+    pub(crate) fn create(
         harness: &str,
         protocol: HostProtocol,
         dir: &Path,
         cwd: &Path,
         spool: &Path,
-        text: &str,
         started_by: &polylogue_model::Author,
-    ) -> std::io::Result<(Self, SessionId)> {
+    ) -> std::io::Result<(CreatedStdio, SessionId)> {
         let key = format!("{harness}-{}", uuid::Uuid::now_v7());
         let socket = socket_path(dir, &key);
         let claude_id =
             (protocol == HostProtocol::ClaudeStreamJson).then(|| uuid::Uuid::new_v4().to_string());
         let (host, stream) = spawn_host(harness, &socket, cwd, spool, claude_id.as_deref())?;
-        let started = Self::begin(
-            harness, protocol, dir, &key, cwd, claude_id, stream, text, started_by,
-        );
-        if started.is_err() {
-            // A host that never became a session would hold its agent
-            // with nobody to reattach to it.
-            stop_host(host);
-            remove(dir, &key);
+        match Self::begin(
+            harness, protocol, dir, &key, cwd, claude_id, stream, started_by,
+        ) {
+            Ok((hosted, session)) => Ok((
+                CreatedStdio {
+                    hosted,
+                    host,
+                    dir: dir.to_owned(),
+                    key,
+                },
+                session,
+            )),
+            Err(error) => {
+                // A host that never became a session would hold its agent
+                // with nobody to reattach to it.
+                stop_host(host);
+                remove(dir, &key);
+                Err(error)
+            }
         }
-        started
     }
 
-    /// The protocol's session, its record and its first turn, on a host
-    /// that just opened its socket.
+    /// The protocol's session and its record, on a host that just opened
+    /// its socket.
     #[allow(clippy::too_many_arguments)]
     fn begin(
         harness: &str,
@@ -1065,7 +1142,6 @@ impl HostedStdio {
         cwd: &Path,
         claude_id: Option<String>,
         stream: UnixStream,
-        text: &str,
         started_by: &polylogue_model::Author,
     ) -> std::io::Result<(Self, SessionId)> {
         let (hosted, _) = Self::connected(stream, protocol, String::new())?;
@@ -1098,33 +1174,6 @@ impl HostedStdio {
                 started_by: started_by.clone(),
             },
         )?;
-        hosted.state.0.locked().first_prompt = true;
-        let written = hosted.send(text, None).map_err(std::io::Error::other);
-        let (mutex, ready) = &*hosted.state;
-        let mut state = mutex.locked();
-        let deadline = Instant::now() + HOST_WAIT;
-        loop {
-            if let Some(reply) = state.first_reply.take() {
-                reply.map_err(std::io::Error::other)?;
-                state.first_prompt = false;
-                break;
-            }
-            if state.closed {
-                return Err(std::io::Error::other(state.ended.as_deref().unwrap_or(
-                    "the host closed before the harness answered its first turn",
-                )));
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                written?;
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "the harness did not answer its first turn",
-                ));
-            }
-            state = polylogue_model::unpoisoned(ready.wait_timeout(state, left)).0;
-        }
-        drop(state);
         Ok((hosted, session))
     }
 

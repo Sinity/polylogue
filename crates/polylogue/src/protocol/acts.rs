@@ -201,6 +201,13 @@ pub struct StartedSession {
     pub session: SessionId,
     pub delivery: String,
     pub channel: Channel,
+    /// What the first turn's delivery records: `delivered`, or, for a
+    /// repeated request, whatever its record says, `unknown` when nothing
+    /// confirmed it
+    pub outcome: ActOutcome,
+    /// Why the outcome is not `delivered`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// The role it is an instance of
     pub role: Option<String>,
     pub undo: String,

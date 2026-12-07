@@ -442,6 +442,71 @@ fn role_addresses_and_role_starts() {
     assert_eq!(conflict["error"]["kind"], "bad_value");
 }
 
+/// A retried role send repeats what it did the first time: the instance
+/// it started, with no second first turn, even once that instance runs and
+/// the address alone would now reach it as an existing session.
+#[test]
+fn retrying_a_role_send_repeats_the_instance_it_started() {
+    use polylogue_model::annotation::{AnnotationKind, NewAnnotation};
+    let d = test_daemon::start_with_clock("role-retry", at("2026-03-01T10:05:00Z"));
+    let fixture = hosted_codex(&d);
+    let work = tempfile::tempdir().unwrap();
+    author(
+        &d.daemon,
+        &invocation(&d),
+        polylogue_store::user_writes::new_request_id(),
+        UserWrite::Assert {
+            annotations: vec![NewAnnotation {
+                kind: AnnotationKind::Role,
+                key: Some("reviewer".into()),
+                value: Some(json!({"instructions": "Review diffs.", "harness": "codex"})),
+                valid_until: None,
+                links: vec![],
+            }],
+        },
+    )
+    .unwrap();
+    // An earlier instance gives the role a directory, then stops running.
+    crate::test_answers::ok(
+        crate::test_daemon::Call::new(
+            "start",
+            serde_json::json!({"role": Some("reviewer"), "cwd": work.path(), "text": "warm up"}),
+        )
+        .authorship(invocation(&d).authorship)
+        .answer(&d.daemon),
+    );
+    d.daemon
+        .acts
+        .release_host(&SessionId::parse("codex:t1").unwrap());
+    let request = polylogue_store::user_writes::new_request_id();
+    let send = || {
+        crate::test_answers::json(
+            super::send(
+                &d.daemon,
+                &invocation(&d),
+                &request,
+                "@[role:reviewer]",
+                "review my diff",
+                false,
+                None,
+            )
+            .unwrap(),
+        )
+    };
+    let first = send();
+    assert_eq!(first["deliveries"][0]["session"], "codex:t2");
+    assert_eq!(first["deliveries"][0]["started"], "reviewer");
+    assert!(
+        d.daemon
+            .acts
+            .is_hosted(&SessionId::parse("codex:t2").unwrap())
+    );
+    d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
+    let turns_before = turns(fixture.path()).len();
+    assert_eq!(send(), first);
+    assert_eq!(turns(fixture.path()).len(), turns_before);
+}
+
 /// Markup is not parsed yet, so the pack names the MCP operation that
 /// records an answer.
 #[test]
