@@ -168,7 +168,15 @@ describe("the Claude page script", () => {
 
   it("ends the list on an empty page, not a short one", async () => {
     const provider = open({ [`${list}?limit=100&offset=0`]: [200, [{ uuid: "u1", name: "One" }]] });
-    expect((await provider.list(null)).info).toMatchObject({ next: "1", done: false });
+    expect((await provider.list(null)).info).toMatchObject({ next: `${org}:1`, done: false });
+  });
+
+  it("refuses a list position of a workspace the page no longer has selected", async () => {
+    const provider = open({ [`${list}?limit=100&offset=100`]: [200, [{ uuid: "u2", name: "Two" }]] });
+    expect((await provider.list(`${org}:100`)).info.conversations.map((c) => c.id)).toEqual(["u2"]);
+    const other = "9f8e7d6c-0000-4000-8000-000000000002";
+    expect(await provider.list(`${other}:100`)).toEqual({ status: 409, error: "list_position_of_another_workspace" });
+    expect(await provider.list("100")).toEqual({ status: 400, error: "unknown_list_position" });
   });
 
   it("refuses a list reply that is not a list", async () => {
@@ -401,6 +409,41 @@ describe("the in-page panel", () => {
     if (window.document.getElementById("controls")) {
       expect(selectionNote(select("controls", "controls"), window.location.href, window.polylogueProvider)).toBeNull();
     }
+    window.close();
+  });
+
+  it("keeps an unsaved note when another passage is selected", () => {
+    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js", "capture_state.js", "wording.js", "content/panel.js"], {
+      html: `<main>${layouts["message IDs"]}</main>`,
+    });
+    const doc = window.document;
+    doc.getElementById("polylogue-panel")?.remove();
+    const { mount } = window.polylogueTestHooks.panel;
+    const panel = mount({ doc, runtime: { sendMessage: async () => ({}) }, provider: window.polylogueProvider });
+    const select = (id) => {
+      const range = doc.createRange();
+      range.setStart(doc.getElementById(id).firstChild, 0);
+      range.setEnd(doc.getElementById(id).firstChild, 5);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      doc.dispatchEvent(new window.Event("selectionchange"));
+    };
+    const body = panel.shadow.querySelector("textarea");
+    const quote = panel.shadow.querySelector(".quote");
+    const status = panel.shadow.querySelector('[role="status"]');
+    select("a");
+    expect(quote.textContent).toBe("first");
+    body.value = "a note being written";
+    select("c");
+    expect(body.value).toBe("a note being written");
+    expect(quote.textContent).toBe("first");
+    expect(status.textContent).toContain("unsaved note stays");
+    // With its text cleared, the next selection becomes the note's passage.
+    body.value = "";
+    select("c");
+    expect(quote.textContent).toBe("other");
+    panel.stop();
     window.close();
   });
 

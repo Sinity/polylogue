@@ -77,6 +77,24 @@ describe("the popup", () => {
     expect(sent.filter((m) => m.type === "polylogue.answer")[1]).toMatchObject({ value: "allow" });
   });
 
+  it("names every file a held turn sends and keeps the turn's line breaks", async () => {
+    const text = "first line\n\n  indented line";
+    const attachments = [
+      { name: "report.pdf", media_type: "application/pdf", size: 12_500 },
+      { name: "notes.txt", media_type: "text/plain", size: 900 },
+    ];
+    const approvals = [{ id: "a2", provider: "chatgpt", conversation: "c1", text, attachments }];
+    const { window } = await open((message) => (message.type === "polylogue.popup" ? state({ approvals }) : { ok: true }));
+    const row = window.document.querySelector("#approvals li");
+    const prompt = row.querySelector("p.prompt");
+    expect(prompt.textContent).toBe(text);
+    expect([...row.querySelectorAll("ul.attachments li")].map((li) => li.textContent)).toEqual([
+      "report.pdf · application/pdf · 12.5 KB",
+      "notes.txt · text/plain · 900 bytes",
+    ]);
+    expect(row.textContent).toContain("2 files sent first:");
+  });
+
   it("keeps Capture available and says why when the capture request fails", async () => {
     const { window, text } = await open((message) => {
       if (message.type === "polylogue.capture") throw new Error("Extension context invalidated.");
