@@ -40,6 +40,26 @@ impl Unit {
     }
 }
 
+/// Unit names the design gives that this build has no producer for, with
+/// the page that designs each. A query that starts with one as a bare word
+/// is refused as `not_built` rather than searched for the word.
+const UNBUILT_UNITS: &[(&str, &str)] = &[
+    ("attachments", "query.md#units-and-fields"),
+    ("pastes", "query.md#units-and-fields"),
+    ("pages", "pages.md"),
+    ("slots", "pages.md"),
+    ("prices", "measures.md#the-price-catalog"),
+    ("commits", "query.md#units-and-fields"),
+];
+
+/// The page that designs `word` when it names a unit this build lacks.
+pub fn unbuilt(word: &str) -> Option<&'static str> {
+    UNBUILT_UNITS
+        .iter()
+        .find(|(unit, _)| *unit == word)
+        .map(|(_, page)| *page)
+}
+
 use crate::ColKind;
 use crate::search::SnippetIndex;
 use ColKind::*;

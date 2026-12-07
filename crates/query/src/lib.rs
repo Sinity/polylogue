@@ -62,6 +62,14 @@ pub enum QueryError {
     /// Valid, but the part it needs is not built yet.
     #[error("{what} is not built yet")]
     NotBuilt { what: String },
+    /// The query starts with the bare name of a unit the design gives and
+    /// this build lacks; quoted, the word is searched for.
+    #[error(
+        "the unit {unit} is not built yet; docs/{page} designs it. Units here: {}. \
+         To search for the word, quote it: \"{unit}\"",
+        units::Unit::all().map(units::Unit::name).collect::<Vec<_>>().join(", ")
+    )]
+    UnbuiltUnit { unit: String, page: String },
     #[error("{reason}")]
     Unavailable { reason: String },
     /// A thing the line names does not exist for this caller.
@@ -183,7 +191,7 @@ impl QueryError {
             QueryError::StaleCursor { .. } => Code::StaleCursor,
             QueryError::UnknownField { .. } => Code::UnknownField,
             QueryError::BadValue { .. } => Code::BadValue,
-            QueryError::NotBuilt { .. } => Code::NotBuilt,
+            QueryError::NotBuilt { .. } | QueryError::UnbuiltUnit { .. } => Code::NotBuilt,
             QueryError::Unavailable { .. } => Code::NotYetAvailable,
             QueryError::NotFound { .. } => Code::NotFound,
             QueryError::Ambiguous { .. } => Code::Ambiguous,
