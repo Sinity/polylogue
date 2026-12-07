@@ -95,20 +95,39 @@ pub(super) fn lead_items(
                 continue_call: None,
             },
         });
+        // One line per unit for everything that left: a message counts
+        // once, whatever header and blocks of it left.
+        let why = if runs.left {
+            "left the context between the two places"
+        } else {
+            "removed from context"
+        };
+        let mut messages = HashSet::new();
+        let mut events = 0u64;
         for key in &runs.evicted {
-            out.push(ReadItem {
-                source: Source::record(key.reference()),
-                kind: ItemKind::Omission {
-                    count: ValueState::known(1),
-                    unit: "message".into(),
-                    why: if runs.left {
-                        "left the context between the two places".into()
-                    } else {
-                        "removed from context".into()
+            match key {
+                EntryKey::Message { message, .. } => {
+                    messages.insert(message);
+                }
+                EntryKey::Event { .. } => events += 1,
+            }
+        }
+        for (count, unit) in [(messages.len() as u64, "message"), (events, "event")] {
+            if count > 0 {
+                out.push(ReadItem {
+                    source: source.clone(),
+                    kind: ItemKind::Omission {
+                        count: ValueState::known(count),
+                        unit: if count == 1 {
+                            unit.to_owned()
+                        } else {
+                            format!("{unit}s")
+                        },
+                        why: why.into(),
+                        continue_call: None,
                     },
-                    continue_call: None,
-                },
-            });
+                });
+            }
         }
         if !complete {
             out.push(ReadItem {

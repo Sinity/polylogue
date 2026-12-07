@@ -2468,44 +2468,59 @@ fn resumed_item_digest_rejects_late_layout_changes() {
 }
 
 #[test]
-fn prose_encoders_label_json_fragments_as_encoded_transport() {
+fn prose_encoders_show_a_fragment_as_the_text_it_holds() {
     let original = r#"{"source":{"ref":"block:test:session:message#3","inherited":false},"kind":{"kind":"text","text":"λ"}}"#;
-    let doc = document(vec![ReadItem {
-        source: Source::record("run:018f0000-0000-7000-8000-000000000001"),
-        kind: ItemKind::Fragment {
-            text: r#""text":"λ""#.into(),
-            position: ItemPlace {
-                selection: selection(),
-                item: 0,
-                character: 89,
-                item_hash: polylogue_model::BlobHash::of(original.as_bytes()),
+    let fragment = |text: &str, character: u64| {
+        document(vec![ReadItem {
+            source: Source::record("run:018f0000-0000-7000-8000-000000000001"),
+            kind: ItemKind::Fragment {
+                text: text.into(),
+                position: ItemPlace {
+                    selection: selection(),
+                    item: 0,
+                    character,
+                    item_hash: polylogue_model::BlobHash::of(original.as_bytes()),
+                },
+                until: 140,
+                total: 300,
             },
-            until: 99,
-            total: 101,
-        },
-    }]);
+        }])
+    };
+    // A piece that starts inside a string value, with escapes in it.
+    let inside = fragment(r#"ne one\nline \"two\"","outcome":"ok"}}"#, 89);
+    let heading = "Part of an item too large for one page: characters 89..140 of its 300; the json format gives it exactly";
     for (format, expected) in [
         (
             Format::Terminal,
-            "session:test:session\nsession:test:session · transcript\n\nEncoded ReadItem JSON fragment\n\"text\":\"λ\"\n… encoded characters 89..99 of 101 · run:018f0000-0000-7000-8000-000000000001\n",
+            format!(
+                "session:test:session\nsession:test:session · transcript\n\n{heading}\nne one\nline \"two\"\nok\n"
+            ),
         ),
         (
             Format::Markdown,
-            "# session:test:session\nsession:test:session · transcript\n\nEncoded ReadItem JSON fragment\n```json-fragment\n\"text\":\"λ\"\n```\n\n… encoded characters 89..99 of 101 · run:018f0000-0000-7000-8000-000000000001\n",
+            format!(
+                "# session:test:session\nsession:test:session · transcript\n\n{heading}\n```text\nne one\nline \"two\"\nok\n```\n\n"
+            ),
         ),
         (
             Format::Html,
-            concat!(
+            format!(
+                "{}{}{}<p class=\"fragment-position\">{heading}</p><pre class=\"archived-text\">ne one\nline &quot;two&quot;\nok</pre></section></article>",
                 "<article class=\"read-document\"><header class=\"read-header\"><h1>session:test:session</h1>",
                 "<p class=\"meta\"><code>session:test:session</code> · transcript</p><dl></dl></header>",
                 "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"run:018f0000-0000-7000-8000-000000000001\">",
-                "<p>Encoded ReadItem JSON fragment</p><pre data-encoding=\"read_item_json\">&quot;text&quot;:&quot;λ&quot;</pre>",
-                "<p class=\"fragment-position\">… encoded characters 89..99 of 101</p></section></article>"
             ),
         ),
     ] {
-        assert_eq!(encode(&doc, format), expected, "{format:?}");
+        assert_eq!(encode(&inside, format), expected, "{format:?}");
     }
+    // A piece that starts between values keeps only the values, keys left out.
+    let between = fragment(r#","text":"λ","more":[1,true,null]"#, 89);
+    assert!(
+        encode(&between, Format::Terminal).ends_with("exactly\nλ\n"),
+        "{}",
+        encode(&between, Format::Terminal)
+    );
 }
 
 #[test]

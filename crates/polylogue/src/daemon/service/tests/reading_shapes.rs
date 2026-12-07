@@ -1103,3 +1103,70 @@ fn composed_context_streams_keep_distinct_physical_session_headers_once() {
         }
     }
 }
+
+#[test]
+fn context_removals_are_one_line_per_unit_and_the_budget_bounds_the_page() {
+    let d = test_daemon::start("placeholder");
+    let dir = d.home.join(".claude/projects/-p");
+    let mut lines: Vec<String> = (0..300)
+        .map(|i| {
+            line(json!({
+                "type": "user", "uuid": format!("old{i}"),
+                "parentUuid": (i > 0).then(|| format!("old{}", i - 1)),
+                "sessionId": "many", "timestamp": "2026-03-01T13:00:00Z",
+                "message": {"role": "user", "content": format!("neutral earlier message {i}")}
+            }))
+        })
+        .collect();
+    lines.push(line(json!({
+        "type": "system", "subtype": "compact_boundary", "uuid": "mb", "sessionId": "many",
+        "logicalParentUuid": "old299", "timestamp": "2026-03-01T13:00:01Z",
+        "compactMetadata": {"trigger": "auto", "preTokens": 182000}
+    })));
+    lines.push(user(
+        "new",
+        "many",
+        "2026-03-01T13:00:03Z",
+        "after compaction",
+    ));
+    std::fs::write(dir.join("many.jsonl"), lines.concat()).unwrap();
+    d.wait_for(|status| {
+        status["store"]["sessions_physical"] == 2 && status["store"]["search_pending"] == 0
+    });
+    let response = (crate::test_daemon::read_call(polylogue_reading::ReadRequest {
+        start: Default::default(),
+        references: None,
+        target: "session:claude-code:many".into(),
+        options: ReadOptions {
+            view: View::Context,
+            ..ReadOptions::default()
+        },
+        delivery: polylogue_model::read::ReadDelivery::Page,
+        format: polylogue_model::read::Format::Json,
+        budget: polylogue_model::read::ReadBudget::Tokens(300),
+        alternates: Vec::new(),
+        cursor: None,
+    }))
+    .answer(&d.daemon);
+    let page = crate::test_answers::read(response);
+    let removed: Vec<_> = page
+        .document
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ItemKind::Omission {
+                count, unit, why, ..
+            } if why == "removed from context" => Some((count.clone(), unit.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        removed,
+        [(
+            polylogue_model::read::ValueState::known(300),
+            "messages".to_owned()
+        )]
+    );
+    let bytes = serde_json::to_vec(&page.document.items).unwrap().len();
+    assert!(bytes < 8_000, "a 300-token page holds {bytes} bytes");
+}

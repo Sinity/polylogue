@@ -470,13 +470,8 @@ impl<'a, W: Write> Encoder<'a, W> {
                 until,
                 total,
             } => {
-                self.line("Encoded ReadItem JSON fragment")?;
-                self.literal(text, "json-fragment")?;
-                self.line(&format!(
-                    "{} · {}",
-                    fragment_position(position, *until, *total),
-                    item.source.reference
-                ))?;
+                self.line(&fragment_heading(position, *until, *total))?;
+                self.literal(&fragment_text(text, position.character == 0), "text")?;
             }
         }
         Ok(())
@@ -1144,11 +1139,96 @@ pub(crate) fn skipped_text(lines: u64, characters: u64) -> String {
 }
 
 /// Where a fragment of a large item lies in that item's JSON encoding.
-pub(crate) fn fragment_position(position: &ItemPlace, until: u64, total: u64) -> String {
+/// The line above a fragment in a person's format: which part of the
+/// item's encoding it holds, and where the exact form is.
+pub(crate) fn fragment_heading(position: &ItemPlace, until: u64, total: u64) -> String {
     format!(
-        "… encoded characters {}..{until} of {total}",
+        "Part of an item too large for one page: characters {}..{until} of its {total}; the json format gives it exactly",
         position.character
     )
+}
+
+/// The text a fragment of an item's JSON encoding holds, for a reader: the
+/// string values in it, unescaped, one per line, without the keys and
+/// punctuation around them. A fragment that does not start the encoding may
+/// start inside a string; the compact encoding outside strings holds only
+/// punctuation, numbers and `true`/`false`/`null`, so the reading that
+/// lexes without a stray character is the one taken. Text that lexes
+/// neither way is shown as it is.
+pub(crate) fn fragment_text(text: &str, starts_encoding: bool) -> String {
+    let values = fragment_values(text, false).or_else(|| {
+        (!starts_encoding)
+            .then(|| fragment_values(text, true))
+            .flatten()
+    });
+    match values {
+        Some(values) => values.join("\n"),
+        None => text.to_owned(),
+    }
+}
+
+/// The string values of a piece of compact JSON, starting inside a string
+/// when `in_string`; `None` when a character outside every string cannot
+/// belong to JSON. A string followed by `:` is a key and left out; a string
+/// the piece cuts is kept as far as it goes.
+fn fragment_values(text: &str, mut in_string: bool) -> Option<Vec<String>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut values = Vec::new();
+    let mut current = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let c = chars[index];
+        index += 1;
+        if !in_string {
+            match c {
+                '"' => {
+                    in_string = true;
+                    current.clear();
+                }
+                '{' | '}' | '[' | ']' | ',' | ':' | '-' | '+' | '.' | '0'..='9' => {}
+                'e' | 'E' | 't' | 'r' | 'u' | 'f' | 'a' | 'l' | 's' | 'n' => {}
+                _ => return None,
+            }
+            continue;
+        }
+        match c {
+            '\\' => {
+                let Some(&escaped) = chars.get(index) else {
+                    break;
+                };
+                index += 1;
+                match escaped {
+                    'n' => current.push('\n'),
+                    't' => current.push('\t'),
+                    'r' => current.push('\r'),
+                    'b' => current.push('\u{8}'),
+                    'f' => current.push('\u{c}'),
+                    'u' => {
+                        let hex: String = chars.iter().skip(index).take(4).collect();
+                        index += hex.chars().count();
+                        if let Some(decoded) =
+                            u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
+                        {
+                            current.push(decoded);
+                        }
+                    }
+                    other => current.push(other),
+                }
+            }
+            '"' => {
+                in_string = false;
+                if chars.get(index) != Some(&':') && !current.is_empty() {
+                    values.push(std::mem::take(&mut current));
+                }
+                current.clear();
+            }
+            other => current.push(other),
+        }
+    }
+    if in_string && !current.is_empty() {
+        values.push(current);
+    }
+    Some(values)
 }
 
 /// The second line of a selected source text: its classification and the
