@@ -47,6 +47,10 @@ stored_names! {
         /// the hosted connection accepted it, or the headless harness
         /// started with it.
         Delivered => "delivered",
+        /// The delivery's reference appeared in the recipient's own
+        /// conversation record (its transcript, not a subagent's) after it
+        /// was handed over: the harness put it in front of the model.
+        InConversation => "in_conversation",
         /// A handed-over run that then failed.
         Failed => "failed",
         /// Known never to have reached the recipient; the detail says why.
@@ -62,6 +66,12 @@ stored_names! {
 }
 
 impl DeliveryOutcome {
+    /// Whether this state says the delivery reached its recipient's
+    /// harness: `delivered`, or the later `in_conversation`.
+    pub const fn handed_over(self) -> bool {
+        matches!(self, Self::Delivered | Self::InConversation)
+    }
+
     /// Which event decides a delivery's state when it has several: a
     /// further stage of the hand-over wins, whatever the events' times, so
     /// two events at the same millisecond give one state. `used` never
@@ -71,7 +81,8 @@ impl DeliveryOutcome {
             Self::Unknown => Some(1),
             Self::NotSent => Some(2),
             Self::Delivered => Some(3),
-            Self::Failed => Some(4),
+            Self::InConversation => Some(4),
+            Self::Failed => Some(5),
             Self::Used => None,
         }
     }
@@ -90,7 +101,14 @@ pub fn state(outcomes: impl IntoIterator<Item = DeliveryOutcome>) -> Option<Deli
 
 /// A delivery's state names: `prepared` while no event decides it, then
 /// the deciding outcomes in order of precedence.
-pub const DELIVERY_STATES: &[&str] = &["prepared", "unknown", "not_sent", "delivered", "failed"];
+pub const DELIVERY_STATES: &[&str] = &[
+    "prepared",
+    "unknown",
+    "not_sent",
+    "delivered",
+    "in_conversation",
+    "failed",
+];
 
 #[cfg(test)]
 mod tests;

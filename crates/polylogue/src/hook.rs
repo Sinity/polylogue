@@ -1153,6 +1153,13 @@ fn run_event(
         observed: &observed,
         startup,
     };
+    let transcript = addressee_transcript(harness, &payload);
+    if let (Some(addressee), Some(_)) = (&addressee, &transcript) {
+        in_conversation(startup, addressee);
+    }
+    let transcript_end = transcript
+        .as_deref()
+        .map(|path| std::fs::metadata(path).map_or(0, |m| m.len()));
     // Messages and notices waiting in the mailbox: one `stat`, and a claim
     // only when the flag is up. Never before a tool runs.
     let mail = addressee
@@ -1200,8 +1207,131 @@ fn run_event(
         for receipt in &receipts {
             delivered(startup, receipt, DELIVERED_BUDGET);
         }
+        if let (Some((claimed, _)), Some(addressee), Some(transcript), Some(offset)) =
+            (&mail, &addressee, transcript, transcript_end)
+        {
+            let noted = crate::mailbox::update_handed_over(
+                &crate::mailbox::dir(&startup.config.paths, &startup.config.archive),
+                addressee,
+                true,
+                |mut entries| {
+                    entries.push(crate::mailbox::HandedOver {
+                        transcript,
+                        offset,
+                        deliveries: claimed.clone(),
+                    });
+                    (entries, ())
+                },
+            );
+            if let Err(error) = noted {
+                report("could not note the handed-over messages", &error);
+            }
+        }
     }
     ExitCode::SUCCESS
+}
+
+/// The transcript a Claude Code hook event's context enters: the payload's
+/// `transcript_path` for the main conversation; for a subagent (`agent_id`),
+/// its own file beside it, `<session>/subagents/agent-<id>.jsonl` or under a
+/// workflow's directory there. Other harnesses name none.
+fn addressee_transcript(harness: Harness, payload: &Value) -> Option<PathBuf> {
+    if harness != Harness::ClaudeCode {
+        return None;
+    }
+    let main = PathBuf::from(
+        payload["transcript_path"]
+            .as_str()
+            .filter(|p| !p.is_empty())?,
+    );
+    let Some(agent) = payload["agent_id"].as_str().filter(|id| !id.is_empty()) else {
+        return Some(main);
+    };
+    let subagents = main.with_extension("").join("subagents");
+    let file = format!("agent-{agent}.jsonl");
+    let direct = subagents.join(&file);
+    if direct.exists() {
+        return Some(direct);
+    }
+    std::fs::read_dir(subagents.join("workflows"))
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|run| run.path().join(&file))
+        .find(|path| path.exists())
+}
+
+/// Records `in_conversation` for each delivery this session's hook handed
+/// over whose reference now appears in the session's own transcript, past
+/// where the transcript ended at the hand-over. Deliveries not seen yet stay
+/// noted, read from the last complete line next time; one whose receipt the
+/// daemon did not take stays too.
+fn in_conversation(startup: &Startup, session: &SessionId) {
+    let dir = crate::mailbox::dir(&startup.config.paths, &startup.config.archive);
+    let settled = crate::mailbox::update_handed_over(&dir, session, false, |entries| {
+        let mut kept = Vec::new();
+        for mut entry in entries {
+            let Ok((text, read_to)) = transcript_after(&entry.transcript, entry.offset) else {
+                // A transcript that cannot be read gives no evidence either
+                // way; the note goes rather than being read forever.
+                continue;
+            };
+            entry.deliveries.retain(|id| {
+                !(text.contains(&format!("delivery:{id}"))
+                    && receipt(
+                        startup,
+                        id,
+                        DeliveryOutcome::InConversation,
+                        "in the recipient's transcript",
+                    ))
+            });
+            entry.offset = read_to;
+            if !entry.deliveries.is_empty() {
+                kept.push(entry);
+            }
+        }
+        (kept, ())
+    });
+    if let Err(error) = settled {
+        report("could not read the handed-over messages", &error);
+    }
+}
+
+/// The transcript's complete lines from `offset`, and where they end.
+fn transcript_after(path: &Path, offset: u64) -> std::io::Result<(String, u64)> {
+    use std::io::{Read as _, Seek as _};
+    let mut file = std::fs::File::open(path)?;
+    file.seek(std::io::SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let complete = bytes
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(0, |at| at + 1);
+    bytes.truncate(complete);
+    let read_to = offset + u64::try_from(complete).unwrap_or(0);
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), read_to))
+}
+
+/// Hands the daemon one outcome of a delivery; `true` once it took it.
+fn receipt(startup: &Startup, delivery: &str, outcome: DeliveryOutcome, detail: &str) -> bool {
+    let sent = request_id(startup.client.clock.now())
+        .map_err(HookNoAnswer::Exchange)
+        .and_then(|request_id| {
+            ask_daemon(
+                startup,
+                "internal delivery-event",
+                json!({ "delivery": delivery, "outcome": outcome, "detail": detail }),
+                request_id,
+                DELIVERED_BUDGET,
+            )
+        });
+    if let Err(cause) = &sent {
+        report(
+            &format!("could not hand delivery outcome {delivery} to the daemon"),
+            cause,
+        );
+    }
+    sent.is_ok()
 }
 
 /// The events at which a harness accepts context between steps: after a

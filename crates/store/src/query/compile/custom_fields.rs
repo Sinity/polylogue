@@ -341,7 +341,7 @@ pub(crate) fn changes_after(
     };
     c.index_instance_changes.push(position.index_instance);
     Ok(format!(
-        "(({r}.kind = 'annotation' AND {r}.seq > {authored}) OR ({r}.kind = 'removed' AND {r}.seq > {index}) \
+        "(({r}.kind IN ('annotation', 'delivery') AND {r}.seq > {authored}) OR ({r}.kind = 'removed' AND {r}.seq > {index}) \
          OR ({r}.kind = 'session' AND ({r}.changed > {index} OR {r}.live_changed > {index} OR {r}.summary_changed > {index})))",
         r = x.row(),
         index = position.index,
@@ -1095,7 +1095,7 @@ fn since_seen(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, Quer
         ),
         Unit::Annotations => format!("{}.commit_number<={authored}", x.row()),
         Unit::Feed => format!(
-            "(({r}.kind='annotation' AND {r}.seq<={authored}) OR ({r}.kind IN ('session','removed') AND {same_index} AND {r}.seq<={index}))",
+            "(({r}.kind IN ('annotation','delivery') AND {r}.seq<={authored}) OR ({r}.kind IN ('session','removed') AND {same_index} AND {r}.seq<={index}))",
             r = x.row()
         ),
         _ => unreachable!(),
