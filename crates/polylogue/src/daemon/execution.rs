@@ -69,6 +69,11 @@ pub fn stopped_read<T>(
     }
 }
 
+/// The costliest statements a read record lists, and how much of each
+/// statement's text.
+const STATEMENTS_SHOWN: usize = 6;
+const STATEMENT_TEXT_SHOWN: usize = 240;
+
 /// One record for a completed finite read that was slow, or for any one
 /// while the performance log is on, using only daemon labels, clock
 /// measurements and a safe correlation key.
@@ -107,6 +112,19 @@ pub(crate) fn read_record(
     if !stages.is_empty() {
         message.push_str(" | ");
         message.push_str(&stages);
+    }
+    for cost in limit.statement_costs().into_iter().take(STATEMENTS_SHOWN) {
+        let counters = cost.counters;
+        let sql = cost.sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        let sql = sql.chars().take(STATEMENT_TEXT_SHOWN).collect::<String>();
+        message.push_str(&format!(
+            " | statement: {} steps, {} in full scans, {} sorts, {} runs, {:.1} ms: {sql}",
+            counters.steps,
+            counters.scan_steps,
+            counters.sorts,
+            cost.runs,
+            cost.elapsed.as_secs_f64() * 1000.0,
+        ));
     }
     Some(message)
 }

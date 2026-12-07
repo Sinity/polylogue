@@ -228,7 +228,9 @@ impl SessionReading {
                     ..scope
                 },
             };
+        polylogue_store::read::limit::ReadLimit::set_stage("read composition");
         let mut composed = compose::compose(reader, &scope, options)?;
+        polylogue_store::read::limit::ReadLimit::set_stage("read start");
         let mut accepted = request.clone();
         let inherited_from = range::trim(reader, &mut accepted, operation, &scope, &mut composed)?;
         let mut accepted = bind::bind_seen(reader, accepted, operation, &composed)?;
@@ -250,12 +252,14 @@ impl SessionReading {
             options
         });
         let options = layout.as_ref().unwrap_or(options);
+        polylogue_store::read::limit::ReadLimit::set_stage("read runs");
         let mut runs = compose::runs(reader, &composed, options)?;
         if let Some((session, at)) = &runs.anchor {
             runs.request = reader.recorded_request(session, *at)?;
         }
         let omission = window::apply(reader, &composed, &mut runs, &mut accepted, &scope.session)?;
         still_wanted(reader)?;
+        polylogue_store::read::limit::ReadLimit::set_stage("read header");
         let mut read_session = reader
             .session(&scope.session)?
             .ok_or_else(|| Error::not_found(format!("no session {}", scope.session)))?;
