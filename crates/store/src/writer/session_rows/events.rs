@@ -418,11 +418,11 @@ impl EventRows<'_, '_> {
             }
             None => None,
         };
-        let after = statement
-            .after
-            .as_deref()
-            .map(|after| self.ids.message(after))
-            .transpose()?;
+        let after = match (&session, statement.after.as_deref()) {
+            (Some((shown, _)), Some(after)) => Some(self.ids.named_in(shown, after)?),
+            (None, after) => after.map(str::to_owned),
+            (_, None) => None,
+        };
         let position = if statement.position >= 0 {
             statement.position
         } else {
@@ -597,7 +597,7 @@ fn touch(
         let shown = ids.session(session)?;
         let renamed = shown != *session
             || match &statement.after {
-                Some(after) => ids.message(after)? != *after,
+                Some(after) => ids.named_in(&shown, after)? != *after,
                 None => false,
             };
         if renamed || !ids.copies(&shown)?.is_empty() {

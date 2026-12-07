@@ -22,6 +22,10 @@ CREATE TABLE parse_state (
   -- recent the chain is. A rewrite back to an earlier chain's bytes is a
   -- revision of that chain, so chain numbers do not order chains by recency.
   latest_revision   INTEGER,
+  -- The newest message time the deliveries of an export state: the
+  -- activity time of its input in the catch-up order once it is parsed,
+  -- which is its file's time until then.
+  stated_activity   INTEGER,
   PRIMARY KEY (input_pk, chain),
   CHECK ((failure_kind IS NULL) = (failure_detail IS NULL))
 ) STRICT, WITHOUT ROWID;
@@ -582,7 +586,7 @@ END;
 -- One message as readers see it, with the statement it is shown from: the
 -- input, chain, byte range, place in the chain, route, hash and content
 -- piece are that statement's. Where the statement names the message or its
--- session otherwise than the row shows them, `source_message_id` and
+-- session otherwise than the row shows them, `stated_id` and
 -- `stated_session` hold what it says.
 CREATE TABLE message (
   pk                INTEGER PRIMARY KEY,
@@ -620,7 +624,7 @@ CREATE TABLE message (
   stop_reason       TEXT,
   duration_ms       INTEGER,
   words             INTEGER NOT NULL DEFAULT 0,
-  source_message_id TEXT,                    -- NULL: the statement names it by id
+  stated_id         TEXT,                    -- NULL: the statement names it by id
   original_blocks   TEXT,                    -- source count when some original blocks are absent
   source_start      INTEGER NOT NULL,
   source_length     INTEGER NOT NULL CHECK (source_length >= 0),
@@ -650,7 +654,7 @@ CREATE INDEX message_period ON message(at_until - at) WHERE at_until IS NOT NULL
 CREATE INDEX message_marked ON message(session_pk) WHERE on_active_path IS NOT NULL OR duplicate_of IS NOT NULL;
 CREATE INDEX message_source ON message(input_pk, source_chain, source_start);
 CREATE INDEX message_content_group ON message(content_group);
-CREATE INDEX message_stated_id ON message(source_message_id) WHERE source_message_id IS NOT NULL;
+CREATE INDEX message_stated_id ON message(stated_id) WHERE stated_id IS NOT NULL;
 CREATE INDEX message_stated_session ON message(stated_session) WHERE stated_session IS NOT NULL;
 CREATE INDEX message_response ON message(input_pk, source_chain, response_key) WHERE response_key IS NOT NULL;
 CREATE INDEX message_content_name ON message(input_pk, source_chain, content_name, source_start) WHERE content_name IS NOT NULL;
@@ -970,9 +974,9 @@ SELECT m.input_pk, m.source_chain AS chain, m.id AS message_id,
        coalesce(m.text_keys, (SELECT json_group_object(b.position, b.text_id ORDER BY b.position)
                               FROM block b WHERE b.message_pk = m.pk AND b.text_id IS NOT NULL)) AS text_keys,
        m.block_shape
-FROM message m JOIN session s ON s.pk = m.session_pk WHERE m.source_message_id IS NULL
+FROM message m JOIN session s ON s.pk = m.session_pk WHERE m.stated_id IS NULL
 UNION ALL
-SELECT m.input_pk, m.source_chain, m.source_message_id,
+SELECT m.input_pk, m.source_chain, m.stated_id,
        coalesce(m.stated_session, s.id), m.source_start, m.source_length,
        m.position, m.record_position, m.order_time,
        CASE WHEN EXISTS(SELECT 1 FROM message_route t WHERE t.message_pk = m.pk AND t.field_group = 'time')
@@ -982,7 +986,7 @@ SELECT m.input_pk, m.source_chain, m.source_message_id,
        coalesce(m.text_keys, (SELECT json_group_object(b.position, b.text_id ORDER BY b.position)
                               FROM block b WHERE b.message_pk = m.pk AND b.text_id IS NOT NULL)),
        m.block_shape
-FROM message m JOIN session s ON s.pk = m.session_pk WHERE m.source_message_id IS NOT NULL
+FROM message m JOIN session s ON s.pk = m.session_pk WHERE m.stated_id IS NOT NULL
 UNION ALL
 SELECT input_pk, chain, message_id, session_id, source_start, source_length, position, record_position,
        order_time, at, route, finish_state, id_kind, hash, response_key, content_name,

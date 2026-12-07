@@ -134,21 +134,25 @@ pub(crate) fn write_append(
     )?;
     let latest_revision = crate::parse_state::latest_revision(w.inputs, &b.input.id, chain)?;
     crate::parse_state::write(tx, input_pk, chain, &next, latest_revision)?;
-    // An export's activity time is the newest message time it states
-    // (layout/ENGINE-LOOP.md, decision 1), its file's time until then.
-    if p.delivery.is_some()
-        && let Some(latest) = p
+    // An export's activity time is the newest message time it states, its
+    // file's time until then. The time is kept with the chain's parse, so
+    // the catch-up order can be computed again from the parses present.
+    if p.delivery.is_some() {
+        let latest = p
             .output
             .messages
             .iter()
             .filter_map(|row| row.message.at.map(Timestamp::unix_ms))
-            .max()
-    {
-        tx.prepare_cached(
-            "UPDATE catch_up_order SET observed_at = ?2
-             WHERE input = ?1 AND (observed_at IS NULL OR observed_at < ?2 OR ?3)",
-        )?
-        .execute(params![b.input.id, latest, p.reset])?;
+            .max();
+        if p.reset || latest.is_some() {
+            tx.prepare_cached(
+                "UPDATE parse_state SET stated_activity =
+                     CASE WHEN ?4 THEN ?3 ELSE max(coalesce(stated_activity, ?3), ?3) END
+                 WHERE input_pk = ?1 AND chain = ?2",
+            )?
+            .execute(params![input_pk, chain, latest, p.reset])?;
+            super::capture::take_in_stated_activity(tx, &b.input.id)?;
+        }
     }
     let mut attachment_faults = std::collections::BTreeMap::new();
     for failure in p

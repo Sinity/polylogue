@@ -22,6 +22,10 @@ CREATE TABLE parse_state (
   -- recent the chain is. A rewrite back to an earlier chain's bytes is a
   -- revision of that chain, so chain numbers do not order chains by recency.
   latest_revision   INTEGER,
+  -- The newest message time the deliveries of an export state: the
+  -- activity time of its input in the catch-up order once it is parsed,
+  -- which is its file's time until then.
+  stated_activity   INTEGER,
   PRIMARY KEY (input_pk, chain),
   CHECK ((failure_kind IS NULL) = (failure_detail IS NULL))
 ) STRICT, WITHOUT ROWID;

@@ -40,7 +40,7 @@ pub(in crate::writer) struct NewMessage {
 }
 
 /// What else must be composed after messages are written.
-pub(in crate::writer) struct Follows<'a> {
+pub(in crate::writer) struct Dependents<'a> {
     /// Calls whose pairing reads stored rows: (session row, call ID).
     pub calls: &'a mut BTreeSet<(i64, String)>,
     /// Events that follow one of the messages, by stated ID.
@@ -92,7 +92,7 @@ pub(in crate::writer) fn write_messages(
     changes: &ChangeSummary,
     messages: &[NewMessage],
     alone: bool,
-    follows: Follows<'_>,
+    follows: Dependents<'_>,
 ) -> Result<Vec<i64>> {
     if messages.is_empty() {
         return Ok(Vec::new());

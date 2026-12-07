@@ -264,7 +264,7 @@ fn identical_lower_priority_messages_leave_items_unchanged() {
         "CREATE TABLE test_message_updates(n INTEGER NOT NULL);
          INSERT INTO test_message_updates VALUES(0);
          CREATE TRIGGER test_message_updates AFTER UPDATE OF
-         input_pk,source_chain,source_message_id,session_order,in_progress ON message
+         input_pk,source_chain,stated_id,session_order,in_progress ON message
          BEGIN UPDATE test_message_updates SET n=n+1; END;",
     )
     .unwrap();
@@ -372,7 +372,13 @@ fn unchanged_shown_message_still_moves_events_to_its_new_source_sequence() {
     w.writer.flush().unwrap();
     let pool = ReadPool::open(&w.archive).unwrap();
     let shown = || {
-        pool.reader().unwrap().query("SELECT input_pk,source_chain,source_message_id,session_order,in_progress FROM message", &[]).unwrap()
+        pool.reader()
+            .unwrap()
+            .query(
+                "SELECT input_pk,source_chain,stated_id,session_order,in_progress FROM message",
+                &[],
+            )
+            .unwrap()
     };
     let before = shown();
     assert_eq!(
@@ -432,7 +438,7 @@ fn removing_a_redundant_source_invalidates_derivations() {
         "CREATE TABLE test_message_updates(n INTEGER NOT NULL);
          INSERT INTO test_message_updates VALUES(0);
          CREATE TRIGGER test_message_updates AFTER UPDATE OF
-         input_pk,source_chain,source_message_id,session_order,in_progress ON message
+         input_pk,source_chain,stated_id,session_order,in_progress ON message
          BEGIN UPDATE test_message_updates SET n=n+1; END;",
     )
     .unwrap();

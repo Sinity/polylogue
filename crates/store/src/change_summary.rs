@@ -63,6 +63,8 @@ struct ChangedMessages {
     /// Sessions pending from their first row: a change the writer does not
     /// describe row by row.
     whole: BTreeSet<i64>,
+    /// Sessions whose facts other chains state than before.
+    facts_stated: BTreeSet<i64>,
     /// Messages inserted with their place known: (session, row key).
     inserted: Vec<(i64, Key)>,
     /// Row keys a change reached besides the changed rows' own: (session,
@@ -202,6 +204,13 @@ impl ChangeSummary {
         self.changed.borrow_mut().sessions.insert(pk);
     }
 
+    /// Records that which chains state the session's facts changed: the
+    /// marks of repeated messages are made only in a session a capture
+    /// states, so they are computed again.
+    pub(crate) fn facts_stated(&self, pk: i64) {
+        self.changed.borrow_mut().facts_stated.insert(pk);
+    }
+
     /// The session joined or left the transcript population. This affects
     /// logical grouping only if it is an endpoint of a structural link.
     pub(crate) fn transcript_membership_changed(&self, conn: &Connection, id: &str) -> Result<()> {
@@ -264,6 +273,10 @@ impl ChangeSummary {
             }
         };
         for &session in changed.sessions.iter().chain(&changed.whole) {
+            lower(session, Key::past_every_row());
+        }
+        for &session in &changed.facts_stated {
+            duplicates.insert(session);
             lower(session, Key::past_every_row());
         }
         for &session in &changed.whole {

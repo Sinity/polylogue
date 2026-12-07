@@ -58,6 +58,7 @@ mod record;
 pub(crate) mod rows;
 mod search;
 pub(crate) mod session_rows;
+mod statements;
 pub use chain::Replacement;
 pub use message_rows::MessageRows;
 pub(crate) use recompute::queue_recompute;

@@ -187,7 +187,7 @@ pub(super) fn compute(conn: &Connection, session_pk: i64, out: &mut Output) -> R
                   EXISTS(SELECT 1 FROM input_key WHERE pk=r.input_pk AND origin='hermes-snapshot')
                 ELSE 0 END
          FROM session_name x JOIN session_parse r ON r.session_id = x.stated_id
-         WHERE x.session_pk = ?1 ORDER BY r.input_pk, r.chain",
+         WHERE x.session_pk = ?1 ORDER BY r.input_pk, r.chain, r.session_id",
     )?;
     let mut rows = statement.query([session_pk])?;
     let mut inputs: Vec<Input> = Vec::new();

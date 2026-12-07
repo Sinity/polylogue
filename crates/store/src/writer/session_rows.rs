@@ -29,7 +29,7 @@ pub(crate) use events::{ChangedEvent, event_parses};
 pub(in crate::writer) use events::{
     withdraw_unrestated as withdraw_unrestated_events, write as write_events,
 };
-pub(in crate::writer) use insert::{Follows, NewBlock, NewMessage, write_messages};
+pub(in crate::writer) use insert::{Dependents, NewBlock, NewMessage, write_messages};
 pub(crate) use messages::{ChangedMessage, MessageStatement, Restated};
 pub(in crate::writer) use messages::{
     of_chain as message_statements_of_chain, of_session as message_statements_of_session,
@@ -402,6 +402,7 @@ impl<'c> CompositionWork<'_, 'c> {
             whole,
             messages,
             events,
+            facts_stated,
             links,
             documents,
             calls,
@@ -420,7 +421,8 @@ impl<'c> CompositionWork<'_, 'c> {
         self.calls.extend(unpaired);
         self.released_texts.extend(released_texts);
         // Sessions composed whole: every message, event and link their
-        // parses state, and every row they show now, are composed again.
+        // parses state, and every row they show now, are composed again;
+        // each composed message's calls are paired again with it.
         let mut shown_whole = BTreeSet::new();
         for stated in &whole {
             shown_whole.insert(stated.clone());
@@ -487,6 +489,12 @@ impl<'c> CompositionWork<'_, 'c> {
         }
         for session in session_work {
             self.settle_session(&session)?;
+        }
+        for stated in facts_stated {
+            let shown = self.ids.session(&stated)?;
+            if let Some(pk) = self.session_pk(&shown)? {
+                self.context.changes.facts_stated(pk);
+            }
         }
         parses::remove_released_texts(self.tx(), &self.released_texts)?;
         parses::remove_released_groups(self.tx(), &released_groups)?;
@@ -696,6 +704,10 @@ impl<'c> CompositionWork<'_, 'c> {
         for (session, call) in stated {
             let shown = self.ids.session(&session)?;
             if let Some(pk) = self.session_pk(&shown)? {
+                // An outcome stated under a copy names the call as the copy
+                // does; the call's row has the name it is shown with.
+                let origin = shown.split_once(':').map_or("", |(origin, _)| origin);
+                let call = self.ids.call(&shown, origin, &call)?;
                 calls.insert((pk, call));
             }
         }
@@ -780,14 +792,21 @@ impl<'c> CompositionWork<'_, 'c> {
         call: &str,
     ) -> Result<Option<polylogue_model::BackgroundUpdate>> {
         let mut found: Vec<(i64, i64, i64, String, Route, String)> = Vec::new();
+        let origin = session.split_once(':').map_or("", |(origin, _)| origin);
         for stated in self.ids.stated(session)? {
+            // The call as a copy names it, where the session's name for it
+            // comes from the copy's.
+            let as_stated = super::identity::renamed(&format!("{origin}:{call}"), session, &stated)
+                .and_then(|id| id.split_once(':').map(|(_, call)| call.to_owned()))
+                .unwrap_or_else(|| call.to_owned());
             let rows = self
                     .tx()
                     .prepare_cached(
                         "SELECT o.input_pk,o.chain,o.position,i.id,i.route,o.body FROM background_outcome o
-                         JOIN input_key i ON i.pk=o.input_pk WHERE o.session_id=?1 AND o.call_id=?2",
+                         JOIN input_key i ON i.pk=o.input_pk
+                         WHERE o.session_id=?1 AND o.call_id IN (?2, ?3)",
                     )?
-                    .query_map(params![stated, call], |r| {
+                    .query_map(params![stated, call, as_stated], |r| {
                         Ok((
                             r.get(0)?,
                             r.get(1)?,
@@ -1094,7 +1113,7 @@ static MESSAGE_COLUMNS: std::sync::LazyLock<Vec<&'static str>> = std::sync::Lazy
         "session_order",
         "input_pk",
         "source_chain",
-        "source_message_id",
+        "stated_id",
         "in_progress",
         "source_start",
         "source_length",
@@ -1187,7 +1206,7 @@ pub(super) fn value_columns(m: &Message, time: Vec<u8>, words: i64) -> Vec<Value
 }
 
 /// What a message's row holds besides the columns its value decides.
-pub(super) struct RowOf<'a> {
+pub(super) struct RowPlace<'a> {
     pub session_pk: i64,
     pub order: &'a [u8],
     /// The ID and session the row is shown under.
@@ -1206,7 +1225,7 @@ pub(super) struct RowOf<'a> {
 
 /// A message's row ([`MESSAGE_COLUMNS`]) from the columns its value
 /// decides and the statement it is shown from.
-pub(super) fn message_row(values: Vec<Value>, row: &RowOf<'_>) -> Result<Vec<Value>> {
+pub(super) fn message_row(values: Vec<Value>, row: &RowPlace<'_>) -> Result<Vec<Value>> {
     let held = row.statement;
     let int = |x: Option<i64>| x.map_or(Value::Null, Value::Integer);
     let text = |x: Option<&str>| x.map_or(Value::Null, |x| Value::Text(x.to_owned()));

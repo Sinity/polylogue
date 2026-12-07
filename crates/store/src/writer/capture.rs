@@ -806,7 +806,8 @@ fn read_replay_receipts(
 
 /// Takes in what the index keeps of inputs.db commits after `after` through
 /// `through` (group `capture_facts`, docs/architecture.md, the index's table groups): each touched input's
-/// place in the catch-up order, with its newest activity (the file's
+/// place in the catch-up order, with its newest activity (the newest
+/// message time its parsed export deliveries state; else the file's
 /// modification time when the observation has file facts, else the time it
 /// was read), and, for an input whose path is a side file of its origin, the
 /// file's kind and the session its path names. Upserts only, so taking a
@@ -819,7 +820,9 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64) -> Resul
                 coalesce((SELECT r.chain FROM inputs.revision r
                           WHERE r.input = t.input AND r.commit_number <= ?2
                           ORDER BY r.number DESC LIMIT 1), 0),
-                max(t.at)
+                coalesce((SELECT max(p.stated_activity) FROM parse_state p
+                          JOIN input_key k ON k.pk = p.input_pk WHERE k.id = t.input),
+                         max(t.at))
          FROM (SELECT input, coalesce(file_mtime_ns / 1000000, seen_at) AS at FROM inputs.observation
                WHERE commit_number > ?1 AND commit_number <= ?2
                UNION ALL
@@ -829,7 +832,12 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64) -> Resul
          WHERE true
          GROUP BY t.input
          ON CONFLICT(input) DO UPDATE SET chain = excluded.chain, format = excluded.format,
-             observed_at = CASE WHEN excluded.observed_at IS NULL THEN observed_at
+             observed_at = CASE WHEN EXISTS(SELECT 1 FROM parse_state p
+                                            JOIN input_key k ON k.pk = p.input_pk
+                                            WHERE k.id = excluded.input
+                                              AND p.stated_activity IS NOT NULL)
+                                THEN excluded.observed_at
+                                WHEN excluded.observed_at IS NULL THEN observed_at
                                 WHEN observed_at IS NULL THEN excluded.observed_at
                                 ELSE max(observed_at, excluded.observed_at) END",
     )?
@@ -877,6 +885,26 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64) -> Resul
         )?
         .execute([crate::read::SIDE_FILES_POSITION])?;
     }
+    Ok(())
+}
+
+/// Sets an input's place in the catch-up order from what its parses state
+/// of its activity: the newest message time an export's deliveries state,
+/// or, when its parses state none, the newest time of its file.
+pub(crate) fn take_in_stated_activity(tx: &Connection, input: &str) -> Result<()> {
+    tx.prepare_cached(
+        "UPDATE catch_up_order SET observed_at = coalesce(
+             (SELECT max(p.stated_activity) FROM parse_state p
+              JOIN input_key k ON k.pk = p.input_pk WHERE k.id = ?1),
+             (SELECT max(at) FROM (
+                  SELECT coalesce(file_mtime_ns / 1000000, seen_at) AS at
+                  FROM inputs.observation WHERE input = ?1
+                  UNION ALL
+                  SELECT coalesce(file_mtime_ns / 1000000, seen_at)
+                  FROM inputs.revision WHERE input = ?1)))
+         WHERE input = ?1",
+    )?
+    .execute([input])?;
     Ok(())
 }
 

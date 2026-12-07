@@ -13,12 +13,12 @@ pub struct Replacement {
     /// What its parts say, noted as each is pushed: the writer checks a
     /// replacement and learns which stored bytes it names without reading
     /// its parts back.
-    said: Said,
+    facts: PartFacts,
 }
 
 /// What the parts of a replacement say of it as a whole.
 #[derive(Default)]
-struct Said {
+struct PartFacts {
     parse_version: Option<String>,
     several_versions: bool,
     failed: bool,
@@ -50,7 +50,7 @@ impl Replacement {
             first: true,
             decoded: Vec::new(),
             target: None,
-            said: Said::default(),
+            facts: PartFacts::default(),
         })
     }
 
@@ -83,17 +83,18 @@ impl Replacement {
             step,
         )?;
         self.first = false;
-        let said = &mut self.said;
-        said.several_versions |= said
+        let facts = &mut self.facts;
+        facts.several_versions |= facts
             .parse_version
             .as_ref()
             .is_some_and(|version| version != &step.parse_version);
-        said.parse_version
+        facts
+            .parse_version
             .get_or_insert_with(|| step.parse_version.clone());
-        said.failed |= step.failure.is_some();
-        said.local_parts |= step.delivery.is_none();
-        said.last = Some((step.at_end, step.parsed_upto));
-        said.input_events.add(step.input_events());
+        facts.failed |= step.failure.is_some();
+        facts.local_parts |= step.delivery.is_none();
+        facts.last = Some((step.at_end, step.parsed_upto));
+        facts.input_events.add(step.input_events());
         for block in step
             .output
             .messages
@@ -106,7 +107,7 @@ impl Replacement {
                     .flat_map(|row| &row.document.blocks),
             )
         {
-            said.blobs.extend(
+            facts.blobs.extend(
                 block
                     .attachments()
                     .iter()
@@ -152,7 +153,7 @@ impl Replacement {
                 "a chain replacement has no parse".into(),
             ));
         }
-        self.said.input_events.check(input)
+        self.facts.input_events.check(input)
     }
 }
 
@@ -241,21 +242,21 @@ impl IndexWriterThread {
             ));
         }
         replacement.finish()?;
-        let said = &replacement.said;
-        if said.several_versions {
+        let facts = &replacement.facts;
+        if facts.several_versions {
             return Err(StoreError::Invalid(
                 "one replacement has several parse versions".into(),
             ));
         }
-        let complete = said
+        let complete = facts
             .last
             .is_some_and(|(at_end, parsed_upto)| at_end && parsed_upto == length);
-        if said.local_parts && !complete {
+        if facts.local_parts && !complete {
             return Err(StoreError::Invalid(
                 "a chain replacement with non-export steps must finish its stored source".into(),
             ));
         }
-        let refused_or_failed = said.failed;
+        let refused_or_failed = facts.failed;
         if refused_or_failed {
             self.replace_index(input, chain, length, replacement)
         } else {
@@ -455,7 +456,7 @@ fn write_parse(
     // part is written, so every part is written against the same view of
     // the archive.
     attachments::remember_hashes(
-        replacement.said.blobs.iter().copied(),
+        replacement.facts.blobs.iter().copied(),
         w.inputs,
         &mut steps.known,
     )?;

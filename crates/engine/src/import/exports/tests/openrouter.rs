@@ -37,7 +37,7 @@ fn keyed_room_replacements_choose_the_first_stored_message_and_rebuild() {
         let sources = r
             .query(
                 "SELECT s.source_start,s.source_start+s.source_length AS source_end,s.position AS source_order
-                 FROM message m JOIN message_parse s ON s.message_id=coalesce(m.source_message_id,m.id)
+                 FROM message m JOIN message_parse s ON s.message_id=coalesce(m.stated_id,m.id)
                  AND s.input_pk=m.input_pk AND s.chain=m.source_chain ORDER BY s.position",
                 &[],
             )

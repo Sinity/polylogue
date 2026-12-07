@@ -152,7 +152,7 @@ impl MessageStatement {
 /// The statement a message row carries, then what the row shows.
 macro_rules! row_columns {
     () => {
-        "m.input_pk,i.id,m.source_chain,coalesce(m.source_message_id,m.id),
+        "m.input_pk,i.id,m.source_chain,coalesce(m.stated_id,m.id),
     coalesce(m.stated_session,s.id),m.position,m.record_position,m.order_time,
     CASE WHEN EXISTS(SELECT 1 FROM message_route t WHERE t.message_pk=m.pk AND t.field_group='time')
          THEN m.stated_at ELSE m.at END,
@@ -279,7 +279,7 @@ pub(crate) fn stated_each(
     let list = serde_json::to_string(ids)?;
     {
         let mut query = conn.prepare_cached(&format!(
-            "SELECT {}, m.source_message_id IS NULL FROM {} WHERE {ROWS_SHOWN_UNDER}",
+            "SELECT {}, m.stated_id IS NULL FROM {} WHERE {ROWS_SHOWN_UNDER}",
             row_columns!(),
             row_tables!(),
         ))?;
@@ -326,8 +326,8 @@ const ROWS_SHOWN_IN_THEIR_STATED_SESSION: &str =
 const ROWS_STATED_IN_ANOTHER_SESSION: &str = "m.stated_session=?1";
 const BESIDE_OF_SESSION: &str = "o.session_id=?1";
 const ROWS_SHOWN_UNDER: &str = "m.id IN (SELECT value FROM json_each(?1))";
-const ROWS_STATED_UNDER: &str = "m.source_message_id IS NOT NULL
-    AND m.source_message_id IN (SELECT value FROM json_each(?1))";
+const ROWS_STATED_UNDER: &str = "m.stated_id IS NOT NULL
+    AND m.stated_id IN (SELECT value FROM json_each(?1))";
 const BESIDE_STATED_UNDER: &str = "o.message_id IN (SELECT value FROM json_each(?1))";
 /// Where a chain's messages of one session end.
 const SESSION_END: &str = "SELECT position,record_position,order_time FROM chain_session_end
@@ -819,32 +819,15 @@ impl PlainSessions<'_, '_> {
         Ok(plain)
     }
 
-    /// Whether every session a message names is plain: its own, the one
-    /// its ID or its parent's is scoped to, and those its call IDs are.
+    /// Whether the sessions a message's own names are scoped to are plain:
+    /// its session and the one its ID names. A message of such a session
+    /// names its parent and its calls as its source did
+    /// ([`Identities::named_in`]).
     fn names_only(&mut self, message: &Message) -> Result<bool> {
         let mut named = vec![message.session.to_string()];
         named.extend(super::super::identity::message_session(
             &message.id.to_string(),
         ));
-        if let Some(parent) = &message.parent {
-            named.extend(super::super::identity::message_session(&parent.to_string()));
-        }
-        let origin = message.session.origin().as_str();
-        for block in &message.blocks {
-            if let Block::ToolCall {
-                call_id: Some(call),
-                ..
-            }
-            | Block::ToolResult {
-                call_id: Some(call),
-                ..
-            } = block
-            {
-                named.extend(super::super::identity::message_session(&format!(
-                    "{origin}:{call}"
-                )));
-            }
-        }
         for session in &named {
             if !self.is(session)? {
                 return Ok(false);
@@ -1430,7 +1413,7 @@ pub(in crate::writer) fn write(
                     at: shown.at,
                     row: message_row(
                         shown.values.clone(),
-                        &RowOf {
+                        &RowPlace {
                             session_pk,
                             order: &order,
                             shown_id: id,
@@ -1456,7 +1439,7 @@ pub(in crate::writer) fn write(
         chain.changes,
         &new_messages,
         true,
-        Follows {
+        Dependents {
             calls: &mut touched.unpaired,
             events: &mut events,
         },
@@ -1718,7 +1701,7 @@ impl<'c> CompositionWork<'_, 'c> {
         value.message.id = MessageId::parse(id).map_err(StoreError::invalid)?;
         value.message.session = SessionId::parse(&session).map_err(StoreError::invalid)?;
         if let Some(parent) = &value.message.parent {
-            let renamed = self.ids.message(&parent.to_string())?;
+            let renamed = self.ids.named_in(&session, &parent.to_string())?;
             value.message.parent = Some(MessageId::parse(&renamed).map_err(StoreError::invalid)?);
         }
         let in_progress = held.completion == FinishState::InProgress
@@ -1769,7 +1752,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 crate::encoding::time_bytes(message.at, message.time_accuracy())?,
                 value.words,
             ),
-            &RowOf {
+            &RowPlace {
                 session_pk,
                 order: &order,
                 shown_id: id,
@@ -1799,7 +1782,7 @@ impl<'c> CompositionWork<'_, 'c> {
             facts.call_id = facts
                 .call_id
                 .as_deref()
-                .map(|call| self.ids.call(&origin, call))
+                .map(|call| self.ids.call(&session, &origin, call))
                 .transpose()?;
             blocks.push(NewBlock {
                 facts,
@@ -1812,7 +1795,7 @@ impl<'c> CompositionWork<'_, 'c> {
         }
         let at = message.at.map(Timestamp::unix_ms);
         let parent = message.parent.as_ref().map(ToString::to_string);
-        let pk = match row {
+        let (pk, rows_kept) = match row {
             Some(row) => {
                 let pk = row.pk;
                 let before = self.stored_message_columns(pk)?;
@@ -1823,67 +1806,63 @@ impl<'c> CompositionWork<'_, 'c> {
                     )?
                     .query_map([pk], |row| <(String, i64, i64)>::try_from(row))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
+                self.context.changes.message(tx, pk)?;
                 if before[..CONTENT_COLUMNS] == new_row[..CONTENT_COLUMNS]
                     && stored_routes == routes
                     && self.shows_blocks(pk, &blocks)?
                 {
-                    // The same blocks may be stored elsewhere (another
-                    // statement of the content): they name it there.
+                    // The block, call and route rows stay. The same blocks
+                    // may be stored elsewhere (another statement of the
+                    // content): they name it there.
                     self.move_blocks(pk, &value.pieces)?;
-                    self.context.changes.message(tx, pk)?;
                     if before[CONTENT_COLUMNS..] != new_row[CONTENT_COLUMNS..] {
                         self.update_message(pk, &new_row)?;
-                        // The events that follow it take their place in
-                        // the input from its statement.
-                        self.events_after(id, false)?;
+                    }
+                    if before[ORDER_COLUMN] != new_row[ORDER_COLUMN] {
                         // A moved result can change which block answers a
-                        // call.
-                        if before[ORDER_COLUMN] != new_row[ORDER_COLUMN] {
-                            let calls: Vec<String> = tx
-                                .prepare_cached(
-                                    "SELECT DISTINCT call_id FROM block
-                                     WHERE message_pk = ?1 AND kind = 'tool_result' AND call_id IS NOT NULL",
-                                )?
-                                .query_map([pk], |row| row.get(0))?
-                                .collect::<rusqlite::Result<_>>()?;
-                            for call in calls {
-                                self.context.changes.call_result(tx, session_pk, &call)?;
-                                self.calls.insert((session_pk, call));
-                            }
+                        // call: the summaries read what it answered before.
+                        let calls: Vec<String> = tx
+                            .prepare_cached(
+                                "SELECT DISTINCT call_id FROM block
+                                 WHERE message_pk = ?1 AND kind = 'tool_result' AND call_id IS NOT NULL",
+                            )?
+                            .query_map([pk], |row| row.get(0))?
+                            .collect::<rusqlite::Result<_>>()?;
+                        for call in calls {
+                            self.context.changes.call_result(tx, session_pk, &call)?;
                         }
                     }
-                    self.context.changes.session(session_pk);
-                    return Ok((pk, main, session));
+                    (pk, true)
+                } else {
+                    self.clear_blocks(pk)?;
+                    self.update_message(pk, &new_row)?;
+                    tx.prepare_cached("DELETE FROM message_route WHERE message_pk=?1")?
+                        .execute([pk])?;
+                    if row.session_pk != session_pk {
+                        self.context.changes.session(row.session_pk);
+                    }
+                    self.events_after(id, true)?;
+                    write_messages(
+                        tx,
+                        self.context.changes,
+                        &[NewMessage {
+                            pk: Some(pk),
+                            id: id.to_owned(),
+                            session_pk,
+                            parent,
+                            at,
+                            order,
+                            row: Vec::new(),
+                            blocks,
+                        }],
+                        false,
+                        Dependents {
+                            calls: &mut self.calls,
+                            events: &mut self.events,
+                        },
+                    )?;
+                    (pk, false)
                 }
-                self.context.changes.message(tx, pk)?;
-                self.clear_blocks(pk)?;
-                self.update_message(pk, &new_row)?;
-                tx.prepare_cached("DELETE FROM message_route WHERE message_pk=?1")?
-                    .execute([pk])?;
-                if row.session_pk != session_pk {
-                    self.context.changes.session(row.session_pk);
-                }
-                self.events_after(id, true)?;
-                write_messages(
-                    tx,
-                    self.context.changes,
-                    &[NewMessage {
-                        pk: Some(pk),
-                        id: id.to_owned(),
-                        session_pk,
-                        parent,
-                        at,
-                        order,
-                        row: Vec::new(),
-                        blocks,
-                    }],
-                    false,
-                    Follows {
-                        calls: &mut self.calls,
-                        events: &mut self.events,
-                    },
-                )?;
-                pk
             }
             None => {
                 let pk = write_messages(
@@ -1900,24 +1879,49 @@ impl<'c> CompositionWork<'_, 'c> {
                         blocks,
                     }],
                     false,
-                    Follows {
+                    Dependents {
                         calls: &mut self.calls,
                         events: &mut self.events,
                     },
                 )?[0];
                 self.events_after(id, true)?;
-                pk
+                (pk, false)
             }
         };
-        self.context.changes.session(session_pk);
-        for (group, input, chain) in &routes {
-            tx.prepare_cached(
-                "INSERT INTO message_route(message_pk,field_group,input_pk,chain) VALUES (?1,?2,?3,?4)",
-            )?
-            .execute(params![pk, group, input, chain])?;
+        self.compose_dependents(pk, id, session_pk)?;
+        if !rows_kept {
+            for (group, input, chain) in &routes {
+                tx.prepare_cached(
+                    "INSERT INTO message_route(message_pk,field_group,input_pk,chain) VALUES (?1,?2,?3,?4)",
+                )?
+                .execute(params![pk, group, input, chain])?;
+            }
+            self.written += 1;
         }
-        self.written += 1;
         Ok((pk, main, session))
+    }
+
+    /// What is computed from a composed message and so computed again with
+    /// it, whether or not composition changed its rows: its session's
+    /// summaries, the events that follow it, and the pairing of the calls
+    /// it makes or answers. Each compares before it writes. Which outcomes
+    /// a call is paired with, and where an event that follows the message
+    /// is placed, depend on more than the message's own columns (the names
+    /// its session has, the statements beside it), so an unchanged row
+    /// does not say they are unchanged.
+    fn compose_dependents(&mut self, pk: i64, id: &str, session_pk: i64) -> Result<()> {
+        self.context.changes.session(session_pk);
+        self.events_after(id, false)?;
+        for call in self
+            .tx()
+            .prepare_cached(
+                "SELECT DISTINCT call_id FROM block WHERE message_pk=?1 AND call_id IS NOT NULL",
+            )?
+            .query_map([pk], |row| row.get::<_, String>(0))?
+        {
+            self.calls.insert((session_pk, call?));
+        }
+        Ok(())
     }
 
     /// Whether a message's block rows are `blocks` in all but where their

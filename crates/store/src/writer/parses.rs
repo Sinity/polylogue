@@ -21,6 +21,8 @@ pub(crate) struct ChangedNames {
     /// Sessions to compose whole: which session a copy's name names may
     /// have changed.
     pub whole: BTreeSet<String>,
+    /// Sessions whose facts a chain began or stopped stating, as stated.
+    pub facts_stated: BTreeSet<String>,
     /// Messages whose statements changed, by stated message ID.
     pub messages: BTreeMap<String, super::session_rows::ChangedMessage>,
     /// Events whose statements changed, by stated event ID.
@@ -119,27 +121,11 @@ pub(super) fn position(value: u64) -> Result<i64> {
         .map_err(|_| StoreError::Invalid("a source position exceeds SQLite's integer range".into()))
 }
 
-/// The parse tables, and the per-chain tables that are part of a parse.
-const READING_TABLES: &[&str] = &[
-    "session_parse",
-    "session_alias",
-    "message_alias",
-    "link_parse",
-    "document_parse",
-    "background_outcome",
-    "shared_prefix_message",
-    "shared_prefix",
-    "parse_unused",
-    "complete_export",
-    "repository",
-    "chain_session_end",
-];
-
-/// Starts the replacement of a chain's parse: deletes its rows in the
-/// parse tables that hold one row for each thing a chain states of a
-/// session, link or document. What they stated is recorded in `touched` so
-/// the session rows are computed again. Its message and event statements
-/// stay where they are: the steps that follow compare what they state with
+/// Starts the replacement of a chain's parse: removes its rows in the
+/// tables that are replaced whole ([`super::statements::TABLES`]) and
+/// names what they stated, so the session rows are computed again
+/// ([`super::statements::mark`]). Its message and event statements stay
+/// where they are: the steps that follow compare what they state with
 /// them, and those not stated again are withdrawn when the transaction's
 /// rows are finished ([`ChangedNames::replaced`]). Each thing the chain
 /// stated is composed again by itself, so replacing a chain costs what the
@@ -152,12 +138,7 @@ pub(crate) fn start_replacement(
     touched: &mut ChangedNames,
 ) -> Result<()> {
     let key = params![input_pk, chain];
-    let strings = |sql: &str| -> Result<Vec<String>> {
-        Ok(tx
-            .prepare_cached(sql)?
-            .query_map(key, |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
-    };
+    // What each session's kind was, for the new parse's statements of it.
     let mut replaced = super::session_rows::Restated::default();
     for row in tx
         .prepare_cached(
@@ -167,30 +148,16 @@ pub(crate) fn start_replacement(
         .query_map(key, |row| <(String, Option<String>)>::try_from(row))?
     {
         let (session, kind) = row?;
-        touched.sessions.insert(session.clone());
         replaced.kinds.insert(session, kind);
     }
     touched.replaced.insert((input_pk, chain), replaced);
-    for alias in strings("SELECT alias FROM session_alias WHERE input_pk=?1 AND chain=?2")? {
-        touch_copy(tx, &alias, touched)?;
-    }
-    for row in tx
-        .prepare_cached("SELECT statement FROM link_parse WHERE input_pk=?1 AND chain=?2")?
-        .query_map(key, |row| row.get::<_, Vec<u8>>(0))?
-    {
-        touched.links.insert(row?);
-    }
-    touched.documents.extend(strings(
-        "SELECT document_id FROM document_parse WHERE input_pk=?1 AND chain=?2",
-    )?);
-    for row in tx
-        .prepare_cached(
-            "SELECT session_id,call_id FROM background_outcome WHERE input_pk=?1 AND chain=?2",
-        )?
-        .query_map(key, |row| <(String, String)>::try_from(row))?
-    {
-        touched.calls.insert(row?);
-    }
+    super::statements::mark(
+        tx,
+        changes,
+        super::statements::Scope::ReplacedChain(input_pk, chain),
+        touched,
+    )?;
+    // The texts its document statements list are held by them no longer.
     for id in tx
         .prepare_cached(
             "SELECT k.value FROM document_parse p CROSS JOIN json_each(p.text_keys) k
@@ -199,16 +166,6 @@ pub(crate) fn start_replacement(
         .query_map(key, |row| row.get::<_, i64>(0))?
     {
         touched.released_texts.insert(id?);
-    }
-    // Copied-prefix facts name both sessions; either may read differently.
-    for session in strings(
-        "SELECT parent_id FROM shared_prefix WHERE input_pk=?1 AND chain=?2
-         UNION SELECT child_id FROM shared_prefix WHERE input_pk=?1 AND chain=?2",
-    )? {
-        touched.sessions.insert(session);
-    }
-    for child in strings("SELECT child_id FROM shared_prefix WHERE input_pk=?1 AND chain=?2")? {
-        changes.link_child(tx, &child)?;
     }
     crate::writer::fragment::retract(tx, input_pk, chain)?;
     if !touched.capture_counts_changed {
@@ -222,9 +179,13 @@ pub(crate) fn start_replacement(
             ))?
             .query_row(key, |row| row.get(0))?;
     }
-    for table in READING_TABLES {
+    for declared in super::statements::TABLES
+        .iter()
+        .filter(|declared| declared.replaced_whole)
+    {
         tx.prepare_cached(&format!(
-            "DELETE FROM {table} WHERE input_pk=?1 AND chain=?2"
+            "DELETE FROM {} WHERE input_pk=?1 AND {}=?2",
+            declared.table, declared.chain
         ))?
         .execute(key)?;
     }
@@ -233,7 +194,7 @@ pub(crate) fn start_replacement(
 
 /// A copy's name gained or lost a recording session: the copy and every
 /// session recording the name may now read differently.
-fn touch_copy(tx: &Connection, alias: &str, touched: &mut ChangedNames) -> Result<()> {
+pub(super) fn touch_copy(tx: &Connection, alias: &str, touched: &mut ChangedNames) -> Result<()> {
     touched.whole.insert(alias.to_owned());
     for session in tx
         .prepare_cached("SELECT DISTINCT session_id FROM session_alias WHERE alias=?1")?
@@ -337,7 +298,7 @@ pub(crate) fn write(
         // of the input is composed again.
         for id in tx
             .prepare_cached(
-                "SELECT coalesce(source_message_id,id) FROM message
+                "SELECT coalesce(stated_id,id) FROM message
                  WHERE input_pk=?1 AND source_chain<>?2 AND id_kind='content'
                  UNION ALL SELECT message_id FROM message_other_parse
                  WHERE input_pk=?1 AND chain<>?2 AND id_kind='content'",
@@ -469,6 +430,9 @@ fn write_sessions(
             .replaced
             .get_mut(&key)
             .and_then(|replaced| replaced.kinds.remove(&id));
+        if stored.is_none() {
+            touched.facts_stated.insert(id.clone());
+        }
         let before = match &stored {
             Some(stored) => Some(super::session_rows::name(&stored.kind)),
             None => replaced.flatten(),

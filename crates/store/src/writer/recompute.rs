@@ -127,47 +127,21 @@ impl IndexWriterThread {
 }
 
 /// Composes again, from the parses present, everything the inputs
-/// `input_pks` state, by the code that composes touched names: the sessions
-/// their chains name in a session's facts, a message, an event or a link,
-/// each whole, and the documents and the events about an input that belong
-/// to no session. The sessions' summaries start again from their first
-/// rows.
+/// `input_pks` state ([`super::statements::mark`]), by the code that
+/// composes touched names. The sessions' summaries start again from their
+/// first rows.
 pub(crate) fn recompose_inputs(tx: &Connection, counter: i64, input_pks: &[i64]) -> Result<()> {
+    let changes = crate::change_summary::ChangeSummary::start(tx)?;
     let mut touched = parses::ChangedNames::default();
     for pk in input_pks {
-        for sql in [
-            "SELECT session_id FROM session_parse WHERE input_pk = ?1",
-            "SELECT DISTINCT session_id FROM message_parse WHERE input_pk = ?1",
-            "SELECT DISTINCT session_id FROM event_parse
-             WHERE input_pk = ?1 AND session_id IS NOT NULL",
-            "SELECT parent_id FROM link_parse WHERE input_pk = ?1",
-            "SELECT child_id FROM link_parse WHERE input_pk = ?1",
-        ] {
-            for session in tx
-                .prepare_cached(sql)?
-                .query_map([pk], |row| row.get::<_, String>(0))?
-            {
-                touched.whole.insert(session?);
-            }
-        }
-        for document in tx
-            .prepare_cached("SELECT DISTINCT document_id FROM document_parse WHERE input_pk = ?1")?
-            .query_map([pk], |row| row.get::<_, String>(0))?
-        {
-            touched.documents.insert(document?);
-        }
-        for event in tx
-            .prepare_cached(
-                "SELECT DISTINCT event_id FROM event_parse
-                 WHERE input_pk = ?1 AND session_id IS NULL",
-            )?
-            .query_map([pk], |row| row.get::<_, String>(0))?
-        {
-            touched.events.entry(event?).or_default();
-        }
+        super::statements::mark(
+            tx,
+            &changes,
+            super::statements::Scope::Input(*pk),
+            &mut touched,
+        )?;
     }
     let names: Vec<String> = touched.whole.iter().cloned().collect();
-    let changes = crate::change_summary::ChangeSummary::start(tx)?;
     session_rows::compose(
         &session_rows::Context {
             tx,

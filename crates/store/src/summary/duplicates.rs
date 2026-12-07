@@ -220,7 +220,7 @@ fn hermes(conn: &Connection, session_pk: i64) -> Result<HashMap<i64, String>> {
          FROM message m CROSS JOIN input_key r ON r.pk=m.input_pk
          LEFT JOIN block b ON b.message_pk=m.pk
          WHERE m.session_pk=?1 AND r.origin IN (?2, ?3)
-           AND (r.origin=?3 OR (m.source_message_id IS NULL AND m.id_kind='content'))
+           AND (r.origin=?3 OR (m.stated_id IS NULL AND m.id_kind='content'))
          ORDER BY m.session_order,m.id,b.position",
     )?;
     let mut rows = statement.query(params![session_pk, HERMES_SNAPSHOT, HERMES_DATABASE])?;
