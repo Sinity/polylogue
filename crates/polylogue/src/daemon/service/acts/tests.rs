@@ -1052,3 +1052,56 @@ fn a_role_start_repeats_after_the_role_is_edited() {
     assert_eq!(repeated["role"], "reviewer");
     assert_eq!(turns(fixture.path()).len(), 1);
 }
+
+/// Replaces the stopped daemon's index with one of another format, so the
+/// next start begins from an empty index and catches up from the archive.
+fn restart_over_an_empty_index(d: &mut test_daemon::TestDaemon) {
+    let index = d.daemon.archive.paths.index_db();
+    d.restart_after_stop(|| {
+        rusqlite::Connection::open(&index)
+            .unwrap()
+            .execute_batch("PRAGMA user_version=1; CREATE TABLE synthetic_older(value)")
+            .unwrap();
+    });
+}
+
+/// A session the index does not know yet has not ended: a message pending
+/// to a running session across a restart that rebuilds the index stays
+/// pending with its flag raised, and one to a session that did end is
+/// recorded `not_sent` once the index has caught up (session-control.md,
+/// the mailbox).
+#[test]
+fn a_start_over_an_empty_index_ends_no_message_to_a_running_session() {
+    let mut running = test_daemon::start_with_clock("running", at("2026-03-01T10:05:00Z"));
+    prepared(&running, "message-a", "first");
+    crate::mailbox::raise(running.daemon.acts.mail(), &s1()).unwrap();
+    restart_over_an_empty_index(&mut running);
+    running.wait_for(|status| status["store"]["messages"] == 1);
+    let reader = running.daemon.reads.reader().unwrap();
+    let (row, _) = reader.delivery("message-a").unwrap().unwrap();
+    assert_eq!(row.events, Vec::<String>::new());
+    drop(reader);
+    assert!(crate::mailbox::raised(running.daemon.acts.mail(), &s1()));
+    assert_eq!(claim_ids(&running), ["message-a"]);
+
+    let mut ended = test_daemon::start_with_clock("ended", at("2026-03-02T10:00:00Z"));
+    prepared(&ended, "message-b", "second");
+    crate::mailbox::raise(ended.daemon.acts.mail(), &s1()).unwrap();
+    restart_over_an_empty_index(&mut ended);
+    ended.wait_for(|status| {
+        status["store"]["messages"] == 1
+            && ended
+                .daemon
+                .reads
+                .reader()
+                .unwrap()
+                .delivery("message-b")
+                .unwrap()
+                .is_some_and(|(row, _)| !row.events.is_empty())
+    });
+    let reader = ended.daemon.reads.reader().unwrap();
+    let (row, _) = reader.delivery("message-b").unwrap().unwrap();
+    assert_eq!(row.events, ["not_sent"]);
+    drop(reader);
+    assert!(!crate::mailbox::raised(ended.daemon.acts.mail(), &s1()));
+}
