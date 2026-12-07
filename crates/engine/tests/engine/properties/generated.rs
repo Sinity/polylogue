@@ -327,40 +327,24 @@ proptest! {
 
     /// Files arriving one by one in any order, a pass after each, read in
     /// batches of any size, give the view of running a pass over them all
-    /// at once (children before parents included), also when the index is
-    /// opened on the way by a build whose rule for one table group moved:
-    /// that group and the groups computed from it are filled again.
+    /// at once (children before parents included).
     #[test]
     fn order_independence(
         s in shape(),
         order in prop::collection::vec(any::<u32>(), 8),
         chunk in prop::sample::select(vec![1u64, 97, 4096, 64 << 20]),
-        moved in prop::option::of((
-            0usize..8,
-            prop::sample::select(vec!["parse", "summary", "live", "capture_facts", "search"]),
-        )),
     ) {
         let c = corpus(&s);
         let whole = view(&run_all_at_once(&c));
         let mut idx: Vec<usize> = (0..c.files.len()).collect();
         idx.sort_by_key(|i| (order[i % order.len()], *i));
         let w = ClaudeHome::new();
-        let mut engine = Some(w.engine(chunk));
-        for (arrival, i) in idx.iter().enumerate() {
-            if let Some((at, group)) = moved
-                && at % idx.len() == arrival
-            {
-                // The engine holds the archive's lock until it is dropped.
-                drop(engine.take());
-                move_group_rule(&w, group);
-                engine = Some(w.engine(chunk));
-            }
-            let (name, lines) = &c.files[*i];
+        let (mut e, _lock) = w.engine(chunk);
+        for i in idx {
+            let (name, lines) = &c.files[i];
             w.append(name, &lines.concat());
-            let (e, _) = engine.as_mut().unwrap();
             prop_assert!(e.run_pass().unwrap().errors.is_empty());
         }
-        drop(engine);
         prop_assert_eq!(&view(&w), &whole);
     }
 
@@ -435,5 +419,73 @@ proptest! {
                 .collect();
             prop_assert_eq!(messages, expected);
         }
+    }
+}
+
+proptest! {
+    // Each case builds the archive twice, one of them a pass at a time, in
+    // a test of its own: the runner's limit is for one test.
+    #![proptest_config(ProptestConfig {
+        cases: 8,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
+            "tests/engine/properties/rule-move-regressions.txt",
+        ))),
+        ..ProptestConfig::default()
+    })]
+
+    /// Files arriving one by one in any order give the view of one pass
+    /// over them all when, on the way, the index is opened by a build whose
+    /// rule for one table group moved (that group and the groups computed
+    /// from it are filled again), and when one file is first read with
+    /// other contents, or whole, cut short and saved back.
+    #[test]
+    fn order_independence_across_rule_moves_and_rewrites(
+        s in shape(),
+        order in prop::collection::vec(any::<u32>(), 8),
+        moved in prop::option::of((
+            0usize..8,
+            prop::sample::select(vec!["parse", "summary", "live", "capture_facts", "search"]),
+        )),
+        rewritten in prop::option::of((0usize..8, any::<bool>())),
+    ) {
+        let c = corpus(&s);
+        let whole = view(&run_all_at_once(&c));
+        let mut idx: Vec<usize> = (0..c.files.len()).collect();
+        idx.sort_by_key(|i| (order[i % order.len()], *i));
+        let w = ClaudeHome::new();
+        let mut engine = Some(w.engine(64 << 20));
+        for (arrival, i) in idx.iter().enumerate() {
+            if let Some((at, group)) = moved
+                && at % idx.len() == arrival
+            {
+                // The engine holds the archive's lock until it is dropped.
+                drop(engine.take());
+                move_group_rule(&w, group);
+                engine = Some(w.engine(64 << 20));
+            }
+            let (name, lines) = &c.files[*i];
+            let (e, _) = engine.as_mut().unwrap();
+            let contents: Vec<&[String]> = match rewritten {
+                Some((file, back)) if file % c.files.len() == *i && lines.len() > 1 => {
+                    let short = &lines[..lines.len() - 1];
+                    if back {
+                        vec![lines, short, lines]
+                    } else {
+                        vec![short, lines]
+                    }
+                }
+                _ => vec![lines],
+            };
+            for (n, lines) in contents.into_iter().enumerate() {
+                if n == 0 {
+                    w.append(name, &lines.concat());
+                } else {
+                    fs::write(w.file(name), lines.concat()).unwrap();
+                }
+                prop_assert!(e.run_pass().unwrap().errors.is_empty());
+            }
+        }
+        drop(engine);
+        prop_assert_eq!(&view(&w), &whole);
     }
 }

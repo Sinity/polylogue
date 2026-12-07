@@ -1,159 +1,420 @@
 //! The index's rows do not depend on the order its statements arrived in,
-//! how their writes were divided into transactions, or whether a table
-//! group was recomputed on the way (docs/architecture.md, one path).
+//! how their writes were divided into transactions, whether summaries were
+//! derived or a table group recomputed on the way, or whether a chain was
+//! first read by another parser version (docs/architecture.md, one path).
 //!
-//! One session is stated by a live file read in two steps, a capture, an
-//! export, a file whose contents were rewritten, and events that follow
-//! messages. The sources may hold the same message with different text,
-//! times and stop reasons, and the live file's second step may state a
-//! message of its first again; the rewrite may drop messages its first
-//! contents named by their content; an event may arrive before the message
-//! it follows, or follow one that nothing states. Each world is stored through
-//! the writer in several arrival orders and compared row by row
-//! ([`crate::index_rows`]).
+//! A world is a session `s` stated by several inputs: a live file read in
+//! two steps, two captures, an export, a file whose contents were rewritten
+//! (and possibly saved back to earlier contents), and an input that records
+//! a second session as holding the same copy. An input states its messages
+//! under `s` or under the copy `c`, which `s` may record as its alias. Its
+//! parts hold messages (text, no content, a tool call, a tool result, some
+//! blocks of a longer message), with times, stop reasons, models, token
+//! counts, parents and explicit reading order; a session header or none;
+//! events that follow messages or are about the input; documents; a link.
+//! Each world is stored through the writer under generated schedules and
+//! compared row by row ([`crate::index_rows`]) with one build of its final
+//! parses in the inputs' own order.
+mod reported;
+
 use super::*;
+use polylogue_model::bundle::ShownBlocks;
+use polylogue_model::{Document, DocumentId, DocumentPurpose, DocumentRow};
 use proptest::prelude::*;
 use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// What a message holds, as one source states it.
+#[derive(Debug, Clone, PartialEq)]
+enum Body {
+    /// One text block; the number picks the text.
+    Text(u8),
+    Nothing,
+    /// A tool call named after its message.
+    Call,
+    /// The result of the call the message before it made.
+    Result,
+    /// These blocks of the four-block message every source knows by this
+    /// name.
+    Blocks(Vec<u64>),
+}
 
 /// One message as one source states it.
 #[derive(Debug, Clone)]
 struct Turn {
-    id: String,
+    name: String,
     /// Named by its content: a later rewrite of its file that no longer
     /// holds it retracts it.
     content_named: bool,
     at: Option<i64>,
-    /// Which text the source holds for it; `2` is no content at all.
-    text: u8,
+    body: Body,
     stop: bool,
+    model: Option<u8>,
+    output_tokens: Option<u64>,
+    /// The message before it is its parent; `true` names it in the copy.
+    parent: Option<bool>,
+    /// A result names its call in the copy.
+    call_in_copy: bool,
+    /// Its place in the explicit reading order of a part that has one.
+    order: u64,
 }
 
-/// One event of the session: the message it follows when it names one,
-/// whether it has a record range of its own, and its time.
+/// One event: the message it follows, whether it has a record range of its
+/// own, its time, and which of a few kinds it is. An event about its input
+/// names no session and has its record's range.
 #[derive(Debug, Clone)]
 struct Follows {
     after: Option<String>,
+    after_in_copy: bool,
     ranged: bool,
     at: Option<i64>,
+    kind: u8,
+    of_input: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Header {
+    subagent: bool,
+    title: Option<u8>,
+    /// The session records the copy as its alias.
+    records_copy: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Doc {
+    id: u8,
+    text: u8,
+    time: Option<i64>,
+}
+
+/// What one parse step states.
+#[derive(Debug, Clone, Default)]
+struct Part {
+    turns: Vec<Turn>,
+    header: Option<Header>,
+    events: Vec<Follows>,
+    documents: Vec<Doc>,
+    /// States that a session `k` continues the session.
+    link: bool,
+    /// The turns carry an explicit reading order.
+    ordered: bool,
+    /// How many of the calls its session's messages can make have their
+    /// outcome reported here, after the result was written.
+    outcomes: usize,
+}
+
+/// One input's chain.
+#[derive(Debug, Clone)]
+struct Input {
+    name: &'static str,
+    route: Route,
+    /// The session it states its rows under: `s`, the copy `c`, or `o`.
+    session: &'static str,
+    /// Each record restates whole conversations.
+    repeats: bool,
+    parts: Vec<Part>,
+    /// What another parser version read from the same bytes first, part
+    /// for part; the chain is then parsed again into `parts`.
+    older: Option<Vec<Part>>,
+    /// The chain is parsed again into the same parts.
+    reparsed: bool,
+}
+
+/// A file saved several times: its distinct contents, and which of them
+/// each revision holds.
+#[derive(Debug, Clone)]
+struct Rewritten {
+    contents: Vec<Part>,
+    revisions: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct World {
-    /// The live file's first step and the step appended to it.
-    live: [Vec<Turn>; 2],
-    capture: Vec<Turn>,
-    export: Vec<Turn>,
-    /// A file's first contents, and which of their turns its rewrite holds.
-    first_contents: Vec<Turn>,
-    kept: Vec<bool>,
-    events: Vec<Follows>,
+    inputs: Vec<Input>,
+    rewritten: Option<Rewritten>,
 }
 
 /// One arrival at the writer.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Arrival {
-    Live(usize),
-    Capture,
-    Export,
-    FirstContents,
-    Rewrite,
-    Events,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Op {
+    /// A part's bytes are stored and its parse arrives.
+    Part { input: usize, part: usize },
+    /// The input's chain is parsed again and its parse replaced.
+    Replace { input: usize },
+    /// A revision of the rewritten file is stored.
+    Revision(usize),
+    /// The parse of the rewritten file's contents arrives.
+    Contents(usize),
+}
+
+/// What else happens around the arrivals: after which a flush, a summary
+/// derivation, and before which one table group is dropped and filled again
+/// as an index whose rule for it moved.
+#[derive(Debug, Clone)]
+struct Around {
+    flush: Vec<bool>,
+    derive: Vec<bool>,
+    recompute: Option<(usize, &'static str)>,
+}
+
+impl Around {
+    /// A flush after every arrival and nothing else.
+    fn flushed() -> Self {
+        Self {
+            flush: vec![true],
+            derive: vec![false],
+            recompute: None,
+        }
+    }
 }
 
 impl World {
-    fn live_parts(&self) -> Vec<&[Turn]> {
-        self.live
-            .iter()
-            .filter(|part| !part.is_empty())
-            .map(Vec::as_slice)
-            .collect()
+    /// The parts stated under `s`, by every parser version.
+    fn parts_of_the_session(&mut self) -> impl Iterator<Item = &mut Part> {
+        self.inputs
+            .iter_mut()
+            .filter(|input| input.session == "s")
+            .flat_map(|input| {
+                input
+                    .parts
+                    .iter_mut()
+                    .chain(input.older.iter_mut().flatten())
+            })
+            .chain(self.rewritten.iter_mut().flat_map(|file| {
+                let revisions = &file.revisions;
+                file.contents
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(n, _)| revisions.contains(n))
+                    .map(|(_, contents)| contents)
+            }))
     }
 
-    /// Every arrival the world has, in the order a single pass over the
-    /// sources would bring them.
-    fn arrivals(&self) -> Vec<Arrival> {
-        let mut found: Vec<Arrival> = (0..self.live_parts().len()).map(Arrival::Live).collect();
-        if !self.capture.is_empty() {
-            found.push(Arrival::Capture);
+    /// A row of `s` names a message or call of the copy only in a world
+    /// whose final parses of `s` record the copy: a name of the copy is
+    /// renamed in the sessions that record it and in the copy, and those
+    /// are the sessions composed again when a record comes or goes. A
+    /// session that names the copy without recording it is not composed
+    /// again when another session's record of the copy changes
+    /// (plnext-sjuf.148).
+    fn name_the_copy_only_where_it_is_recorded(&mut self) {
+        let records = |part: &Part| {
+            part.header
+                .as_ref()
+                .is_some_and(|header| header.records_copy)
+        };
+        let recorded = self
+            .inputs
+            .iter()
+            .filter(|input| input.session == "s")
+            .flat_map(|input| &input.parts)
+            .any(records)
+            || self
+                .rewritten
+                .as_ref()
+                .is_some_and(|file| file.revisions.iter().any(|n| records(&file.contents[*n])));
+        if recorded {
+            return;
         }
-        if !self.export.is_empty() {
-            found.push(Arrival::Export);
+        for part in self.parts_of_the_session() {
+            for turn in &mut part.turns {
+                turn.parent = turn.parent.map(|_| false);
+                turn.call_in_copy = false;
+            }
+            for event in &mut part.events {
+                event.after_in_copy = false;
+            }
         }
-        if !self.first_contents.is_empty() {
-            found.extend([Arrival::FirstContents, Arrival::Rewrite]);
+    }
+
+    /// The world as one build of its final parses states it.
+    fn settled(&self) -> Self {
+        let mut world = self.clone();
+        for input in &mut world.inputs {
+            input.older = None;
+            input.reparsed = false;
         }
-        if !self.events.is_empty() {
-            found.push(Arrival::Events);
+        world
+    }
+
+    /// Every arrival, in the inputs' own order.
+    fn ops(&self) -> Vec<Op> {
+        let mut found = Vec::new();
+        for (n, input) in self.inputs.iter().enumerate() {
+            found.extend((0..input.parts.len()).map(|part| Op::Part { input: n, part }));
+            if !input.parts.is_empty() && (input.older.is_some() || input.reparsed) {
+                found.push(Op::Replace { input: n });
+            }
+        }
+        if let Some(file) = &self.rewritten {
+            let mut seen = BTreeSet::new();
+            for (n, contents) in file.revisions.iter().enumerate() {
+                found.push(Op::Revision(n));
+                if seen.insert(*contents) {
+                    found.push(Op::Contents(*contents));
+                }
+            }
         }
         found
     }
 
-    /// The arrivals sorted by `priorities`; an append still follows the
-    /// bytes it extends.
-    fn arrivals_by(&self, priorities: &[u32]) -> Vec<Arrival> {
-        let all = self.arrivals();
-        let mut keyed: Vec<(u32, usize)> = (0..all.len())
+    /// What must have arrived before `op` can.
+    fn before(&self, op: Op) -> Option<Op> {
+        match op {
+            Op::Part { part: 0, .. } | Op::Revision(0) => None,
+            Op::Part { input, part } => Some(Op::Part {
+                input,
+                part: part - 1,
+            }),
+            Op::Replace { input } => Some(Op::Part {
+                input,
+                part: self.inputs[input].parts.len() - 1,
+            }),
+            Op::Revision(n) => Some(Op::Revision(n - 1)),
+            Op::Contents(contents) => {
+                let file = self.rewritten.as_ref().expect("a rewritten file");
+                Some(Op::Revision(
+                    file.revisions
+                        .iter()
+                        .position(|held| *held == contents)
+                        .expect("the contents have a revision"),
+                ))
+            }
+        }
+    }
+
+    /// The arrivals sorted by `priorities`, each still after what it needs.
+    fn ops_by(&self, priorities: &[u32]) -> Vec<Op> {
+        let all = self.ops();
+        let mut waiting: Vec<(u32, usize)> = (0..all.len())
             .map(|n| (priorities[n % priorities.len()], n))
             .collect();
-        keyed.sort_unstable();
-        let mut found: Vec<Arrival> = keyed.into_iter().map(|(_, n)| all[n]).collect();
-        let place = |found: &[Arrival], part| found.iter().position(|a| *a == Arrival::Live(part));
-        if let (Some(first), Some(second)) = (place(&found, 0), place(&found, 1))
-            && second < first
-        {
-            found.swap(first, second);
+        waiting.sort_unstable();
+        let mut found = Vec::new();
+        while !waiting.is_empty() {
+            let ready = waiting
+                .iter()
+                .position(|(_, n)| self.before(all[*n]).is_none_or(|op| found.contains(&op)))
+                .expect("some arrival needs nothing that has not arrived");
+            found.push(all[waiting.remove(ready).1]);
         }
         found
     }
 }
 
-fn message(turn: &Turn) -> Message {
+fn session_id(session: &str) -> SessionId {
+    sid(session)
+}
+
+fn message_id(session: &str, name: &str) -> MessageId {
+    MessageId::parse(&format!("claude-code:{session}~{name}")).unwrap()
+}
+
+fn call_id(session: &str, name: &str) -> String {
+    format!("{session}~{name}:code1")
+}
+
+/// The four-block message every source knows by `name`; a source states
+/// some of its blocks.
+fn whole(session: &str, name: &str) -> Message {
     let mut message = text_message(
-        &turn.id,
-        "s",
+        &format!("{session}~{name}"),
+        session,
         Role::Assistant,
-        &format!("{} as source text {}", turn.id, turn.text),
+        "",
+        Some("end_turn"),
+    );
+    message.at = Timestamp::from_unix_ms(1_500);
+    message.blocks = [
+        json!({"type": "other", "type_name": "synthetic", "data": {"block": 0}}),
+        json!({"type": "other", "type_name": "synthetic", "data": {"block": 1}}),
+        json!({"type": "text", "text": format!("the third block of {name}")}),
+        json!({"type": "other", "type_name": "synthetic", "data": {"block": 3}}),
+    ]
+    .into_iter()
+    .map(|value| serde_json::from_value(value).unwrap())
+    .collect();
+    message
+}
+
+/// The message a turn states, and which blocks of the whole it holds when
+/// it holds only some.
+fn message(session: &str, names: &[&str], turn: &Turn) -> (Message, Option<ShownBlocks>) {
+    let before = names
+        .iter()
+        .position(|name| *name == turn.name)
+        .and_then(|at| at.checked_sub(1))
+        .map(|at| names[at]);
+    if let Body::Blocks(ordinals) = &turn.body {
+        let whole = whole(session, &turn.name);
+        if ordinals.len() == whole.blocks.len() {
+            return (whole, None);
+        }
+        let mut part = whole.clone();
+        part.blocks = ordinals
+            .iter()
+            .map(|&ordinal| whole.blocks[ordinal as usize].clone())
+            .collect();
+        let selection = ShownBlocks {
+            source_version: whole.content_hash().unwrap(),
+            block_count: whole.blocks.len() as u64,
+            block_ordinals: ordinals.clone(),
+        };
+        return (part, Some(selection));
+    }
+    let mut message = text_message(
+        &format!("{session}~{}", turn.name),
+        session,
+        Role::Assistant,
+        "",
         turn.stop.then_some("end_turn"),
     );
-    if turn.text == 2 {
-        message.blocks.clear();
-    }
+    let in_copy = |copy: bool| if copy { "c" } else { session };
+    message.blocks = match &turn.body {
+        Body::Text(text) => vec![Block::Text {
+            text: format!("{} as source text {text}", turn.name),
+        }],
+        Body::Nothing | Body::Blocks(_) => Vec::new(),
+        Body::Call => vec![Block::ToolCall {
+            written_text: None,
+            run_by_script: false,
+            call_id: Some(call_id(session, &turn.name)),
+            tool: Some("Bash".into()),
+            action: polylogue_model::ToolAction::Shell,
+            input: Json::Null,
+            command: Some("cargo test".into()),
+            path: None,
+        }],
+        Body::Result => vec![Block::ToolResult {
+            reported_duration_ms: None,
+            call_id: Some(call_id(
+                in_copy(turn.call_in_copy),
+                before.unwrap_or(&turn.name),
+            )),
+            outcome: ToolOutcome::Ok,
+            output: Some(format!("output of {}", turn.name)),
+            data: None,
+            attachments: Vec::new(),
+        }],
+    };
     message.at = turn.at.and_then(Timestamp::from_unix_ms);
     if message.at.is_none() {
         message.at_quality = polylogue_model::TimeQuality::Unknown;
         message.at_precision = None;
     }
-    message
+    message.model = turn.model.map(|model| format!("model-{model}"));
+    message.usage.output = turn.output_tokens;
+    message.parent = turn
+        .parent
+        .and_then(|copy| before.map(|before| message_id(in_copy(copy), before)));
+    (message, None)
 }
 
-fn rows_of(start: u64, turns: &[Turn]) -> Vec<MessageRow> {
-    turns
-        .iter()
-        .enumerate()
-        .map(|(n, turn)| MessageRow {
-            id_kind: if turn.content_named {
-                polylogue_model::IdKind::Content
-            } else {
-                polylogue_model::IdKind::Native
-            },
-            ..row(start + 10 * n as u64, message(turn))
-        })
-        .collect()
-}
-
-/// The bytes of one step of an input: an imported input is named by them.
-fn bytes(input: &str, start: u64) -> Vec<u8> {
-    format!("{input}@{start};")
-        .bytes()
-        .cycle()
-        .take(100)
-        .collect()
-}
-
-fn event(n: usize, follows: &Follows) -> Event {
+fn event(session: &str, n: usize, follows: &Follows) -> Event {
+    let range = (10 * n as u64, 10 * n as u64 + 5);
     Event {
-        session: Some(sid("s")),
-        kind: format!("kind-{n}"),
+        session: (!follows.of_input).then(|| session_id(session)),
+        kind: format!("kind-{}", follows.kind),
         at: follows.at.and_then(Timestamp::from_unix_ms),
         at_quality: if follows.at.is_some() {
             polylogue_model::TimeQuality::Intrinsic
@@ -165,10 +426,153 @@ fn event(n: usize, follows: &Follows) -> Event {
         after: follows
             .after
             .as_ref()
-            .map(|id| MessageId::parse(&format!("claude-code:{id}")).unwrap()),
-        range: follows.ranged.then_some((10 * n as u64, 10 * n as u64 + 5)),
-        data: json!({"n": n}),
+            .filter(|_| !follows.of_input)
+            .map(|name| message_id(if follows.after_in_copy { "c" } else { session }, name)),
+        range: (follows.ranged || follows.of_input).then_some(range),
+        data: json!({"kind": follows.kind}),
     }
+}
+
+fn document(doc: &Doc) -> Document {
+    let mut document = Document::new(
+        DocumentId::parse(&format!("claude-code:doc-{}", doc.id)).unwrap(),
+        DocumentPurpose::Context,
+    );
+    document.blocks = vec![Block::Text {
+        text: format!("document {} text {}", doc.id, doc.text),
+    }];
+    document.title = Some(String::new());
+    document.source_time = doc.time.and_then(Timestamp::from_unix_ms);
+    if document.source_time.is_some() {
+        document.source_time_quality = polylogue_model::TimeQuality::Intrinsic;
+        document.source_time_precision = Some(polylogue_model::Precision::Instant);
+    }
+    document
+}
+
+/// The names a part's turns can have, for the message before each.
+fn names_of(input: &str) -> &'static [&'static str] {
+    if input == "r" { IN_THE_FILE } else { SHARED }
+}
+
+/// One parse step of `input` at `start`, stating `part` under `session`.
+fn reading(
+    input: &str,
+    route: Route,
+    session: &str,
+    repeats: bool,
+    start: u64,
+    part: &Part,
+) -> Batch {
+    let names = names_of(input);
+    let mut selections = BTreeMap::new();
+    let mut order = BTreeMap::new();
+    let rows = part
+        .turns
+        .iter()
+        .enumerate()
+        .map(|(n, turn)| {
+            let (message, selection) = message(session, names, turn);
+            if let Some(selection) = selection {
+                selections.insert(n, selection);
+            }
+            if part.ordered {
+                order.insert(n, turn.order);
+            }
+            MessageRow {
+                id_kind: if turn.content_named {
+                    polylogue_model::IdKind::Content
+                } else {
+                    polylogue_model::IdKind::Native
+                },
+                ..row(start + 10 * n as u64, message)
+            }
+        })
+        .collect();
+    let mut read = batch(input, route, start, rows, &[]);
+    if route.is_imported() {
+        read.input.id = polylogue_model::BlobHash::of(&bytes(input, 0)).to_string();
+    }
+    let step = &mut read.parse[0];
+    step.repeats_whole_conversations = repeats;
+    let output = &mut step.output;
+    output.block_selections = selections;
+    output.message_order = order;
+    if let Some(header) = &part.header {
+        let mut facts = Session::new(
+            session_id(session),
+            if header.subagent {
+                SessionKind::Subagent
+            } else {
+                SessionKind::Main
+            },
+        );
+        facts.title = header.title.map(|title| polylogue_model::Title {
+            text: format!("title {title}"),
+            source: TitleSource::Generated,
+        });
+        if header.records_copy && session != "c" {
+            facts.aliases.push(session_id("c"));
+        }
+        output.sessions.push(facts);
+    }
+    output.events = part
+        .events
+        .iter()
+        .enumerate()
+        .map(|(n, follows)| event(session, n, follows))
+        .collect();
+    output.documents = part
+        .documents
+        .iter()
+        .enumerate()
+        .map(|(n, doc)| DocumentRow {
+            offset: start + 50 + 10 * n as u64,
+            end: start + 55 + 10 * n as u64,
+            document: document(doc),
+        })
+        .collect();
+    if part.link {
+        output
+            .sessions
+            .push(Session::new(session_id("k"), SessionKind::Main));
+        output.links.push(polylogue_model::Link {
+            parent: session_id(session),
+            child: session_id("k"),
+            kind: LinkKind::Continuation,
+            copies_prefix: false,
+            reason: None,
+            branch_point: None,
+            call_id: None,
+            evidence: "synthetic explicit marker".into(),
+        });
+    }
+    output.background = SHARED
+        .iter()
+        .take(part.outcomes)
+        .enumerate()
+        .map(|(n, name)| polylogue_model::batch::BackgroundUpdate {
+            result_at: None,
+            result_at_evidence: Default::default(),
+            reported_duration_ms: None,
+            session: session_id(session),
+            task_id: format!("task-{n}"),
+            call_id: Some(call_id(session, name)),
+            outcome: ToolOutcome::Ok,
+            output_file: None,
+        })
+        .collect();
+    step.counts = counts((part.turns.len() + part.documents.len()) as u64);
+    read
+}
+
+/// The bytes of one step of an input: an imported input is named by them.
+fn bytes(input: &str, start: u64) -> Vec<u8> {
+    format!("{input}@{start};")
+        .bytes()
+        .cycle()
+        .take(100)
+        .collect()
 }
 
 fn flushed(w: &TestArchive) {
@@ -199,88 +603,151 @@ fn assert_custody(w: &TestArchive, when: &str) {
     );
 }
 
-/// Stores the world through the writer: `arrivals` in order, a flush after
-/// each one `flush` marks, and before arrival `recompute.0` the table group
-/// `recompute.1` dropped and recomputed as an index whose rule for it moved.
-fn stored(
-    world: &World,
-    arrivals: &[Arrival],
-    flush: &[bool],
-    recompute: Option<(usize, &str)>,
-) -> TestArchive {
-    let mut w = test_archive();
-    // Both contents of the rewritten file are in the archive before either
-    // is parsed: a build from stored originals parses the newest first.
-    let rewritten = (!world.first_contents.is_empty()).then(|| {
-        let first = batch(
-            "r",
-            Route::Live,
-            0,
-            rows_of(0, &world.first_contents),
-            &["s"],
-        );
-        let first = w.commit_source(first, &[b'1'; 100]).unwrap();
-        let kept: Vec<Turn> = world
-            .first_contents
-            .iter()
-            .zip(&world.kept)
-            .filter(|(_, kept)| **kept)
-            .map(|(turn, _)| turn.clone())
-            .collect();
-        let mut second = batch("r", Route::Live, 0, rows_of(0, &kept), &["s"]);
-        second.change = Change::Rewritten;
-        let second = w.commit_source(second, &[b'2'; 100]).unwrap();
-        (first, second)
-    });
-    for (n, arrival) in arrivals.iter().enumerate() {
-        if let Some((at, group)) = recompute
-            && at == n
-        {
-            (w, _) = super::recompute::recomputed(w, group);
-        }
-        let reading = |input: &str, route: Route, start: u64, turns: &[Turn]| {
-            let mut read = batch(input, route, start, rows_of(start, turns), &["s"]);
-            if route.is_imported() {
-                read.input.id = polylogue_model::BlobHash::of(&bytes(input, 0)).to_string();
-            }
-            w.store_reading(read, Some(&bytes(input, start))).unwrap();
+/// A world on its way into an index: the archive, and what each chain's
+/// parse holds now, for a build that starts over.
+struct Build<'a> {
+    world: &'a World,
+    w: TestArchive,
+    /// Each input's parts as they were last parsed.
+    parsed: BTreeMap<usize, Vec<Batch>>,
+    /// The rewritten file's contents by chain: stored, and parsed.
+    contents: BTreeMap<usize, (Batch, bool)>,
+}
+
+impl Build<'_> {
+    fn part(&self, input: usize, part: usize, older: bool) -> Batch {
+        let of = &self.world.inputs[input];
+        let parts = match (&of.older, older) {
+            (Some(older), true) => older,
+            _ => &of.parts,
         };
-        match *arrival {
-            Arrival::Live(part) => reading(
-                "a",
-                Route::Live,
-                100 * part as u64,
-                world.live_parts()[part],
-            ),
-            Arrival::Capture => reading("b", Route::Capture, 0, &world.capture),
-            Arrival::Export => reading("x", Route::Export, 0, &world.export),
-            Arrival::FirstContents => w
-                .writer
-                .send(rewritten.as_ref().unwrap().0.clone())
-                .unwrap(),
-            Arrival::Rewrite => w
-                .writer
-                .send(rewritten.as_ref().unwrap().1.clone())
-                .unwrap(),
-            Arrival::Events => {
-                let mut read = batch("e", Route::Live, 0, Vec::new(), &["s"]);
-                read.parse[0].output.events = world
-                    .events
-                    .iter()
-                    .enumerate()
-                    .map(|(n, follows)| event(n, follows))
-                    .collect();
-                w.store_reading(read, Some(&bytes("e", 0))).unwrap();
+        reading(
+            of.name,
+            of.route,
+            of.session,
+            of.repeats,
+            100 * part as u64,
+            &parts[part],
+        )
+    }
+
+    fn arrive(&mut self, op: Op) {
+        match op {
+            Op::Part { input, part } => {
+                let read = self.part(input, part, true);
+                let name = self.world.inputs[input].name;
+                self.w
+                    .store_reading(read.clone(), Some(&bytes(name, 100 * part as u64)))
+                    .unwrap();
+                self.parsed.entry(input).or_default().push(read);
             }
-        }
-        if flush[n % flush.len()] {
-            flushed(&w);
-            assert_custody(&w, &format!("after {arrival:?} of {arrivals:?}"));
+            Op::Replace { input } => {
+                let mut parts: Vec<Batch> = (0..self.world.inputs[input].parts.len())
+                    .map(|part| self.part(input, part, false))
+                    .collect();
+                let mut parse = Replacement::new().unwrap();
+                for part in &mut parts {
+                    parse.push(&mut part.parse[0]).unwrap();
+                }
+                self.w
+                    .writer
+                    .replace_chain(parts[0].input.clone(), 1, 100 * parts.len() as u64, parse)
+                    .unwrap();
+                self.parsed.insert(input, parts);
+            }
+            Op::Revision(n) => {
+                let file = self.world.rewritten.as_ref().unwrap();
+                let contents = file.revisions[n];
+                let stored = [b'1' + contents as u8; 100];
+                if file.revisions[..n].contains(&contents) {
+                    // Saved back to contents it held before: a revision of
+                    // their chain, with nothing to parse. The index takes
+                    // it in when it next follows the archive, which may be
+                    // after a later revision.
+                    let mut back = batch("r", Route::Live, 0, Vec::new(), &[]);
+                    back.change = Change::Rewritten;
+                    self.w.commit_source(back, &stored).unwrap();
+                } else {
+                    let mut read =
+                        reading("r", Route::Live, "s", false, 0, &file.contents[contents]);
+                    if n > 0 {
+                        read.change = Change::Rewritten;
+                    }
+                    let read = self.w.commit_source(read, &stored).unwrap();
+                    self.contents.insert(contents, (read, false));
+                }
+            }
+            Op::Contents(contents) => {
+                let (read, parsed) = self.contents.get_mut(&contents).unwrap();
+                *parsed = true;
+                self.w.writer.send(read.clone()).unwrap();
+            }
         }
     }
-    super::recompute::settled(&w);
-    assert_custody(&w, &format!("after {arrivals:?}"));
-    w
+
+    /// The table group is dropped and filled again, as an index whose rule
+    /// for it moved is at its next open. The statements' own group holds no
+    /// rows the index can compute: every chain parsed so far is parsed
+    /// again, the last to arrive first.
+    fn recompute(mut self, group: &str) -> Self {
+        flushed(&self.w);
+        let (w, _) = super::recompute::recomputed(self.w, group);
+        self.w = w;
+        if group == "parse" {
+            let mut again = Vec::new();
+            for (read, _) in self.contents.values().filter(|(_, parsed)| *parsed) {
+                again.push(read.clone());
+            }
+            for parts in self.parsed.values() {
+                let mut whole = parts[0].clone();
+                whole.parse = parts.iter().map(|part| part.parse[0].clone()).collect();
+                whole.length = 100 * parts.len() as u64;
+                whole.change = Change::Reparse { chain: 1 };
+                whole.observation = None;
+                again.push(whole);
+            }
+            let group = again
+                .into_iter()
+                .rev()
+                .map(|batch| crate::staging::PreparedBatch {
+                    batch,
+                    files: Vec::new(),
+                })
+                .collect();
+            let results = self.w.writer.store_group(group).unwrap();
+            assert!(results.iter().all(Result::is_ok), "{results:?}");
+        }
+        self
+    }
+}
+
+/// Stores the world through the writer: `ops` in order with what `around`
+/// puts between them.
+fn stored(world: &World, ops: &[Op], around: &Around) -> TestArchive {
+    let mut build = Build {
+        world,
+        w: test_archive(),
+        parsed: BTreeMap::new(),
+        contents: BTreeMap::new(),
+    };
+    for (n, op) in ops.iter().enumerate() {
+        if let Some((at, group)) = around.recompute
+            && at % ops.len() == n
+        {
+            build = build.recompute(group);
+        }
+        build.arrive(*op);
+        if around.flush[n % around.flush.len()] {
+            flushed(&build.w);
+            assert_custody(&build.w, &format!("after {op:?} of {ops:?}"));
+            if around.derive[n % around.derive.len()] {
+                build.w.writer.derive().unwrap();
+            }
+        }
+    }
+    super::recompute::settled(&build.w);
+    assert_custody(&build.w, &format!("after {ops:?}"));
+    build.w
 }
 
 /// What differs between the rows of two stored worlds, as text; empty when
@@ -294,31 +761,94 @@ pub(super) fn differences(first: &TestArchive, second: &TestArchive) -> String {
         .collect()
 }
 
-/// Every one of `orders` gives the rows of the world's own order, flushed
-/// after each arrival; returns that first index.
-fn assert_orders_agree(world: &World, orders: &[Vec<Arrival>]) -> TestArchive {
-    let reference = stored(world, &world.arrivals(), &[true], None);
+/// One build of the world's final parses in the inputs' own order.
+fn built_once(world: &World) -> TestArchive {
+    let settled = world.settled();
+    stored(&settled, &settled.ops(), &Around::flushed())
+}
+
+/// Every one of `orders` gives the rows of one build of the world's final
+/// parses, flushed after each arrival or only at the end; returns that
+/// build.
+fn assert_orders_agree(world: &World, orders: &[Vec<Op>]) -> TestArchive {
+    let reference = built_once(world);
     for order in orders {
         for flush in [true, false] {
-            let other = stored(world, order, &[flush], None);
+            let other = stored(
+                world,
+                order,
+                &Around {
+                    flush: vec![flush],
+                    derive: vec![flush],
+                    recompute: None,
+                },
+            );
             let found = differences(&reference, &other);
             assert!(
                 found.is_empty(),
-                "{order:?}, flushed after each arrival: {flush}\n{found}"
+                "{order:?}, flushed and derived after each arrival: {flush}\n{found}"
             );
         }
     }
     reference
 }
 
-fn turn(id: &str, at: Option<i64>, text: u8) -> Turn {
+fn turn(name: &str, at: Option<i64>, body: Body) -> Turn {
     Turn {
-        id: id.into(),
-        content_named: false,
+        name: name.into(),
+        content_named: name.starts_with("user-"),
         at,
-        text,
+        body,
         stop: false,
+        model: None,
+        output_tokens: None,
+        parent: None,
+        call_in_copy: false,
+        order: 0,
     }
+}
+
+fn header() -> Option<Header> {
+    Some(Header {
+        subagent: false,
+        title: None,
+        records_copy: false,
+    })
+}
+
+fn stating(turns: Vec<Turn>) -> Part {
+    Part {
+        turns,
+        header: header(),
+        ..Part::default()
+    }
+}
+
+fn input(name: &'static str, route: Route, parts: Vec<Part>) -> Input {
+    Input {
+        name,
+        route,
+        session: "s",
+        repeats: false,
+        parts,
+        older: None,
+        reparsed: false,
+    }
+}
+
+fn follows(after: Option<&str>, ranged: bool, at: Option<i64>, kind: u8) -> Follows {
+    Follows {
+        after: after.map(str::to_owned),
+        after_in_copy: false,
+        ranged,
+        at,
+        kind,
+        of_input: false,
+    }
+}
+
+fn part(input: usize, part: usize) -> Op {
+    Op::Part { input, part }
 }
 
 fn query(w: &TestArchive, sql: &str) -> Vec<Json> {
@@ -332,30 +862,33 @@ fn query(w: &TestArchive, sql: &str) -> Vec<Json> {
 #[test]
 fn an_event_stated_before_the_message_it_follows_takes_that_messages_position() {
     let world = World {
-        live: [
-            vec![turn("t0", Some(1_000), 0), turn("t1", Some(2_000), 0)],
-            Vec::new(),
-        ],
-        events: vec![
-            Follows {
-                after: Some("t1".into()),
-                ranged: false,
-                at: None,
-            },
-            Follows {
-                after: Some("t1".into()),
-                ranged: true,
-                at: Some(1_500),
-            },
+        inputs: vec![
+            input(
+                "a",
+                Route::Live,
+                vec![stating(vec![
+                    turn("t0", Some(1_000), Body::Text(0)),
+                    turn("t1", Some(2_000), Body::Text(0)),
+                ])],
+            ),
+            input(
+                "b",
+                Route::Live,
+                vec![Part {
+                    events: vec![
+                        follows(Some("t1"), false, None, 0),
+                        follows(Some("t1"), true, Some(1_500), 1),
+                    ],
+                    header: header(),
+                    ..Part::default()
+                }],
+            ),
         ],
         ..World::default()
     };
     let w = assert_orders_agree(
         &world,
-        &[
-            vec![Arrival::Live(0), Arrival::Events],
-            vec![Arrival::Events, Arrival::Live(0)],
-        ],
+        &[vec![part(0, 0), part(1, 0)], vec![part(1, 0), part(0, 0)]],
     );
     assert_eq!(
         query(
@@ -365,8 +898,8 @@ fn an_event_stated_before_the_message_it_follows_takes_that_messages_position() 
              FROM event e ORDER BY e.kind"
         ),
         [
-            json!({"kind": "kind-0", "position": 10, "after": "claude-code:t1", "stated": -1}),
-            json!({"kind": "kind-1", "position": 10, "after": "claude-code:t1", "stated": 10}),
+            json!({"kind": "kind-0", "position": 10, "after": "claude-code:s~t1", "stated": -1}),
+            json!({"kind": "kind-1", "position": 10, "after": "claude-code:s~t1", "stated": 10}),
         ]
     );
 }
@@ -378,21 +911,34 @@ fn an_event_stated_before_the_message_it_follows_takes_that_messages_position() 
 #[test]
 fn a_time_taken_from_another_source_does_not_order_the_first_sources_later_messages() {
     for restated in [false, true] {
-        let mut appended = vec![turn("t1", None, 0)];
+        let mut appended = vec![turn("t1", None, Body::Text(0))];
         if restated {
-            appended.insert(0, turn("t0", None, 0));
+            appended.insert(0, turn("t0", None, Body::Text(0)));
         }
         let world = World {
-            live: [vec![turn("t0", None, 0)], appended],
-            capture: vec![turn("t0", Some(1_000), 2)],
+            inputs: vec![
+                input(
+                    "a",
+                    Route::Live,
+                    vec![
+                        stating(vec![turn("t0", None, Body::Text(0))]),
+                        stating(appended),
+                    ],
+                ),
+                input(
+                    "b",
+                    Route::Capture,
+                    vec![stating(vec![turn("t0", Some(1_000), Body::Nothing)])],
+                ),
+            ],
             ..World::default()
         };
         let w = assert_orders_agree(
             &world,
             &[
-                vec![Arrival::Live(0), Arrival::Live(1), Arrival::Capture],
-                vec![Arrival::Live(0), Arrival::Capture, Arrival::Live(1)],
-                vec![Arrival::Capture, Arrival::Live(0), Arrival::Live(1)],
+                vec![part(0, 0), part(0, 1), part(1, 0)],
+                vec![part(0, 0), part(1, 0), part(0, 1)],
+                vec![part(1, 0), part(0, 0), part(0, 1)],
             ],
         );
         // The shown message has the capture's time; the live file's
@@ -406,8 +952,8 @@ fn a_time_taken_from_another_source_does_not_order_the_first_sources_later_messa
                  FROM message m ORDER BY m.id"
             ),
             [
-                json!({"id": "claude-code:t0", "at": 1_000, "order_time": null, "stated": null}),
-                json!({"id": "claude-code:t1", "at": null, "order_time": null, "stated": null}),
+                json!({"id": "claude-code:s~t0", "at": 1_000, "order_time": null, "stated": null}),
+                json!({"id": "claude-code:s~t1", "at": null, "order_time": null, "stated": null}),
             ],
             "restated: {restated}"
         );
@@ -419,13 +965,16 @@ fn a_time_taken_from_another_source_does_not_order_the_first_sources_later_messa
 #[test]
 fn a_statement_keeps_its_own_values_when_other_sources_supply_fields() {
     let w = test_archive();
-    let mut live = message(&turn("t0", None, 0));
-    live.model = None;
-    let mut exported = message(&Turn {
-        stop: true,
-        ..turn("t0", Some(5_000), 1)
-    });
-    exported.model = Some("model-x".into());
+    let (live, _) = message("s", SHARED, &turn("t0", None, Body::Text(0)));
+    let (exported, _) = message(
+        "s",
+        SHARED,
+        &Turn {
+            stop: true,
+            model: Some(7),
+            ..turn("t0", Some(5_000), Body::Text(1))
+        },
+    );
     w.store_reading(
         batch("a", Route::Live, 0, vec![row(0, live.clone())], &["s"]),
         Some(&bytes("a", 0)),
@@ -479,37 +1028,47 @@ fn a_statement_keeps_its_own_values_when_other_sources_supply_fields() {
 /// as the message it follows has no message to take a position from.
 #[test]
 fn a_message_the_rewrite_dropped_is_not_shown_when_the_older_contents_are_parsed_last() {
-    let named = |n: usize, at| Turn {
-        content_named: true,
-        ..turn(&format!("s~user-0{n}-0"), Some(at), 0)
+    let kept = |names: &[(&str, i64)]| {
+        stating(
+            names
+                .iter()
+                .map(|(name, at)| turn(name, Some(*at), Body::Text(0)))
+                .collect(),
+        )
     };
     let world = World {
-        first_contents: vec![
-            named(0, 1_000),
-            named(1, 2_000),
-            turn("kept", Some(3_000), 0),
-        ],
-        kept: vec![false, true, true],
-        events: vec![Follows {
-            after: Some("s~user-00-0".into()),
-            ranged: false,
-            at: None,
-        }],
-        ..World::default()
+        inputs: vec![input(
+            "b",
+            Route::Live,
+            vec![Part {
+                events: vec![follows(Some("user-00-0"), false, None, 0)],
+                header: header(),
+                ..Part::default()
+            }],
+        )],
+        rewritten: Some(Rewritten {
+            contents: vec![
+                kept(&[("user-00-0", 1_000), ("user-01-0", 2_000), ("t0", 3_000)]),
+                kept(&[("user-01-0", 2_000), ("t0", 3_000)]),
+            ],
+            revisions: vec![0, 1],
+        }),
     };
+    let (first, rewrite, events) = (Op::Contents(0), Op::Contents(1), part(0, 0));
+    let stored_first = [Op::Revision(0), Op::Revision(1)];
     let w = assert_orders_agree(
         &world,
         &[
-            vec![Arrival::FirstContents, Arrival::Rewrite, Arrival::Events],
-            vec![Arrival::Rewrite, Arrival::FirstContents, Arrival::Events],
-            vec![Arrival::Events, Arrival::Rewrite, Arrival::FirstContents],
-            vec![Arrival::Rewrite, Arrival::Events, Arrival::FirstContents],
+            [&stored_first[..], &[first, rewrite, events]].concat(),
+            [&stored_first[..], &[rewrite, first, events]].concat(),
+            [&stored_first[..], &[events, rewrite, first]].concat(),
+            [&stored_first[..], &[rewrite, events, first]].concat(),
         ],
     );
     assert_eq!(
         query(&w, "SELECT id FROM message ORDER BY id"),
         [
-            json!({"id": "claude-code:kept"}),
+            json!({"id": "claude-code:s~t0"}),
             json!({"id": "claude-code:s~user-01-0"}),
         ]
     );
@@ -523,184 +1082,307 @@ fn a_message_the_rewrite_dropped_is_not_shown_when_the_older_contents_are_parsed
 /// an alias, whether the alias is known before or after the copy's rows.
 #[test]
 fn a_copys_message_is_shown_in_the_session_that_names_the_copy_in_either_order() {
-    let copy = SessionId::parse("ai-studio:content-copy").unwrap();
-    let known = SessionId::parse("ai-studio:drive-file").unwrap();
-    let found = |alias_first: bool| {
-        let w = test_archive();
-        let mut copied_message = text_message("m", "m", Role::User, "copied", None);
-        copied_message.id = MessageId::parse("ai-studio:content-copy~prompt").unwrap();
-        copied_message.session = copy.clone();
-        let mut event = event(
-            0,
-            &Follows {
-                after: None,
-                ranged: false,
-                at: None,
+    let world = World {
+        inputs: vec![
+            Input {
+                session: "c",
+                ..input(
+                    "b",
+                    Route::Capture,
+                    vec![Part {
+                        events: vec![follows(Some("t0"), false, None, 0)],
+                        ..stating(vec![turn("t0", Some(1_000), Body::Text(0))])
+                    }],
+                )
             },
-        );
-        event.session = Some(copy.clone());
-        event.after = Some(copied_message.id.clone());
-        let mut copied = batch(
-            "copied",
-            Route::Capture,
-            0,
-            vec![row(1, copied_message)],
-            &[],
-        );
-        copied.parse[0]
-            .output
-            .sessions
-            .push(Session::new(copy.clone(), SessionKind::Main));
-        copied.parse[0].output.events.push(event);
-        let mut native = batch("native", Route::Live, 0, vec![], &[]);
-        let mut facts = Session::new(known.clone(), SessionKind::Main);
-        facts.aliases.push(copy.clone());
-        native.parse[0].output.sessions.push(facts);
-        let order = if alias_first {
-            [native, copied]
-        } else {
-            [copied, native]
-        };
-        for read in order {
-            w.store_reading(read, Some(&SOURCE_RECORD)).unwrap();
-            flushed(&w);
-        }
-        super::recompute::settled(&w);
-        assert_custody(&w, "a copy and its alias");
-        w
+            input(
+                "a",
+                Route::Live,
+                vec![Part {
+                    header: Some(Header {
+                        subagent: false,
+                        title: None,
+                        records_copy: true,
+                    }),
+                    ..Part::default()
+                }],
+            ),
+        ],
+        ..World::default()
     };
-    let (alias_first, copy_first) = (found(true), found(false));
-    assert_eq!(differences(&alias_first, &copy_first), "");
+    let w = assert_orders_agree(
+        &world,
+        &[vec![part(0, 0), part(1, 0)], vec![part(1, 0), part(0, 0)]],
+    );
     assert_eq!(
         query(
-            &alias_first,
+            &w,
             "SELECT m.id, s.id AS session, e.after_message_id AS followed
              FROM message m JOIN session s ON s.pk = m.session_pk
              LEFT JOIN event e ON e.after_message_id = m.id"
         ),
         [json!({
-            "id": "ai-studio:drive-file~prompt",
-            "session": "ai-studio:drive-file",
-            "followed": "ai-studio:drive-file~prompt",
+            "id": "claude-code:s~t0",
+            "session": "claude-code:s",
+            "followed": "claude-code:s~t0",
         })]
     );
 }
 
-fn turns(ids: &'static [&'static str], content_named: bool) -> impl Strategy<Value = Vec<Turn>> {
+const SHARED: &[&str] = &["t0", "t1", "t2", "t3"];
+/// The names the rewritten file can state: two messages named by their
+/// content, and two the other inputs state too.
+const IN_THE_FILE: &[&str] = &["user-00-0", "user-01-0", "t0", "t1"];
+
+fn body() -> impl Strategy<Value = Body> {
+    prop_oneof![
+        4 => Just(Body::Text(0)),
+        3 => Just(Body::Text(1)),
+        1 => Just(Body::Nothing),
+        1 => Just(Body::Call),
+        1 => Just(Body::Result),
+        2 => prop::sample::subsequence(vec![0u64, 1, 2, 3], 1..=4).prop_map(Body::Blocks),
+    ]
+}
+
+fn rarely() -> impl Strategy<Value = bool> {
+    prop_oneof![5 => Just(false), 1 => Just(true)]
+}
+
+fn times() -> impl Strategy<Value = Option<i64>> {
+    prop::option::of(prop::sample::select(vec![1_000i64, 2_000, 3_000]))
+}
+
+fn turns(names: &'static [&'static str]) -> impl Strategy<Value = Vec<Turn>> {
     prop::collection::vec(
         (
             any::<bool>(),
-            prop::option::of(prop::sample::select(vec![1_000i64, 2_000, 3_000])),
-            prop_oneof![4 => Just(0u8), 3 => Just(1u8), 1 => Just(2u8)],
+            times(),
+            body(),
             any::<bool>(),
+            prop::option::weighted(0.3, 0u8..2),
+            prop::option::weighted(0.3, 1u64..3),
+            prop::option::weighted(0.3, rarely()),
+            rarely(),
+            0u64..8,
         ),
-        ids.len(),
+        names.len(),
     )
-    .prop_map(move |held| {
-        ids.iter()
-            .zip(held)
+    .prop_map(move |stated| {
+        names
+            .iter()
+            .zip(stated)
             .filter(|(_, (held, ..))| *held)
-            .map(|(id, (_, at, text, stop))| Turn {
-                id: (*id).to_owned(),
-                content_named,
-                at,
-                text,
-                stop,
-            })
+            .map(
+                |(name, (_, at, body, stop, model, output_tokens, parent, call_in_copy, order))| {
+                    Turn {
+                        name: (*name).to_owned(),
+                        content_named: name.starts_with("user-"),
+                        at,
+                        body,
+                        stop,
+                        model,
+                        output_tokens,
+                        parent,
+                        call_in_copy,
+                        order,
+                    }
+                },
+            )
             .collect()
     })
 }
 
-const SHARED: &[&str] = &["t0", "t1", "t2", "t3"];
-const NAMED_BY_CONTENT: &[&str] = &["s~user-00-0", "s~user-01-0", "s~user-02-0"];
-
-fn world() -> impl Strategy<Value = World> {
-    let followed: Vec<Option<String>> = SHARED
+fn events(names: &'static [&'static str]) -> impl Strategy<Value = Vec<Follows>> {
+    let followed: Vec<Option<String>> = names
         .iter()
-        .chain(NAMED_BY_CONTENT)
         .chain(&["stated-by-nothing"])
-        .map(|id| Some((*id).to_owned()))
+        .map(|name| Some((*name).to_owned()))
         .chain([None])
         .collect();
-    (
-        (turns(SHARED, false), turns(SHARED, false)),
-        turns(SHARED, false),
-        turns(SHARED, false),
+    prop::collection::vec(
         (
-            turns(NAMED_BY_CONTENT, true),
-            prop::collection::vec(any::<bool>(), NAMED_BY_CONTENT.len() + 1),
+            prop::sample::select(followed),
+            rarely(),
+            any::<bool>(),
+            prop::option::of(prop::sample::select(vec![1_500i64, 2_500])),
+            0u8..2,
+            rarely(),
         ),
+        0..3,
+    )
+    .prop_map(|events| {
+        events
+            .into_iter()
+            .map(
+                |(after, after_in_copy, ranged, at, kind, of_input)| Follows {
+                    after,
+                    after_in_copy,
+                    ranged,
+                    at,
+                    kind,
+                    of_input,
+                },
+            )
+            .collect()
+    })
+}
+
+fn stated_part(names: &'static [&'static str]) -> impl Strategy<Value = Part> {
+    (
+        turns(names),
+        prop::option::weighted(
+            0.8,
+            (rarely(), prop::option::weighted(0.4, 0u8..2), rarely()),
+        ),
+        events(names),
         prop::collection::vec(
             (
-                prop::sample::select(followed),
-                any::<bool>(),
-                prop::option::of(prop::sample::select(vec![1_500i64, 2_500])),
+                0u8..2,
+                0u8..2,
+                prop::option::of(prop::sample::select(vec![1_000i64, 2_000])),
             ),
-            0..4,
+            0..2,
         ),
+        rarely(),
+        rarely(),
+        prop_oneof![5 => Just(0usize), 1 => 1usize..4],
     )
         .prop_map(
-            |((first, appended), capture, export, (mut first_contents, kept), events)| {
-                if !first_contents.is_empty() {
-                    // The file always keeps one message with an ID of its own,
-                    // so its rewrite is a parse with rows.
-                    first_contents.push(turn("r-kept", Some(2_000), 0));
-                }
-                let mut kept: Vec<bool> = kept.into_iter().take(first_contents.len()).collect();
-                if let Some(last) = kept.last_mut() {
-                    *last = true;
-                }
-                World {
-                    live: [first, appended],
-                    capture,
-                    export,
-                    first_contents,
-                    kept,
-                    events: events
-                        .into_iter()
-                        .map(|(after, ranged, at)| Follows { after, ranged, at })
-                        .collect(),
-                }
+            |(turns, header, events, documents, link, ordered, outcomes)| Part {
+                turns,
+                header: header.map(|(subagent, title, records_copy)| Header {
+                    subagent,
+                    title,
+                    records_copy,
+                }),
+                events,
+                documents: documents
+                    .into_iter()
+                    .map(|(id, text, time)| Doc { id, text, time })
+                    .collect(),
+                link,
+                ordered,
+                outcomes,
             },
         )
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(48))]
+fn stated_input(
+    name: &'static str,
+    route: Route,
+    parts: usize,
+) -> impl Strategy<Value = Option<Input>> {
+    prop::option::weighted(
+        0.75,
+        (
+            prop_oneof![5 => Just("s"), 2 => Just("c")],
+            rarely(),
+            prop::collection::vec(stated_part(SHARED), 1..=parts),
+            prop::collection::vec(stated_part(SHARED), parts),
+            rarely(),
+            rarely(),
+        )
+            .prop_map(
+                move |(session, repeats, parts, older, parsed_before, reparsed)| Input {
+                    name,
+                    route,
+                    session,
+                    repeats,
+                    older: parsed_before.then(|| older[..parts.len()].to_vec()),
+                    parts,
+                    reparsed,
+                },
+            ),
+    )
+}
 
-    /// A generated world stored in any arrival order, flushed wherever, with
-    /// any table group but the statements' own recomputed on the way, holds
-    /// the rows its own order gives.
+fn world() -> impl Strategy<Value = World> {
+    (
+        stated_input("a", Route::Live, 2),
+        stated_input("b", Route::Capture, 2),
+        stated_input("b2", Route::Capture, 1),
+        stated_input("x", Route::Export, 1),
+        // A second session that records the copy: the copy then belongs to
+        // neither.
+        rarely(),
+        prop::option::weighted(
+            0.5,
+            (
+                prop::collection::vec(stated_part(IN_THE_FILE), 3),
+                prop::sample::select(vec![
+                    vec![0usize, 1],
+                    vec![0, 1, 0],
+                    vec![0, 1, 2],
+                    vec![0, 1, 2, 0],
+                    vec![0, 1, 0, 1],
+                    vec![0, 1, 2, 0, 1],
+                    vec![0, 1, 2, 0, 2],
+                ]),
+            ),
+        ),
+    )
+        .prop_map(|(a, b, b2, x, claimed_twice, rewritten)| {
+            let mut inputs: Vec<Input> = [a, b, b2, x].into_iter().flatten().collect();
+            if claimed_twice {
+                inputs.push(Input {
+                    session: "o",
+                    ..input(
+                        "o",
+                        Route::Live,
+                        vec![Part {
+                            header: Some(Header {
+                                subagent: false,
+                                title: None,
+                                records_copy: true,
+                            }),
+                            ..Part::default()
+                        }],
+                    )
+                });
+            }
+            let mut world = World {
+                inputs,
+                rewritten: rewritten.map(|(contents, revisions)| Rewritten {
+                    contents,
+                    revisions,
+                }),
+            };
+            world.name_the_copy_only_where_it_is_recorded();
+            world
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// A generated world stored under any schedule holds the rows of one
+    /// build of its final parses.
     #[test]
     fn any_arrival_order_and_division_gives_the_same_rows(
         world in world(),
-        priorities in prop::collection::vec(any::<u32>(), 8),
+        priorities in prop::collection::vec(any::<u32>(), 16),
         flush in prop::collection::vec(any::<bool>(), 8),
+        derive in prop::collection::vec(any::<bool>(), 8),
         recompute in prop::option::of((
-            0usize..8,
-            prop::sample::select(vec!["summary", "live", "capture_facts", "search"]),
+            0usize..16,
+            prop::sample::select(vec!["parse", "summary", "live", "capture_facts", "search"]),
         )),
     ) {
-        let reference = stored(&world, &world.arrivals(), &[true], None);
-        let order = world.arrivals_by(&priorities);
-        let mut reversed = world.arrivals();
-        reversed.reverse();
-        let place = |found: &[Arrival], part| found.iter().position(|a| *a == Arrival::Live(part));
-        if let (Some(first), Some(second)) = (place(&reversed, 0), place(&reversed, 1)) {
-            reversed.swap(first, second);
-        }
-        let recompute = recompute.map(|(at, group)| (at % order.len().max(1), group));
-        for (order, flush, recompute) in [
-            (&order, &flush[..], recompute),
-            (&reversed, &[false][..], None),
+        prop_assume!(!world.ops().is_empty());
+        let reference = built_once(&world);
+        let order = world.ops_by(&priorities);
+        let reversed: Vec<u32> = (0..16).rev().collect();
+        for (order, around) in [
+            (order, Around { flush, derive, recompute }),
+            (
+                world.ops_by(&reversed),
+                Around { flush: vec![false], derive: vec![false], recompute: None },
+            ),
         ] {
-            let other = stored(&world, order, flush, recompute);
+            let other = stored(&world, &order, &around);
             let found = differences(&reference, &other);
-            prop_assert!(
-                found.is_empty(),
-                "{:?}, flushes {:?}, recompute {:?}\n{}",
-                order, flush, recompute, found
-            );
+            prop_assert!(found.is_empty(), "{:?}, {:?}\n{}", order, around, found);
         }
     }
 }
