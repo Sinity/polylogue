@@ -10,6 +10,8 @@ use std::cell::RefCell;
 use std::io::Read;
 use std::sync::LazyLock;
 
+pub(crate) mod bytes_as_text;
+
 // Fast row-body compression; the format remains readable across compression levels.
 const LEVEL: i32 = 1;
 
@@ -169,8 +171,10 @@ pub(crate) struct PreparedMessage {
     pub(crate) id: MessageId,
     /// Only a partial source view needs explicit original block ordinals.
     sparse_blocks: Option<SparseBlocks>,
+    #[serde(with = "bytes_as_text")]
     pub(crate) time: Vec<u8>,
     /// The message's content hash: its version.
+    #[serde(with = "bytes_as_text")]
     pub(crate) hash: [u8; 32],
     /// Each block's text hash, for a block that keeps its text in `text`.
     pub(crate) texts: Vec<Option<[u8; 32]>>,
@@ -476,6 +480,7 @@ pub(crate) struct PreparedEvent {
     /// The ID a session's event is named by when its source gives none.
     pub(crate) content_id: String,
     /// The hash of its data, by which composition chooses between parses.
+    #[serde(with = "bytes_as_text")]
     pub(crate) hash: [u8; 32],
     /// Its fields then its data.
     pub(crate) content: crate::content::PieceLocation,
@@ -534,6 +539,7 @@ pub(crate) fn value_hash(value: &impl serde::Serialize) -> Result<[u8; 32]> {
 /// its structured value.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PackedBlocks {
+    #[serde(with = "bytes_as_text")]
     pub(crate) hash: [u8; 32],
     pub(crate) blocks: Vec<Vec<u8>>,
     pub(crate) texts: Vec<Option<[u8; 32]>>,
@@ -544,9 +550,12 @@ pub(crate) struct PackedBlocks {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PreparedDocument {
     pub(crate) id: DocumentId,
+    #[serde(with = "bytes_as_text")]
     pub(crate) time: Vec<u8>,
     /// The document without its blocks, packed JSON.
+    #[serde(with = "bytes_as_text")]
     pub(crate) fields: Vec<u8>,
+    #[serde(with = "bytes_as_text")]
     pub(crate) body: Vec<u8>,
     content: PackedBlocks,
 }

@@ -14,6 +14,7 @@ struct PreparedFragment {
     row: FragmentRow,
     hash: BlobHash,
     version: String,
+    #[serde(with = "crate::encoding::bytes_as_text")]
     body: Vec<u8>,
 }
 
