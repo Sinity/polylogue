@@ -922,6 +922,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             crate::chatgpt,
             crate::claude_ai,
             crate::codex_cloud,
+            crate::gemini_app,
             crate::grok,
             crate::inline_bytes
         ),
@@ -1194,7 +1195,7 @@ pub static ORIGINS: &[OriginSpec] = &[
                 numeric: true,
             }],
             actions: false,
-            import_job: false,
+            import_job: true,
         }),
         ..IMPORTED
     },

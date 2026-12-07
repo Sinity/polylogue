@@ -479,9 +479,10 @@ fn a_import_job_runs_through_the_daemon_and_survives_an_extension_restart() {
     let command_surface::Answer {
         outcome: command_surface::Outcome::Error(error),
         ..
-    } = start("gemini")
+    } = crate::test_daemon::Call::new("import", serde_json::json!({"provider": "ai-studio"}))
+        .answer(&w.daemon)
     else {
-        panic!("gemini has no conversation list")
+        panic!("AI Studio has no conversation list the extension reads")
     };
     assert_eq!(error.code.as_deref(), Some("unsupported_provider"));
 }

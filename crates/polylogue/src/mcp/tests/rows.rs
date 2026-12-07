@@ -245,7 +245,7 @@ fn set_listing_is_read_access() {
 fn import_provider_is_act_access() {
     let directory = tempfile::tempdir().unwrap();
     let archive = Archive::at(directory.path());
-    for provider in ["chatgpt", "claude-ai", "grok"] {
+    for provider in ["chatgpt", "claude-ai", "gemini", "grok"] {
         let call = json!({"operation":"import","arguments":{"paths":[provider]}});
         let (text, refused, failed) = invoke(&archive, Tool::Write, call.clone());
         assert!(failed, "{provider}: {text}");

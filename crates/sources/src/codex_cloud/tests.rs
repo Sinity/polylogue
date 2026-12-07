@@ -97,18 +97,15 @@ fn capture_counts_payload_once_and_shows_dom_turns() {
         ["native request"]
     );
     // The payload is read once, by the task parser; the capture's own turns
-    // are shown as unread session fields.
+    // are shown as unread session fields. The session ID is read: it names
+    // the session when the payload states none.
     assert_eq!(
         step.counts
             .unread_fields
             .iter()
             .map(|(key, count)| (key.as_str(), *count))
             .collect::<Vec<_>>(),
-        [
-            ("session.provider_session_id", 1),
-            ("session.turns[].role", 1),
-            ("session.turns[].text", 1),
-        ]
+        [("session.turns[].role", 1), ("session.turns[].text", 1),]
     );
     assert_eq!(
         step.output.events.last().unwrap().data["provider_meta"]["adapter"],

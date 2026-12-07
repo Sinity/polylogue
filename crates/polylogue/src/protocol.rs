@@ -110,11 +110,11 @@ pub mod import {
     #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
     pub struct Arguments {
-        /// Files or directories on the daemon host (relative paths need the caller's working directory), or one web chat's name (chatgpt, claude-ai, grok) to import its history through the browser extension; a file named like one is ./chatgpt
+        /// Files or directories on the daemon host (relative paths need the caller's working directory), or one web chat's name (chatgpt, claude-ai, gemini, grok) to import its history through the browser extension; a file named like one is ./chatgpt
         #[serde(default)]
         #[schemars(extend("argument_form" = "words"))]
         pub paths: Vec<std::path::PathBuf>,
-        /// The web chat whose history the browser extension imports: chatgpt, claude-ai or grok (on the command line, its name alone in place of the paths)
+        /// The web chat whose history the browser extension imports: chatgpt, claude-ai, gemini or grok (on the command line, its name alone in place of the paths)
         pub provider: Option<String>,
         /// Read the paths as this declared structure (an origin name), or python-vectors for one of Python Polylogue's vector stores
         #[serde(default)]

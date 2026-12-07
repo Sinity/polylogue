@@ -15,7 +15,7 @@
 
 use polylogue_model::JsonExt;
 /// Version of the rows this module produces.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 parser_modules! {
     mod files;
@@ -91,6 +91,7 @@ static NATIVE_SESSION_FIELDS: Fields = Fields::new(
     "native_session",
     &[
         ("provider", Rule::Read(T::String)),
+        ("provider_session_id", Rule::Read(T::String)),
         ("session_kind", Rule::Read(T::String)),
         ("attachments", Rule::Read(T::Array)),
     ],
@@ -190,6 +191,7 @@ enum NativeShape {
     CodexCloud,
     ChatGpt,
     ClaudeAi,
+    Gemini,
     Grok,
 }
 
@@ -199,6 +201,10 @@ impl NativeShape {
             "chatgpt" => raw.get("mapping").is_some().then_some(Self::ChatGpt),
             "claude-ai" => raw.get("chat_messages").is_some().then_some(Self::ClaudeAi),
             "grok" => raw.get("responses").is_some().then_some(Self::Grok),
+            "gemini-app" => raw
+                .get("turns")
+                .is_some_and(Json::is_array)
+                .then_some(Self::Gemini),
             "codex-cloud" => crate::codex_cloud::task_shape(raw).then_some(Self::CodexCloud),
             _ => None,
         }
@@ -209,6 +215,7 @@ impl NativeShape {
             Self::CodexCloud => crate::codex_cloud::ORIGIN,
             Self::ChatGpt => crate::chatgpt::ORIGIN,
             Self::ClaudeAi => crate::claude_ai::ORIGIN,
+            Self::Gemini => crate::gemini_app::ORIGIN,
             Self::Grok => crate::grok::ORIGIN,
         }
     }
@@ -315,6 +322,15 @@ impl DocumentParser for Capture {
             }
             (Some(NativeShape::ClaudeAi), Some(raw)) => {
                 crate::claude_ai::conversation(raw, &mut sink);
+            }
+            (Some(NativeShape::Gemini), Some(raw)) => {
+                crate::gemini_app::capture::capture(
+                    raw,
+                    capture
+                        .pointer("/session/provider_session_id")
+                        .and_then(Json::as_str),
+                    &mut sink,
+                );
             }
             (Some(NativeShape::Grok), Some(raw)) => {
                 crate::grok::capture(
