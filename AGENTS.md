@@ -375,9 +375,9 @@ polylogue-sinex-common checkout owns that setup implementation and its pins.
 Preserve a resumed task's branch, commits and uncommitted work; sourcing
 initializes tools. Run `cargo xtask` directly; each run owns its services.
 
-- A Polylogue session must include the polylogue-sinex-common and sinex
-  repositories: Cargo fetches Git dependencies from both, and a session
-  reaches only the repositories it includes.
+- A Polylogue session must include the polylogue-sinex-common repository:
+  Cargo fetches Git dependencies from it, and a session reaches only the
+  repositories it includes.
 - `cargo xtask fast`, `cargo xtask check` and `cargo xtask test [-p <crate>]
   [-E <filterset>]` work as on the host. The first workspace build takes
   minutes; run it in the background. `xtask bench` and anything that reads
@@ -393,7 +393,5 @@ is not committed in that state. `cargo xtask unlink-common` restores the lock.
 The common pull request's `products` jobs run this workspace's checks against
 its head. Merge the common pull request first. Common's `Update product
 locks` workflow then opens or updates the pull request here, on the
-`update-polylogue-sinex-common` branch, that moves the common lock; it still
-waits until Sinex's master has adopted the same common commit, a wait
-Polylogue no longer needs since it pins no Sinex revision. Convert the
-callers on that branch.
+`update-polylogue-sinex-common` branch, that moves the common lock to the
+new common master. Convert the callers on that branch.
