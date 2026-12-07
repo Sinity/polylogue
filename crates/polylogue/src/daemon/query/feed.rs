@@ -95,14 +95,13 @@ pub(crate) fn prepare_with(
         .as_ref()
         .is_some_and(|p| p.index_instance != target.index_instance);
     let replacement = previous.is_none() || index_instance_changed;
-    if !replacement
-        && previous.as_ref().is_some_and(|p| {
-            p.index > target.index
-                || p.inputs > target.inputs
-                || p.authored > target.authored
-                || p.queries > target.queries
-        })
-    {
+    // The archive's numbers survive an index rebuild; the index's own do not.
+    if previous.as_ref().is_some_and(|p| {
+        (!index_instance_changed && p.index > target.index)
+            || p.inputs > target.inputs
+            || p.authored > target.authored
+            || p.queries > target.queries
+    }) {
         return Err(Failure::bad_request(
             "the change position is ahead of the archive",
         ));
@@ -119,8 +118,16 @@ pub(crate) fn prepare_with(
     )?;
     // Archive local order is meaningful only within authored.db. Index-side
     // references follow as a separate component, never a combined chronology.
+    // Annotations and deliveries are numbered by authored.db's commits, which
+    // an index rebuild leaves as they are, so the archive component continues
+    // from the position's authored part; only a first read lists them all.
+    // The index component is replaced whole when the index was rebuilt.
     let components = [
-        (Component::Archive, "(kind:annotation OR kind:delivery)"),
+        (
+            Component::Archive,
+            "(kind:annotation OR kind:delivery)",
+            previous.is_none(),
+        ),
         (
             Component::Index,
             if replacement {
@@ -128,11 +135,12 @@ pub(crate) fn prepare_with(
             } else {
                 "(kind:session OR kind:removed)"
             },
+            replacement,
         ),
     ];
     let mut count = 0_u64;
-    for (component, condition) in components {
-        let after = if replacement {
+    for (component, condition, whole) in components {
+        let after = if whole {
             String::new()
         } else {
             format!(

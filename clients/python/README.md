@@ -51,7 +51,9 @@ aliases are preserved, including short aliases used for Unix sockets.
 for line in client.feed(previous_position):
     record = line.data
     if record["type"] == "begin" and record["replacement"]:
-        clear_local_view()
+        # The index was rebuilt (or this is the first read): its side comes
+        # whole; the authored side continues from the position.
+        clear_local_index_view()
     elif record["type"] == "change":
         apply_change(record["component"], record["change"])
     elif record["type"] == "complete":

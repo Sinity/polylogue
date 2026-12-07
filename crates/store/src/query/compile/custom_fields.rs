@@ -339,10 +339,17 @@ pub(crate) fn changes_after(
             position: x.span.start,
         });
     };
-    c.index_instance_changes.push(position.index_instance);
+    // Annotations and deliveries are numbered by authored.db's commits,
+    // which no index rebuild changes, so they continue from the position's
+    // authored part. Session-side changes are numbered within one index: a
+    // position from another index names every session again, and no removal,
+    // since that index's removals are already in this one.
+    let instance = c.text_param(&position.index_instance);
     Ok(format!(
-        "(({r}.kind IN ('annotation', 'delivery') AND {r}.seq > {authored}) OR ({r}.kind = 'removed' AND {r}.seq > {index}) \
-         OR ({r}.kind = 'session' AND ({r}.changed > {index} OR {r}.live_changed > {index} OR {r}.summary_changed > {index})))",
+        "(({r}.kind IN ('annotation', 'delivery') AND {r}.seq > {authored}) \
+         OR ({r}.kind = 'session' AND (SELECT value FROM main.meta WHERE key='index_instance') <> {instance}) \
+         OR ((SELECT value FROM main.meta WHERE key='index_instance') = {instance} AND (({r}.kind = 'removed' AND {r}.seq > {index}) \
+         OR ({r}.kind = 'session' AND ({r}.changed > {index} OR {r}.live_changed > {index} OR {r}.summary_changed > {index})))))",
         r = x.row(),
         index = position.index,
         authored = position.authored,

@@ -339,24 +339,33 @@ pub fn act(acted: &protocol::acts::ActReply, _style: TextStyle) -> String {
             let _ = writeln!(out, "\nundo: {}", answered.undo);
         }
         ActReply::Interrupted(interrupted) => {
-            let _ = writeln!(
+            let _ = write!(
                 out,
-                "interrupted {} (delivery:{}): {} through {}\nundo: {}",
+                "interrupted {} (delivery:{}): {} through {}",
                 interrupted.session,
                 interrupted.delivery,
                 name_of(&interrupted.outcome),
                 name_of(&interrupted.channel),
-                interrupted.undo
             );
+            if let Some(note) = &interrupted.note {
+                let _ = write!(out, "; {note}");
+            }
+            let _ = writeln!(out, "\nundo: {}", interrupted.undo);
         }
         ActReply::Continued(continued) => {
             let _ = write!(
                 out,
-                "continued {} in {} (delivery:{}), hosted",
-                continued.briefed_from, continued.session, continued.delivery
+                "continued {} in {} (delivery:{}): {}, hosted",
+                continued.briefed_from,
+                continued.session,
+                continued.delivery,
+                name_of(&continued.outcome)
             );
             if let Some(at) = &continued.at {
                 let _ = write!(out, ", from {at}");
+            }
+            if let Some(note) = &continued.note {
+                let _ = write!(out, "; {note}");
             }
             out.push('\n');
             match continued.stop_source.as_ref().map(|answer| &answer.outcome) {
@@ -387,13 +396,17 @@ pub fn start(reply: &protocol::acts::StartReply, _style: TextStyle) -> String {
         StartReply::Hosted(started) => {
             let _ = write!(
                 out,
-                "started {} (delivery:{}), hosted through {}",
+                "started {} (delivery:{}): {}, hosted through {}",
                 started.session,
                 started.delivery,
+                name_of(&started.outcome),
                 name_of(&started.channel)
             );
             if let Some(role) = &started.role {
                 let _ = write!(out, " as the role {role}");
+            }
+            if let Some(note) = &started.note {
+                let _ = write!(out, "; {note}");
             }
             let _ = writeln!(out, "\nundo: {}", started.undo);
         }

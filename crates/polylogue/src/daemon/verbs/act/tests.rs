@@ -65,17 +65,17 @@ fn send_many_reaches_running_only() {
             "line": format!("polylogue claude-code:s2 send {}", polylogue_render::shell_quote("read the 'clock' file")),
         }])
     );
-    let listed = crate::test_answers::empty(
+    // The skip is part of the accepted act, so a repeat repeats it: the
+    // ended recipient's delivery is recorded `not_sent`, and nothing resumed
+    // it (session-control.md, Send).
+    let listed = crate::test_answers::ok(
         Call::new(
             "rows",
-            json!({"selection": "deliveries where recipient:claude-code:s2"}),
+            json!({"selection": "deliveries where recipient:claude-code:s2", "fields": ["outcome"]}),
         )
         .answer(&d.daemon),
     );
-    assert_eq!(
-        listed["reply"]["count"], 0,
-        "an ended recipient has no delivery to resume"
-    );
+    assert_eq!(listed["reply"]["rows"], json!([{"outcome": "not_sent"}]));
     assert_eq!(d.daemon.acts.hosted_sessions().len(), 0);
 }
 

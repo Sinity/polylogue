@@ -41,6 +41,7 @@ fn claim_ids(d: &test_daemon::TestDaemon) -> Vec<String> {
     let answer =
         crate::test_daemon::Call::new("internal mail-claim", serde_json::json!({"session": s1()}))
             .authorship(invocation(d).authorship)
+            .channel(command_surface::Via::Hook)
             .answer(&d.daemon);
     crate::test_answers::json(answer)["deliveries"]
         .as_array()
@@ -243,6 +244,7 @@ while IFS= read -r line; do
       n=$(cat "$dir/threads" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$dir/threads"
       printf '{"id":%s,"result":{"thread":{"id":"t%s"}}}\n' "$id" "$n" ;;
     *'"turn/start"'*) printf '%s\n' "$line" >> "$dir/turns"; printf '{"id":%s,"result":{}}\n' "$id" ;;
+    *'"thread/archive"'*) printf '%s\n' "$line" >> "$dir/archived"; printf '{"id":%s,"result":{}}\n' "$id" ;;
     *) printf '{"id":%s,"result":{}}\n' "$id" ;;
   esac
 done
@@ -397,7 +399,7 @@ fn role_addresses_and_role_starts() {
     let reader = d.daemon.reads.reader().unwrap();
     let instances = reader.sessions_started_with("role:reviewer").unwrap();
     assert_eq!(instances.len(), 1);
-    assert_eq!(instances[0].0, "codex:t1");
+    assert_eq!(instances[0].session, "codex:t1");
     drop(reader);
     // The instance runs on its hosted connection (no live events have
     // arrived yet), so a message reaches it rather than starting another.
@@ -503,7 +505,17 @@ fn retrying_a_role_send_repeats_the_instance_it_started() {
     );
     d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
     let turns_before = turns(fixture.path()).len();
-    assert_eq!(send(), first);
+    let mut repeated = send();
+    let note = repeated["deliveries"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("note")
+        .unwrap();
+    assert!(
+        note.as_str().unwrap().starts_with("repeats the act"),
+        "{note}"
+    );
+    assert_eq!(repeated, first);
     assert_eq!(turns(fixture.path()).len(), turns_before);
 }
 
@@ -676,4 +688,292 @@ fn only_the_operator_or_the_starter_allows_a_request() {
         &Author::Unattributed,
         Some(&Author::Unattributed)
     ));
+}
+
+/// A standing answer to `s1` for `tool` with `input`, as `answer --standing`
+/// records it.
+fn standing_answer(d: &test_daemon::TestDaemon, id: &str, tool: &str, input: Value) {
+    author(
+        &d.daemon,
+        &invocation(d),
+        id.into(),
+        UserWrite::Deliver(Delivery {
+            recipient_kind: "session".into(),
+            recipient_id: Some("claude-code:s1".into()),
+            sender: DeliverySender::Act,
+            event: DeliveryEvent::Control,
+            cwd: None,
+            text:
+                json!({"request": "request:claude-code:s1#1", "decision": "approve", "text": null,
+                "standing": true, "tool": tool, "input": input, "channel": "hook"})
+                .to_string(),
+            refs: vec!["request:claude-code:s1#1".into()],
+            left_out: vec![],
+            read_position: None,
+        }),
+    )
+    .unwrap();
+}
+
+fn decision(d: &test_daemon::TestDaemon, tool: &str, input: Value) -> Value {
+    crate::test_answers::json(
+        crate::test_daemon::Call::new(
+            "internal permission",
+            json!({"session": s1(), "tool": tool, "input": input}),
+        )
+        .authorship(invocation(d).authorship)
+        .channel(command_surface::Via::Hook)
+        .answer(&d.daemon),
+    )
+}
+
+/// What a bundle restores is history: a message still pending when it was
+/// exported and an untaken standing answer reach no hook and approve
+/// nothing here, and the start's sweep leaves them as they were, while the
+/// same acts accepted here are taken.
+#[test]
+fn restored_acts_are_history_and_never_run() {
+    let source = test_daemon::start_with_clock("bundle source", at("2026-03-01T10:05:00Z"));
+    prepared(&source, "message-a", "first");
+    standing_answer(&source, "answer-a", "Bash", json!({"command": "make"}));
+    let exported: Vec<_> = ["message-a", "answer-a"]
+        .iter()
+        .map(|id| {
+            source
+                .daemon
+                .writer()
+                .archive()
+                .committed_for(id)
+                .unwrap()
+                .unwrap()
+        })
+        .collect();
+    let mut d = test_daemon::start_with_clock("bundle target", at("2026-03-01T10:05:00Z"));
+    for request in exported {
+        d.daemon
+            .writer()
+            .archive()
+            .restore_authored(request)
+            .unwrap();
+    }
+    crate::mailbox::raise(d.daemon.acts.mail(), &s1()).unwrap();
+    assert!(
+        claim_ids(&d).is_empty(),
+        "a restored message is sent to no one"
+    );
+    assert_eq!(
+        decision(&d, "Bash", json!({"command": "make"}))["decision"],
+        Value::Null,
+        "a restored standing answer approves nothing"
+    );
+    d.restart();
+    let reader = d.daemon.reads.reader().unwrap();
+    for id in ["message-a", "answer-a"] {
+        let (row, _) = reader.delivery(id).unwrap().unwrap();
+        assert!(row.events.is_empty(), "{id}: {:?}", row.events);
+    }
+    drop(reader);
+    // The same acts accepted here run.
+    prepared(&d, "message-b", "second");
+    standing_answer(&d, "answer-b", "Bash", json!({"command": "make"}));
+    crate::mailbox::raise(d.daemon.acts.mail(), &s1()).unwrap();
+    assert_eq!(claim_ids(&d), ["message-b"]);
+    assert_eq!(
+        decision(&d, "Bash", json!({"command": "make"})),
+        json!({"decision": "approve", "delivery": "answer-b"})
+    );
+}
+
+/// A session's mail and standing answers are its own hook's: the claim and
+/// the permission lookup refuse any other channel.
+#[test]
+fn only_a_hook_takes_mail_or_standing_answers() {
+    let d = test_daemon::start_with_clock("hook only", at("2026-03-01T10:05:00Z"));
+    prepared(&d, "message-a", "first");
+    crate::mailbox::raise(d.daemon.acts.mail(), &s1()).unwrap();
+    for (operation, arguments) in [
+        ("internal mail-claim", json!({"session": s1()})),
+        (
+            "internal permission",
+            json!({"session": s1(), "tool": "Bash", "input": {}}),
+        ),
+    ] {
+        let answer = serde_json::to_value(
+            crate::test_daemon::Call::new(operation, arguments)
+                .channel(command_surface::Via::Cli)
+                .answer(&d.daemon),
+        )
+        .unwrap();
+        assert_eq!(answer["error"]["kind"], "refused", "{operation}: {answer}");
+    }
+    assert_eq!(claim_ids(&d), ["message-a"]);
+}
+
+fn send_as(
+    d: &test_daemon::TestDaemon,
+    request: &str,
+    target: &str,
+    text: &str,
+) -> Result<Value, Value> {
+    let answer = super::send(
+        &d.daemon,
+        &invocation(d),
+        request,
+        target,
+        text,
+        false,
+        None,
+    )
+    .unwrap_or_else(|failure| failure.answer());
+    let value = serde_json::to_value(&answer).unwrap();
+    if value.get("error").is_some() {
+        Err(value)
+    } else {
+        Ok(crate::test_answers::json(answer))
+    }
+}
+
+/// A subagent cannot be addressed on its own yet: a send to one is refused
+/// with that reason and recorded, never reported started or delivered, and
+/// nothing is resumed or flagged.
+#[test]
+fn a_send_to_a_subagent_is_refused_as_such() {
+    let d = test_daemon::start_with_clock("subagent", at("2026-03-01T10:05:00Z"));
+    let subagent = SessionId::parse("claude-code:agent-a1").unwrap();
+    let sent = send_as(&d, "to-subagent", "claude-code:agent-a1", "hello").unwrap();
+    let row = &sent["deliveries"][0];
+    assert_eq!(row["outcome"], "not_sent");
+    assert_eq!(
+        row["reason"],
+        json!({"kind": "unsupported", "message": "the session is a subagent, which Polylogue cannot address on its own yet; act on its parent session"})
+    );
+    assert!(!crate::mailbox::raised(d.daemon.acts.mail(), &subagent));
+    let reader = d.daemon.reads.reader().unwrap();
+    let (stored, _) = reader
+        .delivery(row["delivery"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.events, ["not_sent"]);
+}
+
+/// One accepted send per request ID: a recipient missing from the archive
+/// is recorded `not_sent:session_missing`, and the repeat repeats that
+/// record rather than sending once the session appears; the same ID with
+/// another text is a conflict; a message waiting in the mailbox repeats as
+/// `prepared`, never `unknown`.
+#[test]
+fn a_send_request_id_names_one_accepted_act() {
+    let d = test_daemon::start_with_clock("send replay", at("2026-03-01T10:05:00Z"));
+    let missing = send_as(&d, "to-ghost", "claude-code:ghost", "hello").unwrap();
+    assert_eq!(missing["deliveries"][0]["outcome"], "not_sent");
+    assert_eq!(
+        missing["deliveries"][0]["reason"],
+        json!({"kind": "session_missing"})
+    );
+    let again = send_as(&d, "to-ghost", "claude-code:ghost", "hello").unwrap();
+    assert_eq!(
+        again["deliveries"][0]["delivery"],
+        missing["deliveries"][0]["delivery"]
+    );
+    assert_eq!(
+        again["deliveries"][0]["reason"],
+        json!({"kind": "session_missing"})
+    );
+    assert!(
+        again["deliveries"][0]["note"]
+            .as_str()
+            .unwrap()
+            .contains("repeats the act"),
+        "{again}"
+    );
+    let conflict = send_as(&d, "to-ghost", "claude-code:ghost", "goodbye").unwrap_err();
+    assert_eq!(conflict["error"]["kind"], "conflict", "{conflict}");
+    // A message waiting in the mailbox.
+    prepared(&d, "waiting-0", "unused");
+    let waiting = super::previous_send(&d.daemon, "waiting-0", &s1())
+        .unwrap()
+        .unwrap();
+    assert_eq!(waiting.outcome, ActOutcome::Prepared);
+    assert_eq!(waiting.channel, Some(Channel::Hook));
+}
+
+/// The sender is never its own recipient.
+#[test]
+fn a_session_never_sends_to_itself() {
+    let d = test_daemon::start_with_clock("self", at("2026-03-01T10:05:00Z"));
+    let mut me = invocation(&d);
+    me.authorship.author = polylogue_model::Author::Agent(Some(s1()));
+    let answer = serde_json::to_value(
+        super::send(
+            &d.daemon,
+            &me,
+            "to-self",
+            "claude-code:s1",
+            "hi",
+            false,
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(answer["error"]["kind"], "refused", "{answer}");
+    assert_eq!(
+        answer["error"]["message"],
+        "the sender is never its own recipient"
+    );
+}
+
+/// A start request ID names one start: the same ID asking for another text
+/// is a conflict, the same start repeats its record and starts nothing, and
+/// a hosted session whose start was never accepted (the daemon stopped
+/// between creating it and recording its first turn) is ended at the next
+/// start.
+#[test]
+fn a_start_request_id_names_one_start_and_unaccepted_sessions_end() {
+    let d = test_daemon::start_with_clock("start replay", at("2026-03-01T10:05:00Z"));
+    let fixture = hosted_codex(&d);
+    let work = tempfile::tempdir().unwrap();
+    let start = |text: &str| {
+        crate::test_daemon::Call::new(
+            "start",
+            json!({"in": "codex", "cwd": work.path(), "text": text}),
+        )
+        .id("one-start")
+        .authorship(invocation(&d).authorship)
+        .answer(&d.daemon)
+    };
+    let first = crate::test_answers::ok(start("look at the store"));
+    assert_eq!(first["session"], "codex:t1", "{first}");
+    let repeated = crate::test_answers::ok(start("look at the store"));
+    assert_eq!(repeated["session"], "codex:t1", "{repeated}");
+    assert_eq!(repeated["outcome"], "delivered", "{repeated}");
+    assert_eq!(turns(fixture.path()).len(), 1);
+    let conflict = serde_json::to_value(start("look at something else")).unwrap();
+    assert_eq!(conflict["error"]["kind"], "conflict", "{conflict}");
+    // A thread created for a start that was never accepted.
+    let (program, socket) = d.daemon.acts.codex();
+    let orphan = crate::live_acts::HostedCodex::create(&program, &socket, "/home/op").unwrap();
+    d.daemon
+        .acts
+        .record_codex(
+            &orphan,
+            &polylogue_model::Author::Operator,
+            "never-accepted",
+        )
+        .unwrap();
+    drop(orphan);
+    super::recover_host_submissions(&d.daemon);
+    assert!(
+        !d.daemon
+            .acts
+            .is_hosted(&SessionId::parse("codex:t2").unwrap())
+    );
+    assert!(
+        crate::hosting::records(&d.daemon.acts.hosts)
+            .into_iter()
+            .map(Result::unwrap)
+            .all(|(_, record)| record.session != "codex:t2")
+    );
+    let archived = std::fs::read_to_string(fixture.path().join("archived")).unwrap();
+    assert!(archived.contains("\"t2\""), "{archived}");
 }

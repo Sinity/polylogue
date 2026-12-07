@@ -471,6 +471,7 @@ fn record() -> Record {
         protocol: HostProtocol::Acp,
         protocol_session: Some("s1".into()),
         started_by: polylogue_model::Author::Operator,
+        start_request: None,
     }
 }
 
@@ -511,8 +512,9 @@ fn finish_prompt(first_succeeds: bool, reattach: bool) {
     wait_until("the permission request", || first.request().is_some());
     let second = if reattach {
         drop(first);
-        let (second, submitted) = HostedStdio::reattach(&hosting.config.socket, &record()).unwrap();
-        assert_eq!(submitted, ["first-delivery"]);
+        let (second, hello) = HostedStdio::reattach(&hosting.config.socket, &record()).unwrap();
+        assert_eq!(hello.active, ["first-delivery"]);
+        assert_eq!(hello.submitted, Some(1));
         second
     } else {
         first
@@ -809,17 +811,19 @@ done
             == 2
     });
 
-    let (second, submitted) = HostedStdio::reattach(
+    let (second, hello) = HostedStdio::reattach(
         &hosting.config.socket,
         &Record {
             session: format!("claude-code:{id}"),
             protocol: HostProtocol::ClaudeStreamJson,
             protocol_session: None,
             started_by: polylogue_model::Author::Operator,
+            start_request: None,
         },
     )
     .unwrap();
-    assert!(submitted.is_empty());
+    assert!(hello.active.is_empty());
+    assert_eq!(hello.submitted, Some(2));
     assert_eq!(second.request().as_deref(), Some("r2"));
     second.answer(true, None).unwrap();
     wait_until("the current approval", || hosting.log().contains("r2"));
@@ -869,6 +873,7 @@ fn records_list_every_hosted_session() {
         protocol: HostProtocol::CodexAppServer,
         protocol_session: Some("t1".into()),
         started_by: polylogue_model::Author::Operator,
+        start_request: None,
     };
     write_record(dir.path(), "codex-t1", &codex).unwrap();
     std::fs::write(dir.path().join("hermes-x.sock"), b"").unwrap();
@@ -877,6 +882,7 @@ fn records_list_every_hosted_session() {
         protocol: HostProtocol::Acp,
         protocol_session: Some("x".into()),
         started_by: polylogue_model::Author::Unattributed,
+        start_request: None,
     };
     write_record(dir.path(), "hermes-x", &hermes).unwrap();
     assert_eq!(

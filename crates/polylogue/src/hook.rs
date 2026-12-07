@@ -68,6 +68,9 @@ pub enum Harness {
 }
 
 impl Harness {
+    #[cfg(test)]
+    pub const ALL: [Self; 4] = [Self::ClaudeCode, Self::Codex, Self::Hermes, Self::GeminiCli];
+
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "claude-code" => Some(Self::ClaudeCode),
@@ -113,7 +116,7 @@ fn append_to_spool(
         event,
         RecordedPayload::Json(payload),
         observed,
-        session_of(harness, payload, startup),
+        event_session(EventUse::Capture, harness, payload, startup),
         startup,
     )
 }
@@ -395,17 +398,21 @@ fn session_of(harness: Harness, payload: &Value, startup: &Startup) -> Option<Se
     }
 }
 
-/// The session whose context a hook's output enters, which is the session
-/// mail and standing answers addressed to it are for. Claude Code runs a
-/// subagent's hooks with its parent's `session_id` and adds `agent_id`; the
-/// archive names that subagent's session `agent-<agent_id>`.
-fn addressee_of(harness: Harness, payload: &Value, startup: &Startup) -> Option<SessionId> {
-    match payload["agent_id"].as_str().filter(|id| !id.is_empty()) {
-        Some(agent) if harness == Harness::ClaudeCode => {
-            SessionId::parse(&format!("{}:agent-{agent}", harness.origin())).ok()
-        }
-        _ => session_of(harness, payload, startup),
-    }
+/// The session a hook event belongs to for `purpose`
+/// ([`event_session::session_for`] decides it for every use).
+fn event_session(
+    purpose: EventUse,
+    harness: Harness,
+    payload: &Value,
+    startup: &Startup,
+) -> Option<SessionId> {
+    let root = session_of(harness, payload, startup)?;
+    Some(event_session::session_for(
+        purpose,
+        harness,
+        root,
+        payload["agent_id"].as_str(),
+    ))
 }
 
 /// Session IDs pasted into a prompt: `origin:native` forms Polylogue
@@ -898,7 +905,7 @@ fn start(
         record_start_context(
             startup,
             harness,
-            session_of(harness, payload, startup),
+            event_session(EventUse::Context, harness, payload, startup),
             json!({
                 "outcome":"not_given", "cause":"directory", "detail":"the hook payload names no working directory",
             }),
@@ -909,7 +916,7 @@ fn start(
         startup,
         BriefAsk::SessionStart {
             cwd,
-            session: session_of(harness, payload, startup),
+            session: event_session(EventUse::Context, harness, payload, startup),
             source,
         },
         None,
@@ -927,7 +934,7 @@ fn pasted_sessions(
     startup: &Startup,
     until: Instant,
 ) -> Option<Context> {
-    let me = session_of(harness, payload, startup);
+    let me = event_session(EventUse::Context, harness, payload, startup);
     let sessions: Vec<_> = pasted_session_ids(prompt)
         .into_iter()
         .filter(|id| Some(id) != me.as_ref())
@@ -989,7 +996,7 @@ fn prompt_context(
     if crate::advisory::paths(prompt).is_empty() {
         return None;
     }
-    let session = session_of(harness, payload, startup)?;
+    let session = event_session(EventUse::Context, harness, payload, startup)?;
     let cwd = payload.str("cwd")?;
     advisory(startup, prompt, cwd, &session, until)
 }
@@ -1135,15 +1142,14 @@ fn run_event(
             return ExitCode::SUCCESS;
         }
     };
-    let session = session_of(harness, &payload, startup);
-    let addressee = addressee_of(harness, &payload, startup);
     if harness == Harness::ClaudeCode
         && event == "PermissionRequest"
-        && let Some(addressee) = &addressee
+        && let Some(asking) = event_session(EventUse::StandingAnswer, harness, &payload, startup)
     {
-        permission(startup, addressee, &payload, until);
+        permission(startup, &asking, &payload, until);
         return ExitCode::SUCCESS;
     }
+    let addressee = event_session(EventUse::Context, harness, &payload, startup);
     let recorder = EmissionRecorder {
         dir: &spool,
         harness,
@@ -1154,7 +1160,7 @@ fn run_event(
         startup,
     };
     let transcript = addressee_transcript(harness, &payload);
-    if let (Some(addressee), Some(_)) = (&addressee, &transcript) {
+    if let Some(addressee) = &addressee {
         in_conversation(startup, addressee);
     }
     let transcript_end = transcript
@@ -1195,7 +1201,7 @@ fn run_event(
         record_start_context(
             startup,
             harness,
-            session,
+            addressee.clone(),
             json!({
                 "outcome": if emitted { "given" } else { "not_given" },
                 "cause": if emitted { Value::Null } else { json!("output") },
@@ -1233,8 +1239,9 @@ fn run_event(
 
 /// The transcript a Claude Code hook event's context enters: the payload's
 /// `transcript_path` for the main conversation; for a subagent (`agent_id`),
-/// its own file beside it, `<session>/subagents/agent-<id>.jsonl` or under a
-/// workflow's directory there. Other harnesses name none.
+/// its own file beside it, `<session>/subagents/agent-<id>.jsonl`, or under
+/// a workflow's directory there once it appears
+/// ([`handed_over::located`]). Other harnesses name none.
 fn addressee_transcript(harness: Harness, payload: &Value) -> Option<PathBuf> {
     if harness != Harness::ClaudeCode {
         return None;
@@ -1247,69 +1254,32 @@ fn addressee_transcript(harness: Harness, payload: &Value) -> Option<PathBuf> {
     let Some(agent) = payload["agent_id"].as_str().filter(|id| !id.is_empty()) else {
         return Some(main);
     };
-    let subagents = main.with_extension("").join("subagents");
-    let file = format!("agent-{agent}.jsonl");
-    let direct = subagents.join(&file);
-    if direct.exists() {
-        return Some(direct);
-    }
-    std::fs::read_dir(subagents.join("workflows"))
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|run| run.path().join(&file))
-        .find(|path| path.exists())
+    Some(handed_over::located(
+        &main
+            .with_extension("")
+            .join("subagents")
+            .join(format!("agent-{agent}.jsonl")),
+    ))
 }
 
 /// Records `in_conversation` for each delivery this session's hook handed
-/// over whose reference now appears in the session's own transcript, past
-/// where the transcript ended at the hand-over. Deliveries not seen yet stay
-/// noted, read from the last complete line next time; one whose receipt the
-/// daemon did not take stays too.
+/// over that its own transcript now shows ([`handed_over::settle`]).
 fn in_conversation(startup: &Startup, session: &SessionId) {
     let dir = crate::mailbox::dir(&startup.config.paths, &startup.config.archive);
     let settled = crate::mailbox::update_handed_over(&dir, session, false, |entries| {
-        let mut kept = Vec::new();
-        for mut entry in entries {
-            let Ok((text, read_to)) = transcript_after(&entry.transcript, entry.offset) else {
-                // A transcript that cannot be read gives no evidence either
-                // way; the note goes rather than being read forever.
-                continue;
-            };
-            entry.deliveries.retain(|id| {
-                !(text.contains(&format!("delivery:{id}"))
-                    && receipt(
-                        startup,
-                        id,
-                        DeliveryOutcome::InConversation,
-                        "in the recipient's transcript",
-                    ))
-            });
-            entry.offset = read_to;
-            if !entry.deliveries.is_empty() {
-                kept.push(entry);
-            }
-        }
+        let kept = handed_over::settle(entries, handed_over::transcript_after, |id| {
+            receipt(
+                startup,
+                id,
+                DeliveryOutcome::InConversation,
+                "in the recipient's transcript",
+            )
+        });
         (kept, ())
     });
     if let Err(error) = settled {
         report("could not read the handed-over messages", &error);
     }
-}
-
-/// The transcript's complete lines from `offset`, and where they end.
-fn transcript_after(path: &Path, offset: u64) -> std::io::Result<(String, u64)> {
-    use std::io::{Read as _, Seek as _};
-    let mut file = std::fs::File::open(path)?;
-    file.seek(std::io::SeekFrom::Start(offset))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let complete = bytes
-        .iter()
-        .rposition(|b| *b == b'\n')
-        .map_or(0, |at| at + 1);
-    bytes.truncate(complete);
-    let read_to = offset + u64::try_from(complete).unwrap_or(0);
-    Ok((String::from_utf8_lossy(&bytes).into_owned(), read_to))
 }
 
 /// Hands the daemon one outcome of a delivery; `true` once it took it.
@@ -1433,6 +1403,9 @@ fn permission_output(data: &Value) -> Option<Value> {
 }
 
 mod environment;
+pub(crate) mod event_session;
+use event_session::EventUse;
+mod handed_over;
 mod settings;
 pub use settings::{HarnessVersion, install, probe_version, settings_path};
 

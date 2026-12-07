@@ -414,12 +414,36 @@ pub(crate) struct AcceptedRequest<'a> {
 
 /// Answers one request on the calling thread: its events and then its
 /// final answer go to `output`. This is the only way an operation runs.
+/// The prefix of a request ID an MCP server derived from the call alone.
+pub(crate) const DERIVED_REQUEST: &str = "mcp-derived:";
+
+/// An MCP call's derived request ID made the author's: two sessions asking
+/// the same thing are two requests, and the same session asking it again is
+/// a repeat. The author is the one the daemon computed for the call
+/// (a subagent's call is the subagent's), never the MCP server's guess.
+pub(crate) fn qualified(request: &RunnableRequest, caller: &Caller) -> Option<RunnableRequest> {
+    let derived = request.request_id.strip_prefix(DERIVED_REQUEST)?;
+    if caller.channel() != Channel::Mcp {
+        return None;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(caller.authorship.author.to_string().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(derived.as_bytes());
+    Some(RunnableRequest {
+        request_id: hasher.finalize().to_hex().to_string(),
+        ..request.clone()
+    })
+}
+
 pub(crate) fn answer(
     daemon: &Daemon,
     request: &RunnableRequest,
     caller: &Caller,
     output: &mut dyn Output,
 ) {
+    let qualified = qualified(request, caller);
+    let request = qualified.as_ref().unwrap_or(request);
     let (answer, inside) = match accept(daemon, request) {
         Ok((row, operation, _running)) => {
             let events = Transport {

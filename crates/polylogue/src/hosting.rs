@@ -67,6 +67,11 @@ pub(crate) struct Record {
     /// The author who started the session here, who may allow its requests
     /// beside the operator.
     pub started_by: polylogue_model::Author,
+    /// The request ID of the start that created it. Written before the
+    /// start's first turn is accepted, so a session whose start was never
+    /// accepted (the daemon stopped in between) is found at reattachment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_request: Option<String>,
 }
 
 /// The record file of a host key.
@@ -126,7 +131,6 @@ pub(crate) fn records(dir: &Path) -> Vec<std::io::Result<(String, Record)>> {
     out
 }
 
-/// Removes a host's record and socket.
 /// A hosted session that exists but has not had its first turn.
 pub(crate) struct CreatedStdio {
     hosted: HostedStdio,
@@ -146,8 +150,8 @@ impl CreatedStdio {
     /// harness that fails or never answers is stopped with its host; the
     /// failure says whether the turn was known not to be written
     /// (`NotSent`) or may have reached the harness (`Unknown`).
-    pub(crate) fn first_turn(self, text: &str) -> Result<HostedStdio, SendFailure> {
-        let answered = self.await_first_answer(text);
+    pub(crate) fn first_turn(self, text: &str, delivery: &str) -> Result<HostedStdio, SendFailure> {
+        let answered = self.await_first_answer(text, delivery);
         match answered {
             Ok(()) => Ok(self.hosted),
             Err(failure) => {
@@ -158,9 +162,11 @@ impl CreatedStdio {
         }
     }
 
-    fn await_first_answer(&self, text: &str) -> Result<(), SendFailure> {
+    fn await_first_answer(&self, text: &str, delivery: &str) -> Result<(), SendFailure> {
         self.hosted.state.0.locked().first_prompt = true;
-        let written = self.hosted.send(text, None);
+        // The delivery names the prompt, so a relay that outlives the daemon
+        // identifies the first turn at reattachment.
+        let written = self.hosted.send(text, Some(delivery));
         if let Err(SendFailure::NotSent(message)) = written {
             // A harness that exited before its turn was written says why.
             let ended = self.hosted.state.0.locked().ended.clone();
@@ -193,6 +199,7 @@ impl CreatedStdio {
     }
 }
 
+/// Removes a host's record and socket.
 pub(crate) fn remove(dir: &Path, key: &str) {
     let _ = std::fs::remove_file(record_path(dir, key));
     let _ = std::fs::remove_file(socket_path(dir, key));
@@ -216,6 +223,9 @@ pub(crate) struct Tracker {
     /// Turns in flight: ACP prompt request IDs, or one placeholder per Claude
     /// user message awaiting its result.
     turns: Vec<Value>,
+    /// Turns the daemon has submitted through this host, ever: none means the
+    /// harness was never given a turn.
+    submitted: u64,
     /// The agent's unanswered requests, oldest first.
     open: Vec<Value>,
 }
@@ -226,6 +236,7 @@ impl Tracker {
             protocol,
             word: "idle",
             turns: Vec::new(),
+            submitted: 0,
             open: Vec::new(),
         }
     }
@@ -256,6 +267,7 @@ impl Tracker {
             HostProtocol::ClaudeStreamJson => match message["type"].as_str() {
                 Some("user") => {
                     self.turns.push(Value::Bool(true));
+                    self.submitted += 1;
                 }
                 Some("control_response") => {
                     let id = &message["response"]["request_id"];
@@ -266,6 +278,7 @@ impl Tracker {
             _ => {
                 if message["method"] == "session/prompt" {
                     self.turns.push(message["id"].clone());
+                    self.submitted += 1;
                 } else if message.get("method").is_none() {
                     let id = &message["id"];
                     self.open.retain(|open| &open["id"] != id);
@@ -345,6 +358,7 @@ fn hello(relay: &Relay) -> Vec<u8> {
     let mut line = serde_json::to_vec(&json!({"polylogue_host": {
         "turns": relay.tracker.turns,
         "requests": relay.tracker.open,
+        "submitted": relay.tracker.submitted,
     }}))
     .unwrap_or_default();
     line.push(b'\n');
@@ -508,6 +522,15 @@ pub fn serve(config: &HostConfig) -> std::io::Result<()> {
                     for line in BufReader::new(reader).split(b'\n') {
                         let Ok(line) = line else { return };
                         if let Ok(message) = serde_json::from_slice::<Value>(&line) {
+                            // The daemon ends a session that never got its
+                            // first turn: the agent is stopped, and the host
+                            // ends with it.
+                            if message["polylogue_host"]["stop"] == true {
+                                if let Some(identity) = &identity {
+                                    stop_agent(identity.pid);
+                                }
+                                continue;
+                            }
                             let mut relay = relay.locked();
                             if let Some(word) = relay.tracker.client_sent(&message)
                                 && let Some(session) = relay.session.clone()
@@ -752,6 +775,17 @@ fn wait_for_host_socket(
     }
 }
 
+/// Ends a host's agent; the host then ends with it.
+fn stop_agent(pid: u32) {
+    if let Ok(pid) = i32::try_from(pid) {
+        // SAFETY: signals one process; no memory is shared.
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+    }
+}
+
 /// Ends a host that never became a session, and its agent.
 fn stop_host(pid: u32) {
     if let Ok(pid) = i32::try_from(pid) {
@@ -893,6 +927,18 @@ impl StdioState {
         }
         if self.first_prompt && self.first_reply.is_none() {
             self.first_reply = match self.protocol {
+                // A failed turn result answers the turn with its failure.
+                HostProtocol::ClaudeStreamJson
+                    if self.turns > 0
+                        && message["type"] == "result"
+                        && message["is_error"] == true =>
+                {
+                    Some(Err(message["result"]
+                        .as_str()
+                        .or_else(|| message["subtype"].as_str())
+                        .unwrap_or("the harness answered its first turn with an error")
+                        .to_owned()))
+                }
                 HostProtocol::ClaudeStreamJson if self.turns > 0 && message["type"].is_string() => {
                     Some(Ok(()))
                 }
@@ -971,6 +1017,15 @@ impl StdioState {
 
 const DELIVERY_PROMPT_PREFIX: &str = "delivery:";
 
+/// What a host's relay tells a new connection about its session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct HostHello {
+    /// Deliveries whose ACP prompts are still active.
+    pub active: Vec<String>,
+    /// Turns the relay was ever given; `None` from a host that does not say.
+    pub submitted: Option<u64>,
+}
+
 /// The daemon's connection to a session a `polylogue internal host` holds.
 pub(crate) struct HostedStdio {
     state: Arc<(Mutex<StdioState>, std::sync::Condvar)>,
@@ -981,7 +1036,7 @@ impl HostedStdio {
         stream: UnixStream,
         protocol: HostProtocol,
         protocol_session: String,
-    ) -> std::io::Result<(Self, Vec<String>)> {
+    ) -> std::io::Result<(Self, HostHello)> {
         let mut reader = BufReader::new(stream.try_clone()?);
         reader.get_ref().set_read_timeout(Some(HOST_WAIT))?;
         let mut first = String::new();
@@ -995,11 +1050,14 @@ impl HostedStdio {
             HostProtocol::ClaudeStreamJson => (turns.len(), Vec::new()),
             _ => (0, turns.clone()),
         };
-        let submitted = prompts
-            .iter()
-            .filter_map(|id| id.as_str()?.strip_prefix(DELIVERY_PROMPT_PREFIX))
-            .map(str::to_owned)
-            .collect();
+        let hello_facts = HostHello {
+            active: prompts
+                .iter()
+                .filter_map(|id| id.as_str()?.strip_prefix(DELIVERY_PROMPT_PREFIX))
+                .map(str::to_owned)
+                .collect(),
+            submitted: hello["polylogue_host"]["submitted"].as_u64(),
+        };
         reader.get_ref().set_read_timeout(None)?;
         let nonce = format!(
             "{:x}",
@@ -1049,7 +1107,7 @@ impl HostedStdio {
             state.close();
             shared.1.notify_all();
         })?;
-        Ok((Self { state }, submitted))
+        Ok((Self { state }, hello_facts))
     }
 
     /// Sends a request and waits for its answer.
@@ -1103,6 +1161,7 @@ impl HostedStdio {
         cwd: &Path,
         spool: &Path,
         started_by: &polylogue_model::Author,
+        start_request: &str,
     ) -> std::io::Result<(CreatedStdio, SessionId)> {
         let key = format!("{harness}-{}", uuid::Uuid::now_v7());
         let socket = socket_path(dir, &key);
@@ -1110,7 +1169,15 @@ impl HostedStdio {
             (protocol == HostProtocol::ClaudeStreamJson).then(|| uuid::Uuid::new_v4().to_string());
         let (host, stream) = spawn_host(harness, &socket, cwd, spool, claude_id.as_deref())?;
         match Self::begin(
-            harness, protocol, dir, &key, cwd, claude_id, stream, started_by,
+            harness,
+            protocol,
+            dir,
+            &key,
+            cwd,
+            claude_id,
+            stream,
+            started_by,
+            start_request,
         ) {
             Ok((hosted, session)) => Ok((
                 CreatedStdio {
@@ -1143,6 +1210,7 @@ impl HostedStdio {
         claude_id: Option<String>,
         stream: UnixStream,
         started_by: &polylogue_model::Author,
+        start_request: &str,
     ) -> std::io::Result<(Self, SessionId)> {
         let (hosted, _) = Self::connected(stream, protocol, String::new())?;
         let native = match protocol {
@@ -1172,19 +1240,31 @@ impl HostedStdio {
                 protocol,
                 protocol_session: (protocol == HostProtocol::Acp).then_some(native),
                 started_by: started_by.clone(),
+                start_request: Some(start_request.to_owned()),
             },
         )?;
         Ok((hosted, session))
     }
 
-    /// Connects to the host at `socket` and returns delivery IDs accepted by
-    /// the relay whose ACP prompts were active at reattachment.
-    pub(crate) fn reattach(socket: &Path, record: &Record) -> std::io::Result<(Self, Vec<String>)> {
+    /// Connects to the host at `socket` and returns what its relay knows:
+    /// the delivery IDs whose ACP prompts were active at reattachment, and
+    /// how many turns it was ever given.
+    pub(crate) fn reattach(socket: &Path, record: &Record) -> std::io::Result<(Self, HostHello)> {
         Self::connected(
             crate::socket::connect(socket)?,
             record.protocol,
             record.protocol_session.clone().unwrap_or_default(),
         )
+    }
+
+    /// Ends a session that never got its first turn: its host stops the
+    /// agent and ends with it.
+    pub(crate) fn stop(&self) {
+        let _ = self
+            .state
+            .0
+            .locked()
+            .write(&json!({"polylogue_host": {"stop": true}}));
     }
 
     /// Reports queued messages' outcomes through `on_sent`.

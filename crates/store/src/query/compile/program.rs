@@ -790,7 +790,6 @@ impl<'a> Compiler<'a> {
             ranked,
             snippet_terms: self.snippet_terms,
             id_checks: self.id_checks,
-            index_instance_changes: self.index_instance_changes,
             annotation_cutoffs: self.annotation_cutoffs,
             attach,
             notes: self.notes,

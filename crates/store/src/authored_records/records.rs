@@ -323,7 +323,14 @@ pub(crate) fn insert_delivery(
         }
         return Ok(());
     }
-    conn.execute("INSERT INTO authored.delivery(id,recipient_kind,recipient_id,sender,event,cwd,at,content_hash,bytes,body,refs_json,left_out_json,commit_number,read_position) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",params![value.id,d.recipient_kind,d.recipient_id,d.sender.as_str(),d.event.as_str(),d.cwd,value.at.unix_ms(),&blake3::hash(d.text.as_bytes()).as_bytes()[..],crate::to_i64(d.text.len(), "delivery size is out of range")?,crate::encoding::pack_text(&d.text)?,serde_json::to_string(&d.refs)?,serde_json::to_string(&d.left_out)?,counter,d.read_position.as_ref().map(ToString::to_string)])?;
+    // A restored delivery is history: its act never runs here, whatever
+    // events it lacks.
+    let execution = if historical {
+        RunsHere::Historical
+    } else {
+        RunsHere::Live
+    };
+    conn.execute("INSERT INTO authored.delivery(id,recipient_kind,recipient_id,sender,event,cwd,at,content_hash,bytes,body,refs_json,left_out_json,commit_number,read_position,execution) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",params![value.id,d.recipient_kind,d.recipient_id,d.sender.as_str(),d.event.as_str(),d.cwd,value.at.unix_ms(),&blake3::hash(d.text.as_bytes()).as_bytes()[..],crate::to_i64(d.text.len(), "delivery size is out of range")?,crate::encoding::pack_text(&d.text)?,serde_json::to_string(&d.refs)?,serde_json::to_string(&d.left_out)?,counter,d.read_position.as_ref().map(ToString::to_string),execution.as_str()])?;
     if let Some(mut signal) = value.signal.clone() {
         if historical {
             signal.execution = RunsHere::Historical;

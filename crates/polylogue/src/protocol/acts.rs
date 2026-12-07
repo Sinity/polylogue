@@ -86,7 +86,9 @@ pub struct DeliveredSession {
     /// Why it was not sent
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<NotSentReason>,
-    /// When a prepared message reaches its session
+    /// What the outcome means here: when a prepared message reaches its
+    /// session, what left it unconfirmed, or that this repeats an act
+    /// accepted earlier
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// The role whose new instance the message started
@@ -112,6 +114,45 @@ pub enum NotSentReason {
     DirectoryMissing { path: PathBuf },
     #[error("failed({message})")]
     Failed { message: String },
+}
+
+impl NotSentReason {
+    /// The reason a recorded `not_sent` event's detail states: the detail is
+    /// this reason's text, or `session_<state>` from the sweep of sessions
+    /// that stopped running. Any other detail is a failure it describes.
+    pub fn from_detail(detail: &str) -> Self {
+        let failed = || Self::Failed {
+            message: detail.to_owned(),
+        };
+        let wrapped = |prefix: &str| {
+            detail
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_suffix(')'))
+        };
+        if detail == "session_missing" {
+            Self::SessionMissing
+        } else if detail == "directory_unknown" {
+            Self::DirectoryUnknown
+        } else if let Some(path) = wrapped("directory_missing(") {
+            Self::DirectoryMissing { path: path.into() }
+        } else if let Some(message) = wrapped("failed(") {
+            Self::Failed {
+                message: message.to_owned(),
+            }
+        } else if let Some(message) = detail.strip_prefix("unsupported: ") {
+            Self::Unsupported {
+                message: message.to_owned(),
+            }
+        } else if let Some(state) = detail
+            .strip_prefix("session_not_live: the session is ")
+            .or_else(|| detail.strip_prefix("session_"))
+        {
+            <polylogue_model::live::LiveState as polylogue_model::StoredName>::from_name(state)
+                .map_or_else(failed, |state| Self::SessionNotLive { state })
+        } else {
+            failed()
+        }
+    }
 }
 
 /// A message sent to one address: the message annotation (none when it
@@ -191,6 +232,10 @@ pub struct InterruptReply {
     pub delivery: String,
     pub channel: Channel,
     pub outcome: ActOutcome,
+    /// What left the outcome unconfirmed, or that this repeats an earlier
+    /// interrupt
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub undo: String,
 }
 
@@ -229,6 +274,11 @@ pub struct ContinueReply {
     pub session: SessionId,
     pub delivery: String,
     pub channel: Channel,
+    /// What the first turn's delivery records, as for `start`
+    pub outcome: ActOutcome,
+    /// Why the outcome is not `delivered`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub briefed_from: SessionId,
     /// The message the new session continues from
     pub at: Option<String>,

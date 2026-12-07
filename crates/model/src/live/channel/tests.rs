@@ -7,6 +7,7 @@ fn probe(hosted: bool, hooks: bool, permission_hook: bool, headless_resume: bool
         hooks,
         permission_hook,
         headless_resume,
+        subagent: false,
     }
 }
 
@@ -69,6 +70,33 @@ fn the_channel_is_a_function_of_act_state_and_probe() {
 
 /// A notice reaches running sessions only: to a session that ended or is
 /// stale it is refused, whatever the harness offers, and never resumes it.
+/// A subagent is refused for every act, whatever its state and harness
+/// offer, naming why: its parent is the session an act can reach.
+#[test]
+fn every_act_on_a_subagent_is_refused() {
+    let subagent = Probe {
+        subagent: true,
+        ..probe(true, true, true, true)
+    };
+    for act in [
+        SessionAct::Send { live: false },
+        SessionAct::Send { live: true },
+        SessionAct::Notice,
+        SessionAct::Answer,
+        SessionAct::Interrupt,
+        SessionAct::Resume,
+    ] {
+        for state in [LiveState::Working, LiveState::Idle, LiveState::Ended] {
+            let refused = channel(act, state, &subagent).unwrap_err();
+            assert_eq!(refused.reason, "unsupported");
+            assert_eq!(
+                refused.detail,
+                "the session is a subagent, which Polylogue cannot address on its own yet; act on its parent session"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_notice_never_starts_or_resumes_a_session() {
     use LiveState::*;
@@ -118,6 +146,7 @@ fn declared_probe(harness: &Harness, hosted: bool) -> Probe {
         hooks: !harness.mail_events.is_empty(),
         permission_hook: harness.permission_hook.is_some(),
         headless_resume: harness.headless_resume.is_some(),
+        subagent: false,
     }
 }
 
