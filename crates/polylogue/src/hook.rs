@@ -407,12 +407,7 @@ fn event_session(
     startup: &Startup,
 ) -> Option<SessionId> {
     let root = session_of(harness, payload, startup)?;
-    Some(event_session::session_for(
-        purpose,
-        harness,
-        root,
-        payload["agent_id"].as_str(),
-    ))
+    event_session::session_for(purpose, harness, root, payload["agent_id"].as_str())
 }
 
 /// Session IDs pasted into a prompt: `origin:native` forms Polylogue

@@ -316,3 +316,29 @@ fn prepare(
         file,
     )
 }
+
+/// Not yet: after an older authored file is restored from a backup, its
+/// commit numbers count up again from the backup's, so a consumer's
+/// position past them skips the deliveries written after the restore.
+#[test]
+#[ignore = "an authored file restored from an older backup renumbers commits a consumer already passed; fixed in a later pull request"]
+fn deliveries_after_a_restored_backup_are_not_skipped() {
+    let fixture = WriterArchive::new();
+    fixture.note("before", None, Some("before the backup"), "session:test:a");
+    // The consumer had read one commit further than the restored file has.
+    let target = fixture
+        .reads()
+        .unwrap()
+        .reader()
+        .unwrap()
+        .read_position()
+        .unwrap();
+    let passed = polylogue_model::ReadPosition {
+        authored: target.authored + 1,
+        ..target.clone()
+    };
+    fixture.note("after-1", None, Some("after the restore"), "session:test:a");
+    fixture.note("after-2", None, Some("after the restore"), "session:test:a");
+    let result = batch(&fixture, Some(&passed.to_string()));
+    assert_eq!(result.last().unwrap()["count"], 2);
+}

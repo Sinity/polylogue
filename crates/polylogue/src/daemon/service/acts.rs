@@ -2033,19 +2033,34 @@ fn first_turn_of(act: AcceptedAct, repeated: bool) -> Result<FirstTurn, Failure>
     })
 }
 
-/// Whether an accepted first turn is the one `new` would start.
-fn same_start(act: &AcceptedAct, new: &NewSession<'_>) -> bool {
+/// Whether an accepted first turn is the start a repeated request asks
+/// for: the same harness (when named), role, directory and text. A role's
+/// first turn holds the role's instructions as they were then, so only its
+/// name and the text after the instructions are compared.
+fn same_start_asked(
+    act: &AcceptedAct,
+    request_id: &str,
+    harness: Option<&str>,
+    role_name: Option<&str>,
+    cwd: &std::path::Path,
+    text: &str,
+) -> bool {
     let record = &act.record;
+    let origin = record
+        .recipient_id
+        .as_deref()
+        .and_then(|id| SessionId::parse(id).ok())
+        .map(|session| session.origin().as_str().to_owned());
+    let same_text = match role_name {
+        Some(_) => record.text.ends_with(&format!("\n\n{text}")),
+        None => record.text == format!("delivery:{request_id}\n{text}"),
+    };
     record.event == DeliveryEvent::FirstTurn
         && record.sender == DeliverySender::Act
-        && record.text == format!("delivery:{}\n{}", new.request_id, new.text)
-        && record.cwd.as_deref() == Some(new.cwd.to_string_lossy().as_ref())
-        && record.refs == new.refs
-        && record
-            .recipient_id
-            .as_deref()
-            .and_then(|id| SessionId::parse(id).ok())
-            .is_some_and(|session| session.origin().as_str() == new.harness)
+        && record.cwd.as_deref() == Some(cwd.to_string_lossy().as_ref())
+        && role_of(&record.refs).as_deref() == role_name
+        && harness.is_none_or(|harness| origin.as_deref() == Some(harness))
+        && same_text
 }
 
 /// The role a first turn's references name (`role:NAME`).
@@ -2199,6 +2214,17 @@ fn start(
     cwd: &std::path::Path,
     text: &str,
 ) -> Result<Answer<StartedSession>, Failure> {
+    let _act = d.acts.act_lock(request_id);
+    // A request ID already accepted repeats its first turn and starts
+    // nothing, before the role is read again: it may have been edited since,
+    // and the start runs the revision it accepted. The same ID asking for
+    // another start is a conflict.
+    if let Some(act) = accepted_act(d, invocation, request_id)? {
+        if !same_start_asked(&act, request_id, harness, role_name, cwd, text) {
+            return Err(conflict(request_id));
+        }
+        return Ok(started_reply(first_turn_of(act, true)?, request_id));
+    }
     let role = role_name
         .map(|name| role(d, invocation, name))
         .transpose()?;
@@ -2232,19 +2258,18 @@ fn start(
         text,
         refs,
     };
-    let _act = d.acts.act_lock(request_id);
-    // A request ID already accepted repeats its first turn and starts
-    // nothing; the same ID asking for another start is a conflict.
-    let first = match accepted_act(d, invocation, request_id)? {
-        Some(act) if same_start(&act, &new) => first_turn_of(act, true)?,
-        Some(_) => return Err(conflict(request_id)),
-        None => match start_session(d, invocation, new)? {
-            Ok(first) => first,
-            Err(refused) => return Ok(refused.answer()),
-        },
+    let first = match start_session(d, invocation, new)? {
+        Ok(first) => first,
+        Err(refused) => return Ok(refused.answer()),
     };
+    Ok(started_reply(first, request_id))
+}
+
+/// The reply to `start`: the session and what its first turn's delivery
+/// records.
+fn started_reply(first: FirstTurn, request_id: &str) -> Answer<StartedSession> {
     let missing = unconfirmed(&first);
-    Ok(confirmed_or_degraded(
+    confirmed_or_degraded(
         StartedSession {
             session: first.session,
             delivery: request_id.to_owned(),
@@ -2255,7 +2280,7 @@ fn start(
             undo: "none: interrupt it, or let it finish".into(),
         },
         missing,
-    ))
+    )
 }
 
 /// The first turn's message text for a new role instance, which has no message
@@ -2440,7 +2465,7 @@ pub(crate) fn resume_in(
     // A request ID already used must have started this same continuation,
     // which it repeats without reading the source again (its brief may have
     // grown, or its directory gone, since).
-    let (first, at) = match accepted_act(d, invocation, c.request_id)? {
+    let (first, at, repeated) = match accepted_act(d, invocation, c.request_id)? {
         Some(act) => {
             let record = &act.record;
             let source = format!("session:{}", c.source);
@@ -2454,17 +2479,15 @@ pub(crate) fn resume_in(
                     .as_deref()
                     .and_then(|id| SessionId::parse(id).ok())
                     .is_some_and(|session| session.origin().as_str() == c.harness);
-            if !same {
+            let at = record
+                .refs
+                .get(1)
+                .filter(|r| r.starts_with("message:"))
+                .cloned();
+            if !same || c.at.is_some_and(|asked| at.as_deref() != Some(asked)) {
                 return Err(Reason::ContinuationRequestUsed {}.into());
             }
-            let at = c.at.map(str::to_owned).or_else(|| {
-                record
-                    .refs
-                    .get(1)
-                    .filter(|r| r.starts_with("message:"))
-                    .cloned()
-            });
-            (first_turn_of(act, true)?, at)
+            (first_turn_of(act, true)?, at, true)
         }
         None => {
             let briefing = briefing(d, invocation, c)?;
@@ -2491,18 +2514,26 @@ pub(crate) fn resume_in(
                 Ok(first) => first,
                 Err(refused) => return Ok(refused.answer()),
             };
-            (first, briefing.at.map(|at| at.to_string()))
+            (first, briefing.at.map(|at| at.to_string()), false)
         }
     };
     // The interrupt is its own act under `<request>-stop`, so a repeat
-    // repeats it too and never interrupts the source's newer turn.
-    let stop_source = if c.stop_source {
-        Some(
-            interrupt(d, invocation, &format!("{}-stop", c.request_id), c.source)
-                .unwrap_or_else(Failure::answer),
-        )
-    } else {
+    // repeats it and never interrupts the source's newer turn. A repeat
+    // whose first call never got to the interrupt (the daemon stopped
+    // between) interrupts nothing now: the source's turn may have moved on.
+    let stop = format!("{}-stop", c.request_id);
+    let stop_source = if !c.stop_source {
         None
+    } else if repeated && accepted_act(d, invocation, &stop)?.is_none() {
+        Some(error(
+            polylogue_model::Code::Refused,
+            format!(
+                "not_sent: {} was not interrupted when this continuation started, and a repeat does not interrupt it now, since its turn may have moved on",
+                c.source
+            ),
+        ))
+    } else {
+        Some(interrupt(d, invocation, &stop, c.source).unwrap_or_else(Failure::answer))
     };
     let missing = unconfirmed(&first);
     Ok(confirmed_or_degraded(

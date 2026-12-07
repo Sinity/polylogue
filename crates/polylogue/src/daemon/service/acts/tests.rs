@@ -340,6 +340,36 @@ fn resume_in_starts_a_new_session_briefed_from_the_source() {
             .map(Result::unwrap)
             .any(|(_, r)| r.session == "codex:t1")
     );
+    // A repeat asking to continue from another message is another request.
+    let other_at = Continuation {
+        at: Some("message:claude-code:u2"),
+        ..continuation("codex")
+    };
+    let refused = serde_json::to_value(
+        super::resume_in(&d.daemon, &invocation(&d), &other_at)
+            .unwrap_or_else(|failure| failure.answer()),
+    )
+    .unwrap();
+    assert!(refused.get("error").is_some(), "{refused}");
+    // A repeat that asks to stop the source, when the first call never got
+    // to its interrupt, interrupts nothing now and says so.
+    let stop = Continuation {
+        stop_source: true,
+        ..continuation("codex")
+    };
+    let repeated =
+        crate::test_answers::json(super::resume_in(&d.daemon, &invocation(&d), &stop).unwrap());
+    assert_eq!(repeated["session"], "codex:t1");
+    assert_eq!(
+        repeated["stop_source"]["error"]["kind"], "refused",
+        "{repeated}"
+    );
+    assert!(
+        super::accepted_act(&d.daemon, &invocation(&d), &format!("{request_id}-stop"))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(turns(fixture.path()).len(), 1);
 }
 
 /// A role address resolves to a running instance, else starts one where
@@ -976,4 +1006,49 @@ fn a_start_request_id_names_one_start_and_unaccepted_sessions_end() {
     );
     let archived = std::fs::read_to_string(fixture.path().join("archived")).unwrap();
     assert!(archived.contains("\"t2\""), "{archived}");
+}
+
+/// A role start repeated after the role was edited repeats the start it
+/// accepted, which ran the revision of then, and starts nothing.
+#[test]
+fn a_role_start_repeats_after_the_role_is_edited() {
+    use polylogue_model::annotation::{AnnotationKind, NewAnnotation};
+    let d = test_daemon::start_with_clock("role edit", at("2026-03-01T10:05:00Z"));
+    let fixture = hosted_codex(&d);
+    let work = tempfile::tempdir().unwrap();
+    let define = |instructions: &str| {
+        author(
+            &d.daemon,
+            &invocation(&d),
+            polylogue_store::user_writes::new_request_id(),
+            UserWrite::Assert {
+                annotations: vec![NewAnnotation {
+                    kind: AnnotationKind::Role,
+                    key: Some("reviewer".into()),
+                    value: Some(json!({"instructions": instructions, "harness": "codex"})),
+                    valid_until: None,
+                    links: vec![],
+                }],
+            },
+        )
+        .unwrap();
+    };
+    define("Review diffs.");
+    let start = || {
+        crate::test_answers::ok(
+            crate::test_daemon::Call::new(
+                "start",
+                json!({"role": "reviewer", "cwd": work.path(), "text": "look at the store"}),
+            )
+            .id("role-start")
+            .authorship(invocation(&d).authorship)
+            .answer(&d.daemon),
+        )
+    };
+    let first = start();
+    define("Review diffs for data safety.");
+    let repeated = start();
+    assert_eq!(repeated["session"], first["session"]);
+    assert_eq!(repeated["role"], "reviewer");
+    assert_eq!(turns(fixture.path()).len(), 1);
 }

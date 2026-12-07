@@ -42,8 +42,9 @@ impl EventUse {
 ///   ingest attribute a subagent's events to the process's session.
 /// - Context and authorship follow the subagent: Claude Code names its
 ///   subagent sessions `agent-<agent_id>`, Codex names a subagent thread by
-///   its own ID, which is the `agent_id`. Gemini CLI and Hermes send no
-///   subagent identity, so their events are the payload's session's.
+///   its own ID, which is the `agent_id`. Gemini CLI and Hermes have no
+///   subagent rule: their main-thread events are the payload's session's,
+///   and an event that names a subagent is no one's (`None`).
 /// - A standing answer is the payload's session's: the harness reports a
 ///   subagent's permission request under its parent's session, so live
 ///   state shows the parent waiting and the operator answers the parent; a
@@ -54,24 +55,31 @@ pub(crate) fn session_for(
     harness: Harness,
     root: SessionId,
     agent_id: Option<&str>,
-) -> SessionId {
+) -> Option<SessionId> {
     let agent = agent_id.filter(|id| !id.is_empty());
-    let subagent = |native: String| {
-        SessionId::parse(&format!("{}:{native}", harness.origin())).unwrap_or_else(|_| root.clone())
-    };
+    let subagent =
+        |native: String| SessionId::parse(&format!("{}:{native}", harness.origin())).ok();
     match (purpose, harness, agent) {
-        (EventUse::Capture | EventUse::StandingAnswer, _, _) => root,
+        (EventUse::Capture | EventUse::StandingAnswer, _, _) => Some(root),
         (EventUse::Context | EventUse::Authorship, Harness::ClaudeCode, Some(agent)) => {
             subagent(format!("agent-{agent}"))
         }
         (EventUse::Context | EventUse::Authorship, Harness::Codex, Some(agent)) => {
             subagent(agent.to_owned())
         }
+        // A subagent of a harness whose subagents have no rule here is no
+        // one's: its event takes no mail and names no author, rather than
+        // being taken for its parent.
+        (
+            EventUse::Context | EventUse::Authorship,
+            Harness::GeminiCli | Harness::Hermes,
+            Some(_),
+        ) => None,
         (
             EventUse::Context | EventUse::Authorship,
             Harness::ClaudeCode | Harness::Codex | Harness::GeminiCli | Harness::Hermes,
-            _,
-        ) => root,
+            None,
+        ) => Some(root),
     }
 }
 

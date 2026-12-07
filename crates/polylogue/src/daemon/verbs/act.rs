@@ -132,6 +132,10 @@ fn send(
     targets: &[String],
     call: &Call<'_>,
 ) -> Result<Answered<SendReport>, Failure> {
+    // Several targets are several even when the sender is among them: the
+    // rest are sent to as a group (ended ones skipped), never as one named
+    // alone, which would resume it.
+    let several = targets.len() > 1;
     // The sender is never its own recipient: among several it is left out;
     // alone, its act refuses it.
     let me = match &call.invocation.authorship.author {
@@ -148,7 +152,6 @@ fn send(
         targets.to_vec()
     };
     let targets = targets.as_slice();
-    let several = targets.len() > 1;
     let mut report = SendReport {
         reached: Vec::new(),
         skipped: Vec::new(),

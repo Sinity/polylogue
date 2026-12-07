@@ -177,7 +177,7 @@ impl Process {
                     harness,
                     root,
                     agent.as_deref(),
-                );
+                )?;
                 AgentSession::new(
                     Harness::new(session.origin().as_str().to_owned())?,
                     session.native().to_string(),

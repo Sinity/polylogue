@@ -367,3 +367,91 @@ fn last_answer_skips_blank_model_text_and_reads_back_only_that_far() {
         None
     );
 }
+
+/// Every read of deliveries that feeds an act or a brief sees only those
+/// accepted here: the same deliveries marked restored (history) are seen by
+/// none of them, and by the history reads still.
+#[test]
+fn reads_that_feed_acts_and_briefs_see_only_deliveries_accepted_here() {
+    use polylogue_model::{DeliveryEvent as E, DeliverySender as S};
+    let archive = WriterArchive::new();
+    let deliver = |id: &str, sender: S, event: E, text: &str, refs: Vec<String>| {
+        archive
+            .writer
+            .archive()
+            .user(operator_request(
+                id.into(),
+                UserWrite::Deliver(Delivery {
+                    recipient_kind: "session".into(),
+                    recipient_id: Some("claude-code:s1".into()),
+                    sender,
+                    event,
+                    cwd: Some("/work/proj".into()),
+                    text: text.into(),
+                    refs,
+                    left_out: vec![],
+                    read_position: None,
+                }),
+            ))
+            .unwrap();
+    };
+    deliver("message", S::Send, E::Message, "hello", vec![]);
+    deliver("notice", S::Signal, E::Notice, "a notice", vec![]);
+    deliver(
+        "answer",
+        S::Act,
+        E::Control,
+        r#"{"standing":true,"tool":"Bash","input":{}}"#,
+        vec![],
+    );
+    deliver(
+        "start",
+        S::Act,
+        E::FirstTurn,
+        "delivery:start\nreview",
+        vec!["role:reviewer".into()],
+    );
+    let pool = crate::ReadPool::open(&archive.archive).unwrap();
+    type Seen = (usize, usize, usize, usize, usize);
+    let seen = || -> Seen {
+        let reader = pool.reader().unwrap();
+        (
+            reader
+                .pending_hook_deliveries("claude-code:s1")
+                .unwrap()
+                .len(),
+            reader.standing_answers("claude-code:s1").unwrap().len(),
+            reader
+                .sessions_with_pending_hook_deliveries()
+                .unwrap()
+                .len(),
+            reader.sessions_started_with("role:reviewer").unwrap().len(),
+            reader
+                .pending_notice_candidates(&["/work/proj".into()], Some("claude-code:s1"))
+                .unwrap()
+                .0
+                .len(),
+        )
+    };
+    assert_eq!(seen(), (2, 1, 1, 1, 1));
+    let register = rusqlite::Connection::open_in_memory().unwrap();
+    crate::source::attach_writable(
+        &register,
+        &archive.archive.paths,
+        crate::source::ArchiveSchema::Authored,
+    )
+    .unwrap();
+    register
+        .execute("UPDATE authored.delivery SET execution='historical'", [])
+        .unwrap();
+    assert_eq!(seen(), (0, 0, 0, 0, 0));
+    assert_eq!(
+        pool.reader()
+            .unwrap()
+            .deliveries_to("claude-code:s1")
+            .unwrap()
+            .len(),
+        4,
+        "history reads still list them"
+    );
+}
