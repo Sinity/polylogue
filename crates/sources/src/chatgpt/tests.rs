@@ -678,7 +678,7 @@ fn files_an_answer_links_in_its_sandbox_are_file_blocks_to_fetch() {
             node("n-a", Some("n-u"), answer),
         ],
     );
-    let step = export(&[c.clone()]);
+    let step = export(std::slice::from_ref(&c));
     let files = |index: usize| -> Vec<(Option<String>, Option<String>, Option<String>)> {
         step.output.messages[index]
             .message
