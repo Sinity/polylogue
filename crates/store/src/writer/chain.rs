@@ -409,13 +409,6 @@ fn write_parse(
 ) -> Result<()> {
     let mut steps = ChainAppends::new(input, chain, length);
     let mut reader = BufReader::new(std::fs::File::open(&replacement.path)?);
-    let mut replaced_events = None;
-    if let Some(first) = read_append(&mut reader)? {
-        if first.delivery.is_none() {
-            replaced_events = Some(parses::ReplacedEvents::load(tx, &input.id, chain)?);
-        }
-        steps.remember(&w, &first)?;
-    }
     while let Some(step) = read_append(&mut reader)? {
         steps.remember(&w, &step)?;
     }
@@ -423,9 +416,5 @@ fn write_parse(
     while let Some(mut step) = read_append(&mut reader)? {
         steps.write(tx, &w, &mut step, touched)?;
     }
-    steps.finish()?;
-    if let Some(events) = replaced_events {
-        events.finish(tx, input, chain, touched)?;
-    }
-    Ok(())
+    steps.finish()
 }

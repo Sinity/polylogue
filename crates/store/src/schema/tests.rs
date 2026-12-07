@@ -130,7 +130,7 @@ fn a_changed_rule_recreates_that_group_and_its_dependents_only() {
     assert_eq!(check_groups(&conn).unwrap(), GroupCheck::Current);
     conn.execute("INSERT INTO input_key(id) VALUES ('kept')", [])
         .unwrap();
-    versions.get_mut("session").unwrap().rule += 1;
+    versions.get_mut("parse").unwrap().rule += 1;
     crate::meta_set(
         &conn,
         "group_versions",
@@ -139,7 +139,7 @@ fn a_changed_rule_recreates_that_group_and_its_dependents_only() {
     .unwrap();
     assert_eq!(
         check_groups(&conn).unwrap(),
-        GroupCheck::Recompute(vec!["session", "summary", "live", "search"])
+        GroupCheck::Recompute(vec!["parse", "summary", "live", "search"])
     );
     let kept: i64 = conn
         .query_row("SELECT count(*) FROM input_key", [], |r| r.get(0))
@@ -149,7 +149,7 @@ fn a_changed_rule_recreates_that_group_and_its_dependents_only() {
         crate::meta_get(&conn, "recompute_queue")
             .unwrap()
             .as_deref(),
-        Some(r#"["session","summary","live","search"]"#)
+        Some(r#"["parse","summary","live","search"]"#)
     );
 }
 
@@ -182,7 +182,7 @@ fn a_parse_recompute_starts_the_import_scan_over() {
     .unwrap();
     assert_eq!(
         check_groups(&conn).unwrap(),
-        GroupCheck::Recompute(vec!["parse", "session", "summary", "live", "search"])
+        GroupCheck::Recompute(vec!["parse", "summary", "live", "search"])
     );
     let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
     assert_eq!(count("SELECT count(*) FROM import_member"), 0);

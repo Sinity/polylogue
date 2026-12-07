@@ -22,7 +22,7 @@ fn sessions(w: &ClaudeHome) -> Vec<(String, Vec<String>)> {
 }
 
 #[test]
-fn a_session_group_recomputed_after_a_rule_change_equals_its_first_fill() {
+fn sessions_parsed_again_after_a_rule_change_equal_their_first_fill() {
     let w = ClaudeHome::new();
     for n in 0..4 {
         let session = format!("s{n}");
@@ -39,7 +39,8 @@ fn a_session_group_recomputed_after_a_rule_change_equals_its_first_fill() {
     }
     let before = sessions(&w);
     assert_eq!(before.len(), 4);
-    // As if this build's composition rules were newer than the index's.
+    // As if this build's composition rules were newer than the index's:
+    // the session rows hold their statements, so the chains are parsed again.
     {
         let index = rusqlite::Connection::open(w.index_db()).unwrap();
         let stored: String = index
@@ -50,8 +51,8 @@ fn a_session_group_recomputed_after_a_rule_change_equals_its_first_fill() {
             )
             .unwrap();
         let mut versions: serde_json::Value = serde_json::from_str(&stored).unwrap();
-        let rule = versions["session"]["rule"].as_u64().unwrap();
-        versions["session"]["rule"] = serde_json::json!(rule + 1);
+        let rule = versions["parse"]["rule"].as_u64().unwrap();
+        versions["parse"]["rule"] = serde_json::json!(rule + 1);
         index
             .execute(
                 "UPDATE meta SET value = ?1 WHERE key = 'group_versions'",

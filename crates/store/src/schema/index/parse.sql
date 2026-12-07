@@ -1,6 +1,6 @@
--- index/index.db, group `parse`: each chain's parse and the content it owns.
--- Every row carries the input and chain whose records state it; replacing a
--- chain's parse deletes its rows and inserts the new ones in one transaction.
+-- index/index.db, group `parse`: each chain's parse, the content it owns,
+-- and (session.sql) the session rows composed from the parses. Every
+-- statement of a parse names the input and chain whose records make it.
 -- Recomputed by making chains pending (GROUPS.md).
 
 -- One chain's parse state: no row (not parsed), parsed to a length under a
@@ -105,31 +105,6 @@ CREATE TABLE message_alias (
   PRIMARY KEY (input_pk, chain, name)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX message_alias_name ON message_alias(name);
-
--- One chain's parse of an event; content is the encoded event, then its data.
-CREATE TABLE event_parse (
-  pk                INTEGER PRIMARY KEY AUTOINCREMENT,
-  input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
-  chain             INTEGER NOT NULL,
-  event_id          TEXT NOT NULL,
-  session_id        TEXT,
-  route             TEXT NOT NULL,
-  position          INTEGER NOT NULL,
-  source_start      INTEGER,
-  source_length     INTEGER CHECK (source_length >= 0),
-  after_message_id  TEXT,
-  kind              TEXT NOT NULL,
-  at                INTEGER,
-  hash              BLOB NOT NULL,
-  imported_sources  TEXT NOT NULL CHECK (json_valid(imported_sources)),
-  content_group     INTEGER NOT NULL REFERENCES content_group(id),
-  content_start     INTEGER NOT NULL,
-  content_length    INTEGER NOT NULL,
-  data_length       INTEGER NOT NULL,
-  UNIQUE (input_pk, chain, event_id)
-) STRICT;
-CREATE INDEX event_parse_session ON event_parse(session_id) WHERE session_id IS NOT NULL;
-CREATE INDEX event_parse_group ON event_parse(content_group);
 
 -- One chain's statement of a link between two sessions.
 CREATE TABLE link_parse (
@@ -368,9 +343,9 @@ CREATE TABLE content_group_key (
   id                INTEGER NOT NULL,        -- content_group.id
   PRIMARY KEY (key, id)
 ) STRICT, WITHOUT ROWID;
-CREATE TABLE event_parse_key (
-  key               INTEGER NOT NULL,        -- the first eight bytes of the hash of event_parse.event_id
-  id                INTEGER NOT NULL,        -- event_parse.pk
+CREATE TABLE event_key (
+  key               INTEGER NOT NULL,        -- the first eight bytes of the hash of event.id
+  id                INTEGER NOT NULL,        -- event.pk
   PRIMARY KEY (key, id)
 ) STRICT, WITHOUT ROWID;
 

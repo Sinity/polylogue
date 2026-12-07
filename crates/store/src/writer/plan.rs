@@ -67,11 +67,6 @@ pub struct PartPlan {
     pub(in crate::writer) repacked: HashMap<usize, crate::content::RepackedGroup>,
     /// What the read found of each session the fresh messages are in.
     pub(in crate::writer) sessions: HashMap<String, SessionFacts>,
-    /// The events no other parse states, by their place in the part's
-    /// output, each with the ID it was planned under.
-    pub(in crate::writer) fresh_events: Vec<(usize, String)>,
-    /// The session order of each stored message a fresh event follows.
-    pub(in crate::writer) followed: HashMap<String, Vec<u8>>,
 }
 
 /// What a plan read of one session's stored rows.
@@ -248,9 +243,7 @@ pub(in crate::writer) fn plan_batch(
     batch: &mut super::Batch,
 ) -> Result<()> {
     if !batch.parse.iter().any(|part| {
-        part.planned.is_none()
-            && part.prepared.released
-            && !(part.output.messages.is_empty() && part.output.events.is_empty())
+        part.planned.is_none() && part.prepared.released && !part.output.messages.is_empty()
     }) {
         return Ok(());
     }
@@ -288,8 +281,7 @@ pub(in crate::writer) fn plan(
     part: &super::ParsePart,
     replaced: Option<&BTreeMap<(String, String), ChangedMessage>>,
 ) -> Result<Option<PartPlan>> {
-    if !part.prepared.released || (part.output.messages.is_empty() && part.output.events.is_empty())
-    {
+    if !part.prepared.released || part.output.messages.is_empty() {
         return Ok(None);
     }
     let mut plan = PartPlan {
@@ -302,8 +294,6 @@ pub(in crate::writer) fn plan(
         shared_content: HashMap::new(),
         repacked: HashMap::new(),
         sessions: HashMap::new(),
-        fresh_events: Vec::new(),
-        followed: HashMap::new(),
     };
     if let Some(replaced) = replaced {
         let mut reader = crate::content::Reader::with_group_cache();
@@ -323,7 +313,6 @@ pub(in crate::writer) fn plan(
             known: HashMap::new(),
         };
         fresh_messages(conn, input, part, &mut plan, &mut plain)?;
-        fresh_events(conn, part, &mut plan, &mut plain)?;
     }
     repack_shared_content(part, &mut plan)?;
     Ok(Some(plan))
@@ -489,86 +478,6 @@ fn composed_alone(
         };
     }
     Ok(true)
-}
-
-/// The events of `part` only it states, in sessions shown under their own
-/// names, with the place of each stored message one of them follows.
-fn fresh_events(
-    conn: &Connection,
-    part: &super::ParsePart,
-    plan: &mut PartPlan,
-    plain: &mut PlainSessions<'_>,
-) -> Result<()> {
-    let mut named = Vec::new();
-    for (index, event) in part.output.events.iter().enumerate() {
-        // An event about its input is named by its chain, which a plan made
-        // before the bytes are stored does not know; an imported event keeps
-        // the sources its earlier statements gave.
-        if event.session.is_none() || part.output.imported_events.contains_key(&index) {
-            continue;
-        }
-        let id = match part.output.event_ids.get(&index) {
-            Some(id) => id.clone(),
-            None => part.prepared.events[index].content_id.clone(),
-        };
-        named.push((index, id));
-    }
-    if named.is_empty() {
-        return Ok(());
-    }
-    let ids: Vec<String> = named.iter().map(|(_, id)| id.clone()).collect();
-    let mut times = HashMap::<&str, usize>::new();
-    for id in &ids {
-        *times.entry(id).or_default() += 1;
-    }
-    // An event some parse states, or one still shown: a chain being
-    // replaced has lost its parse rows while its events still show theirs,
-    // until the replacement ends and compares them.
-    let wanted: Vec<&[u8]> = ids.iter().map(String::as_bytes).collect();
-    let mut taken = HashSet::<String>::new();
-    for kind in [
-        crate::row_keys::Keyed::EventParse,
-        crate::row_keys::Keyed::Event,
-    ] {
-        taken.extend(
-            crate::row_keys::read(conn, kind, &wanted)?
-                .into_keys()
-                .filter_map(|id| String::from_utf8(id).ok()),
-        );
-    }
-    let fresh_messages: HashSet<&str> = plan.fresh.iter().map(|m| m.id.as_str()).collect();
-    let mut followed = BTreeSet::new();
-    for (index, id) in &named {
-        if times[id.as_str()] > 1 || taken.contains(id) {
-            continue;
-        }
-        let event = &part.output.events[*index];
-        let after = event.after.as_ref().map(ToString::to_string);
-        let mut sessions: Vec<String> = event.session.iter().map(ToString::to_string).collect();
-        sessions.extend(after.as_deref().and_then(message_session));
-        let mut renamed = false;
-        for session in &sessions {
-            renamed |= !plain.is(session)?;
-        }
-        if renamed {
-            continue;
-        }
-        if let Some(after) = after
-            && !fresh_messages.contains(after.as_str())
-        {
-            followed.insert(after);
-        }
-        plan.fresh_events.push((*index, id.clone()));
-    }
-    let followed: Vec<String> = followed.into_iter().collect();
-    plan.followed.extend(for_keys(
-        conn,
-        "SELECT id, session_order FROM message WHERE id IN (SELECT value FROM json_each(?1))",
-        &followed,
-        None,
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
-    )?);
-    Ok(())
 }
 
 /// Composes the messages of `part` that their own parse alone composes

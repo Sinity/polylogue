@@ -51,7 +51,7 @@ pub const IGNORED: &[Ignored] = &[
         reason: "a text is stored in the content group of the first parse that brought it, which follows arrival order; its hash, length and stored bytes are compared",
     },
     Ignored {
-        table: "text_key, content_group_key, event_key, event_parse_key, row_key_state, shown_row_key_state",
+        table: "text_key, content_group_key, event_key, row_key_state",
         column: "*",
         reason: "which texts and content groups are merged into their key tables follows when rounds ran; that each hash has one row is seen in the rows that name texts and groups",
     },
@@ -61,7 +61,7 @@ pub const IGNORED: &[Ignored] = &[
         reason: "content is packed into one group per parsed part, and a text into the group of the first parse that brought it, so which groups exist follows how files were divided and in which order they arrived; every row that names a piece of a group is compared by the piece's bytes instead",
     },
     Ignored {
-        table: "block, event, event_parse, message_parse",
+        table: "block, event, event_other_parse, message_parse",
         column: "content_group, content_start",
         reason: "where the piece lies in its group; the bytes there are compared",
     },
@@ -111,7 +111,7 @@ pub const IGNORED: &[Ignored] = &[
         reason: "snapshots of the file walk stamped with the time of the run",
     },
     Ignored {
-        table: "removed_session",
+        table: "vanished_session",
         column: "*",
         reason: "sessions that existed for a while and left, which follows arrival order",
     },
@@ -134,14 +134,12 @@ const SKIPPED_TABLES: &[&str] = &[
     "file_walk",
     "file_census",
     "summary_resume",
-    "removed_session",
+    "vanished_session",
     "content_group",
     "text_key",
     "content_group_key",
     "event_key",
-    "event_parse_key",
     "row_key_state",
-    "shown_row_key_state",
     "field_shape_occurrence",
 ];
 
@@ -159,7 +157,7 @@ fn column_expression(table: &str, column: &str) -> Option<String> {
         (_, "pk") => None,
         ("text", "id" | "group_id" | "start") => None,
         (
-            "block" | "event" | "event_parse" | "message_parse",
+            "block" | "event" | "event_other_parse" | "message_parse",
             "content_group" | "content_start",
         ) => None,
         ("field_shape_parse", "state") => None,
@@ -201,7 +199,7 @@ fn column_expression(table: &str, column: &str) -> Option<String> {
 /// over the table aliased `t`.
 fn content_expression(table: &str) -> Option<&'static str> {
     match table {
-        "block" | "event" | "event_parse" => Some(
+        "block" | "event" | "event_other_parse" => Some(
             "(SELECT pl_content(pl_group_body(body, at, length), t.content_start, t.content_length + coalesce(t.data_length, 0))
               FROM content_group WHERE id = t.content_group)",
         ),

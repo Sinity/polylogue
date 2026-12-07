@@ -39,18 +39,16 @@ pub(crate) enum Keyed {
     Text,
     Group,
     Event,
-    EventParse,
 }
 
 impl Keyed {
-    const ALL: [Self; 4] = [Self::Text, Self::Group, Self::Event, Self::EventParse];
+    const ALL: [Self; 3] = [Self::Text, Self::Group, Self::Event];
 
     fn table(self) -> &'static str {
         match self {
             Self::Text => "text",
             Self::Group => "content_group",
             Self::Event => "event",
-            Self::EventParse => "event_parse",
         }
     }
 
@@ -64,24 +62,21 @@ impl Keyed {
             Self::Text => "text_key",
             Self::Group => "content_group_key",
             Self::Event => "event_key",
-            Self::EventParse => "event_parse_key",
         }
     }
 
-    /// The table that says how far the key table is filled: one per group
-    /// of index tables, so a group made again starts its key tables again.
+    /// The table that says how far each key table is filled. It is in the
+    /// keyed tables' group, so a group made again starts its key tables
+    /// again.
     fn state(self) -> &'static str {
-        match self {
-            Self::Text | Self::Group | Self::EventParse => "row_key_state",
-            Self::Event => "shown_row_key_state",
-        }
+        "row_key_state"
     }
 
     /// The column that is the row's key.
     fn row(self) -> &'static str {
         match self {
             Self::Text | Self::Group => "id",
-            Self::Event | Self::EventParse => "pk",
+            Self::Event => "pk",
         }
     }
 
@@ -90,7 +85,6 @@ impl Keyed {
         match self {
             Self::Text | Self::Group => "hash",
             Self::Event => "id",
-            Self::EventParse => "event_id",
         }
     }
 

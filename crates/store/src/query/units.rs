@@ -982,7 +982,7 @@ static CHANGES: UnitSpec = UnitSpec {
            cs.commit_number AS changed, cs.live_commit_number AS live_changed, cs.summary_commit_number AS summary_changed, \
            NULL AS annotation_kind, 'session:' || cs.id AS target FROM session cs \
          UNION ALL SELECT 'removed', rs.session_id, NULL, rs.commit_number, rs.commit_number, NULL, NULL, NULL, 'session:' || rs.session_id \
-           FROM removed_session rs \
+           FROM vanished_session rs \
          UNION ALL SELECT 'annotation', cn.id, NULL, cn.commit_number, NULL, NULL, NULL, cn.kind, pl_reference('annotation', cn.root) \
            FROM authored.annotation cn \
 ) {r}",

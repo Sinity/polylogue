@@ -178,7 +178,7 @@ fn rows(w: &TestArchive, groups: &[&str]) -> Vec<String> {
             out.extend(found);
         }
         if *group == "live" {
-            // Live facts are columns of the session row (group `session`),
+            // Live facts are columns of the session row (group `parse`),
             // which the live recompute clears and replays.
             let mut live: Vec<String> = conn
                 .prepare("SELECT json_array(id, live_facts, live_last_at) FROM session")
@@ -255,7 +255,7 @@ fn recomputed(w: TestArchive, group: &str) -> (TestArchive, Vec<String>) {
     drop(conn);
     let (archive, lock) = Archive::open_or_create(&root).unwrap();
     let writer = Writer::start(&archive).unwrap();
-    let mut w = TestArchive {
+    let w = TestArchive {
         writer,
         _lock: lock,
         archive,
@@ -263,29 +263,13 @@ fn recomputed(w: TestArchive, group: &str) -> (TestArchive, Vec<String>) {
     };
     let mut groups = Vec::new();
     let mut steps = 0;
-    let mut resumed_detached = false;
     while let Some(progress) = w.writer.recompute_step(1).unwrap() {
         if groups.last() != Some(&progress.group) {
             groups.push(progress.group);
         }
         steps += 1;
         assert!(steps < 1_000, "the recompute does not end");
-        if group == "session" && !resumed_detached {
-            let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
-            if crate::meta_get(
-                &conn,
-                crate::schema::groups::SESSION_RECORD_RECOMPUTE_CURSOR,
-            )
-            .unwrap()
-            .is_some()
-            {
-                w.writer.stop();
-                w.writer = Writer::start(&w.archive).unwrap();
-                resumed_detached = true;
-            }
-        }
     }
-    assert!(group != "session" || resumed_detached);
     settled(&w);
     (w, groups)
 }
@@ -305,54 +289,6 @@ fn check(group: &str, dropped: &[&str]) {
             "{group} recompute differs from a fresh fill:\nmissing {missing:#?}\nextra {extra:#?}"
         );
     }
-}
-
-#[test]
-fn a_session_recompute_equals_a_fresh_fill() {
-    check("session", &["session", "summary", "live", "search"]);
-}
-
-#[test]
-fn session_recompute_resumes_with_each_stated_session_scheduled_once() {
-    let mut w = test_archive();
-    for (input, sessions, activity) in [
-        ("new", &["shared"][..], 3),
-        ("middle", &["other"][..], 2),
-        ("old", &["shared"][..], 1),
-    ] {
-        let mut read = batch(input, Route::Live, 0, Vec::new(), sessions);
-        read.observation.as_mut().unwrap().seen_at_ms = activity;
-        w.store_reading(read, Some(&SOURCE_RECORD)).unwrap();
-    }
-    w.writer.again(Again::Group("session".into())).unwrap();
-    assert_eq!(w.writer.recompute_step(1).unwrap().unwrap().done, 1);
-    w.writer.stop();
-    let TestArchive {
-        writer,
-        archive,
-        _lock,
-        _dir,
-    } = w;
-    let root = archive.root.clone();
-    let index = archive.index_db();
-    drop((writer, archive, _lock));
-    let conn = Connection::open(index).unwrap();
-    let remaining: String = conn
-        .query_row("SELECT session_id FROM session_recompute", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(remaining, sid("other").to_string());
-    conn.execute(
-        "UPDATE catch_up_order SET observed_at = 4 WHERE input = 'middle'",
-        [],
-    )
-    .unwrap();
-    drop(conn);
-
-    let (archive, _lock) = Archive::open_or_create(&root).unwrap();
-    let mut writer = Writer::start(&archive).unwrap();
-    assert_eq!(writer.recompute_step(1).unwrap().unwrap().done, 2);
-    assert!(writer.recompute_step(1).unwrap().is_none());
-    writer.stop();
 }
 
 #[test]
@@ -388,7 +324,7 @@ fn a_search_recompute_equals_a_fresh_fill() {
 #[test]
 fn invalid_search_files_recompute_search_and_keep_the_index() {
     let fresh = filled();
-    let expected = rows(&fresh, &["session", "search"]);
+    let expected = rows(&fresh, &["parse", "search"]);
     let TestArchive {
         mut writer,
         _lock,
@@ -420,5 +356,5 @@ fn invalid_search_files_recompute_search_and_keep_the_index() {
     }
     assert_eq!(queued, ["search"]);
     settled(&w);
-    assert_eq!(rows(&w, &["session", "search"]), expected);
+    assert_eq!(rows(&w, &["parse", "search"]), expected);
 }

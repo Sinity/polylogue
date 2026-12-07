@@ -130,10 +130,16 @@ fn an_event_replacing_the_last_row_during_a_merge_stays_findable() {
     conn.execute("INSERT INTO input_key(id) VALUES ('row keys test')", [])
         .unwrap();
     let input = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO content_group(id,hash,length,body) VALUES (1,X'01',1,X'00')",
+        [],
+    )
+    .unwrap();
     let insert = |id: &str| {
         conn.execute(
-            "INSERT INTO event(id,position,kind,input_pk,content_group,content_start,content_length,data_length)
-             VALUES (?1,0,'message',?2,1,0,0,0)",
+            "INSERT INTO event(id,position,kind,input_pk,source_chain,route,hash,content_group,content_start,
+                 content_length,data_length)
+             VALUES (?1,0,'message',?2,1,'live',X'00',1,0,0,0)",
             params![id, input],
         )
         .unwrap();

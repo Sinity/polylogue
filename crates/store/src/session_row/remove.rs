@@ -8,7 +8,7 @@ pub(crate) fn remove(i: &Connection, pk: i64, id: &str, counter: i64) -> Result<
     // The completion/change feed shares this replacement transaction's index
     // counter. It is derived index metadata, separate from source commits.
     i.execute(
-        "INSERT INTO removed_session(session_id,commit_number) VALUES (?1,?2)
+        "INSERT INTO vanished_session(session_id,commit_number) VALUES (?1,?2)
          ON CONFLICT(session_id) DO UPDATE SET commit_number=excluded.commit_number",
         params![id, counter],
     )?;

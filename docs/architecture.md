@@ -526,8 +526,7 @@ which it advances. Bytes stored without parsed rows change nothing in the
 index: whether their chain is pending is judged from its state and the
 archive's facts.
 
-One connection writes the index's parse and session groups: the index
-writer's. Session summaries and full-text entries are computed beside it, so
+One connection writes the index's parse group: the index writer's. Session summaries and full-text entries are computed beside it, so
 no write waits on another writer's lock.
 
 **Memory is bounded by streaming.** Memory does not grow with the number of
@@ -615,11 +614,10 @@ open path does only that work:
 | Group | Holds | Depends on |
 |---|---|---|
 | `base` | the index's meta, the key of each input, earlier runs' stage rates | — |
-| `parse` | each chain's state, its parse rows, texts and content groups, field shapes | `base` |
-| `session` | sessions, messages, blocks, tool calls, events, documents, links, composed from the parses | `parse` |
-| `summary` | session summaries, transcript lines | `session` |
-| `live` | live intervals and processes | `session` |
-| `search` | search membership, the tool-call trigram index, alternate text, and the full-text files | `session` |
+| `parse` | each chain's state and what its parse states, texts and content groups, field shapes, and the sessions, messages, blocks, tool calls, events, documents and links composed from the parses | `base` |
+| `summary` | session summaries, transcript lines | `parse` |
+| `live` | live intervals and processes | `parse` |
+| `search` | search membership, the tool-call trigram index, alternate text, and the full-text files | `parse` |
 | `capture_facts` | inputs' activity order, side files and the sessions they belong to, repositories, import members, the last file walk and census | `base` |
 
 What a change costs:
@@ -628,17 +626,15 @@ What a change costs:
 |---|---|---|
 | a parser fix (one origin's parser version) | that origin's chains are parsed again, newest first | the earlier parses serve until each chain's new parse replaces it |
 | a session summary rule | that summary is computed again for every session, newest first | sessions show without that value until computed; replies say so |
-| a column added, a table or index renamed, a column dropped | an in-place step at open, in one transaction; no row recomputed | down for the restart |
-| what a group's rows mean (its rule version) | the group and the groups that depend on it are emptied and recomputed, newest first | the other groups serve; replies name what is missing |
+| a group's tables or what its rows mean (its SQL or its rule version) | the group and the groups that depend on it are emptied and recomputed, newest first; a stored group is never converted in place | the other groups serve; replies name what is missing |
 | the `base` group | rebuilding the index: catch-up from empty | recent sessions across source formats appear as their rows commit |
 | a table added to an archive file | added in place at open; stored rows are untouched | down for the restart |
 | anything else in an archive file | not done: archive files only gain tables, indexes and nullable columns | — |
 
 A group recompute runs at idle priority after live inputs. A stop during it
-leaves the group partly filled, and the next start continues it. A session
-group recompute schedules each stated session once by its newest input
-activity when the recompute starts. Each step composes its sessions from the
-parses present and removes that work in the same commit.
+leaves the group partly filled, and the next start continues it. The session
+rows are in the `parse` group because each holds what a chain states of it:
+they are made again by parsing the chains again, and from nothing else.
 
 ### Targets
 

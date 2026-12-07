@@ -1,6 +1,7 @@
 //! The session rows (session, message, message_route, block, tool_call,
 //! event, link, document) computed from the parses present
-//! (docs/architecture.md, composition). A transaction collects what its
+//! (docs/architecture.md, composition). An event's row carries the
+//! statement it is shown from ([`events`]). A transaction collects what its
 //! parses changed ([`ChangedNames`]); before it commits, the session rows of
 //! those things are computed again by the composition functions of
 //! [`super::compose`] and written where they differ from what is stored.
@@ -20,10 +21,14 @@ use polylogue_model::{FieldGroup, FinishState, MessageId, Route, SessionKind};
 use rusqlite::types::{ToSqlOutput, Value, ValueRef};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod events;
 mod fresh;
-pub(crate) use fresh::{
-    FreshEvent, FreshPart, Placed, insert as insert_fresh, insert_events as insert_fresh_events,
+mod links;
+pub(crate) use events::{ChangedEvent, Restated, event_parses};
+pub(in crate::writer) use events::{
+    withdraw_unrestated as withdraw_unrestated_events, write as write_events,
 };
+pub(crate) use fresh::{FreshPart, Placed, insert as insert_fresh};
 
 /// What composition writes with.
 pub(crate) struct Context<'a> {
@@ -259,9 +264,9 @@ struct CompositionWork<'a, 'c> {
     /// Calls whose pairing with a result is computed again: (session row,
     /// call ID).
     calls: BTreeSet<(i64, String)>,
-    /// Shown events to compose again because the message they follow moved:
-    /// (stated session, stated event ID).
-    events: BTreeSet<(Option<String>, String)>,
+    /// Shown events to compose again because the message they follow
+    /// moved, by the ID each is stated under.
+    events: BTreeSet<String>,
     written: u64,
     reader: crate::content::Reader,
 }
@@ -367,21 +372,6 @@ pub(super) fn block_facts(block: &Block) -> BlockFacts {
     }
 }
 
-/// One chain's parse of an event.
-#[derive(Debug, Clone)]
-struct EventRow {
-    input: String,
-    input_pk: i64,
-    chain: i64,
-    route: Route,
-    hash: Vec<u8>,
-    /// Its stored content: its fields, then its data.
-    piece: crate::content::ContentPiece,
-    seq: i64,
-    start: Option<i64>,
-    end: Option<i64>,
-}
-
 impl<'a, 'c> CompositionWork<'a, 'c> {
     fn new(context: &'a Context<'c>, ids: Identities<'c>) -> Self {
         Self {
@@ -413,6 +403,7 @@ impl<'c> CompositionWork<'_, 'c> {
             calls,
             released_texts,
             released_groups,
+            replaced: _,
             planned,
             planning: _,
             capture_counts_changed: _,
@@ -429,11 +420,7 @@ impl<'c> CompositionWork<'_, 'c> {
             shown_whole.insert(self.ids.session(stated)?);
         }
         let mut message_ids = BTreeMap::<String, WithContentPlace<()>>::new();
-        let mut event_work: BTreeMap<_, WithContentPlace<()>> = events
-            .into_iter()
-            .map(|event| (event, WithContentPlace::default()))
-            .collect();
-        let mut link_work = links;
+        let mut event_work = events;
         for ((_, message), change) in messages {
             let work = message_ids.entry(self.ids.message(&message)?).or_default();
             if let Some(place) = change.place {
@@ -457,29 +444,6 @@ impl<'c> CompositionWork<'_, 'c> {
                         .entry(self.ids.message(&message)?)
                         .or_default()
                         .record((group, start));
-                }
-                for row in self
-                    .tx()
-                    .prepare_cached(
-                        "SELECT session_id,event_id,content_group,content_start FROM event_parse
-                         WHERE session_id=?1",
-                    )?
-                    .query_map([id], |r| <(Option<String>, String, i64, i64)>::try_from(r))?
-                {
-                    let (session, event, group, start) = row?;
-                    event_work
-                        .entry((session, event))
-                        .or_default()
-                        .record((group, start));
-                }
-                for row in self
-                    .tx()
-                    .prepare_cached(
-                        "SELECT statement FROM link_parse WHERE parent_id=?1 UNION SELECT statement FROM link_parse WHERE child_id=?1",
-                    )?
-                    .query_map([id], |row| row.get::<_, Vec<u8>>(0))?
-                {
-                    link_work.insert(row?);
                 }
             }
             for message in self
@@ -507,75 +471,8 @@ impl<'c> CompositionWork<'_, 'c> {
         for event in std::mem::take(&mut self.events) {
             event_work.entry(event).or_default();
         }
-        let mut session_events = BTreeMap::<String, WithContentPlace<BTreeSet<String>>>::new();
-        for ((session, event), location) in event_work {
-            let (shown, stated) = self.session_event_id(&event)?;
-            if let Some(session) = session {
-                session_work.insert(self.ids.session(&session)?);
-            }
-            let shown = session_events.entry(shown).or_default();
-            if let Some(place) = location.at {
-                shown.record(place);
-            }
-            shown.value.extend(stated);
-        }
-        for session in &whole_sessions {
-            // An event a session shows that no parse states any more.
-            for id in self
-                .tx()
-                .prepare_cached(
-                    "SELECT e.id FROM event e JOIN session s ON s.pk=e.session_pk WHERE s.id=?1",
-                )?
-                .query_map([session], |row| row.get::<_, String>(0))?
-            {
-                let id = id?;
-                session_events
-                    .entry(id.clone())
-                    .or_default()
-                    .value
-                    .insert(id);
-            }
-        }
-        for (shown, stated) in in_content_order(session_events, !whole.is_empty()) {
-            self.compose_event(&shown, &stated)?;
-        }
-        let mut shown_links = BTreeMap::<Vec<u8>, BTreeSet<Vec<u8>>>::new();
-        for statement in link_work {
-            let shown = self.session_row_statement(&statement)?;
-            shown_links.entry(shown).or_default().insert(statement);
-        }
-        for session in &whole_sessions {
-            for row in self
-                .tx()
-                .prepare_cached(
-                    "SELECT parent_id,child_id,kind,reason,branch_point,spawning_call FROM link_statement WHERE parent_id=?1
-                     UNION SELECT parent_id,child_id,kind,reason,branch_point,spawning_call FROM link_statement WHERE child_id=?1",
-                )?
-                .query_map([session], |row| {
-                    <(String, String, String, Option<String>, Option<String>, Option<String>)>::try_from(row)
-                })?
-            {
-                let (parent, child, kind, reason, at, call) = row?;
-                let statement = serde_json::to_vec(&(parent, child, kind, reason, at, call))?;
-                shown_links.entry(statement.clone()).or_default().insert(statement);
-            }
-        }
-        let mut relations = BTreeSet::new();
-        for (shown, stated) in shown_links {
-            self.compose_link(&shown, &stated)?;
-            let (parent, child, kind, reason, ..): (
-                String,
-                String,
-                String,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-            ) = serde_json::from_slice(&shown)?;
-            relations.insert((parent, child, kind, reason));
-        }
-        for relation in relations {
-            self.resolve_links(relation)?;
-        }
+        self.compose_events(event_work, &whole_sessions)?;
+        self.compose_links(links, &whole_sessions)?;
         for document in documents {
             self.compose_document(&document)?;
         }
@@ -782,6 +679,7 @@ impl<'c> CompositionWork<'_, 'c> {
             return Ok(None);
         }
         if parses.len() == 1 && self.unchanged(shown, &parses[0], stored)? {
+            self.events_placed_in_input_by(shown)?;
             return Ok(Some(self.ids.session(&parses[0].session)?));
         }
         let (main, groups, mut value) = if parses.len() == 1 {
@@ -917,6 +815,7 @@ impl<'c> CompositionWork<'_, 'c> {
                     // reading written anew): its blocks name it there.
                     self.move_blocks(pk, &value.pieces)?;
                     self.context.changes.message(self.tx(), pk)?;
+                    self.events_placed_in_input_by(shown)?;
                     if before[CONTENT_COLUMNS..] != row[CONTENT_COLUMNS..] {
                         self.update_message(pk, &row)?;
                         self.events_after(shown, false)?;
@@ -1100,15 +999,33 @@ impl<'c> CompositionWork<'_, 'c> {
     fn events_after(&mut self, message: &str, placement: bool) -> Result<()> {
         let rows = self
             .tx()
-            .prepare_cached("SELECT pk,id FROM event WHERE after_message_id=?1")?
+            .prepare_cached(
+                "SELECT pk,coalesce(stated_id,id) FROM event WHERE after_message_id=?1",
+            )?
             .query_map([message], |row| <(i64, String)>::try_from(row))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (pk, id) in rows {
             if placement {
                 self.context.changes.event(self.tx(), pk)?;
             }
-            self.events.insert((None, id));
+            self.events.insert(id);
         }
+        Ok(())
+    }
+
+    /// The events that take their place in their input from the statement
+    /// a message is shown from are composed again: the statement may have
+    /// moved in its input while the message's row stayed as it was.
+    fn events_placed_in_input_by(&mut self, message: &str) -> Result<()> {
+        let ids = self
+            .tx()
+            .prepare_cached(
+                "SELECT coalesce(stated_id,id) FROM event
+                 WHERE after_message_id=?1 AND stated_position IS NOT NULL",
+            )?
+            .query_map([message], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        self.events.extend(ids);
         Ok(())
     }
 
@@ -1379,503 +1296,6 @@ impl<'c> CompositionWork<'_, 'c> {
         });
         best.map(|(.., body)| Ok(serde_json::from_str(&body)?))
             .transpose()
-    }
-
-    /// The ID an event is shown with, and the stated IDs whose parses may
-    /// show it.
-    fn session_event_id(&mut self, stated: &str) -> Result<(String, BTreeSet<String>)> {
-        let mut ids = BTreeSet::from([stated.to_owned()]);
-        let rows =
-            crate::row_keys::written_rows(self.tx(), crate::row_keys::Keyed::EventParse, stated)?;
-        type StoredContentRef = (Option<String>, Option<String>, crate::content::ContentPiece);
-        let stored: Option<StoredContentRef> = self
-            .tx()
-            .prepare_cached(
-                "SELECT session_id,after_message_id,content_group,content_start,
-                        content_length,data_length FROM event_parse
-                 WHERE rowid IN (SELECT value FROM json_each(?1)) LIMIT 1",
-            )?
-            .query_row([&rows], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    crate::content::ContentPiece::of(r, 2)?,
-                ))
-            })
-            .optional()?;
-        let Some((Some(session), after, piece)) = stored else {
-            return Ok((stated.to_owned(), ids));
-        };
-        // These coordinates are also stored in the body. Only a rewrite
-        // needs the body to determine its shown ID.
-        if self.ids.moved_event(&session, after.as_deref())?.is_none() {
-            return Ok((stated.to_owned(), ids));
-        }
-        let event = parses::read_event(self.tx(), &mut self.reader, piece)?;
-        let (_, shown) = self.ids.event(&event, stated)?;
-        ids.insert(shown.clone());
-        Ok((shown, ids))
-    }
-
-    /// The parses stating an event under `id`.
-    fn event_rows(&mut self, id: &str) -> Result<Vec<EventRow>> {
-        let rows =
-            crate::row_keys::written_rows(self.tx(), crate::row_keys::Keyed::EventParse, id)?;
-        Ok(self
-            .tx()
-            .prepare_cached(
-                "SELECT i.id,r.chain,r.input_pk,r.route,r.hash,r.position,r.source_start,r.source_start+r.source_length,
-                     r.content_group,r.content_start,r.content_length,r.data_length
-                 FROM event_parse r JOIN input_key i ON i.pk=r.input_pk
-                 WHERE r.rowid IN (SELECT value FROM json_each(?1))",
-            )?
-            .query_map([&rows], |r| {
-                Ok(EventRow {
-                    input: r.get(0)?,
-                    chain: r.get(1)?,
-                    input_pk: r.get(2)?,
-                    route: r.name(3)?,
-                    hash: r.get(4)?,
-                    seq: r.get(5)?,
-                    start: r.get(6)?,
-                    end: r.get(7)?,
-                    piece: crate::content::ContentPiece::of(r, 8)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
-    }
-
-    /// Composes one shown event: by route precedence, then value hash,
-    /// between each input's newest chain's parse.
-    fn compose_event(&mut self, shown: &str, stated: &BTreeSet<String>) -> Result<()> {
-        struct EventParseCandidate {
-            input: String,
-            chain: i64,
-            input_pk: i64,
-            route: Route,
-            hash: Vec<u8>,
-            event: Event,
-            seq: i64,
-            start: Option<i64>,
-            end: Option<i64>,
-            piece: crate::content::ContentPiece,
-        }
-        let mut found = Vec::new();
-        for id in stated {
-            for row in self.event_rows(id)? {
-                let event = parses::read_event(self.tx(), &mut self.reader, row.piece)?;
-                let (moved, id_shown) = self.ids.event(&event, id)?;
-                if id_shown != shown {
-                    continue;
-                }
-                found.push(EventParseCandidate {
-                    input: row.input,
-                    chain: row.chain,
-                    input_pk: row.input_pk,
-                    route: row.route,
-                    hash: row.hash,
-                    event: moved.unwrap_or(event),
-                    seq: row.seq,
-                    start: row.start,
-                    end: row.end,
-                    piece: row.piece,
-                });
-            }
-        }
-        self.facts
-            .keep_newest_chains(self.context.tx, &mut found, |r| (r.input_pk, r.chain))?;
-        found.sort_by(|a, b| (&a.input, a.chain).cmp(&(&b.input, b.chain)));
-        let shown_rows =
-            crate::row_keys::written_rows(self.tx(), crate::row_keys::Keyed::Event, shown)?;
-        let stored: Option<(i64, Option<i64>, crate::content::ContentPiece)> = self
-            .tx()
-            .prepare_cached(
-                "SELECT pk,session_pk,content_group,content_start,content_length,data_length
-                 FROM event WHERE pk IN (SELECT value FROM json_each(?1))",
-            )?
-            .query_row([&shown_rows], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    crate::content::ContentPiece::of(r, 2)?,
-                ))
-            })
-            .optional()?;
-        let winner = compose::value(
-            &found
-                .iter()
-                .map(|r| (r.route, r.hash.as_slice(), r.input.as_str()))
-                .collect::<Vec<_>>(),
-        );
-        let Some(winner) = winner.map(|n| &found[n]) else {
-            if let Some((pk, ..)) = stored {
-                self.context.changes.event(self.tx(), pk)?;
-                self.tx().execute("DELETE FROM event WHERE pk=?1", [pk])?;
-            }
-            return Ok(());
-        };
-        let after = winner.event.after.as_ref().map(ToString::to_string);
-        let seq = if winner.seq >= 0 {
-            winner.seq
-        } else {
-            match &after {
-                Some(after) => self.message_seq(after)?.unwrap_or(0),
-                None => 0,
-            }
-        };
-        let session_pk = match &winner.event.session {
-            Some(session) => Some(self.session_row(&session.to_string())?),
-            None => None,
-        };
-        let piece = winner.piece;
-        // An event without a time of its own takes the order time of the
-        // message it follows, as a message without one takes the time of
-        // the one before it: it stays in its place, and one appended to a
-        // long session changes the session from its end, not its start.
-        let order_time = match (winner.event.at, &after) {
-            (Some(at), _) => Some(at.unix_ms()),
-            (None, Some(after)) => self.message_order_time(after)?,
-            (None, None) => None,
-        };
-        let order = session_pk.map(|_| {
-            crate::encoding::message_order_key(
-                order_time,
-                &winner.input,
-                seq,
-                winner.start.unwrap_or(0),
-            )
-        });
-        let time = crate::encoding::TimeColumns::of(winner.event.at, winner.event.time_accuracy());
-        // A source range is stored as its start and length.
-        let length = winner.end.zip(winner.start).map(|(end, start)| end - start);
-        let key: &dyn rusqlite::ToSql = match &stored {
-            Some((pk, ..)) => pk,
-            None => &shown,
-        };
-        let values = params![
-            key,
-            session_pk,
-            seq,
-            after,
-            winner.event.kind,
-            time.at,
-            winner.input_pk,
-            winner.chain,
-            winner.start,
-            length,
-            piece.group,
-            piece.start,
-            piece.length,
-            piece.data_length,
-            order,
-            time.until,
-            time.precision_name(),
-        ];
-        match stored {
-            Some((pk, before_session, before)) => {
-                let same = self.tx().exists(
-                    "SELECT EXISTS(SELECT 1 FROM event WHERE pk=?12 AND id=?1 AND session_pk IS ?2 AND position IS ?3 AND after_message_id IS ?4
-                     AND kind IS ?5 AND at IS ?6 AND input_pk IS ?7 AND source_chain IS ?8 AND source_start IS ?9
-                     AND source_length IS ?10 AND session_order IS ?11)",
-                    params![shown, session_pk, seq, after, winner.event.kind,
-                        winner.event.at.map(Timestamp::unix_ms), winner.input_pk, winner.chain,
-                        winner.start, length, order, pk],
-                )?;
-                if same && before == piece {
-                    return Ok(());
-                }
-                // The same parse's content stored again elsewhere moves the
-                // row without changing what it shows.
-                let moved_only = same && self.same_bytes(before, piece)?;
-                if !moved_only {
-                    self.context.changes.event(self.tx(), pk)?;
-                    if let Some(session) = before_session.filter(|s| Some(*s) != session_pk) {
-                        self.context.changes.session(session);
-                    }
-                }
-                self.tx().prepare_cached(
-                    "UPDATE event SET session_pk=?2,position=?3,after_message_id=?4,kind=?5,at=?6,input_pk=?7,
-                         source_chain=?8,source_start=?9,source_length=?10,content_group=?11,content_start=?12,
-                         content_length=?13,data_length=?14,session_order=?15,at_until=?16,at_precision=?17
-                     WHERE pk=?1",
-                )?
-                .execute(values)?;
-                if moved_only {
-                    return Ok(());
-                }
-            }
-            None => {
-                self.tx().prepare_cached(
-                    "INSERT INTO event(id,session_pk,position,after_message_id,kind,at,input_pk,source_chain,source_start,
-                         source_length,content_group,content_start,content_length,data_length,session_order,
-                         at_until,at_precision)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
-                )?
-                .execute(values)?;
-                let pk = self.tx().last_insert_rowid();
-                self.context.changes.new_event(pk);
-            }
-        }
-        if let Some(session) = session_pk {
-            self.context.changes.session(session);
-        }
-        Ok(())
-    }
-
-    /// Whether two stored pieces hold the same bytes, data included.
-    fn same_bytes(
-        &mut self,
-        a: crate::content::ContentPiece,
-        b: crate::content::ContentPiece,
-    ) -> Result<bool> {
-        parses::same_piece_bytes(self.context.tx, &mut self.reader, a, b)
-    }
-
-    /// The order time a shown message's row is placed by.
-    fn message_order_time(&mut self, message: &str) -> Result<Option<i64>> {
-        let order: Option<Vec<u8>> = self
-            .tx()
-            .scalar_optional("SELECT session_order FROM message WHERE id=?1", [message])?;
-        Ok(order.and_then(|order| crate::encoding::order_time_of(&order)))
-    }
-
-    /// The place in its input of the reading a shown message shows.
-    fn message_seq(&mut self, message: &str) -> Result<Option<i64>> {
-        let main: Option<(i64, i64)> = self
-            .tx()
-            .prepare_cached("SELECT input_pk,source_chain FROM message WHERE id=?1")?
-            .query_row([message], |r| <(i64, i64)>::try_from(r))
-            .optional()?;
-        let Some((input, chain)) = main else {
-            return Ok(None);
-        };
-        for stated in self.ids.stated_messages(message)? {
-            let seq: Option<i64> = self.tx().scalar_optional(
-                "SELECT position FROM message_parse WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
-                params![input, chain, stated],
-            )?;
-            if seq.is_some() {
-                return Ok(seq);
-            }
-        }
-        Ok(None)
-    }
-
-    /// A stated link's coordinates as shown: its ends and branch point named
-    /// as their sessions and messages are shown.
-    fn session_link_row(&mut self, mut link: Link) -> Result<Link> {
-        link.parent = SessionId::parse(&self.ids.session(&link.parent.to_string())?)
-            .map_err(StoreError::invalid)?;
-        link.child = SessionId::parse(&self.ids.session(&link.child.to_string())?)
-            .map_err(StoreError::invalid)?;
-        link.branch_point = link
-            .branch_point
-            .map(|at| {
-                MessageId::parse(&self.ids.message(&at.to_string())?).map_err(StoreError::invalid)
-            })
-            .transpose()?;
-        Ok(link)
-    }
-
-    fn session_row_statement(&mut self, statement: &[u8]) -> Result<Vec<u8>> {
-        let body: Option<Vec<u8>> = self.tx().scalar_optional(
-            "SELECT link_json FROM link_parse WHERE statement=?1 LIMIT 1",
-            [statement],
-        )?;
-        match body {
-            Some(body) => {
-                let link = self.session_link_row(serde_json::from_slice(&body)?)?;
-                parses::link_statement(&link)
-            }
-            None => Ok(statement.to_vec()),
-        }
-    }
-
-    /// Composes one shown link: the preferred reading's input, with the
-    /// evidence and copied-prefix observation merged over every parse.
-    fn compose_link(&mut self, shown: &[u8], stated: &BTreeSet<Vec<u8>>) -> Result<()> {
-        let mut found: Vec<(String, i64, i64, Route, Vec<u8>, Link)> = Vec::new();
-        let mut statements = stated.clone();
-        statements.insert(shown.to_vec());
-        for statement in &statements {
-            let rows = self
-                .tx()
-                .prepare_cached(
-                    "SELECT i.id,r.input_pk,r.chain,r.route,r.hash,r.link_json FROM link_parse r
-                     JOIN input_key i ON i.pk=r.input_pk WHERE r.statement=?1",
-                )?
-                .query_map([statement], |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.name(3)?,
-                        r.get(4)?,
-                        r.get::<_, Vec<u8>>(5)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for (input, input_pk, chain, route, hash, body) in rows {
-                let link = self.session_link_row(serde_json::from_slice(&body)?)?;
-                if parses::link_statement(&link)? == shown {
-                    found.push((input, input_pk, chain, route, hash, link));
-                }
-            }
-        }
-        self.facts
-            .keep_newest_chains(self.context.tx, &mut found, |r| (r.1, r.2))?;
-        found.sort_by(|a, b| (&a.0, a.2).cmp(&(&b.0, b.2)));
-        let (parent, child, kind, reason, at, call): (
-            String,
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        ) = serde_json::from_slice(shown)?;
-        let stored: Option<i64> = self.tx().scalar_optional(
-            "SELECT pk FROM link_statement WHERE parent_id=?1 AND child_id=?2 AND kind=?3 AND reason IS ?4 AND branch_point IS ?5 AND spawning_call IS ?6",
-            params![parent, child, kind, reason, at, call],
-        )?;
-        let winner = compose::value(
-            &found
-                .iter()
-                .map(|r| (r.3, r.4.as_slice(), r.0.as_str()))
-                .collect::<Vec<_>>(),
-        );
-        let Some(winner) = winner else {
-            if let Some(pk) = stored {
-                self.context.changes.link(self.tx(), pk)?;
-                self.mark_link_sessions(&parent, &child)?;
-                self.tx()
-                    .execute("DELETE FROM link_statement WHERE pk=?1", [pk])?;
-                if crate::lineage::is_lineage(&kind) {
-                    crate::lineage::mark_pending(self.tx(), &child)?;
-                }
-            }
-            return Ok(());
-        };
-        let mut link = found[winner].5.clone();
-        for other in &found {
-            link = parses::merge_link(link, other.5.clone());
-        }
-        let (input_pk, chain) = (found[winner].1, found[winner].2);
-        match stored {
-            Some(pk) => {
-                let same = self.tx().exists(
-                    "SELECT EXISTS(SELECT 1 FROM link_statement WHERE pk=?1 AND evidence IS ?2 AND input_pk IS ?3 AND source_chain IS ?4 AND copies_prefix IS ?5)",
-                    params![pk, link.evidence, input_pk, chain, link.copies_prefix],
-                )?;
-                if same {
-                    return Ok(());
-                }
-                self.context.changes.link(self.tx(), pk)?;
-                self.tx()
-                    .prepare_cached("UPDATE link_statement SET evidence=?2,input_pk=?3,source_chain=?4,copies_prefix=?5 WHERE pk=?1")?
-                    .execute(params![pk, link.evidence, input_pk, chain, link.copies_prefix])?;
-            }
-            None => {
-                self.context.changes.link_child(self.tx(), &child)?;
-                self.tx().prepare_cached(
-                    "INSERT INTO link_statement(parent_id,child_id,kind,reason,evidence,input_pk,source_chain,branch_point,spawning_call,copies_prefix)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                )?
-                .execute(params![parent, child, kind, reason, link.evidence, input_pk, chain, at, call, link.copies_prefix])?;
-                if crate::lineage::is_lineage(&kind) {
-                    crate::lineage::mark_pending(self.tx(), &child)?;
-                }
-            }
-        }
-        self.mark_link_sessions(&parent, &child)
-    }
-
-    /// Writes the relations between `parent` and `child` of one kind and
-    /// reason from all their statements (`session_link`), in one pass over the
-    /// statements, so a reader reads the relations as rows.
-    fn resolve_links(
-        &mut self,
-        (parent, child, kind, reason): (String, String, String, Option<String>),
-    ) -> Result<()> {
-        let statements: Vec<crate::lineage::LinkStatement> = self
-            .tx()
-            .prepare_cached(
-                "SELECT l.branch_point, l.spawning_call, l.copies_prefix, l.evidence, l.source_chain, l.input_pk
-                 FROM link_statement l JOIN input_key i ON i.pk=l.input_pk
-                 WHERE l.parent_id=?1 AND l.child_id=?2 AND l.kind=?3 AND l.reason IS ?4
-                 ORDER BY i.id, l.source_chain",
-            )?
-            .query_map(params![parent, child, kind, reason], |r| {
-                Ok(crate::lineage::LinkStatement {
-                    branch_point: r.get(0)?,
-                    spawning_call: r.get(1)?,
-                    copies_prefix: r.get(2)?,
-                    evidence: r.get(3)?,
-                    source_chain: r.get(4)?,
-                    input_pk: r.get(5)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        let resolved = crate::lineage::relations(&statements);
-        let stored: Vec<crate::lineage::Relation> = self
-            .tx()
-            .prepare_cached(
-                "SELECT branch_point, spawning_call, copies_prefix, evidence, source_chain, input_pk
-                 FROM session_link WHERE parent_id=?1 AND child_id=?2 AND kind=?3 AND reason IS ?4
-                 ORDER BY branch_point, spawning_call",
-            )?
-            .query_map(params![parent, child, kind, reason], |r| {
-                Ok(crate::lineage::Relation {
-                    branch_point: r.get(0)?,
-                    spawning_call: r.get(1)?,
-                    copies_prefix: r.get(2)?,
-                    evidence: r.get(3)?,
-                    source_chain: r.get(4)?,
-                    input_pk: r.get(5)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        if stored == resolved {
-            return Ok(());
-        }
-        if crate::lineage::is_lineage(&kind) && stored.is_empty() != resolved.is_empty() {
-            self.context.changes.linked_sessions_changed();
-        }
-        self.context.changes.link_child(self.tx(), &child)?;
-        self.tx()
-            .prepare_cached(
-                "DELETE FROM session_link WHERE parent_id=?1 AND child_id=?2 AND kind=?3 AND reason IS ?4",
-            )?
-            .execute(params![parent, child, kind, reason])?;
-        for relation in &resolved {
-            self.tx()
-                .prepare_cached(
-                    "INSERT INTO session_link(parent_id,child_id,kind,reason,copies_prefix,branch_point,
-                         spawning_call,evidence,source_chain,input_pk)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                )?
-                .execute(params![
-                    parent,
-                    child,
-                    kind,
-                    reason,
-                    relation.copies_prefix,
-                    relation.branch_point,
-                    relation.spawning_call,
-                    relation.evidence,
-                    relation.source_chain,
-                    relation.input_pk
-                ])?;
-        }
-        self.mark_link_sessions(&parent, &child)
-    }
-
-    fn mark_link_sessions(&mut self, parent: &str, child: &str) -> Result<()> {
-        for session in [parent, child] {
-            if let Some(pk) = self.session_pk(session)? {
-                self.context.changes.session(pk);
-            }
-        }
-        Ok(())
     }
 
     /// Composes one shown document: the newest source time, then route

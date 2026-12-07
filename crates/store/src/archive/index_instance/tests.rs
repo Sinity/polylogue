@@ -16,12 +16,12 @@ fn same_boot_keeps_positions_but_changed_boot_ignores_a_stale_clean_stop() {
     let conn = index();
     begin(&conn, "boot-a", None).unwrap();
     let original = value(&conn, "index_instance");
-    conn.execute_batch("INSERT INTO meta VALUES ('write_counter','50'),('clean_stop','1'); INSERT INTO removed_session VALUES ('claude-code:old',50)").unwrap();
+    conn.execute_batch("INSERT INTO meta VALUES ('write_counter','50'),('clean_stop','1'); INSERT INTO vanished_session VALUES ('claude-code:old',50)").unwrap();
     conn.pragma_update(None, "query_only", true).unwrap();
     begin(&conn, "boot-a", None).unwrap();
     assert_eq!(value(&conn, "index_instance"), original);
     assert_eq!(
-        conn.query_row("SELECT count(*) FROM removed_session", [], |r| r
+        conn.query_row("SELECT count(*) FROM vanished_session", [], |r| r
             .get::<_, i64>(0))
             .unwrap(),
         1
@@ -32,7 +32,7 @@ fn same_boot_keeps_positions_but_changed_boot_ignores_a_stale_clean_stop() {
     assert_eq!(value(&conn, "boot_id"), "boot-b");
     assert_eq!(value(&conn, "write_counter"), "50");
     assert_eq!(
-        conn.query_row("SELECT count(*) FROM removed_session", [], |r| r
+        conn.query_row("SELECT count(*) FROM vanished_session", [], |r| r
             .get::<_, i64>(0))
             .unwrap(),
         0
@@ -53,7 +53,7 @@ fn a_missing_generation_is_created_and_a_failed_update_changes_nothing() {
     assert_eq!(value(&conn, "boot_id"), "boot-a");
     let original = value(&conn, "index_instance");
     assert!(!original.is_empty());
-    conn.execute_batch("INSERT INTO removed_session VALUES ('claude-code:old',5); CREATE TRIGGER refuse_boot BEFORE UPDATE ON meta WHEN NEW.key='boot_id' BEGIN SELECT RAISE(ABORT,'boot update failed'); END;").unwrap();
+    conn.execute_batch("INSERT INTO vanished_session VALUES ('claude-code:old',5); CREATE TRIGGER refuse_boot BEFORE UPDATE ON meta WHEN NEW.key='boot_id' BEGIN SELECT RAISE(ABORT,'boot update failed'); END;").unwrap();
     let sync: i64 = conn
         .pragma_query_value(None, "synchronous", |r| r.get(0))
         .unwrap();
@@ -61,7 +61,7 @@ fn a_missing_generation_is_created_and_a_failed_update_changes_nothing() {
     assert_eq!(value(&conn, "index_instance"), original);
     assert_eq!(value(&conn, "boot_id"), "boot-a");
     assert_eq!(
-        conn.query_row("SELECT count(*) FROM removed_session", [], |r| r
+        conn.query_row("SELECT count(*) FROM vanished_session", [], |r| r
             .get::<_, i64>(0))
             .unwrap(),
         1

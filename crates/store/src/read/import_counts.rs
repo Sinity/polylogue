@@ -116,33 +116,39 @@ impl Reader<'_> {
         }
         let ids = serde_json::to_string(inputs)?;
         let conn = self.conn()?;
-        let mut statement = conn.prepare_cached(
-            "WITH selected AS (
-                SELECT DISTINCT i.pk, i.id FROM json_each(?1) j JOIN input_key i ON i.id=j.value
-            ), related(input, session_id) AS (
-                SELECT i.id, s.session_id FROM selected i JOIN session_parse s ON s.input_pk=i.pk
-                UNION
-                SELECT i.id, m.session_id FROM selected i JOIN message_parse m ON m.input_pk=i.pk
-                UNION
-                SELECT i.id, e.session_id FROM selected i JOIN event_parse e ON e.input_pk=i.pk
-                UNION
-                SELECT i.id, l.parent_id FROM selected i JOIN link_parse l ON l.input_pk=i.pk
-                UNION
-                SELECT i.id, l.child_id FROM selected i JOIN link_parse l ON l.input_pk=i.pk
-                UNION
-                SELECT i.id, a.session_id FROM selected i JOIN session_alias a ON a.input_pk=i.pk
-                UNION
-                SELECT i.id, a.alias FROM selected i JOIN session_alias a ON a.input_pk=i.pk
-                UNION
-                SELECT i.id, o.session_id FROM selected i JOIN background_outcome o ON o.input_pk=i.pk
-            )
-            SELECT DISTINCT r.input, s.id FROM related r
-            JOIN session_name x ON x.stated_id=r.session_id
-            JOIN summary_pending d ON d.session_pk=x.session_pk
-            JOIN session s ON s.pk=x.session_pk WHERE s.has_transcript=1",
-        )?;
+        let mut statement = conn.prepare_cached(PENDING_IMPORT_SUMMARIES)?;
         Ok(statement
             .query_map([ids], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
     }
 }
+
+/// The sessions with a summary pending that the inputs listed in `?1`
+/// state. Statements a message or event row carries are read from the row
+/// and the others from the table beside it, each by the input's key.
+pub(crate) const PENDING_IMPORT_SUMMARIES: &str = "WITH selected AS (
+    SELECT DISTINCT i.pk, i.id FROM json_each(?1) j JOIN input_key i ON i.id=j.value
+), related(input, session_id) AS (
+    SELECT i.id, s.session_id FROM selected i JOIN session_parse s ON s.input_pk=i.pk
+    UNION
+    SELECT i.id, m.session_id FROM selected i JOIN message_parse m ON m.input_pk=i.pk
+    UNION
+    SELECT i.id, coalesce(e.stated_session, s.id) FROM selected i JOIN event e ON e.input_pk=i.pk
+        LEFT JOIN session s ON s.pk=e.session_pk
+    UNION
+    SELECT i.id, e.session_id FROM selected i JOIN event_other_parse e ON e.input_pk=i.pk
+    UNION
+    SELECT i.id, l.parent_id FROM selected i JOIN link_parse l ON l.input_pk=i.pk
+    UNION
+    SELECT i.id, l.child_id FROM selected i JOIN link_parse l ON l.input_pk=i.pk
+    UNION
+    SELECT i.id, a.session_id FROM selected i JOIN session_alias a ON a.input_pk=i.pk
+    UNION
+    SELECT i.id, a.alias FROM selected i JOIN session_alias a ON a.input_pk=i.pk
+    UNION
+    SELECT i.id, o.session_id FROM selected i JOIN background_outcome o ON o.input_pk=i.pk
+)
+SELECT DISTINCT r.input, s.id FROM related r
+JOIN session_name x ON x.stated_id=r.session_id
+JOIN summary_pending d ON d.session_pk=x.session_pk
+JOIN session s ON s.pk=x.session_pk WHERE s.has_transcript=1";

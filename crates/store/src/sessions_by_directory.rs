@@ -238,7 +238,7 @@ impl Reader<'_> {
                     rows.push(scope_row(row)?);
                 }
                 let mut statement = conn.prepare_cached(
-                    "SELECT session_id FROM removed_session WHERE commit_number > ?1",
+                    "SELECT session_id FROM vanished_session WHERE commit_number > ?1",
                 )?;
                 for id in statement.query_map([since.index], |r| r.get::<_, String>(0))? {
                     removed.push(id?);
