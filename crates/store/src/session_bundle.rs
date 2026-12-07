@@ -112,7 +112,12 @@ row! {
         const OF_SESSION = "SELECT kind, reason, parent_id, child_id, branch_point, spawning_call, evidence,
                  copies_prefix OR EXISTS(SELECT 1 FROM shared_prefix x WHERE x.parent_id = l.parent_id AND x.child_id = l.child_id) AS copies_prefix
              FROM session_link l WHERE parent_id = ?1 OR child_id = ?1
-             ORDER BY parent_id, child_id, kind, reason, branch_point, spawning_call LIMIT -1 OFFSET ?2";
+             ORDER BY parent_id, child_id, kind, reason, branch_point, spawning_call, l.rowid LIMIT -1 OFFSET ?2";
+        const OF_SESSION_BACKWARD = "SELECT kind, reason, parent_id, child_id, branch_point, spawning_call, evidence,
+                 copies_prefix OR EXISTS(SELECT 1 FROM shared_prefix x WHERE x.parent_id = l.parent_id AND x.child_id = l.child_id) AS copies_prefix
+             FROM session_link l WHERE parent_id = ?1 OR child_id = ?1
+             ORDER BY parent_id DESC, child_id DESC, kind DESC, reason DESC, branch_point DESC, spawning_call DESC, l.rowid DESC
+             LIMIT -1 OFFSET ?2";
     }
 }
 
@@ -270,13 +275,34 @@ impl Reader<'_> {
         &self,
         id: &SessionId,
         ordinal: u64,
+        visit: impl FnMut(Link) -> std::ops::ControlFlow<()>,
+    ) -> Result<()> {
+        self.visit_links_in_order(&BundleLink::OF_SESSION, id, ordinal, visit)
+    }
+
+    /// The same order walked from its end toward its start, `skipped` of
+    /// its last links passed over first.
+    pub fn visit_links_backward(
+        &self,
+        id: &SessionId,
+        skipped: u64,
+        visit: impl FnMut(Link) -> std::ops::ControlFlow<()>,
+    ) -> Result<()> {
+        self.visit_links_in_order(&BundleLink::OF_SESSION_BACKWARD, id, skipped, visit)
+    }
+
+    fn visit_links_in_order(
+        &self,
+        statement: &crate::row::Statement<BundleLink>,
+        id: &SessionId,
+        ordinal: u64,
         mut visit: impl FnMut(Link) -> std::ops::ControlFlow<()>,
     ) -> Result<()> {
         let Ok(ordinal) = i64::try_from(ordinal) else {
             return Ok(());
         };
         let _ = self.conn()?.each(
-            &BundleLink::OF_SESSION,
+            statement,
             rusqlite::params![id.to_string(), ordinal],
             |BundleLink {
                  kind,

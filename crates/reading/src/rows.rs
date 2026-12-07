@@ -469,44 +469,16 @@ impl Walk<'_, '_, '_, '_> {
             }
             return Ok(keep);
         }
-        let mut current = match start {
-            Some(start) => Some(start),
-            None => records::step(reader, &target, options.inherited(), None, direction)?,
-        };
-        while let Some(position) = current {
-            let mut observed = false;
-            let mut keep = true;
-            records::reference(
-                reader,
-                &target,
-                options.inherited(),
-                Some(&position),
-                &mut |record, facts, actual| {
-                    if observed || actual != position {
-                        return Err(Error::stale_cursor(
-                            "a record on this page changed since it was issued",
-                        ));
-                    }
-                    observed = true;
-                    keep = render(record, facts, actual)?;
-                    Ok(false)
-                },
-            )?;
-            if !observed {
-                return Err(missing_row(rendering.target));
-            }
-            if !keep {
-                return Ok(false);
-            }
-            current = records::step(
-                reader,
-                &target,
-                options.inherited(),
-                Some(&position),
-                direction,
-            )?;
+        match records::backward(
+            reader,
+            &target,
+            options.inherited(),
+            start.as_ref(),
+            &mut render,
+        )? {
+            Some(keep) => Ok(keep),
+            None => Err(missing_row(rendering.target)),
         }
-        Ok(true)
     }
 }
 

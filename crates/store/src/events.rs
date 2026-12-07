@@ -164,13 +164,46 @@ impl Reader<'_> {
         &self,
         session: &SessionId,
         ordinal: u64,
+        visit: impl FnMut(InputEventRecord) -> std::ops::ControlFlow<()>,
+    ) -> Result<()> {
+        self.visit_events_in_order(
+            "SELECT e.id FROM event e JOIN session s ON s.pk=e.session_pk WHERE s.id=?1
+             ORDER BY e.position,e.id LIMIT -1 OFFSET ?2",
+            session,
+            ordinal,
+            visit,
+        )
+    }
+
+    /// The same order walked from its end toward its start, `skipped` of
+    /// its last events passed over first: one sort and seek for the walk.
+    pub fn visit_event_records_backward(
+        &self,
+        session: &SessionId,
+        skipped: u64,
+        visit: impl FnMut(InputEventRecord) -> std::ops::ControlFlow<()>,
+    ) -> Result<()> {
+        self.visit_events_in_order(
+            "SELECT e.id FROM event e JOIN session s ON s.pk=e.session_pk WHERE s.id=?1
+             ORDER BY e.position DESC,e.id DESC LIMIT -1 OFFSET ?2",
+            session,
+            skipped,
+            visit,
+        )
+    }
+
+    fn visit_events_in_order(
+        &self,
+        sql: &str,
+        session: &SessionId,
+        offset: u64,
         mut visit: impl FnMut(InputEventRecord) -> std::ops::ControlFlow<()>,
     ) -> Result<()> {
-        let Ok(ordinal) = i64::try_from(ordinal) else {
+        let Ok(offset) = i64::try_from(offset) else {
             return Ok(());
         };
-        let mut statement=self.conn()?.prepare_cached("SELECT e.id FROM event e JOIN session s ON s.pk=e.session_pk WHERE s.id=?1 ORDER BY e.position,e.id LIMIT -1 OFFSET ?2")?;
-        let mut rows = statement.query(rusqlite::params![session.to_string(), ordinal])?;
+        let mut statement = self.conn()?.prepare_cached(sql)?;
+        let mut rows = statement.query(rusqlite::params![session.to_string(), offset])?;
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
             let record = self

@@ -1,5 +1,5 @@
 use super::*;
-use crate::records::{SelectedRecord, step};
+use crate::records::{SelectedRecord, families};
 use polylogue_model::SessionId;
 use polylogue_model::read::ReadTarget;
 use polylogue_model::{Block, LinkKind, Role, Session, SessionKind};
@@ -24,7 +24,10 @@ fn last_record(
     target: &ReadTarget,
     inherited: bool,
 ) -> Result<Option<ReadRecordLocator>, Error> {
-    step(reader, target, inherited, None, ReadDirection::Before)
+    match families(reader, target, inherited)? {
+        Some(families) => families.before(None),
+        None => Ok(None),
+    }
 }
 fn previous_record(
     reader: &Reader<'_>,
@@ -32,7 +35,23 @@ fn previous_record(
     inherited: bool,
     from: &ReadRecordLocator,
 ) -> Result<Option<ReadRecordLocator>, Error> {
-    step(reader, target, inherited, Some(from), ReadDirection::Before)
+    match families(reader, target, inherited)? {
+        Some(families) => families.before(Some(from)),
+        None => Err(Error::stale_cursor("the session is not stored")),
+    }
+}
+/// Every record of `target` from its start, with its position.
+fn forward_records(
+    reader: &Reader<'_>,
+    target: &ReadTarget,
+) -> Vec<(ReadRecordLocator, SelectedRecord)> {
+    let mut records = Vec::new();
+    crate::records::reference(reader, target, false, None, &mut |record, _, position| {
+        records.push((position, record));
+        Ok(true)
+    })
+    .unwrap();
+    records
 }
 fn read_target(text: &str) -> Result<ReadTarget, polylogue_model::read::NotReadTarget> {
     ReadTarget::try_from(polylogue_model::Reference::parse(text).unwrap())
@@ -139,19 +158,10 @@ fn previous_coordinates_invert_the_existing_session_family_order() {
             at(Session, 0)
         ]
     );
-    let mut current = step(&reader, &reference, false, None, ReadDirection::After).unwrap();
-    let mut forward = Vec::new();
-    while let Some(position) = current {
-        forward.push(position);
-        current = step(
-            &reader,
-            &reference,
-            false,
-            Some(&position),
-            ReadDirection::After,
-        )
-        .unwrap();
-    }
+    let forward: Vec<_> = forward_records(&reader, &reference)
+        .into_iter()
+        .map(|(position, _)| position)
+        .collect();
     assert_eq!(
         forward,
         vec![
@@ -302,4 +312,142 @@ fn a_null_column_is_an_unknown_figure() {
     assert_eq!(figures[0].value, ValueState::Unknown { reason: None });
     assert_eq!(figures[1].name, "count");
     assert_eq!(figures[1].value, ValueState::known(serde_json::json!(0)));
+}
+
+/// A session `test:{name}` with two messages, `events` events after them
+/// and one fork link to `test:{name}-child`.
+fn session_with_events(fixture: &mut WriterArchive, name: &str, event_count: u64) -> ReadTarget {
+    use polylogue_model::{
+        Event as StoredEvent, IdKind, Link as StoredLink, MessageId, MessageRow, Output,
+        TimeQuality,
+    };
+    let target = SessionId::parse(&format!("test:{name}")).unwrap();
+    let child = SessionId::parse(&format!("test:{name}-child")).unwrap();
+    let messages = (0..2)
+        .map(|ordinal| {
+            let mut message = polylogue_store::fixture::writer::message(
+                &format!("test:{name}-{ordinal}"),
+                name,
+                Role::User,
+                ordinal + 1,
+                vec![Block::Text {
+                    text: "record body".into(),
+                }],
+            );
+            message.id = MessageId::parse(&format!("test:{name}-{ordinal}")).unwrap();
+            message.session = target.clone();
+            MessageRow {
+                response: None,
+                page_text: false,
+                id_kind: IdKind::Native,
+                offset: ordinal as u64,
+                end: ordinal as u64 + 1,
+                message,
+            }
+        })
+        .collect();
+    let events = (2..2 + event_count)
+        .map(|offset| StoredEvent {
+            session: Some(target.clone()),
+            kind: "notice".into(),
+            at: None,
+            at_quality: TimeQuality::Unknown,
+            at_precision: None,
+            at_until: None,
+            after: None,
+            range: Some((offset, offset + 1)),
+            data: serde_json::json!({"notice": offset - 1}),
+        })
+        .collect();
+    fixture.write_output(
+        &format!("{name}-input"),
+        "claude-code",
+        &format!("/synthetic/{name}.jsonl"),
+        Output {
+            sessions: vec![
+                Session::new(target.clone(), SessionKind::Main),
+                Session::new(child.clone(), SessionKind::Main),
+            ],
+            messages,
+            events,
+            links: vec![StoredLink {
+                kind: LinkKind::Fork,
+                copies_prefix: false,
+                reason: None,
+                parent: target.clone(),
+                child,
+                branch_point: None,
+                call_id: None,
+                evidence: "fork marker".into(),
+            }],
+            ..Default::default()
+        },
+        2 + event_count,
+    );
+    ReadTarget::Session(target)
+}
+
+/// The original records of a backward walk from `start`, until `wanted`
+/// have been visited, and the SQLite steps the walk ran, in thousands.
+fn walk_back(
+    pool: &polylogue_store::ReadPool,
+    target: &ReadTarget,
+    start: Option<&ReadRecordLocator>,
+    wanted: usize,
+) -> (
+    Vec<(ReadRecordLocator, polylogue_model::bundle::Record)>,
+    u64,
+) {
+    use polylogue_store::read::limit::ReadLimit;
+    let limit = ReadLimit::new(std::time::Duration::from_secs(60), Default::default());
+    let records = limit.scope(|| {
+        let reader = pool.reader().unwrap();
+        let mut records = Vec::new();
+        let finished =
+            crate::records::backward(&reader, target, false, start, &mut |record, _, at| {
+                if let SelectedRecord::Original(record) = record {
+                    records.push((at, *record));
+                }
+                Ok(records.len() < wanted)
+            })
+            .unwrap();
+        assert!(finished.is_some());
+        records
+    });
+    (records, limit.sqlite_steps() / 1000)
+}
+
+#[test]
+fn a_backward_walk_reads_the_forward_records_reversed_in_linear_work() {
+    let mut fixture = WriterArchive::new();
+    let small = session_with_events(&mut fixture, "small", 200);
+    let large = session_with_events(&mut fixture, "large", 1_600);
+    fixture.writer.derive().unwrap();
+    let pool = polylogue_store::ReadPool::open(&fixture.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    for target in [&small, &large] {
+        let mut forward: Vec<_> = forward_records(&reader, target)
+            .into_iter()
+            .filter_map(|(at, record)| match record {
+                SelectedRecord::Original(record) => Some((at, *record)),
+                SelectedRecord::LinkIssue { .. } => None,
+            })
+            .collect();
+        forward.reverse();
+        let (backward, _) = walk_back(&pool, target, None, usize::MAX);
+        assert_eq!(backward, forward);
+        // From the middle of the events, the rest of the order before it.
+        let middle = forward.len() / 2;
+        let (rest, _) = walk_back(&pool, target, Some(&forward[middle].0), usize::MAX);
+        assert_eq!(rest, forward[middle..]);
+    }
+    // Reaching the last message passes every event and link once.
+    // Eight times the events, so linear work is about eight times the
+    // steps and work growing with their square about sixty-four.
+    let (_, small_steps) = walk_back(&pool, &small, None, 204);
+    let (_, large_steps) = walk_back(&pool, &large, None, 1_604);
+    assert!(
+        large_steps <= 12 * small_steps,
+        "1,600 events took {large_steps} thousand SQLite steps, 200 took {small_steps} thousand"
+    );
 }
