@@ -1679,34 +1679,15 @@ fn session_brief(
     let prompts = deadline
         .section(reader, "operator prompts", || reader.prompts(&id))
         .unwrap_or_default();
-    let (messages, parent_issues) = deadline
+    let (message_count, parent_issues) = deadline
         .section(reader, "session messages", || {
             let selected = reader.select_messages(session, true)?;
-            let mut messages = Vec::new();
-            selected.visit(Default::default(), |message| {
-                messages.push(message);
-                std::ops::ControlFlow::Continue(())
-            })?;
-            Ok((messages, selected.parents().issues.clone()))
+            Ok((selected.len()?, selected.parents().issues.clone()))
         })
         .unwrap_or_default();
-    // The newest assistant message that has text: a trailing tool-only
-    // message does not hide the answer before it.
-    let last_answer = messages.iter().rev().find_map(|m| {
-        if m.role != polylogue_model::Role::Assistant {
-            return None;
-        }
-        let text = m
-            .blocks
-            .iter()
-            .filter_map(|b| match b {
-                polylogue_model::Block::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        (!text.trim().is_empty()).then_some(text)
-    });
+    let last_answer = deadline
+        .section(reader, "last answer", || reader.last_answer(session))
+        .flatten();
     let notes = deadline
         .section(reader, "operator notes", || {
             operator_notes(
@@ -1740,7 +1721,7 @@ fn session_brief(
     if let Some(cwd) = s.cwd.last() {
         let _ = writeln!(text, "Working directory: {cwd}");
     }
-    let _ = writeln!(text, "Messages available: {}", messages.len());
+    let _ = writeln!(text, "Messages available: {message_count}");
     let mut left_out = vec![LeftOut {
         item: "tool calls and their output".into(),
         reason: "a session brief carries prompts, notes and the last answer".into(),
@@ -1821,7 +1802,6 @@ fn session_brief(
     fit.section(
         "Its last answer:",
         last_answer
-            .filter(|a| !a.trim().is_empty())
             .into_iter()
             .map(|text| BriefItem {
                 expansion: None,
@@ -1925,7 +1905,7 @@ fn search_brief(
         else {
             break None;
         };
-        let answer = crate::daemon::query::run(
+        let answer = crate::daemon::query::page(
             reader,
             crate::daemon::query::QueryRequest {
                 cursor,

@@ -356,3 +356,103 @@ fn an_identical_reimport_is_not_counted_and_asset_rows_report_only_real_changes(
     assert!(reset_metadata(&conn, "input-a", "sidecar.json").unwrap());
     assert!(!reset_metadata(&conn, "input-a", "sidecar.json").unwrap());
 }
+
+/// The imports of the inputs of a session's messages, walking every message.
+const BY_MESSAGES: &str =
+    "SELECT DISTINCT im.import_id, coalesce(c.commit_number,0) AS commit_number
+     FROM session s JOIN message m ON m.session_pk=s.pk
+     JOIN input_key i ON i.pk=m.input_pk
+     JOIN import_member im ON im.input=i.id
+     LEFT JOIN import_change c ON c.import_id=im.import_id
+     WHERE s.id=?1 ORDER BY im.import_id";
+
+#[test]
+fn a_session_attachment_version_reads_its_inputs_not_its_messages() {
+    use crate::fixture::writer::{WriterArchive, message_in};
+    use polylogue_model::{Block, Role, SessionId};
+    let mut archive = WriterArchive::new();
+    for (session, count) in [("small", 2), ("large", 1_200), ("plain", 2)] {
+        archive.write(
+            session,
+            (0..count)
+                .map(|n| {
+                    message_in(
+                        &format!("claude-code:{session}"),
+                        &format!("claude-code:{session}-{n}"),
+                        Role::Assistant,
+                        1_000 + n,
+                        vec![Block::Text {
+                            text: "answer".into(),
+                        }],
+                    )
+                })
+                .collect(),
+        );
+    }
+    let index = crate::archive::open_write(&archive.archive.index_db(), 64).unwrap();
+    index
+        .execute_batch(
+            "INSERT INTO import_member VALUES
+               ('observation-small','import-small','input-small','member-small',NULL,NULL),
+               ('observation-large','import-large','input-large','member-large',NULL,NULL),
+               ('observation-both','import-both','input-small','member-both',NULL,NULL);
+             INSERT INTO import_change VALUES ('import-small',3),('import-large',4);",
+        )
+        .unwrap();
+    let pool = archive.reads().unwrap();
+    let read = || {
+        let reader = pool.reader().unwrap();
+        ["small", "large", "plain"].map(|session| {
+            let id = format!("claude-code:{session}");
+            let by_messages: Vec<(String, i64)> = reader
+                .conn()
+                .unwrap()
+                .prepare(BY_MESSAGES)
+                .unwrap()
+                .query_map([&id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let by_inputs: Vec<(String, i64)> = reader
+                .conn()
+                .unwrap()
+                .all(&ImportChange::OF_SESSION, [&id])
+                .unwrap()
+                .into_iter()
+                .map(|row| (row.import_id, row.commit_number))
+                .collect();
+            assert_eq!(by_inputs, by_messages, "{id}");
+            let session = SessionId::parse(&id).unwrap();
+            let conn = reader.conn().unwrap();
+            let counted = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let count = std::sync::Arc::clone(&counted);
+            conn.progress_handler(
+                10,
+                Some(move || {
+                    count.fetch_add(10, std::sync::atomic::Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+            let version = reader.session_attachment_version(&session).unwrap();
+            conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+            (version, counted.load(std::sync::atomic::Ordering::Relaxed))
+        })
+    };
+    let [(small, small_steps), (large, large_steps), (plain, _)] = read();
+    assert!(small.is_some() && large.is_some() && small != large);
+    assert_eq!(plain, None);
+    assert!(
+        large_steps <= small_steps + 100,
+        "1,200 messages took {large_steps} SQLite steps, 2 took {small_steps}"
+    );
+    index
+        .execute(
+            "UPDATE import_change SET commit_number=9 WHERE import_id='import-small'",
+            [],
+        )
+        .unwrap();
+    let [(changed, _), (unchanged, _), _] = read();
+    assert_ne!(changed, small);
+    assert_eq!(unchanged, large);
+}

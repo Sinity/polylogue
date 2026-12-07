@@ -10,6 +10,95 @@ use std::time::{Duration, Instant};
 
 thread_local! {
     static CURRENT: RefCell<Option<ReadLimit>> = const { RefCell::new(None) };
+    /// Counters of this thread's running statements when each began, by
+    /// statement, while the performance log is on.
+    static STARTED: RefCell<Vec<(usize, StatementCounters)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// SQLite's counters for one statement: virtual machine steps, steps of full
+/// table scans, and sorts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatementCounters {
+    pub steps: u64,
+    pub scan_steps: u64,
+    pub sorts: u64,
+}
+
+impl StatementCounters {
+    fn of(statement: &rusqlite::trace::StmtRef<'_>) -> Self {
+        use rusqlite::StatementStatus;
+        let count = |status| u64::try_from(statement.get_status(status)).unwrap_or(0);
+        Self {
+            steps: count(StatementStatus::VmStep),
+            scan_steps: count(StatementStatus::FullscanStep),
+            sorts: count(StatementStatus::Sort),
+        }
+    }
+
+    fn since(self, start: Self) -> Self {
+        Self {
+            steps: self.steps.saturating_sub(start.steps),
+            scan_steps: self.scan_steps.saturating_sub(start.scan_steps),
+            sorts: self.sorts.saturating_sub(start.sorts),
+        }
+    }
+}
+
+/// What one statement text cost a request in total, over its runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatementCost {
+    pub sql: String,
+    pub runs: u64,
+    pub counters: StatementCounters,
+    pub elapsed: Duration,
+}
+
+/// Records each finished statement's counters on the request it ran for.
+/// SQLite's counters accumulate over a prepared statement's life, so a run's
+/// share is the difference from when it began.
+fn trace_statement(event: rusqlite::trace::TraceEvent<'_>) {
+    use rusqlite::trace::TraceEvent;
+    match event {
+        TraceEvent::Stmt(statement, _) => {
+            // A statement run inside another one (a virtual table's) reports
+            // its start too, and a trigger program again under its running
+            // statement, which keeps its first count.
+            let Some(key) = statement_key(&statement) else {
+                return;
+            };
+            let counters = StatementCounters::of(&statement);
+            STARTED.with(|started| {
+                let mut started = started.borrow_mut();
+                if !started.iter().any(|(running, _)| *running == key) {
+                    started.push((key, counters));
+                }
+            });
+        }
+        TraceEvent::Profile(statement, elapsed) => {
+            let Some(key) = statement_key(&statement) else {
+                return;
+            };
+            let start = STARTED.with(|started| {
+                let mut started = started.borrow_mut();
+                let position = started.iter().position(|(running, _)| *running == key)?;
+                Some(started.swap_remove(position).1)
+            });
+            let counters = StatementCounters::of(&statement).since(start.unwrap_or_default());
+            if let Some(limit) = ReadLimit::current() {
+                limit.add_statement(&statement.sql(), counters, elapsed);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A running statement's identity: its SQL text's address, which SQLite
+/// keeps for the statement's life.
+fn statement_key(statement: &rusqlite::trace::StmtRef<'_>) -> Option<usize> {
+    match statement.sql() {
+        std::borrow::Cow::Borrowed(text) => Some(text.as_ptr() as usize),
+        std::borrow::Cow::Owned(_) => None,
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -37,6 +126,7 @@ pub struct ReadLimit {
     earlier: Arc<Mutex<Option<Instant>>>,
     steps: Arc<AtomicU64>,
     stages: Arc<Mutex<ReadStages>>,
+    statements: Arc<Mutex<Vec<StatementCost>>>,
     scopes: Arc<Mutex<Vec<super::scope::ReadScopeToken>>>,
     pub cancellation: Cancellation,
 }
@@ -63,6 +153,7 @@ impl ReadLimit {
             cancellation,
             steps: Arc::new(AtomicU64::new(0)),
             stages: Default::default(),
+            statements: Default::default(),
             scopes: Default::default(),
         }
     }
@@ -137,6 +228,33 @@ impl ReadLimit {
 
     pub fn sqlite_steps(&self) -> u64 {
         self.steps.load(Ordering::Relaxed)
+    }
+
+    /// The statements this request ran while the performance log was on,
+    /// most steps first, each statement text once.
+    pub fn statement_costs(&self) -> Vec<StatementCost> {
+        let mut costs = self.statements.locked().clone();
+        costs.sort_by_key(|cost| std::cmp::Reverse(cost.counters.steps));
+        costs
+    }
+
+    fn add_statement(&self, sql: &str, counters: StatementCounters, elapsed: Duration) {
+        let mut statements = self.statements.locked();
+        match statements.iter_mut().find(|cost| cost.sql == sql) {
+            Some(cost) => {
+                cost.runs += 1;
+                cost.counters.steps += counters.steps;
+                cost.counters.scan_steps += counters.scan_steps;
+                cost.counters.sorts += counters.sorts;
+                cost.elapsed += elapsed;
+            }
+            None => statements.push(StatementCost {
+                sql: sql.to_owned(),
+                runs: 1,
+                counters,
+                elapsed,
+            }),
+        }
     }
 
     pub(crate) fn bind_scope(&self, scope: super::scope::ReadScopeToken) -> Result<()> {
@@ -217,6 +335,7 @@ impl ReadLimit {
             Some(stop) => {
                 if let Some(limit) = &limit {
                     limit.wait_while_within(conn)?;
+                    trace_statements(conn);
                 }
                 stop.check()?;
                 crate::cancellation::interrupt_on(conn, move || {
@@ -230,6 +349,7 @@ impl ReadLimit {
 
     pub(crate) fn install(&self, conn: &Connection) -> Result<()> {
         self.wait_while_within(conn)?;
+        trace_statements(conn);
         let limit = self.clone();
         crate::cancellation::interrupt_on(conn, move || limit.count_and_check())
     }
@@ -243,6 +363,20 @@ impl ReadLimit {
             Self::current().map_or(attempt < 6000, |limit| limit.check().is_ok())
         }))?;
         Ok(())
+    }
+}
+
+/// While the performance log is on, a request's connection records what
+/// each statement cost it; otherwise statements are not traced.
+fn trace_statements(conn: &Connection) {
+    use rusqlite::trace::TraceEventCodes;
+    if crate::log::performance_enabled() {
+        conn.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT | TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(trace_statement),
+        );
+    } else {
+        conn.trace_v2(TraceEventCodes::empty(), None);
     }
 }
 

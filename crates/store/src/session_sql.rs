@@ -1,5 +1,24 @@
 //! Session populations and current derived fields shared by query readers.
 
+/// `names(stated_id)`: every session ID the stored session whose ID is `?1`
+/// is shown as. The rule of the view `session_name`, written for one session
+/// so that each part seeks by that ID: joined to a session's key, the view
+/// is built for every session first.
+macro_rules! session_names {
+    () => {
+        "names(stated_id) AS (
+            SELECT s.id FROM session s WHERE s.id = ?1
+              AND (SELECT count(DISTINCT a.session_id) FROM session_alias a
+                   WHERE a.alias = s.id AND a.session_id <> s.id) <> 1
+            UNION
+            SELECT a.alias FROM session s JOIN session_alias a ON a.session_id = s.id AND a.alias <> s.id
+            WHERE s.id = ?1
+              AND (SELECT count(DISTINCT b.session_id) FROM session_alias b
+                   WHERE b.alias = a.alias AND b.session_id <> b.alias) = 1)"
+    };
+}
+pub(crate) use session_names;
+
 /// Exact directory and descendant range, compared as whole path components.
 pub fn directory_bounds(directory: &str) -> [String; 3] {
     let base = directory.trim_end_matches('/');

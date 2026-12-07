@@ -49,7 +49,15 @@ impl Reader<'_> {
 
     /// Greatest commit position among the stored session facts.
     pub fn session_commit(&self, id: &SessionId) -> Result<Option<u64>> {
-        self.greatest_commit("SELECT r.commit_number FROM session s JOIN session_name x ON x.session_pk=s.pk JOIN session_parse r ON r.session_id=x.stated_id WHERE s.id=?1 UNION ALL SELECT commit_number FROM shared_prefix WHERE child_id=?1", [id.to_string()])
+        self.greatest_commit(
+            concat!(
+                "WITH ",
+                crate::session_sql::session_names!(),
+                " SELECT r.commit_number FROM names JOIN session_parse r ON r.session_id=names.stated_id
+                 UNION ALL SELECT commit_number FROM shared_prefix WHERE child_id=?1"
+            ),
+            [id.to_string()],
+        )
     }
 
     /// Commit position of the selected document parse, independent of cache changes.
@@ -82,3 +90,6 @@ impl Reader<'_> {
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<DocumentCommit>();
 }
+
+#[cfg(test)]
+mod tests;

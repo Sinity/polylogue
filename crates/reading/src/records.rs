@@ -480,61 +480,25 @@ pub(super) fn message_record(
     })))
 }
 
-/// Move to the adjacent stored record in the target's reading order.
-pub(super) fn step(
-    reader: &Reader<'_>,
-    target: &ReadTarget,
-    inherited: bool,
-    from: Option<&ReadRecordLocator>,
-    direction: polylogue_model::read::ReadDirection,
-) -> Result<Option<ReadRecordLocator>, Error> {
-    use polylogue_model::read::ReadDirection;
-    match direction {
-        ReadDirection::Before => adjacent(reader, target, inherited, from),
-        ReadDirection::After => {
-            let mut next = None;
-            let mut skipped = from.is_none();
-            reference(reader, target, inherited, from, &mut |_, _, position| {
-                if !skipped {
-                    skipped = true;
-                    return Ok(true);
-                }
-                next = Some(position);
-                Ok(false)
-            })?;
-            Ok(next)
-        }
-        ReadDirection::Past => Err(Error::invalid_query(
-            "a row reading continues forward or backward only",
-        )),
-    }
-}
 fn stale() -> Error {
     Error::stale_cursor("a record in this reading changed since this page was issued")
 }
-fn adjacent(
+/// A target's record families in reading order, each with its count, read
+/// once for a walk over them.
+pub(super) struct Families(Vec<(ReadRecordKind, u64)>);
+
+/// The families of `target`; `None` for a session that is not stored.
+pub(super) fn families(
     reader: &Reader<'_>,
     target: &ReadTarget,
     inherited: bool,
-    current: Option<&ReadRecordLocator>,
-) -> Result<Option<ReadRecordLocator>, Error> {
+) -> Result<Option<Families>, Error> {
     use ReadRecordKind::{Authored, Document, Event, Link, LinkIssue, Message, Session};
     reader.check()?;
-    let mut families = [
-        (Session, 0),
-        (LinkIssue, 0),
-        (Message, 0),
-        (Event, 0),
-        (Link, 0),
-    ];
-    let length = match target {
+    let families = match target {
         ReadTarget::Session(id) => {
             let Some(physical) = reader.physical_record_counts(id)? else {
-                return if current.is_some() {
-                    Err(stale())
-                } else {
-                    Ok(None)
-                };
+                return Ok(None);
             };
             let selected = reader.select_messages(id, inherited)?;
             let issues = if inherited {
@@ -543,69 +507,197 @@ fn adjacent(
             } else {
                 0
             };
-            let messages = selected.len()?;
-            let messages = u64::try_from(messages)
+            let messages = u64::try_from(selected.len()?)
                 .map_err(|_| Error::internal("a message count exceeds 2^64"))?;
-            families = [
+            vec![
                 (Session, 1),
                 (LinkIssue, issues),
                 (Message, messages),
                 (Event, physical.events),
                 (Link, physical.links),
-            ];
-            5
+            ]
         }
-        ReadTarget::Message(_) | ReadTarget::Block { .. } => {
-            families[0] = (Message, 1);
-            1
-        }
+        ReadTarget::Message(_) | ReadTarget::Block { .. } => vec![(Message, 1)],
         ReadTarget::MessageRange { first, last } => {
             let mut count = 0_u64;
             reader.visit_message_range(first, last, 0, |_| {
                 count += 1;
                 Ok(std::ops::ControlFlow::Continue(()))
             })?;
-            families[0] = (Message, count);
-            1
+            vec![(Message, count)]
         }
-        ReadTarget::Document(_) => {
-            families[0] = (Document, 1);
-            1
-        }
-        ReadTarget::Event(_) => {
-            families[0] = (Event, 1);
-            1
-        }
-        ReadTarget::Annotation { .. } | ReadTarget::Delivery(_) => {
-            families[0] = (Authored, 1);
-            1
-        }
+        ReadTarget::Document(_) => vec![(Document, 1)],
+        ReadTarget::Event(_) => vec![(Event, 1)],
+        ReadTarget::Annotation { .. } | ReadTarget::Delivery(_) => vec![(Authored, 1)],
     };
-    let families = &families[..length];
-    let before = if let Some(current) = current {
-        let family = families
+    Ok(Some(Families(families)))
+}
+
+impl Families {
+    fn count(&self, kind: ReadRecordKind) -> Result<u64, Error> {
+        self.0
             .iter()
-            .position(|(kind, _)| *kind == current.kind)
-            .ok_or_else(stale)?;
-        if current.ordinal >= families[family].1 {
-            return Err(stale());
-        }
-        if current.ordinal != 0 {
-            return Ok(Some(ReadRecordLocator {
-                kind: current.kind,
-                ordinal: current.ordinal - 1,
-            }));
-        }
-        family
-    } else {
-        families.len()
+            .find(|(family, _)| *family == kind)
+            .map(|(_, count)| *count)
+            .ok_or_else(stale)
+    }
+
+    /// The record before `current`, or the last record without one.
+    pub(super) fn before(
+        &self,
+        current: Option<&ReadRecordLocator>,
+    ) -> Result<Option<ReadRecordLocator>, Error> {
+        let families = &self.0;
+        let before = if let Some(current) = current {
+            let family = families
+                .iter()
+                .position(|(kind, _)| *kind == current.kind)
+                .ok_or_else(stale)?;
+            if current.ordinal >= families[family].1 {
+                return Err(stale());
+            }
+            if current.ordinal != 0 {
+                return Ok(Some(ReadRecordLocator {
+                    kind: current.kind,
+                    ordinal: current.ordinal - 1,
+                }));
+            }
+            family
+        } else {
+            families.len()
+        };
+        Ok(families[..before]
+            .iter()
+            .rev()
+            .find(|(_, count)| *count != 0)
+            .map(|(kind, count)| ReadRecordLocator {
+                kind: *kind,
+                ordinal: count - 1,
+            }))
+    }
+}
+
+/// Visits `target`'s records backward from `start`, or from its last record,
+/// until `visit` stops. The families' counts are read once, and a session's
+/// events and links are each read in one walk from the end, so the work grows
+/// with the records passed, not with their square. `None` when the record at
+/// `start` is no longer there.
+pub(super) fn backward(
+    reader: &Reader<'_>,
+    target: &ReadTarget,
+    inherited: bool,
+    start: Option<&ReadRecordLocator>,
+    visit: &mut Visit<'_>,
+) -> Result<Option<bool>, Error> {
+    use ReadRecordKind::{Event, Link};
+    let Some(families) = families(reader, target, inherited)? else {
+        return if start.is_some() {
+            Ok(None)
+        } else {
+            Ok(Some(true))
+        };
     };
-    Ok(families[..before]
-        .iter()
-        .rev()
-        .find(|(_, count)| *count != 0)
-        .map(|(kind, count)| ReadRecordLocator {
-            kind: *kind,
-            ordinal: count - 1,
-        }))
+    let mut current = match start {
+        Some(start) => {
+            if start.ordinal >= families.count(start.kind)? {
+                return Ok(None);
+            }
+            Some(*start)
+        }
+        None => families.before(None)?,
+    };
+    while let Some(position) = current {
+        let walked = match (target, position.kind) {
+            (ReadTarget::Session(id), kind @ (Event | Link)) => {
+                let skipped = families.count(kind)? - 1 - position.ordinal;
+                let mut ordinal = position.ordinal;
+                let mut seen = 0_u64;
+                let mut result = Ok(true);
+                let mut take = |record: Result<Record, Error>| {
+                    let next = record.and_then(|record| {
+                        visit(
+                            record.into(),
+                            LayoutFacts::default(),
+                            locator(kind, ordinal),
+                        )
+                    });
+                    seen += 1;
+                    match next {
+                        Ok(true) if ordinal > 0 => {
+                            ordinal -= 1;
+                            ControlFlow::Continue(())
+                        }
+                        other => {
+                            result = other;
+                            ControlFlow::Break(())
+                        }
+                    }
+                };
+                if kind == Event {
+                    ReadLimit::set_stage("read records: events");
+                    reader.visit_event_records_backward(id, skipped, |event| {
+                        take(Ok(Record::Event(event)))
+                    })?;
+                } else {
+                    ReadLimit::set_stage("read records: links");
+                    reader.visit_links_backward(id, skipped, |link| {
+                        let reference = LinkRecord::reference(&link);
+                        take(
+                            reader
+                                .link_commit(&link)
+                                .map_err(Error::from)
+                                .and_then(|commit| required_commit(commit, &reference))
+                                .map(|commit| {
+                                    Record::Link(LinkRecord {
+                                        reference,
+                                        commit,
+                                        link,
+                                    })
+                                }),
+                        )
+                    })?;
+                }
+                if !result? {
+                    return Ok(Some(false));
+                }
+                if seen != position.ordinal + 1 {
+                    return Err(stale());
+                }
+                locator(kind, 0)
+            }
+            _ => {
+                let mut observed = false;
+                let mut keep = true;
+                reference(
+                    reader,
+                    target,
+                    inherited,
+                    Some(&position),
+                    &mut |record, facts, actual| {
+                        if observed || actual != position {
+                            return Err(Error::stale_cursor(
+                                "a record on this page changed since it was issued",
+                            ));
+                        }
+                        observed = true;
+                        keep = visit(record, facts, actual)?;
+                        Ok(false)
+                    },
+                )?;
+                if !observed {
+                    return if start == Some(&position) {
+                        Ok(None)
+                    } else {
+                        Err(stale())
+                    };
+                }
+                if !keep {
+                    return Ok(Some(false));
+                }
+                position
+            }
+        };
+        current = families.before(Some(&walked))?;
+    }
+    Ok(Some(true))
 }
