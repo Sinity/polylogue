@@ -148,11 +148,14 @@ pub(super) fn title_and_kind(
     ))
 }
 
+/// A session reading's header, its clock times in the logical-day zone as
+/// listings show them.
 pub(super) fn header(
     reader: &Reader<'_>,
     session: &SessionId,
     target: &str,
     options: &ReadOptions,
+    operation: &crate::operation::Context,
 ) -> Result<ReadHeader, Error> {
     let (title, kind) = title_and_kind(reader, session)?;
     Ok(ReadHeader {
@@ -161,7 +164,7 @@ pub(super) fn header(
         title,
         kind,
         figures: Vec::new(),
-        zone: None,
+        zone: Some(operation.clock.day.zone_name().to_owned()),
         snapshot: None,
         options: None,
     })
@@ -290,7 +293,7 @@ impl SessionReading {
                 vec![]
             },
         );
-        let mut header = header(reader, &scope.session, &request.target, options)?;
+        let mut header = header(reader, &scope.session, &request.target, options, operation)?;
         header.kind = if scope.logical {
             compose::logical_header(reader, &scope.session, &composed)?
         } else {

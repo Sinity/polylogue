@@ -459,7 +459,7 @@ pub(super) fn page(
             (Walk::resume(reader, starts, place)?, opened.direction)
         }
     };
-    let header = super::session::header(reader, seed, target, options)?;
+    let header = super::session::header(reader, seed, target, options, operation)?;
     let mut used = serde_json::to_vec(&header).map_or(0, |bytes| bytes.len());
     let mut tokens = 0;
     // The steps of the page in walk order, and the places it starts and ends.
@@ -560,14 +560,15 @@ pub(super) fn stream(
     reader: &Reader<'_>,
     _services: &impl ReadServices,
     request: &ReadRequest,
-    _operation: &Arc<crate::operation::Context>,
+    operation: &Arc<crate::operation::Context>,
     scope: super::session::Scope,
     snapshot: polylogue_model::bundle::ReadSnapshot,
     output: &mut dyn std::io::Write,
 ) -> Result<ReadFooter, Error> {
     let seed = &scope.session;
     let mut walk = Walk::start(reader, starts(reader, seed)?);
-    let mut header = super::session::header(reader, seed, &request.target, &request.options)?;
+    let mut header =
+        super::session::header(reader, seed, &request.target, &request.options, operation)?;
     header.snapshot = Some(Box::new(snapshot));
     header.options = Some(Box::new(request.options.clone()));
     let token = reader.scope_token();

@@ -64,6 +64,20 @@
       // The turn is shown whole: it is posted under the operator's account.
       const what = action.conversation ? `send into conversation ${action.conversation}` : "submit a new conversation";
       const li = item(`${words.providerName(action.provider)}: ${what}`, action.text);
+      // Its text keeps the line breaks it will be sent with.
+      li.querySelector("p.meta").classList.add("prompt");
+      // The files go first, so the card names each one before Allow.
+      const files = Array.isArray(action.attachments) ? action.attachments : [];
+      if (files.length) {
+        const list = document.createElement("ul");
+        list.className = "attachments";
+        list.setAttribute("aria-label", "Files sent first");
+        list.append(...files.map((file) => item(`${file.name} · ${file.media_type} · ${words.size(file.size)}`)));
+        const heading = document.createElement("p");
+        heading.className = "meta";
+        heading.textContent = `${files.length} file${files.length === 1 ? "" : "s"} sent first:`;
+        li.append(heading, list);
+      }
       const buttons = document.createElement("div");
       buttons.className = "buttons";
       // The operator's answer, as `polylogue SESSION answer allow|deny` gives it.

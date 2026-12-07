@@ -137,6 +137,9 @@
     let stopped = false;
     let note = null;
     let draft = null;
+    // The note and text last saved, so a saved note gives way to a new
+    // selection and an unsaved one does not.
+    let saved = null;
     let saving = false;
     let timer = null;
 
@@ -177,10 +180,21 @@
       }
     }
 
+    function unsaved() {
+      return note !== null && body.value.trim() !== "" && JSON.stringify([note, body.value]) !== saved;
+    }
+
     function updateSelection() {
       if (saving || shadow.activeElement === body) return;
       const next = selectionNote(root.getSelection?.(), root.location.href, provider);
       if (!next) return;
+      // Selecting another passage never discards a note being written.
+      if (unsaved()) {
+        if (next.quote !== note.quote || next.source.message_id !== note.source.message_id) {
+          noteStatus.textContent = "Your unsaved note stays on the passage above. Save it, or clear its text to note the new selection.";
+        }
+        return;
+      }
       note = next;
       draft = null;
       quote.textContent = next.quote;
@@ -210,6 +224,7 @@
           note: { request_id: draft.request_id, body: body.value, quote: note.quote, source: note.source },
         });
         if (answer?.note?.id !== draft.request_id) throw new Error(answer?.error || "no answer");
+        saved = content;
         noteStatus.textContent = "Note saved.";
       } catch (error) {
         noteStatus.textContent = `Not saved (${String(error?.message || error)}). Save again to retry.`;

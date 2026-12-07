@@ -274,6 +274,99 @@ fn leading_options(
     }
     Ok(())
 }
+/// How many words the option at `index` spans: one for a flag or a
+/// `--name=value`, two for a named option and its value. `None` when the
+/// word is not an option. An option no table names counts as a flag.
+fn option_words(
+    args: &[String],
+    index: usize,
+    declarations: &command_surface::StepDeclarations,
+) -> Option<usize> {
+    let word = args[index].as_str();
+    if !word.starts_with("--") || word == "--" {
+        return None;
+    }
+    let (name, assigned) = split_option(word);
+    if assigned.is_some() {
+        return Some(1);
+    }
+    let takes_value = match name {
+        "--deadline" | "--request-id" | "--wait" | "--page-size" | "--fields" | "--to"
+        | "--cursor" | "--budget" => true,
+        "--json" | "--fresh" | "--dry-run" | "--explain" | "--all" | "--why" => false,
+        _ => {
+            let field = name.trim_start_matches('-').replace('-', "_");
+            declarations
+                .verbs()
+                .iter()
+                .flat_map(|verb| verb.arguments())
+                .find(|argument| argument.name == field)
+                .is_some_and(|argument| {
+                    matches!(argument.form, ArgumentForm::Named | ArgumentForm::Repeated)
+                })
+        }
+    };
+    Some(if takes_value { 2 } else { 1 })
+}
+
+/// The words of `range` joined into one text, followed by the options
+/// found among them, each with its value, in their order: a suggested line
+/// keeps an option such as `--dry-run` an option instead of quoting it into
+/// the text it would then search for or write.
+fn joined_text(
+    args: &[String],
+    range: Range<usize>,
+    declarations: &command_surface::StepDeclarations,
+) -> Vec<String> {
+    let mut text = Vec::new();
+    let mut options = Vec::new();
+    let mut index = range.start;
+    while index < range.end {
+        match option_words(args, index, declarations) {
+            Some(width) => {
+                let end = (index + width).min(range.end);
+                options.extend_from_slice(&args[index..end]);
+                index = end;
+            }
+            None => {
+                text.push(args[index].as_str());
+                index += 1;
+            }
+        }
+    }
+    std::iter::once(text.join(" ")).chain(options).collect()
+}
+
+/// Unit names the design gives that this build has no producer for, with
+/// the page that designs each. As first words they are taken from
+/// plain-word search like every unit name, and refused.
+const UNBUILT_UNITS: &[(&str, &str)] = &[
+    ("attachments", "query.md#units-and-fields"),
+    ("pastes", "query.md#units-and-fields"),
+    ("pages", "pages.md"),
+    ("slots", "pages.md"),
+    ("prices", "measures.md#the-price-catalog"),
+    ("commits", "query.md#units-and-fields"),
+];
+
+fn unbuilt_unit(unit: &str, page: &str, position: usize) -> Refusal {
+    let units: Vec<String> = polylogue_query::ast::Unit::all()
+        .map(|unit| unit.name().to_owned())
+        .collect();
+    Refusal {
+        position: Some(position),
+        candidates: units.clone(),
+        ..Refusal::new(
+            Code::NotBuilt,
+            format!(
+                "the unit {unit} is not built yet; docs/{page} designs it. Units here: {}. \
+                 To search for the word, quote it: polylogue '\"{unit}\"'",
+                units.join(", ")
+            ),
+        )
+    }
+}
+
 /// Whether the words name a command, read as the line parser reads its
 /// first word but without parsing the rest of the line.
 pub(crate) fn names_command(args: &[String]) -> bool {
@@ -351,6 +444,11 @@ pub(crate) fn parse(
             "row numbers work on a terminal; use the references printed above",
         ));
     }
+    if parsed.first == FirstWord::SearchWord
+        && let Some((unit, page)) = UNBUILT_UNITS.iter().find(|(unit, _)| *unit == args[index])
+    {
+        return Err(unbuilt_unit(unit, page, index));
+    }
     match &parsed.first {
         FirstWord::Nothing | FirstWord::Verb => {}
         FirstWord::Stdin => {
@@ -387,7 +485,7 @@ pub(crate) fn parse(
             .iter()
             .find(|verb| verb.verb() == args[index])
         else {
-            let mut corrected = args[..index].to_vec();
+            let mut corrected = Some(args[..index].to_vec());
             let mut message = format!("{:?} is not a verb", args[index]);
             if parsed.steps.is_empty() {
                 let end = (index..args.len())
@@ -401,9 +499,10 @@ pub(crate) fn parse(
                 // The `--` marker stays its own word, so the suggested line
                 // keeps taking the next word literally.
                 let query_start = selection_index + usize::from(literal_selection);
-                corrected = args[..query_start].to_vec();
-                corrected.push(args[query_start..end].join(" "));
-                corrected.extend_from_slice(&args[end..]);
+                let mut line = args[..query_start].to_vec();
+                line.extend(joined_text(args, query_start..end, &declarations));
+                line.extend_from_slice(&args[end..]);
+                corrected = Some(line);
                 message.push_str("; a query is one argument");
             } else if let Some(step) = parsed.steps.last() {
                 let words = declarations
@@ -422,14 +521,32 @@ pub(crate) fn parse(
                 };
                 message.push_str(&format!("; {} takes {count}", step.verb));
                 if parsed.selection.is_none() && parsed.steps.len() == 1 && step.verb == "read" {
-                    corrected = args[index..].to_vec();
-                    corrected.extend_from_slice(&args[..index]);
+                    let mut line = args[index..].to_vec();
+                    line.extend_from_slice(&args[..index]);
+                    corrected = Some(line);
+                } else if parsed.selection.is_none() {
+                    // A write with no rows has no line to suggest: joining
+                    // its words would make a text out of what may have been
+                    // a selection.
+                    corrected = None;
                 } else if matches!(step.verb, "note" | "send" | "edit" | "answer") {
-                    corrected = args[..step.words.start + 1].to_vec();
-                    corrected.push(args[step.words.start + 1..].join(" "));
+                    let mut line = args[..step.words.start + 1].to_vec();
+                    line.extend(joined_text(
+                        args,
+                        step.words.start + 1..args.len(),
+                        &declarations,
+                    ));
+                    corrected = Some(line);
                 }
             }
-            return Err(Refusal::new(Code::NotAVerb, message).at(index, &corrected));
+            let refusal = Refusal::new(Code::NotAVerb, message);
+            return Err(match corrected {
+                Some(line) => refusal.at(index, &line),
+                None => Refusal {
+                    position: Some(index),
+                    ..refusal
+                },
+            });
         };
         let start = index;
         let mut to = None;

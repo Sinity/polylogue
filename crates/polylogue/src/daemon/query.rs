@@ -632,7 +632,6 @@ fn save_measure(
                 &program.clock.day,
                 after.clone(),
                 &paging,
-                false,
                 resolved.clone(),
             )
         })?;
@@ -740,11 +739,14 @@ impl QueryAnswer {
     }
 }
 
-/// An answer whose rows are ready before its optional exact count runs.
+/// An answer whose rows are ready before its optional explanation counts
+/// and exact count run.
 pub struct PreparedQuery<'read, 'pool> {
     reader: &'read Reader<'pool>,
     answer: QueryAnswer,
     count_program: Option<Program>,
+    /// The program whose explanation counts `--why` asked for.
+    why_program: Option<Program>,
     similarity: Option<std::sync::Arc<polylogue_store::vectors::Similarity>>,
 }
 impl PreparedQuery<'_, '_> {
@@ -752,8 +754,12 @@ impl PreparedQuery<'_, '_> {
         self.answer.outcome == Outcome::Empty
     }
 
-    pub(super) fn without_count(self) -> QueryAnswer {
-        self.answer
+    pub(super) fn without_count(self) -> Result<QueryAnswer, Failure> {
+        let mut answer = self.answer;
+        if let Some(program) = &self.why_program {
+            explain_counts(self.reader, program, self.similarity.as_ref(), &mut answer)?;
+        }
+        Ok(answer)
     }
 
     /// Completes a listing's page with its optional exact count, run on this
@@ -773,10 +779,14 @@ impl PreparedQuery<'_, '_> {
     pub fn complete(self) -> Result<QueryAnswer, Failure> {
         let Self {
             reader,
-            answer,
+            mut answer,
             count_program,
+            why_program,
             similarity,
         } = self;
+        if let Some(program) = &why_program {
+            explain_counts(reader, program, similarity.as_ref(), &mut answer)?;
+        }
         let Some(program) = count_program else {
             return Ok(answer);
         };
@@ -785,7 +795,6 @@ impl PreparedQuery<'_, '_> {
             Some(similarity) => reader.with_similarity(similarity, query_count),
             None => query_count(),
         }?;
-        let mut answer = answer;
         if let Some((count, without)) = counts {
             match &mut answer.value {
                 crate::protocol::query::Answer::Rows(rows) => {
@@ -818,6 +827,38 @@ impl PreparedQuery<'_, '_> {
         }
         Ok(answer)
     }
+}
+
+/// The explanation counts `--why` asked for, run after the page so that
+/// counts the deadline stops are unknown and the page is kept.
+fn explain_counts(
+    reader: &Reader<'_>,
+    program: &Program,
+    similarity: Option<&std::sync::Arc<polylogue_store::vectors::Similarity>>,
+    answer: &mut QueryAnswer,
+) -> Result<(), Failure> {
+    polylogue_store::read::limit::ReadLimit::set_stage("explanation counts");
+    let params = values(&program.params);
+    let count = || why(reader, program, &params);
+    let explanations = match similarity {
+        Some(similarity) => reader.with_similarity(std::sync::Arc::clone(similarity), count),
+        None => count(),
+    }?;
+    let stopped = explanations
+        .iter()
+        .any(|explanation| explanation.matches.is_none() || explanation.of.is_none());
+    if let crate::protocol::query::Answer::Rows(rows) = &mut answer.value {
+        rows.why = Some(explanations);
+        if stopped {
+            let note = format!(
+                "some explanation counts did not finish within the deadline and are unknown; run them without one: polylogue {} --why --deadline none",
+                polylogue_render::shell_quote(&program.query)
+            );
+            rows.notes.push(note.clone());
+            answer.notes.push(note);
+        }
+    }
+    Ok(())
 }
 
 /// Internal query consumers keep their enclosing operation's read phase.
@@ -1015,13 +1056,15 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
                     &program.clock.day,
                     after,
                     &paging,
-                    ask.why,
                     resolved,
                 )
             })?;
         if ask.cursor.is_some() && call.is_some() {
             answer.value.set_count(original_count);
         }
+        let why_program = (ask.why
+            && matches!(answer.value, crate::protocol::query::Answer::Rows(_)))
+        .then(|| program.clone());
         let count_program = if (call.is_some() && ask.cursor.is_some())
             || matches!(answer.value, crate::protocol::query::Answer::Measure(_))
         {
@@ -1033,6 +1076,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             reader,
             answer,
             count_program,
+            why_program,
             similarity,
         })
     };
@@ -1055,11 +1099,9 @@ fn answer(
     day: &DaySetting,
     after: Option<Vec<Value>>,
     paging: &page::Paging<'_>,
-    why_asked: bool,
     resolved: crate::protocol::query::ResolvedQuery,
 ) -> Result<QueryAnswer, Failure> {
     use crate::protocol::query::{Answer, Measure, PagedMeasure, Rows};
-    let params = values(&program.params);
     let read_position = read_position(reader)?;
     if let Some(measure) = &program.measure {
         polylogue_store::read::limit::ReadLimit::set_stage("measure");
@@ -1132,12 +1174,6 @@ fn answer(
     for row in &mut rows {
         present(program, row)?;
     }
-    let why = if why_asked {
-        polylogue_store::read::limit::ReadLimit::set_stage("explanation counts");
-        Some(why(reader, program, &params)?)
-    } else {
-        None
-    };
     let rows: Vec<_> = rows
         .into_iter()
         .map(|row| match row {
@@ -1180,7 +1216,7 @@ fn answer(
             resolved,
             definitions: program.definitions.clone(),
             unknown,
-            why,
+            why: None,
         })),
         outcome,
         notes: answer_notes,

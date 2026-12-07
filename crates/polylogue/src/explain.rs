@@ -22,9 +22,9 @@ pub fn help(arguments: &Value, cursor: Option<&str>) -> Result<Value, Failure> {
         return Ok(json!({"manual": summary()}));
     };
     let subject = match topic {
-        "units" | "fields" | "transforms" | "capabilities" => topic,
+        "units" | "fields" | "transforms" | "capabilities" | "views" => topic,
         "query" => "syntax",
-        "views" | "kinds" | "keys" | "saved" => {
+        "kinds" | "keys" | "saved" => {
             return Err(
                 crate::protocol::not_built(&format!("help {topic}"), "terminal.md#help").into(),
             );
@@ -40,14 +40,10 @@ pub fn help(arguments: &Value, cursor: Option<&str>) -> Result<Value, Failure> {
                 }));
             }
             if commands::is_cli_command(topic) {
-                return Err(crate::protocol::not_built(
-                    &format!("help {topic} (help for a command)"),
-                    "terminal.md#help",
-                )
-                .into());
+                return Ok(command_help(topic));
             }
             return Err(Failure::bad_value(format!(
-                "help {topic}: no such topic, verb or command; topics: query, units, fields, transforms, capabilities"
+                "help {topic}: no such topic, verb or command; topics: query, units, fields, transforms, views, capabilities"
             )));
         }
     };
@@ -57,6 +53,73 @@ pub fn help(arguments: &Value, cursor: Option<&str>) -> Result<Value, Failure> {
         arguments.page_size,
         cursor,
     )
+}
+
+/// `help COMMAND`: each row of the command (`dev` has several) with its
+/// sentence, why it is a command, its options and its examples.
+fn command_help(command: &str) -> Value {
+    let rows: Vec<Value> = COMMANDS
+        .iter()
+        .filter(|row| {
+            matches!(row.cli, commands::Cli::Subcommand | commands::Cli::Hidden)
+                && row.name.split(' ').next() == Some(command)
+        })
+        .map(|row| {
+            let arguments: Vec<_> = crate::cli::arguments_of(row)
+                .into_iter()
+                .map(|argument| argument.spec)
+                .collect();
+            json!({
+                "name": row.name,
+                "help": row.help,
+                "reason": row.reason,
+                "arguments": arguments,
+                "examples": row.examples,
+            })
+        })
+        .collect();
+    json!({"command": command, "rows": rows})
+}
+
+/// What each view of `read` shows and what it reads, as docs/reading.md
+/// gives them.
+fn view_help(view: polylogue_model::read::View) -> (&'static str, &'static str) {
+    use polylogue_model::read::View;
+    match view {
+        View::Transcript => (
+            "sessions, messages, documents, query rows",
+            "the default: the active path; tool calls on one line, thinking collapsed, indicators in place",
+        ),
+        View::Dialogue => (
+            "sessions, messages, query rows",
+            "the human's messages and the model's prose only: no thinking, calls or harness messages",
+        ),
+        View::Overview => (
+            "sessions",
+            "the header block: when, where, model, tools with error counts, tokens, cost, how the session ends, files written, annotations and subagents; never the transcript",
+        ),
+        View::Context => (
+            "a message, or a session's latest message",
+            "what the model had at that message; --diff shows what left and entered between two places",
+        ),
+        View::Tree => (
+            "sessions",
+            "the session's continuations, subagents and forks as a tree",
+        ),
+        View::Changes => (
+            "sessions",
+            "per file, the edits in order; commands run with outcomes",
+        ),
+        View::Live => (
+            "sessions",
+            "live state, what it waits on, the open call, the task and the process tree",
+        ),
+        View::Raw => (
+            "messages, sessions, documents",
+            "the stored input records of the selected messages as the provider wrote them",
+        ),
+        View::Trace => ("a message, span, block or tool call", "where it came from"),
+    }
 }
 
 /// `help` with no topic: the line's form, each command with its one line,
@@ -138,6 +201,52 @@ pub fn print(value: &Value, style: command_surface::TextStyle) -> String {
             let name = argument["name"].as_str().unwrap_or_default();
             let help = argument["help"].as_str().unwrap_or_default();
             text.push_str(&format!("  {}  {help}\n", name.replace('_', "-")));
+        }
+        return polylogue_render::terminal::escape(&text);
+    }
+    if let (Some(command), Some(rows)) = (
+        value.get("command").and_then(Value::as_str),
+        value.get("rows").and_then(Value::as_array),
+    ) {
+        let mut text = String::new();
+        for row in rows {
+            let name = row["name"].as_str().unwrap_or(command);
+            text.push_str(&format!(
+                "polylogue {name}\n  {}\n",
+                row["help"].as_str().unwrap_or_default()
+            ));
+            if let Some(reason) = row["reason"].as_str().filter(|reason| !reason.is_empty()) {
+                text.push_str(&format!("  why a command: {reason}\n"));
+            }
+            for argument in row["arguments"].as_array().into_iter().flatten() {
+                if argument.get("listed") == Some(&Value::Bool(false)) {
+                    continue;
+                }
+                let name = argument["name"].as_str().unwrap_or_default();
+                let help = argument["help"].as_str().unwrap_or_default();
+                let word = match argument["form"].as_str() {
+                    Some("positional" | "words" | "rest") => name.to_uppercase(),
+                    _ => format!("--{}", name.replace('_', "-")),
+                };
+                text.push_str(&format!("  {word}  {help}\n"));
+            }
+            for example in row["examples"].as_array().into_iter().flatten() {
+                if let Some(example) = example.as_str() {
+                    text.push_str(&format!("  e.g. {example}\n"));
+                }
+            }
+        }
+        return polylogue_render::terminal::escape(&text);
+    }
+    if value.get("subject").and_then(Value::as_str) == Some("views") {
+        let mut text = String::new();
+        for entry in value["entries"].as_array().into_iter().flatten() {
+            text.push_str(&format!(
+                "{}  ({})\n  {}\n",
+                entry["view"].as_str().unwrap_or_default(),
+                entry["reads"].as_str().unwrap_or_default(),
+                entry["shows"].as_str().unwrap_or_default()
+            ));
         }
         return polylogue_render::terminal::escape(&text);
     }
@@ -232,6 +341,13 @@ fn entries(subject: &str, unit: Option<Unit>) -> Result<Vec<Value>, String> {
                 "name": format!("measure {}", m.name), "help": m.help, "argument": m.argument,
                 "metrics": m.metrics, "whole_archive": m.whole_archive,
             })))
+            .collect(),
+        "views" => polylogue_model::read::View::ALL
+            .into_iter()
+            .map(|view| {
+                let (reads, shows) = view_help(view);
+                json!({"view": view.name(), "reads": reads, "shows": shows})
+            })
             .collect(),
         "capabilities" => {
             // MCP tools list only their operations' common arguments and

@@ -177,6 +177,31 @@ fn listings_and_read_pages_name_an_unparsed_file() {
 }
 
 #[test]
+fn a_failed_search_or_cost_page_keeps_what_the_user_asked() {
+    let r = reader();
+    rt().block_on(async {
+        for (path, kept) in [
+            (
+                "/cost?q=repo%3Asynthetic",
+                "<input id=\"scope\" name=\"q\" value=\"repo:synthetic\">",
+            ),
+            ("/search?q=neutral%20words", "value=\"neutral words\""),
+        ] {
+            let (status, _, body) = send(
+                &r,
+                authed(get(path))
+                    .header("x-polylogue-deadline-ms", "0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{path}: {body}");
+            assert!(body.contains(kept), "{path}: {body}");
+        }
+    });
+}
+
+#[test]
 fn failure_pages_show_the_suggested_shorter_period() {
     let failure = crate::protocol::failure(
         polylogue_model::Code::DeadlineExceeded,

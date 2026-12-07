@@ -74,8 +74,9 @@ note: select text inside one message, write the note and choose **Save note**.
 The quote, the note and the message's provider, conversation and message IDs
 are kept; the daemon checks that the message belongs to that archived
 conversation, so capture the conversation first. Retrying a save sends the
-same note ID, so a note is never saved twice. Read notes with
-`polylogue note list session:ORIGIN:ID`.
+same note ID, so a note is never saved twice. A note shows beside its
+message in `polylogue session:ORIGIN:ID read`, and
+`polylogue 'annotations where kind:note'` lists every note.
 
 ## Install
 

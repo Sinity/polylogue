@@ -93,6 +93,17 @@ describe("an import job held by Polylogue", () => {
     expect(reports.at(-1)).toMatchObject({ kind: "finished", counts: { captured: 2, unchanged: 0 } });
   });
 
+  it("pauses instead of finishing when the provider's workspace changed under the job", async () => {
+    const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", position: "org-a:100", listed: 100, captured: 100, unchanged: 0, failed: 0 };
+    const { importJob, reports, stored } = setup({ job, held: HELD, listing: () => ({ status: 409, error: "list_position_of_another_workspace" }) });
+    await importJob.step();
+    expect(stored).toEqual([]);
+    const paused = reports.at(-1);
+    expect(paused).toMatchObject({ kind: "paused", position: "org-a:100", counts: { listed: 100, captured: 100, unchanged: 0, failed: 0 } });
+    expect(paused.detail).toContain("not the one this import began in");
+    expect(reports.some((report) => report.kind === "finished")).toBe(false);
+  });
+
   it.each([401, 403])("a_sign_in_refusal_pauses_the_import_and_raises_a_notice (%i), and a resume continues from the saved position", async (status) => {
     const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", position: null, listed: 0, captured: 0, unchanged: 0, failed: 0 };
     const refusing = setup({ job, held: HELD, listing: (position) => (position === "0:3"

@@ -58,10 +58,19 @@
     };
   }
 
+  // A list position is `ORGANIZATION:OFFSET`: an offset means nothing in
+  // another workspace's list, so a position from one the page no longer
+  // has selected is refused rather than read there.
   async function list(position) {
     const org = organization();
     if (!org) return { status: 401, error: "signed_out" };
-    const offset = Number.parseInt(position || "0", 10);
+    let offset = 0;
+    if (position) {
+      const at = position.lastIndexOf(":");
+      if (at < 0) return { status: 400, error: "unknown_list_position" };
+      if (position.slice(0, at) !== org) return { status: 409, error: "list_position_of_another_workspace" };
+      offset = Number.parseInt(position.slice(at + 1), 10);
+    }
     if (!Number.isSafeInteger(offset)) return { status: 400, error: "unknown_list_position" };
     const { response, failed } = await get(
       `/api/organizations/${org}/chat_conversations?limit=${PAGE_SIZE}&offset=${offset}`,
@@ -76,7 +85,7 @@
     }));
     // The server may return fewer rows than asked; only an empty page ends the list.
     const done = rows.length === 0;
-    return { status: 200, info: { conversations, next: done ? null : String(offset + rows.length), done, newest_first: false } };
+    return { status: 200, info: { conversations, next: done ? null : `${org}:${offset + rows.length}`, done, newest_first: false } };
   }
 
   // Files in a claude.ai conversation arrive inside its JSON; there is no

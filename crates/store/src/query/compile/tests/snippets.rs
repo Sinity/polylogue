@@ -154,8 +154,26 @@ fn word_search_isolates_why_ctes_and_hydrates_without_search_ctes() {
         .iter()
         .find(|e| e.clause == "nonexistentwordxyz")
         .unwrap();
-    assert_eq!(alpha.matches, 1);
-    assert_eq!(missing.matches, 0);
+    assert_eq!(alpha.matches, Some(1));
+    assert_eq!(missing.matches, Some(0));
+    // Counts the request's deadline stops are unknown, not zero, and the
+    // explanation still answers.
+    let limit =
+        crate::read::limit::ReadLimit::new(std::time::Duration::from_secs(30), Default::default());
+    let stopped = limit.scope(|| pool.reader()).unwrap();
+    limit.stop_by(std::time::Instant::now());
+    let report = crate::query::execute::why(&stopped, &empty, &params).unwrap();
+    assert!(
+        report
+            .iter()
+            .any(|explanation| explanation.clause == "alpha")
+    );
+    assert!(
+        report
+            .iter()
+            .all(|explanation| explanation.matches.is_none() && explanation.of.is_none()),
+        "{report:?}"
+    );
 }
 
 #[test]

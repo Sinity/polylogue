@@ -56,5 +56,13 @@
     }
   }
 
-  root.polylogueWording = Object.freeze({ conversation, providerName, ago });
+  // A file's size as a person reads it: 900 bytes, 12.5 KB, 3.1 MB.
+  function size(bytes) {
+    if (!Number.isFinite(bytes)) return "size unknown";
+    if (bytes < 1000) return `${bytes} byte${bytes === 1 ? "" : "s"}`;
+    if (bytes < 1_000_000) return `${(bytes / 1000).toFixed(1)} KB`;
+    return `${(bytes / 1_000_000).toFixed(1)} MB`;
+  }
+
+  root.polylogueWording = Object.freeze({ conversation, providerName, ago, size });
 })(globalThis);

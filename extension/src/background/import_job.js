@@ -83,6 +83,15 @@ export class ImportJob {
           await pause();
           return;
         }
+        // The page now lists another account or workspace than the one this
+        // job's position belongs to: going on would read the wrong list and
+        // finish as if complete.
+        if (page.status === 409 && page.error === "list_position_of_another_workspace") {
+          const notice = `The ${job.provider} workspace selected in this browser is not the one this import began in. Select that workspace again, then run \`polylogue import ${job.provider}\` to resume.`;
+          this.log(`Import of ${job.provider} paused: ${notice}`);
+          await report("paused", notice);
+          return;
+        }
         if (page.status !== 200) {
           await report("failed", `The provider's conversation list could not be read (${page.error || page.status}).`);
           return;

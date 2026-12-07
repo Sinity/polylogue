@@ -1164,3 +1164,30 @@ fn context_stream_stops_on_scope_reset_and_cancellation_before_source_frames() {
         );
     }
 }
+
+#[test]
+fn a_session_reading_shows_times_in_the_logical_day_zone() {
+    let now = time("2026-03-02T12:00:00Z");
+    let d = test_daemon::start_with_clock_and_day(
+        "neutral target text",
+        polylogue_model::WallClock::new(move || now.into()),
+        query_language::time::DaySetting::new(
+            jiff::tz::TimeZone::get("Europe/Warsaw").unwrap(),
+            "04:00".parse().unwrap(),
+        )
+        .unwrap(),
+    );
+    let page = read(&d.daemon, "session:claude-code:s1", false);
+    assert_eq!(page.document.header.zone.as_deref(), Some("Europe/Warsaw"));
+    let mut text = Vec::new();
+    polylogue_render::encode_document(
+        &page.document,
+        polylogue_render::Format::Markdown,
+        polylogue_render::EncodeOptions::default(),
+        &mut text,
+    )
+    .unwrap();
+    let text = String::from_utf8(text).unwrap();
+    // The record's 10:00 UTC is 11:00 in Warsaw, as listings show it.
+    assert!(text.contains("started 2026-03-01 11:00 +01:00"), "{text}");
+}

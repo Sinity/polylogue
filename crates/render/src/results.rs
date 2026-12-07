@@ -294,12 +294,18 @@ fn footer(data: &Value, format: Format, out: &mut dyn Write) -> io::Result<()> {
             lines.push(n.to_owned());
         }
     }
+    // A count the deadline stopped is unknown, never zero.
+    let count = |value: &Value| {
+        value
+            .as_u64()
+            .map_or("unknown".to_owned(), |n| n.to_string())
+    };
     for w in data["why"].as_array().into_iter().flatten() {
         lines.push(format!(
             "{} → {} of {}",
             w["clause"].as_str().unwrap_or(""),
-            w["matches"],
-            w["of"]
+            count(&w["matches"]),
+            count(&w["of"])
         ));
     }
     for l in lines {

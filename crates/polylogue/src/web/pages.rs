@@ -7,7 +7,7 @@ mod cost;
 mod day;
 mod overview;
 mod search;
-pub use cost::{cost, cost_query};
+pub use cost::{cost, cost_form, cost_query};
 pub use day::{day, day_queries};
 pub use overview::home;
 pub use search::search;
