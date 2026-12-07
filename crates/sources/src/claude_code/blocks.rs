@@ -386,18 +386,21 @@ pub fn prompt_kind(record: &Json, content: &Json) -> PromptKind {
     if t.starts_with("Base directory for this skill:") || t.starts_with("<system-reminder>") {
         return PromptKind::InjectedContext;
     }
-    if record.bool("isMeta") == Some(true) {
-        return PromptKind::Harness;
-    }
-    // Newer versions state who wrote the prompt.
+    // Newer versions state who wrote the prompt; they also mark another
+    // agent's message as meta, so the writer is read first.
     if let Some(kind) = record.get("origin").and_then(|o| o.str("kind"))
         && kind != "human"
     {
-        return if kind == "peer" {
+        // A peer agent's message, or the coordinating agent's message to
+        // its worker, is a model's; notices and plugins are the harness's.
+        return if matches!(kind, "peer" | "coordinator") {
             PromptKind::Model
         } else {
             PromptKind::Harness
         };
+    }
+    if record.bool("isMeta") == Some(true) {
+        return PromptKind::Harness;
     }
     if HARNESS_PREFIXES.iter().any(|m| t.starts_with(m)) {
         return PromptKind::Harness;
@@ -414,7 +417,9 @@ pub fn prompt_kind(record: &Json, content: &Json) -> PromptKind {
         || t.starts_with("<command-message>")
         || t.starts_with("<bash-input>")
         || t.starts_with('!')
-        || t.starts_with('#')
+        // A memory line is one line; a longer text that opens with a
+        // heading is prose.
+        || t.starts_with('#') && !t.trim_end().contains('\n')
     {
         PromptKind::Command
     } else {

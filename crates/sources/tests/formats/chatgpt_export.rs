@@ -506,3 +506,74 @@ fn optional_duration_keeps_seconds_units_zero_and_unknown_distinct() {
         assert_eq!(messages(&parsed).len(), 1);
     }
 }
+
+/// While ChatGPT streams a long answer it can write a copy of the answer's
+/// end as a child message: assistant, `final` channel, hidden from the
+/// conversation, in the same turn exchange as the answer. One answer is one
+/// message: the copy yields no message of its own, only an alias to the
+/// answer, so a leaf or child naming it reaches the answer.
+#[test]
+fn a_hidden_copy_of_an_answers_end_is_not_a_second_message() {
+    let answer = "First part of a long answer. Second part of a long answer.";
+    let tail = "Second part of a long answer.";
+    let final_message = |id: &str, body: &str, meta: Value| {
+        with(
+            node(id, "assistant", text(&[body]), meta),
+            "channel",
+            json!("final"),
+        )
+    };
+    let p = run(conversation(
+        vec![
+            node(
+                "u",
+                "user",
+                text(&["Question"]),
+                json!({"turn_exchange_id": "x1"}),
+            ),
+            final_message("a", answer, json!({"turn_exchange_id": "x1"})),
+            final_message(
+                "tail",
+                tail,
+                json!({"turn_exchange_id": "x1", "is_visually_hidden_from_conversation": true}),
+            ),
+        ],
+        json!({"current_node": "tail"}),
+    ));
+    let ids: Vec<&str> = messages(&p)
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["chatgpt:u", "chatgpt:a"]);
+    assert_eq!(
+        message(&p, ":a")["blocks"],
+        json!([{"type": "text", "text": answer}])
+    );
+    assert_eq!(
+        p["output"]["aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| (a["name"].as_str().unwrap(), a["target"].as_str().unwrap()))
+            .collect::<Vec<_>>(),
+        [("chatgpt:tail", "chatgpt:a")]
+    );
+    assert_eq!(
+        p["counts"]["skipped"]["text: a hidden copy of the end of the answer before it"],
+        1
+    );
+
+    // Hidden text of another turn exchange is a message of its own.
+    let p = run(conversation(
+        vec![
+            final_message("a", answer, json!({"turn_exchange_id": "x1"})),
+            final_message(
+                "next",
+                tail,
+                json!({"turn_exchange_id": "x2", "is_visually_hidden_from_conversation": true}),
+            ),
+        ],
+        json!({}),
+    ));
+    assert_eq!(messages(&p).len(), 2);
+}

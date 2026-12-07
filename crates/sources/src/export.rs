@@ -2,7 +2,7 @@
 //! JSON arrays into records.
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("export-reader", 1);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("export-reader", 2);
 
 mod keyed;
 mod nested;
@@ -549,6 +549,10 @@ pub fn parse_item(
     for row in &mut output.documents {
         row.offset = range.start;
         row.end = range.end;
+    }
+    for alias in &mut output.aliases {
+        alias.offset = range.start;
+        alias.end = range.end;
     }
     for fragment in &mut output.fragments {
         fragment.offset = range.start;

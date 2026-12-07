@@ -1319,3 +1319,123 @@ fn peer_delivery_preserves_model_authorship_and_opaque_source_content() {
         serde_json::from_slice(&bytes[field.start as usize..field.end as usize]).unwrap();
     assert_eq!(raw.pointer(&field.pointer), Some(&json!("opaque-fixture")));
 }
+
+/// A finished subagent leaves the carried state: after any number of
+/// children have started and completed, the state is what it was with none.
+#[test]
+fn completed_subagents_leave_the_carried_state() {
+    let activity = |ordinal: u64, n: u64, kind: &str| {
+        env(
+            ordinal,
+            "event_msg",
+            json!({"type": "item_completed", "thread_id": THREAD, "turn_id": "t1",
+            "item": {"type": "SubAgentActivity", "id": format!("act-{n}-{kind}"),
+                     "agent_thread_id": format!("019b0000-0000-7000-8000-{n:012}"), "kind": kind},
+            "completed_at_ms": 1}),
+        )
+    };
+    let carried = |children: u64| {
+        let mut records = vec![meta(json!({}))];
+        for n in 0..children {
+            records.push(activity(2 + 2 * n, n, "started"));
+            records.push(activity(3 + 2 * n, n, "completed"));
+        }
+        let mut parser_state = ParserState::default();
+        let step = run(&rollout(), &mut parser_state, &jsonl(&records), 0).unwrap();
+        let spawns = step
+            .output
+            .links
+            .iter()
+            .filter(|l| l.kind == LinkKind::Spawn)
+            .count() as u64;
+        assert_eq!(spawns, children);
+        serde_json::to_vec(&parser_state).unwrap().len()
+    };
+    assert_eq!(carried(32), carried(0));
+}
+
+/// Codex splits a long thread across files: a later page's header names the
+/// same thread and the number of its records the page continues from
+/// (`history_base`). Each file is its own input, named by the thread and, for
+/// a later page, that record; both state the one session, and the page holds
+/// only its own messages.
+#[test]
+fn a_paginated_thread_is_one_session_across_its_files() {
+    let page_id = "019a0000-0000-7000-8000-00000000ffff";
+    let first = jsonl(&[
+        meta(json!({"history_mode": "paginated"})),
+        user(2, "first page prompt"),
+        env(
+            3,
+            "response_item",
+            json!({"type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": "first page answer"}]}),
+        ),
+    ]);
+    let page = jsonl(&[
+        meta(json!({"history_mode": "paginated",
+            "history_base": {"thread_id": THREAD, "end_ordinal_exclusive": 3,
+                             "end_byte_offset": first.len()}})),
+        user(2, "second page prompt"),
+    ]);
+    let read = ROLLOUT_ID.read;
+    assert_eq!(
+        read(&mut first.as_slice()).unwrap(),
+        RecordedId::Named(format!("codex:rollout:{THREAD}"))
+    );
+    assert_eq!(
+        read(&mut page.as_slice()).unwrap(),
+        RecordedId::Named(format!("codex:rollout:{THREAD}:page:3"))
+    );
+    // A base naming another thread is not a page of this one.
+    let other = jsonl(&[meta(json!({"history_mode": "paginated",
+        "history_base": {"thread_id": PARENT, "end_ordinal_exclusive": 3, "end_byte_offset": 1}}))]);
+    assert_eq!(
+        read(&mut other.as_slice()).unwrap(),
+        RecordedId::Named(format!("codex:rollout:{THREAD}"))
+    );
+    assert!(matches!(
+        File::from_path(Path::new(&format!(
+            "rollout-2026-12-06T10-14-45-{THREAD}_{page_id}.jsonl"
+        ))),
+        Some(File::Rollout { thread: Some(thread) }) if thread == THREAD
+    ));
+    let texts = |bytes: &[u8]| {
+        let step = run(&rollout(), &mut ParserState::default(), bytes, 0).unwrap();
+        final_messages(&[step])
+            .into_iter()
+            .map(|m| {
+                assert_eq!(m.session.native().as_str(), THREAD);
+                crate::content_ids::text(&m.blocks)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(texts(&first), ["first page prompt", "first page answer"]);
+    assert_eq!(texts(&page), ["second page prompt"]);
+}
+
+/// A thread started without a terminal (`codex exec`) took its prompts from
+/// the program that started it, so their writer is unknown; a spawned
+/// subagent's prompts are the delegating agent's; a prompt typed into the
+/// terminal is the person's.
+#[test]
+fn prompt_writers_follow_how_the_thread_was_started() {
+    let writer = |header: Json| {
+        let bytes = jsonl(&[meta(header), user(2, "run the tests")]);
+        let step = run(&rollout(), &mut ParserState::default(), &bytes, 0).unwrap();
+        let message = &final_messages(&[step])[0];
+        (polylogue_model::WrittenBy::of(message), message.prompt_kind)
+    };
+    assert_eq!(
+        writer(json!({"source": "exec", "originator": "codex_exec"})),
+        (polylogue_model::WrittenBy::Unknown, None)
+    );
+    assert_eq!(
+        writer(json!({"source": {"subagent": {"thread_spawn": {"parent_thread_id": PARENT}}}})),
+        (polylogue_model::WrittenBy::Model, Some(PromptKind::Model))
+    );
+    assert_eq!(
+        writer(json!({})),
+        (polylogue_model::WrittenBy::Human, Some(PromptKind::Prose))
+    );
+}

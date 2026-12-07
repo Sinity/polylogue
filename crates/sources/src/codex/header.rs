@@ -31,16 +31,34 @@ pub fn rollout_id(mut reader: impl BufRead) -> std::io::Result<RecordedId> {
             });
         };
         // A mid-2025 header has no type and names the session at the top level.
-        let id = match value.str("type").filter(|t| !t.is_empty()) {
-            Some("session_meta") => value.get("payload").and_then(|p| p.str("id")),
-            None => value.str("id"),
+        let header = match value.str("type").filter(|t| !t.is_empty()) {
+            Some("session_meta") => value.get("payload"),
+            None => Some(&value),
             Some(_) => None,
         };
-        return Ok(match id.filter(|id| !id.is_empty()) {
-            Some(id) => RecordedId::Named(id.to_owned()),
-            None => RecordedId::Unrecognized,
-        });
+        let Some((header, id)) =
+            header.and_then(|h| Some((h, h.str("id").filter(|id| !id.is_empty())?)))
+        else {
+            return Ok(RecordedId::Unrecognized);
+        };
+        return Ok(RecordedId::Named(match history_page(header, id) {
+            Some(record) => format!("{id}:page:{record}"),
+            None => id.to_owned(),
+        }));
     }
+}
+
+/// Where a later page of a paginated thread takes up the thread's history:
+/// the header's `history_base` names the same thread and the number of its
+/// records the page continues from. `None` for a thread's first file.
+pub fn history_page(header: &Json, id: &str) -> Option<u64> {
+    if header.str("history_mode") != Some("paginated") {
+        return None;
+    }
+    let base = header.get("history_base")?;
+    (base.str("thread_id") == Some(id))
+        .then(|| base.u64("end_ordinal_exclusive"))
+        .flatten()
 }
 
 /// The working directory a rollout record states for what follows it: a

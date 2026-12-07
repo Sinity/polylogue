@@ -7,7 +7,7 @@
 
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("record-readers", 1);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("record-readers", 2);
 
 use crate::Records;
 use crate::lines::{self, Record};
@@ -212,6 +212,10 @@ pub fn run_document<D: DocumentParser + ?Sized>(
     for row in &mut output.documents {
         row.offset = 0;
         row.end = bytes.len() as u64;
+    }
+    for alias in &mut output.aliases {
+        alias.offset = 0;
+        alias.end = bytes.len() as u64;
     }
     for event in &mut output.events {
         event.range.get_or_insert((0, bytes.len() as u64));
@@ -431,6 +435,10 @@ fn mark_whole_capture(step: &mut ParseStep, start: u64, end: u64) {
     for row in &mut step.output.documents {
         row.offset = start;
         row.end = end;
+    }
+    for alias in &mut step.output.aliases {
+        alias.offset = start;
+        alias.end = end;
     }
     for event in &mut step.output.events {
         event.range = Some((start, end));
