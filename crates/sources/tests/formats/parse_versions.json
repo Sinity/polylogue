@@ -1,114 +1,114 @@
 {
   "ai-studio": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::ai_studio::VERSION=1,crate::inline_bytes::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,ai-studio=1,inline-bytes=1",
     "66d53ea11ece4726957b8ffb192884469782398213fa0e7d1723558bf3eaf652"
   ],
   "aider": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::aider::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,aider=1",
     "d45d8b9e745b127f491ccc90d1ab03c74be904ed7a96684cf16436958c2f6bc7"
   ],
   "antigravity": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::antigravity::VERSION=1,crate::antigravity::cli::VERSION=2,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,antigravity=1,antigravity-cli=2",
     "4782a10352c13ddce87d12b788b7183ef08be8ef35cfa1beafdf95c8eb3a00c0"
   ],
   "antigravity-database": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::antigravity::database::VERSION=1,crate::row_dump::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,antigravity-database=1,row-dump=1",
     "f8a5181b0b459bcf64dd6ac43c60f0353d88a90a1ba244a976fc7f5772ec74ef"
   ],
   "antigravity-exports": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::antigravity::VERSION=1,crate::antigravity::cli::VERSION=2,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,antigravity=1,antigravity-cli=2",
     "772aeaf490963ed1d9ba12440682a9730f823105dc2a36129b8433e3fe71cd64"
   ],
   "browser-capture": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::browser_capture::VERSION=3,crate::chatgpt::VERSION=1,crate::claude_ai::VERSION=1,crate::codex_cloud::VERSION=1,crate::gemini_app::VERSION=1,crate::grok::VERSION=1,crate::inline_bytes::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1,polylogue_sources::browser_capture::files::VERSION=1,polylogue_sources::claude_ai::fields::VERSION=1,polylogue_sources::claude_ai::sidecars::VERSION=1,polylogue_sources::gemini_app::capture::VERSION=1,polylogue_sources::gemini_app::stream::VERSION=1,polylogue_sources::grok::identity::VERSION=1",
-    "e4ef51eac2afc471e532662e372cb73f806ea17ed38e71405563984983604a2d"
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,browser-capture=2,chatgpt=2,claude-ai=1,codex-cloud=1,grok=1,inline-bytes=1",
+    "c8aa95f5f0fa839b75c0d75fac25620afb3efd6c9892aba345c770e7fd8d9038"
   ],
   "chatgpt": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::chatgpt::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,chatgpt=2",
     "f7c98f2faaf2289cf75d0f3be24018c981bc030d5c2c7f2432f7d79a6b9bd9c2"
   ],
   "claude-ai": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::claude_ai::VERSION=1,crate::inline_bytes::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1,polylogue_sources::claude_ai::fields::VERSION=1,polylogue_sources::claude_ai::sidecars::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,claude-ai=1,inline-bytes=1",
     "f4877d5e80658a6721269caf97696afefb0da091bc35830fe471af1a4b8bd87f"
   ],
   "claude-code": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::claude_code::VERSION=1,crate::inline_bytes::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1,polylogue_sources::claude_code::blocks::VERSION=1,polylogue_sources::claude_code::fields::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,claude-code=2,inline-bytes=1",
     "01188dabd7ea425697c270e4c253221d31478a20fcdaf8bb43e4fe7ebab4f9bf"
   ],
   "claude-code-history": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::claude_code::VERSION=1,crate::claude_code::side::VERSION=1,crate::inline_bytes::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1,polylogue_sources::claude_code::blocks::VERSION=1,polylogue_sources::claude_code::fields::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,claude-code=2,claude-code-side-files=1,inline-bytes=1",
     "92acebf5b2e325829b05a23fbae4b3dcbfdb4f354196541a71ca2f8c418e12f2"
   ],
   "claude-code-side": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::claude_code::VERSION=1,crate::claude_code::side::VERSION=1,crate::inline_bytes::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1,polylogue_sources::claude_code::blocks::VERSION=1,polylogue_sources::claude_code::fields::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,claude-code=2,claude-code-side-files=1,inline-bytes=1",
     "27ae0456023092a3d499b9990d3a91a86704b81e3cd6d9ba14a3a572bb2167a8"
   ],
   "claude-design": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::claude_ai::VERSION=1,crate::inline_bytes::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1,polylogue_sources::claude_ai::fields::VERSION=1,polylogue_sources::claude_ai::sidecars::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,claude-ai=1,inline-bytes=1",
     "3c18cef36ae3a1a6771c81f25aac746115b8bddcc624a57e937cf92e767eb8ba"
   ],
   "codex": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::codex::VERSION=3,crate::hook_spool::VERSION=2,crate::inline_bytes::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1,polylogue_sources::codex::fields::VERSION=1,polylogue_sources::codex::index::VERSION=1,polylogue_sources::codex::items::VERSION=1,polylogue_sources::codex::usage::VERSION=1,polylogue_sources::codex::header::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=4,hook-spool=2,inline-bytes=1",
     "2d7126fbf9ddf23e9a903049a03962e3b73fe050681857e77d8affbb091085cd"
   ],
   "codex-cloud": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::codex_cloud::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex-cloud=1",
     "767cb3a07f133a813a21bff568ccf4bb6b0c6d2d4ca0be0dffe8e5ad85c016fd"
   ],
   "codex-database": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::codex::VERSION=3,crate::codex::database::VERSION=1,crate::hook_spool::VERSION=2,crate::row_dump::VERSION=1,crate::inline_bytes::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1,polylogue_sources::codex::fields::VERSION=1,polylogue_sources::codex::index::VERSION=1,polylogue_sources::codex::items::VERSION=1,polylogue_sources::codex::usage::VERSION=1,polylogue_sources::codex::header::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=4,codex-database=1,hook-spool=2,row-dump=1,inline-bytes=1",
     "216494f930aa51542df48f290173b83c01f6e19a6d99421a52acf80d98753629"
   ],
   "gemini-app": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::gemini_app::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1,polylogue_sources::gemini_app::capture::VERSION=1,polylogue_sources::gemini_app::stream::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,gemini-app=1",
     "97b60bc1b86d341a821a4131b4c7704655ccc404e465cbca4ffd9d4b150c68bb"
   ],
   "gemini-cli": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::gemini_cli::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1,polylogue_sources::gemini_cli::tool_output::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,gemini-cli=1",
     "76a94ef6f23d015d8610c65383f273be5eac30b716ffc0dadacfc681bb8db7b5"
   ],
   "grok": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::grok::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1,polylogue_sources::grok::identity::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,grok=1",
     "9ba0a160492e0e98758a0fe848bce9558c789798c2e4adb1a4f2edc85b75c764"
   ],
   "grok-cli": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::grok_cli::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,grok-cli=1",
     "3ce041d6cd908e0218919f480574b878589344270fab2f4ce36d6ed419278b0f"
   ],
   "hermes": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::hermes::VERSION=1,crate::row_dump::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1,polylogue_sources::hermes::identity::VERSION=1,polylogue_sources::hermes::message::VERSION=1,polylogue_sources::hermes::observer::VERSION=1,polylogue_sources::hermes::outcome::VERSION=1,polylogue_sources::hermes::trajectory::VERSION=1,polylogue_sources::hermes::verification::VERSION=1,polylogue_sources::hermes::trajectory::step::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,hermes=1,row-dump=1",
     "a9ccd659130f9b2b17263e4c033a742b8eef034dee76ae846b16ccff19428865"
   ],
   "hermes-snapshot": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::hermes::snapshot::VERSION=1,crate::hermes::VERSION=1,crate::row_dump::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1,polylogue_sources::hermes::identity::VERSION=1,polylogue_sources::hermes::message::VERSION=1,polylogue_sources::hermes::observer::VERSION=1,polylogue_sources::hermes::outcome::VERSION=1,polylogue_sources::hermes::trajectory::VERSION=1,polylogue_sources::hermes::verification::VERSION=1,polylogue_sources::hermes::trajectory::step::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,hermes-snapshot=1,hermes=1,row-dump=1",
     "34cba255ad0277390f9fc65cef8127536ce1eb98a1c6c7ce3306bfb380be871e"
   ],
   "hook-spool": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::hook_spool::VERSION=2,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,hook-spool=2",
     "d82ab1c3251ced5009f805d099b484013baf2579e01074f99ed9f067471499c2"
   ],
   "llm": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::datasette_llm::VERSION=1,crate::row_dump::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,datasette-llm=1,row-dump=1",
     "5c07416ff02e245ebeb5fa63f0e5d7ed1b970c923a2d21f2c2e40e68471d6ccb"
   ],
   "openai-chat": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::openai_chat::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,openai-chat=1",
     "794871fcbd2f80313bfc34ccad3a674dd6cbcc65011c4476c1737a1d5ff4900f"
   ],
   "openrouter": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::openrouter::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,openrouter=1",
     "1930397c7ff994695b18fa100110d9c3631de203d0da5e731d0339cd350edcd6"
   ],
   "otel-genai": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::otel_genai::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1,polylogue_sources::otel_genai::spans::VERSION=1,polylogue_sources::otel_genai::stream::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,otel-genai=1",
     "955815b5903bc8cd05d056fc537d5b7826d2ec18ee6cc7de93a2498111711807"
   ],
   "polylogue-bundle": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::polylogue_bundle::VERSION=1,polylogue_model::bundle::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,polylogue-bundle=1,bundle-format=1",
     "be1cb351b7ca4034b8280a9519b447d154d51c2e73e066c74921b09433c239ac"
   ],
   "polylogue-repo-lookup": [
-    "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,content_ids=1,chain_names=1,export=1,origin=1,crate::repo_lookup::VERSION=1,polylogue_sources::export::objects::VERSION=1,polylogue_sources::export::state::VERSION=1,polylogue_sources::export::path::VERSION=1,polylogue_sources::export::keyed::VERSION=1,polylogue_sources::export::nested::VERSION=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,repo-lookup=1",
     "8448c4cabe1dac0d91f9d82d170e3e996fb7b87968bb77b6fd9fcf64a9c2c632"
   ]
 }

@@ -15,7 +15,10 @@
 //!   content name and its record's position ([`crate::content_ids`]); it is
 //!   numbered by how many earlier messages of the chain have the same
 //!   content name, after the records of each response have joined.
-//!   A reference written the same way names the same message.
+//!   A reference written the same way names the same message. Only rows the
+//!   parser typed as content-named (`IdKind::Content`) are numbered, and a
+//!   reference is renamed only when it names one of them: a source's own ID
+//!   spelled the same way stays as written.
 //! - **Aliases.** A parent, or the message an event follows, named through
 //!   alias rows is the nearest message the aliases lead to; an alias row's
 //!   target is stored that way too, so one lookup resolves any name.
@@ -28,8 +31,8 @@
 pub const PART: crate::origin::ParserPart = crate::content_ids::PART;
 
 use crate::content_ids;
-use polylogue_model::{Alias, Json, MessageId, MessageRow, Output, SessionId};
-use std::collections::{BTreeMap, HashMap};
+use polylogue_model::{Alias, IdKind, Json, MessageId, MessageRow, Output, SessionId};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// The rows a chain's parse already holds before the step being settled.
 pub trait EarlierRows {
@@ -241,24 +244,40 @@ pub fn settle<E>(
     out: &mut Output,
     earlier: &mut dyn EarlierRows<Error = E>,
 ) -> Result<Vec<RenumberedMessage>, SettleError<E>> {
+    // The parser types a message named by its content (`IdKind::Content`);
+    // its name as written stays a name the step's references may use after
+    // joining removes the row of a response's later record.
+    let written: HashSet<MessageId> = out
+        .messages
+        .iter()
+        .filter(|row| row.id_kind == IdKind::Content)
+        .map(|row| row.message.id.clone())
+        .collect();
     join(out, earlier)?;
-    let written = number_content(out, earlier)?;
+    let written = number_content(out, &written, earlier)?;
     let mut seen = std::collections::HashSet::new();
     out.links.retain(|link| seen.insert(link.clone()));
     dedup(&mut out.prefix_copies);
     Ok(written)
 }
 
-/// Gives each content-named message its number and rewrites every
-/// reference written the same way.
+/// Gives each content-named message its number and renames the references
+/// to it. A name is renamed only when it names a message the parser typed
+/// as content-named: one of this step (`written`), or one whose content
+/// name an earlier message of the chain was given. Any other ID, however it
+/// is spelled, is the source's and kept as written.
 fn number_content<E>(
     out: &mut Output,
+    written: &HashSet<MessageId>,
     earlier: &mut dyn EarlierRows<Error = E>,
 ) -> Result<Vec<RenumberedMessage>, SettleError<E>> {
     let mut next: HashMap<String, u64> = HashMap::new();
     let mut given: HashMap<MessageId, MessageId> = HashMap::new();
-    let mut written = Vec::new();
+    let mut renumbered = Vec::new();
     for row in &mut out.messages {
+        if row.id_kind != IdKind::Content {
+            continue;
+        }
         let Some((name, position)) = content_ids::as_written(&row.message.id) else {
             continue;
         };
@@ -272,7 +291,7 @@ fn number_content<E>(
         };
         let id = content_ids::numbered(row.message.id.origin().as_str(), &name, *number)
             .ok_or("a content name does not form an ID")?;
-        written.push(RenumberedMessage {
+        renumbered.push(RenumberedMessage {
             name,
             written_at: position,
             source_start: row.offset,
@@ -285,7 +304,7 @@ fn number_content<E>(
     // another occurrence of the message. Keep it as an alias key for the
     // next step and rename any references to it to the message's ID.
     for alias in &out.aliases {
-        if content_ids::as_written(&alias.name).is_some()
+        if written.contains(&alias.name)
             && let Some(target) = &alias.target
         {
             given.insert(
@@ -295,24 +314,31 @@ fn number_content<E>(
         }
     }
     let mut rename = |id: &mut MessageId| -> Result<(), SettleError<E>> {
+        if let Some(settled) = given.get(id) {
+            *id = settled.clone();
+            return Ok(());
+        }
         let Some((name, position)) = content_ids::as_written(id) else {
             return Ok(());
         };
-        let settled = if let Some(settled) = given.get(id) {
-            settled.clone()
-        } else if let Some(Some(target)) = earlier.alias(id).map_err(SettleError::Lookup)? {
-            target
-        } else {
-            content_ids::numbered(
-                id.origin().as_str(),
-                name,
-                earlier
-                    .content_before(name, position)
-                    .map_err(SettleError::Lookup)?,
-            )
-            .ok_or("a content name does not form an ID")?
-        };
-        *id = settled;
+        // An earlier step's response part stays an alias of its message.
+        if let Some(Some(target)) = earlier.alias(id).map_err(SettleError::Lookup)? {
+            *id = target;
+            return Ok(());
+        }
+        // No content-named message of the chain has this content name: the
+        // ID is the source's.
+        if earlier.content_count(name).map_err(SettleError::Lookup)? == 0 {
+            return Ok(());
+        }
+        *id = content_ids::numbered(
+            id.origin().as_str(),
+            name,
+            earlier
+                .content_before(name, position)
+                .map_err(SettleError::Lookup)?,
+        )
+        .ok_or("a content name does not form an ID")?;
         Ok(())
     };
     for row in &mut out.messages {
@@ -333,10 +359,12 @@ fn number_content<E>(
             } = block
                 && let Some((head, rest)) = call.rsplit_once(':')
                 && let Some(mut id) = crate::document::message_id(&origin, head)
-                && content_ids::as_written(&id).is_some()
             {
+                let written = id.clone();
                 rename(&mut id)?;
-                *call = format!("{}:{rest}", id.native().as_str());
+                if id != written {
+                    *call = format!("{}:{rest}", id.native().as_str());
+                }
             }
         }
     }
@@ -344,7 +372,7 @@ fn number_content<E>(
         if let Some(after) = &mut event.after {
             rename(after)?;
         }
-        rename_in(&mut event.data, &mut rename)?;
+        rename_in_boundary(event, &mut rename)?;
     }
     for link in &mut out.links {
         if let Some(at) = &mut link.branch_point {
@@ -359,35 +387,40 @@ fn number_content<E>(
             rename(target)?;
         }
     }
-    Ok(written)
+    Ok(renumbered)
 }
 
-/// Message IDs inside an event's typed data (a compaction boundary's
-/// summary and kept messages) are written as strings.
-fn rename_in<E>(
-    value: &mut Json,
+/// The message IDs a compaction boundary's typed data names (its summary,
+/// the messages it evicted and kept). Every other event's data is the
+/// source's as written.
+fn rename_in_boundary<E>(
+    event: &mut polylogue_model::Event,
     rename: &mut dyn FnMut(&mut MessageId) -> Result<(), SettleError<E>>,
 ) -> Result<(), SettleError<E>> {
-    match value {
-        Json::String(text) if text.contains('@') => {
-            if let Ok(mut id) = MessageId::parse(text)
-                && content_ids::as_written(&id).is_some()
-            {
-                rename(&mut id)?;
-                *text = id.to_string();
-            }
-        }
-        Json::Array(items) => {
-            for item in items {
-                rename_in(item, rename)?;
-            }
-        }
-        Json::Object(fields) => {
-            for item in fields.values_mut() {
-                rename_in(item, rename)?;
-            }
-        }
-        _ => {}
+    if event.kind != "compaction" {
+        return Ok(());
+    }
+    let Ok(mut boundary) =
+        serde_json::from_value::<polylogue_model::CompactionBoundary>(event.data.clone())
+    else {
+        return Ok(());
+    };
+    let before = boundary.clone();
+    for id in boundary
+        .summary
+        .iter_mut()
+        .chain(&mut boundary.evicted)
+        .chain(&mut boundary.kept)
+        .chain(boundary.kept_after.iter_mut())
+    {
+        rename(id)?;
+    }
+    if let Some(range) = &mut boundary.kept_range {
+        rename(&mut range.first)?;
+        rename(&mut range.last)?;
+    }
+    if boundary != before {
+        event.data = serde_json::to_value(boundary).expect("a compaction boundary is JSON");
     }
     Ok(())
 }

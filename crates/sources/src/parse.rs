@@ -338,8 +338,14 @@ fn capture_steps(
 ) -> Result<Vec<ParseStep>, ParseError> {
     use polylogue_model::capture_log::{HEADER_LEN, Header, MAGIC};
     let mut position = 0usize;
+    // At the end of an input that will not grow, a capture still being
+    // written never completes: it is one unreadable record.
     if base == 0 {
         if MAGIC.starts_with(bytes) && bytes.len() < MAGIC.len() {
+            if finished && !bytes.is_empty() {
+                let reason = "the capture log ends inside its first line";
+                return Ok(vec![unreadable_capture(reason, 0, bytes.len())?]);
+            }
             return empty_steps();
         }
         if bytes.starts_with(MAGIC) {
@@ -349,7 +355,13 @@ fn capture_steps(
             match serde_json::from_slice::<serde::de::IgnoredAny>(
                 crate::document::after_byte_order_mark(bytes),
             ) {
-                Err(error) if error.is_eof() => return empty_steps(),
+                Err(error) if error.is_eof() => {
+                    if finished && !bytes.is_empty() {
+                        let reason = "the capture ends inside its JSON";
+                        return Ok(vec![unreadable_capture(reason, 0, bytes.len())?]);
+                    }
+                    return empty_steps();
+                }
                 _ => {}
             }
             let mut step = run_document(parser, bytes)?;

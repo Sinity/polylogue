@@ -20,7 +20,7 @@
 
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("content-names", 1);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("content-names", 2);
 
 use polylogue_model::{MessageId, Role, SessionId};
 use serde::Serialize;
