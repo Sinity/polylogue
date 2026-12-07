@@ -59,6 +59,34 @@ pub(crate) fn start_with_deployment(
     Ok(runtime)
 }
 
+/// Waits until the daemon's loop has finished a pass and is idle, asking the
+/// writer after each finished pass for the summaries of every session marked
+/// so far, as a caller waiting for all summaries does (docs/measures.md,
+/// changes arriving together); without that the loop stays busy while
+/// background changes settle. A loop that never idles is ended by the test
+/// runner's timeout.
+pub(crate) fn wait_until_idle(daemon: &Daemon) {
+    let status = &daemon.status;
+    let mut summarized_after = 0;
+    loop {
+        let seen = status.changes();
+        let state = status.get();
+        if state.passes > 0 && !state.busy {
+            return;
+        }
+        if state.passes > summarized_after {
+            summarized_after = state.passes;
+            daemon.writer().derive().unwrap();
+            continue;
+        }
+        status.wait_past(
+            seen,
+            std::time::Instant::now() + Duration::from_secs(60),
+            None,
+        );
+    }
+}
+
 pub(crate) struct TestDaemon {
     pub(crate) home: PathBuf,
     /// The loop's settings the daemon was started with.

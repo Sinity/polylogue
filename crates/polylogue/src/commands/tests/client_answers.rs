@@ -268,19 +268,11 @@ fn expected_transport_answer(baseline: &Answer, name: &str, authorship: &Authors
     expected
 }
 
-// Observe the archive position for each invocation independently of its reply.
+// Observe the archive position for each invocation independently of its
+// reply, once the daemon has caught up with what earlier requests wrote.
 fn read_position(w: &test_daemon::TestDaemon) -> polylogue_model::ReadPosition {
-    let observe = || w.daemon.reads.reader().unwrap().read_position().unwrap();
-    let mut last = observe();
-    for _ in 0..50 {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let now = observe();
-        if now == last {
-            return now;
-        }
-        last = now;
-    }
-    panic!("the change position kept moving: {last:?}");
+    w.wait_for(|_| true);
+    w.daemon.reads.reader().unwrap().read_position().unwrap()
 }
 
 fn assert_read_page(answer: &Answer, position: &polylogue_model::ReadPosition) {
