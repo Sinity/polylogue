@@ -93,6 +93,16 @@ impl EndStates {
             .max_by(|a, b| a.after.cmp(&b.after))
     }
 
+    /// Forgets the session's states after `after`: a run that began there
+    /// and read no row found the rows they were folded over gone.
+    fn forget_after(&mut self, session_pk: i64, after: &Key) {
+        if let Some(states) = self.states.get_mut(&session_pk) {
+            let before: usize = states.iter().map(|s| s.state.len()).sum();
+            states.retain(|state| state.after <= *after);
+            self.bytes -= before - states.iter().map(|s| s.state.len()).sum::<usize>();
+        }
+    }
+
     fn put(&mut self, session_pk: i64, states: Vec<ResumeState>) {
         let size = |states: &[ResumeState]| states.iter().map(|s| s.state.len()).sum::<usize>();
         self.bytes += size(&states);
@@ -622,6 +632,11 @@ impl OrderedSummaryDriver<'_> {
                     state: crate::encoding::pack_bytes(&state)?,
                 });
             }
+        } else if let Some(end_states) = self.end_states {
+            end_states
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .forget_after(session_pk, &after);
         }
         each_fold!(states, state, F::end(state, &cx, &mut output)?);
         Ok(Ok(OrderedSummaryRun {

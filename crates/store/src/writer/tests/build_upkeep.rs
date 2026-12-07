@@ -184,8 +184,8 @@ fn reading_an_aliased_session_again_keeps_unchanged_and_rewritten_event_ids() {
 /// A copy's messages are named in both forms `writer/identity.rs` renames:
 /// `<origin>:<session>~<rest>` and the session-scoped native
 /// `<origin>:<length>:<session>#<rest>`. Shown in the session that records
-/// the copy as an alias, each finds the copy's parse through
-/// `composed_message_parse`, which reads trace and message times from.
+/// the copy as an alias, each is shown from the copy's statement, which
+/// trace and message times read.
 #[test]
 fn a_copied_session_finds_its_parses_through_both_renamed_id_forms() {
     let w = test_archive();
@@ -225,7 +225,7 @@ fn a_copied_session_finds_its_parses_through_both_renamed_id_forms() {
     let index = crate::archive::open_read(&w.archive.index_db()).unwrap();
     let found: Vec<(String, String, i64)> = index
         .prepare(
-            "SELECT m.id, s.id, (SELECT count(*) FROM composed_message_parse c WHERE c.message_pk = m.pk)
+            "SELECT m.id, s.id, 1 + (SELECT count(*) FROM message_other_parse c WHERE c.message_pk = m.pk)
              FROM message m JOIN session s ON s.pk = m.session_pk ORDER BY m.id",
         )
         .unwrap()

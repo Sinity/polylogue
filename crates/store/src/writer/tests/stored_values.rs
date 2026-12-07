@@ -216,7 +216,7 @@ fn a_message_reads_while_the_record_holding_its_value_is_not_at_hand() {
         let (content, _) = crate::encoding::message_content(&mut message, &[far]).unwrap();
         let piece = crate::content::store_piece(&conn, &content, None).unwrap();
         conn.execute(
-            "UPDATE message_parse SET content_group=?1,content_start=?2,content_length=?3",
+            "UPDATE message SET content_group=?1,content_start=?2,content_length=?3",
             rusqlite::params![piece.group, piece.start, piece.length],
         )
         .unwrap();

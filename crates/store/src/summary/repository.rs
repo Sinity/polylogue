@@ -26,7 +26,7 @@ pub(super) fn compute(conn: &Connection, session_pk: i64, out: &mut Output) -> R
     let lookup: Option<(Option<String>, Option<String>)> = match &cwd {
         Some(cwd) => conn
             .prepare_cached(&format!(
-                "SELECT remote, json_extract(root_commits, '$[0]') FROM repository
+                "SELECT remote, json_extract(root_commits, '$[0]') FROM repository_shown
                  WHERE {} ORDER BY length(path) DESC LIMIT 1",
                 crate::session_sql::path_under_column("?1", "path")
             ))?

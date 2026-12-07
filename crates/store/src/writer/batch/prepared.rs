@@ -332,31 +332,54 @@ impl ParsePart {
         Ok(output)
     }
 }
+/// Events about their input, not a session, among some parts' events. Such
+/// an event is its input's record: it has the record's byte range and
+/// follows no message.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct InputEvents {
+    any: bool,
+    /// One has no record range or follows a message.
+    misplaced: bool,
+}
+
+impl InputEvents {
+    pub(crate) fn add(&mut self, other: Self) {
+        self.any |= other.any;
+        self.misplaced |= other.misplaced;
+    }
+
+    pub(crate) fn check(self, input: &str) -> Result<()> {
+        if self.any && input.is_empty() {
+            return Err(StoreError::Invalid(
+                "an input event needs its input identity".into(),
+            ));
+        }
+        if self.misplaced {
+            return Err(StoreError::Invalid(
+                "an input event needs its record range and cannot follow a message".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl ParsePart {
-    /// An event about its input, not a session, is that input's record: it
-    /// has the record's byte range and follows no message.
-    pub(crate) fn check_events(&self, input: &str) -> Result<()> {
+    /// The events about their input that this part holds. An identity the
+    /// source supplies is kept as given and is not counted.
+    pub(crate) fn input_events(&self) -> InputEvents {
+        let mut found = InputEvents::default();
         for (index, event) in self.output.events.iter().enumerate() {
-            // An identity the source supplies is kept as given.
-            if self.output.event_ids.contains_key(&index)
+            if event.session.is_some()
+                || self.output.event_ids.contains_key(&index)
                 || self.output.imported_events.contains_key(&index)
             {
                 continue;
             }
-            if event.session.is_none() && input.is_empty() {
-                return Err(StoreError::Invalid(
-                    "an input event needs its input identity".into(),
-                ));
-            }
-            if event.session.is_none()
-                && (event.after.is_some() || !event.range.is_some_and(|(start, end)| start < end))
-            {
-                return Err(StoreError::Invalid(
-                    "an input event needs its record range and cannot follow a message".into(),
-                ));
-            }
+            found.any = true;
+            found.misplaced |=
+                event.after.is_some() || !event.range.is_some_and(|(start, end)| start < end);
         }
-        Ok(())
+        found
     }
 
     /// Event identities are derived once from the complete parse. Portable

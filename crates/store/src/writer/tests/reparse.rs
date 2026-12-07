@@ -513,6 +513,45 @@ fn a_later_reading_failure_rolls_back_retraction_and_prior_steps() {
 }
 
 #[test]
+fn a_replacement_of_two_parser_versions_or_short_of_its_source_changes_nothing() {
+    let w = test_archive();
+    write(&w, fixture(false));
+    let before = natural_rows(&w);
+
+    let mut b = fixture(true).remove(0);
+    let mut parse = Replacement::new().unwrap();
+    let mut later = b.parse[0].clone();
+    later.parse_version.push_str("-next");
+    parse.push(&mut b.parse[0]).unwrap();
+    parse.push(&mut later).unwrap();
+    let refused = w
+        .writer
+        .replace_chain(b.input, 1, b.length, parse)
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("several parse versions"),
+        "{refused}"
+    );
+    assert_eq!(natural_rows(&w), before);
+
+    let mut b = fixture(true).remove(0);
+    let mut parse = Replacement::new().unwrap();
+    b.parse[0].at_end = false;
+    parse.push(&mut b.parse[0]).unwrap();
+    let refused = w
+        .writer
+        .replace_chain(b.input, 1, b.length, parse)
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("must finish its stored source"),
+        "{refused}"
+    );
+    assert_eq!(natural_rows(&w), before);
+}
+
+#[test]
 fn a_chain_reading_preserves_deep_structured_values() {
     let w = test_archive();
     write(
@@ -1259,21 +1298,27 @@ fn status_totals_equal_a_recount_across_imports_reparses_and_retractions() {
 }
 
 /// Texts that have no owner or whose stored count disagrees with the parses.
-fn text_custody(w: &TestArchive) -> Json {
+pub(super) fn text_custody(w: &TestArchive) -> Json {
     let pool = ReadPool::open(&w.archive).unwrap();
     let r = pool.reader().unwrap();
     json!(
         r.query(
+            // A text stays while a block row names it or a statement kept
+            // apart from block rows lists it, and its count is of the latter.
             "WITH owners AS (
                SELECT DISTINCT p.input_pk,p.chain,p.message_id,0 AS document,k.value AS id
-               FROM message_parse p CROSS JOIN json_each(p.text_keys) k
+               FROM message_other_parse p CROSS JOIN json_each(p.text_keys) k
+               UNION ALL
+               SELECT DISTINCT p.input_pk,p.source_chain,p.id,0,k.value
+               FROM message p CROSS JOIN json_each(p.text_keys) k
                UNION ALL
                SELECT DISTINCT p.input_pk,p.chain,p.document_id,1,k.value
                FROM document_parse p CROSS JOIN json_each(p.text_keys) k
              ), held AS (SELECT id,count(*) AS n FROM owners GROUP BY id)
-             SELECT (SELECT count(*) FROM text t WHERE t.id NOT IN (SELECT id FROM held)) AS texts,
-                    (SELECT count(*) FROM held LEFT JOIN text t ON t.id=held.id
-                         WHERE t.parse_holds IS NOT held.n) AS wrong_owner_counts",
+             SELECT (SELECT count(*) FROM text t WHERE t.id NOT IN (SELECT id FROM held)
+                         AND NOT EXISTS(SELECT 1 FROM block b WHERE b.text_id=t.id)) AS texts,
+                    (SELECT count(*) FROM text t LEFT JOIN held ON held.id=t.id
+                         WHERE t.parse_holds IS NOT coalesce(held.n,0)) AS wrong_owner_counts",
             &[]
         )
         .unwrap()

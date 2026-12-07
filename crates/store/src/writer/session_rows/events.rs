@@ -178,6 +178,37 @@ pub(crate) fn stated(conn: &Connection, id: &str, writes: bool) -> Result<Stated
 
 /// Every statement of each of the stated IDs `ids`, read together: an ID
 /// nothing states has no entry.
+/// What the writer finds event statements by: a chain, a stated session,
+/// stated IDs or the keys of the rows shown under them, each for the
+/// statements on rows and for those beside them.
+const ROWS_OF_CHAIN: &str = "e.input_pk=?1 AND e.source_chain=?2";
+const BESIDE_OF_CHAIN: &str = "o.input_pk=?1 AND o.chain=?2";
+const ROWS_SHOWN_IN_THEIR_STATED_SESSION: &str =
+    "e.session_pk=(SELECT pk FROM session WHERE id=?1) AND e.stated_session IS NULL";
+const ROWS_STATED_IN_ANOTHER_SESSION: &str = "e.stated_session=?1";
+const BESIDE_OF_SESSION: &str = "o.session_id=?1";
+const ROWS_WITH_KEYS: &str = "e.pk IN (SELECT value FROM json_each(?1))";
+const ROWS_STATED_UNDER: &str =
+    "e.stated_id IS NOT NULL AND e.stated_id IN (SELECT value FROM json_each(?1))";
+const BESIDE_STATED_UNDER: &str = "o.event_id IN (SELECT value FROM json_each(?1))";
+
+/// Every statement the writer reads event statements with, for the test of
+/// their plans.
+#[cfg(test)]
+pub(crate) fn statement_reads() -> Vec<String> {
+    let rows = [
+        ROWS_OF_CHAIN,
+        ROWS_SHOWN_IN_THEIR_STATED_SESSION,
+        ROWS_STATED_IN_ANOTHER_SESSION,
+        ROWS_WITH_KEYS,
+        ROWS_STATED_UNDER,
+    ]
+    .map(|found_by| format!("SELECT {ON_ROW} WHERE {found_by}"));
+    let beside = [BESIDE_OF_CHAIN, BESIDE_OF_SESSION, BESIDE_STATED_UNDER]
+        .map(|found_by| format!("SELECT {BESIDE} WHERE {found_by}"));
+    rows.into_iter().chain(beside).collect()
+}
+
 fn stated_each(conn: &Connection, ids: &[String], writes: bool) -> Result<HashMap<String, Stated>> {
     let mut found = HashMap::<String, Stated>::new();
     if ids.is_empty() {
@@ -191,12 +222,10 @@ fn stated_each(conn: &Connection, ids: &[String], writes: bool) -> Result<HashMa
     };
     let rows: Vec<i64> = rows.into_values().flatten().collect();
     if !rows.is_empty() {
-        let mut query = conn.prepare_cached(concat!(
-            "SELECT ",
+        let mut query = conn.prepare_cached(&format!(
+            "SELECT {}, e.stated_id IS NULL FROM {} WHERE {ROWS_WITH_KEYS}",
             row_columns!(),
-            ", e.stated_id IS NULL FROM ",
             row_tables!(),
-            " WHERE e.pk IN (SELECT value FROM json_each(?1))"
         ))?;
         let mut rows = query.query([serde_json::to_string(&rows)?])?;
         while let Some(row) = rows.next()? {
@@ -211,19 +240,13 @@ fn stated_each(conn: &Connection, ids: &[String], writes: bool) -> Result<HashMa
     let mut others = Vec::new();
     statements(
         conn,
-        concat!(
-            "SELECT ",
-            row_columns!(),
-            " FROM ",
-            row_tables!(),
-            " WHERE e.stated_id IS NOT NULL AND e.stated_id IN (SELECT value FROM json_each(?1))"
-        ),
+        &format!("SELECT {ON_ROW} WHERE {ROWS_STATED_UNDER}"),
         [&list],
         &mut others,
     )?;
     statements(
         conn,
-        &format!("SELECT {BESIDE} WHERE o.event_id IN (SELECT value FROM json_each(?1))"),
+        &format!("SELECT {BESIDE} WHERE {BESIDE_STATED_UNDER}"),
         [&list],
         &mut others,
     )?;
@@ -242,13 +265,13 @@ fn of_chain(conn: &Connection, input_pk: i64, chain: i64) -> Result<Vec<EventSta
     let mut found = Vec::new();
     statements(
         conn,
-        &format!("SELECT {ON_ROW} WHERE e.input_pk=?1 AND e.source_chain=?2"),
+        &format!("SELECT {ON_ROW} WHERE {ROWS_OF_CHAIN}"),
         params![input_pk, chain],
         &mut found,
     )?;
     statements(
         conn,
-        &format!("SELECT {BESIDE} WHERE o.input_pk=?1 AND o.chain=?2"),
+        &format!("SELECT {BESIDE} WHERE {BESIDE_OF_CHAIN}"),
         params![input_pk, chain],
         &mut found,
     )?;
@@ -260,22 +283,19 @@ pub(crate) fn of_session(conn: &Connection, session: &str) -> Result<Vec<EventSt
     let mut found = Vec::new();
     statements(
         conn,
-        &format!(
-            "SELECT {ON_ROW} WHERE e.session_pk=(SELECT pk FROM session WHERE id=?1)
-                 AND e.stated_session IS NULL"
-        ),
+        &format!("SELECT {ON_ROW} WHERE {ROWS_SHOWN_IN_THEIR_STATED_SESSION}"),
         [session],
         &mut found,
     )?;
     statements(
         conn,
-        &format!("SELECT {ON_ROW} WHERE e.stated_session=?1"),
+        &format!("SELECT {ON_ROW} WHERE {ROWS_STATED_IN_ANOTHER_SESSION}"),
         [session],
         &mut found,
     )?;
     statements(
         conn,
-        &format!("SELECT {BESIDE} WHERE o.session_id=?1"),
+        &format!("SELECT {BESIDE} WHERE {BESIDE_OF_SESSION}"),
         [session],
         &mut found,
     )?;
@@ -326,28 +346,8 @@ fn take_from_beside(tx: &Connection, statement: &EventStatement) -> Result<()> {
 }
 
 /// The place of the statement a shown message shows in its input.
-fn message_position(
-    tx: &Connection,
-    ids: &mut Identities<'_>,
-    message: &str,
-) -> Result<Option<i64>> {
-    let main: Option<(i64, i64)> = tx
-        .prepare_cached("SELECT input_pk,source_chain FROM message WHERE id=?1")?
-        .query_row([message], |r| <(i64, i64)>::try_from(r))
-        .optional()?;
-    let Some((input, chain)) = main else {
-        return Ok(None);
-    };
-    for stated in ids.stated_messages(message)? {
-        let position: Option<i64> = tx.scalar_optional(
-            "SELECT position FROM message_parse WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
-            params![input, chain, stated],
-        )?;
-        if position.is_some() {
-            return Ok(position);
-        }
-    }
-    Ok(None)
+fn message_position(tx: &Connection, message: &str) -> Result<Option<i64>> {
+    tx.scalar_optional("SELECT position FROM message WHERE id=?1", [message])
 }
 
 /// The order time a shown message's row is placed by.
@@ -418,16 +418,16 @@ impl EventRows<'_, '_> {
             }
             None => None,
         };
-        let after = statement
-            .after
-            .as_deref()
-            .map(|after| self.ids.message(after))
-            .transpose()?;
+        let after = match (&session, statement.after.as_deref()) {
+            (Some((shown, _)), Some(after)) => Some(self.ids.named_in(shown, after)?),
+            (None, after) => after.map(str::to_owned),
+            (_, None) => None,
+        };
         let position = if statement.position >= 0 {
             statement.position
         } else {
             match &after {
-                Some(after) => message_position(self.tx, self.ids, after)?.unwrap_or(0),
+                Some(after) => message_position(self.tx, after)?.unwrap_or(0),
                 None => 0,
             }
         };
@@ -565,13 +565,6 @@ impl EventRows<'_, '_> {
     }
 }
 
-/// The events a chain being replaced has stated again since its
-/// replacement began.
-#[derive(Debug, Default)]
-pub(crate) struct Restated {
-    pub events: std::collections::HashSet<String>,
-}
-
 /// What a transaction did to the statements made under one stated event
 /// ID, besides changing them.
 #[derive(Debug, Default)]
@@ -591,12 +584,14 @@ fn whole(piece: ContentPiece) -> crate::content::ContentRange {
     }
 }
 
-/// Names an event for composition after a statement of it changed: alone
-/// when only its stated ID can name it, with its whole session when a copy
-/// may state it under another ID.
+/// Names an event for composition after a statement of it changed: by
+/// itself when the statement is its chain's appended one, no other chain
+/// states the event (`others`) and only its stated ID can name it; with
+/// its whole session otherwise.
 fn touch(
     ids: &mut Identities<'_>,
     statement: &EventStatement,
+    others: bool,
     touched: &mut ChangedNames,
 ) -> Result<()> {
     touched.events.entry(statement.id.clone()).or_default();
@@ -604,11 +599,12 @@ fn touch(
         let shown = ids.session(session)?;
         let renamed = shown != *session
             || match &statement.after {
-                Some(after) => ids.message(after)? != *after,
+                Some(after) => ids.named_in(&shown, after)? != *after,
                 None => false,
             };
-        if renamed || !ids.copies(&shown)?.is_empty() {
+        if others || renamed || !ids.copies(&shown)?.is_empty() {
             touched.whole.insert(shown);
+            touched.whole.insert(session.clone());
         }
         touched.sessions.insert(session.clone());
     }
@@ -627,21 +623,22 @@ pub(in crate::writer) fn write(
         return Ok(());
     }
     let stated_ids = step.event_identities(chain.input, chain.chain)?;
-    // What is stored under the step's IDs, read once; an ID the step states
-    // a second time is read again, after its first statement is written.
+    // What is stored under the step's IDs, read once. An ID the step states
+    // a second time, or one an earlier event of the step is now shown
+    // under, is read again after that write: a copy's event named by its
+    // content takes the ID it has in the session that records the copy,
+    // which a later event of the step can state itself.
     let mut stored = stated_each(tx, &stated_ids, true)?;
     let mut met = std::collections::HashSet::new();
-    // IDs an earlier event of the step is now shown under: a copy's event
-    // named by its content takes the ID it has in the session that records
-    // the copy, which a later event of the step can state itself.
     let mut shown_here = std::collections::HashSet::<String>::new();
     let mut reader = crate::content::Reader::with_group_cache();
+    let mut decoded = None;
     let mut ids = Identities::new(tx);
     let mut sessions = BTreeMap::new();
     let mut rows = EventRows {
         tx,
         changes: chain.changes,
-        counter: touched.planning.counter,
+        counter: touched.counter,
         ids: &mut ids,
         sessions: &mut sessions,
     };
@@ -700,7 +697,24 @@ pub(in crate::writer) fn write(
             && own.hash == prepared.hash
             && own.piece.length == fields_length
         {
-            let incoming = step.prepared.content.read(prepared.content)?;
+            // The step's pieces lie in its groups in order: the group
+            // decoded for the piece before serves this one.
+            let place = prepared.content;
+            if decoded
+                .as_ref()
+                .is_none_or(|(group, _): &(usize, Vec<u8>)| *group != place.group)
+            {
+                decoded = Some((
+                    place.group,
+                    crate::content::decode(&step.prepared.content.get(place.group)?.body)?,
+                ));
+            }
+            let incoming = decoded
+                .as_ref()
+                .and_then(|(_, bytes)| {
+                    bytes.get(place.start as usize..(place.start + place.length) as usize)
+                })
+                .ok_or_else(|| StoreError::internal("a prepared piece lies outside its group"))?;
             let held = reader.bytes(tx, whole(own.piece))?;
             let fields = fields_length as usize;
             if !replaces && held.get(..fields) == incoming.get(..fields) {
@@ -754,6 +768,11 @@ pub(in crate::writer) fn write(
             }
             Ok(event)
         };
+        if !own.is_some_and(|own| own.says_the_same(&statement))
+            && let Some(replaced) = touched.replaced.get_mut(&(chain.input_pk, chain.chain))
+        {
+            replaced.changed = true;
+        }
         match own {
             Some(own) if own.says_the_same(&statement) => {}
             Some(own) => {
@@ -764,8 +783,12 @@ pub(in crate::writer) fn write(
                     Some(row) => rows.show(Some(row.pk), &row.id, &statement, &time)?,
                     None => put_beside(tx, &statement)?,
                 }
-                touch(rows.ids, own, touched)?;
-                touch(rows.ids, &statement, touched)?;
+                let others = found
+                    .statements
+                    .iter()
+                    .any(|other| !other.of(chain.input_pk, chain.chain));
+                touch(rows.ids, own, others, touched)?;
+                touch(rows.ids, &statement, others, touched)?;
             }
             None => {
                 let shown = rows.shown_id(&statement, with_data)?;
@@ -776,7 +799,7 @@ pub(in crate::writer) fn write(
                 };
                 if taken || !found.statements.is_empty() {
                     put_beside(tx, &statement)?;
-                    touch(rows.ids, &statement, touched)?;
+                    touch(rows.ids, &statement, true, touched)?;
                 } else {
                     rows.show(None, &shown, &statement, &time)?;
                     touched.sessions.extend(statement.session.clone());
@@ -797,14 +820,16 @@ pub(in crate::writer) fn withdraw_unrestated(
     chain: i64,
     restated: &Restated,
     touched: &mut ChangedNames,
-) -> Result<()> {
+) -> Result<bool> {
     let mut ids = Identities::new(tx);
+    let mut withdrew = false;
     for statement in of_chain(tx, input_pk, chain)? {
         if restated.events.contains(&statement.id) {
             continue;
         }
+        withdrew = true;
         touched.released_groups.insert(statement.piece.group);
-        touch(&mut ids, &statement, touched)?;
+        touch(&mut ids, &statement, true, touched)?;
         if statement.row.is_some() {
             touched
                 .events
@@ -816,7 +841,7 @@ pub(in crate::writer) fn withdraw_unrestated(
             take_from_beside(tx, &statement)?;
         }
     }
-    Ok(())
+    Ok(withdrew)
 }
 
 impl<'c> CompositionWork<'_, 'c> {

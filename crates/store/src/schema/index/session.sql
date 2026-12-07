@@ -7,7 +7,7 @@
 -- `error_count` and `prompt_title`, `repo`, `repo_root`, `last_active_*` are
 -- written by session summaries; the `live_*` columns by the live group.
 CREATE TABLE session (
-  pk                INTEGER PRIMARY KEY,
+  pk                INTEGER PRIMARY KEY AUTOINCREMENT, -- never reused: threads keep a session's state in memory under it
   id                TEXT NOT NULL UNIQUE,    -- '<origin>:<native id>'
   origin            TEXT NOT NULL,
   native_id         TEXT NOT NULL,
@@ -92,7 +92,11 @@ CREATE TRIGGER session_directory_removed AFTER DELETE ON session BEGIN
   DELETE FROM session_directory WHERE session_pk = OLD.pk;
 END;
 
--- One message as readers see it: its main route's parse and the derived columns.
+-- One message as readers see it, with the statement it is shown from: the
+-- input, chain, byte range, place in the chain, route, hash and content
+-- piece are that statement's. Where the statement names the message or its
+-- session otherwise than the row shows them, `stated_id` and
+-- `stated_session` hold what it says.
 CREATE TABLE message (
   pk                INTEGER PRIMARY KEY,
   id                TEXT NOT NULL,
@@ -108,8 +112,8 @@ CREATE TABLE message (
   at_precision      TEXT,
   parent_id         TEXT,
   input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
-  version_hash      BLOB,
-  source_chain      INTEGER,
+  version_hash      BLOB NOT NULL,           -- the statement's hash
+  source_chain      INTEGER NOT NULL,
   in_progress       INTEGER NOT NULL DEFAULT 0,
   on_active_path    INTEGER,
   duplicate_of      TEXT,
@@ -129,8 +133,25 @@ CREATE TABLE message (
   stop_reason       TEXT,
   duration_ms       INTEGER,
   words             INTEGER NOT NULL DEFAULT 0,
-  source_message_id TEXT,                    -- NULL when the parse uses id
-  original_blocks   TEXT,                  -- source count when some original blocks are absent
+  stated_id         TEXT,                    -- NULL: the statement names it by id
+  original_blocks   TEXT,                    -- source count when some original blocks are absent
+  source_start      INTEGER NOT NULL,
+  source_length     INTEGER NOT NULL CHECK (source_length >= 0),
+  position          INTEGER NOT NULL,        -- its place in its chain
+  record_position   INTEGER NOT NULL,
+  order_time        INTEGER,
+  route             TEXT NOT NULL,
+  finish_state      TEXT NOT NULL,           -- complete | in_progress | ... (model Completion)
+  id_kind           TEXT NOT NULL,
+  response_key      TEXT,
+  content_name      TEXT,
+  content_group     INTEGER NOT NULL REFERENCES content_group(id),
+  content_start     INTEGER NOT NULL,
+  content_length    INTEGER NOT NULL,
+  block_shape       ANY NOT NULL DEFAULT 0,  -- complete block count, or sparse block layout
+  text_keys         TEXT,                    -- local block positions to text keys; NULL: as its block rows name them
+  stated_session    TEXT,                    -- NULL: the session of session_pk
+  stated_at         INTEGER,                 -- the statement's own time, where a `time` route gives the row another's
   CHECK ((at IS NULL) = (at_precision IS NULL)),
   CHECK (at_until IS NULL OR at_until > at)
 ) STRICT;
@@ -140,6 +161,81 @@ CREATE INDEX message_parent ON message(session_pk, parent_id) WHERE duplicate_of
 CREATE INDEX message_time ON message(at, session_order, id);
 CREATE INDEX message_period ON message(at_until - at) WHERE at_until IS NOT NULL;
 CREATE INDEX message_marked ON message(session_pk) WHERE on_active_path IS NOT NULL OR duplicate_of IS NOT NULL;
+CREATE INDEX message_source ON message(input_pk, source_chain, source_start);
+CREATE INDEX message_content_group ON message(content_group);
+CREATE INDEX message_stated_id ON message(stated_id) WHERE stated_id IS NOT NULL;
+CREATE INDEX message_stated_session ON message(stated_session) WHERE stated_session IS NOT NULL;
+CREATE INDEX message_response ON message(input_pk, source_chain, response_key) WHERE response_key IS NOT NULL;
+CREATE INDEX message_content_name ON message(input_pk, source_chain, content_name, source_start) WHERE content_name IS NOT NULL;
+CREATE TRIGGER message_text_added AFTER INSERT ON message
+WHEN new.text_keys IS NOT NULL AND new.text_keys <> '{}' BEGIN
+  UPDATE text SET parse_holds = parse_holds + 1 WHERE id IN (SELECT value FROM json_each(new.text_keys));
+END;
+CREATE TRIGGER message_text_removed AFTER DELETE ON message
+WHEN old.text_keys IS NOT NULL AND old.text_keys <> '{}' BEGIN
+  UPDATE text SET parse_holds = parse_holds - 1 WHERE id IN (SELECT value FROM json_each(old.text_keys));
+END;
+CREATE TRIGGER message_text_changed AFTER UPDATE OF text_keys ON message
+WHEN old.text_keys IS NOT new.text_keys BEGIN
+  UPDATE text SET parse_holds = parse_holds - 1 WHERE id IN (
+    SELECT value FROM json_each(coalesce(old.text_keys, '{}'))
+    EXCEPT SELECT value FROM json_each(coalesce(new.text_keys, '{}')));
+  UPDATE text SET parse_holds = parse_holds + 1 WHERE id IN (
+    SELECT value FROM json_each(coalesce(new.text_keys, '{}'))
+    EXCEPT SELECT value FROM json_each(coalesce(old.text_keys, '{}')));
+END;
+
+-- One chain's statement of a message that the message is not shown from,
+-- with the row of the message it is a statement of (none: a newer chain of
+-- its input no longer holds it, and nothing else states it). Equal
+-- statements of one message name the same content piece.
+CREATE TABLE message_other_parse (
+  input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
+  chain             INTEGER NOT NULL,
+  message_id        TEXT NOT NULL,
+  session_id        TEXT NOT NULL,
+  source_start      INTEGER NOT NULL,
+  source_length     INTEGER NOT NULL CHECK (source_length >= 0),
+  position          INTEGER NOT NULL,
+  record_position   INTEGER NOT NULL,
+  order_time        INTEGER,
+  at                INTEGER,
+  route             TEXT NOT NULL,
+  finish_state      TEXT NOT NULL,
+  id_kind           TEXT NOT NULL,
+  hash              BLOB NOT NULL,
+  response_key      TEXT,
+  content_name      TEXT,
+  content_group     INTEGER NOT NULL REFERENCES content_group(id),
+  content_start     INTEGER NOT NULL,
+  content_length    INTEGER NOT NULL,
+  text_keys         TEXT NOT NULL DEFAULT '{}', -- local block positions to text keys
+  block_shape       ANY NOT NULL DEFAULT 0,
+  message_pk        INTEGER REFERENCES message(pk),
+  PRIMARY KEY (input_pk, chain, message_id)
+) STRICT;
+CREATE INDEX message_other_parse_id ON message_other_parse(message_id);
+CREATE INDEX message_other_parse_message ON message_other_parse(message_pk) WHERE message_pk IS NOT NULL;
+CREATE INDEX message_other_parse_session ON message_other_parse(session_id);
+CREATE INDEX message_other_parse_source ON message_other_parse(input_pk, chain, source_start);
+CREATE INDEX message_other_parse_group ON message_other_parse(content_group);
+CREATE INDEX message_other_parse_response ON message_other_parse(input_pk, chain, response_key) WHERE response_key IS NOT NULL;
+CREATE INDEX message_other_parse_content_name ON message_other_parse(input_pk, chain, content_name, source_start) WHERE content_name IS NOT NULL;
+CREATE TRIGGER message_other_parse_text_added AFTER INSERT ON message_other_parse
+WHEN new.text_keys <> '{}' BEGIN
+  UPDATE text SET parse_holds = parse_holds + 1 WHERE id IN (SELECT value FROM json_each(new.text_keys));
+END;
+CREATE TRIGGER message_other_parse_text_removed AFTER DELETE ON message_other_parse
+WHEN old.text_keys <> '{}' BEGIN
+  UPDATE text SET parse_holds = parse_holds - 1 WHERE id IN (SELECT value FROM json_each(old.text_keys));
+END;
+CREATE TRIGGER message_other_parse_text_changed AFTER UPDATE OF text_keys ON message_other_parse
+WHEN old.text_keys <> new.text_keys BEGIN
+  UPDATE text SET parse_holds = parse_holds - 1 WHERE id IN (
+    SELECT value FROM json_each(old.text_keys) EXCEPT SELECT value FROM json_each(new.text_keys));
+  UPDATE text SET parse_holds = parse_holds + 1 WHERE id IN (
+    SELECT value FROM json_each(new.text_keys) EXCEPT SELECT value FROM json_each(old.text_keys));
+END;
 
 -- One route a field group of a message came from, where it is not the main route.
 CREATE TABLE message_route (
@@ -372,17 +468,50 @@ SELECT s.pk, a.alias FROM session s JOIN session_alias a ON a.session_id = s.id 
 WHERE (SELECT count(DISTINCT b.session_id) FROM session_alias b WHERE b.alias = a.alias AND b.session_id <> b.alias) = 1
 GROUP BY s.pk, a.alias;
 
--- Each message parse a message is composed from: those naming its ID, and
--- those of a copy its session is shown for, whose session-named messages
--- carry the copy's ID where the shown one carries the session's
--- (`pl_renamed_message`, the writer's renaming rule).
-CREATE VIEW composed_message_parse AS
-SELECT m.pk AS message_pk, r.* FROM message m JOIN current_message_parse r ON r.message_id = m.id
+-- Every chain's statement of a message: the one each message is shown
+-- from (named by the row's ID, or by the ID the statement gives where that
+-- differs) and the others. A row's statement that holds every block lists
+-- the texts its block rows name.
+CREATE VIEW message_parse AS
+SELECT m.input_pk, m.source_chain AS chain, m.id AS message_id,
+       coalesce(m.stated_session, s.id) AS session_id, m.source_start, m.source_length,
+       m.position, m.record_position, m.order_time,
+       CASE WHEN EXISTS(SELECT 1 FROM message_route t WHERE t.message_pk = m.pk AND t.field_group = 'time')
+            THEN m.stated_at ELSE m.at END AS at,
+       m.route, m.finish_state, m.id_kind, m.version_hash AS hash, m.response_key, m.content_name,
+       m.content_group, m.content_start, m.content_length,
+       coalesce(m.text_keys, (SELECT json_group_object(b.position, b.text_id ORDER BY b.position)
+                              FROM block b WHERE b.message_pk = m.pk AND b.text_id IS NOT NULL)) AS text_keys,
+       m.block_shape
+FROM message m JOIN session s ON s.pk = m.session_pk WHERE m.stated_id IS NULL
 UNION ALL
-SELECT m.pk, r.* FROM message m JOIN session s ON s.pk = m.session_pk
-JOIN session_name x ON x.session_pk = s.pk AND x.stated_id <> s.id
-JOIN current_message_parse r ON r.session_id = x.stated_id
-  AND r.message_id = pl_renamed_message(m.id, s.id, x.stated_id);
+SELECT m.input_pk, m.source_chain, m.stated_id,
+       coalesce(m.stated_session, s.id), m.source_start, m.source_length,
+       m.position, m.record_position, m.order_time,
+       CASE WHEN EXISTS(SELECT 1 FROM message_route t WHERE t.message_pk = m.pk AND t.field_group = 'time')
+            THEN m.stated_at ELSE m.at END,
+       m.route, m.finish_state, m.id_kind, m.version_hash, m.response_key, m.content_name,
+       m.content_group, m.content_start, m.content_length,
+       coalesce(m.text_keys, (SELECT json_group_object(b.position, b.text_id ORDER BY b.position)
+                              FROM block b WHERE b.message_pk = m.pk AND b.text_id IS NOT NULL)),
+       m.block_shape
+FROM message m JOIN session s ON s.pk = m.session_pk WHERE m.stated_id IS NOT NULL
+UNION ALL
+SELECT input_pk, chain, message_id, session_id, source_start, source_length, position, record_position,
+       order_time, at, route, finish_state, id_kind, hash, response_key, content_name,
+       content_group, content_start, content_length, text_keys, block_shape
+FROM message_other_parse;
+
+-- The message statements an input still holds: a content-named message a
+-- more recent parsed chain of its input (by latest revision) no longer
+-- holds is gone from that input.
+CREATE VIEW current_message_parse AS
+SELECT * FROM message_parse r
+WHERE NOT (r.id_kind = 'content' AND EXISTS(SELECT 1 FROM parse_state p
+  WHERE p.input_pk = r.input_pk AND p.state = 'parsed'
+    AND coalesce(p.latest_revision, p.chain) > coalesce(
+      (SELECT q.latest_revision FROM parse_state q WHERE q.input_pk = r.input_pk AND q.chain = r.chain),
+      r.chain)));
 
 -- Copied-prefix relations: from links that say a child copies its parent's
 -- prefix, and from recorded shared prefixes. Never a logical-session edge.

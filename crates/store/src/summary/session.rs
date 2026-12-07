@@ -187,7 +187,7 @@ pub(super) fn compute(conn: &Connection, session_pk: i64, out: &mut Output) -> R
                   EXISTS(SELECT 1 FROM input_key WHERE pk=r.input_pk AND origin='hermes-snapshot')
                 ELSE 0 END
          FROM session_name x JOIN session_parse r ON r.session_id = x.stated_id
-         WHERE x.session_pk = ?1 ORDER BY r.input_pk, r.chain",
+         WHERE x.session_pk = ?1 ORDER BY r.input_pk, r.chain, r.session_id",
     )?;
     let mut rows = statement.query([session_pk])?;
     let mut inputs: Vec<Input> = Vec::new();
@@ -215,19 +215,13 @@ pub(super) fn compute(conn: &Connection, session_pk: i64, out: &mut Output) -> R
     drop(rows);
     drop(statement);
     let session = if inputs.is_empty() {
-        // No input states anything of the session. One the assembly left
-        // as a stub, named only by events, has no facts of its own; any
-        // other keeps the columns it was written with.
-        let (id, has_transcript): (String, bool) = conn
-            .prepare_cached("SELECT id, has_transcript FROM session WHERE pk=?1")?
-            .query_row([session_pk], |r| <(_, _)>::try_from(r))?;
-        if has_transcript {
-            out.session = Some(Box::new(SessionSummaryFacts {
-                last_active: spans.latest.columns(),
-                session: None,
-            }));
-            return Ok(());
-        }
+        // No input states anything of the session: it is named only by
+        // events, or by messages whose inputs carry no facts of it. Its
+        // columns are those of a session nothing describes, whatever an
+        // input that stated it before left there.
+        let id: String = conn
+            .prepare_cached("SELECT id FROM session WHERE pk=?1")?
+            .query_row([session_pk], |r| r.get(0))?;
         let id = polylogue_model::SessionId::parse(&id)
             .map_err(|e| crate::StoreError::stored_data(format!("session id: {e}")))?;
         Session::new(id, polylogue_model::SessionKind::Main)

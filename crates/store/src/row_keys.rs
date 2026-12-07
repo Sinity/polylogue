@@ -502,24 +502,6 @@ pub(crate) fn find_one(conn: &Connection, kind: Keyed, hash: &[u8; 32]) -> Resul
     Ok(find(conn, kind, std::slice::from_ref(hash))?.remove(hash))
 }
 
-/// The merged rows of a text or content group holding these hashes, on any
-/// connection, reading nothing but the key table and the rows: what a
-/// planning thread asks. A row not merged yet is not found; the writer
-/// finds it when it writes.
-pub(crate) fn find_merged(
-    conn: &Connection,
-    kind: Keyed,
-    hashes: &[[u8; 32]],
-) -> Result<HashMap<[u8; 32], i64>> {
-    if hashes.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let wanted: Vec<&[u8]> = hashes.iter().map(<[u8; 32]>::as_slice).collect();
-    let mut candidates = Vec::new();
-    merged_rows(conn, kind, &sorted_keys(kind, &wanted), &mut candidates)?;
-    Ok(one_each(holding(conn, kind, &wanted, candidates)?))
-}
-
 fn one_each(found: HashMap<Vec<u8>, Vec<i64>>) -> HashMap<[u8; 32], i64> {
     found
         .into_iter()

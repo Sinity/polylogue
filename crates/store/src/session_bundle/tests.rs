@@ -226,3 +226,15 @@ fn copied_messages_skip_unrelated_prefix_edges() {
         "negative control did not expose global prefix work: {old_before} -> {old_after}"
     );
 }
+
+#[test]
+fn the_statements_of_a_copied_message_are_found_by_its_id_and_row() {
+    use crate::read::tests::statement_plans::{plan, scans};
+    let plan = plan(
+        &super::InferredCopy::OF_MESSAGE
+            .sql()
+            .replace("?1", "'x'")
+            .replace("?2", "'p'"),
+    );
+    assert_eq!(scans(&plan), Vec::<String>::new(), "{plan:#?}");
+}

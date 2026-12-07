@@ -11,7 +11,7 @@ impl crate::Reader<'_> {
     /// Recorded repository identities at these exact worktree roots.
     pub fn repository_roots_at_paths(&self, paths: &[String]) -> Result<Vec<String>> {
         let mut statement = self.conn()?.prepare_cached(
-            "SELECT root_commits FROM repository WHERE path IN (SELECT value FROM json_each(?1)) ORDER BY path",
+            "SELECT root_commits FROM repository_shown WHERE path IN (SELECT value FROM json_each(?1)) ORDER BY path",
         )?;
         let mut rows = statement.query([serde_json::to_string(paths)?])?;
         let mut roots = std::collections::BTreeSet::new();
@@ -28,8 +28,9 @@ impl crate::Reader<'_> {
     }
 }
 
-/// Stores a lookup; when it differs from the stored one, marks every
-/// session at or under its directory due for its repository.
+/// Stores a chain's lookup of a directory; when it differs from the one
+/// the chain stated before, marks every session at or under the directory
+/// due for its repository.
 pub(crate) fn upsert_lookup(
     tx: &Connection,
     lookup: &RepoLookup,
@@ -41,33 +42,45 @@ pub(crate) fn upsert_lookup(
     sorted.sort();
     let roots = serde_json::to_string(&sorted)?;
     let previous: Option<(Option<String>, String)> = tx
-        .prepare_cached("SELECT remote, root_commits FROM repository WHERE path = ?1")?
-        .query_row([&lookup.path], |r| <(_, _)>::try_from(r))
+        .prepare_cached(
+            "SELECT remote, root_commits FROM repository
+             WHERE input_pk = ?1 AND chain = ?2 AND path = ?3",
+        )?
+        .query_row(params![input_pk, chain, lookup.path], |r| {
+            <(_, _)>::try_from(r)
+        })
         .optional()?;
     tx.prepare_cached(
         "INSERT INTO repository(path, remote, root_commits, input_pk, chain) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(path) DO UPDATE SET remote = excluded.remote,
-             root_commits = excluded.root_commits, input_pk = excluded.input_pk,
-             chain = excluded.chain",
+         ON CONFLICT(input_pk, chain, path) DO UPDATE SET remote = excluded.remote,
+             root_commits = excluded.root_commits",
     )?
     .execute(params![lookup.path, lookup.remote, roots, input_pk, chain])?;
     if previous != Some((lookup.remote.clone(), roots)) {
-        // `cwd` under the directory sorts between `<path>/` and `<path>0`
-        // ('0' follows '/'), so the session index serves the range. A
-        // session's `cwd` is written by its first summary, so a session
-        // still waiting for it may lie under the directory too: its mark is
-        // moved as well, so a summary computed before this lookup was stored
-        // is refused and computed again.
-        tx.prepare_cached(
-            "INSERT INTO summary_pending(session_pk, from_order, repo_lookup)
-             SELECT pk, X'FF', 1 FROM session
-             WHERE cwd = ?1 OR (cwd >= ?1 || '/' AND cwd < ?1 || '0')
-             UNION
-             SELECT s.pk, X'FF', 1 FROM summary_pending d JOIN session s ON s.pk = d.session_pk
-             WHERE s.cwd IS NULL
-             ON CONFLICT(session_pk) DO UPDATE SET repo_lookup = 1, marked = marked + 1",
-        )?
-        .execute([&lookup.path])?;
+        mark_sessions_under(tx, &lookup.path)?;
     }
+    Ok(())
+}
+
+/// Marks every session at or under the directory `path` due for its
+/// repository: a statement of which repository the directory is was made,
+/// changed or removed, or another chain's now stands.
+pub(crate) fn mark_sessions_under(tx: &Connection, path: &str) -> Result<()> {
+    // `cwd` under the directory sorts between `<path>/` and `<path>0`
+    // ('0' follows '/'), so the session index serves the range. A
+    // session's `cwd` is written by its first summary, so a session
+    // still waiting for it may lie under the directory too: its mark is
+    // moved as well, so a summary computed before this lookup was stored
+    // is refused and computed again.
+    tx.prepare_cached(
+        "INSERT INTO summary_pending(session_pk, from_order, repo_lookup)
+         SELECT pk, X'FF', 1 FROM session
+         WHERE cwd = ?1 OR (cwd >= ?1 || '/' AND cwd < ?1 || '0')
+         UNION
+         SELECT s.pk, X'FF', 1 FROM summary_pending d JOIN session s ON s.pk = d.session_pk
+         WHERE s.cwd IS NULL
+         ON CONFLICT(session_pk) DO UPDATE SET repo_lookup = 1, marked = marked + 1",
+    )?
+    .execute([path])?;
     Ok(())
 }

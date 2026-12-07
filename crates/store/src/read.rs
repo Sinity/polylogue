@@ -169,17 +169,15 @@ row! {
         pub(crate) input_pk: i64,
         pub(crate) input: String,
         pub(crate) source_chain: Option<i64>,
-        source_message_id: Option<String>,
+        stated_id: Option<String>,
         version_hash: Option<Vec<u8>>,
         pub(crate) source_start: Option<i64>,
         pub(crate) source_end: Option<i64>,
     }
     statements {
-        pub(crate) const OF_MESSAGE = "SELECT m.input_pk, i.id AS input, m.source_chain, m.source_message_id,
-            r.hash AS version_hash, r.source_start, r.source_start+r.source_length AS source_end
+        pub(crate) const OF_MESSAGE = "SELECT m.input_pk, i.id AS input, m.source_chain, m.stated_id,
+            m.version_hash, m.source_start, m.source_start+m.source_length AS source_end
             FROM message m JOIN input_key i ON i.pk=m.input_pk
-            LEFT JOIN message_parse r ON r.input_pk=m.input_pk AND r.chain=m.source_chain
-                AND r.message_id=coalesce(m.source_message_id, m.id) AND r.hash=m.version_hash
             WHERE m.id=?1";
     }
 }
@@ -1461,7 +1459,7 @@ impl Reader<'_> {
         let missing = || StoreError::stored(0, "the message has no source parse");
         let hash = source.version_hash.ok_or_else(missing)?;
         let mut ids = vec![id.to_string()];
-        if let Some(stated) = source.source_message_id {
+        if let Some(stated) = source.stated_id {
             ids.push(stated);
         }
         let mut content = crate::content::Reader::with_resident(Arc::clone(self.resident_groups()));
@@ -2213,7 +2211,7 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod capture_counts_tests;

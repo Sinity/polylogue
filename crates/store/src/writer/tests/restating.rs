@@ -41,7 +41,7 @@ fn active(w: &TestArchive) -> Vec<Json> {
 }
 
 #[test]
-fn event_replacement_recomputes_path_only_when_its_inputs_change() {
+fn a_replaced_chain_recomputes_the_marks_of_its_session() {
     let w = test_archive();
     let mut messages = restating("messages", 0, &[("a", "A"), ("b", "B"), ("c", "C")]);
     messages.parse[0].output.messages[1].message.parent =
@@ -115,7 +115,10 @@ fn event_replacement_recomputes_path_only_when_its_inputs_change() {
         conn.query_row("SELECT count(*) FROM recomputed_marks", [], |row| row
             .get::<_, i64>(0))
             .unwrap(),
-        0
+        // A replaced chain's sessions are summarized again from their first
+        // row, whichever of its statements changed: the marks of repeated
+        // messages and of the active path are both computed again.
+        2
     );
     assert_eq!(path(), [Some(1), Some(1), Some(0)]);
 
@@ -123,10 +126,13 @@ fn event_replacement_recomputes_path_only_when_its_inputs_change() {
     replace(&hooks, stored_hooks.chain);
     assert_eq!(path(), [None, None, None]);
     assert_eq!(
-        conn.query_row("SELECT name FROM recomputed_marks", [], |row| row
-            .get::<_, String>(0))
-            .unwrap(),
-        "active_path"
+        conn.query_row(
+            "SELECT count(*) FROM recomputed_marks WHERE name = 'active_path'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
     );
 
     hooks.parse[0].output.events.push(marker);
@@ -376,7 +382,7 @@ fn absent_or_malformed_leaf_is_unknown_and_rule_upgrade_rederives_an_empty_path(
         assert_eq!(activity(), 0);
         let conn = rusqlite::Connection::open(w.archive.index_db()).unwrap();
         // As after a rule change: the last pass derived at the earlier version.
-        conn.execute_batch("UPDATE message SET on_active_path=NULL; UPDATE summary_state SET version='4' WHERE name='active_path'; UPDATE meta SET value=json_set(value,'$.active_path','4') WHERE key='summary_versions';").unwrap();
+        conn.execute_batch("UPDATE message SET on_active_path=NULL; UPDATE summary_state SET version='5' WHERE name='active_path'; UPDATE meta SET value=json_set(value,'$.active_path','5') WHERE key='summary_versions';").unwrap();
         w.writer.derive().unwrap();
         assert_eq!(activity(), 0);
         assert_eq!(
@@ -387,7 +393,7 @@ fn absent_or_malformed_leaf_is_unknown_and_rule_upgrade_rederives_an_empty_path(
                     &[]
                 )
                 .unwrap()[0]["version"],
-            "5"
+            "6"
         );
     }
 }

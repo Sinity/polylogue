@@ -52,6 +52,21 @@ pub(super) fn remember(
     }
     Ok(())
 }
+/// Notes whether the archive holds each of `hashes`, for those not noted
+/// yet.
+pub(super) fn remember_hashes(
+    hashes: impl IntoIterator<Item = BlobHash>,
+    archive: &Connection,
+    known: &mut HashMap<BlobHash, Option<u64>>,
+) -> Result<()> {
+    for hash in hashes {
+        if let std::collections::hash_map::Entry::Vacant(slot) = known.entry(hash) {
+            slot.insert(size(archive, hash)?);
+        }
+    }
+    Ok(())
+}
+
 fn size(archive: &Connection, hash: BlobHash) -> Result<Option<u64>> {
     archive
         .query_row(
@@ -81,7 +96,7 @@ fn normalize_using(
                 restore_values(&mut blocks, &stored.blocks)?;
             }
             row.message.blocks = blocks;
-            step.planned = None;
+            step.message_rows = None;
             if prepared {
                 step.prepared.repack_message(
                     message_index,

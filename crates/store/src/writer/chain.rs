@@ -10,6 +10,26 @@ pub struct Replacement {
     pub(crate) decoded: Vec<crate::staging::PreparedBatch>,
     /// The chain this replacement ends into, for [`ParseSink::end`].
     target: Option<Target>,
+    /// What its parts say, noted as each is pushed: the writer checks a
+    /// replacement and learns which stored bytes it names without reading
+    /// its parts back.
+    facts: PartFacts,
+}
+
+/// What the parts of a replacement say of it as a whole.
+#[derive(Default)]
+struct PartFacts {
+    parse_version: Option<String>,
+    several_versions: bool,
+    failed: bool,
+    /// Some part is not an export's delivery.
+    local_parts: bool,
+    /// Whether the last part read to the end of its bytes, and to where.
+    last: Option<(bool, u64)>,
+    /// The stored bytes its attachments name.
+    blobs: std::collections::BTreeSet<BlobHash>,
+    /// The events about their input that it holds.
+    input_events: crate::writer::batch::InputEvents,
 }
 
 /// Where a replacement goes when it ends, and who hears its commit.
@@ -30,6 +50,7 @@ impl Replacement {
             first: true,
             decoded: Vec::new(),
             target: None,
+            facts: PartFacts::default(),
         })
     }
 
@@ -62,6 +83,37 @@ impl Replacement {
             step,
         )?;
         self.first = false;
+        let facts = &mut self.facts;
+        facts.several_versions |= facts
+            .parse_version
+            .as_ref()
+            .is_some_and(|version| version != &step.parse_version);
+        facts
+            .parse_version
+            .get_or_insert_with(|| step.parse_version.clone());
+        facts.failed |= step.failure.is_some();
+        facts.local_parts |= step.delivery.is_none();
+        facts.last = Some((step.at_end, step.parsed_upto));
+        facts.input_events.add(step.input_events());
+        for block in step
+            .output
+            .messages
+            .iter()
+            .flat_map(|row| &row.message.blocks)
+            .chain(
+                step.output
+                    .documents
+                    .iter()
+                    .flat_map(|row| &row.document.blocks),
+            )
+        {
+            facts.blobs.extend(
+                block
+                    .attachments()
+                    .iter()
+                    .filter_map(|attachment| attachment.blob),
+            );
+        }
         Ok(())
     }
     pub fn finish(&mut self) -> Result<()> {
@@ -75,6 +127,7 @@ impl Replacement {
     }
 
     /// Complete parse steps are read without resolving local cache keys first.
+    #[cfg(test)]
     pub(crate) fn visit_source(
         &mut self,
         mut apply: impl FnMut(&ParsePart) -> Result<()>,
@@ -100,8 +153,7 @@ impl Replacement {
                 "a chain replacement has no parse".into(),
             ));
         }
-        self.visit_source(|step| step.check_events(input))?;
-        Ok(())
+        self.facts.input_events.check(input)
     }
 }
 
@@ -189,30 +241,22 @@ impl IndexWriterThread {
                 "a replacement's decoded bytes are stored before its rows reach the index writer",
             ));
         }
-        let mut local_steps = false;
-        let mut version = None;
-        let mut complete = false;
-        let mut refused_or_failed = false;
-        replacement.visit_source(|step| {
-            if version
-                .as_ref()
-                .is_some_and(|version| version != &step.parse_version)
-            {
-                return Err(StoreError::Invalid(
-                    "one replacement has several parse versions".into(),
-                ));
-            }
-            version.get_or_insert_with(|| step.parse_version.clone());
-            refused_or_failed |= step.failure.is_some();
-            local_steps |= step.delivery.is_none();
-            complete = step.at_end && step.parsed_upto == length;
-            Ok(())
-        })?;
-        if local_steps && !complete {
+        replacement.finish()?;
+        let facts = &replacement.facts;
+        if facts.several_versions {
+            return Err(StoreError::Invalid(
+                "one replacement has several parse versions".into(),
+            ));
+        }
+        let complete = facts
+            .last
+            .is_some_and(|(at_end, parsed_upto)| at_end && parsed_upto == length);
+        if facts.local_parts && !complete {
             return Err(StoreError::Invalid(
                 "a chain replacement with non-export steps must finish its stored source".into(),
             ));
         }
+        let refused_or_failed = facts.failed;
         if refused_or_failed {
             self.replace_index(input, chain, length, replacement)
         } else {
@@ -408,11 +452,15 @@ fn write_parse(
     touched: &mut super::parses::ChangedNames,
 ) -> Result<()> {
     let mut steps = ChainAppends::new(input, chain, length);
+    // Whether the archive holds the bytes the parts name is noted before any
+    // part is written, so every part is written against the same view of
+    // the archive.
+    attachments::remember_hashes(
+        replacement.facts.blobs.iter().copied(),
+        w.inputs,
+        &mut steps.known,
+    )?;
     let mut reader = BufReader::new(std::fs::File::open(&replacement.path)?);
-    while let Some(step) = read_append(&mut reader)? {
-        steps.remember(&w, &step)?;
-    }
-    reader.rewind()?;
     while let Some(mut step) = read_append(&mut reader)? {
         steps.write(tx, &w, &mut step, touched)?;
     }

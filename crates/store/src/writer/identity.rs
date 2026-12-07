@@ -90,6 +90,23 @@ impl<'c> Identities<'c> {
         Ok(stated.to_owned())
     }
 
+    /// The ID a row shown in `session` names a message by. A copy's
+    /// message is named by the ID it has in the session that records the
+    /// copy where the row naming it is shown in that session: the copy's
+    /// own rows and the recording session's. A row of any other session
+    /// names the copy's message as its source did, so what it names does
+    /// not depend on which session records the copy.
+    pub(crate) fn named_in(&mut self, session: &str, stated: &str) -> Result<String> {
+        let shown = self.message(stated)?;
+        Ok(
+            if shown != stated && message_session(&shown).as_deref() == Some(session) {
+                shown
+            } else {
+                stated.to_owned()
+            },
+        )
+    }
+
     /// The stated message IDs shown as `shown`.
     pub(crate) fn stated_messages(&mut self, shown: &str) -> Result<Vec<String>> {
         let mut stated = vec![shown.to_owned()];
@@ -103,12 +120,13 @@ impl<'c> Identities<'c> {
         Ok(stated)
     }
 
-    /// The call ID a block is shown with: a call ID a copy's message names
-    /// after itself (`<message>:code1`) takes its message's ID in the
-    /// session, as the message does.
-    pub(crate) fn call(&mut self, origin: &str, call: &str) -> Result<String> {
+    /// The call ID a block of a message shown in `session` is shown with:
+    /// a call ID a copy's message names after itself (`<message>:code1`)
+    /// takes its message's ID in the session, as the message does
+    /// ([`Self::named_in`]).
+    pub(crate) fn call(&mut self, session: &str, origin: &str, call: &str) -> Result<String> {
         let id = format!("{origin}:{call}");
-        let shown = self.message(&id)?;
+        let shown = self.named_in(session, &id)?;
         Ok(if shown == id {
             call.to_owned()
         } else {
@@ -152,7 +170,7 @@ impl<'c> Identities<'c> {
         after: Option<&str>,
     ) -> Result<Option<(String, Option<String>)>> {
         let shown = self.session(session)?;
-        let shown_after = after.map(|id| self.message(id)).transpose()?;
+        let shown_after = after.map(|id| self.named_in(&shown, id)).transpose()?;
         Ok((shown != session || shown_after.as_deref() != after).then_some((shown, shown_after)))
     }
 }

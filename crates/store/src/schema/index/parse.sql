@@ -1,7 +1,7 @@
 -- index/index.db, group `parse`: each chain's parse, the content it owns,
 -- and (session.sql) the session rows composed from the parses. Every
 -- statement of a parse names the input and chain whose records make it.
--- Recomputed by making chains pending (GROUPS.md).
+-- Recomputed by making chains pending, newest first.
 
 -- One chain's parse state: no row (not parsed), parsed to a length under a
 -- parser version, or failed there with a reason.
@@ -22,6 +22,10 @@ CREATE TABLE parse_state (
   -- recent the chain is. A rewrite back to an earlier chain's bytes is a
   -- revision of that chain, so chain numbers do not order chains by recency.
   latest_revision   INTEGER,
+  -- The newest message time the deliveries of an export state: the
+  -- activity time of its input in the catch-up order once it is parsed,
+  -- which is its file's time until then.
+  stated_activity_at   INTEGER,
   PRIMARY KEY (input_pk, chain),
   CHECK ((failure_kind IS NULL) = (failure_detail IS NULL))
 ) STRICT, WITHOUT ROWID;
@@ -49,50 +53,18 @@ CREATE TABLE session_alias (
 CREATE INDEX session_alias_name ON session_alias(alias, session_id);
 CREATE INDEX session_alias_session ON session_alias(session_id);
 
--- One chain's parse of a message: where and in which order the chain states
--- it, and its content as a piece of a content group.
-CREATE TABLE message_parse (
+-- Where a chain's messages of one session end: the place of the last one
+-- and the order time it carries, which the chain's next message of the
+-- session continues from.
+CREATE TABLE chain_session_end (
   input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
   chain             INTEGER NOT NULL,
-  message_id        TEXT NOT NULL,
   session_id        TEXT NOT NULL,
-  source_start      INTEGER NOT NULL,
-  source_length     INTEGER NOT NULL CHECK (source_length >= 0),
   position          INTEGER NOT NULL,
   record_position   INTEGER NOT NULL,
   order_time        INTEGER,
-  at                INTEGER,
-  route             TEXT NOT NULL,
-  finish_state      TEXT NOT NULL,           -- complete | in_progress | ... (model Completion)
-  id_kind           TEXT NOT NULL,
-  hash              BLOB NOT NULL,
-  response_key      TEXT,
-  content_name      TEXT,
-  content_group     INTEGER NOT NULL REFERENCES content_group(id),
-  content_start     INTEGER NOT NULL,
-  content_length    INTEGER NOT NULL,
-  text_keys         TEXT NOT NULL DEFAULT '{}', -- local block positions to text keys
-  block_shape       ANY NOT NULL DEFAULT 0,  -- complete block count, or sparse block layout
-  PRIMARY KEY (input_pk, chain, message_id)
-) STRICT;
-CREATE INDEX message_parse_id ON message_parse(message_id);
-CREATE INDEX message_parse_session ON message_parse(session_id);
-CREATE INDEX message_parse_position ON message_parse(input_pk, chain, session_id, position, record_position);
-CREATE INDEX message_parse_start ON message_parse(input_pk, chain, source_start);
-CREATE INDEX message_parse_response ON message_parse(input_pk, chain, response_key) WHERE response_key IS NOT NULL;
-CREATE INDEX message_parse_content ON message_parse(input_pk, chain, content_name, source_start) WHERE content_name IS NOT NULL;
-CREATE INDEX message_parse_group ON message_parse(content_group);
-
--- The message parses an input still holds: a content-named message a more
--- recent parsed chain of its input (by latest revision) no longer holds is
--- gone from that input.
-CREATE VIEW current_message_parse AS
-SELECT * FROM message_parse r
-WHERE NOT (r.id_kind = 'content' AND EXISTS(SELECT 1 FROM parse_state p
-  WHERE p.input_pk = r.input_pk AND p.state = 'parsed'
-    AND coalesce(p.latest_revision, p.chain) > coalesce(
-      (SELECT q.latest_revision FROM parse_state q WHERE q.input_pk = r.input_pk AND q.chain = r.chain),
-      r.chain)));
+  PRIMARY KEY (input_pk, chain, session_id)
+) STRICT, WITHOUT ROWID;
 
 -- One record that stands in a chain of parents without being a message.
 CREATE TABLE message_alias (
@@ -358,6 +330,9 @@ CREATE TABLE row_key_state (
 ) STRICT, WITHOUT ROWID;
 
 -- One distinct text: its hashes, search membership and place in a content group.
+-- A text stays while a block row names it or a statement kept apart from
+-- block rows (a document's, or a message's beside its row) lists it;
+-- `parse_holds` counts the latter.
 CREATE TABLE text (
   id                INTEGER PRIMARY KEY AUTOINCREMENT, -- the rowid of its full-text entries; never reused
   hash              BLOB NOT NULL,           -- BLAKE3 of the UTF-8 text; vectors are keyed by it; one row per hash (row_keys.rs)
@@ -372,14 +347,30 @@ CREATE INDEX text_group_member ON text(group_id);
 -- Facts parses of repository lookups and of exports state: a recompute of
 -- the parse group refills them as the chains are read again.
 
--- One repository directory a session worked in, from polylogue-repo-lookup inputs.
+-- One chain's statement of which repository a directory is, from
+-- polylogue-repo-lookup inputs.
 CREATE TABLE repository (
-  path              TEXT PRIMARY KEY,        -- the directory holding .git
+  input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
+  chain             INTEGER NOT NULL,
+  path              TEXT NOT NULL,           -- the directory holding .git
   remote            TEXT,
   root_commits      TEXT NOT NULL,           -- JSON array, sorted
-  input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
-  chain             INTEGER NOT NULL
+  PRIMARY KEY (input_pk, chain, path)
 ) STRICT, WITHOUT ROWID;
+
+-- The statement of each directory that stands: an input's is the one its
+-- most recent chain that states the directory makes, and between inputs
+-- the one whose ID sorts first stands.
+CREATE VIEW repository_shown AS
+SELECT path, remote, root_commits FROM (
+  SELECT r.path, r.remote, r.root_commits,
+         row_number() OVER (
+           PARTITION BY r.path ORDER BY k.id,
+             coalesce((SELECT p.latest_revision FROM parse_state p
+                       WHERE p.input_pk = r.input_pk AND p.chain = r.chain), r.chain) DESC
+         ) AS place
+  FROM repository r JOIN input_key k ON k.pk = r.input_pk)
+WHERE place = 1;
 
 -- One import's latest change: an index commit number that moves whenever its
 -- members, asset metadata or sidecars change.

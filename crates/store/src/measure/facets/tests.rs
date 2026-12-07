@@ -197,3 +197,57 @@ fn withdrawn_and_revised_tags_change_counts_without_derivation() {
     let reader = pool.reader().unwrap();
     assert!(all(&reader, "SELECT pk AS _pk FROM session", "tags").is_empty());
 }
+
+/// Two inputs state which repository one directory is, one by its remote
+/// and one by its root commit: a session under it counts once, under the
+/// statement that stands (docs/measures.md).
+#[test]
+fn a_directory_two_lookups_state_counts_its_session_under_one_repository() {
+    let mut f = WriterArchive::new();
+    let text = |id: &str| {
+        vec![message_in(
+            id,
+            &format!("{id}-m"),
+            Role::User,
+            0,
+            vec![Block::Text {
+                text: "a prompt".into(),
+            }],
+        )]
+    };
+    let mut under = session("claude-code:a", SessionKind::Main);
+    under.offer_cwd("/r/project/x/sub");
+    f.repo_lookups.push(polylogue_model::RepoLookup {
+        path: "/r/project/x".into(),
+        remote: Some("https://example.com/x".into()),
+        root_commits: vec![],
+    });
+    f.write_session(under, text("claude-code:a"));
+    let mut elsewhere = session("claude-code:b", SessionKind::Main);
+    elsewhere.offer_cwd("/r/other");
+    f.repo_lookups.push(polylogue_model::RepoLookup {
+        path: "/r/project/x".into(),
+        remote: None,
+        root_commits: vec!["abc".into()],
+    });
+    f.write_session(elsewhere, text("claude-code:b"));
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let rows = all(
+        &reader,
+        "SELECT pk AS _pk FROM session WHERE id='claude-code:a'",
+        "repositories",
+    );
+    let mut counted: Vec<(Option<&str>, &Value)> = rows
+        .iter()
+        .map(|r| (r["value"].as_str(), &r["selected_count"]))
+        .collect();
+    counted.sort_by_key(|(value, _)| *value);
+    assert_eq!(
+        counted,
+        [
+            (None, &serde_json::json!(0)),
+            (Some("https://example.com/x"), &serde_json::json!(1))
+        ]
+    );
+}

@@ -1049,13 +1049,21 @@ pub use crate::annotations::sql::{current_annotation, withdrawn_annotation};
 
 /// When Polylogue first had message `m`'s bytes: the earliest time a
 /// revision long enough to cover its records was read, over every chain
-/// whose records hold a version of it.
+/// that states it. The statement on the message's row and those beside it
+/// are each read by the message's key.
 pub fn first_seen_of(m: &str) -> String {
     format!(
-        "(SELECT min(fr.seen_at) FROM composed_message_parse fs JOIN input_key fi ON fi.pk = fs.input_pk \
-         JOIN inputs.revision fr ON fr.input = fi.id AND fr.chain = fs.chain \
-         AND fr.length > fs.source_start AND fr.length >= fs.source_start + fs.source_length \
-         WHERE fs.message_pk = {m}.pk)"
+        "(SELECT min(seen) FROM (\
+         SELECT (SELECT min(fr.seen_at) FROM input_key fi \
+         JOIN inputs.revision fr ON fr.input = fi.id AND fr.chain = {m}.source_chain \
+         AND fr.length > {m}.source_start AND fr.length >= {m}.source_start + {m}.source_length \
+         WHERE fi.pk = {m}.input_pk) AS seen \
+         UNION ALL \
+         SELECT (SELECT min(fr.seen_at) FROM message_other_parse fo \
+         JOIN input_key fi ON fi.pk = fo.input_pk \
+         JOIN inputs.revision fr ON fr.input = fi.id AND fr.chain = fo.chain \
+         AND fr.length > fo.source_start AND fr.length >= fo.source_start + fo.source_length \
+         WHERE fo.message_pk = {m}.pk)))"
     )
 }
 
@@ -1078,11 +1086,8 @@ fn message_first_seen(a: &Aliases) -> String {
 
 fn session_first_seen(a: &Aliases) -> String {
     format!(
-        "(SELECT min(fr.seen_at) FROM message fm JOIN composed_message_parse fs ON fs.message_pk = fm.pk \
-         JOIN input_key fi ON fi.pk = fs.input_pk \
-         JOIN inputs.revision fr ON fr.input = fi.id AND fr.chain = fs.chain \
-         AND fr.length > fs.source_start AND fr.length >= fs.source_start + fs.source_length \
-         WHERE fm.session_pk = {}.pk)",
+        "(SELECT min({}) FROM message fm WHERE fm.session_pk = {}.pk)",
+        first_seen_of("fm"),
         a.s
     )
 }

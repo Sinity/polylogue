@@ -1,7 +1,8 @@
-//! Group recomputes (layout/GROUPS.md): an index whose group rule moved
-//! drops that group and its dependents at open, and `recompute_step` fills
-//! them again. Each test compares the recomputed groups with the same groups
-//! filled by the ordinary writer from the same inputs.
+//! Group recomputes (docs/architecture.md, the index's table groups): an
+//! index whose group rule moved drops that group and its dependents at
+//! open, and `recompute_step` fills them again. Each test compares the
+//! recomputed groups with the same groups filled by the ordinary writer
+//! from the same inputs.
 use super::*;
 
 /// A session with prose, a tool call and its result, hook events that give
@@ -99,7 +100,7 @@ fn filled() -> TestArchive {
     w
 }
 
-fn settled(w: &TestArchive) {
+pub(super) fn settled(w: &TestArchive) {
     assert!(w.writer.flush().unwrap().errors.is_empty());
     w.writer.derive().unwrap();
     w.writer.finish_search().unwrap();
@@ -233,7 +234,7 @@ fn rows(w: &TestArchive, groups: &[&str]) -> Vec<String> {
 /// Opens the archive again with `group`'s stored rule moved, as a build
 /// whose rule for the group changed opens it, and runs the recompute the
 /// open queued to its end, one row per step.
-fn recomputed(w: TestArchive, group: &str) -> (TestArchive, Vec<String>) {
+pub(super) fn recomputed(w: TestArchive, group: &str) -> (TestArchive, Vec<String>) {
     let TestArchive {
         mut writer,
         _lock,
@@ -253,7 +254,17 @@ fn recomputed(w: TestArchive, group: &str) -> (TestArchive, Vec<String>) {
     )
     .unwrap();
     drop(conn);
-    let (archive, lock) = Archive::open_or_create(&root).unwrap();
+    // In a test process that runs many archives at once, another thread
+    // may be starting a child process, which holds a copy of the lock's
+    // file until its program starts: the lock is free a moment later.
+    let (archive, lock) = loop {
+        match Archive::open_or_create(&root) {
+            Err(StoreError::Locked { .. }) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            opened => break opened.unwrap(),
+        }
+    };
     let writer = Writer::start(&archive).unwrap();
     let w = TestArchive {
         writer,

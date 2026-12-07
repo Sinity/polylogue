@@ -1,0 +1,335 @@
+//! A message is stored once (docs/architecture.md, stores): its row
+//! carries the statement it is shown from, a further statement of it has a
+//! row beside it, and `message_parse` reads every statement whichever of
+//! the two holds it.
+use super::*;
+use serde_json::json;
+
+fn said(id: &str, text: &str, at: i64) -> Message {
+    let mut message = text_message(id, "s", Role::User, text, Some("end_turn"));
+    message.at = Timestamp::from_unix_ms(at);
+    message
+}
+
+/// The first reading of `input`, stating `messages` of session `s`, each in
+/// a record of its own.
+fn stating(input: &str, route: Route, messages: Vec<Message>) -> Batch {
+    let rows = messages
+        .into_iter()
+        .enumerate()
+        .map(|(n, message)| row(10 * (n as u64 + 1), message))
+        .collect();
+    batch(input, route, 0, rows, &["s"])
+}
+
+fn rows(w: &TestArchive, sql: &str) -> Vec<Json> {
+    let pool = ReadPool::open(&w.archive).unwrap();
+    pool.reader().unwrap().query(sql, &[]).unwrap()
+}
+
+const STATEMENTS: &str = "SELECT p.message_id AS message, i.id AS input, p.chain, p.source_start
+     FROM message_parse p JOIN input_key i ON i.pk=p.input_pk ORDER BY p.message_id, i.id";
+const SHOWN: &str = "SELECT m.id, i.id AS input, s.id AS session,
+        (SELECT group_concat(x.hash) FROM (SELECT hex(t.hash) AS hash FROM block b
+             JOIN text t ON t.id=b.text_id WHERE b.message_pk=m.pk ORDER BY b.position) x) AS texts
+     FROM message m JOIN input_key i ON i.pk=m.input_pk JOIN session s ON s.pk=m.session_pk
+     ORDER BY m.id";
+const BESIDE: &str = "SELECT p.message_id AS message, i.id AS input,
+        (SELECT id FROM message WHERE pk=p.message_pk) AS beside
+     FROM message_other_parse p JOIN input_key i ON i.pk=p.input_pk ORDER BY p.message_id, i.id";
+
+fn texts(w: &TestArchive) -> Vec<String> {
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    reader
+        .messages(&sid("s"), false)
+        .unwrap()
+        .iter()
+        .map(|message| message.text())
+        .collect()
+}
+
+#[test]
+fn a_message_one_chain_states_is_one_row() {
+    let w = test_archive();
+    w.store_reading(
+        stating(
+            "only",
+            Route::Live,
+            vec![said("a", "first", 1_000), said("b", "second", 2_000)],
+        ),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    assert_eq!(texts(&w), ["first", "second"]);
+    assert_eq!(rows(&w, BESIDE), Vec::<Json>::new());
+    assert_eq!(
+        rows(&w, STATEMENTS),
+        [
+            json!({"message": "claude-code:a", "input": "only", "chain": 1, "source_start": 10}),
+            json!({"message": "claude-code:b", "input": "only", "chain": 1, "source_start": 20}),
+        ]
+    );
+    // The texts the row's block rows name are the statement's.
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT count(*) AS n FROM message_parse p WHERE p.text_keys = '{}'"
+        ),
+        [json!({"n": 0})]
+    );
+}
+
+#[test]
+fn a_second_statement_of_a_message_is_beside_its_row_whichever_came_first() {
+    // The capture states the first message with another text and does not
+    // state the second.
+    let live = || {
+        stating(
+            "live",
+            Route::Live,
+            vec![
+                said("a", "as the tool wrote it", 1_000),
+                said("b", "second", 2_000),
+            ],
+        )
+    };
+    let capture = || {
+        stating(
+            "capture",
+            Route::Capture,
+            vec![said("a", "as the page showed it", 1_000)],
+        )
+    };
+    let found = |order: [Batch; 2]| {
+        let w = test_archive();
+        for read in order {
+            w.store_reading(read, Some(&SOURCE_RECORD)).unwrap();
+        }
+        (
+            texts(&w),
+            rows(&w, SHOWN),
+            rows(&w, BESIDE),
+            rows(&w, STATEMENTS),
+        )
+    };
+    let live_first = found([live(), capture()]);
+    let capture_first = found([capture(), live()]);
+    assert_eq!(live_first, capture_first);
+    let (texts, shown, beside, statements) = live_first;
+    assert_eq!(texts.len(), 2);
+    assert_eq!(shown.len(), 2);
+    // One of the two statements of `a` is on its row, the other beside it.
+    assert_eq!(beside.len(), 1);
+    assert_eq!(beside[0]["message"], "claude-code:a");
+    assert_eq!(beside[0]["beside"], "claude-code:a");
+    assert_ne!(beside[0]["input"], shown[0]["input"]);
+    assert_eq!(
+        statements
+            .iter()
+            .map(|row| (row["message"].clone(), row["input"].clone()))
+            .collect::<Vec<_>>(),
+        [
+            (json!("claude-code:a"), json!("capture")),
+            (json!("claude-code:a"), json!("live")),
+            (json!("claude-code:b"), json!("live")),
+        ]
+    );
+}
+
+/// Records every write to the message, block and tool call rows and to the
+/// statements beside messages in `row_write`, from now on.
+fn record_row_writes(w: &TestArchive) {
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let conn = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
+    let mut sql = String::from("CREATE TABLE row_write(what TEXT NOT NULL) STRICT;");
+    for table in ["message", "block", "tool_call", "message_other_parse"] {
+        for (event, row) in [("INSERT", "new"), ("UPDATE", "new"), ("DELETE", "old")] {
+            sql.push_str(&format!(
+                "CREATE TRIGGER row_write_{table}_{event} AFTER {event} ON {table} BEGIN
+                   INSERT INTO row_write VALUES ('{event} {table} ' || {row}.rowid); END;"
+            ));
+        }
+    }
+    conn.execute_batch(&sql).unwrap();
+}
+
+fn row_writes(w: &TestArchive) -> Vec<String> {
+    rows(w, "SELECT what FROM row_write ORDER BY rowid")
+        .iter()
+        .map(|row| row["what"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Replaces the first chain of `read`'s input with its parse.
+fn replace(w: &TestArchive, mut read: Batch) {
+    let mut parse = Replacement::new().unwrap();
+    parse.push(&mut read.parse[0]).unwrap();
+    w.writer
+        .replace_chain(read.input, 1, read.length, parse)
+        .unwrap();
+}
+
+fn with_call() -> Vec<Message> {
+    let mut call = call_message("call", "c1");
+    call.at = Timestamp::from_unix_ms(2_000);
+    let mut result = text_message("result", "s", Role::User, "", None);
+    result.at = Timestamp::from_unix_ms(3_000);
+    result.blocks = vec![Block::ToolResult {
+        reported_duration_ms: None,
+        call_id: Some("c1".into()),
+        outcome: ToolOutcome::Ok,
+        output: Some("done".into()),
+        data: None,
+        attachments: Vec::new(),
+    }];
+    vec![said("a", "first", 1_000), call, result]
+}
+
+#[test]
+fn a_parse_replaced_by_the_same_statements_writes_no_message_row() {
+    let w = test_archive();
+    w.store_reading(
+        stating("chain", Route::Live, with_call()),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    w.store_reading(
+        stating("other", Route::Capture, vec![said("a", "first", 1_000)]),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    let before = (rows(&w, SHOWN), rows(&w, BESIDE), rows(&w, STATEMENTS));
+    let groups = rows(&w, "SELECT count(*) AS n FROM content_group");
+    record_row_writes(&w);
+
+    replace(&w, stating("chain", Route::Live, with_call()));
+    assert_eq!(row_writes(&w), Vec::<String>::new());
+    assert_eq!(
+        (rows(&w, SHOWN), rows(&w, BESIDE), rows(&w, STATEMENTS)),
+        before
+    );
+    // The replacement's content was stored already: nothing is stored twice.
+    assert_eq!(rows(&w, "SELECT count(*) AS n FROM content_group"), groups);
+}
+
+#[test]
+fn a_replaced_chain_keeps_only_the_messages_its_new_parse_states() {
+    let w = test_archive();
+    w.store_reading(
+        stating(
+            "chain",
+            Route::Live,
+            vec![
+                said("kept", "kept", 1_000),
+                said("dropped", "dropped", 2_000),
+                said("changed", "before", 3_000),
+                said("shared", "shared", 4_000),
+            ],
+        ),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    w.store_reading(
+        stating("other", Route::Live, vec![said("shared", "shared", 4_000)]),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    let kept_row = rows(&w, "SELECT pk FROM message WHERE id='claude-code:kept'")[0]["pk"].clone();
+    record_row_writes(&w);
+
+    // The new parse states `kept` as before and `changed` with another
+    // text, and no longer states `dropped` or `shared`.
+    replace(
+        &w,
+        stating(
+            "chain",
+            Route::Live,
+            vec![said("kept", "kept", 1_000), {
+                let mut changed = said("changed", "after", 3_000);
+                changed.at = Timestamp::from_unix_ms(3_000);
+                changed
+            }],
+        ),
+    );
+    // The replacement placed `changed` second, where `dropped` was.
+    assert_eq!(texts(&w), ["kept", "after", "shared"]);
+    assert_eq!(
+        rows(&w, STATEMENTS)
+            .iter()
+            .map(|row| (row["message"].clone(), row["input"].clone()))
+            .collect::<Vec<_>>(),
+        [
+            (json!("claude-code:changed"), json!("chain")),
+            (json!("claude-code:kept"), json!("chain")),
+            (json!("claude-code:shared"), json!("other")),
+        ]
+    );
+    assert_eq!(rows(&w, BESIDE), Vec::<Json>::new());
+    // The message stated again unchanged was not written.
+    let writes = row_writes(&w);
+    let kept = format!("message {kept_row}");
+    assert!(
+        !writes.iter().any(|write| write.ends_with(&kept)),
+        "{writes:?}"
+    );
+}
+
+#[test]
+fn a_content_named_message_a_rewrite_dropped_is_not_shown_whichever_chain_is_parsed_first() {
+    // The file's first contents state a message named by its content; the
+    // rewrite, a new chain of the same input, no longer holds it.
+    let gone = || polylogue_model::MessageRow {
+        id_kind: polylogue_model::IdKind::Content,
+        ..row(10, said("s~user-00-0", "dropped by the rewrite", 1_000))
+    };
+    let found = |rewrite_first: bool| {
+        let w = test_archive();
+        let first = batch(
+            "file",
+            Route::Live,
+            0,
+            vec![gone(), row(20, said("kept", "kept", 2_000))],
+            &["s"],
+        );
+        let first = w.commit_source(first, &[b'a'; 100]).unwrap();
+        let mut second = batch(
+            "file",
+            Route::Live,
+            0,
+            vec![row(10, said("kept", "kept", 2_000))],
+            &["s"],
+        );
+        second.change = Change::Rewritten;
+        let second = w.commit_source(second, &[b'b'; 100]).unwrap();
+        let order = if rewrite_first {
+            [second, first]
+        } else {
+            [first, second]
+        };
+        for part in order {
+            w.writer.send(part).unwrap();
+            assert!(w.writer.flush().unwrap().errors.is_empty());
+        }
+        (
+            texts(&w),
+            rows(&w, SHOWN),
+            rows(&w, BESIDE),
+            rows(&w, STATEMENTS),
+        )
+    };
+    let in_order = found(false);
+    assert_eq!(in_order, found(true));
+    let (texts, _, beside, statements) = in_order;
+    assert_eq!(texts, ["kept"]);
+    // The older chain's statements stay: the dropped message's beside no
+    // row, the kept message's beside the row the newer chain's is on.
+    assert_eq!(
+        beside,
+        [
+            json!({"message": "claude-code:kept", "input": "file", "beside": "claude-code:kept"}),
+            json!({"message": "claude-code:s~user-00-0", "input": "file", "beside": null}),
+        ]
+    );
+    assert_eq!(statements.len(), 3);
+}

@@ -80,10 +80,13 @@ impl CompositionWork<'_, '_> {
             .map_err(StoreError::invalid)?;
         link.child = SessionId::parse(&self.ids.session(&link.child.to_string())?)
             .map_err(StoreError::invalid)?;
+        // The branch point is a message of the parent.
+        let parent = link.parent.to_string();
         link.branch_point = link
             .branch_point
             .map(|at| {
-                MessageId::parse(&self.ids.message(&at.to_string())?).map_err(StoreError::invalid)
+                MessageId::parse(&self.ids.named_in(&parent, &at.to_string())?)
+                    .map_err(StoreError::invalid)
             })
             .transpose()?;
         Ok(link)

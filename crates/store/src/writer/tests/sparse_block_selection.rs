@@ -60,6 +60,12 @@ fn write(w: &TestArchive, mut batch: Batch) {
     w.writer.send(batch).unwrap();
     let report = w.writer.flush_rows().unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
+    // Statements that each hold some of a message's blocks are kept apart
+    // from its block rows; each text is held by exactly those that list it.
+    assert_eq!(
+        super::reparse::text_custody(w),
+        serde_json::json!([{"texts": 0, "wrong_owner_counts": 0}])
+    );
 }
 
 fn current(w: &TestArchive, id: &MessageId) -> (Message, ShownBlocks) {
@@ -204,6 +210,28 @@ fn compatible_partials_union_without_downgrading_full_or_pinned_readings() {
             )
             .unwrap()[0]["n"],
         2
+    );
+}
+
+/// Statements that each hold some blocks of one version give the same
+/// rows whichever arrives first.
+#[test]
+fn partial_statements_of_one_version_give_the_same_rows_in_either_order() {
+    let message = original();
+    let first: (&str, &[u64]) = ("first", &[2]);
+    let second: (&str, &[u64]) = ("second", &[0, 1, 3]);
+    let stored = |order: [(&str, &[u64]); 2]| {
+        let w = test_archive();
+        for (input, ordinals) in order {
+            let part = selected(&message, ordinals);
+            write(&w, projected_batch(input, part.0, part.1));
+        }
+        super::recompute::settled(&w);
+        w
+    };
+    assert_eq!(
+        super::arrival_orders::differences(&stored([first, second]), &stored([second, first])),
+        ""
     );
 }
 

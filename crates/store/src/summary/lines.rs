@@ -85,7 +85,7 @@ pub(crate) struct Lines {
     from: Option<i64>,
     lines: Vec<Line>,
     /// Kept units' first lines with a changed row key or time bound.
-    updated_heads: Vec<(i64, Vec<u8>, Option<i64>)>,
+    updated_heads: Vec<UpdatedHead>,
     state: LineState,
     /// The units the run read from the session's rows.
     pub read: u64,
@@ -121,14 +121,31 @@ struct Head {
     counts: Vec<u8>,
 }
 
+/// The head of a written unit whose lines stay, with what the next run
+/// finds it by.
+struct UpdatedHead {
+    seq: i64,
+    row_key: Vec<u8>,
+    time_bound: Option<i64>,
+    message_pk: Option<i64>,
+    event_pk: Option<i64>,
+}
+
 /// Writes a run's lines and state; the summary's token check has passed.
 pub(crate) fn apply(tx: &Connection, session_pk: i64, lines: &Lines) -> Result<()> {
     let mut update_head = tx.prepare_cached(
-        "UPDATE transcript_line SET row_key = ?3, time_bound = ?4
+        "UPDATE transcript_line SET row_key = ?3, time_bound = ?4, message_pk = ?5, event_pk = ?6
          WHERE session_pk = ?1 AND position = ?2",
     )?;
-    for (seq, key, bound) in &lines.updated_heads {
-        update_head.execute(params![session_pk, seq, key, bound])?;
+    for head in &lines.updated_heads {
+        update_head.execute(params![
+            session_pk,
+            head.seq,
+            head.row_key,
+            head.time_bound,
+            head.message_pk,
+            head.event_pk
+        ])?;
     }
     drop(update_head);
     if let Some(from) = lines.from {
@@ -921,17 +938,27 @@ fn rebuild(
         }
         same += 1;
     }
-    // The next run uses the current row key and time bound even when the
-    // unit's visible lines are unchanged.
+    // The next run uses the current row, row key and time bound even when
+    // the unit's visible lines are unchanged: a message or event removed
+    // and written again between two runs is another row with the same
+    // lines.
     let updated_heads = written
         .iter()
         .zip(&units)
         .take(same)
         .filter_map(|(written, unit)| {
             let key = &unit.key().0;
-            let (_, _, bound) = unit.columns();
-            (written.row_key.as_deref() != Some(key.as_slice()) || written.time_bound != bound)
-                .then(|| (written.seq, key.clone(), bound))
+            let (message_pk, event_pk, time_bound) = unit.columns();
+            (written.row_key.as_deref() != Some(key.as_slice())
+                || written.time_bound != time_bound
+                || (written.message_pk, written.event_pk) != (message_pk, event_pk))
+                .then(|| UpdatedHead {
+                    seq: written.seq,
+                    row_key: key.clone(),
+                    time_bound,
+                    message_pk,
+                    event_pk,
+                })
         })
         .collect();
     let links_moved = state

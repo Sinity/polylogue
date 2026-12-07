@@ -1,4 +1,14 @@
 use super::*;
+
+/// Removes a chain's statements of where fragments were read, as the start
+/// of its parse's replacement does.
+fn retract(conn: &Connection, input: i64, chain: i64) -> Result<()> {
+    crate::writer::statements::TABLES
+        .iter()
+        .find(|declared| declared.table == "text_fragment_source")
+        .expect("the table is declared")
+        .remove(conn, input, chain)
+}
 use polylogue_model::bundle::fragments::{
     TextFragment, TextFragmentRange, TextFragmentRecord, TextFragmentSource, TextSpanOrigin,
 };

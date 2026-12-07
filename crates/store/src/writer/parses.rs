@@ -1,28 +1,33 @@
 //! A chain's parse (schema/index/parse.sql): writing the statements a parse
-//! step makes, and deleting a parse. Every statement names its input and
-//! chain and holds what the chain's records say about one thing, so writing
-//! or deleting a parse changes exactly the statements that name it. An
-//! event's statements are stored with its row ([`super::session_rows::events`]).
-//! What a step changed is collected in [`ChangedNames`]; the session rows of
-//! those things are computed afterwards from the parses present
-//! ([`super::session_rows`]).
+//! step makes, and starting the replacement of a parse. Every statement
+//! names its input and chain and holds what the chain's records say about
+//! one thing, so writing or replacing a parse changes exactly the
+//! statements that name it. The statements of messages and events are
+//! stored with their rows ([`super::session_rows`]). What a step changed is
+//! collected in [`ChangedNames`]; the session rows of those things are
+//! computed afterwards from the statements present.
 use super::*;
-use polylogue_model::{FinishState, IdKind, Route};
-use rusqlite::types::Value;
+use polylogue_model::Route;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The things whose parses a transaction changed, by the names their
+/// The things whose statements a transaction changed, by the names their
 /// parses give them.
 #[derive(Debug, Default)]
 pub(crate) struct ChangedNames {
+    /// The transaction's commit number.
+    pub counter: i64,
     /// Sessions whose parses changed, as stated.
     pub sessions: BTreeSet<String>,
-    /// Sessions to compose whole: a parse of theirs was replaced, or which
-    /// session a copy's name names may have changed.
+    /// Sessions to compose whole, by the names statements give them and by
+    /// the sessions those names were shown as when each was named
+    /// ([`ChangedNames::compose_whole`]): every change that is not an
+    /// append to the end of a chain names the sessions it reaches here.
     pub whole: BTreeSet<String>,
-    /// Messages by (stated session, stated message ID), with a stored piece
-    /// to visit in content order when the change wrote one.
-    pub messages: BTreeMap<(String, String), ChangedMessage>,
+    /// Sessions a chain began to state before any message of theirs, as
+    /// stated.
+    pub newly_stated: BTreeSet<String>,
+    /// Messages whose statements changed, by stated message ID.
+    pub messages: BTreeMap<String, super::session_rows::ChangedMessage>,
     /// Events whose statements changed, by stated event ID.
     pub events: BTreeMap<String, super::session_rows::ChangedEvent>,
     /// Chains whose parse is being replaced, with what each has stated
@@ -34,103 +39,36 @@ pub(crate) struct ChangedNames {
     pub documents: BTreeSet<String>,
     /// Calls whose background outcomes changed: (stated session, call ID).
     pub calls: BTreeSet<(String, String)>,
-    /// Text rows a deleted parse row held; those no parse holds any
+    /// Calls written whose pairing reads stored rows: (session row, call
+    /// ID).
+    pub unpaired: BTreeSet<(i64, String)>,
+    /// Text rows a withdrawn statement listed; those nothing holds any
     /// more leave before the commit.
     pub released_texts: BTreeSet<i64>,
-    /// Content groups a deleted or replaced parse row named; those nothing
-    /// names any more leave before the commit, once the session rows name the
-    /// parses present.
+    /// Content groups a withdrawn or replaced statement named; those
+    /// nothing names any more leave before the commit, once the session
+    /// rows name the statements present.
     pub released_groups: BTreeSet<i64>,
-    /// Messages inserted as their parts' plans composed them
-    /// ([`super::session_rows::FreshPart`]); they are not among `messages`.
-    pub planned: u64,
+    /// Messages inserted as their own statements show them; they are not
+    /// among `messages`.
+    pub inserted: u64,
     /// A stored row read by capture diagnostics was inserted, changed or removed.
     pub capture_counts_changed: bool,
-    pub planning: Planning,
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct ChangedMessage {
-    pub place: Option<(i64, i64)>,
-    pub previous: Option<([u8; 32], crate::content::ContentRange)>,
 }
 
 impl ChangedNames {
-    fn wrote_message(
-        &mut self,
-        session: String,
-        id: String,
-        content: crate::content::ContentRange,
-    ) {
-        let place = &mut self.messages.entry((session, id)).or_default().place;
-        let written = (content.group, content.start);
-        *place = Some(place.map_or(written, |before| before.min(written)));
-    }
-}
-
-/// What a transaction takes plans with ([`super::plan`]).
-#[derive(Debug, Default)]
-pub(crate) struct Planning {
-    /// The names written since the plans in flight were read. `None`
-    /// writes every row by composing from the parses present (a recompute,
-    /// which states nothing new).
-    pub recent: Option<std::sync::Arc<super::plan::RecentWrites>>,
-    /// The names this transaction has written so far.
-    pub tx: super::plan::TxWrites,
-    /// The transaction's commit number.
-    pub counter: i64,
-}
-
-impl Planning {
-    /// The plan `step`'s rows are written from: the one its worker made
-    /// when nothing it read was written since, else one made here, on the
-    /// writer's transaction, before the step's rows go in.
-    fn plan_for(
-        &mut self,
-        tx: &Connection,
-        chain: &Chain<'_>,
-        batch: &Batch,
-        step: &ParsePart,
-        replaced: Option<&BTreeMap<(String, String), ChangedMessage>>,
-    ) -> Result<Option<std::sync::Arc<super::PartPlan>>> {
-        let names = super::plan::PartNames::of(step);
-        let written_to = (chain.input, chain.chain);
-        let plan = match &self.recent {
-            // A test arms this point to compose every message from the
-            // parses present, as a message several inputs state is.
-            Some(_) if crate::fault::check("write.unplanned", chain.input).is_err() => None,
-            Some(recent) => match &step.planned {
-                Some(plan)
-                    if replaced.is_none()
-                        && plan.route == batch.input.route
-                        && plan.chain.is_none_or(|planned| planned == chain.chain)
-                        && recent.current(plan, &names, &self.tx, written_to) =>
-                {
-                    super::record::plan(true);
-                    Some(std::sync::Arc::clone(plan))
-                }
-                _ => {
-                    let made = super::plan::plan(
-                        tx,
-                        &super::plan::PlanRead::of(tx)?,
-                        &batch.input,
-                        Some(chain.chain),
-                        step,
-                        replaced,
-                    )?;
-                    if made.is_some() {
-                        super::record::plan(false);
-                    }
-                    made.map(std::sync::Arc::new)
-                }
-            },
-            None => None,
-        };
-        self.tx.record(names.written(step));
-        if chain.chains_change {
-            self.tx.chain_changed(chain.input, chain.chain);
+    /// Names for whole composition the session statements call `stated`:
+    /// every message, event and link stated under its names is composed
+    /// again from the statements present, and its summaries are computed
+    /// again from its first row. The session the name is shown as now is
+    /// named with it, so the rows it shows are composed whichever session
+    /// the name is shown as when the transaction ends.
+    pub(crate) fn compose_whole(&mut self, tx: &Connection, stated: &str) -> Result<()> {
+        if self.whole.insert(stated.to_owned()) {
+            let shown = super::identity::Identities::new(tx).session(stated)?;
+            self.whole.insert(shown);
         }
-        Ok(plan)
+        Ok(())
     }
 }
 
@@ -148,11 +86,6 @@ pub(crate) struct Chain<'a> {
     /// The chain gains or loses its parse with this step, which decides
     /// which content-named messages of the input's older chains are held.
     pub holds_changed: bool,
-    /// The chain gains or loses its parse state with this step: the
-    /// input's set of parsed chains, which a plan of any of its parts
-    /// read, changes.
-    pub chains_change: bool,
-    pub comparing_replacement: bool,
 }
 
 /// The coordinates of a link as its chain states them: its natural key.
@@ -202,177 +135,90 @@ pub(crate) fn event_id(
     Ok(hash.finalize().to_hex().to_string())
 }
 
-fn position(value: u64) -> Result<i64> {
+pub(super) fn position(value: u64) -> Result<i64> {
     i64::try_from(value)
         .map_err(|_| StoreError::Invalid("a source position exceeds SQLite's integer range".into()))
 }
 
-/// The parse tables, and the per-chain tables that are part of a parse.
-const READING_TABLES: &[&str] = &[
-    "session_parse",
-    "session_alias",
-    "message_parse",
-    "message_alias",
-    "link_parse",
-    "document_parse",
-    "background_outcome",
-    "message_hook_field",
-    "shared_prefix_message",
-    "shared_prefix",
-    "parse_unused",
-    "complete_export",
-    "repository",
-];
-
-/// Starts the replacement of a chain's parse: deletes its rows in every
-/// parse table. What they stated is recorded in `touched` so the session
-/// rows are computed again, and the texts they held are released. Its event
-/// statements stay where they are: the steps that follow compare what they
-/// state with them, and those not stated again are withdrawn when the
-/// transaction's rows are finished ([`ChangedNames::replaced`]).
-/// `keep_previous` records each message's replaced content, for a step
-/// that states it again unchanged.
-pub(crate) fn delete(
+/// Starts the replacement of a chain's parse: what it states is read
+/// ([`super::statements::Named`]), and its rows in the tables that are
+/// replaced whole are removed ([`super::statements::TABLES`]). Its message
+/// and event statements stay where they are: the steps that follow compare
+/// what they state with them, and those not stated again are withdrawn
+/// when the transaction's rows are finished. A replacement that then
+/// states anything else than the parse before it composes every session
+/// either names whole ([`finish_replacement`]).
+pub(crate) fn start_replacement(
     tx: &Connection,
     changes: &crate::change_summary::ChangeSummary,
     input_pk: i64,
     chain: i64,
-    keep_previous: bool,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    touched
-        .replaced
-        .insert((input_pk, chain), Default::default());
-    let key = params![input_pk, chain];
-    let strings = |sql: &str| -> Result<Vec<String>> {
-        Ok(tx
-            .prepare_cached(sql)?
-            .query_map(key, |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
-    };
-    for session in strings(
-        "SELECT session_id FROM session_parse WHERE input_pk=?1 AND chain=?2
-         UNION SELECT session_id FROM message_parse WHERE input_pk=?1 AND chain=?2",
-    )? {
-        // Each thing the chain stated is named below and composed again by
-        // itself: replacing a chain costs what the chain holds, whatever
-        // else its sessions hold.
-        touched.sessions.insert(session);
+    let scope = super::statements::Scope::ReplacedChain(input_pk, chain);
+    if let std::collections::btree_map::Entry::Vacant(first) =
+        touched.replaced.entry((input_pk, chain))
+    {
+        // A chain that has stated nothing has no parse to replace: what
+        // its first parse states is appended.
+        if !super::statements::states_anything(tx, input_pk, chain)? {
+            return Ok(());
+        }
+        first.insert(super::session_rows::Restated {
+            named: super::statements::Named::read(tx, changes, scope)?,
+            stated: super::statements::stated_outside_rows(tx, input_pk, chain)?,
+            ..Default::default()
+        });
     }
-    for alias in strings("SELECT alias FROM session_alias WHERE input_pk=?1 AND chain=?2")? {
-        touch_copy(tx, &alias, touched)?;
+    for declared in super::statements::TABLES
+        .iter()
+        .filter(|declared| declared.replaced_whole)
+    {
+        declared.remove(tx, input_pk, chain)?;
     }
-    for row in tx
-        .prepare_cached(
-            "SELECT session_id,message_id,hash,content_group,content_start,content_length
-             FROM message_parse WHERE input_pk=?1 AND chain=?2",
+    Ok(())
+}
+
+/// Ends the replacement of a chain's parse, once the statements it did not
+/// make again are withdrawn (`withdrew` says whether any were): when the
+/// new parse states anything else than the one before it, every session
+/// either names is composed whole and what either states outside sessions
+/// is composed by name. A parse that states the same changes nothing.
+pub(crate) fn finish_replacement(
+    tx: &Connection,
+    changes: &crate::change_summary::ChangeSummary,
+    (input_pk, chain): (i64, i64),
+    restated: super::session_rows::Restated,
+    withdrew: bool,
+    touched: &mut ChangedNames,
+) -> Result<()> {
+    if restated.changed
+        || withdrew
+        || super::statements::stated_outside_rows(tx, input_pk, chain)? != restated.stated
+    {
+        restated.named.changed(tx, touched)?;
+        super::statements::Named::read(
+            tx,
+            changes,
+            super::statements::Scope::ReplacedChain(input_pk, chain),
         )?
-        .query_map(key, |row| {
-            let key = (row.get::<_, String>(0)?, row.get::<_, String>(1)?);
-            let previous = if keep_previous {
-                Some((
-                    row.get(2)?,
-                    crate::content::ContentRange {
-                        group: row.get(3)?,
-                        start: row.get(4)?,
-                        length: row.get(5)?,
-                    },
-                ))
-            } else {
-                None
-            };
-            Ok((key, previous))
-        })?
-    {
-        let (key, previous) = row?;
-        touched.messages.entry(key).or_default().previous = previous;
-    }
-    for row in tx
-        .prepare_cached("SELECT statement FROM link_parse WHERE input_pk=?1 AND chain=?2")?
-        .query_map(key, |row| row.get::<_, Vec<u8>>(0))?
-    {
-        touched.links.insert(row?);
-    }
-    touched.documents.extend(strings(
-        "SELECT document_id FROM document_parse WHERE input_pk=?1 AND chain=?2",
-    )?);
-    for row in tx
-        .prepare_cached(
-            "SELECT session_id,call_id FROM background_outcome WHERE input_pk=?1 AND chain=?2",
-        )?
-        .query_map(key, |row| <(String, String)>::try_from(row))?
-    {
-        touched.calls.insert(row?);
-    }
-    for id in tx
-        .prepare_cached(
-            "SELECT k.value FROM message_parse p CROSS JOIN json_each(p.text_keys) k
-             WHERE p.input_pk=?1 AND p.chain=?2
-             UNION SELECT k.value FROM document_parse p CROSS JOIN json_each(p.text_keys) k
-             WHERE p.input_pk=?1 AND p.chain=?2",
-        )?
-        .query_map(key, |row| row.get::<_, i64>(0))?
-    {
-        touched.released_texts.insert(id?);
-    }
-    for group in tx
-        .prepare_cached("SELECT content_group FROM message_parse WHERE input_pk=?1 AND chain=?2")?
-        .query_map(key, |row| row.get::<_, i64>(0))?
-    {
-        touched.released_groups.insert(group?);
-    }
-    // Copied-prefix facts name both sessions; either may read differently.
-    for session in strings(
-        "SELECT parent_id FROM shared_prefix WHERE input_pk=?1 AND chain=?2
-         UNION SELECT child_id FROM shared_prefix WHERE input_pk=?1 AND chain=?2",
-    )? {
-        touched.sessions.insert(session);
-    }
-    for child in strings("SELECT child_id FROM shared_prefix WHERE input_pk=?1 AND chain=?2")? {
-        changes.link_child(tx, &child)?;
-    }
-    crate::writer::fragment::retract(tx, input_pk, chain)?;
-    if !touched.capture_counts_changed {
-        // Skipped counts and other kinds outside capture diagnostics are
-        // still deleted below, but do not change the report's evidence.
-        touched.capture_counts_changed = tx
-            .prepare_cached(concat!(
-                "SELECT EXISTS(SELECT 1 FROM parse_unused WHERE input_pk=?1 AND chain=?2 AND ",
-                crate::read::capture_count_item!(),
-                ")"
-            ))?
-            .query_row(key, |row| row.get(0))?;
-    }
-    for table in READING_TABLES {
-        tx.prepare_cached(&format!(
-            "DELETE FROM {table} WHERE input_pk=?1 AND chain=?2"
-        ))?
-        .execute(key)?;
+        .changed(tx, touched)?;
     }
     Ok(())
 }
 
 /// A copy's name gained or lost a recording session: the copy and every
 /// session recording the name may now read differently.
-fn touch_copy(tx: &Connection, alias: &str, touched: &mut ChangedNames) -> Result<()> {
-    touched.whole.insert(alias.to_owned());
-    for session in tx
+pub(super) fn touch_copy(tx: &Connection, alias: &str, touched: &mut ChangedNames) -> Result<()> {
+    touched.compose_whole(tx, alias)?;
+    let recording: Vec<String> = tx
         .prepare_cached("SELECT DISTINCT session_id FROM session_alias WHERE alias=?1")?
-        .query_map([alias], |row| row.get::<_, String>(0))?
-    {
-        touched.whole.insert(session?);
+        .query_map([alias], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for session in recording {
+        touched.compose_whole(tx, &session)?;
     }
     Ok(())
-}
-
-/// One stored parse of a message, as far as a step continuing the chain
-/// needs it.
-struct StoredMessageParse {
-    start: i64,
-    hash: Vec<u8>,
-    layout: crate::encoding::ParseLayout,
-    group: i64,
-    text_keys: String,
 }
 
 /// Writes the rows one parse step states into its chain's parse.
@@ -383,17 +229,12 @@ pub(crate) fn write(
     step: &ParsePart,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    let key = params![chain.input_pk, chain.chain];
-    let replaced = chain.comparing_replacement.then_some(&touched.messages);
-    let plan = touched
-        .planning
-        .plan_for(tx, chain, batch, step, replaced)?;
-    let mut groups = crate::content::StoredGroupRows::new(&step.prepared.content);
-    if let Some(plan) = &plan {
-        groups.use_repacked(&plan.repacked);
-    }
     write_sessions(tx, chain, step, touched)?;
-    write_messages(tx, chain, step, &mut groups, plan.clone(), touched)?;
+    let mut messages = super::session_rows::read_messages_of_step(tx, chain, step, touched)?;
+    let repacked = std::mem::take(&mut messages.repacked);
+    let mut groups = crate::content::StoredGroupRows::new(&step.prepared.content);
+    groups.use_repacked(&repacked);
+    super::session_rows::write_messages_of_step(tx, chain, step, messages, &mut groups, touched)?;
     write_documents(tx, chain, step, touched)?;
     super::session_rows::write_events(tx, chain, step, &mut groups, touched)?;
     for alias in &step.output.aliases {
@@ -471,14 +312,21 @@ pub(crate) fn write(
         // messages that it no longer holds are gone (`current_message_parse`).
         // Chain numbers do not order chains by recency, so every other chain
         // of the input is composed again.
-        for row in tx
+        let held: Vec<(String, String)> = tx
             .prepare_cached(
-                "SELECT session_id,message_id FROM message_parse
+                "SELECT coalesce(m.stated_id,m.id), coalesce(m.stated_session,s.id)
+                 FROM message m JOIN session s ON s.pk=m.session_pk
+                 WHERE m.input_pk=?1 AND m.source_chain<>?2 AND m.id_kind='content'
+                 UNION ALL SELECT message_id, session_id FROM message_other_parse
                  WHERE input_pk=?1 AND chain<>?2 AND id_kind='content'",
             )?
-            .query_map(key, |row| <(String, String)>::try_from(row))?
-        {
-            touched.messages.entry(row?).or_default();
+            .query_map(params![chain.input_pk, chain.chain], |row| {
+                <(String, String)>::try_from(row)
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        for (id, session) in held {
+            touched.messages.entry(id).or_default();
+            touched.compose_whole(tx, &session)?;
         }
     }
     Ok(())
@@ -508,10 +356,10 @@ fn write_background_outcomes(
         "INSERT INTO background_outcome(input_pk,chain,session_id,call_id,position,body) VALUES (?1,?2,?3,?4,?5,?6)
          ON CONFLICT(input_pk,chain,session_id,call_id) DO UPDATE SET position=excluded.position,body=excluded.body",
     )?;
-    for (n, update, call_id) in named {
+    for (_, update, call_id) in named {
         // Replacing a previous outcome also puts this row last in its chain.
         last = last
-            .checked_add(1 + n as i64)
+            .checked_add(1)
             .ok_or_else(|| StoreError::internal("background outcome position overflow"))?;
         let session = update.session.to_string();
         insert.execute(params![
@@ -553,6 +401,9 @@ fn write_sessions(
     step: &ParsePart,
     touched: &mut ChangedNames,
 ) -> Result<()> {
+    let replacing = touched
+        .replaced
+        .contains_key(&(chain.input_pk, chain.chain));
     for session in &step.output.sessions {
         let id = session.id.to_string();
         let stored: Option<String> = tx.scalar_optional(
@@ -586,23 +437,46 @@ fn write_sessions(
                 )?
                 .execute(params![chain.input_pk, chain.chain, id, alias])?;
             }
-            for alias in before.symmetric_difference(&after) {
-                touch_copy(tx, alias, touched)?;
+            // A parse being replaced is compared whole when it ends
+            // ([`finish_replacement`]).
+            if !replacing {
+                for alias in before.symmetric_difference(&after) {
+                    touch_copy(tx, alias, touched)?;
+                }
             }
         }
-        // The session's kind decides whether its messages' parses come from
-        // a main session and whether it was explicitly recorded.
-        if stored
+        // Whether the chain states the session, and with which kind,
+        // decides whether its messages' statements come from a main session
+        // and whether the session was explicitly recorded. A session the
+        // index knows already, stated by the chain for the first time or
+        // with another kind, is composed whole; a session new with this
+        // step has only what the step appends, and a parse being replaced
+        // is compared whole when it ends ([`finish_replacement`]).
+        let kind_before = stored
             .as_ref()
-            .is_some_and(|stored| stored.kind != merged.kind)
+            .map(|stored| super::session_rows::name(&stored.kind));
+        if !replacing
+            && kind_before.as_deref() != Some(super::session_rows::name(&merged.kind).as_str())
+            && tx.exists(
+                "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1)",
+                [super::identity::Identities::new(tx).session(&id)?],
+            )?
         {
-            for row in tx
-                .prepare_cached(
-                    "SELECT message_id FROM message_parse WHERE input_pk=?1 AND chain=?2 AND session_id=?3",
+            // The usual first statement comes before any message of the
+            // session: no shown message is composed from this chain yet,
+            // and only the marks of repeated messages follow from who
+            // states the session. Composing the session whole here would
+            // cost a build its length for every chain that states it.
+            if stored.is_none()
+                && !tx.exists(
+                    "SELECT EXISTS(SELECT 1 FROM chain_session_end
+                     WHERE input_pk=?1 AND chain=?2 AND session_id=?3)",
+                    params![chain.input_pk, chain.chain, id],
                 )?
-                .query_map(params![chain.input_pk, chain.chain, id], |row| row.get::<_, String>(0))?
             {
-                touched.messages.entry((id.clone(), row?)).or_default();
+                touched.newly_stated.insert(id.clone());
+            } else {
+                touched.compose_whole(tx, &id)?;
             }
         }
         touched.sessions.insert(id);
@@ -610,22 +484,18 @@ fn write_sessions(
     Ok(())
 }
 
-/// Resolves the body's text keys in local block order. Positions with no
-/// separate text need no entry.
+/// Resolves a document body's text keys in local block order. Positions
+/// with no separate text need no entry.
 fn resolve_text_keys(
     tx: &Connection,
     texts: &[Option<[u8; 32]>],
     packed: &crate::text_rows::PreparedTexts,
-    resolved: Option<&std::collections::HashMap<[u8; 32], i64>>,
 ) -> Result<String> {
     let mut keys = BTreeMap::new();
     for (idx, hash) in texts.iter().enumerate() {
-        let Some(hash) = hash else { continue };
-        let key = match resolved {
-            Some(resolved) => resolved[hash],
-            None => crate::text_rows::resolve(tx, hash, packed.get(hash))?,
-        };
-        keys.insert(idx, key);
+        if let Some(hash) = hash {
+            keys.insert(idx, crate::text_rows::resolve(tx, hash, packed.get(hash))?);
+        }
     }
     Ok(serde_json::to_string(&keys)?)
 }
@@ -638,9 +508,8 @@ fn release_text_keys(touched: &mut ChangedNames, keys: &str) -> Result<()> {
 }
 
 /// Rows one multi-row `INSERT` writes at most: enough to amortize the
-/// statement over a batch (layout/WRITE-PATH.md 2.3, about 100 rows per
-/// statement), well under SQLite's 32,766 bound on parameters for the
-/// widest row written this way.
+/// statement over a batch, well under SQLite's 32,766 bound on parameters
+/// for the widest row written this way.
 pub(crate) const ROWS_PER_INSERT: usize = 100;
 
 /// Inserts `rows` with `head` (`INSERT INTO t(c1,...)`), a statement per
@@ -665,603 +534,9 @@ pub(crate) fn insert_rows<T: rusqlite::ToSql>(
     Ok(())
 }
 
-/// A step's messages as the batched path writes them ([`write_new_messages`]):
-/// the one parse kept of each message ID, and for each session the order
-/// time its first new parse continues from.
-struct NewMessages {
-    /// The place of each of the step's messages in its chain
-    /// ([`message_places`]).
-    places: Vec<(i64, i64)>,
-    /// Indexes into the step's messages, in step order.
-    kept: Vec<usize>,
-    running: BTreeMap<String, Option<i64>>,
-}
-
-/// Whether a step's messages go in with the batched path, and which: none
-/// of the step's message IDs is stored in its chain yet, and each session's
-/// new parses come after every parse the chain already holds for it (a
-/// first parse, a later part of a long file, an append). A message ID the
-/// step states more than once is one parse: a chain that restates whole
-/// conversations keeps its last statement, any other its first, as the
-/// per-row path does when it meets the repeat. A repeat of the kept
-/// statement's version selecting other blocks (a bundle's partial views) is
-/// merged by the per-row path, which this declines to. `None` sends the step
-/// to the per-row path.
-fn new_messages(
-    tx: &Connection,
-    chain: &Chain<'_>,
-    step: &ParsePart,
-    places: Vec<(i64, i64)>,
-) -> Result<Option<NewMessages>> {
-    let mut by_id = BTreeMap::<String, Vec<usize>>::new();
-    for (i, row) in step.output.messages.iter().enumerate() {
-        by_id.entry(row.message.id.to_string()).or_default().push(i);
-    }
-    let mut kept = Vec::with_capacity(by_id.len());
-    for statements in by_id.values() {
-        let winner = if step.repeats_whole_conversations {
-            *statements.last().expect("a statement")
-        } else {
-            statements[0]
-        };
-        let chosen = &step.prepared.messages[winner];
-        for &other in statements {
-            let other = &step.prepared.messages[other];
-            if other.hash == chosen.hash && !other.same_layout(chosen) {
-                return Ok(None);
-            }
-        }
-        kept.push(winner);
-    }
-    kept.sort_unstable();
-    // Nothing in an empty chain can compete with these parses or supply
-    // their running order times. Check its indexed prefix once.
-    if kept.is_empty()
-        || !tx.exists(
-            "SELECT EXISTS(SELECT 1 FROM message_parse WHERE input_pk=?1 AND chain=?2)",
-            params![chain.input_pk, chain.chain],
-        )?
-    {
-        return Ok(Some(NewMessages {
-            places,
-            kept,
-            running: BTreeMap::new(),
-        }));
-    }
-    let ids: Vec<&str> = by_id.keys().map(String::as_str).collect();
-    if tx.exists(
-        "SELECT EXISTS(SELECT 1 FROM message_parse WHERE input_pk=?1 AND chain=?2
-             AND message_id IN (SELECT value FROM json_each(?3)))",
-        params![chain.input_pk, chain.chain, serde_json::to_string(&ids)?],
-    )? {
-        return Ok(None);
-    }
-    let mut first = BTreeMap::<String, (i64, i64)>::new();
-    for &i in &kept {
-        let session = step.output.messages[i].message.session.to_string();
-        let place = first.entry(session).or_insert(places[i]);
-        *place = (*place).min(places[i]);
-    }
-    let mut running = BTreeMap::new();
-    let mut last = tx.prepare_cached(
-        "SELECT order_time,position,record_position FROM message_parse
-         WHERE input_pk=?1 AND chain=?2 AND session_id=?3
-         ORDER BY position DESC,record_position DESC LIMIT 1",
-    )?;
-    for (session, first_place) in first {
-        let tail: Option<(Option<i64>, i64, i64)> = last
-            .query_row(params![chain.input_pk, chain.chain, session], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .optional()?;
-        // Overlapping the stored positions can change later order times.
-        // The per-row path updates those parses as well.
-        if tail.is_some_and(|(_, position, record)| (position, record) >= first_place) {
-            return Ok(None);
-        }
-        running.insert(session, tail.and_then(|(time, ..)| time));
-    }
-    Ok(Some(NewMessages {
-        places,
-        kept,
-        running,
-    }))
-}
-
-/// The place of each message of a step in its chain: its position, then
-/// its order within its record when it has no position of its own.
-fn message_places(step: &ParsePart) -> Result<Vec<(i64, i64)>> {
-    // Messages one record holds share its offset; their order in the record
-    // breaks the tie.
-    let mut in_record = BTreeMap::<u64, i64>::new();
-    step.output
-        .messages
-        .iter()
-        .enumerate()
-        .map(|(i, row)| {
-            Ok(match step.message_position(i)? {
-                Some(order) => (order, 0),
-                None => {
-                    let next = in_record.entry(row.offset).or_default();
-                    *next += 1;
-                    (position(row.offset)?, *next - 1)
-                }
-            })
-        })
-        .collect()
-}
-
-/// [`write_messages`] for a step's new messages ([`new_messages`]): each
-/// kept parse's order time is computed here, as the latest source time of
-/// it and the parses before it in its session (what
-/// [`message_order_times`] keeps), and the parses and their texts are
-/// inserted a hundred rows a statement.
-fn write_new_messages(
-    tx: &Connection,
-    chain: &Chain<'_>,
-    step: &ParsePart,
-    new: NewMessages,
-    groups: &mut crate::content::StoredGroupRows<'_>,
-    plan: Option<std::sync::Arc<super::PartPlan>>,
-    touched: &mut ChangedNames,
-) -> Result<()> {
-    let NewMessages {
-        places,
-        kept,
-        mut running,
-    } = new;
-    // With a plan, every text of the step is resolved at once, and the
-    // messages the plan composed are set aside with where their parse rows
-    // lie instead of being named for composition.
-    let resolved = match &plan {
-        Some(plan) => Some(planned_texts(tx, step, &kept, plan)?),
-        None => None,
-    };
-    let fresh_at: HashMap<usize, usize> = plan
-        .iter()
-        .flat_map(|plan| plan.fresh.iter().enumerate())
-        .map(|(n, message)| (message.index, n))
-        .collect();
-    // A message this transaction has already named for composition (a
-    // parse of it was deleted or replaced before this step) still shows its
-    // earlier row: composition writes it from the parses present.
-    let named: std::collections::HashSet<String> = if plan.is_some() {
-        touched.messages.keys().map(|(_, id)| id.clone()).collect()
-    } else {
-        Default::default()
-    };
-    let mut placed = Vec::new();
-    let mut message_order_times = vec![None; places.len()];
-    let mut by_session = BTreeMap::<String, Vec<usize>>::new();
-    for &i in &kept {
-        by_session
-            .entry(step.output.messages[i].message.session.to_string())
-            .or_default()
-            .push(i);
-    }
-    for (session, indexes) in &mut by_session {
-        indexes.sort_by_key(|&i| places[i]);
-        let mut time = running.remove(session).flatten();
-        for &i in indexes.iter() {
-            time = time.max(step.output.messages[i].message.at.map(Timestamp::unix_ms));
-            message_order_times[i] = time;
-        }
-    }
-    let mut parses = Vec::with_capacity(places.len());
-    for &i in &kept {
-        let (row, prepared) = (&step.output.messages[i], &step.prepared.messages[i]);
-        let id = row.message.id.to_string();
-        let session = row.message.session.to_string();
-        let content = match plan.as_ref().and_then(|plan| plan.shared_content.get(&i)) {
-            Some(&content) => content,
-            None => groups.place(tx, prepared.content)?,
-        };
-        let text_keys =
-            resolve_text_keys(tx, &prepared.texts, &step.prepared.texts, resolved.as_ref())?;
-        let route = row.route(chain.route);
-        let message = &row.message;
-        let offset = position(row.offset)?;
-        let optional = |value: Option<i64>| value.map_or(Value::Null, Value::Integer);
-        parses.push(vec![
-            Value::Integer(chain.input_pk),
-            Value::Integer(chain.chain),
-            Value::Text(id.clone()),
-            Value::Text(session.clone()),
-            Value::Integer(offset),
-            Value::Integer(position(row.end.max(row.offset))? - offset),
-            Value::Integer(places[i].0),
-            Value::Integer(places[i].1),
-            optional(message.at.map(Timestamp::unix_ms)),
-            optional(message_order_times[i]),
-            Value::Text(route.as_str().to_owned()),
-            Value::Text(FinishState::of(message, route).as_str().to_owned()),
-            Value::Text(
-                if row.id_kind == IdKind::Content {
-                    "content"
-                } else {
-                    "native"
-                }
-                .to_owned(),
-            ),
-            Value::Blob(prepared.hash.to_vec()),
-            prepared.layout().value()?,
-            row.response.clone().map_or(Value::Null, Value::Text),
-            crate::chain_names::unnumbered_message_id(row)
-                .map_or(Value::Null, |name| Value::Text(name.to_owned())),
-            Value::Integer(content.group),
-            Value::Integer(content.start),
-            Value::Integer(content.length),
-            Value::Text(text_keys),
-        ]);
-        write_injection_fields(tx, chain, step, i, &id, false)?;
-        match fresh_at.get(&i) {
-            Some(&fresh) if !named.contains(&id) && !touched.whole.contains(&session) => {
-                placed.push(super::session_rows::Placed {
-                    fresh,
-                    content,
-                    order_time: message_order_times[i],
-                    position: places[i].0,
-                    record_position: places[i].1,
-                });
-            }
-            _ => {
-                touched.wrote_message(session, id, content);
-            }
-        }
-    }
-    insert_rows(
-        tx,
-        "INSERT INTO message_parse(input_pk,chain,message_id,session_id,source_start,source_length,
-             position,record_position,at,order_time,route,finish_state,id_kind,hash,block_shape,
-             response_key,content_name,content_group,content_start,content_length,text_keys)",
-        21,
-        &parses,
-    )?;
-    if let (Some(plan), Some(texts)) = (plan, resolved)
-        && !placed.is_empty()
-    {
-        super::session_rows::insert_fresh(
-            tx,
-            chain.changes,
-            super::session_rows::FreshPart {
-                plan,
-                prepared: &step.prepared.messages,
-                input: chain.input.to_owned(),
-                input_pk: chain.input_pk,
-                chain: chain.chain,
-                texts,
-                placed,
-            },
-            touched,
-        )?;
-    }
-    Ok(())
-}
-
-/// The key of every text the kept messages of `step` hold, by hash: those
-/// the plan found stored, those stored since its read, and the rest
-/// inserted here with keys counted from the last one given out.
-fn planned_texts(
-    tx: &Connection,
-    step: &ParsePart,
-    kept: &[usize],
-    plan: &super::PartPlan,
-) -> Result<HashMap<[u8; 32], i64>> {
-    let mut resolved = HashMap::new();
-    let mut unknown = Vec::new();
-    for &i in kept {
-        for hash in step.prepared.messages[i].texts.iter().flatten() {
-            if resolved.contains_key(hash) {
-                continue;
-            }
-            match plan.texts.get(hash) {
-                Some(id) => {
-                    resolved.insert(*hash, *id);
-                }
-                None => {
-                    // Marked until its key is known.
-                    resolved.insert(*hash, 0);
-                    unknown.push(*hash);
-                }
-            }
-        }
-    }
-    if unknown.is_empty() {
-        return Ok(resolved);
-    }
-    let stored = crate::row_keys::find(tx, crate::row_keys::Keyed::Text, &unknown)?;
-    // A text's key is never given out twice (docs/archive.md, text): the
-    // next one follows the highest ever given.
-    let mut next: i64 = tx.scalar(
-        "SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name='text'), 0),
-                    coalesce((SELECT max(id) FROM text), 0))",
-        [],
-    )?;
-    let mut groups = HashMap::<[u8; 32], i64>::new();
-    let mut rows = Vec::new();
-    for hash in unknown {
-        if let Some(id) = stored.get(&hash) {
-            resolved.insert(hash, *id);
-            continue;
-        }
-        let prepared = step
-            .prepared
-            .texts
-            .get(&hash)
-            .ok_or_else(|| StoreError::Invalid("a new text has no prepared bytes".into()))?;
-        let group = match groups.get(&prepared.group.hash) {
-            Some(group) => *group,
-            None => {
-                let group = crate::content::store(tx, prepared.group)?;
-                groups.insert(prepared.group.hash, group);
-                group
-            }
-        };
-        next += 1;
-        let (start, length) = prepared.text.place()?;
-        rows.push(vec![
-            Value::Integer(next),
-            Value::Blob(hash.to_vec()),
-            Value::Integer(group),
-            Value::Integer(start),
-            Value::Integer(length),
-        ]);
-        resolved.insert(hash, next);
-    }
-    insert_rows(
-        tx,
-        "INSERT INTO text(id, hash, group_id, start, length)",
-        5,
-        &rows,
-    )?;
-    Ok(resolved)
-}
-
-fn write_messages(
-    tx: &Connection,
-    chain: &Chain<'_>,
-    step: &ParsePart,
-    groups: &mut crate::content::StoredGroupRows<'_>,
-    plan: Option<std::sync::Arc<super::PartPlan>>,
-    touched: &mut ChangedNames,
-) -> Result<()> {
-    if let Some(new) = new_messages(tx, chain, step, message_places(step)?)? {
-        crate::writer::message_step(true);
-        return write_new_messages(tx, chain, step, new, groups, plan, touched);
-    }
-    crate::writer::message_step(false);
-    // Messages one record holds share its offset; their order in the record
-    // breaks the tie.
-    let mut in_record = BTreeMap::<u64, i64>::new();
-    // The step's kept parses by session, with their places.
-    let mut kept = BTreeMap::<String, Vec<(i64, i64)>>::new();
-    for (i, (row, prepared)) in step
-        .output
-        .messages
-        .iter()
-        .zip(&step.prepared.messages)
-        .enumerate()
-    {
-        let id = row.message.id.to_string();
-        let session = row.message.session.to_string();
-        let place = match step.message_position(i)? {
-            Some(order) => (order, 0),
-            None => {
-                let next = in_record.entry(row.offset).or_default();
-                *next += 1;
-                (position(row.offset)?, *next - 1)
-            }
-        };
-        let stored: Option<StoredMessageParse> = tx
-            .prepare_cached(
-                "SELECT source_start,hash,block_shape,content_group,text_keys FROM message_parse WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
-            )?
-            .query_row(params![chain.input_pk, chain.chain, id], |r| {
-                Ok(StoredMessageParse {
-                    start: r.get(0)?,
-                    hash: r.get(1)?,
-                    layout: r.get(2)?,
-                    group: r.get(3)?,
-                    text_keys: r.get(4)?,
-                })
-            })
-            .optional()?;
-        let offset = position(row.offset)?;
-        // A chain states a message where it first states it; one that
-        // restates whole conversations, where it last does.
-        let keep = !stored.as_ref().is_some_and(|stored| {
-            if step.repeats_whole_conversations {
-                offset < stored.start
-            } else {
-                offset > stored.start
-            }
-        });
-        // Statements of one version that each select some of its blocks
-        // are one parse holding every block any of them selected.
-        let merged = match &stored {
-            Some(stored)
-                if stored.hash == prepared.hash
-                    && (!prepared.has_all_blocks() || !stored.layout.is_complete()) =>
-            {
-                let previous = read_message(tx, chain.input_pk, chain.chain, &id)?
-                    .ok_or_else(|| StoreError::Invalid("a stored parse has no body".into()))?;
-                let mut incoming = row.message.clone();
-                let stored_value = step.prepared.message_value(i)?;
-                crate::writer::attachments::restore_values(
-                    &mut incoming.blocks,
-                    &stored_value.blocks,
-                )?;
-                let (message, selection) = previous
-                    .1
-                    .merge(&previous.0, &prepared.selection(), &incoming)?
-                    .ok_or(polylogue_model::bundle::BundleError::SourceVersionMismatch)?;
-                Some((message, selection))
-            }
-            _ => None,
-        };
-        if !keep && merged.is_none() {
-            continue;
-        }
-        // A merge is a new value: its content and texts are prepared here.
-        let with_merged;
-        let (prepared, packed, content) = match merged {
-            Some((mut message, selection)) => {
-                let mut packer = crate::content::Packer::default();
-                let stored = step
-                    .output
-                    .stored_fields
-                    .get(&i)
-                    .map_or(&[][..], Vec::as_slice);
-                let prepared =
-                    PreparedMessage::projected(&mut message, &selection, stored, &mut packer)?;
-                let groups = packer.finish()?;
-                let content =
-                    crate::content::StoredGroupRows::new(&groups).place(tx, prepared.content)?;
-                let mut packed = step.prepared.texts.clone();
-                packed.add(
-                    message
-                        .blocks
-                        .iter()
-                        .filter_map(crate::encoding::block_text),
-                )?;
-                with_merged = (prepared, packed);
-                (&with_merged.0, &with_merged.1, content)
-            }
-            None => (
-                prepared,
-                &step.prepared.texts,
-                match plan.as_ref().and_then(|plan| plan.shared_content.get(&i)) {
-                    Some(&content) => content,
-                    None => groups.place(tx, prepared.content)?,
-                },
-            ),
-        };
-        let text_keys = resolve_text_keys(tx, &prepared.texts, packed, None)?;
-        let layout = prepared.layout().value()?;
-        if let Some(stored) = &stored {
-            if stored.group != content.group {
-                touched.released_groups.insert(stored.group);
-            }
-            if stored.text_keys != text_keys {
-                release_text_keys(touched, &stored.text_keys)?;
-            }
-        }
-        if keep {
-            let route = row.route(chain.route);
-            let message = &row.message;
-            tx.prepare_cached(
-                "INSERT INTO message_parse(input_pk,chain,message_id,session_id,source_start,source_length,position,record_position,
-                     at,route,finish_state,id_kind,hash,block_shape,response_key,content_name,
-                     content_group,content_start,content_length,text_keys)
-                 VALUES (?1,?2,?3,?4,?5,?6-?5,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
-                 ON CONFLICT(input_pk,chain,message_id) DO UPDATE SET session_id=excluded.session_id,
-                     source_start=excluded.source_start,source_length=excluded.source_length,position=excluded.position,
-                     record_position=excluded.record_position,at=excluded.at,route=excluded.route,
-                     finish_state=excluded.finish_state,id_kind=excluded.id_kind,hash=excluded.hash,
-                     block_shape=excluded.block_shape,response_key=excluded.response_key,content_name=excluded.content_name,
-                     content_group=excluded.content_group,
-                     content_start=excluded.content_start,content_length=excluded.content_length,
-                     text_keys=excluded.text_keys",
-            )?
-            .execute(params![
-                chain.input_pk,
-                chain.chain,
-                id,
-                session,
-                offset,
-                position(row.end.max(row.offset))?,
-                place.0,
-                place.1,
-                message.at.map(Timestamp::unix_ms),
-                route.as_str(),
-                FinishState::of(message, route).as_str(),
-                if row.id_kind == IdKind::Content { "content" } else { "native" },
-                prepared.hash.as_slice(),
-                layout,
-                row.response,
-                crate::chain_names::unnumbered_message_id(row),
-                content.group,
-                content.start,
-                content.length,
-                text_keys,
-            ])?;
-            kept.entry(session.clone()).or_default().push(place);
-        } else {
-            tx.prepare_cached(
-                "UPDATE message_parse SET block_shape=?4,content_group=?5,content_start=?6,content_length=?7,text_keys=?8
-                 WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
-            )?
-            .execute(params![chain.input_pk, chain.chain, id, layout, content.group, content.start, content.length, text_keys])?;
-        }
-        write_injection_fields(tx, chain, step, i, &id, true)?;
-        touched.wrote_message(session, id, content);
-    }
-    for (session, mut places) in kept {
-        places.sort();
-        message_order_times(
-            tx,
-            chain,
-            &session,
-            places[0],
-            step.repeats_whole_conversations,
-            touched,
-        )?;
-    }
-    Ok(())
-}
-
-/// Gives the chain's parses in `session` from `first` on their order
-/// times: the latest source time of each and the parses before it in the
-/// chain and session. A step that restates whole conversations starts
-/// afresh; any other continues from the parse before its first, so an
-/// append reads only its own rows, and a step that reads an earlier message
-/// again with another time carries the change through the chain's later
-/// parses, as reading the chain in one step would.
-fn message_order_times(
-    tx: &Connection,
-    chain: &Chain<'_>,
-    session: &str,
-    first: (i64, i64),
-    restates: bool,
-    touched: &mut ChangedNames,
-) -> Result<()> {
-    let mut running: Option<i64> = if restates {
-        None
-    } else {
-        tx.prepare_cached(
-            "SELECT order_time FROM message_parse WHERE input_pk=?1 AND chain=?2 AND session_id=?3
-             AND (position,record_position)<(?4,?5) ORDER BY position DESC,record_position DESC LIMIT 1",
-        )?
-        .query_row(params![chain.input_pk, chain.chain, session, first.0, first.1], |r| r.get(0))
-        .optional()?
-        .flatten()
-    };
-    let later = tx
-        .prepare_cached(
-            "SELECT message_id,at,order_time FROM message_parse WHERE input_pk=?1 AND chain=?2 AND session_id=?3
-             AND (position,record_position)>=(?4,?5) ORDER BY position,record_position",
-        )?
-        .query_map(params![chain.input_pk, chain.chain, session, first.0, first.1], |r| {
-            <(String, Option<i64>, Option<i64>)>::try_from(r)
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, at, stored) in later {
-        running = running.max(at);
-        if running != stored {
-            tx.prepare_cached(
-                "UPDATE message_parse SET order_time=?4 WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
-            )?
-            .execute(params![chain.input_pk, chain.chain, id, running])?;
-            touched
-                .messages
-                .entry((session.to_owned(), id))
-                .or_default();
-        }
-    }
-    Ok(())
-}
-
-fn write_injection_fields(
+/// Writes the hook fields a step's message states, replacing those its
+/// chain stated of it before.
+pub(super) fn write_hook_fields(
     tx: &Connection,
     chain: &Chain<'_>,
     step: &ParsePart,
@@ -1351,7 +626,7 @@ fn write_documents(
                 continue;
             }
         }
-        let text_keys = resolve_text_keys(tx, &prepared.texts, &step.prepared.texts, None)?;
+        let text_keys = resolve_text_keys(tx, &prepared.texts, &step.prepared.texts)?;
         if let Some((_, _, _, old)) = &stored
             && *old != text_keys
         {
@@ -1457,7 +732,7 @@ pub(crate) fn read_message(
     .map(|stored| (stored.message, stored.selection)))
 }
 
-/// A message parse as stored ([`StoredParse`]).
+/// A chain's statement of a message as stored ([`StoredParse`]).
 pub(crate) fn read_parse(
     conn: &Connection,
     reader: &mut crate::content::Reader,
@@ -1465,28 +740,18 @@ pub(crate) fn read_parse(
     chain: i64,
     message: &str,
 ) -> Result<Option<StoredParse>> {
-    let stored: Option<(crate::encoding::ParseLayout, Vec<u8>, crate::content::ContentRange, String)> = conn
-        .prepare_cached(
-            "SELECT block_shape,hash,content_group,content_start,content_length,text_keys FROM message_parse
-             WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
-        )?
-        .query_row(params![input_pk, chain, message], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                crate::content::ContentRange {
-                    group: r.get(2)?,
-                    start: r.get(3)?,
-                    length: r.get(4)?,
-                },
-                r.get(5)?,
-            ))
-        })
-        .optional()?;
-    let Some((layout, hash, content, text_keys)) = stored else {
+    let Some(held) = super::session_rows::message_statement(conn, input_pk, chain, message)? else {
         return Ok(None);
     };
-    read_known_parse(conn, reader, &text_keys, &layout, &hash, content).map(Some)
+    read_known_parse(
+        conn,
+        reader,
+        &held.texts(conn)?,
+        &held.layout,
+        &held.hash,
+        held.stored,
+    )
+    .map(Some)
 }
 
 /// Reads a parse whose layout, version and content location are known.
@@ -1594,8 +859,13 @@ pub(crate) fn remove_released_groups(tx: &Connection, released: &BTreeSet<i64>) 
 /// entries.
 pub(crate) fn remove_released_texts(tx: &Connection, released: &BTreeSet<i64>) -> Result<()> {
     for &id in released {
+        // A text stays while a block row names it or a statement kept apart
+        // from block rows lists it.
         let unheld: bool = tx
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM text WHERE id=?1 AND parse_holds=0)")?
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM text WHERE id=?1 AND parse_holds=0)
+                 AND NOT EXISTS(SELECT 1 FROM block WHERE text_id=?1)",
+            )?
             .query_row([id], |r| r.get(0))?;
         if unheld {
             crate::text_rows::remove(tx, id)?;
@@ -1604,49 +874,52 @@ pub(crate) fn remove_released_texts(tx: &Connection, released: &BTreeSet<i64>) -
     Ok(())
 }
 
-/// A message version as its parses hold it, with where each block's piece
-/// lies: parses of one version that each hold some of its blocks (sparse
-/// exports) together hold every block any of them holds, and each block is
-/// named in the content of a parse that holds it. `ids` are the message's
-/// IDs as its parses name it.
+/// A message version as its statements hold it, with where each block's
+/// piece lies: statements of one version that each hold some of its blocks
+/// (sparse exports) together hold every block any of them holds, and each
+/// block is named in the content of a statement that holds it. `ids` are
+/// the message's IDs as its statements name it.
 pub(crate) fn read_version_parse(
     conn: &Connection,
     reader: &mut crate::content::Reader,
     ids: &[String],
     hash: &[u8],
 ) -> Result<Option<StoredParse>> {
-    let mut statement = conn.prepare_cached(
-        "SELECT i.id,r.chain,r.input_pk,r.text_keys,r.block_shape,r.content_group,r.content_start,r.content_length
-         FROM message_parse r JOIN input_key i ON i.pk=r.input_pk
-         WHERE r.message_id=?1 AND r.hash=?2",
-    )?;
     let mut found = Vec::new();
     for id in ids {
-        let rows = statement.query_map(params![id, hash], |row| {
-            Ok((
-                (
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    id,
-                ),
-                (
-                    row.get::<_, String>(3)?,
-                    row.get::<_, crate::encoding::ParseLayout>(4)?,
-                    crate::content::ContentRange {
-                        group: row.get(5)?,
-                        start: row.get(6)?,
-                        length: row.get(7)?,
-                    },
-                ),
-            ))
-        })?;
-        for row in rows {
-            found.push(row?);
+        for held in super::session_rows::message_statements(conn, id)? {
+            if held.hash == hash {
+                found.push((
+                    (held.input.clone(), held.chain, held.input_pk, id),
+                    (held.texts(conn)?, held.layout, held.stored),
+                ));
+            }
         }
     }
     found.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let mut versions = found.into_iter().map(|(_, (keys, layout, content))| {
+    merge_version(
+        conn,
+        reader,
+        hash,
+        found.into_iter().map(|(_, version)| version).collect(),
+    )
+}
+
+/// One version of a message from the statements that hold it, each given
+/// as its text keys, block layout and content: statements that each hold
+/// some of the version's blocks together hold every block any of them
+/// holds.
+pub(crate) fn merge_version(
+    conn: &Connection,
+    reader: &mut crate::content::Reader,
+    hash: &[u8],
+    versions: Vec<(
+        String,
+        crate::encoding::ParseLayout,
+        crate::content::ContentRange,
+    )>,
+) -> Result<Option<StoredParse>> {
+    let mut versions = versions.into_iter().map(|(keys, layout, content)| {
         read_known_parse(conn, reader, &keys, &layout, hash, content)
     });
     let Some(mut stored) = versions.next().transpose()? else {

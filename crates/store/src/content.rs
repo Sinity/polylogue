@@ -617,7 +617,8 @@ pub(crate) fn release(conn: &Connection, group: i64) -> Result<()> {
     conn.prepare_cached(
         "DELETE FROM content_group WHERE id=?1
          AND NOT EXISTS(SELECT 1 FROM text WHERE group_id=?1)
-         AND NOT EXISTS(SELECT 1 FROM message_parse WHERE content_group=?1)
+         AND NOT EXISTS(SELECT 1 FROM message WHERE content_group=?1)
+         AND NOT EXISTS(SELECT 1 FROM message_other_parse WHERE content_group=?1)
          AND NOT EXISTS(SELECT 1 FROM event WHERE content_group=?1)
          AND NOT EXISTS(SELECT 1 FROM event_other_parse WHERE content_group=?1)",
     )?

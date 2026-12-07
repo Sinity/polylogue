@@ -1,4 +1,4 @@
-//! Group recomputes (layout/GROUPS.md): the open path drops a group whose
+//! Group recomputes (docs/architecture.md, the index's table groups): the open path drops a group whose
 //! rule moved, recreates it empty and leaves its name in the index's meta
 //! `recompute_queue`; the index writer refills it here, a step at a time,
 //! while the index serves. Each step commits on its own and records where it
@@ -127,47 +127,17 @@ impl IndexWriterThread {
 }
 
 /// Composes again, from the parses present, everything the inputs
-/// `input_pks` state, by the code that composes touched names: the sessions
-/// their chains name in a session's facts, a message, an event or a link,
-/// each whole, and the documents and the events about an input that belong
-/// to no session. The sessions' summaries start again from their first
-/// rows.
+/// `input_pks` state ([`super::statements::Named`]): which of their chains
+/// is the most recent has changed. Every session they name is composed
+/// whole, and each input's place in the catch-up order is taken from its
+/// most recent chain.
 pub(crate) fn recompose_inputs(tx: &Connection, counter: i64, input_pks: &[i64]) -> Result<()> {
+    let changes = crate::change_summary::ChangeSummary::start(tx)?;
     let mut touched = parses::ChangedNames::default();
     for pk in input_pks {
-        for sql in [
-            "SELECT session_id FROM session_parse WHERE input_pk = ?1",
-            "SELECT DISTINCT session_id FROM message_parse WHERE input_pk = ?1",
-            "SELECT DISTINCT session_id FROM event_parse
-             WHERE input_pk = ?1 AND session_id IS NOT NULL",
-            "SELECT parent_id FROM link_parse WHERE input_pk = ?1",
-            "SELECT child_id FROM link_parse WHERE input_pk = ?1",
-        ] {
-            for session in tx
-                .prepare_cached(sql)?
-                .query_map([pk], |row| row.get::<_, String>(0))?
-            {
-                touched.whole.insert(session?);
-            }
-        }
-        for document in tx
-            .prepare_cached("SELECT DISTINCT document_id FROM document_parse WHERE input_pk = ?1")?
-            .query_map([pk], |row| row.get::<_, String>(0))?
-        {
-            touched.documents.insert(document?);
-        }
-        for event in tx
-            .prepare_cached(
-                "SELECT DISTINCT event_id FROM event_parse
-                 WHERE input_pk = ?1 AND session_id IS NULL",
-            )?
-            .query_map([pk], |row| row.get::<_, String>(0))?
-        {
-            touched.events.entry(event?).or_default();
-        }
+        super::statements::Named::read(tx, &changes, super::statements::Scope::Input(*pk))?
+            .changed(tx, &mut touched)?;
     }
-    let names: Vec<String> = touched.whole.iter().cloned().collect();
-    let changes = crate::change_summary::ChangeSummary::start(tx)?;
     session_rows::compose(
         &session_rows::Context {
             tx,
@@ -175,15 +145,11 @@ pub(crate) fn recompose_inputs(tx: &Connection, counter: i64, input_pks: &[i64])
             changes: &changes,
         },
         touched,
+        &std::collections::BTreeSet::new(),
     )?;
-    for session in &names {
-        if let Some(pk) = tx
-            .prepare_cached("SELECT pk FROM session WHERE id = ?1")?
-            .query_row([session], |row| row.get::<_, i64>(0))
-            .optional()?
-        {
-            changes.whole_session(pk);
-        }
+    for pk in input_pks {
+        let input: String = tx.scalar("SELECT id FROM input_key WHERE pk = ?1", [pk])?;
+        capture::take_in_stated_activity(tx, &input)?;
     }
     rows::finish_summaries(tx, &changes, counter)
 }

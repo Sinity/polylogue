@@ -229,7 +229,9 @@ fn background_outcome_positions_continue_after_replacing_the_latest_call() {
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
-    assert_eq!(got, [("b".to_owned(), 5), ("a".to_owned(), 8)]);
+    // Each outcome takes the next position, however many a step reports
+    // and whether or not others in the step name a call.
+    assert_eq!(got, [("b".to_owned(), 2), ("a".to_owned(), 3)]);
 }
 
 #[test]

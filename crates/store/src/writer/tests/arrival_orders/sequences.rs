@@ -1,0 +1,1504 @@
+//! Particular sequences of arrivals, each stored in the orders named and
+//! compared with one build of the final parses.
+use super::*;
+
+fn records_the_copy() -> Option<Header> {
+    Some(Header {
+        subagent: false,
+        title: None,
+        records_copy: true,
+        in_directory: false,
+    })
+}
+
+fn titled(title: u8) -> Option<Header> {
+    Some(Header {
+        subagent: false,
+        title: Some(title),
+        records_copy: false,
+        in_directory: false,
+    })
+}
+
+fn blocks(name: &str, ordinals: &[u64]) -> Turn {
+    turn(name, None, Body::Blocks(ordinals.to_vec()))
+}
+
+/// Two sources each hold one block of a message, and the blocks have no
+/// words: the union shows both blocks, in either order and whether or not
+/// the first was composed before the second arrived.
+#[test]
+fn statements_holding_other_blocks_of_one_message_show_their_union() {
+    let world = World {
+        inputs: vec![
+            input("a", Route::Live, vec![stating(vec![blocks("t0", &[0])])]),
+            input("b", Route::Live, vec![stating(vec![blocks("t0", &[1])])]),
+        ],
+        ..World::default()
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[vec![part(0, 0), part(1, 0)], vec![part(1, 0), part(0, 0)]],
+    );
+    assert_eq!(
+        query(
+            &w,
+            "SELECT position, source_position FROM block ORDER BY position"
+        ),
+        [
+            json!({"position": 0, "source_position": null}),
+            json!({"position": 1, "source_position": null}),
+        ]
+    );
+}
+
+/// One of the two sources is parsed again and no longer holds the message:
+/// the block it held leaves, and the other's stays.
+#[test]
+fn a_source_that_stops_stating_its_block_takes_it_from_the_union() {
+    let world = World {
+        inputs: vec![
+            input("a", Route::Live, vec![stating(vec![blocks("t0", &[0])])]),
+            Input {
+                older: Some(vec![stating(vec![blocks("t0", &[1])])]),
+                ..input("b", Route::Live, vec![stating(Vec::new())])
+            },
+        ],
+        ..World::default()
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[
+            vec![part(0, 0), part(1, 0), Op::Replace { input: 1 }],
+            vec![part(1, 0), part(0, 0), Op::Replace { input: 1 }],
+            vec![part(1, 0), Op::Replace { input: 1 }, part(0, 0)],
+        ],
+    );
+    assert_eq!(
+        query(
+            &w,
+            "SELECT position, source_position FROM block ORDER BY position"
+        ),
+        [json!({"position": 0, "source_position": null})]
+    );
+}
+
+/// A source parsed again holds another block of the message than before,
+/// with the same words: the shown block is the one it holds now.
+#[test]
+fn a_source_parsed_again_with_another_block_shows_that_block() {
+    let world = World {
+        inputs: vec![Input {
+            older: Some(vec![stating(vec![blocks("t0", &[0])])]),
+            ..input("a", Route::Live, vec![stating(vec![blocks("t0", &[1])])])
+        }],
+        ..World::default()
+    };
+    let w = assert_orders_agree(&world, &[vec![part(0, 0), Op::Replace { input: 0 }]]);
+    assert_eq!(
+        query(
+            &w,
+            "SELECT position, source_position FROM block ORDER BY position"
+        ),
+        [json!({"position": 0, "source_position": "1"})]
+    );
+}
+
+/// A message of the session names its parent and a call in the copy. The
+/// session's record of the copy arrives before or after the message: the
+/// parent and the call are named as the session shows them.
+#[test]
+fn a_parent_and_a_call_in_the_copy_are_renamed_when_the_record_arrives_later() {
+    let world = World {
+        inputs: vec![
+            input(
+                "a",
+                Route::Live,
+                vec![stating(vec![Turn {
+                    parent: Some(true),
+                    call_elsewhere: true,
+                    ..turn("t1", Some(1_000), Body::Result)
+                }])],
+            ),
+            input(
+                "b",
+                Route::Live,
+                vec![Part {
+                    header: records_the_copy(),
+                    ..Part::default()
+                }],
+            ),
+        ],
+        ..World::default()
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[vec![part(0, 0), part(1, 0)], vec![part(1, 0), part(0, 0)]],
+    );
+    assert_eq!(
+        query(
+            &w,
+            "SELECT m.parent_id, b.call_id FROM message m JOIN block b ON b.message_pk = m.pk"
+        ),
+        [json!({"parent_id": "claude-code:s~t0", "call_id": "s~t0:code1"})]
+    );
+}
+
+/// Two sources state a message and give the session different titles. One
+/// is parsed again and no longer holds the message, after the session's
+/// summaries were derived: the title is the one a build of the final
+/// parses gives. The source that stays is the one whose input the
+/// message's place in the session is taken from, so the message's row does
+/// not change when the other leaves.
+#[test]
+fn a_source_that_stops_stating_a_message_no_longer_counts_for_the_title() {
+    let said = |title| Part {
+        header: titled(title),
+        ..stating(vec![turn("t0", Some(1_000), Body::Text(0))])
+    };
+    let world = World {
+        inputs: vec![
+            input("a", Route::Live, vec![said(0)]),
+            Input {
+                older: Some(vec![said(1)]),
+                ..input(
+                    "c",
+                    Route::Capture,
+                    vec![Part {
+                        header: titled(1),
+                        ..Part::default()
+                    }],
+                )
+            },
+        ],
+        ..World::default()
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[vec![part(0, 0), part(1, 0), Op::Replace { input: 1 }]],
+    );
+    assert_eq!(
+        query(&w, "SELECT title FROM session"),
+        [json!({"title": "title 0"})]
+    );
+}
+
+/// The copy's message is shown in the session that records it, beside the
+/// session's own statement, and the copy's input states a title for the
+/// session too. A second session then records the copy: the copy's
+/// message leaves the first session, and with it the time that made the
+/// copy's title the latest.
+#[test]
+fn a_copy_claimed_by_a_second_session_leaves_the_firsts_summaries() {
+    let said = |title| Part {
+        header: Some(Header {
+            subagent: false,
+            title: Some(title),
+            records_copy: title == 0,
+            in_directory: false,
+        }),
+        ..stating(vec![turn("t0", Some(1_000), Body::Text(0))])
+    };
+    let world = World {
+        inputs: vec![
+            input("a", Route::Live, vec![said(0)]),
+            Input {
+                session: "c",
+                ..input(
+                    "c",
+                    Route::Capture,
+                    vec![Part {
+                        header: header(),
+                        other_session: Some(("s", titled(1).unwrap())),
+                        ..stating(vec![turn("t0", Some(1_000), Body::Text(0))])
+                    }],
+                )
+            },
+            Input {
+                session: "o",
+                ..input(
+                    "o",
+                    Route::Live,
+                    vec![Part {
+                        header: records_the_copy(),
+                        ..Part::default()
+                    }],
+                )
+            },
+        ],
+        ..World::default()
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[
+            vec![part(0, 0), part(1, 0), part(2, 0)],
+            vec![part(0, 0), part(2, 0), part(1, 0)],
+        ],
+    );
+    assert_eq!(
+        query(&w, "SELECT title FROM session WHERE id = 'claude-code:s'"),
+        [json!({"title": "title 0"})]
+    );
+}
+
+/// The copy's statement is the one shown, in the session that records the
+/// copy; a second session then records the copy too, and the message is
+/// shown in both sessions again, whichever of them is composed first.
+#[test]
+fn a_copy_shown_in_a_session_returns_to_itself_when_a_second_session_claims_it() {
+    let world = World {
+        inputs: vec![
+            Input {
+                session: "c",
+                ..input(
+                    "a",
+                    Route::Live,
+                    vec![stating(vec![turn("t0", Some(1_000), Body::Text(0))])],
+                )
+            },
+            input(
+                "x",
+                Route::Export,
+                vec![Part {
+                    header: records_the_copy(),
+                    ..stating(vec![turn("t0", Some(1_000), Body::Text(1))])
+                }],
+            ),
+            Input {
+                session: "o",
+                ..input(
+                    "o",
+                    Route::Live,
+                    vec![Part {
+                        header: records_the_copy(),
+                        ..Part::default()
+                    }],
+                )
+            },
+        ],
+        ..World::default()
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[
+            vec![part(1, 0), part(0, 0), part(2, 0)],
+            vec![part(0, 0), part(1, 0), part(2, 0)],
+        ],
+    );
+    assert_eq!(
+        query(&w, "SELECT id FROM message ORDER BY id"),
+        [
+            json!({"id": "claude-code:c~t0"}),
+            json!({"id": "claude-code:s~t0"}),
+        ]
+    );
+}
+
+/// One step states an event twice: once following the copy's message and
+/// once following the session's. The session records the copy, so both are
+/// one event; it has one row.
+#[test]
+fn one_step_stating_an_event_under_the_copy_and_the_session_writes_one_row() {
+    let world = World {
+        inputs: vec![
+            input(
+                "a",
+                Route::Live,
+                vec![
+                    Part {
+                        header: records_the_copy(),
+                        ..Part::default()
+                    },
+                    Part {
+                        events: vec![
+                            StatedEvent {
+                                after_elsewhere: true,
+                                ..event_after(Some("t3"), false, None, 0)
+                            },
+                            event_after(Some("t3"), false, None, 0),
+                        ],
+                        ..Part::default()
+                    },
+                ],
+            ),
+            input(
+                "b",
+                Route::Capture,
+                vec![stating(vec![
+                    turn("t2", None, Body::Text(0)),
+                    turn("t3", None, Body::Text(0)),
+                ])],
+            ),
+        ],
+        ..World::default()
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[
+            vec![part(0, 0), part(0, 1), part(1, 0)],
+            vec![part(1, 0), part(0, 0), part(0, 1)],
+            vec![part(0, 0), part(1, 0), part(0, 1)],
+        ],
+    );
+    assert_eq!(
+        query(
+            &w,
+            "SELECT e.position, (SELECT count(*) FROM event_other_parse) AS beside FROM event e"
+        ),
+        [json!({"position": 10, "beside": 1})]
+    );
+}
+
+/// A chain is parsed again in two steps. The first states a message
+/// without the time the earlier parser gave it; the second states one that
+/// takes its order from the chain's statements before it.
+#[test]
+fn a_time_the_new_parse_dropped_does_not_order_its_later_messages() {
+    let world = World {
+        inputs: vec![Input {
+            repeats: true,
+            older: Some(vec![
+                stating(vec![turn("t0", Some(3_000), Body::Text(0))]),
+                stating(Vec::new()),
+            ]),
+            ..input(
+                "a",
+                Route::Live,
+                vec![
+                    stating(vec![turn("t0", None, Body::Text(0))]),
+                    stating(vec![turn("t1", None, Body::Text(0))]),
+                ],
+            )
+        }],
+        ..World::default()
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[vec![part(0, 0), part(0, 1), Op::Replace { input: 0 }]],
+    );
+    assert_eq!(
+        query(&w, "SELECT id, order_time FROM message ORDER BY id"),
+        [
+            json!({"id": "claude-code:s~t0", "order_time": null}),
+            json!({"id": "claude-code:s~t1", "order_time": null}),
+        ]
+    );
+}
+
+/// A step states an earlier message with a time and, after it in the same
+/// step, more blocks of a message the chain stated before, which the
+/// reading order places after the timed one: the merged statement has the
+/// order time the timed message gives, whether the chain was read in two
+/// steps or parsed whole.
+#[test]
+fn blocks_joined_in_a_step_that_reorders_the_chain_take_the_new_order_time() {
+    let ordered = |turns: Vec<Turn>| Part {
+        ordered: true,
+        ..stating(turns)
+    };
+    let world = World {
+        inputs: vec![
+            input(
+                "a",
+                Route::Live,
+                vec![
+                    ordered(vec![Turn {
+                        order: 10,
+                        ..blocks("t1", &[0])
+                    }]),
+                    ordered(vec![
+                        Turn {
+                            order: 5,
+                            ..turn("t0", Some(2_000), Body::Text(0))
+                        },
+                        Turn {
+                            order: 20,
+                            ..blocks("t1", &[1])
+                        },
+                    ]),
+                ],
+            ),
+            input("b", Route::Capture, vec![Part::default()]),
+        ],
+        ..World::default()
+    };
+    let ops = vec![part(0, 0), part(0, 1), part(1, 0)];
+    let reference = built_once(&world);
+    // The whole chain parsed again in one group, before the last arrival.
+    let parsed_whole = stored(
+        &world,
+        &ops,
+        &Schedule {
+            flush: vec![true],
+            derive: vec![false],
+            recompute: Some((2, "parse")),
+        },
+    );
+    assert_eq!(differences(&reference, &parsed_whole), "");
+}
+
+/// A file states a message before it states the session; another source
+/// states both. Whenever the file's statement of the session arrives, the
+/// file's message is the one shown.
+#[test]
+fn a_session_stated_after_its_message_counts_for_which_statement_is_shown() {
+    let world = World {
+        inputs: vec![
+            input(
+                "a",
+                Route::Live,
+                vec![
+                    Part {
+                        header: None,
+                        ..stating(vec![turn("t0", None, Body::Text(0))])
+                    },
+                    Part {
+                        header: header(),
+                        ..Part::default()
+                    },
+                ],
+            ),
+            input(
+                "b",
+                Route::Capture,
+                vec![stating(vec![turn("t0", None, Body::Text(1))])],
+            ),
+        ],
+        ..World::default()
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[
+            vec![part(0, 0), part(0, 1), part(1, 0)],
+            vec![part(0, 0), part(1, 0), part(0, 1)],
+            vec![part(1, 0), part(0, 0), part(0, 1)],
+        ],
+    );
+    assert_eq!(
+        query(
+            &w,
+            "SELECT i.id AS input FROM message m JOIN input_key i ON i.pk = m.input_pk"
+        ),
+        [json!({"input": "a"})]
+    );
+}
+
+/// A file parsed again no longer states the session its message is in;
+/// another source states both: the other source's message is shown.
+#[test]
+fn a_session_no_longer_stated_stops_counting_for_which_statement_is_shown() {
+    let world = World {
+        inputs: vec![
+            Input {
+                older: Some(vec![stating(vec![turn("t0", None, Body::Text(0))])]),
+                ..input(
+                    "a",
+                    Route::Live,
+                    vec![Part {
+                        header: None,
+                        ..stating(vec![turn("t0", None, Body::Text(0))])
+                    }],
+                )
+            },
+            input(
+                "b",
+                Route::Capture,
+                vec![stating(vec![turn("t0", None, Body::Text(1))])],
+            ),
+        ],
+        ..World::default()
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[
+            vec![part(0, 0), part(1, 0), Op::Replace { input: 0 }],
+            vec![part(1, 0), part(0, 0), Op::Replace { input: 0 }],
+        ],
+    );
+    assert_eq!(
+        query(
+            &w,
+            "SELECT i.id AS input FROM message m JOIN input_key i ON i.pk = m.input_pk"
+        ),
+        [json!({"input": "b"})]
+    );
+}
+
+/// A file with no statement of its session, a document and an event about
+/// the file itself is rewritten and then saved back to its first contents:
+/// the first contents are shown again, whenever each was parsed.
+#[test]
+fn a_file_saved_back_to_earlier_contents_shows_them_whatever_it_states() {
+    let contents = |text: u8| Part {
+        header: None,
+        documents: vec![Doc {
+            id: 0,
+            text,
+            time: None,
+        }],
+        events: vec![StatedEvent {
+            of_input: true,
+            ..event_after(None, true, None, text)
+        }],
+        ..stating(vec![turn("t0", None, Body::Text(text))])
+    };
+    let world = World {
+        rewritten: Some(Rewritten {
+            contents: vec![contents(0), contents(1)],
+            revisions: vec![0, 1, 0],
+            session: "s",
+        }),
+        ..World::default()
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[
+            vec![
+                Op::Revision(0),
+                Op::Contents(0),
+                Op::Revision(1),
+                Op::Contents(1),
+                Op::Revision(2),
+            ],
+            vec![
+                Op::Revision(0),
+                Op::Revision(1),
+                Op::Revision(2),
+                Op::Contents(1),
+                Op::Contents(0),
+            ],
+        ],
+    );
+    assert_eq!(
+        query(
+            &w,
+            "SELECT m.source_chain AS message, d.source_chain AS document
+             FROM message m, document d"
+        ),
+        [json!({"message": 1, "document": 1})]
+    );
+}
+
+/// A file had three contents, each parsed. It is saved back to its first
+/// and then to its third before the index follows either revision: a
+/// message the first and second contents state is shown from the first,
+/// the more recent, although the newest contents are the same before and
+/// after.
+#[test]
+fn two_revisions_followed_together_reorder_the_chains_below_the_newest() {
+    let world = World {
+        rewritten: Some(Rewritten {
+            contents: vec![
+                stating(vec![turn("t0", None, Body::Text(0))]),
+                stating(vec![turn("t0", None, Body::Text(1))]),
+                stating(vec![turn("t1", None, Body::Text(0))]),
+            ],
+            revisions: vec![0, 1, 2, 0, 2],
+            session: "s",
+        }),
+        ..World::default()
+    };
+    let reference = built_once(&world);
+    let mut build = Build {
+        world: &world,
+        w: test_archive(),
+        parsed: BTreeMap::new(),
+        contents: BTreeMap::new(),
+    };
+    for op in [
+        Op::Revision(0),
+        Op::Contents(0),
+        Op::Revision(1),
+        Op::Contents(1),
+        Op::Revision(2),
+        Op::Contents(2),
+    ] {
+        build.arrive(op);
+    }
+    flushed(&build.w);
+    // The two saves reach the archive in one commit, so the index takes
+    // both revisions in together.
+    let saved_back = |contents: u8| {
+        let mut back = batch("r", Route::Live, 0, Vec::new(), &[]);
+        back.change = Change::Rewritten;
+        back.parse.clear();
+        let (blob, file) = build
+            .w
+            .archive
+            .prepare_blob(&[b'1' + contents; 100])
+            .unwrap();
+        back.new_blob = Some(blob);
+        crate::staging::PreparedBatch {
+            batch: back,
+            files: file.into_iter().collect(),
+        }
+    };
+    let results = build
+        .w
+        .writer
+        .store_group(vec![saved_back(0), saved_back(2)])
+        .unwrap();
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    super::super::recompute::settled(&build.w);
+    assert_eq!(differences(&reference, &build.w), "");
+    assert_eq!(
+        query(
+            &reference,
+            "SELECT id, source_chain FROM message ORDER BY id"
+        ),
+        [
+            json!({"id": "claude-code:s~t0", "source_chain": 1}),
+            json!({"id": "claude-code:s~t1", "source_chain": 3}),
+        ]
+    );
+}
+
+/// Outcomes of background calls reported in one step are numbered as those
+/// reported one step at a time.
+#[test]
+fn background_outcomes_are_numbered_alike_in_one_step_and_in_two() {
+    let positions = |parts: Vec<Part>| {
+        let world = World {
+            inputs: vec![input("a", Route::Live, parts)],
+            ..World::default()
+        };
+        let w = built_once(&world);
+        query(
+            &w,
+            "SELECT call_id, position FROM background_outcome ORDER BY position",
+        )
+    };
+    let reported = |names: &[&str]| Part {
+        outcomes: names
+            .iter()
+            .map(|name| Outcome {
+                name: (*name).to_owned(),
+                native_call: false,
+                failed: false,
+                result_at: None,
+            })
+            .collect(),
+        ..Part::default()
+    };
+    let numbered = positions(vec![reported(&["t0", "t1", "t2"])]);
+    assert_eq!(
+        numbered,
+        positions(vec![reported(&["t0"]), reported(&["t1", "t2"])])
+    );
+    assert_eq!(
+        numbered,
+        [
+            json!({"call_id": "s~t0:code1", "position": 0}),
+            json!({"call_id": "s~t1:code1", "position": 1}),
+            json!({"call_id": "s~t2:code1", "position": 2}),
+        ]
+    );
+}
+
+fn outcome(name: &str, native_call: bool, failed: bool) -> Outcome {
+    Outcome {
+        name: name.to_owned(),
+        native_call,
+        failed,
+        result_at: None,
+    }
+}
+
+const CALLS: &str = "SELECT c.call_id, c.outcome, c.outcome_reason FROM tool_call c";
+
+/// A file reports the outcome of a call another input's message makes: ok
+/// in its first contents, an error in its rewrite. Saved back to its first
+/// contents, the call's outcome is the first again, whenever each was
+/// parsed.
+#[test]
+fn a_file_saved_back_to_earlier_contents_gives_its_calls_their_earlier_outcome() {
+    let reports = |failed| Part {
+        outcomes: vec![outcome("t0", false, failed)],
+        ..Part::default()
+    };
+    let world = World {
+        inputs: vec![input(
+            "a",
+            Route::Live,
+            vec![stating(vec![turn("t0", Some(1_000), Body::Call)])],
+        )],
+        rewritten: Some(Rewritten {
+            contents: vec![reports(false), reports(true)],
+            revisions: vec![0, 1, 0],
+            session: "s",
+        }),
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[
+            vec![
+                part(0, 0),
+                Op::Revision(0),
+                Op::Contents(0),
+                Op::Revision(1),
+                Op::Contents(1),
+                Op::Revision(2),
+            ],
+            vec![
+                Op::Revision(0),
+                Op::Revision(1),
+                Op::Revision(2),
+                Op::Contents(1),
+                Op::Contents(0),
+                part(0, 0),
+            ],
+        ],
+    );
+    assert_eq!(
+        query(&w, CALLS),
+        [json!({"call_id": "s~t0:code1", "outcome": "ok", "outcome_reason": null})]
+    );
+    assert_eq!(
+        query(&w, "SELECT error_count FROM session"),
+        [json!({"error_count": 0})]
+    );
+}
+
+/// A session's message makes a call the tool named; a copy's input reports
+/// its outcome; a third input records the copy as the session's alias.
+fn a_call_whose_outcome_a_copy_reports(claimed_twice: bool) -> World {
+    let mut inputs = vec![
+        input(
+            "a",
+            Route::Live,
+            vec![stating(vec![Turn {
+                native_call: true,
+                ..turn("t0", Some(1_000), Body::Call)
+            }])],
+        ),
+        Input {
+            session: "c",
+            ..input(
+                "b",
+                Route::Live,
+                vec![Part {
+                    header: header(),
+                    outcomes: vec![outcome("t0", true, false)],
+                    ..Part::default()
+                }],
+            )
+        },
+        input(
+            "d",
+            Route::Live,
+            vec![Part {
+                header: records_the_copy(),
+                ..Part::default()
+            }],
+        ),
+    ];
+    if claimed_twice {
+        inputs.push(Input {
+            session: "o",
+            ..input(
+                "o",
+                Route::Live,
+                vec![Part {
+                    header: records_the_copy(),
+                    ..Part::default()
+                }],
+            )
+        });
+    }
+    World {
+        inputs,
+        ..World::default()
+    }
+}
+
+/// The outcome a copy reports is its session's call's outcome whether the
+/// record of the copy arrived before the call and the outcome or after
+/// both.
+#[test]
+fn an_outcome_reported_under_a_copy_pairs_when_the_record_arrives_last() {
+    let world = a_call_whose_outcome_a_copy_reports(false);
+    let w = assert_orders_agree(
+        &world,
+        &[
+            vec![part(2, 0), part(0, 0), part(1, 0)],
+            vec![part(0, 0), part(1, 0), part(2, 0)],
+        ],
+    );
+    assert_eq!(
+        query(&w, CALLS),
+        [json!({"call_id": "toolu-t0", "outcome": "ok", "outcome_reason": null})]
+    );
+}
+
+/// A second session records the copy too: the copy's outcome is the first
+/// session's call's no longer, whether the second record arrived before
+/// the call and the outcome or after both.
+#[test]
+fn an_outcome_reported_under_a_copy_leaves_when_a_second_session_claims_it() {
+    let world = a_call_whose_outcome_a_copy_reports(true);
+    let w = assert_orders_agree(
+        &world,
+        &[
+            vec![part(2, 0), part(3, 0), part(0, 0), part(1, 0)],
+            vec![part(2, 0), part(0, 0), part(1, 0), part(3, 0)],
+        ],
+    );
+    assert_eq!(
+        query(&w, CALLS),
+        [json!({"call_id": "toolu-t0", "outcome": "unknown", "outcome_reason": "no_result"})]
+    );
+}
+
+/// A copy's message makes a call named after the message, and the copy's
+/// input reports its outcome under that name. Shown in the session that
+/// records the copy, the call has the session's name for it, and the
+/// outcome is still its outcome.
+#[test]
+fn an_outcome_named_after_a_copys_message_pairs_with_the_call_as_the_session_shows_it() {
+    let world = World {
+        inputs: vec![
+            Input {
+                session: "c",
+                ..input(
+                    "a",
+                    Route::Capture,
+                    vec![Part {
+                        outcomes: vec![outcome("t0", false, false)],
+                        ..stating(vec![turn("t0", Some(1_000), Body::Call)])
+                    }],
+                )
+            },
+            input(
+                "d",
+                Route::Live,
+                vec![Part {
+                    header: records_the_copy(),
+                    ..Part::default()
+                }],
+            ),
+        ],
+        ..World::default()
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[vec![part(0, 0), part(1, 0)], vec![part(1, 0), part(0, 0)]],
+    );
+    assert_eq!(
+        query(&w, CALLS),
+        [json!({"call_id": "s~t0:code1", "outcome": "ok", "outcome_reason": null})]
+    );
+}
+
+/// A session names a copy's message as a parent, as the call a result
+/// answers and as the message an event follows, without recording the
+/// copy; another session records the copy. The session's rows name the
+/// copy's message as their source did, whichever arrived first.
+#[test]
+fn a_session_that_names_a_copy_without_recording_it_names_it_as_its_source_did() {
+    let world = World {
+        inputs: vec![
+            input(
+                "a",
+                Route::Live,
+                vec![Part {
+                    events: vec![StatedEvent {
+                        after_elsewhere: true,
+                        ..event_after(Some("t0"), false, None, 0)
+                    }],
+                    ..stating(vec![Turn {
+                        parent: Some(true),
+                        call_elsewhere: true,
+                        ..turn("t1", Some(1_000), Body::Result)
+                    }])
+                }],
+            ),
+            Input {
+                session: "o",
+                ..input(
+                    "o",
+                    Route::Live,
+                    vec![Part {
+                        header: records_the_copy(),
+                        ..Part::default()
+                    }],
+                )
+            },
+        ],
+        ..World::default()
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[vec![part(1, 0), part(0, 0)], vec![part(0, 0), part(1, 0)]],
+    );
+    assert_eq!(
+        query(
+            &w,
+            "SELECT m.parent_id, b.call_id,
+                    (SELECT after_message_id FROM event) AS followed
+             FROM message m JOIN block b ON b.message_pk = m.pk"
+        ),
+        [json!({
+            "parent_id": "claude-code:c~t0",
+            "call_id": "c~t0:code1",
+            "followed": "claude-code:c~t0",
+        })]
+    );
+}
+
+/// A capture states a prompt without its session's facts and an export
+/// states the same prompt; a second capture states only the session. The
+/// repeats marked are the same whether the session was stated before the
+/// messages or after their summaries were derived.
+#[test]
+fn a_session_a_capture_states_later_marks_the_same_repeated_messages() {
+    let prompt = |id: &str, text: &str| text_message(id, "s", Role::User, text, None);
+    let marked = |stated_first: bool| {
+        let w = test_archive();
+        let mut captured = batch(
+            "a-messages",
+            Route::Capture,
+            0,
+            vec![
+                row(0, prompt("captured-1", "plan the work")),
+                row(10, prompt("captured-2", "and then test it")),
+            ],
+            &[],
+        );
+        captured.input.format = "browser-capture".into();
+        let mut exported = batch(
+            "b",
+            Route::Export,
+            0,
+            vec![
+                row(0, prompt("exported-1", "plan the work")),
+                row(10, prompt("exported-2", "and then test it")),
+            ],
+            &["s"],
+        );
+        exported.input.id = polylogue_model::BlobHash::of(&bytes("b", 0)).to_string();
+        let mut stated = batch("a-session", Route::Capture, 0, Vec::new(), &["s"]);
+        stated.input.format = "browser-capture".into();
+        let order = if stated_first {
+            [
+                ("a-session", stated),
+                ("a-messages", captured),
+                ("b", exported),
+            ]
+        } else {
+            [
+                ("a-messages", captured),
+                ("b", exported),
+                ("a-session", stated),
+            ]
+        };
+        for (name, read) in order {
+            w.store_reading(read, Some(&bytes(name, 0))).unwrap();
+            flushed(&w);
+            w.writer.derive().unwrap();
+        }
+        super::super::recompute::settled(&w);
+        query(&w, "SELECT id, duplicate_of FROM message ORDER BY id")
+    };
+    let stated_first = marked(true);
+    assert_eq!(stated_first, marked(false));
+    assert!(
+        stated_first
+            .iter()
+            .any(|row| !row["duplicate_of"].is_null()),
+        "{stated_first:?}"
+    );
+}
+
+fn path_end_after(name: &str, elsewhere: bool) -> StatedEvent {
+    StatedEvent {
+        after_elsewhere: elsewhere,
+        kind: 2,
+        ..event_after(Some(name), true, Some(3_000), 0)
+    }
+}
+
+/// A file under a copy the session records marks the end of the active
+/// path, is rewritten to mark another message, and is saved back: the path
+/// ends where the contents saved last say, whether the summaries were
+/// derived between the saves or after them all.
+#[test]
+fn a_file_saved_back_under_a_copy_ends_the_path_where_its_latest_contents_say() {
+    let marks = |name: &str| Part {
+        events: vec![path_end_after(name, true)],
+        ..Part::default()
+    };
+    let world = World {
+        inputs: vec![input(
+            "a",
+            Route::Live,
+            vec![Part {
+                header: records_the_copy(),
+                ..stating(vec![
+                    turn("t0", Some(1_000), Body::Text(0)),
+                    turn("t1", Some(2_000), Body::Text(0)),
+                ])
+            }],
+        )],
+        rewritten: Some(Rewritten {
+            contents: vec![marks("t0"), marks("t1")],
+            revisions: vec![0, 1, 0],
+            session: "c",
+        }),
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[
+            vec![
+                part(0, 0),
+                Op::Revision(0),
+                Op::Contents(0),
+                Op::Revision(1),
+                Op::Contents(1),
+                Op::Revision(2),
+            ],
+            vec![
+                part(0, 0),
+                Op::Revision(0),
+                Op::Revision(1),
+                Op::Revision(2),
+                Op::Contents(1),
+                Op::Contents(0),
+            ],
+        ],
+    );
+    assert_eq!(
+        query(
+            &w,
+            "SELECT id, on_active_path AS on_path FROM message ORDER BY id"
+        ),
+        [
+            json!({"id": "claude-code:s~t0", "on_path": 1}),
+            json!({"id": "claude-code:s~t1", "on_path": 0}),
+        ]
+    );
+}
+
+/// A call's result is far enough after it for a stored state of the
+/// session's summaries to lie between them, a background outcome reports
+/// the call, and then another source gives the result a later time: the
+/// time the tool ran ends at the result's time as shown, whether the
+/// summaries were derived before that source arrived or after.
+#[test]
+fn a_result_given_another_time_ends_its_calls_run_at_that_time() {
+    let world = World {
+        inputs: vec![
+            input(
+                "a",
+                Route::Capture,
+                vec![stating(vec![
+                    turn("t0", Some(1_000), Body::Call),
+                    turn("t1", Some(2_000), Body::Result),
+                ])],
+            ),
+            input(
+                "f",
+                Route::Capture,
+                vec![Part {
+                    filler: 520,
+                    ..Part::default()
+                }],
+            ),
+            input(
+                "bg",
+                Route::Live,
+                vec![Part {
+                    outcomes: vec![Outcome {
+                        name: "t0".into(),
+                        native_call: false,
+                        failed: false,
+                        result_at: Some(3_000),
+                    }],
+                    header: header(),
+                    ..Part::default()
+                }],
+            ),
+            input(
+                "b",
+                Route::Live,
+                vec![stating(vec![turn("t1", Some(5_000), Body::Result)])],
+            ),
+        ],
+        ..World::default()
+    };
+    assert_orders_agree(
+        &world,
+        &[vec![part(0, 0), part(1, 0), part(2, 0), part(3, 0)]],
+    );
+}
+
+/// A message stated in one session under an ID of a copy keeps that ID and
+/// that session, whether a third session records the copy before or after.
+#[test]
+fn a_message_under_a_copys_id_stays_as_stated_in_another_session() {
+    let world = World {
+        inputs: vec![
+            input(
+                "a",
+                Route::Live,
+                vec![stating(vec![Turn {
+                    id_elsewhere: true,
+                    ..turn("t0", Some(1_000), Body::Text(0))
+                }])],
+            ),
+            Input {
+                session: "o",
+                ..input(
+                    "o",
+                    Route::Live,
+                    vec![Part {
+                        header: records_the_copy(),
+                        ..Part::default()
+                    }],
+                )
+            },
+        ],
+        ..World::default()
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[vec![part(0, 0), part(1, 0)], vec![part(1, 0), part(0, 0)]],
+    );
+    assert_eq!(
+        query(
+            &w,
+            "SELECT m.id, s.id AS session FROM message m JOIN session s ON s.pk = m.session_pk"
+        ),
+        [json!({"id": "claude-code:c~t0", "session": "claude-code:s"})]
+    );
+}
+
+/// A session's active path is walked through its own messages: a parent in
+/// another session ends it, whether that session's message was there when
+/// the path was computed, and whichever session shows it now.
+#[test]
+fn the_active_path_of_a_session_ends_at_a_parent_in_another_session() {
+    let world = World {
+        inputs: vec![
+            input(
+                "a",
+                Route::Live,
+                vec![Part {
+                    events: vec![path_end_after("t2", false)],
+                    ..stating(vec![
+                        turn("t0", Some(1_000), Body::Text(0)),
+                        Turn {
+                            parent: Some(true),
+                            ..turn("t2", Some(2_000), Body::Text(0))
+                        },
+                        turn("t3", Some(3_000), Body::Text(0)),
+                    ])
+                }],
+            ),
+            Input {
+                session: "c",
+                ..input(
+                    "b",
+                    Route::Live,
+                    vec![stating(vec![Turn {
+                        parent: Some(true),
+                        ..turn("t1", Some(1_500), Body::Text(0))
+                    }])],
+                )
+            },
+            Input {
+                session: "o",
+                ..input(
+                    "o",
+                    Route::Live,
+                    vec![Part {
+                        header: records_the_copy(),
+                        ..Part::default()
+                    }],
+                )
+            },
+        ],
+        ..World::default()
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[
+            vec![part(2, 0), part(1, 0), part(0, 0)],
+            vec![part(1, 0), part(0, 0), part(2, 0)],
+            vec![part(0, 0), part(1, 0), part(2, 0)],
+        ],
+    );
+    assert_eq!(
+        query(
+            &w,
+            "SELECT m.id, m.on_active_path AS on_path FROM message m
+             JOIN session s ON s.pk = m.session_pk WHERE s.id = 'claude-code:s' ORDER BY m.id"
+        ),
+        [
+            json!({"id": "claude-code:s~t0", "on_path": 0}),
+            json!({"id": "claude-code:s~t2", "on_path": 1}),
+            json!({"id": "claude-code:s~t3", "on_path": 0}),
+        ]
+    );
+}
+
+/// An export's deliveries state a message time, and the chain is then
+/// parsed again by a parser that fails at its start: the export's place in
+/// the catch-up order is its file's, as when it was only ever read by the
+/// failing parser.
+#[test]
+fn a_parse_that_fails_in_place_of_an_exports_leaves_no_stated_activity() {
+    let world = World {
+        inputs: vec![Input {
+            older: Some(vec![stating(vec![turn("t0", Some(3_000), Body::Text(0))])]),
+            delivered: true,
+            fails: true,
+            ..input("x", Route::Export, vec![Part::default()])
+        }],
+        ..World::default()
+    };
+    let w = assert_orders_agree(&world, &[vec![part(0, 0), Op::Replace { input: 0 }]]);
+    assert_eq!(
+        query(&w, "SELECT stated_activity_at AS at FROM parse_state"),
+        [json!({"at": null})]
+    );
+}
+
+/// A chain states which repository a directory is, and its parse is
+/// replaced by one that does not: the sessions that ran there are of no
+/// repository, as when the chain was only ever read that way.
+#[test]
+fn a_repository_a_replaced_parse_no_longer_states_leaves_its_sessions() {
+    let world = World {
+        inputs: vec![
+            input(
+                "a",
+                Route::Live,
+                vec![Part {
+                    header: Some(Header {
+                        subagent: false,
+                        title: None,
+                        records_copy: false,
+                        in_directory: true,
+                    }),
+                    ..stating(vec![turn("t0", Some(1_000), Body::Text(0))])
+                }],
+            ),
+            Input {
+                older: Some(vec![Part {
+                    repository: Some(0),
+                    ..Part::default()
+                }]),
+                ..input("l", Route::Live, vec![Part::default()])
+            },
+        ],
+        ..World::default()
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[vec![part(0, 0), part(1, 0), Op::Replace { input: 1 }]],
+    );
+    assert_eq!(
+        query(&w, "SELECT repo FROM session WHERE id = 'claude-code:s'"),
+        [json!({"repo": null})]
+    );
+}
+
+/// Four messages of session `s` as one input states them.
+fn four_messages(input: &str, text: &str) -> Batch {
+    let rows = (0..4u64)
+        .map(|n| {
+            let mut said = text_message(
+                &format!("s~{input}-{n}"),
+                "s",
+                Role::Assistant,
+                text,
+                Some("end_turn"),
+            );
+            said.at = Timestamp::from_unix_ms(1_000 + n as i64);
+            row(10 * n, said)
+        })
+        .collect();
+    batch(input, Route::Live, 0, rows, &["s"])
+}
+
+/// A session of two hundred messages stated by fifty chains.
+fn fifty_chains(w: &TestArchive) -> Vec<String> {
+    let names: Vec<String> = (0..50).map(|n| format!("i{n:02}")).collect();
+    for input in &names {
+        w.store_reading(
+            four_messages(input, "as first parsed"),
+            Some(&bytes(input, 0)),
+        )
+        .unwrap();
+    }
+    flushed(w);
+    w.writer.derive().unwrap();
+    names
+}
+
+/// Fifty chains state one session, and each is parsed again to other
+/// statements as a unit of its own inside one batch: every unit names the
+/// session for whole composition and composes only its own four messages,
+/// and the session is composed once when the batch ends. Its two hundred
+/// messages are composed a small number of times, not once for each chain.
+#[test]
+fn a_session_named_by_fifty_units_of_a_batch_is_composed_whole_once() {
+    let w = test_archive();
+    let names = fifty_chains(&w);
+    let mut index = crate::archive::open_write(&w.archive.index_db(), 1).unwrap();
+    crate::source::attach(
+        &index,
+        &w.archive.paths,
+        &[crate::source::ArchiveSchema::Inputs],
+    )
+    .unwrap();
+    let tx = index
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let mut whole = BTreeSet::new();
+    let mut in_units = 0;
+    for (n, input) in names.iter().enumerate() {
+        let mut again = four_messages(input, "as parsed again");
+        again.change = Change::Reparse { chain: 1 };
+        in_units += super::super::write_test_rows_as_a_unit(
+            &tx,
+            &again,
+            &again.parse[0],
+            1,
+            1_000 + n as i64,
+            Some(&mut whole),
+        )
+        .unwrap();
+        assert!(!whole.is_empty(), "the unit named its session");
+    }
+    assert!(whole.len() <= 2, "one session under its names: {whole:?}");
+    let at_the_end = crate::writer::rows::compose_whole(&tx, whole, 1_050).unwrap();
+    assert_eq!(
+        (in_units, at_the_end),
+        (200, 200),
+        "each unit composes its four messages, and the batch's end the session once"
+    );
+    assert_eq!(
+        tx.query_row("SELECT count(*) FROM message WHERE words = 3", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap(),
+        200,
+        "every message shows its new statement"
+    );
+    let from: Vec<u8> = tx
+        .query_row("SELECT from_order FROM summary_pending", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(
+        from.is_empty(),
+        "the session is summarized again from its first row"
+    );
+}
+
+/// A chain that recorded a copy as its session's alias is parsed again and
+/// no longer does: the copy's message, which was shown in the session, is
+/// shown in the copy again.
+#[test]
+fn a_replaced_parse_that_drops_an_alias_gives_the_copy_its_messages_back() {
+    let world = World {
+        inputs: vec![
+            Input {
+                older: Some(vec![Part {
+                    header: records_the_copy(),
+                    ..stating(vec![Turn {
+                        output_tokens: Some(1),
+                        ..turn("t0", None, Body::Text(0))
+                    }])
+                }]),
+                ..input(
+                    "a",
+                    Route::Live,
+                    vec![Part {
+                        header: None,
+                        ..stating(vec![turn("t0", None, Body::Text(0))])
+                    }],
+                )
+            },
+            Input {
+                session: "c",
+                delivered: true,
+                ..input(
+                    "x",
+                    Route::Export,
+                    vec![Part {
+                        header: None,
+                        ..stating(vec![turn("t0", None, Body::Text(0))])
+                    }],
+                )
+            },
+        ],
+        ..World::default()
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[vec![part(1, 0), part(0, 0), Op::Replace { input: 0 }]],
+    );
+    assert_eq!(
+        query(&w, "SELECT id FROM message ORDER BY id"),
+        [
+            json!({"id": "claude-code:c~t0"}),
+            json!({"id": "claude-code:s~t0"}),
+        ]
+    );
+}
+
+/// A session states a message under an ID of a copy and then records the
+/// copy, whose own source states the message too: both statements are of
+/// the one message the session shows.
+#[test]
+fn a_message_under_a_copys_id_joins_the_copys_statement_when_its_session_records_the_copy() {
+    let named_as_the_copys = |header: Option<Header>| Part {
+        header,
+        ..stating(vec![Turn {
+            id_elsewhere: true,
+            ..turn("t0", None, Body::Text(0))
+        }])
+    };
+    let world = World {
+        inputs: vec![
+            Input {
+                repeats: true,
+                ..input(
+                    "a",
+                    Route::Live,
+                    vec![
+                        named_as_the_copys(None),
+                        named_as_the_copys(records_the_copy()),
+                    ],
+                )
+            },
+            Input {
+                session: "c",
+                repeats: true,
+                delivered: true,
+                ..input(
+                    "x",
+                    Route::Export,
+                    vec![Part {
+                        header: None,
+                        ..stating(vec![Turn {
+                            stop: true,
+                            ..turn("t0", Some(2_000), Body::Text(0))
+                        }])
+                    }],
+                )
+            },
+        ],
+        ..World::default()
+    };
+    assert_orders_agree(
+        &world,
+        &[
+            vec![part(1, 0), part(0, 0), part(0, 1)],
+            vec![part(0, 0), part(1, 0), part(0, 1)],
+            vec![part(0, 0), part(0, 1), part(1, 0)],
+        ],
+    );
+}

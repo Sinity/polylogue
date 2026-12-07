@@ -208,6 +208,19 @@ fn archive_row_counts(w: &ClaudeHome) -> Vec<(String, i64)> {
     .collect()
 }
 
+/// Marks the index as written by a build whose rule for `group` was
+/// another: the next open drops the group with those computed from it.
+fn move_group_rule(w: &ClaudeHome, group: &str) {
+    let index = rusqlite::Connection::open(w.index_db()).unwrap();
+    index
+        .execute(
+            "UPDATE meta SET value = json_set(value, '$.' || ?1 || '.rule', 0)
+             WHERE key = 'group_versions'",
+            [group],
+        )
+        .unwrap();
+}
+
 fn write_whole(w: &ClaudeHome, c: &Corpus) {
     for (name, lines) in &c.files {
         w.append(name, &lines.concat());
@@ -220,8 +233,102 @@ fn run_all_at_once(c: &Corpus) -> ClaudeHome {
     let (mut e, lock) = w.engine(64 << 20);
     let pass = e.run_pass().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
+    settle(&e);
     drop((e, lock));
     w
+}
+
+/// Waits for the summaries and the search entries of what the engine has
+/// written.
+fn settle(e: &polylogue_engine::Engine) {
+    let report = e.writer().flush().unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+}
+
+/// A second archive over the same home as `w`, which reads it in as few
+/// passes as hold the same bytes: one at the end, and one at each save of
+/// a file that is rewritten on the way, since a rewritten file's earlier
+/// contents are a chain only an archive that read them holds.
+struct InFewPasses {
+    root: std::path::PathBuf,
+    engine: polylogue_engine::Engine,
+    _lock: polylogue_store::ArchiveLock,
+}
+
+impl InFewPasses {
+    fn over(w: &ClaudeHome) -> Self {
+        let root = w.dir.path().join("in-few-passes");
+        let (archive, lock) = Archive::open_or_create(&root).unwrap();
+        Self {
+            engine: polylogue_engine::Engine::new(w.config(64 << 20), archive).unwrap(),
+            root,
+            _lock: lock,
+        }
+    }
+
+    fn pass(&mut self) {
+        assert!(self.engine.run_pass().unwrap().errors.is_empty());
+    }
+
+    /// What differs between the index `w` built as its files arrived and
+    /// this one after its last pass, as text; empty when nothing does. The
+    /// comparison is the store's own: every table by natural keys, the
+    /// full-text terms and the transcript totals.
+    fn differences(mut self, w: &ClaudeHome, export: Option<&std::path::Path>) -> String {
+        self.pass();
+        if let Some(export) = export {
+            let report = self.engine.import(&[export.to_owned()]).unwrap();
+            assert!(report.pass.errors.is_empty());
+            self.pass();
+        }
+        settle(&self.engine);
+        let Self {
+            root,
+            engine,
+            _lock,
+        } = self;
+        drop(engine);
+        let in_few_passes = root.join("index/index.db");
+        for index in [&w.index_db(), &in_few_passes] {
+            assert_eq!(
+                polylogue_store::index_rows::pending(index).unwrap(),
+                (0, 0),
+                "summaries and search are done"
+            );
+        }
+        polylogue_store::index_rows::compare(&in_few_passes, &w.index_db(), 5)
+            .unwrap()
+            .differences
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+}
+
+/// What differs between the index `w` built as its files arrived and one
+/// built by a single pass over the same home.
+fn differences_from_one_pass(w: &ClaudeHome, export: Option<&std::path::Path>) -> String {
+    InFewPasses::over(w).differences(w, export)
+}
+
+/// A ChatGPT export of one conversation in `w`'s directory.
+fn write_export(w: &ClaudeHome) -> std::path::PathBuf {
+    let export = w.dir.path().join("account");
+    fs::create_dir_all(&export).unwrap();
+    fs::write(
+        export.join("conversations.json"),
+        serde_json::json!([{
+            "id": "exported-session", "title": "An export", "current_node": "node",
+            "mapping": {"node": {"id": "node", "parent": null, "children": [], "message": {
+                "id": "exported-message", "author": {"role": "user"}, "create_time": 1_700_000_000,
+                "content": {"content_type": "text", "parts": ["exported text"]},
+                "metadata": {}
+            }}}
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    export
 }
 
 #[test]
@@ -326,13 +433,16 @@ proptest! {
         let mut idx: Vec<usize> = (0..c.files.len()).collect();
         idx.sort_by_key(|i| (order[i % order.len()], *i));
         let w = ClaudeHome::new();
-        let (mut e, _lock) = w.engine(chunk);
+        let (mut e, lock) = w.engine(chunk);
         for i in idx {
             let (name, lines) = &c.files[i];
             w.append(name, &lines.concat());
             prop_assert!(e.run_pass().unwrap().errors.is_empty());
         }
+        settle(&e);
+        drop((e, lock));
         prop_assert_eq!(&view(&w), &whole);
+        prop_assert_eq!(differences_from_one_pass(&w, None), "");
     }
 
     /// Deleting index.db and running a pass again gives the same view, even
@@ -406,5 +516,104 @@ proptest! {
                 .collect();
             prop_assert_eq!(messages, expected);
         }
+    }
+}
+
+proptest! {
+    // Each case builds the archive twice, one of them a pass at a time, in
+    // a test of its own: the runner's limit is for one test.
+    #![proptest_config(ProptestConfig {
+        cases: 8,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
+            "tests/engine/properties/rule-move-regressions.txt",
+        ))),
+        ..ProptestConfig::default()
+    })]
+
+    /// Files arriving one by one in any order give the view of one pass
+    /// over them all when, on the way, the index is opened by a build whose
+    /// rule for one table group moved (that group and the groups computed
+    /// from it are filled again), when one file is first read with other
+    /// contents, or whole, cut short and saved back, and when an export is
+    /// imported on the way. The index rows are compared too.
+    #[test]
+    fn order_independence_across_rule_moves_and_rewrites(
+        s in shape(),
+        order in prop::collection::vec(any::<u32>(), 8),
+        moved in prop::option::of((
+            0usize..8,
+            prop::sample::select(vec!["parse", "summary", "live", "capture_facts", "search"]),
+        )),
+        rewritten in prop::option::of((0usize..8, any::<bool>())),
+        imported in prop::option::of(0usize..8),
+    ) {
+        let c = corpus(&s);
+        // An export is imported after the files, or on the way.
+        let at_once = ClaudeHome::new();
+        write_whole(&at_once, &c);
+        {
+            let (mut e, _lock) = at_once.engine(64 << 20);
+            prop_assert!(e.run_pass().unwrap().errors.is_empty());
+            if imported.is_some() {
+                let report = e.import(&[write_export(&at_once)]).unwrap();
+                prop_assert!(report.pass.errors.is_empty());
+                prop_assert!(e.run_pass().unwrap().errors.is_empty());
+            }
+            settle(&e);
+        }
+        let whole = view(&at_once);
+        let mut idx: Vec<usize> = (0..c.files.len()).collect();
+        idx.sort_by_key(|i| (order[i % order.len()], *i));
+        let w = ClaudeHome::new();
+        let mut engine = Some(w.engine(64 << 20));
+        let mut in_few_passes = InFewPasses::over(&w);
+        for (arrival, i) in idx.iter().enumerate() {
+            if let Some((at, group)) = moved
+                && at % idx.len() == arrival
+            {
+                // The engine holds the archive's lock until it is dropped.
+                drop(engine.take());
+                move_group_rule(&w, group);
+                engine = Some(w.engine(64 << 20));
+            }
+            let (name, lines) = &c.files[*i];
+            let (e, _) = engine.as_mut().unwrap();
+            if imported.is_some_and(|at| at % idx.len() == arrival) {
+                let report = e.import(&[write_export(&w)]).unwrap();
+                prop_assert!(report.pass.errors.is_empty());
+            }
+            let contents: Vec<&[String]> = match rewritten {
+                Some((file, back)) if file % c.files.len() == *i && lines.len() > 1 => {
+                    let short = &lines[..lines.len() - 1];
+                    if back {
+                        vec![lines, short, lines]
+                    } else {
+                        vec![short, lines]
+                    }
+                }
+                _ => vec![lines],
+            };
+            let saves = contents.len();
+            for (n, lines) in contents.into_iter().enumerate() {
+                if n == 0 {
+                    w.append(name, &lines.concat());
+                } else {
+                    fs::write(w.file(name), lines.concat()).unwrap();
+                }
+                prop_assert!(e.run_pass().unwrap().errors.is_empty());
+                if saves > 1 {
+                    // The other archive reads these contents too, with
+                    // every file that has arrived so far.
+                    in_few_passes.pass();
+                }
+            }
+        }
+        if let Some((e, _)) = &engine {
+            settle(e);
+        }
+        drop(engine);
+        prop_assert_eq!(&view(&w), &whole);
+        let export = imported.map(|_| w.dir.path().join("account"));
+        prop_assert_eq!(in_few_passes.differences(&w, export.as_deref()), "");
     }
 }
