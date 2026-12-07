@@ -490,7 +490,9 @@ impl Reader<'_> {
             Some(end) => end,
             None => conn.scalar("SELECT coalesce(
                     (SELECT min(s) FROM (
-                        SELECT source_start AS s FROM message_parse WHERE input_pk = ?1 AND chain = ?2 AND source_start > ?3
+                        SELECT source_start AS s FROM message WHERE input_pk = ?1 AND source_chain = ?2 AND source_start > ?3
+                        UNION ALL
+                        SELECT source_start FROM message_other_parse WHERE input_pk = ?1 AND chain = ?2 AND source_start > ?3
                         UNION ALL
                         SELECT source_start FROM event WHERE input_pk = ?1 AND source_chain = ?2 AND source_start > ?3)),
                     (SELECT parsed_length FROM parse_state WHERE input_pk = ?1 AND chain = ?2),

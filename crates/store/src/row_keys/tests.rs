@@ -47,8 +47,7 @@ fn a_text_is_found_by_its_hash_before_and_after_it_is_merged_and_stored_once() {
     let (entries, through) = merged(&conn);
     assert_eq!(entries as usize, ROUND_MIN + 10);
     assert_eq!(through, *first.last().unwrap());
-    // Merged rows are found by the writer, and by a connection that only
-    // reads; rows added since are found by the writer alone until merged.
+    // Merged rows and the rows added since are found by the writer.
     let later = store(&conn, ROUND_MIN + 10..ROUND_MIN + 20);
     assert_eq!(
         store(&conn, 0..ROUND_MIN + 20),
@@ -56,14 +55,10 @@ fn a_text_is_found_by_its_hash_before_and_after_it_is_merged_and_stored_once() {
     );
     let reader = crate::archive::open_read(conn.path().unwrap().as_ref()).unwrap();
     let wanted: Vec<[u8; 32]> = [0, ROUND_MIN + 9, ROUND_MIN + 15].map(hash).to_vec();
-    let found = find_merged(&reader, Keyed::Text, &wanted).unwrap();
+    let found = find(&conn, Keyed::Text, &wanted).unwrap();
     assert_eq!(found.get(&wanted[0]), Some(&first[0]));
     assert_eq!(found.get(&wanted[1]), Some(&first[ROUND_MIN + 9]));
-    assert_eq!(found.get(&wanted[2]), None);
-    assert_eq!(
-        find(&conn, Keyed::Text, &wanted).unwrap().get(&wanted[2]),
-        Some(&later[5])
-    );
+    assert_eq!(found.get(&wanted[2]), Some(&later[5]));
     // A second connection, with nothing in memory, reads the rows not
     // merged from the table.
     drop(conn);

@@ -81,29 +81,3 @@ fn references_built_in_sql_print_as_the_model_prints_them() {
         assert_eq!(one(&conn, sql, parameters).as_deref(), Some(printed));
     }
 }
-
-/// The copied-message view renames with the writer's rule, in both of its
-/// session-named forms.
-#[test]
-fn copied_message_ids_are_renamed_by_the_writer_rule() {
-    let conn = Connection::open_in_memory().unwrap();
-    crate::sql_functions::register(&conn).unwrap();
-    let renamed = "SELECT pl_renamed_message(?1, ?2, ?3)";
-    for (id, renamed_to) in [
-        ("claude-code:old~3", Some("claude-code:new2~3")),
-        ("ai-studio:3:old#id:1:x", Some("ai-studio:4:new2#id:1:x")),
-        ("claude-code:other~3", None),
-    ] {
-        let origin = id.split_once(':').unwrap().0;
-        assert_eq!(
-            one(
-                &conn,
-                renamed,
-                &[id, &format!("{origin}:old"), &format!("{origin}:new2")]
-            )
-            .as_deref(),
-            renamed_to,
-            "{id}"
-        );
-    }
-}

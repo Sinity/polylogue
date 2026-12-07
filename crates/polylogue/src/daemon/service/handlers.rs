@@ -898,7 +898,7 @@ impl Operation for SelectionNote {
 }
 
 /// The table groups `dev recompute` refills: those with a recompute step
-/// (layout/GROUPS.md). `base` and `parse` (which holds the session rows)
+/// (docs/architecture.md, the index's table groups). `base` and `parse` (which holds the session rows)
 /// are refilled by starting the index empty and by `dev reparse`.
 const RECOMPUTED: &[&str] = &["summary", "live", "capture_facts", "search"];
 

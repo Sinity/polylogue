@@ -1264,16 +1264,22 @@ fn text_custody(w: &TestArchive) -> Json {
     let r = pool.reader().unwrap();
     json!(
         r.query(
+            // A text stays while a block row names it or a statement kept
+            // apart from block rows lists it, and its count is of the latter.
             "WITH owners AS (
                SELECT DISTINCT p.input_pk,p.chain,p.message_id,0 AS document,k.value AS id
-               FROM message_parse p CROSS JOIN json_each(p.text_keys) k
+               FROM message_other_parse p CROSS JOIN json_each(p.text_keys) k
+               UNION ALL
+               SELECT DISTINCT p.input_pk,p.source_chain,p.id,0,k.value
+               FROM message p CROSS JOIN json_each(p.text_keys) k
                UNION ALL
                SELECT DISTINCT p.input_pk,p.chain,p.document_id,1,k.value
                FROM document_parse p CROSS JOIN json_each(p.text_keys) k
              ), held AS (SELECT id,count(*) AS n FROM owners GROUP BY id)
-             SELECT (SELECT count(*) FROM text t WHERE t.id NOT IN (SELECT id FROM held)) AS texts,
-                    (SELECT count(*) FROM held LEFT JOIN text t ON t.id=held.id
-                         WHERE t.parse_holds IS NOT held.n) AS wrong_owner_counts",
+             SELECT (SELECT count(*) FROM text t WHERE t.id NOT IN (SELECT id FROM held)
+                         AND NOT EXISTS(SELECT 1 FROM block b WHERE b.text_id=t.id)) AS texts,
+                    (SELECT count(*) FROM text t LEFT JOIN held ON held.id=t.id
+                         WHERE t.parse_holds IS NOT coalesce(held.n,0)) AS wrong_owner_counts",
             &[]
         )
         .unwrap()

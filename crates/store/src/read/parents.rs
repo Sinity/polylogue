@@ -52,11 +52,16 @@ row! {
         const OF_COPY = concat!(
             super::order::record_ranks!(),
             "SELECT DISTINCT m.pk, m.id, c.record_order, ir.id AS input, s.chain, s.position, s.record_position
-            FROM message m
+            FROM (SELECT own.pk, own.input_pk, own.source_chain AS chain, own.position, own.record_position
+                  FROM message own WHERE own.session_pk = ?1
+                  UNION ALL
+                  SELECT beside.pk, o.input_pk, o.chain, o.position, o.record_position
+                  FROM message beside JOIN message_other_parse o ON o.message_pk = beside.pk
+                  WHERE beside.session_pk = ?1) s
+            JOIN message m ON m.pk = s.pk
             JOIN record_ranks c ON c.pk=m.pk
-            JOIN message_parse s ON s.message_id = m.id
             JOIN input_key ir ON ir.pk=s.input_pk
-            WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL
+            WHERE m.duplicate_of IS NULL
               AND EXISTS(SELECT 1 FROM shared_prefix p WHERE p.input_pk=s.input_pk AND p.chain=s.chain AND p.child_id=?2 AND p.parent_id=?3 AND p.explicit_members=0)
               AND NOT EXISTS(SELECT 1 FROM shared_prefix p WHERE p.input_pk=s.input_pk AND p.chain=s.chain AND p.child_id=?2 AND p.parent_id=?3 AND p.explicit_members=1)
             ORDER BY m.session_order, m.id"
@@ -859,3 +864,6 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<ListedMessage>();
     check.row::<MessagePlace>();
 }
+
+#[cfg(test)]
+mod tests;

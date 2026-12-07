@@ -93,7 +93,7 @@ pub(crate) fn write_append(
     // A new input has no parse rows to retract. A known input can have
     // rows to retract even when its chain has no saved parse position.
     if p.reset && known.is_some() {
-        parses::delete(tx, w.changes, input_pk, chain, first_replacement, touched)?;
+        parses::start_replacement(tx, w.changes, input_pk, chain, touched)?;
     }
     let committed = Some(source_commit.sequence).filter(|n| *n > 0);
     parses::write(
@@ -107,9 +107,6 @@ pub(crate) fn write_append(
             changes: w.changes,
             holds_changed: matches!(previous, ChainState::Parsed { .. })
                 != matches!(next, ChainState::Parsed { .. }),
-            chains_change: matches!(previous, ChainState::Unparsed)
-                != matches!(next, ChainState::Unparsed),
-            comparing_replacement: w.mode != AppendMode::Step,
         },
         b,
         p,
@@ -210,19 +207,26 @@ pub(crate) fn write_append(
 
 /// Ends a transaction that wrote parses: computes the session rows of what
 /// they state and marks the sessions it touched pending their summaries.
-/// Returns the messages written.
+/// Returns the messages stated and the message rows written.
 pub(crate) fn finish(
     tx: &Connection,
     mut touched: ChangedNames,
     changes: &ChangeSummary,
     counter: i64,
-) -> Result<(u64, super::plan::TxWrites)> {
+) -> Result<(u64, u64)> {
     if touched.capture_counts_changed {
         crate::meta_set(tx, crate::read::CAPTURE_COUNTS_POSITION, counter)?;
     }
     // A chain replaced in this transaction has made its new statements:
     // what it stated before and not again leaves.
     for ((input_pk, chain), restated) in std::mem::take(&mut touched.replaced) {
+        super::session_rows::withdraw_unrestated_messages(
+            tx,
+            input_pk,
+            chain,
+            &restated,
+            &mut touched,
+        )?;
         super::session_rows::withdraw_unrestated_events(
             tx,
             input_pk,
@@ -231,25 +235,9 @@ pub(crate) fn finish(
             &mut touched,
         )?;
     }
-    // The names the transaction wrote under beyond those its parts state
-    // (a deleted parse's sessions and messages, another chain's messages,
-    // sessions composed whole): a plan read before this commit was made
-    // without them. An event writes nothing a plan reads of its session;
-    // its own ID is what another statement of it meets.
-    let mut wrote = std::mem::take(&mut touched.planning).tx;
-    wrote.sessions.extend(touched.whole.iter().cloned());
-    for (session, message) in touched.messages.keys() {
-        wrote.sessions.insert(session.clone());
-        wrote.messages.insert(message.clone());
-    }
-    for event in touched.events.keys() {
-        wrote.messages.insert(super::plan::event_name(event));
-    }
-    wrote
-        .sessions
-        .extend(touched.calls.iter().map(|(session, _)| session.clone()));
-    wrote.texts_removed = !touched.released_texts.is_empty();
-    let written = super::session_rows::compose(
+    let inserted = touched.inserted;
+    super::record::inserted(inserted);
+    let (composed, written) = super::session_rows::compose(
         &super::session_rows::Context {
             tx,
             counter,
@@ -259,7 +247,7 @@ pub(crate) fn finish(
     )?;
     finish_summaries(tx, changes, counter)?;
     crate::meta_set(tx, "parsing_position", counter)?;
-    Ok((written, wrote))
+    Ok((inserted + composed, written))
 }
 
 /// Marks the sessions a transaction's session rows changed due for their

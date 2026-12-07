@@ -326,28 +326,8 @@ fn take_from_beside(tx: &Connection, statement: &EventStatement) -> Result<()> {
 }
 
 /// The place of the statement a shown message shows in its input.
-fn message_position(
-    tx: &Connection,
-    ids: &mut Identities<'_>,
-    message: &str,
-) -> Result<Option<i64>> {
-    let main: Option<(i64, i64)> = tx
-        .prepare_cached("SELECT input_pk,source_chain FROM message WHERE id=?1")?
-        .query_row([message], |r| <(i64, i64)>::try_from(r))
-        .optional()?;
-    let Some((input, chain)) = main else {
-        return Ok(None);
-    };
-    for stated in ids.stated_messages(message)? {
-        let position: Option<i64> = tx.scalar_optional(
-            "SELECT position FROM message_parse WHERE input_pk=?1 AND chain=?2 AND message_id=?3",
-            params![input, chain, stated],
-        )?;
-        if position.is_some() {
-            return Ok(position);
-        }
-    }
-    Ok(None)
+fn message_position(tx: &Connection, message: &str) -> Result<Option<i64>> {
+    tx.scalar_optional("SELECT position FROM message WHERE id=?1", [message])
 }
 
 /// The order time a shown message's row is placed by.
@@ -427,7 +407,7 @@ impl EventRows<'_, '_> {
             statement.position
         } else {
             match &after {
-                Some(after) => message_position(self.tx, self.ids, after)?.unwrap_or(0),
+                Some(after) => message_position(self.tx, after)?.unwrap_or(0),
                 None => 0,
             }
         };
@@ -565,13 +545,6 @@ impl EventRows<'_, '_> {
     }
 }
 
-/// The events a chain being replaced has stated again since its
-/// replacement began.
-#[derive(Debug, Default)]
-pub(crate) struct Restated {
-    pub events: std::collections::HashSet<String>,
-}
-
 /// What a transaction did to the statements made under one stated event
 /// ID, besides changing them.
 #[derive(Debug, Default)]
@@ -636,12 +609,13 @@ pub(in crate::writer) fn write(
     // the copy, which a later event of the step can state itself.
     let mut shown_here = std::collections::HashSet::<String>::new();
     let mut reader = crate::content::Reader::with_group_cache();
+    let mut decoded = None;
     let mut ids = Identities::new(tx);
     let mut sessions = BTreeMap::new();
     let mut rows = EventRows {
         tx,
         changes: chain.changes,
-        counter: touched.planning.counter,
+        counter: touched.counter,
         ids: &mut ids,
         sessions: &mut sessions,
     };
@@ -700,7 +674,24 @@ pub(in crate::writer) fn write(
             && own.hash == prepared.hash
             && own.piece.length == fields_length
         {
-            let incoming = step.prepared.content.read(prepared.content)?;
+            // The step's pieces lie in its groups in order: the group
+            // decoded for the piece before serves this one.
+            let place = prepared.content;
+            if decoded
+                .as_ref()
+                .is_none_or(|(group, _): &(usize, Vec<u8>)| *group != place.group)
+            {
+                decoded = Some((
+                    place.group,
+                    crate::content::decode(&step.prepared.content.get(place.group)?.body)?,
+                ));
+            }
+            let incoming = decoded
+                .as_ref()
+                .and_then(|(_, bytes)| {
+                    bytes.get(place.start as usize..(place.start + place.length) as usize)
+                })
+                .ok_or_else(|| StoreError::internal("a prepared piece lies outside its group"))?;
             let held = reader.bytes(tx, whole(own.piece))?;
             let fields = fields_length as usize;
             if !replaces && held.get(..fields) == incoming.get(..fields) {

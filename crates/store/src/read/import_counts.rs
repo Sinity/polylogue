@@ -131,12 +131,15 @@ pub(crate) const PENDING_IMPORT_SUMMARIES: &str = "WITH selected AS (
 ), related(input, session_id) AS (
     SELECT i.id, s.session_id FROM selected i JOIN session_parse s ON s.input_pk=i.pk
     UNION
-    SELECT i.id, m.session_id FROM selected i JOIN message_parse m ON m.input_pk=i.pk
+    SELECT i.id, coalesce(m.stated_session, s.id) FROM selected i CROSS JOIN message m ON m.input_pk=i.pk
+        JOIN session s ON s.pk=m.session_pk
     UNION
-    SELECT i.id, coalesce(e.stated_session, s.id) FROM selected i JOIN event e ON e.input_pk=i.pk
+    SELECT i.id, m.session_id FROM selected i CROSS JOIN message_other_parse m ON m.input_pk=i.pk
+    UNION
+    SELECT i.id, coalesce(e.stated_session, s.id) FROM selected i CROSS JOIN event e ON e.input_pk=i.pk
         LEFT JOIN session s ON s.pk=e.session_pk
     UNION
-    SELECT i.id, e.session_id FROM selected i JOIN event_other_parse e ON e.input_pk=i.pk
+    SELECT i.id, e.session_id FROM selected i CROSS JOIN event_other_parse e ON e.input_pk=i.pk
     UNION
     SELECT i.id, l.parent_id FROM selected i JOIN link_parse l ON l.input_pk=i.pk
     UNION

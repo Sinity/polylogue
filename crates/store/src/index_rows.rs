@@ -61,7 +61,7 @@ pub const IGNORED: &[Ignored] = &[
         reason: "content is packed into one group per parsed part, and a text into the group of the first parse that brought it, so which groups exist follows how files were divided and in which order they arrived; every row that names a piece of a group is compared by the piece's bytes instead",
     },
     Ignored {
-        table: "block, event, event_other_parse, message_parse",
+        table: "block, event, event_other_parse, message, message_other_parse",
         column: "content_group, content_start",
         reason: "where the piece lies in its group; the bytes there are compared",
     },
@@ -157,7 +157,7 @@ fn column_expression(table: &str, column: &str) -> Option<String> {
         (_, "pk") => None,
         ("text", "id" | "group_id" | "start") => None,
         (
-            "block" | "event" | "event_other_parse" | "message_parse",
+            "block" | "event" | "event_other_parse" | "message" | "message_other_parse",
             "content_group" | "content_start",
         ) => None,
         ("field_shape_parse", "state") => None,
@@ -180,7 +180,7 @@ fn column_expression(table: &str, column: &str) -> Option<String> {
         (_, "event_pk") => named("(SELECT id FROM event WHERE pk = t.{c})"),
         (_, "document_pk") => named("(SELECT id FROM document WHERE pk = t.{c})"),
         (_, "text_id") => named("(SELECT hex(hash) FROM text WHERE id = t.{c})"),
-        ("message_parse" | "document_parse", "text_keys") => named(
+        ("message" | "message_other_parse" | "document_parse", "text_keys") => named(
             "(SELECT json_group_object(k.key, hex(x.hash) ORDER BY CAST(k.key AS INTEGER))
               FROM json_each(t.{c}) k LEFT JOIN text x ON x.id=k.value)",
         ),
@@ -203,7 +203,7 @@ fn content_expression(table: &str) -> Option<&'static str> {
             "(SELECT pl_content(pl_group_body(body, at, length), t.content_start, t.content_length + coalesce(t.data_length, 0))
               FROM content_group WHERE id = t.content_group)",
         ),
-        "message_parse" => Some(
+        "message" | "message_other_parse" => Some(
             "(SELECT pl_content(pl_group_body(body, at, length), t.content_start, t.content_length)
               FROM content_group WHERE id = t.content_group)",
         ),

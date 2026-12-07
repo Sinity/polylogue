@@ -92,8 +92,8 @@ pub(super) fn dump(w: &ClaudeHome) -> BTreeMap<String, Vec<String>> {
     );
     let tables: Vec<String> = conn
         // The field shapes are views over each parse's packed row, and the
-        // event statements a view over the rows that hold them.
-        .prepare("SELECT name FROM sqlite_schema WHERE (type = 'table' OR (type = 'view' AND (name LIKE 'field_shape%' OR name = 'event_parse'))) AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        // message and event statements views over the rows that hold them.
+        .prepare("SELECT name FROM sqlite_schema WHERE (type = 'table' OR (type = 'view' AND (name LIKE 'field_shape%' OR name IN ('event_parse', 'message_parse')))) AND name NOT LIKE 'sqlite_%' ORDER BY name")
         .unwrap()
         .query_map([], |row| row.get(0))
         .unwrap()
@@ -236,7 +236,7 @@ fn natural_key(table: &str, column: &str) -> Option<String> {
         }
         "message_pk" => "(SELECT x.id FROM message x WHERE x.pk=t.message_pk)".to_owned(),
         "text_id" => "(SELECT hex(x.hash) FROM text x WHERE x.id=t.text_id)".to_owned(),
-        "text_keys" if matches!(table, "message_parse" | "document_parse") =>
+        "text_keys" if matches!(table, "message" | "message_other_parse" | "message_parse" | "document_parse") =>
             "(SELECT json_group_object(k.key, hex(x.hash) ORDER BY CAST(k.key AS INTEGER))
               FROM json_each(t.text_keys) k LEFT JOIN text x ON x.id=k.value)".to_owned(),
         "input_pk" => "(SELECT x.id FROM input_key x WHERE x.pk=t.input_pk)".to_owned(),

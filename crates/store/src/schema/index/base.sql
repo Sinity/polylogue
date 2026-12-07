@@ -1,5 +1,5 @@
 -- index/index.db, group `base`: what every other group keys on. Never
--- dropped alone; a change here is a whole rebuild (GROUPS.md).
+-- dropped alone; a change here is a whole rebuild.
 -- Rules for every index group file: STRICT everywhere; no CHECK list of enum
 -- values (row codecs check them); range and JSON CHECKs are allowed;
 -- `commit_number` is the index's own commit counter (meta `commit_number`).

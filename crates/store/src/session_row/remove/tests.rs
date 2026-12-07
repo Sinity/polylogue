@@ -7,6 +7,7 @@ fn database() -> Connection {
     db.pragma_update(None, "foreign_keys", true).unwrap();
     db.execute_batch(
         "INSERT INTO input_key(pk,id) VALUES(1,'first'),(2,'second');
+         INSERT INTO content_group(id,hash,length,body) VALUES(1,X'01',1,X'00');
          INSERT INTO session(pk,id,origin,native_id,kind,commit_number) VALUES
              (1,'claude-code:removed','claude-code','removed','main',1),
              (2,'claude-code:survivor','claude-code','survivor','main',1);",
@@ -17,8 +18,10 @@ fn database() -> Connection {
 
 fn message(tx: &Connection, pk: i64, session: i64) {
     tx.execute(
-        "INSERT INTO message(pk,id,session_pk,session_order,role,written_by,input_pk)
-        VALUES(?1,?2,?3,?4,'user','human',1)",
+        "INSERT INTO message(pk,id,session_pk,session_order,role,written_by,input_pk,version_hash,
+             source_chain,source_start,source_length,position,record_position,route,finish_state,
+             id_kind,content_group,content_start,content_length)
+        VALUES(?1,?2,?3,?4,'user','human',1,X'00',1,0,0,0,0,'live','complete','native',1,0,0)",
         params![
             pk,
             format!("claude-code:m-{pk}"),

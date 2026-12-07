@@ -176,10 +176,8 @@ row! {
     }
     statements {
         pub(crate) const OF_MESSAGE = "SELECT m.input_pk, i.id AS input, m.source_chain, m.source_message_id,
-            r.hash AS version_hash, r.source_start, r.source_start+r.source_length AS source_end
+            m.version_hash, m.source_start, m.source_start+m.source_length AS source_end
             FROM message m JOIN input_key i ON i.pk=m.input_pk
-            LEFT JOIN message_parse r ON r.input_pk=m.input_pk AND r.chain=m.source_chain
-                AND r.message_id=coalesce(m.source_message_id, m.id) AND r.hash=m.version_hash
             WHERE m.id=?1";
     }
 }
@@ -2213,7 +2211,7 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod capture_counts_tests;

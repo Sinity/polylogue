@@ -10,6 +10,24 @@ pub struct Replacement {
     pub(crate) decoded: Vec<crate::staging::PreparedBatch>,
     /// The chain this replacement ends into, for [`ParseSink::end`].
     target: Option<Target>,
+    /// What its parts say, noted as each is pushed: the writer checks a
+    /// replacement and learns which stored bytes it names without reading
+    /// its parts back.
+    said: Said,
+}
+
+/// What the parts of a replacement say of it as a whole.
+#[derive(Default)]
+struct Said {
+    parse_version: Option<String>,
+    several_versions: bool,
+    failed: bool,
+    /// Some part is not an export's delivery.
+    local_parts: bool,
+    /// Whether the last part read to the end of its bytes, and to where.
+    last: Option<(bool, u64)>,
+    /// The stored bytes its attachments name.
+    blobs: std::collections::BTreeSet<BlobHash>,
 }
 
 /// Where a replacement goes when it ends, and who hears its commit.
@@ -30,6 +48,7 @@ impl Replacement {
             first: true,
             decoded: Vec::new(),
             target: None,
+            said: Said::default(),
         })
     }
 
@@ -62,6 +81,35 @@ impl Replacement {
             step,
         )?;
         self.first = false;
+        let said = &mut self.said;
+        said.several_versions |= said
+            .parse_version
+            .as_ref()
+            .is_some_and(|version| version != &step.parse_version);
+        said.parse_version
+            .get_or_insert_with(|| step.parse_version.clone());
+        said.failed |= step.failure.is_some();
+        said.local_parts |= step.delivery.is_none();
+        said.last = Some((step.at_end, step.parsed_upto));
+        for block in step
+            .output
+            .messages
+            .iter()
+            .flat_map(|row| &row.message.blocks)
+            .chain(
+                step.output
+                    .documents
+                    .iter()
+                    .flat_map(|row| &row.document.blocks),
+            )
+        {
+            said.blobs.extend(
+                block
+                    .attachments()
+                    .iter()
+                    .filter_map(|attachment| attachment.blob),
+            );
+        }
         Ok(())
     }
     pub fn finish(&mut self) -> Result<()> {
@@ -189,30 +237,22 @@ impl IndexWriterThread {
                 "a replacement's decoded bytes are stored before its rows reach the index writer",
             ));
         }
-        let mut local_steps = false;
-        let mut version = None;
-        let mut complete = false;
-        let mut refused_or_failed = false;
-        replacement.visit_source(|step| {
-            if version
-                .as_ref()
-                .is_some_and(|version| version != &step.parse_version)
-            {
-                return Err(StoreError::Invalid(
-                    "one replacement has several parse versions".into(),
-                ));
-            }
-            version.get_or_insert_with(|| step.parse_version.clone());
-            refused_or_failed |= step.failure.is_some();
-            local_steps |= step.delivery.is_none();
-            complete = step.at_end && step.parsed_upto == length;
-            Ok(())
-        })?;
-        if local_steps && !complete {
+        replacement.finish()?;
+        let said = &replacement.said;
+        if said.several_versions {
+            return Err(StoreError::Invalid(
+                "one replacement has several parse versions".into(),
+            ));
+        }
+        let complete = said
+            .last
+            .is_some_and(|(at_end, parsed_upto)| at_end && parsed_upto == length);
+        if said.local_parts && !complete {
             return Err(StoreError::Invalid(
                 "a chain replacement with non-export steps must finish its stored source".into(),
             ));
         }
+        let refused_or_failed = said.failed;
         if refused_or_failed {
             self.replace_index(input, chain, length, replacement)
         } else {
@@ -408,11 +448,15 @@ fn write_parse(
     touched: &mut super::parses::ChangedNames,
 ) -> Result<()> {
     let mut steps = ChainAppends::new(input, chain, length);
+    // Whether the archive holds the bytes the parts name is noted before any
+    // part is written, so every part is written against the same view of
+    // the archive.
+    attachments::remember_hashes(
+        replacement.said.blobs.iter().copied(),
+        w.inputs,
+        &mut steps.known,
+    )?;
     let mut reader = BufReader::new(std::fs::File::open(&replacement.path)?);
-    while let Some(step) = read_append(&mut reader)? {
-        steps.remember(&w, &step)?;
-    }
-    reader.rewind()?;
     while let Some(mut step) = read_append(&mut reader)? {
         steps.write(tx, &w, &mut step, touched)?;
     }

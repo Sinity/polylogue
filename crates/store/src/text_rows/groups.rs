@@ -76,11 +76,6 @@ impl PreparedTexts {
         Ok(())
     }
 
-    /// The hash of every prepared text.
-    pub(crate) fn hashes(&self) -> impl Iterator<Item = &[u8; 32]> {
-        self.texts.keys()
-    }
-
     pub(crate) fn get(&self, hash: &[u8; 32]) -> Option<PreparedTextInGroup<'_>> {
         let text = self.texts.get(hash)?;
         Some(PreparedTextInGroup {

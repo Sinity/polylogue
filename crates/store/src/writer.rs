@@ -51,19 +51,19 @@ mod hook_fields;
 pub(crate) mod identity;
 mod log_copy;
 pub(crate) use parses::read_message;
+mod message_rows;
 pub(crate) mod parses;
-mod plan;
 mod recompute;
 mod record;
 pub(crate) mod rows;
 mod search;
 pub(crate) mod session_rows;
 pub use chain::Replacement;
-pub use plan::PartPlan;
+pub use message_rows::MessageRows;
 pub(crate) use recompute::queue_recompute;
 pub use recompute::{Again, RecomputeProgress};
 pub use record::{WriterRecord, record};
-pub(crate) use record::{content_decoded, folded, message_step, records_summary};
+pub(crate) use record::{content_decoded, folded, records_summary};
 
 use crate::archive::writer::Position;
 use crate::archive::writer::captured::stored_parse_chain;
@@ -126,7 +126,7 @@ enum IndexWriterMessage {
     Census(crate::read::FileCounts),
     /// Finished stages' rates to keep for later estimates.
     StageRuns(Vec<crate::activity::StageRun>),
-    /// One step of a queued group recompute (layout/GROUPS.md).
+    /// One step of a queued group recompute (docs/architecture.md, the index's table groups).
     Recompute(usize, SyncSender<Result<Option<RecomputeProgress>>>),
     /// Work asked for again by the operator: a group recompute queued, an
     /// origin's chains made pending, or how many of those still wait.
@@ -537,9 +537,7 @@ impl IndexWriter {
             // A previously committed position will not send a new wake.
             let _ = wake.try_send(IndexWriterMessage::Wake);
         }
-        let recent = Arc::new(plan::RecentWrites::start(&index)?);
         let mut inner = IndexWriterThread {
-            recent,
             foreground_summaries: HashSet::new(),
             batch: None,
             settles_open: Arc::clone(&queue.settles_open),
@@ -845,7 +843,7 @@ impl WriterSender {
         self.index.ask(IndexWriterMessage::SummariesPending)
     }
 
-    /// One step of a queued group recompute (layout/GROUPS.md), newest first
+    /// One step of a queued group recompute (docs/architecture.md, the index's table groups), newest first
     /// by `catch_up_order`, covering at most `budget_rows` sessions, texts or
     /// events; `Ok(None)` when nothing is queued.
     pub fn recompute_step(&self, budget_rows: usize) -> Result<Option<RecomputeProgress>> {
@@ -924,9 +922,6 @@ struct IndexWriterThread {
     /// Runs derive passes, sending their values here to be applied.
     derive: derive_thread::DeriveThread,
     location: Archive,
-    /// What the parse transactions wrote since the plans in flight were
-    /// read ([`plan`]).
-    recent: Arc<plan::RecentWrites>,
     /// Sessions whose current pending summaries serve a foreground write.
     /// Background arrivals keep their live deadline until the final summary
     /// applies. Queue priority belongs to this writer; pending rows remain
@@ -1107,7 +1102,6 @@ impl IndexWriterThread {
         if !self.index.is_autocommit() {
             let _ = self.index.execute_batch("ROLLBACK");
         }
-        Arc::make_mut(&mut self.recent).forget();
         self.foreground_summaries = batch.foreground_before;
         let failure = polylogue_model::Failure::new("an index batch did not commit", error);
         // A stop interrupts the statement in progress, and the batch with
@@ -1475,14 +1469,6 @@ impl IndexWriterThread {
                                 }
                             }
                         }
-                        // A summary can change which replies of a message count
-                        // (duplicate marks), which a plan reads.
-                        Arc::make_mut(&mut self.recent).rows_changed(
-                            write
-                                .session_rows()
-                                .zip(applied)
-                                .filter_map(|(row, applied)| applied.then_some(row)),
-                        );
                         if applied.iter().any(|&applied| applied) {
                             self.after_commit(AfterCommit {
                                 content: true,
@@ -1586,23 +1572,11 @@ impl IndexWriterThread {
                 }));
             }
             for (again, reply) in agains.drain(..) {
-                // Making an origin's chains pending changes parse states a
-                // plan read; a count of those waiting changes nothing.
-                if !matches!(again, Again::OriginWaiting(_)) {
-                    Arc::make_mut(&mut self.recent).forget();
-                }
                 let _ = reply.send(self.again(&again));
             }
             for (budget, reply) in recomputes.drain(..) {
                 let _doing = crate::activity::doing("recomputing an index group");
-                let step = self.recompute_step(budget);
-                // A recompute step writes rows again without naming them:
-                // no plan read before it is taken. With nothing queued, a
-                // step does nothing and plans stand.
-                if !matches!(step, Ok(None)) {
-                    Arc::make_mut(&mut self.recent).forget();
-                }
-                let _ = reply.send(step);
+                let _ = reply.send(self.recompute_step(budget));
             }
             if let Some(counts) = censuses.drain(..).next_back() {
                 let written = (|| -> Result<()> {
@@ -2289,13 +2263,13 @@ impl IndexWriterThread {
         let previous = crate::read::completeness::parsing_commit(&tx)?;
         let counter = bump_counter(&tx)?;
         let changes = crate::change_summary::ChangeSummary::start(&tx)?;
-        let mut touched = parses::ChangedNames::default();
-        touched.planning.recent = Some(Arc::clone(&self.recent));
-        touched.planning.counter = counter;
+        let mut touched = parses::ChangedNames {
+            counter,
+            ..Default::default()
+        };
         write(&tx, archive, &changes, &mut touched)?;
-        let stated = touched.messages.len() as u64 + touched.planned;
         meter.parse_rows_written();
-        let (messages, wrote) = rows::finish(&tx, touched, &changes, counter)?;
+        let (stated, messages) = rows::finish(&tx, touched, &changes, counter)?;
         let foreground = crate::summary::settle(
             &tx,
             &settling.settled,
@@ -2323,11 +2297,6 @@ impl IndexWriterThread {
                 .commit_parsing(parsed.as_slice(), || tx.commit())?;
         }
         self.foreground_summaries.extend(foreground);
-        // Only a unit that took effect has its names remembered: a failed
-        // one wrote nothing. Inside an open batch they are remembered
-        // before the batch commits, under a commit number no plan can have
-        // read at; a batch that is lost forgets every name.
-        Arc::make_mut(&mut self.recent).committed(counter, wrote);
         meter.written(&self.index, stated, messages);
         Ok(messages)
     }
@@ -2490,8 +2459,8 @@ fn cancellable_catch_up(batch: &Batch) -> bool {
     batch.parse.iter().all(|step| step.failure.is_none())
 }
 
-/// Packs each step's rows, settles its attachment references and plans its
-/// rows ([`plan`]) on the sending thread, before the writer takes the
+/// Packs each step's rows, settles its attachment references and computes
+/// its message rows ([`message_rows`]) on the sending thread, before the writer takes the
 /// batches: references name only bytes the archive holds
 /// (`writer/attachments.rs`).
 fn prepare_batches(writer: &WriterQueue, batches: &mut [&mut Batch]) -> Result<()> {
@@ -2513,16 +2482,14 @@ fn prepare_batches(writer: &WriterQueue, batches: &mut [&mut Batch]) -> Result<(
     for batch in batches.iter_mut() {
         attachments::normalize(batch, &archive, &pending)?;
     }
-    // Each part's rows are planned here against one read of the index, so
-    // the writer reads nothing for a message only this input states; it
-    // plans again a part whose sessions were written after this read, and
-    // a plan that cannot be made here is the writer's to make.
+    // The rows of each part's messages as their own statements show them
+    // are computed here, off the writer, which only inserts them.
     crate::timing::time(crate::timing::PassStage::Compose, || {
         for batch in batches.iter_mut() {
-            if let Err(error) = plan::plan_batch(writer, batch) {
+            if let Err(error) = message_rows::prepare(batch) {
                 crate::log!(
                     warning,
-                    "input {}: rows left to the writer to plan: {error}",
+                    "input {}: message rows left to the writer to compute: {error}",
                     batch.input.id
                 );
             }

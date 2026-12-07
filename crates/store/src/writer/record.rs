@@ -1,5 +1,4 @@
-//! The index writer's record of its own work (layout/WRITE-PATH.md section
-//! 7, measurement 2): per parse transaction the messages, rows changed,
+//! The index writer's record of its own work: per parse transaction the messages, rows changed,
 //! statements and virtual machine steps, pages written to the log, and the
 //! time spent writing parse rows, composing and committing; per checkpoint
 //! the pages copied and the time it took. The totals since the process
@@ -29,9 +28,9 @@ pub struct WriterRecord {
     pub units: u64,
     /// Messages the transactions stated.
     pub messages: u64,
-    /// Messages composed into session rows on the writer thread. Until
-    /// composition moves to the parse workers (WRITE-PATH step 5) that is
-    /// every composed message.
+    /// Messages composed from every statement of them on the writer
+    /// thread: those something else also states, or whose own statement
+    /// changed.
     pub composed_messages: u64,
     /// Rows inserted, updated or deleted.
     pub rows: u64,
@@ -51,21 +50,9 @@ pub struct WriterRecord {
     pub compose: Duration,
     /// Time committing.
     pub commit: Duration,
-    /// Of the messages written, those a plan composed from their own parse
-    /// alone: inserted with nothing read back for them.
-    pub planned_messages: u64,
-    /// Parts written from the plan their worker made, and parts whose plan
-    /// was made again on the writer because a session or message it was
-    /// made from had been written since its read (or no worker made one).
-    pub plans_taken: u64,
-    pub plans_made_again: u64,
-    /// Message rows shared with the parser after the writer rechecked a plan.
-    pub reused_planned_messages: u64,
-    /// Parse steps whose messages went in with multi-row inserts, and those
-    /// written row by row (a step placing messages before or among stored
-    /// ones, or restating stored ones).
-    pub batched_steps: u64,
-    pub per_row_steps: u64,
+    /// Of the messages stated, those that went straight onto a new row as
+    /// their own statement shows them: inserted with nothing read back.
+    pub inserted_messages: u64,
     /// Content groups decompressed on the writer thread and on the summary
     /// workers: mostly reading back content a transaction just wrote, which
     /// the write path is to keep in its decoded form instead.
@@ -104,12 +91,7 @@ static RECORD: Mutex<WriterRecord> = Mutex::new(WriterRecord {
     parse_rows: Duration::ZERO,
     compose: Duration::ZERO,
     commit: Duration::ZERO,
-    planned_messages: 0,
-    plans_taken: 0,
-    plans_made_again: 0,
-    reused_planned_messages: 0,
-    batched_steps: 0,
-    per_row_steps: 0,
+    inserted_messages: 0,
     writer_decodes: 0,
     summary_decodes: 0,
     folds: 0,
@@ -132,12 +114,11 @@ impl WriterRecord {
     pub fn line(&self) -> String {
         let per = |n: u64| n as f64 / self.messages.max(1) as f64;
         format!(
-            "{} transactions, {} batches, {} groups of parsed rows, {} messages ({} inserted as planned, {} composed on the writer; \
-             {} plans taken, {} made again on the writer, {} prepared messages reused), {} rows, \
+            "{} transactions, {} batches, {} groups of parsed rows, {} messages ({} inserted as stated, {} composed on the writer), {} rows, \
              {} statements ({:.1} per message, {:.1} writing parse rows), \
              {} VM steps ({:.0} per message, {:.0} writing parse rows), \
              {} pages written ({:.2} per message); parse rows {:.3} s, compose {:.3} s, \
-             commit {:.3} s; {} steps batched, {} row by row; content groups decoded on the writer {} ({:.2} per message), \
+             commit {:.3} s; content groups decoded on the writer {} ({:.2} per message), \
              for summaries {}; {} folds read {} session rows; \
              {} borrowed folds read {} rows; \
              {} checkpoints copied {} pages in {:.3} s; \
@@ -149,11 +130,8 @@ impl WriterRecord {
             self.batches,
             self.units,
             self.messages,
-            self.planned_messages,
+            self.inserted_messages,
             self.composed_messages,
-            self.plans_taken,
-            self.plans_made_again,
-            self.reused_planned_messages,
             self.rows,
             self.statements,
             per(self.statements),
@@ -166,8 +144,6 @@ impl WriterRecord {
             self.parse_rows.as_secs_f64(),
             self.compose.as_secs_f64(),
             self.commit.as_secs_f64(),
-            self.batched_steps,
-            self.per_row_steps,
             self.writer_decodes,
             per(self.writer_decodes),
             self.summary_decodes,
@@ -213,7 +189,7 @@ pub(super) struct TransactionMeter {
 impl TransactionMeter {
     /// Starts measuring; the connection's page commit number starts again.
     pub(super) fn start(conn: &Connection) -> Self {
-        PLANNED.with(|planned| planned.set(0));
+        INSERTED.with(|inserted| inserted.set(0));
         Self {
             changes: conn.total_changes(),
             statements: crate::activity::writer_statements(),
@@ -248,11 +224,11 @@ impl TransactionMeter {
     pub(super) fn written(self, conn: &Connection, messages: u64, composed: u64) {
         let statements = crate::activity::writer_statements();
         let mut record = RECORD.locked();
-        let planned = PLANNED.with(|planned| planned.take());
+        let inserted = INSERTED.with(|inserted| inserted.take());
         record.units += 1;
         record.messages += messages;
-        record.composed_messages += composed.saturating_sub(planned);
-        record.planned_messages += planned;
+        record.composed_messages += composed.saturating_sub(inserted);
+        record.inserted_messages += inserted;
         record.rows += conn.total_changes().saturating_sub(self.changes);
         record.statements += statements.statements - self.statements.statements;
         record.vm_steps += statements.vm_steps - self.statements.vm_steps;
@@ -336,8 +312,9 @@ pub(crate) fn content_decoded() {
 thread_local! {
     /// Count a fold's decodes locally so workers need not share a lock per block.
     static FOLD_DECODES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-    /// Messages inserted from plans in the transaction being formed.
-    static PLANNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Messages inserted as their own statements show them in the
+    /// transaction being formed.
+    static INSERTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) fn records_summary<T>(work: impl FnOnce() -> T) -> T {
@@ -349,34 +326,10 @@ pub(crate) fn records_summary<T>(work: impl FnOnce() -> T) -> T {
     })
 }
 
-/// Records messages inserted from a plan in the transaction being formed.
-pub(crate) fn planned(messages: u64) {
-    PLANNED.with(|planned| planned.set(planned.get() + messages));
-}
-
-/// Records whether a part was written from its worker's plan (`taken`) or
-/// from one made again on the writer.
-pub(crate) fn plan(taken: bool) {
-    let mut record = RECORD.locked();
-    if taken {
-        record.plans_taken += 1;
-    } else {
-        record.plans_made_again += 1;
-    }
-}
-
-pub(crate) fn reused_planned_messages(messages: u64) {
-    RECORD.locked().reused_planned_messages += messages;
-}
-
-/// Records how a parse step's messages were written.
-pub(crate) fn message_step(batched: bool) {
-    let mut record = RECORD.locked();
-    if batched {
-        record.batched_steps += 1;
-    } else {
-        record.per_row_steps += 1;
-    }
+/// Records messages inserted as their own statements show them in the
+/// transaction being formed.
+pub(crate) fn inserted(messages: u64) {
+    INSERTED.with(|inserted| inserted.set(inserted.get() + messages));
 }
 
 /// Records one summary run that read `rows` session rows.

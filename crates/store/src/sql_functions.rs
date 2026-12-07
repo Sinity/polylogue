@@ -27,8 +27,6 @@
 //! - `pl_reference(…)`, `pl_reference_message(reference)`,
 //!   `pl_reference_session(reference)`: references printed and read by the
 //!   one parser (`sql_functions/references.rs`);
-//! - `pl_renamed_message(id, from, to)`: a session-named message ID with its
-//!   session `from` replaced by `to` (the writer's rule), NULL for any other;
 //! - `pl_live(live_facts, grew_at, now, part)`: one part of a session's live
 //!   view at `now` ([`polylogue_model::live::view`]): `state`, `until`,
 //!   `since`, `waiting_on`, `stall`, `process_alive` or `rank`;
@@ -114,12 +112,6 @@ pub fn register(conn: &Connection) -> rusqlite::Result<()> {
         })
     })?;
     references::register(conn)?;
-    conn.create_scalar_function("pl_renamed_message", 3, FLAGS, |ctx| {
-        let id: String = ctx.get(0)?;
-        let from: String = ctx.get(1)?;
-        let to: String = ctx.get(2)?;
-        Ok(crate::writer::identity::renamed(&id, &from, &to))
-    })?;
     let versions = crate::summary::current_versions()
         .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
     conn.create_scalar_function("pl_summary_current", 2, FLAGS, move |ctx| {

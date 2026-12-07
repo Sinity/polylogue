@@ -805,7 +805,7 @@ fn read_replay_receipts(
 }
 
 /// Takes in what the index keeps of inputs.db commits after `after` through
-/// `through` (group `capture_facts`, layout/GROUPS.md): each touched input's
+/// `through` (group `capture_facts`, docs/architecture.md, the index's table groups): each touched input's
 /// place in the catch-up order, with its newest activity (the file's
 /// modification time when the observation has file facts, else the time it
 /// was read), and, for an input whose path is a side file of its origin, the

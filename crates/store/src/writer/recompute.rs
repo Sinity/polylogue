@@ -1,4 +1,4 @@
-//! Group recomputes (layout/GROUPS.md): the open path drops a group whose
+//! Group recomputes (docs/architecture.md, the index's table groups): the open path drops a group whose
 //! rule moved, recreates it empty and leaves its name in the index's meta
 //! `recompute_queue`; the index writer refills it here, a step at a time,
 //! while the index serves. Each step commits on its own and records where it

@@ -203,6 +203,10 @@ identity, so a release that changes one group recomputes that group alone
 ([index groups](#the-indexs-table-groups)). The full-text files beside it are
 named by the index and replaced with it.
 
+The index stores each message, event and block once. A thing one chain
+states is one row. Further statements of the same thing are stored beside
+it, and only where they exist.
+
 The segment container, blob hashing and member access are the common
 [`hashed-blobs`](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/hashed-blobs/README.md)
 crate. In primary mode (not built) the stores are the same except for the
@@ -351,11 +355,11 @@ store's module documentation, not of this page.
 
 - **A parse is the parsed form of one chain under one parser version.**
   It is a function of the chain's bytes up to a length and of its parser's
-  version, and of nothing else. It is owned by its chain: its rows carry the
-  input and the chain, and no other chain's parse shares a row with it. Only
-  text is shared, stored once ([text](archive.md#text)). Because a parse owns
-  its rows, replacing or removing one touches no other parse and needs no
-  count of who else refers to a row.
+  version, and of nothing else. It is owned by its chain: every statement it
+  makes names its input and chain; replacing or removing a parse changes
+  exactly the statements that name it, and what readers see of a thing
+  follows from the statements that remain. Only text and equal content are
+  shared, stored once ([text](archive.md#text)).
 - **One row for each thing a chain states.** A parse holds, for each
   session, message, event, link, document and alias its records state, what
   those records say about it, taken together in byte order. Parsing a chain
@@ -422,38 +426,10 @@ store's module documentation, not of this page.
   which the rows depend on the order of the steps. Recomputing may be
   confined to the part of a session a step can have changed, on the
   condition that the result is that of recomputing all of it.
-- **Message composition reads the chosen content.** When several parses
-  state a message, the writer chooses the routes from their fields and
-  block presence, then loads the chosen blocks and texts. The stored
-  layout gives the original block count and the ordinals each parse holds.
-  Sparse parses merge their version's contributed blocks before selection.
-  Composition visits nearby stored pieces together and shares a small set
-  of decoded groups when the parses of neighboring messages overlap.
-  It reads the chain's recency and the session's kind once for the items that
-  share them in one unit.
-  Parts of stored inputs can share a composition unit across background
-  summary results, search settlements and archive wakes. An open replay
-  group can wait briefly through its first empty queue for other parsers
-  to finish. Foreground requests and the group size limits end collection.
-  The writer validates background results after writing the group.
-- **A message only one parse states is composed before the writer takes
-  it.** The thread that hands a part to the index writer reads the index
-  once for the part: which of its texts are stored, which of its messages
-  another parse states, and what the sessions it adds to hold for its calls
-  and parents. A message no other parse states, in a session shown under its
-  own ID, is composed there from its own parse into its message, block and
-  tool call rows, and the writer inserts them without reading anything for
-  them. The plan names the index commit it was read at; the writer keeps the
-  sessions, messages and inputs its transactions wrote since, takes a plan
-  only when none of what it was made from was written after its read, and
-  otherwise checks the part again in its current transaction. A message that
-  still qualifies keeps the columns and blocks the worker computed from the
-  part. The writer reads its current parent, reply and tool relationships
-  before inserting those rows. Planned rows go in with their part, so a
-  plan made for a later part of the same transaction reads them. Every
-  other message is composed from the parses present. The rows are the same
-  either way: with every message composed from its parses, the same inputs
-  give the same index, row for row ([testing](testing.md#properties)).
+- **The rows are the same however many parses state a message** and in
+  whatever order they arrived: with every message composed from its
+  statements, the same inputs give the same index, row for row
+  ([testing](testing.md#properties)).
 - **Composition writes the session rows and nothing else.** What follows
   from them (search membership, the trigram index on tool calls) is kept by
   the index schema as they change ([search](search.md#index-maintenance));
@@ -471,8 +447,9 @@ store's module documentation, not of this page.
 ### One path
 
 The index is brought to its archive one way: the index writer parsing
-pending chains into the index that serves reads. There is no second builder
-and no private index file.
+pending chains into the index that serves reads. Every index is filled by the
+same parser and writer, whether it is the serving index or one prepared to
+replace it.
 
 - **Newest first.** Catch-up walks the archive's inputs in order of their
   activity time, newest first: a file's modification time, an export's newest

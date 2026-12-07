@@ -277,7 +277,7 @@ mod order;
 #[path = "tests/known_inputs.rs"]
 mod known_inputs;
 mod observations;
-mod statement_plans;
+pub(crate) mod statement_plans;
 mod stored_values;
 
 /// The reserved connection serves only the interactive lane, and readers in
