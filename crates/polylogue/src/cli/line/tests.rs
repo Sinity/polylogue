@@ -489,3 +489,65 @@ fn every_docs_example_parses() {
             .collect()
     );
 }
+
+fn refused(words: &[&str]) -> Refusal {
+    parse(
+        &words.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        &SavedNames::default(),
+        true,
+    )
+    .unwrap_err()
+}
+
+#[test]
+fn a_corrected_line_keeps_options_outside_the_joined_text() {
+    let error = refused(&[
+        "--deadline",
+        "none",
+        "repo:sinex",
+        "since:7d",
+        "--page-size",
+        "400",
+        "--explain",
+        "read",
+    ]);
+    assert_eq!(
+        error.try_line.as_deref(),
+        Some("polylogue --deadline none 'repo:sinex since:7d' --page-size 400 --explain read")
+    );
+    let error = refused(&[
+        "session:codex:abc",
+        "note",
+        "keep",
+        "this",
+        "--dry-run",
+        "--as",
+        "decision",
+    ]);
+    assert_eq!(
+        error.try_line.as_deref(),
+        Some("polylogue session:codex:abc note 'keep this' --dry-run --as decision")
+    );
+}
+
+#[test]
+fn a_write_without_rows_suggests_no_line() {
+    let error = refused(&["note", "list", "session:chatgpt:example", "--explain"]);
+    assert_eq!(error.code, Code::NotAVerb);
+    assert_eq!(error.try_line, None);
+}
+
+#[test]
+fn an_unbuilt_unit_name_is_refused_instead_of_searched() {
+    for unit in ["pages", "attachments", "prices", "commits"] {
+        let error = refused(&[unit]);
+        assert_eq!(error.code, Code::NotBuilt, "{unit}");
+        assert!(error.candidates.iter().any(|name| name == "sessions"));
+        assert!(
+            error.message.contains(&format!("'\"{unit}\"'")),
+            "{}",
+            error.message
+        );
+    }
+    assert_eq!(parsed(&["\"pages\""]).first, FirstWord::QueryText);
+}

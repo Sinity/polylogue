@@ -518,3 +518,39 @@ fn help_without_a_topic_answers_without_the_daemon() {
         "{verb}"
     );
 }
+
+#[test]
+fn help_for_a_command_and_for_views_answers_without_the_daemon() {
+    for command in ["import", "install"] {
+        let answer = crate::explain::help(&serde_json::json!({"topic": command}), None).unwrap();
+        let text = crate::explain::print(&answer, TextStyle::Plain);
+        assert!(
+            text.starts_with(&format!("polylogue {command}\n")),
+            "{text}"
+        );
+        assert!(text.contains("  --dry-run  "), "{text}");
+    }
+    let dev = crate::explain::help(&serde_json::json!({"topic": "dev"}), None).unwrap();
+    assert!(
+        crate::explain::print(&dev, TextStyle::Plain).contains("polylogue dev sql\n"),
+        "{dev}"
+    );
+    let views = crate::explain::help(&serde_json::json!({"topic": "views"}), None).unwrap();
+    let names: Vec<_> = views["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["view"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, polylogue_model::read::View::NAMES);
+    let text = crate::explain::print(&views, TextStyle::Plain);
+    assert!(text.starts_with("transcript  ("), "{text}");
+    for topic in ["kinds", "keys", "saved"] {
+        let refused = crate::explain::help(&serde_json::json!({"topic": topic}), None).unwrap_err();
+        assert!(
+            refused.error.message.contains("docs/terminal.md#help"),
+            "{}",
+            refused.error.message
+        );
+    }
+}
