@@ -267,3 +267,63 @@ fn a_replaced_chain_keeps_only_the_events_its_new_parse_states() {
     assert!(writes.contains(&"delete dropped".to_owned()), "{writes:?}");
     assert!(writes.contains(&"insert added".to_owned()), "{writes:?}");
 }
+
+/// One step states an event twice: once following a copy's message and
+/// once following the session's own. The session records the copy, so the
+/// two are one event: it has one row, with the other statement beside it,
+/// whether the message they follow arrived before or after them.
+#[test]
+fn one_step_stating_an_event_under_a_copy_and_the_session_writes_one_row() {
+    let follows = |session: &str| Event {
+        session: Some(sid("s")),
+        kind: "followed".into(),
+        at: None,
+        at_quality: polylogue_model::TimeQuality::Unknown,
+        at_precision: None,
+        at_until: None,
+        after: Some(MessageId::parse(&format!("claude-code:{session}~m")).unwrap()),
+        range: None,
+        data: json!({}),
+    };
+    let found = |message_first: bool| {
+        let w = test_archive();
+        let mut names = batch("names", Route::Live, 0, Vec::new(), &["s"]);
+        names.parse[0].output.sessions[0].aliases.push(sid("c"));
+        let message = batch(
+            "message",
+            Route::Capture,
+            0,
+            vec![row(10, text_message("s~m", "s", Role::User, "text", None))],
+            &["s"],
+        );
+        let both = stating("events", Route::Live, vec![follows("c"), follows("s")]);
+        let order = if message_first {
+            [names, message, both]
+        } else {
+            [names, both, message]
+        };
+        for read in order {
+            w.store_reading(read, Some(&SOURCE_RECORD)).unwrap();
+            assert!(w.writer.flush().unwrap().errors.is_empty());
+        }
+        (
+            rows(
+                &w,
+                "SELECT e.position, e.after_message_id AS after, e.stated_after FROM event e",
+            ),
+            rows(
+                &w,
+                "SELECT after_message_id AS after FROM event_other_parse",
+            ),
+        )
+    };
+    let message_first = found(true);
+    assert_eq!(message_first, found(false));
+    assert_eq!(
+        message_first,
+        (
+            vec![json!({"position": 10, "after": "claude-code:s~m", "stated_after": null})],
+            vec![json!({"after": "claude-code:c~m"})],
+        )
+    );
+}

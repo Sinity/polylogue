@@ -631,6 +631,10 @@ pub(in crate::writer) fn write(
     // a second time is read again, after its first statement is written.
     let mut stored = stated_each(tx, &stated_ids, true)?;
     let mut met = std::collections::HashSet::new();
+    // IDs an earlier event of the step is now shown under: a copy's event
+    // named by its content takes the ID it has in the session that records
+    // the copy, which a later event of the step can state itself.
+    let mut shown_here = std::collections::HashSet::<String>::new();
     let mut reader = crate::content::Reader::with_group_cache();
     let mut ids = Identities::new(tx);
     let mut sessions = BTreeMap::new();
@@ -673,7 +677,7 @@ pub(in crate::writer) fn write(
         } else {
             event.range.unwrap_or((step.start, step.parsed_upto))
         };
-        let found = if met.insert(id.as_str()) {
+        let found = if met.insert(id.as_str()) && !shown_here.contains(id) {
             stored.remove(id).unwrap_or_default()
         } else {
             stated(tx, id, true)?
@@ -776,6 +780,7 @@ pub(in crate::writer) fn write(
                 } else {
                     rows.show(None, &shown, &statement, &time)?;
                     touched.sessions.extend(statement.session.clone());
+                    shown_here.insert(shown);
                 }
             }
         }
@@ -943,7 +948,9 @@ impl<'c> CompositionWork<'_, 'c> {
         let mut candidates = statements;
         self.facts
             .keep_newest_chains(self.context.tx, &mut candidates, |r| (r.input_pk, r.chain))?;
-        candidates.sort_by(|a, b| (&a.input, a.chain).cmp(&(&b.input, b.chain)));
+        // One chain can state an event twice under two IDs (a copy's and
+        // the session's own): the stated ID orders those.
+        candidates.sort_by(|a, b| (&a.input, a.chain, &a.id).cmp(&(&b.input, b.chain, &b.id)));
         let winner = compose::value(
             &candidates
                 .iter()
