@@ -473,34 +473,25 @@ fn a_registry_change_is_preserved_after_its_reader_has_advanced() {
     assert_eq!(actual, lines);
 }
 
-/// A stand-in for `codex app-server proxy`: answers `thread/loaded/list`
-/// from the file `threads` and `thread/read` from the file `status` beside
-/// it, and every other request with an empty result. The lines of the file
-/// `notification`, when present, are sent once the session is initialized.
-fn fake_codex(dir: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let program = dir.join("codex");
-    std::fs::write(
-        &program,
-        r#"#!/bin/sh
-dir=$(dirname "$0")
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-  if [ -z "$id" ]; then
-    case "$line" in *'"initialized"'*) [ -f "$dir/notification" ] && cat "$dir/notification" ;; esac
-    continue
-  fi
-  case "$line" in
-    *'"thread/loaded/list"'*) printf '{"id":%s,"result":{"data":%s,"nextCursor":null}}\n' "$id" "$(cat "$dir/threads")" ;;
-    *'"thread/read"'*) printf '{"id":%s,"result":{"thread":{"status":%s}}}\n' "$id" "$(cat "$dir/status")" ;;
-    *) printf '{"id":%s,"result":{}}\n' "$id" ;;
-  esac
-done
-"#,
+/// A Codex app-server that answers `thread/loaded/list` from the file
+/// `threads` and `thread/read` from the file `status` in `dir`, every other
+/// request with an empty result, and sends `notifications` once a client is
+/// initialized.
+fn fake_codex(dir: &Path, notifications: Vec<Value>) -> super::fake_codex::FakeCodex {
+    use super::fake_codex::FakeCodex;
+    let files = dir.to_owned();
+    let read = move |name: &str| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(files.join(name)).unwrap()).unwrap()
+    };
+    FakeCodex::start(
+        &dir.join("app-server-control.sock"),
+        notifications,
+        move |request| match request["method"].as_str() {
+            Some("thread/loaded/list") => json!({"data": read("threads"), "nextCursor": null}),
+            Some("thread/read") => json!({"thread": {"status": read("status")}}),
+            _ => json!({}),
+        },
     )
-    .unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    program
 }
 
 /// The Codex status reader writes one registry line per thread status
@@ -509,7 +500,6 @@ done
 #[test]
 fn the_codex_reader_writes_each_thread_status_change_once() {
     let dir = tempfile::tempdir().unwrap();
-    let program = fake_codex(dir.path());
     let socket = dir.path().join("app-server-control.sock");
     let thread = "0199a1b2-3c4d-7e8f-9012-345678901234";
     let set = |threads: &str, status: &str| {
@@ -529,11 +519,11 @@ fn the_codex_reader_writes_each_thread_status_change_once() {
             })
             .collect()
     };
-    let mut reader = CodexStatus::new(program, socket.clone());
+    let mut reader = CodexStatus::new(socket.clone(), Default::default());
     set(&format!(r#"["{thread}"]"#), r#"{"type":"idle"}"#);
     // No control socket: no connection and no lines.
     assert!(reader.read(now()).is_empty());
-    std::fs::write(&socket, "").unwrap();
+    let server = fake_codex(dir.path(), Vec::new());
     assert_eq!(
         words(&reader.read(now())),
         vec![(thread.to_owned(), "idle".to_owned())]
@@ -557,6 +547,7 @@ fn the_codex_reader_writes_each_thread_status_change_once() {
         words(&reader.read(now())),
         vec![(thread.to_owned(), "notLoaded".to_owned())]
     );
+    drop(server);
     std::fs::remove_file(&socket).unwrap();
     assert!(reader.read(now()).is_empty());
 }
@@ -566,20 +557,13 @@ fn the_codex_reader_writes_each_thread_status_change_once() {
 #[test]
 fn the_codex_reader_turns_status_notifications_into_lines() {
     let dir = tempfile::tempdir().unwrap();
-    let program = fake_codex(dir.path());
-    let socket = dir.path().join("app-server-control.sock");
     let thread = "0199a1b2-3c4d-7e8f-9012-345678901234";
-    let changed = format!(
-        r#"{{"method":"thread/status/changed","params":{{"threadId":"{thread}","status":{{"type":"active","activeFlags":["waitingOnUserInput"]}}}}}}"#
-    );
-    let other = r#"{"method":"thread/started","params":{}}"#;
-    std::fs::write(
-        dir.path().join("notification"),
-        format!("{changed}\n{changed}\n{other}\n"),
-    )
-    .unwrap();
-    let mut reader = CodexStatus::new(program.clone(), socket.clone());
-    reader.connection = Some(CodexConnection::open(&program, &socket).unwrap());
+    let changed = json!({"method": "thread/status/changed", "params": {"threadId": thread,
+        "status": {"type": "active", "activeFlags": ["waitingOnUserInput"]}}});
+    let other = json!({"method": "thread/started", "params": {}});
+    let server = fake_codex(dir.path(), vec![changed.clone(), changed, other]);
+    let mut reader = CodexStatus::new(server.socket.clone(), Default::default());
+    reader.connection = Some(CodexConnection::open(&server.socket).unwrap());
     let wait = Duration::from_secs(5);
     let running = crossbeam_channel::never();
     let WaitOutcome::Arrived(line) = reader.next_change(wait, now(), &running) else {
@@ -609,21 +593,61 @@ fn the_codex_reader_turns_status_notifications_into_lines() {
 #[test]
 fn a_stop_ends_the_codex_readers_wait() {
     let dir = tempfile::tempdir().unwrap();
-    let program = fake_codex(dir.path());
-    let socket = dir.path().join("app-server-control.sock");
+    let server = fake_codex(dir.path(), Vec::new());
     let hour = Duration::from_secs(3600);
     let (stop, stopped) = crossbeam_channel::bounded::<()>(0);
     drop(stop);
-    let mut reader = CodexStatus::new(program.clone(), socket.clone());
+    let mut reader = CodexStatus::new(server.socket.clone(), Default::default());
     assert_eq!(
         reader.next_change(hour, now(), &stopped),
         WaitOutcome::Stopped
     );
-    reader.connection = Some(CodexConnection::open(&program, &socket).unwrap());
+    reader.connection = Some(CodexConnection::open(&server.socket).unwrap());
     assert_eq!(
         reader.next_change(hour, now(), &stopped),
         WaitOutcome::Stopped
     );
+}
+
+/// A control socket that speaks another transport than the WebSocket
+/// JSON-RPC of Codex's app-server is refused at once with an error that
+/// names the transport, and the status reader records that the app-server
+/// does not answer, which acts then report; a working connection clears it.
+#[test]
+fn a_codex_socket_of_another_transport_is_refused_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("app-server-control.sock");
+    super::fake_codex::json_lines_server(&socket);
+    let error = match CodexConnection::open(&socket) {
+        Ok(_) => panic!("a JSON-lines socket was taken for the app-server"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .get_ref()
+            .is_some_and(|cause| cause.is::<CodexTransport>()),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("did not accept a WebSocket JSON-RPC connection"),
+        "{error}"
+    );
+    let reach = CodexReach::default();
+    let mut reader = CodexStatus::new(socket.clone(), reach.clone());
+    assert!(reader.read(now()).is_empty());
+    let reason = reach.unavailable(&socket).expect("the failure is recorded");
+    assert!(reason.contains("WebSocket"), "{reason}");
+    assert_eq!(reach.unavailable(&dir.path().join("other.sock")), None);
+    std::fs::remove_file(&socket).unwrap();
+    let server = fake_codex(dir.path(), Vec::new());
+    std::fs::write(dir.path().join("threads"), "[]").unwrap();
+    reader.backoff = Duration::ZERO;
+    reader.retry_at = None;
+    assert!(reader.read(now()).is_empty());
+    assert_eq!(reach.reason(), None);
+    drop(server);
 }
 
 /// The live clock announces a session once its instant from the previous

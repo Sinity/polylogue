@@ -77,6 +77,7 @@ fn answer() -> Answer {
             delivery_write_failures: 0,
             mailbox_failures: 0,
             host_reattachment_failures: 0,
+            codex_unreachable: None,
             delivery_outcomes: 0,
             live_event_lines: 0,
             last_error: None,
