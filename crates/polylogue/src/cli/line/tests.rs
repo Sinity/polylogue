@@ -559,8 +559,10 @@ fn an_unknown_leading_option_is_refused_instead_of_searched() {
     assert_eq!(error.message, "unknown option --bogus");
     assert_eq!(error.position, Some(0));
     assert_eq!(error.try_line, None);
-    // The stdin word and the literal marker are not options.
+    // The stdin word, the literal marker and the help flags are not options.
     assert_eq!(parsed(&["-"]).first, FirstWord::Stdin);
+    assert_eq!(parsed(&["--help"]).first, FirstWord::Command);
+    assert_eq!(parsed(&["-h"]).first, FirstWord::Command);
     assert_eq!(parsed(&["--", "--bogus"]).first, FirstWord::QueryText);
 }
 

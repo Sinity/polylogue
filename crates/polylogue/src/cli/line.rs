@@ -513,10 +513,9 @@ pub(crate) fn parse(
     };
     let mut index = 0;
     leading_options(args, &mut index, &mut parsed.line, &mut parsed.listing)?;
-    if args
-        .get(index)
-        .is_some_and(|word| word.starts_with('-') && word != "-" && word != "--")
-    {
+    if args.get(index).is_some_and(|word| {
+        word.starts_with('-') && word != "-" && word != "--" && !saved.is_command(word)
+    }) {
         return Err(unknown_leading_option(args, index, &declarations));
     }
     let selection_index = index;
