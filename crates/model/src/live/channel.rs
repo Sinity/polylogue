@@ -45,6 +45,10 @@ stored_names! {
         Hook => "hook",
         /// A headless run of the harness's own resume command.
         Resume => "resume",
+        /// The session's own inbox: Claude Code's messaging socket, or the
+        /// thread queue of Codex's shared app-server. It takes a message
+        /// between turns and starts a turn in an idle session.
+        Inbox => "inbox",
     }
 }
 
@@ -88,6 +92,9 @@ pub struct Harness {
     pub headless_resume: Option<&'static [&'static str]>,
     /// The protocol its hosted sessions run on.
     pub host: Option<HostProtocol>,
+    /// Its running sessions have an inbox that takes a message and wakes an
+    /// idle session: Claude Code's messaging socket, Codex's thread queue.
+    pub inbox: bool,
     /// The arguments that run it under a `polylogue internal host` process,
     /// for a protocol that needs one; `{id}` stands for the session ID the
     /// host gives it.
@@ -158,6 +165,7 @@ pub const HARNESSES: &[Harness] = &[
             "--session-id",
             "{id}",
         ]),
+        inbox: true,
     },
     Harness {
         name: "codex",
@@ -175,6 +183,7 @@ pub const HARNESSES: &[Harness] = &[
         headless_resume: Some(&["exec", "resume", "{id}", "--", "{text}"]),
         host: Some(HostProtocol::CodexAppServer),
         host_arguments: None,
+        inbox: true,
     },
     Harness {
         name: "gemini-cli",
@@ -195,6 +204,7 @@ pub const HARNESSES: &[Harness] = &[
         headless_resume: None,
         host: Some(HostProtocol::Acp),
         host_arguments: Some(&["--acp"]),
+        inbox: false,
     },
     Harness {
         name: "hermes",
@@ -207,6 +217,7 @@ pub const HARNESSES: &[Harness] = &[
         headless_resume: None,
         host: Some(HostProtocol::Acp),
         host_arguments: Some(&["acp"]),
+        inbox: false,
     },
 ];
 
@@ -232,6 +243,14 @@ pub struct Probe {
     /// The session runs inside another session (a subagent): no channel
     /// addresses it on its own.
     pub subagent: bool,
+    /// The session's inbox was found now, from the harness's own live
+    /// record: a Claude Code process that runs and names its messaging
+    /// socket, or a Codex thread its app-server has loaded.
+    pub inbox: bool,
+    /// Whether the harness says now that the session is idle (`Some(true)`)
+    /// or in a turn (`Some(false)`): its own live record, read when the act
+    /// is decided, not the archive's live state.
+    pub idle: Option<bool>,
 }
 
 /// Why an act cannot reach a session now.
@@ -247,7 +266,11 @@ fn refuse<T>(reason: &'static str, detail: String) -> Result<T, Refusal> {
 }
 
 /// The channel `act` takes to a session in `state` whose harness `probe`
-/// describes; preference: protocol, hook, resume.
+/// describes; preference: protocol, hook, resume. A message to a running
+/// session it does not host takes the session's inbox when the harness says
+/// now that the session is idle (a hook would wait for a turn that may
+/// never come), or when it has no hook; otherwise the hook, whose receipt
+/// acknowledges the hand-over.
 pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Channel, Refusal> {
     let harness = &probe.harness;
     // A subagent's hooks fire inside its parent's process and its harness
@@ -273,7 +296,13 @@ pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Chann
     };
     match act {
         SessionAct::Send { live } => {
-            if state.running() {
+            if state.running()
+                && !probe.hosted
+                && probe.inbox
+                && (probe.idle == Some(true) || !probe.hooks)
+            {
+                Ok(Channel::Inbox)
+            } else if state.running() {
                 running_channel("a message")
             } else if live {
                 refuse(

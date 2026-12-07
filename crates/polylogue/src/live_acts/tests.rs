@@ -42,6 +42,7 @@ fn resumed_runs_of_one_session_queue_in_order() {
         PathBuf::from("/nonexistent"),
         PathBuf::new(),
         PathBuf::new(),
+        PathBuf::new(),
         reports,
     );
     let session = SessionId::parse("codex:0199a1b2-3c4d-7e8f-9012-345678901234").unwrap();
@@ -81,6 +82,7 @@ fn a_resume_nobody_can_run_leaves_the_session_free() {
     let acts = LiveActs::new(
         PathBuf::from("/nonexistent"),
         PathBuf::from("/nonexistent"),
+        PathBuf::new(),
         PathBuf::new(),
         PathBuf::new(),
         reports,
@@ -188,6 +190,7 @@ fn one_session_adapter_block_does_not_delay_another() {
         hosts,
         fixture.path().join("spool"),
         socket.clone(),
+        PathBuf::new(),
         reports,
     ));
     let start = |text: &str| {
@@ -240,6 +243,7 @@ fn a_delivery_is_released_even_when_the_flag_cannot_be_raised() {
     std::fs::write(&mail, b"not a directory").unwrap();
     let acts = LiveActs::new(
         mail.clone(),
+        PathBuf::new(),
         PathBuf::new(),
         PathBuf::new(),
         PathBuf::new(),

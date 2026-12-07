@@ -8,6 +8,8 @@ fn probe(hosted: bool, hooks: bool, permission_hook: bool, headless_resume: bool
         permission_hook,
         headless_resume,
         subagent: false,
+        inbox: false,
+        idle: None,
     }
 }
 
@@ -97,6 +99,39 @@ fn every_act_on_a_subagent_is_refused() {
     }
 }
 
+/// A message takes a running session's inbox when the harness says now that
+/// the session is idle, or when the session has no hook; a session in a
+/// turn, or whose state the harness does not say, takes its hook; a hosted
+/// session its connection; no other act uses the inbox.
+#[test]
+fn a_message_takes_the_inbox_only_on_the_harnesss_own_word() {
+    let with = |hooks: bool, hosted: bool, idle: Option<bool>| Probe {
+        inbox: true,
+        idle,
+        ..probe(hosted, hooks, true, true)
+    };
+    let send = |p: &Probe| channel(SessionAct::Send { live: false }, LiveState::Working, p);
+    assert_eq!(send(&with(true, false, Some(true))), Ok(Channel::Inbox));
+    assert_eq!(send(&with(true, false, Some(false))), Ok(Channel::Hook));
+    assert_eq!(send(&with(true, false, None)), Ok(Channel::Hook));
+    assert_eq!(send(&with(false, false, None)), Ok(Channel::Inbox));
+    assert_eq!(send(&with(true, true, Some(true))), Ok(Channel::Protocol));
+    assert_eq!(
+        channel(
+            SessionAct::Notice,
+            LiveState::Idle,
+            &with(true, false, Some(true))
+        ),
+        Ok(Channel::Hook)
+    );
+    let ended = channel(
+        SessionAct::Send { live: false },
+        LiveState::Ended,
+        &with(true, false, Some(true)),
+    );
+    assert_eq!(ended, Ok(Channel::Resume));
+}
+
 #[test]
 fn a_notice_never_starts_or_resumes_a_session() {
     use LiveState::*;
@@ -147,6 +182,8 @@ fn declared_probe(harness: &Harness, hosted: bool) -> Probe {
         permission_hook: harness.permission_hook.is_some(),
         headless_resume: harness.headless_resume.is_some(),
         subagent: false,
+        inbox: false,
+        idle: None,
     }
 }
 

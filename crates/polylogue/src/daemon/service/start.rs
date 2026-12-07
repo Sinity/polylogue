@@ -324,6 +324,9 @@ pub(crate) fn start_with_prepared_index(
                         .join("app-server-control/app-server-control.sock")
                 })
                 .unwrap_or_default(),
+            polylogue_sources::origin::by_name("claude-code")
+                .map(|origin| settings.root(origin.root).join("sessions"))
+                .unwrap_or_default(),
             act_reports,
         ),
         serving_writer: Arc::new(std::sync::RwLock::new(writes)),
@@ -433,9 +436,7 @@ pub(crate) fn start_with_prepared_index(
     let worker_events = runtime.worker_events.clone();
     let paths = crate::live_events::Paths {
         spool: settings.spool_dir(polylogue_sources::hook_spool::ORIGIN),
-        claude_sessions: polylogue_sources::origin::by_name("claude-code")
-            .map(|origin| settings.root(origin.root).join("sessions"))
-            .unwrap_or_default(),
+        claude_sessions: runtime.daemon.acts.claude_sessions(),
         codex_socket: runtime.daemon.acts.codex(),
         codex_reach: runtime.daemon.acts.codex_reach(),
     };

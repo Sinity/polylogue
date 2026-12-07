@@ -724,7 +724,18 @@ fn previous_send(
                 .as_deref()
                 .is_some_and(|detail| detail.starts_with(RESUMED))
         });
-    let (channel, waiting) = if prepared.sender == DeliverySender::Act {
+    // A direct act went to a hosted connection or to the session's inbox,
+    // whose events say so; one with no event yet went to the inbox unless
+    // the session is hosted.
+    let inbox = events.iter().any(|event| {
+        event
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.starts_with(INBOX))
+    }) || (events.is_empty() && !d.acts.is_hosted(session));
+    let (channel, waiting) = if prepared.sender == DeliverySender::Act && inbox {
+        (Channel::Inbox, Waiting::Nowhere)
+    } else if prepared.sender == DeliverySender::Act {
         let queued = d.acts.host_queued(session, delivery);
         (
             Channel::Protocol,
@@ -744,7 +755,8 @@ fn previous_send(
         session: session.clone(),
         delivery: Some(delivery.into()),
         // A refusal took no channel.
-        channel: (outcome != ActOutcome::NotSent || resumed).then_some(channel),
+        channel: (outcome != ActOutcome::NotSent || resumed || channel == Channel::Inbox)
+            .then_some(channel),
         outcome,
         reason,
         note: repeat_note(at, note),
@@ -934,9 +946,10 @@ pub(crate) fn send(
                 &reach.probe(&d.acts, session),
             )
         });
-        let hosted = matches!(chosen, Some(Ok(Channel::Protocol)));
-        // The archive keeps hosted messages out of the mailbox. For the
-        // others, hold the claim until the channel takes the delivery.
+        // A direct act (a hosted connection, the session's inbox) is kept
+        // out of the mailbox by its sender. For the others, hold the claim
+        // until the channel takes the delivery.
+        let hosted = matches!(chosen, Some(Ok(Channel::Protocol | Channel::Inbox)));
         if !hosted {
             let _claims = d.acts.claim_lock();
             d.acts.take(vec![(delivery.clone(), ())]);
@@ -1054,6 +1067,16 @@ pub(crate) fn send(
                 not_sent(Some(Channel::Resume), reason)?
             }
             Ok(Channel::Protocol) => protocol_send(d, invocation, session, &delivery, &pack)?,
+            Ok(Channel::Inbox) if !may_wake(&invocation.authorship) => not_sent(
+                Some(Channel::Inbox),
+                NotSentReason::Unsupported {
+                    message: WAKE_REFUSED.into(),
+                },
+            )?,
+            Ok(Channel::Inbox) if session.origin().as_str() == "codex" => {
+                codex_queue_send(d, invocation, session, &delivery, &pack)?
+            }
+            Ok(Channel::Inbox) => inbox_send(d, invocation, session, &delivery, &pack)?,
             Err(refusal) => not_sent(
                 None,
                 if live && !reach.state.running() {

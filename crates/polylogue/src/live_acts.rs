@@ -379,6 +379,9 @@ pub(crate) struct LiveActs {
     codex_reach: crate::live_events::CodexReach,
     /// The hosted sessions' records and host sockets.
     pub(crate) hosts: PathBuf,
+    /// Claude Code's per-process registry, which names each running
+    /// session's messaging socket.
+    claude_sessions: PathBuf,
     /// The hook spool, whose `registry/` hosts write status lines to.
     pub(crate) spool: PathBuf,
     reports: Mutex<std::sync::mpsc::Sender<Report>>,
@@ -393,9 +396,11 @@ impl LiveActs {
         hosts: PathBuf,
         spool: PathBuf,
         codex_socket: PathBuf,
+        claude_sessions: PathBuf,
         reports: std::sync::mpsc::Sender<Report>,
     ) -> Self {
         Self {
+            claude_sessions,
             hosts,
             spool,
             mail,
@@ -418,6 +423,17 @@ impl LiveActs {
     /// Codex's app-server control socket.
     pub(crate) fn codex(&self) -> PathBuf {
         self.codex.locked().clone()
+    }
+
+    /// Claude Code's per-process registry directory.
+    pub(crate) fn claude_sessions(&self) -> PathBuf {
+        self.claude_sessions.clone()
+    }
+
+    /// Points the inbox lookup at a fixture registry.
+    #[cfg(test)]
+    pub(crate) fn set_claude_sessions(&mut self, registry: PathBuf) {
+        self.claude_sessions = registry;
     }
 
     /// Where the status reader records whether Codex's app-server answers.
@@ -866,8 +882,20 @@ pub(crate) fn probe(
     subagent: bool,
 ) -> Probe {
     let harness = session.origin().as_str().to_owned();
+    let declared_inbox = polylogue_model::live::channel::harness(&harness).is_some_and(|h| h.inbox);
+    let (inbox, idle) = match harness.as_str() {
+        _ if !declared_inbox || subagent => (false, None),
+        "claude-code" => {
+            crate::inbox::find(&acts.claude_sessions, session, &crate::inbox::Host::this())
+                .map_or((false, None), |inbox| (true, inbox.idle))
+        }
+        "codex" => codex_thread(acts, session),
+        _ => (false, None),
+    };
     Probe {
         subagent,
+        inbox,
+        idle,
         hosted: acts.is_hosted(session),
         hooks: facts.root.is_some() || facts.hook_activity.is_some(),
         permission_hook: polylogue_model::live::channel::harness(&harness)
@@ -876,6 +904,32 @@ pub(crate) fn probe(
         headless_resume: polylogue_model::live::channel::harness(&harness)
             .is_some_and(|h| h.headless_resume.is_some()),
         harness,
+    }
+}
+
+/// Whether Codex's app-server has the thread loaded, and whether it says
+/// the thread is idle, asked now (`thread/read`); an app-server that does
+/// not answer has no inbox for it.
+fn codex_thread(acts: &LiveActs, session: &SessionId) -> (bool, Option<bool>) {
+    let status = acts
+        .codex_for_act()
+        .and_then(|socket| CodexConnection::open(&socket))
+        .and_then(|mut connection| {
+            connection.call(
+                "thread/read",
+                json!({"threadId": session.native().as_str()}),
+            )
+        })
+        .ok()
+        .and_then(|read| {
+            read.pointer("/thread/status/type")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    match status.as_deref() {
+        None | Some("notLoaded") => (false, None),
+        Some("idle") => (true, Some(true)),
+        Some(_) => (true, Some(false)),
     }
 }
 
