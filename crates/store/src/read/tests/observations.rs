@@ -172,3 +172,42 @@ fn doubling_observation_history_does_not_rescan_it_for_each_observation() {
         "SQLite work grew from {smaller} to {larger} steps"
     );
 }
+
+#[test]
+fn an_observation_keeps_the_host_name_it_was_made_under() {
+    let fixture = WriterArchive::new();
+    let bytes = b"synthetic bytes";
+    let step = |input, path: &str, host: &str| {
+        let mut observation = seen("machine-1", path, 1);
+        observation.host = host.into();
+        SourceStep {
+            input,
+            format: "codex",
+            change: Change::First,
+            observation: Some(observation),
+            bytes,
+            length: bytes.len() as u64,
+        }
+    };
+    // The machine is renamed between the two observations; the new name
+    // sorts first, so a lookup through the machine's names finds it first.
+    fixture.store_step(step("before-rename", "/home/op/a", "zeta"));
+    fixture.store_step(step("after-rename", "/home/op/b", "alpha"));
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let host = |path: &str| {
+        reader
+            .source_snapshot(crate::source_read::SourceSelector {
+                origin: "codex".into(),
+                machine: "machine-1".into(),
+                path_bytes: path.as_bytes().to_vec(),
+            })
+            .unwrap()
+            .confirmed
+            .unwrap()
+            .observation
+            .host
+    };
+    assert_eq!(host("/home/op/a").as_deref(), Some("zeta"));
+    assert_eq!(host("/home/op/b").as_deref(), Some("alpha"));
+}

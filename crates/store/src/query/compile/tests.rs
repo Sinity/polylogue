@@ -859,6 +859,8 @@ mod slots;
 
 mod combine;
 
+mod keyset_pages;
+
 mod stage_filters;
 
 mod extension_units;

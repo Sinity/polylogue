@@ -54,7 +54,11 @@ impl ArchiveFile {
 pub const INPUTS: ArchiveFile = ArchiveFile {
     schema: ArchiveSchema::Inputs,
     base: include_str!("schema/inputs.sql"),
-    additions: &["CREATE INDEX extent_commit_number ON extent(commit_number);"],
+    additions: &[
+        "CREATE INDEX extent_commit_number ON extent(commit_number);",
+        // The machine's host name when the observation was made.
+        "ALTER TABLE observation ADD COLUMN host TEXT;",
+    ],
 };
 pub const AUTHORED: ArchiveFile = ArchiveFile {
     schema: ArchiveSchema::Authored,

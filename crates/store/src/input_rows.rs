@@ -64,7 +64,9 @@ pub struct Extent {
 pub struct ObservationRow {
     pub id: String,
     pub machine: String,
-    pub host: String,
+    /// The machine's host name when the observation was made; `None` for an
+    /// observation stored before observations recorded it.
+    pub host: Option<String>,
     /// The location's bytes as read; shown as text where it is shown.
     pub path_bytes: Vec<u8>,
     pub seen: ObservationEffect,
@@ -116,6 +118,9 @@ polylogue_model::stored_names! {
     }
 }
 
+/// An observation's stored class, revision, chain and length columns.
+pub type ObservationColumns = (ObservationClass, Option<i64>, Option<i64>, Option<i64>);
+
 /// What one observation saw, with the revision, chain and length it names:
 /// the pairs a stored row can hold, and no others. `length` is the length of
 /// the revision or prefix it names, which for a file stored in several
@@ -129,25 +134,29 @@ pub enum ObservationEffect {
     Stored {
         produced: RevisionKind,
         revision: i64,
-        length: i64,
+        length: u64,
     },
     /// ObservationEffect again holding exactly a stored revision.
-    Back { revision: i64, length: i64 },
+    Back { revision: i64, length: u64 },
     /// ObservationEffect holding a prefix of a stored chain: no byte the chain lacks,
     /// `length` of its bytes.
-    Prefix { chain: i64, length: i64 },
+    Prefix { chain: i64, length: u64 },
     /// Gone from its location.
     Deleted,
 }
 
 impl ObservationEffect {
-    /// The stored columns: class, revision, chain, length. The one encoder.
-    pub fn columns(self) -> (ObservationClass, Option<i64>, Option<i64>, Option<i64>) {
-        match self {
+    /// The stored columns: class, revision, chain, length. The one encoder;
+    /// a length SQLite cannot hold is refused.
+    pub fn columns(self) -> crate::Result<ObservationColumns> {
+        let length = self
+            .length()
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| crate::StoreError::internal("an observed length past i64"))?;
+        Ok(match self {
             Self::Stored {
-                produced,
-                revision,
-                length,
+                produced, revision, ..
             } => (
                 match produced {
                     RevisionKind::First => ObservationClass::First,
@@ -157,20 +166,17 @@ impl ObservationEffect {
                 },
                 Some(revision),
                 None,
-                Some(length),
+                length,
             ),
-            Self::Back { revision, length } => {
-                (ObservationClass::Back, Some(revision), None, Some(length))
-            }
-            Self::Prefix { chain, length } => {
-                (ObservationClass::Back, None, Some(chain), Some(length))
-            }
+            Self::Back { revision, .. } => (ObservationClass::Back, Some(revision), None, length),
+            Self::Prefix { chain, .. } => (ObservationClass::Back, None, Some(chain), length),
             Self::Deleted => (ObservationClass::Deleted, None, None, None),
-        }
+        })
     }
 
-    /// Reads stored columns back; a pair the writer cannot make is refused.
-    /// The one decoder.
+    /// Reads stored columns back; a pair the writer cannot make, a revision
+    /// or chain number below 1 and a negative length are refused. The one
+    /// decoder.
     pub fn from_columns(
         class: &str,
         revision: Option<i64>,
@@ -183,6 +189,13 @@ impl ObservationEffect {
             ))
         };
         let class = ObservationClass::from_name(class).ok_or_else(refused)?;
+        if revision.is_some_and(|n| n < 1) || chain.is_some_and(|n| n < 1) {
+            return Err(refused());
+        }
+        let length = length
+            .map(u64::try_from)
+            .transpose()
+            .map_err(|_| refused())?;
         Ok(match (class, revision, chain, length) {
             (ObservationClass::Deleted, None, None, None) => Self::Deleted,
             (ObservationClass::Back, Some(revision), None, Some(length)) => {
@@ -210,12 +223,20 @@ impl ObservationEffect {
 impl ObservationEffect {
     /// The revision it names, if it names one.
     pub fn revision(self) -> Option<i64> {
-        self.columns().1
+        match self {
+            Self::Stored { revision, .. } | Self::Back { revision, .. } => Some(revision),
+            Self::Prefix { .. } | Self::Deleted => None,
+        }
     }
 
     /// The length of what it names.
-    pub fn length(self) -> Option<i64> {
-        self.columns().3
+    pub fn length(self) -> Option<u64> {
+        match self {
+            Self::Stored { length, .. }
+            | Self::Back { length, .. }
+            | Self::Prefix { length, .. } => Some(length),
+            Self::Deleted => None,
+        }
     }
 }
 
@@ -303,30 +324,29 @@ impl InputRows {
         }
         if let Some(o) = &self.observation {
             let details = self.observation_details(o)?;
-            if let ObservationEffect::Prefix { chain, length } = o.seen {
-                let length = u64::try_from(length).map_err(|_| {
-                    crate::StoreError::internal(
-                        "a prefix observation needs its observed byte length",
-                    )
-                })?;
-                if chain < 1
-                    || crate::source::committed_through(tx, &self.input, chain, length)?.is_none()
-                {
-                    return Err(crate::StoreError::internal(
-                        "a prefix observation needs a committed chain prefix",
-                    ));
-                }
+            if let ObservationEffect::Prefix { chain, length } = o.seen
+                && (chain < 1
+                    || crate::source::committed_through(tx, &self.input, chain, length)?.is_none())
+            {
+                return Err(crate::StoreError::internal(
+                    "a prefix observation needs a committed chain prefix",
+                ));
             }
-            let (class, revision, chain, length) = o.seen.columns();
+            let (class, revision, chain, length) = o.seen.columns()?;
+            let host = o.host.as_deref().ok_or_else(|| {
+                crate::StoreError::internal("a new observation needs its host name")
+            })?;
             tx.prepare_cached(
                 "INSERT OR IGNORE INTO inputs.machine(id, host, first_seen_at) VALUES (?1, ?2, ?3)",
             )?
-            .execute(params![o.machine, o.host, o.seen_at])?;
+            .execute(params![o.machine, host, o.seen_at])?;
             tx.prepare_cached(
                 "INSERT OR IGNORE INTO inputs.observation(id, input, machine, kind, revision, length,
                      file_device, file_inode, file_length, file_mtime_ns, file_ctime_ns,
-                     polylogue_version, seen_at, commit_number, details_json, chain, path_bytes)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                     polylogue_version, seen_at, commit_number, details_json, chain, path_bytes,
+                     host)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                     ?18)",
             )?
             .execute(params![
                 o.id,
@@ -346,6 +366,7 @@ impl InputRows {
                 details,
                 chain,
                 o.path_bytes,
+                host,
             ])?;
             // The member's container and every container it is nested in,
             // each recorded once: a repeated import adds no row.
@@ -507,3 +528,6 @@ impl InputRows {
         Ok(Some(serde_json::to_string(&details)?))
     }
 }
+
+#[cfg(test)]
+mod tests;

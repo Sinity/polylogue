@@ -439,7 +439,7 @@ fn input_rows_at(
         }
         let seen = ObservationEffect::Back {
             revision: number,
-            length,
+            length: b.length,
         };
         rows.observation = observation(tx, b, seen, seq)?;
         return Ok((Some(chain), rows));
@@ -464,7 +464,15 @@ fn input_rows_at(
                 "a file seen holding a prefix names a chain no longer than it".into(),
             ));
         }
-        rows.observation = observation(tx, b, ObservationEffect::Prefix { chain, length }, seq)?;
+        rows.observation = observation(
+            tx,
+            b,
+            ObservationEffect::Prefix {
+                chain,
+                length: b.length,
+            },
+            seq,
+        )?;
         return Ok((Some(chain), rows));
     }
     let revision = |number, produced, chain| Revision {
@@ -559,7 +567,7 @@ fn input_rows_at(
         rows.extents = extents(new_blob, chain, offset);
     }
     if b.observation.is_some() && !b.continues {
-        let length = b.length as i64;
+        let length = b.length;
         let stored = |produced| ObservationEffect::Stored {
             produced,
             revision: number,
@@ -762,7 +770,7 @@ pub(crate) fn observation(
     Ok(Some(ObservationRow {
         id: observation_id(tx, seq, &b.input.id)?,
         machine: o.machine.clone(),
-        host: o.host.clone(),
+        host: Some(o.host.clone()),
         path_bytes: o.path_bytes.clone(),
         seen,
         device: f.map(|f| f.device as i64),

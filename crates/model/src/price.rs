@@ -380,10 +380,9 @@ impl Catalog {
         // Input and output are reported for every response; without them
         // the response's size is unknown.
         let (input, output) = (usage.input?, usage.output?);
-        let long = price
-            .long
-            .as_ref()
-            .filter(|l| usage.total_input().is_some_and(|t| t > l.above));
+        // With `input` reported, an unknown total is one too large to count.
+        let total_input = usage.total_input()?;
+        let long = price.long.as_ref().filter(|l| total_input > l.above);
         let (in_rate, cached_rate, write_rate, write_1h_rate, out_rate) = match long {
             Some(l) => (
                 l.input,
