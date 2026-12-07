@@ -40,18 +40,12 @@ impl Caller {
         via: command_surface::Via,
         stop: Cancellation,
     ) -> Self {
-        let hook = open_calls.identity(evidence);
-        let authorship: Authorship =
-            command_surface::author_of(evidence, via, hook.as_ref()).into();
         // `self` names the session the call is the author of: a subagent's
         // call is the subagent's, not the process's starting session.
-        let calling_session = match &authorship.author {
-            polylogue_model::Author::Agent(Some(session)) => Some(session.to_string()),
-            _ => evidence.session.as_ref().map(ToString::to_string),
-        };
+        let (authorship, calling_session) = open_calls.author(evidence, via);
         Self {
-            authorship,
-            calling_session,
+            authorship: authorship.into(),
+            calling_session: calling_session.as_ref().map(ToString::to_string),
             cwd: None,
             stop,
             outer_deadline: None,

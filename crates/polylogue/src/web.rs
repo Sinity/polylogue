@@ -456,8 +456,7 @@ impl Lifetime {
             .and_then(|(peer, server)| access::peer_process(peer, server))
             .and_then(|pid| crate::daemon::server::process_evidence(pid).ok())
             .unwrap_or_default();
-        let hook = callers.identity(&evidence);
-        command_surface::author_of(&evidence, command_surface::Via::Web, hook.as_ref())
+        callers.author(&evidence, command_surface::Via::Web).0
     }
 
     /// The caller of one request carried by this connection, written by
