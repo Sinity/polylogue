@@ -1343,15 +1343,15 @@ fields! {
     FeedKind = v(
         Feed,
         "kind",
-        &["session", "removed", "annotation"],
+        &["session", "removed", "annotation", "delivery"],
         "what changed",
     ),
-    FeedRef = f(Feed, "ref", Prefix, "the session or annotation ID").reference_argument(),
+    FeedRef = f(Feed, "ref", Prefix, "the session, annotation or delivery ID").reference_argument(),
     FeedSeq = f(
         Feed,
         "seq",
         Number,
-        "the write counter of the change: index.db's for sessions, archive.db's for annotations",
+        "the write counter of the change: index.db's for sessions, authored.db's for annotations and deliveries",
     ),
     FeedAnnotationKind = f(Feed, "annotation_kind", Match, "an annotation's kind"),
     FeedSince = sv(Feed, "since", &["seen"], "since:seen shows changes after the caller's marks"),

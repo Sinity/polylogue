@@ -1710,7 +1710,9 @@ fn recorded_outcome(
             .and_then(|event| event.detail.clone())
     });
     match state {
-        Some(DeliveryOutcome::Delivered | DeliveryOutcome::Failed) => (ActOutcome::Delivered, None),
+        Some(
+            DeliveryOutcome::Delivered | DeliveryOutcome::InConversation | DeliveryOutcome::Failed,
+        ) => (ActOutcome::Delivered, None),
         Some(DeliveryOutcome::NotSent) => (ActOutcome::NotSent, detail),
         Some(DeliveryOutcome::Unknown) => (ActOutcome::Unknown, detail),
         // `state` never answers `used`: no event decided it.

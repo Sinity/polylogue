@@ -1152,7 +1152,9 @@ fn last_brief(
         .iter()
         .find(|delivery| {
             BRIEF_EVENTS.contains(&delivery.event)
-                && delivery.outcome() == Some(polylogue_model::DeliveryOutcome::Delivered)
+                && delivery
+                    .outcome()
+                    .is_some_and(polylogue_model::DeliveryOutcome::handed_over)
         })
         .map(|delivery| LastBrief {
             at: delivery.at,

@@ -763,3 +763,143 @@ fn a_session_without_subagents_takes_its_mail_once() {
         json!([{"id": delivery, "outcome": "delivered"}])
     );
 }
+
+/// One Claude Code hook event of s1 whose transcript is `transcript`;
+/// returns what the hook printed.
+fn hook_with_transcript(
+    env: &crate::Fixture,
+    root: &Path,
+    event: &str,
+    transcript: &Path,
+    agent: Option<&str>,
+) -> String {
+    let mut payload = json!({
+        "session_id": "s1",
+        "cwd": root,
+        "hook_event_name": event,
+        "transcript_path": transcript,
+        "tool_name": "Bash",
+        "tool_input": {"command": "true"},
+        "tool_response": {"stdout": "", "stderr": ""},
+        "tool_use_id": "t1",
+    });
+    if let Some(agent) = agent {
+        payload["agent_id"] = json!(agent);
+        payload["agent_type"] = json!("implementer");
+    }
+    String::from_utf8(claude_code_hook(env, event, &payload).stdout).unwrap()
+}
+
+fn append(path: &Path, line: &str) {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(file, "{line}").unwrap();
+}
+
+/// A message handed to the session's hook is `delivered`; once its
+/// reference appears in the session's own transcript after the hand-over,
+/// a later hook event of the session records `in_conversation`
+/// (agent-context.md, Deliveries). A reference that appears only in a
+/// subagent's transcript is not the session's.
+#[test]
+fn a_delivery_seen_in_the_recipients_own_transcript_is_in_conversation() {
+    let root = tempfile::tempdir().unwrap();
+    let (env, _daemon) = fixture(root.path(), "claude", "#!/bin/sh\nexit 99\n");
+    let transcripts = root.path().join("transcripts");
+    let subagents = transcripts.join("s1/subagents");
+    std::fs::create_dir_all(&subagents).unwrap();
+    let main = transcripts.join("s1.jsonl");
+    let child = subagents.join("agent-a1.jsonl");
+    append(
+        &main,
+        r#"{"type":"user","message":{"content":"Plan the release"}}"#,
+    );
+    append(
+        &child,
+        r#"{"type":"user","message":{"content":"Look at one part"}}"#,
+    );
+
+    let delivery = message_waiting_for_s1(root.path(), &env);
+    let printed = hook_with_transcript(&env, root.path(), "PostToolUse", &main, None);
+    assert!(
+        printed.contains(&format!("delivery:{delivery}")),
+        "{printed}"
+    );
+    let outcome = || delivery_outcome(&env, &delivery)[0]["outcome"].clone();
+    assert_eq!(outcome(), "delivered");
+
+    // The reference in a subagent's transcript, then an event of the
+    // subagent and one of s1 itself: neither is evidence for s1.
+    append(
+        &child,
+        &json!({"type": "attachment", "content": format!("Message (delivery:{delivery})")})
+            .to_string(),
+    );
+    hook_with_transcript(&env, root.path(), "PreToolUse", &main, Some("a1"));
+    hook_with_transcript(&env, root.path(), "PreToolUse", &main, None);
+    assert_eq!(outcome(), "delivered");
+
+    // The harness writes the hook's context into s1's transcript.
+    append(
+        &main,
+        &json!({"type": "attachment", "attachment": {"type": "hook_additional_context",
+            "content": [format!("Message from operator (delivery:{delivery})")]}})
+        .to_string(),
+    );
+    hook_with_transcript(&env, root.path(), "PreToolUse", &main, None);
+    assert_eq!(outcome(), "in_conversation");
+}
+
+/// Deliveries are changes on the archive side of the change feed: a
+/// program following it by position sees a message when it is recorded and
+/// again when its outcome changes (operations.md, The change feed).
+#[test]
+fn the_change_feed_carries_deliveries_and_their_outcomes() {
+    let root = tempfile::tempdir().unwrap();
+    let (env, _daemon) = fixture(root.path(), "claude", "#!/bin/sh\nexit 99\n");
+    let feed = |after: Option<&str>| {
+        let mut args = vec!["--json", "dev", "feed"];
+        if let Some(after) = after {
+            args.extend(["--after", after]);
+        }
+        let out = cli(&env, &args);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let lines: Vec<Value> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let position = lines
+            .iter()
+            .find_map(|line| {
+                line.pointer("/position")
+                    .filter(|_| line["type"] == "complete")
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or_else(|| panic!("no complete line in {lines:?}"))
+            .to_owned();
+        let deliveries: Vec<String> = lines
+            .iter()
+            .filter(|line| line["type"] == "change" && line["change"]["kind"] == "delivery")
+            .map(|line| line["change"]["ref"].as_str().unwrap().to_owned())
+            .collect();
+        (position, deliveries)
+    };
+    let (before, _) = feed(None);
+    let delivery = message_waiting_for_s1(root.path(), &env);
+    let (recorded, changed) = feed(Some(&before));
+    assert!(changed.contains(&delivery), "{changed:?}");
+    let (_, unchanged) = feed(Some(&recorded));
+    assert!(!unchanged.contains(&delivery), "{unchanged:?}");
+    tool_result(&env, root.path(), None);
+    assert_eq!(
+        delivery_outcome(&env, &delivery),
+        json!([{"id": delivery, "outcome": "delivered"}])
+    );
+    let (_, after_outcome) = feed(Some(&recorded));
+    assert!(after_outcome.contains(&delivery), "{after_outcome:?}");
+}

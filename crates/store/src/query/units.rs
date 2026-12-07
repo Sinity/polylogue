@@ -985,6 +985,10 @@ static CHANGES: UnitSpec = UnitSpec {
            FROM vanished_session rs \
          UNION ALL SELECT 'annotation', cn.id, NULL, cn.commit_number, NULL, NULL, NULL, cn.kind, pl_reference('annotation', cn.root) \
            FROM authored.annotation cn \
+         UNION ALL SELECT 'delivery', cd.id, NULL, \
+           MAX(cd.commit_number, COALESCE((SELECT MAX(ce.commit_number) FROM authored.delivery_event ce WHERE ce.delivery = cd.id), 0)), \
+           NULL, NULL, NULL, NULL, 'delivery:' || cd.id \
+           FROM authored.delivery cd \
 ) {r}",
     ),
     key: "({r}.kind || ':' || {r}.ref)",

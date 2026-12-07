@@ -23,6 +23,10 @@ fn the_state_is_the_furthest_stage_of_the_hand_over_in_any_order() {
     assert_eq!(state([Delivered, Unknown]), Some(Delivered));
     // A claimed message the hook could not write.
     assert_eq!(state([Unknown, NotSent]), Some(NotSent));
+    // A hook's receipt, then the reference seen in the recipient's own
+    // transcript.
+    assert_eq!(state([InConversation, Delivered]), Some(InConversation));
+    assert_eq!(state([Unknown, InConversation]), Some(InConversation));
     // A delivered headless run that then exited unsuccessfully.
     assert_eq!(state([Failed, Delivered]), Some(Failed));
     // A use record does not change whether the hand-over succeeded.

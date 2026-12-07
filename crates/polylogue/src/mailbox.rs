@@ -119,3 +119,88 @@ pub fn raised(dir: &Path, session: &SessionId) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+/// Deliveries a session's hook has written to its harness and not yet seen
+/// in the session's own transcript: `mailbox/<origin>/<session>.handed-over`,
+/// one JSON line per hand-over, beside the flag. Like the flag, the hook
+/// checks it with one `stat`; the file goes once every delivery in it has
+/// been seen or the session has no transcript to look in.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HandedOver {
+    /// The transcript the session's harness appends to.
+    pub transcript: PathBuf,
+    /// Where the transcript ended at the hand-over, then where the last
+    /// complete line read ended: the reference can only appear after it.
+    pub offset: u64,
+    pub deliveries: Vec<String>,
+}
+
+fn handed_over_path(dir: &Path, session: &SessionId) -> PathBuf {
+    let mut path = flag(dir, session).into_os_string();
+    path.push(".handed-over");
+    PathBuf::from(path)
+}
+
+/// Runs `change` over the session's handed-over record under an exclusive
+/// lock, so concurrent hooks of one session never lose a line; an empty
+/// result removes the file. `None` when there is no record.
+pub fn update_handed_over<T>(
+    dir: &Path,
+    session: &SessionId,
+    create: bool,
+    change: impl FnOnce(Vec<HandedOver>) -> (Vec<HandedOver>, T),
+) -> std::io::Result<Option<T>> {
+    use std::io::{Read as _, Seek as _, Write as _};
+    let path = handed_over_path(dir, session);
+    if !create && !path.exists() {
+        return Ok(None);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = loop {
+        let file = match std::fs::OpenOptions::new()
+            .create(create)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        file.lock()?;
+        // Another hook may have removed the file while this one waited for
+        // the lock; its lines then live in whatever file the path names now.
+        use std::os::unix::fs::MetadataExt as _;
+        let still_here = std::fs::metadata(&path)
+            .is_ok_and(|now| now.ino() == file.metadata().map_or(0, |held| held.ino()));
+        if still_here {
+            break file;
+        }
+        if !create {
+            return Ok(None);
+        }
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    let entries = text
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let (kept, value) = change(entries);
+    if kept.is_empty() {
+        std::fs::remove_file(&path)?;
+    } else {
+        let mut out = String::new();
+        for entry in &kept {
+            out.push_str(&serde_json::to_string(entry).map_err(std::io::Error::other)?);
+            out.push('\n');
+        }
+        file.set_len(0)?;
+        file.rewind()?;
+        file.write_all(out.as_bytes())?;
+    }
+    Ok(Some(value))
+}
