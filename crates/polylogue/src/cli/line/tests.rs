@@ -551,3 +551,56 @@ fn an_unbuilt_unit_name_is_refused_instead_of_searched() {
     }
     assert_eq!(parsed(&["\"pages\""]).first, FirstWord::QueryText);
 }
+
+#[test]
+fn an_unknown_leading_option_is_refused_instead_of_searched() {
+    let error = refused(&["--bogus"]);
+    assert_eq!(error.code, Code::BadRequest);
+    assert_eq!(error.message, "unknown option --bogus");
+    assert_eq!(error.position, Some(0));
+    assert_eq!(error.try_line, None);
+    // The stdin word and the literal marker are not options.
+    assert_eq!(parsed(&["-"]).first, FirstWord::Stdin);
+    assert_eq!(parsed(&["--", "--bogus"]).first, FirstWord::QueryText);
+}
+
+#[test]
+fn a_verb_option_written_before_the_selection_is_moved_after_its_verb() {
+    let error = refused(&["--format", "json", "runs where outcome:error"]);
+    assert_eq!(error.code, Code::BadRequest);
+    assert_eq!(
+        error.message,
+        "--format is an option of read; it goes after that verb"
+    );
+    assert_eq!(
+        error.try_line.as_deref(),
+        Some("polylogue 'runs where outcome:error' read --format json")
+    );
+    let error = refused(&["--format=jsonl", "sessions", "read", "--to", "out"]);
+    assert_eq!(
+        error.try_line.as_deref(),
+        Some("polylogue sessions read --format=jsonl --to out")
+    );
+}
+
+#[test]
+fn a_corrected_line_puts_a_verb_option_after_its_verb() {
+    let error = refused(&["repo:sinex", "since:7d", "--format", "json", "read"]);
+    assert_eq!(
+        error.try_line.as_deref(),
+        Some("polylogue 'repo:sinex since:7d' read --format json")
+    );
+    let error = refused(&["repo:sinex", "since:7d", "--format", "json"]);
+    assert_eq!(
+        error.try_line.as_deref(),
+        Some("polylogue 'repo:sinex since:7d' read --format json")
+    );
+    // Every suggested line parses.
+    for words in [
+        vec!["repo:sinex", "since:7d", "--format", "json", "read"],
+        vec!["--format", "json", "runs where outcome:error"],
+    ] {
+        let (line, _) = shell_arguments(&refused(&words).try_line.unwrap());
+        parsed(&line.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+}
