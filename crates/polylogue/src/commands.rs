@@ -547,7 +547,7 @@ pub static COMMANDS: &[Command] = &[
             "polylogue import /home/op/morrow/export.json --origin chatgpt",
             "polylogue import chatgpt --since 2026-01-01",
         ],
-        help: "Store explicit files, directories and bundles through the daemon. The typed report lists imported and already stored paths, classifications and refusals, packages and authored restoration counts, and for a Python Polylogue vector store what became of each vector. Primary authored restores awaiting confirmation are pending. One web chat's name (chatgpt, claude-ai, grok) has the browser extension import its history instead: one job per provider, --since, --cancel, --wait; a file named like one is ./chatgpt",
+        help: "Store explicit files, directories and bundles through the daemon. The typed report lists imported and already stored paths, classifications and refusals, packages and authored restoration counts, and for a Python Polylogue vector store what became of each vector. Primary authored restores awaiting confirmation are pending. One web chat's name (chatgpt, claude-ai, gemini, grok) has the browser extension import its history instead: one job per provider, --since, --cancel, --wait; a file named like one is ./chatgpt",
         reason: "Capture explicitly selected source bytes and restore the notes and other user records a bundle carries",
         latency: command_surface::LatencyClass::Aggregate,
         run: CommandRunner::Daemon(daemon::<H::Import>()),

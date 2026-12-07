@@ -48,7 +48,7 @@ function page(url, scripts, { html = "<body></body>", routes = {}, resources = [
     fetched.push({ href, init });
     const route = Object.entries(routes).find(([prefix]) => href.startsWith(prefix));
     if (!route) return respond(404, "{}");
-    const [status, body, headers] = route[1];
+    const [status, body, headers] = typeof route[1] === "function" ? route[1](init) : route[1];
     return respond(status, typeof body === "string" ? body : JSON.stringify(body), headers);
   };
   window.performance.getEntriesByType = () => resources.map((name) => ({ name }));
@@ -210,15 +210,87 @@ describe("the Grok page script", () => {
 });
 
 describe("the Gemini page script", () => {
-  it("captures the prompts and answers the page shows, in order", async () => {
-    const { window } = page("https://gemini.google.com/app/abc", ["content/gemini.js"], {
-      html: "<body><user-query><div class='message-content'>question</div></user-query><model-response><message-content>answer</message-content></model-response></body>",
+  const signedIn = `<script>window.WIZ_global_data = {"SNlM0e":"page-token","cfb2h":"build-1","FdrFJe":"-42"};</script>`;
+  const calls = "https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=";
+  // A `batchexecute` reply: length-prefixed arrays, the call's answer as JSON text.
+  const reply = (name, payload) => {
+    const entries = JSON.stringify([["wrb.fr", name, JSON.stringify(payload), null, null, null, "generic"], ["di", 31], ["af.httprm", 30, "1", 7]]);
+    const end = JSON.stringify([["e", 4, null, null, 120]]);
+    return `)]}'\n\n${entries.length}\n${entries}\n${end.length}\n${end}\n`;
+  };
+  const turn = (n, parent) => [
+    ["c_abc", `r_${n}`], parent ? ["c_abc", `r_${parent}`, `rc_${parent}`] : null,
+    [[`question ${n}`], 2, null, 0, "x"], [[[`rc_${n}`, [`answer ${n}`]]], null, null, `rc_${n}`], [1767225600 + n * 60, 0],
+  ];
+  const row = ["c_abc", "Fixture title", null, null, null, [1767225720, 500000000]];
+  const sentArgs = (init) => JSON.parse(JSON.parse(new URLSearchParams(init.body).get("f.req"))[0][0][1]);
+
+  it("reads a conversation through the page's data calls, every page of its turns", async () => {
+    const { window, fetched } = page("https://gemini.google.com/app/abc", ["content/gemini.js"], {
+      html: `<head>${signedIn}</head><body></body>`,
+      routes: {
+        [`${calls}hNvQHb`]: (init) => [200, sentArgs(init)[2] === "more"
+          ? reply("hNvQHb", [[turn(1)], null, null, []])
+          : reply("hNvQHb", [[turn(2, 1)], "more", null, []])],
+        [`${calls}MaZiqc`]: [200, reply("MaZiqc", [null, null, [row]])],
+      },
     });
     const answer = await window.polylogueProvider.fetchConversation(null);
-    expect(answer.info.session.turns).toEqual([
-      { provider_turn_id: null, role: "user", text: "question", ordinal: 0 },
-      { provider_turn_id: null, role: "assistant", text: "answer", ordinal: 1 },
-    ]);
+    expect(answer.status).toBe(200);
+    expect(answer.info).toEqual({ id: "abc", temporary: false, url: "https://gemini.google.com/app/abc" });
+    expect(JSON.parse(await answer.body.text())).toEqual({ conversation: row, turns: [turn(2, 1), turn(1)] });
+    const first = fetched[0];
+    expect(first.href).toBe(`${calls}hNvQHb&source-path=%2Fapp%2Fabc&hl=en&rt=c&bl=build-1&f.sid=-42`);
+    expect(first.init.method).toBe("POST");
+    expect(new URLSearchParams(first.init.body).get("at")).toBe("page-token");
+    expect(sentArgs(first.init)).toEqual(["c_abc", 100, null, 1, [1], [4, 12], null, 1]);
+    expect(sentArgs(fetched[1].init)[2]).toBe("more");
+  });
+
+  it("lists conversations newest first, continuing from the reply's position", async () => {
+    const { window, fetched } = page("https://gemini.google.com/app", ["content/gemini.js"], {
+      html: `<head>${signedIn}</head><body></body>`,
+      routes: { [`${calls}MaZiqc`]: [200, reply("MaZiqc", [null, "page-2", [row]])] },
+    });
+    const first = await window.polylogueProvider.list(null);
+    expect(first.info).toEqual({
+      conversations: [{ id: "abc", title: "Fixture title", updated_at: "2026-01-01T00:02:00.500Z" }],
+      next: "page-2", done: false, newest_first: true,
+    });
+    await window.polylogueProvider.list("page-2");
+    expect(sentArgs(fetched[1].init)).toEqual([60, "page-2", [null, null, 1, null, null, null, null, null, null, 1]]);
+  });
+
+  it("refuses a reply that holds no answer to the call", async () => {
+    const { window } = page("https://gemini.google.com/app", ["content/gemini.js"], {
+      html: `<head>${signedIn}</head><body></body>`,
+      routes: { [`${calls}MaZiqc`]: [200, ")]}'\n\n12\n[[\"di\",31]]\n"] },
+    });
+    expect(await window.polylogueProvider.list(null)).toEqual({ status: 502, error: "gemini_reply_unreadable" });
+  });
+
+  it("reads the prompts and answers the page shows when the data call is refused", async () => {
+    const { window } = page("https://gemini.google.com/app/abc", ["content/gemini.js"], {
+      html: `<head>${signedIn}</head><body><nav><a href="/app/abc">Shown title</a></nav>`
+        + "<user-query><div class='message-content'>question</div></user-query><model-response><message-content>answer</message-content></model-response></body>",
+      routes: { [`${calls}hNvQHb`]: [403, ""] },
+    });
+    const answer = await window.polylogueProvider.fetchConversation(null);
+    expect(answer.body).toBeUndefined();
+    expect(answer.info.session).toEqual({
+      provider: "gemini", provider_session_id: "abc", title: "Shown title",
+      turns: [
+        { provider_turn_id: null, role: "user", text: "question", ordinal: 0 },
+        { provider_turn_id: null, role: "assistant", text: "answer", ordinal: 1 },
+      ],
+    });
+  });
+
+  it("is signed out without the page's token, and reads nothing it does not show", async () => {
+    const { window, fetched } = page("https://gemini.google.com/app/abc", ["content/gemini.js"]);
+    expect(await window.polylogueProvider.fetchConversation("other")).toEqual({ status: 401, error: "signed_out" });
+    expect(await window.polylogueProvider.list(null)).toEqual({ status: 401, error: "signed_out" });
+    expect(fetched).toEqual([]);
   });
 });
 

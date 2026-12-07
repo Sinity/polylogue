@@ -7,12 +7,14 @@
 //!
 //! Messages are named by their content (docs/archive.md), which a later
 //! Takeout repeats; a cell with no conversation link is a session of its
-//! own. Responses are HTML in the export and are kept as text.
+//! own. Responses are HTML in the export and are kept as text. The browser
+//! extension's capture of a conversation is read by [`capture`].
 
 /// Version of the rows this module produces.
 pub const VERSION: u32 = 1;
 
 parser_modules! {
+    pub(crate) mod capture;
     mod stream;
 }
 
