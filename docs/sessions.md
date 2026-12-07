@@ -64,7 +64,7 @@ Links between sessions come only from explicit markers in the sources, in one cl
 
 | `kind` | Meaning | Typical evidence |
 |---|---|---|
-| `spawn` | a subagent or delegated session started by a call in the parent | Claude Task or Agent `toolUseID` and the subagent file; Codex `agent_path`; Grok subagent files |
+| `spawn` | a subagent or delegated session started by a call in the parent | Claude Task or Agent `toolUseID` and the subagent file; Codex `agent_path`; Grok subagent files; the calling session a direct API run records |
 | `fork` | a session sharing its parent's prefix up to a branch point | Claude `--fork-session`; Codex fork records |
 | `continuation` | the same work continued in a new session after the parent's context was compacted or exhausted | the provider's continuation marker |
 | `resume` | a provider resume of an earlier session in a new session | Claude `resumeSessionId`; Codex resume records |

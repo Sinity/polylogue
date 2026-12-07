@@ -969,6 +969,27 @@ pub static ORIGINS: &[OriginSpec] = &[
         ..LIVE
     },
     OriginSpec {
+        // A capture record's shape is shared by every capture lane, so a
+        // file outside the client's directory is read only when named.
+        import: Import {
+            alone: StandaloneRule::Named,
+            member: None,
+            holds_package: always,
+        },
+        name: crate::direct_llm_api::ORIGIN,
+        parts: parts!(
+            crate::direct_llm_api::PART,
+            crate::claude_code::PART,
+            crate::inline_bytes::PART,
+            crate::openai_chat::PART
+        ),
+        root: crate::direct_llm_api::ROOT,
+        locations: crate::direct_llm_api::LOCATIONS,
+        recognize: crate::direct_llm_api::recognize,
+        open: crate::direct_llm_api::open,
+        ..LIVE
+    },
+    OriginSpec {
         import: Import::NOT_IMPORTED,
         name: TOOL_CONTEXT,
         support: Support::NoParser,
