@@ -9,12 +9,6 @@ command = ["env"]
 inherit = ["HOME", "USER", "PATH", "LANG", "XDG_RUNTIME_DIR", "SCCACHE_CLIENT", "SCCACHE_DIR", "SCCACHE_SERVER_UDS"]
 unset = ["CARGO_TARGET_DIR", "PYTHONPATH", "PYTHONHOME"]
 
-[environment.values]
-# Operations that agents run many at once share CPU and memory with each
-# other. `compile` and `check` run one build at a time and get more: the
-# number set on each, chosen for this job plane's machine (logical CPUs, with
-# room left for memory and for the desktop).
-CARGO_BUILD_JOBS = "2"
 # `compile` re-checks the same packages after small edits and uses the dev
 # profile's incremental setting. Focused runs reuse the checkout's incremental
 # state. Broad checks use the shared compiler cache.
@@ -23,33 +17,29 @@ CARGO_BUILD_JOBS = "2"
 description = "Formatting and strict Clippy"
 exec = ["dev/shell", "cargo", "run", "--locked", "--quiet", "-p", "xtask", "--", "fast"]
 pool = "compile"
-environment = { CARGO_BUILD_JOBS = "4", CARGO_INCREMENTAL = "0" }
+environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
 timeout_seconds = 1800
 scratch = "nvme"
-unit_properties = ["MemoryHigh=8G"]
 
 [operations.compile]
 description = "Type-check while writing: selected packages and targets, e.g. -p <package> --tests; pass further Cargo check arguments"
 exec = ["dev/shell", "cargo", "check", "--locked"]
 arguments = "required"
 pool = "compile"
-environment = { CARGO_BUILD_JOBS = "10" }
 result = "exit"
 timeout_seconds = 1800
 scratch = "nvme"
-unit_properties = ["MemoryHigh=16G"]
 
 [operations.check]
 description = "Formatting, Clippy and all tests in one batch build: to reproduce a failure the hosted check reported, or to verify a batch of changes"
 exec = ["dev/shell", "cargo", "run", "--locked", "-p", "xtask", "--", "check"]
 pool = "bulk"
-environment = { CARGO_BUILD_JOBS = "10", CARGO_INCREMENTAL = "0" }
+environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
 timeout_seconds = 7200
 scratch = "tmpfs"
 cache = "none"
-unit_properties = ["MemoryHigh=16G"]
 
 [operations.scenarios]
 description = "End-to-end runs of the real daemon, CLI and MCP server over synthetic archives"
@@ -60,7 +50,6 @@ result = "exit"
 timeout_seconds = 1800
 scratch = "tmpfs"
 cache = "none"
-unit_properties = ["MemoryHigh=8G"]
 
 [operations.focused]
 description = "Run selected tests with the checkout's incremental target. Use --cached for a compiler-cache build or --target-dir PATH to override the target, then pass -p, a test target and -E"
@@ -71,13 +60,12 @@ environment = { CARGO_INCREMENTAL = "1" }
 result = "exit"
 timeout_seconds = 3600
 scratch = "tmpfs"
-unit_properties = ["MemoryHigh=8G"]
 
 [operations.land_queue]
 description = "The landing queue: test ready pull requests in batches on master's tip and merge green batches (dev/land --queue)"
 exec = ["dev/land", "--queue"]
 # Long-lived and light (gh and git calls only): the pool for long-running
-# development dependencies, no time limit, no memory reservation.
+# development dependencies, no time limit.
 pool = "service"
 result = "exit"
 timeout_seconds = 0
@@ -103,12 +91,11 @@ result = "exit"
 timeout_seconds = 1800
 scratch = "nvme"
 cache = "none"
-unit_properties = ["MemoryHigh=8G"]
 
 [operations.measure]
-description = "A measurement in the one-at-a-time measure queue: a benchmark (cargo run --locked --release -p xtask -- bench ...), an archive rebuild with a prebuilt binary, or a measurement driver; with a 6 GiB memory high watermark and a 7 GiB ceiling"
-# Paid embedding calls stay off; measurements yield to interactive work.
-exec = ["dev/shell", "env", "-u", "VOYAGE_API_KEY", "ionice", "-c", "2", "-n", "7", "nice", "-n", "10"]
+description = "A measurement in the one-at-a-time measure queue: a benchmark (cargo run --locked --release -p xtask -- bench ...), an archive rebuild with a prebuilt binary, or a measurement driver"
+# Paid embedding calls stay off.
+exec = ["dev/shell", "env", "-u", "VOYAGE_API_KEY"]
 arguments = "required"
 pool = "measure"
 environment = { CARGO_INCREMENTAL = "0" }
@@ -116,7 +103,6 @@ result = "exit"
 timeout_seconds = 10800
 scratch = "nvme"
 cache = "none"
-unit_properties = ["CPUWeight=20", "IOWeight=20", "MemoryHigh=6G", "MemoryMax=7G", "MemorySwapMax=2G"]
 
 [operations.fmt]
 description = "Format the workspace"
