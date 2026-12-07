@@ -46,13 +46,13 @@ fn appends_read_one_by_one_match_one_whole_parse_and_citations() {
     }
     {
         let (mut engine, _lock) = crate::import::tests::engine(&full, 4096);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");
     }
     for bytes in &pieces {
         resumed.append("keyed.jsonl", std::str::from_utf8(bytes).unwrap());
         let (mut engine, _lock) = crate::import::tests::engine(&resumed, 4096);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");
     }
     let snapshot = |home: &ClaudeHome| {

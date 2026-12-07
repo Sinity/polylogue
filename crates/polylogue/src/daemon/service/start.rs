@@ -329,7 +329,7 @@ pub(crate) fn start_with_prepared_index(
         serving_writer: Arc::new(std::sync::RwLock::new(writes)),
         loop_tx: Mutex::new(tx.clone()),
         status: Arc::clone(&status),
-        captures_sources: settings.reads_sources,
+        captures_sources: settings.captures,
         started: Instant::now(),
         state_dir: settings.state_dir(),
         notice_rules: Mutex::new(serde_json::Value::Null),

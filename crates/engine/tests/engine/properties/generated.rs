@@ -7,6 +7,7 @@
 
 mod generate;
 mod oracle;
+mod schedule;
 
 use polylogue_model::{SessionId, bundle::Record};
 use polylogue_store::{Archive, Reader};
@@ -231,7 +232,7 @@ fn run_all_at_once(c: &Corpus) -> ClaudeHome {
     let w = ClaudeHome::new();
     write_whole(&w, c);
     let (mut e, lock) = w.engine(64 << 20);
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     settle(&e);
     drop((e, lock));
@@ -267,7 +268,7 @@ impl InFewPasses {
     }
 
     fn pass(&mut self) {
-        assert!(self.engine.run_pass().unwrap().errors.is_empty());
+        assert!(self.engine.run_until_idle().unwrap().errors.is_empty());
     }
 
     /// What differs between the index `w` built as its files arrived and
@@ -278,7 +279,7 @@ impl InFewPasses {
         self.pass();
         if let Some(export) = export {
             let report = self.engine.import(&[export.to_owned()]).unwrap();
-            assert!(report.pass.errors.is_empty());
+            assert!(report.work.errors.is_empty());
             self.pass();
         }
         settle(&self.engine);
@@ -367,9 +368,9 @@ proptest! {
         let w = ClaudeHome::new();
         write_whole(&w, &c);
         let (mut e, _lock) = w.engine(64 << 20);
-        prop_assert!(e.run_pass().unwrap().errors.is_empty());
+        prop_assert!(e.run_until_idle().unwrap().errors.is_empty());
         let first = view(&w);
-        let again = e.run_pass().unwrap();
+        let again = e.run_until_idle().unwrap();
         prop_assert_eq!(again.inputs_changed, 0);
         prop_assert_eq!(again.bytes_read, 0);
         prop_assert_eq!(&view(&w), &first);
@@ -378,7 +379,7 @@ proptest! {
         for (name, lines) in &c.files {
             fs::write(second.join(name), lines.concat()).unwrap();
         }
-        prop_assert!(e.run_pass().unwrap().errors.is_empty());
+        prop_assert!(e.run_until_idle().unwrap().errors.is_empty());
         prop_assert_eq!(&view(&w), &first);
     }
 
@@ -402,9 +403,9 @@ proptest! {
         }
         w.append(name, &lines[..k].concat());
         let (mut e, _lock) = w.engine(64 << 20);
-        prop_assert!(e.run_pass().unwrap().errors.is_empty());
+        prop_assert!(e.run_until_idle().unwrap().errors.is_empty());
         w.append(name, &lines[k..].concat());
-        let pass = e.run_pass().unwrap();
+        let pass = e.run_until_idle().unwrap();
         prop_assert!(pass.errors.is_empty());
         let checked = if k < lines.len() {
             lines.iter().map(String::len).sum::<usize>() as u64
@@ -437,7 +438,7 @@ proptest! {
         for i in idx {
             let (name, lines) = &c.files[i];
             w.append(name, &lines.concat());
-            prop_assert!(e.run_pass().unwrap().errors.is_empty());
+            prop_assert!(e.run_until_idle().unwrap().errors.is_empty());
         }
         settle(&e);
         drop((e, lock));
@@ -460,7 +461,7 @@ proptest! {
         }
         delete_index(&w.root);
         let (mut e, lock) = w.engine(64 << 20);
-        prop_assert!(e.run_pass().unwrap().errors.is_empty());
+        prop_assert!(e.run_until_idle().unwrap().errors.is_empty());
         drop((e, lock));
         prop_assert_eq!(&view(&w), &before);
         // A deleted provider file is observed gone once; the rebuild itself
@@ -553,11 +554,11 @@ proptest! {
         write_whole(&at_once, &c);
         {
             let (mut e, _lock) = at_once.engine(64 << 20);
-            prop_assert!(e.run_pass().unwrap().errors.is_empty());
+            prop_assert!(e.run_until_idle().unwrap().errors.is_empty());
             if imported.is_some() {
                 let report = e.import(&[write_export(&at_once)]).unwrap();
-                prop_assert!(report.pass.errors.is_empty());
-                prop_assert!(e.run_pass().unwrap().errors.is_empty());
+                prop_assert!(report.work.errors.is_empty());
+                prop_assert!(e.run_until_idle().unwrap().errors.is_empty());
             }
             settle(&e);
         }
@@ -580,7 +581,7 @@ proptest! {
             let (e, _) = engine.as_mut().unwrap();
             if imported.is_some_and(|at| at % idx.len() == arrival) {
                 let report = e.import(&[write_export(&w)]).unwrap();
-                prop_assert!(report.pass.errors.is_empty());
+                prop_assert!(report.work.errors.is_empty());
             }
             let contents: Vec<&[String]> = match rewritten {
                 Some((file, back)) if file % c.files.len() == *i && lines.len() > 1 => {
@@ -600,7 +601,7 @@ proptest! {
                 } else {
                     fs::write(w.file(name), lines.concat()).unwrap();
                 }
-                prop_assert!(e.run_pass().unwrap().errors.is_empty());
+                prop_assert!(e.run_until_idle().unwrap().errors.is_empty());
                 if saves > 1 {
                     // The other archive reads these contents too, with
                     // every file that has arrived so far.

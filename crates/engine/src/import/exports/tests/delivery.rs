@@ -9,36 +9,60 @@ fn source() -> Vec<u8> {
     serde_json::to_vec(&vec![newer, older]).unwrap()
 }
 
-fn plan(home: &ClaudeHome, bytes: &[u8]) -> (Engine, polylogue_store::ArchiveLock, ParseWork) {
+use crate::parse::Pending;
+use polylogue_store::blobs::StoredChain;
+
+/// An export stored and read as due, with its stored chain.
+struct Stored {
+    due: Pending,
+    chain: StoredChain,
+}
+
+impl Stored {
+    fn path(&self) -> &std::path::Path {
+        self.due.path.as_deref().unwrap()
+    }
+}
+
+fn plan(home: &ClaudeHome, bytes: &[u8]) -> (Engine, polylogue_store::ArchiveLock, Stored) {
     let path = home.dir.path().join("conversations.json");
     fs::write(&path, bytes).unwrap();
     let (mut engine, lock) = engine(home, 16);
     let captured =
         StagedImport::stream(&engine.archive, &mut fs::File::open(&path).unwrap()).unwrap();
     let origin = polylogue_sources::origin::by_name("chatgpt").unwrap();
-    let mut plan = engine
-        .import_plan(&path, origin, captured, None, &mut ImportReport::default())
+    let due = engine
+        .import_pending(&path, origin, captured, None, &mut ImportReport::default())
         .unwrap()
         .unwrap();
-    engine.load_stored(&mut plan).unwrap();
-    (engine, lock, plan)
+    let chain = engine
+        .archive
+        .stored_chain(&due.input.id, due.chain, due.stored)
+        .unwrap();
+    (engine, lock, Stored { due, chain })
 }
 
-fn parser(plan: &ParseWork) -> Box<dyn ExportParser> {
-    let Some(polylogue_sources::Parse::Export(parser)) = (plan.origin.open)(&plan.path) else {
+fn parser(plan: &Stored) -> Box<dyn ExportParser> {
+    let Some(polylogue_sources::Parse::Export(parser)) = (plan.due.origin.open)(plan.path()) else {
         panic!("native export parser missing")
     };
     parser
 }
 
-fn collect(engine: &Engine, plan: &ParseWork) -> Vec<ParsePart> {
+fn collect(engine: &Engine, plan: &Stored) -> Vec<ParsePart> {
     let mut steps = Vec::new();
-    parse_export(plan, &mut *parser(plan), &engine.blobs, |item| {
-        let (mut step, cursor) = item.into_parse(plan, &engine.blobs)?;
-        step.prepare();
-        steps.push(step);
-        Ok(cursor)
-    })
+    parse_export(
+        &plan.due,
+        &plan.chain,
+        &mut *parser(plan),
+        &engine.blobs,
+        |item| {
+            let (mut step, cursor) = item.into_parse(&plan.due, &plan.chain, &engine.blobs)?;
+            step.prepare();
+            steps.push(step);
+            Ok(cursor)
+        },
+    )
     .unwrap();
     steps
 }
@@ -103,25 +127,31 @@ fn delivery_order_keeps_nonmonotone_physical_item_ranges() {
 }
 
 #[test]
-fn interrupted_delivery_replays_the_same_sealed_prefix_from_archived_bytes() {
+fn interrupted_delivery_delivers_the_same_sealed_prefix_again_from_archived_bytes() {
     let home = ClaudeHome::new();
     let raw = source();
     let (engine, _lock, plan) = plan(&home, &raw);
     let mut prefix = Vec::new();
     let mut first_item = true;
-    let result = parse_export(&plan, &mut *parser(&plan), &engine.blobs, |item| {
-        let (mut step, cursor) = item.into_parse(&plan, &engine.blobs)?;
-        step.prepare();
-        let delivery = step.delivery.unwrap();
-        if matches!(delivery.source, ExportDeliverySource::Item { .. }) {
-            if !first_item {
-                return Err(std::io::Error::other("synthetic interrupted callback").into());
+    let result = parse_export(
+        &plan.due,
+        &plan.chain,
+        &mut *parser(&plan),
+        &engine.blobs,
+        |item| {
+            let (mut step, cursor) = item.into_parse(&plan.due, &plan.chain, &engine.blobs)?;
+            step.prepare();
+            let delivery = step.delivery.unwrap();
+            if matches!(delivery.source, ExportDeliverySource::Item { .. }) {
+                if !first_item {
+                    return Err(std::io::Error::other("synthetic interrupted callback").into());
+                }
+                first_item = false;
             }
-            first_item = false;
-        }
-        prefix.push(delivery);
-        Ok(cursor)
-    });
+            prefix.push(delivery);
+            Ok(cursor)
+        },
+    );
     let Err(error) = result else {
         panic!("the interrupted callback did not stop the parse");
     };
@@ -141,9 +171,9 @@ fn interrupted_delivery_replays_the_same_sealed_prefix_from_archived_bytes() {
             .iter()
             .all(|delivery| !matches!(delivery.source, ExportDeliverySource::Complete { .. }))
     );
-    fs::remove_file(&plan.path).unwrap();
-    let replay = collect(&engine, &plan);
-    let deliveries: Vec<_> = replay.iter().map(|step| step.delivery.unwrap()).collect();
+    fs::remove_file(plan.path()).unwrap();
+    let again = collect(&engine, &plan);
+    let deliveries: Vec<_> = again.iter().map(|step| step.delivery.unwrap()).collect();
     assert_eq!(&deliveries[..prefix.len()], prefix.as_slice());
     assert!(matches!(
         deliveries.last().unwrap().source,
@@ -210,17 +240,22 @@ fn malformed_scan_refuses_once_without_a_checkpoint() {
         let home = ClaudeHome::new();
         let raw =
             format!("[{{\"id\":\"valid-prefix\",\"mapping\":{{}},\"current_node\":null}}{suffix}");
-        let (mut engine, _lock, mut plan) = plan(&home, raw.as_bytes());
+        let (mut engine, _lock, plan) = plan(&home, raw.as_bytes());
         let steps = collect(&engine, &plan);
         assert_eq!(steps.len(), 1);
         assert_refusal(&steps[0]);
-        let mut pass = Pass::default();
+        let mut pass = Report::default();
         let mut export = parser(&plan);
-        engine
-            .execute_export(&mut plan, &mut *export, &mut pass)
-            .unwrap();
-        assert_eq!(plan.parse_pos, 0);
-        assert!(plan.failed && plan.failure_recorded);
+        let (path, input) = (plan.path().to_path_buf(), plan.due.input.id.clone());
+        let parsed = engine.execute_export(plan.due, &mut *export, &mut pass);
+        // The refusal is the export's one part: the parse ends with it
+        // recorded as the chain's state.
+        assert!(
+            matches!(parsed.end, crate::parse::End::Done),
+            "{:?}",
+            parsed.end
+        );
+        engine.writer.flush().unwrap();
         assert_eq!(
             home.count(
                 "SELECT count(*) AS n FROM parse_state WHERE failure_kind='refused' AND failure_detail IS NOT NULL AND state='failed'"
@@ -254,12 +289,12 @@ fn malformed_scan_refuses_once_without_a_checkpoint() {
             wire.coverage[0].status(),
             polylogue_store::wire_shapes::ParseStatus::Refused
         );
-        fs::remove_file(&plan.path).unwrap();
+        fs::remove_file(&path).unwrap();
         let (progress, stored) = {
             let reader = engine.reads.reader().unwrap();
-            let progress = reader.latest_chain(&plan.input.id).unwrap().unwrap();
+            let progress = reader.latest_chain(&input).unwrap().unwrap();
             let stored = reader
-                .stored_chain(&plan.input.id, progress.chain, progress.stored)
+                .stored_chain(&input, progress.chain, progress.stored)
                 .unwrap();
             (progress, stored)
         };
@@ -273,25 +308,17 @@ fn malformed_scan_refuses_once_without_a_checkpoint() {
             home.count("SELECT count(*) AS n FROM inputs.blob"),
             home.count("SELECT sum(length) AS n FROM inputs.extent"),
         ];
-        // A replacement is planned from the archive's immutable chain,
-        // independently of the original import plan's capture outcome.
-        let mut replacement = ParseWork::stored(
-            plan.path,
-            plan.origin,
-            plan.input,
-            progress.chain,
-            progress.stored,
-            0,
-            pool::Bytes::Stored(Arc::new(stored)),
-            engine.config.chunk,
+        // Under another parser version the refusal is read again from the
+        // archive's chain, with the source gone, and replaces the state.
+        assert_eq!(
+            polylogue_store::fixture::older_parse(&engine.archive, "chatgpt")
+                .unwrap()
+                .0,
+            1
         );
-        replacement.work = crate::plan::Work::Replace;
-        let mut replay = Pass::default();
-        engine
-            .execute_plans(vec![replacement], &mut replay)
-            .unwrap();
-        assert!(replay.errors.is_empty(), "{replay:?}");
-        assert_eq!(replay.bytes_stored, 0);
+        let again = engine.run_until_idle().unwrap();
+        assert!(again.errors.is_empty(), "{again:?}");
+        assert_eq!(again.bytes_stored, 0);
         assert!(pass.errors.is_empty(), "{pass:?}");
         assert_eq!(
             [
@@ -367,15 +394,20 @@ fn successful_short_scans_cannot_complete_even_after_a_full_rewound_pass() {
         let raw = source();
         let (engine, _lock, plan) = plan(&home, &raw);
         let mut steps = Vec::new();
-        let read = parse_export(&plan, &mut ShortSuccess { rewind }, &engine.blobs, |item| {
-            let (mut step, cursor) = item.into_parse(&plan, &engine.blobs)?;
-            step.prepare();
-            steps.push(step);
-            Ok(cursor)
-        })
+        let read = parse_export(
+            &plan.due,
+            &plan.chain,
+            &mut ShortSuccess { rewind },
+            &engine.blobs,
+            |item| {
+                let (mut step, cursor) = item.into_parse(&plan.due, &plan.chain, &engine.blobs)?;
+                step.prepare();
+                steps.push(step);
+                Ok(cursor)
+            },
+        )
         .unwrap();
-        assert!(!read.complete);
-        assert_eq!(read.bytes_read, u64::from(rewind) * raw.len() as u64 + 1);
+        assert_eq!(read, u64::from(rewind) * raw.len() as u64 + 1);
         assert_eq!(steps.len(), 1);
         assert_refusal(&steps[0]);
     }
@@ -408,9 +440,9 @@ fn changed_executable_extends_the_committed_export_prefix_without_recounting() {
         let report = engine.import(std::slice::from_ref(&path)).unwrap();
         fault::clear();
         assert!(report.refused.is_empty(), "{report:?}");
-        assert_eq!(report.pass.errors.len(), 1, "{report:?}");
+        assert_eq!(report.work.errors.len(), 1, "{report:?}");
         assert!(
-            report.pass.errors[0]
+            report.work.errors[0]
                 .to_string()
                 .contains("injected panic at parse"),
             "{report:?}"
@@ -432,7 +464,7 @@ fn changed_executable_extends_the_committed_export_prefix_without_recounting() {
     };
     fs::remove_file(&path).unwrap();
     let (mut engine, _lock) = engine(&home, 16);
-    let unchanged = engine.run_pass().unwrap();
+    let unchanged = engine.run_until_idle().unwrap();
     assert!(unchanged.errors.is_empty(), "{unchanged:?}");
     assert_eq!(unchanged.bytes_read, 0, "{unchanged:?}");
     assert_eq!(texts(&home, "chatgpt:old"), ["old body"]);
@@ -442,7 +474,7 @@ fn changed_executable_extends_the_committed_export_prefix_without_recounting() {
         2
     );
     polylogue_store::fixture::older_parse(&engine.archive, "chatgpt").unwrap();
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(pass.bytes_stored, 0, "{pass:?}");
     assert_eq!(texts(&home, "chatgpt:old"), ["old body"]);
@@ -465,7 +497,7 @@ fn changed_executable_extends_the_committed_export_prefix_without_recounting() {
             .unwrap(),
         Some(old_commit)
     );
-    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
     assert_eq!(
         home.count("SELECT sum(used+skipped+unreadable) AS n FROM parse_state"),
         4

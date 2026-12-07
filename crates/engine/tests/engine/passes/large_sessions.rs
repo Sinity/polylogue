@@ -19,7 +19,7 @@ fn a_session_past_the_parameter_limit_exports_whole() {
     w.append("big.jsonl", &lines);
     w.append("small.jsonl", &user("s1", "small", "kept"));
     let (mut e, _lock) = w.engine(64 << 20);
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
 
     let export = w.export("claude-code:big");

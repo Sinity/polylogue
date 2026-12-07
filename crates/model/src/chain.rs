@@ -121,10 +121,6 @@ impl<Continuation> ChainState<Continuation> {
 pub struct ChainFacts {
     /// The chain's stored length.
     pub stored: u64,
-    /// A newer chain of the input known to begin with all of this one.
-    pub repeated_by: Option<i64>,
-    /// Records ending at or before this byte are a newer chain's.
-    pub own_from: u64,
     /// The parser version of the chain's origin; `None`: it has no parser.
     pub parser: Option<String>,
     /// An import or export member: the end of its bytes ends its last
@@ -142,20 +138,14 @@ pub enum ParseNeed {
     },
     /// Parse from the first byte and replace the parse whole.
     Whole,
-    /// A newer chain repeats it: its parse goes.
-    Remove,
 }
 
 /// The one answer to whether a chain is pending. A chain is read when its
 /// stored length or its parser's version differs from what its state
-/// names, and for no other cause; a repeated chain has no parse.
+/// names, or when it is finished and its state still waits at a suffix
+/// (the end of a finished chain's bytes ends its last record), and for no
+/// other cause.
 pub fn parse_need<Continuation>(state: &ChainState<Continuation>, facts: &ChainFacts) -> ParseNeed {
-    if facts.repeated_by.is_some() {
-        return match state {
-            ChainState::Unparsed => ParseNeed::No,
-            _ => ParseNeed::Remove,
-        };
-    }
     let Some(parser) = facts.parser.as_deref() else {
         return ParseNeed::No;
     };
@@ -167,6 +157,19 @@ pub fn parse_need<Continuation>(state: &ChainState<Continuation>, facts: &ChainF
         {
             ParseNeed::Whole
         }
+        // The chain became finished after it was parsed with a record
+        // still being written: that record is now whole.
+        ChainState::Parsed {
+            parsed_to,
+            seen_to,
+            resume: Some(_),
+            ..
+        } if facts.finished && parsed_to < seen_to && *seen_to == facts.stored => {
+            ParseNeed::Extend { from: *parsed_to }
+        }
+        ChainState::Parsed {
+            parsed_to, seen_to, ..
+        } if facts.finished && parsed_to < seen_to && *seen_to == facts.stored => ParseNeed::Whole,
         ChainState::Parsed { seen_to, .. } | ChainState::Failed { seen_to, .. }
             if *seen_to == facts.stored =>
         {
@@ -186,8 +189,6 @@ pub fn parse_need<Continuation>(state: &ChainState<Continuation>, facts: &ChainF
 pub enum ChainStatus {
     /// Due a parse.
     Parsing,
-    /// A newer chain of its input repeats it.
-    Repeated,
     /// Its origin has no parser.
     NoParser,
     Done,
@@ -222,7 +223,6 @@ impl ChainStatus {
     pub fn name(&self) -> ChainStatusName {
         match self {
             Self::Parsing => ChainStatusName::Parsing,
-            Self::Repeated => ChainStatusName::Repeated,
             Self::NoParser => ChainStatusName::NoParser,
             Self::Done => ChainStatusName::Done,
             Self::Waiting { .. } => ChainStatusName::Waiting,
@@ -235,9 +235,6 @@ impl ChainStatus {
 /// How a chain is shown: due is `parsing` whatever its state; otherwise
 /// its state at the stored length.
 pub fn status<Continuation>(state: &ChainState<Continuation>, facts: &ChainFacts) -> ChainStatus {
-    if facts.repeated_by.is_some() {
-        return ChainStatus::Repeated;
-    }
     if facts.parser.is_none() {
         // A file kept as its bytes can still carry why it could not be read
         // as what it looked like (a damaged archive): that is its status.

@@ -35,9 +35,9 @@ fn otlp_disk_ordering_and_refused_prefix_stays_out_after_index_deletion() {
         polylogue_testkit::install_empty_index(&mut e);
         let imported = e.import(std::slice::from_ref(&original)).unwrap();
         assert!(imported.refused.is_empty(), "{imported:?}");
-        assert!(imported.pass.errors.is_empty(), "{imported:?}");
-        assert!(imported.pass.bytes_read >= fs::metadata(&original).unwrap().len());
-        assert_eq!(imported.pass.messages_written, 40, "{imported:?}");
+        assert!(imported.work.errors.is_empty(), "{imported:?}");
+        assert!(imported.work.bytes_read >= fs::metadata(&original).unwrap().len());
+        assert_eq!(imported.work.messages_written, 40, "{imported:?}");
         for i in 0..40 {
             let messages = messages_of(&w.root, &format!("otel-genai:case-{i}"));
             assert_eq!(messages.len(), 1, "case {i}; import {imported:?}");
@@ -49,17 +49,17 @@ fn otlp_disk_ordering_and_refused_prefix_stays_out_after_index_deletion() {
             .collect::<Vec<_>>();
         let repeated = e.import(std::slice::from_ref(&original)).unwrap();
         assert!(repeated.imported.is_empty());
-        assert!(repeated.pass.errors.is_empty());
+        assert!(repeated.work.errors.is_empty());
     }
     fs::remove_file(original).unwrap();
     delete_index(&w.root);
     let (mut e, _lock) = w.engine(64);
-    let rebuilt = e.run_pass().unwrap();
+    let rebuilt = e.run_until_idle().unwrap();
     assert!(rebuilt.errors.is_empty(), "{:?}", rebuilt.errors);
     let actual = (0..40)
         .map(|i| w.export(&format!("otel-genai:case-{i}")))
         .collect::<Vec<_>>();
     assert_eq!(actual, expected);
     assert!(messages_of(&w.root, "otel-genai:case-999").is_empty());
-    assert_eq!(e.run_pass().unwrap().bytes_read, 0);
+    assert_eq!(e.run_until_idle().unwrap().bytes_read, 0);
 }

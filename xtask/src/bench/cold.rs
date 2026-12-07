@@ -865,7 +865,7 @@ pub fn import_incomplete(code: Option<i32>, reply: &Value) -> bool {
         || !report.is_object()
         || [
             &report["refused"],
-            &report["pass"]["errors"],
+            &report["work"]["errors"],
             &report["readable"]["failed"],
         ]
         .iter()

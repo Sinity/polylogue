@@ -16,7 +16,7 @@ pub(super) struct Changes {
     pub paths: BTreeSet<PathBuf>,
     /// A full scan of every source is needed.
     pub full: bool,
-    /// Watcher errors, which the pass forwards into its report.
+    /// Watcher errors, for the loop's report.
     pub errors: Vec<polylogue_model::Failure>,
 }
 
@@ -51,12 +51,18 @@ pub(super) struct Roots {
     watcher: RecommendedWatcher,
     active: BTreeMap<PathBuf, bool>,
     changes: Arc<Mutex<Changes>>,
-    deferred: Changes,
     retry: bool,
+    /// What a test does each time the watches have been made.
+    #[cfg(test)]
+    watched: Option<Box<dyn FnMut() + Send>>,
 }
 
 impl Roots {
-    pub fn new(config: &Config, wake: Sender<LoopMsg>) -> notify::Result<Self> {
+    pub fn new(
+        config: &Config,
+        wake: Sender<LoopMsg>,
+        stop: &polylogue_store::cancellation::Cancellation,
+    ) -> notify::Result<Self> {
         let changes = Arc::new(Mutex::new(Changes::default()));
         let recorded = Arc::clone(&changes);
         let watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
@@ -71,56 +77,26 @@ impl Roots {
             watcher,
             active: BTreeMap::new(),
             changes,
-            deferred: Changes::default(),
             retry: false,
+            #[cfg(test)]
+            watched: None,
         };
-        if let Err(error) = roots.refresh(config) {
-            roots.changes.locked().record(Err(error));
+        match roots.refresh(config, stop) {
+            Ok(true) => {}
+            // The first walk finds what a watch would miss.
+            Ok(false) => roots.changes.locked().full = true,
+            Err(error) => roots.changes.locked().record(Err(error)),
         }
         Ok(roots)
     }
 
+    /// What the watcher saw since the last call.
     pub fn take(&mut self) -> Changes {
-        let mut changes = self.read_changes();
-        let deferred = std::mem::take(&mut self.deferred);
-        changes.full |= deferred.full;
-        changes.paths.extend(deferred.paths);
-        changes.errors.extend(deferred.errors);
-        changes
-    }
-
-    /// The pool can read arriving files. The following pass still reconciles
-    /// these paths, including disappearing files and plans the pool skipped.
-    pub fn take_live(&mut self, config: &Config) -> BTreeSet<PathBuf> {
-        let changes = self.read_changes();
-        if changes.pending()
-            && let Err(error) = self.refresh(config)
-        {
-            self.deferred.record(Err(error));
-        }
-        self.defer(changes)
-    }
-
-    /// Leaves watch registration and directory reconciliation to the
-    /// ordinary pass. The turn between imports reads only notified files.
-    pub fn take_notices(&mut self) -> BTreeSet<PathBuf> {
-        let changes = self.read_changes();
-        self.defer(changes)
-    }
-
-    fn defer(&mut self, changes: Changes) -> BTreeSet<PathBuf> {
-        self.deferred.full |= changes.full;
-        self.deferred.paths.extend(changes.paths.iter().cloned());
-        self.deferred.errors.extend(changes.errors);
-        changes.paths
-    }
-
-    pub fn has_deferred(&self) -> bool {
-        self.deferred.pending()
+        self.read_changes()
     }
 
     pub fn has_changes(&self) -> bool {
-        self.has_deferred() || self.changes.locked().pending()
+        self.changes.locked().pending()
     }
 
     fn read_changes(&mut self) -> Changes {
@@ -142,37 +118,73 @@ impl Roots {
         changes
     }
 
-    pub fn refresh(&mut self, config: &Config) -> notify::Result<()> {
-        let wanted: BTreeMap<_, _> = collect::roots(config)
-            .into_iter()
-            .map(|root| (root.path, root.recursive))
-            .collect();
-        for (path, recursive) in &wanted {
-            if !self.retry && self.active.get(path) == Some(recursive) {
-                continue;
+    /// Watches the directories the sources are found under, as they
+    /// exist now. A directory on the way to a source may be created
+    /// between the look for those directories and the watch on the one
+    /// found; its creation is then reported by no watch, and nothing
+    /// written under it would be seen before the next walk. So they are
+    /// looked for again once the watches are made, until the ones found
+    /// are the ones watched: whatever is created later is reported, and
+    /// the caller's look at the changed paths finds what was created
+    /// before.
+    ///
+    /// This runs on the loop's thread, so it looks at most [`LOOKS`]
+    /// times and not at all once `stop` is requested. False when the
+    /// directories were still changing then (one that comes and goes, or
+    /// is now a file and now a directory): the caller walks the sources,
+    /// and the next refresh watches afresh.
+    pub fn refresh(
+        &mut self,
+        config: &Config,
+        stop: &polylogue_store::cancellation::Cancellation,
+    ) -> notify::Result<bool> {
+        for _ in 0..LOOKS {
+            if stop.is_cancelled() {
+                return Ok(false);
             }
-            let mode = if *recursive {
-                RecursiveMode::Recursive
-            } else {
-                RecursiveMode::NonRecursive
-            };
-            self.watcher.watch(path, mode)?;
-        }
-        for path in self.active.keys() {
-            // A deleted root has already lost its watch, so only an unwatch
-            // failure on a path that still exists is an error.
-            if !wanted.contains_key(path)
-                && let Err(error) = self.watcher.unwatch(path)
-                && path.exists()
-            {
-                return Err(error);
+            let wanted: BTreeMap<_, _> = collect::roots(config)
+                .into_iter()
+                .map(|root| (root.path, root.recursive))
+                .collect();
+            if !self.retry && wanted == self.active {
+                return Ok(true);
+            }
+            let _ = polylogue_store::fault::check("watch.roots", "");
+            for (path, recursive) in &wanted {
+                if !self.retry && self.active.get(path) == Some(recursive) {
+                    continue;
+                }
+                let mode = if *recursive {
+                    RecursiveMode::Recursive
+                } else {
+                    RecursiveMode::NonRecursive
+                };
+                self.watcher.watch(path, mode)?;
+            }
+            for path in self.active.keys() {
+                // A deleted root has already lost its watch, so only an
+                // unwatch failure on a path that still exists is an error.
+                if !wanted.contains_key(path)
+                    && let Err(error) = self.watcher.unwatch(path)
+                    && path.exists()
+                {
+                    return Err(error);
+                }
+            }
+            self.active = wanted;
+            self.retry = false;
+            #[cfg(test)]
+            if let Some(watched) = &mut self.watched {
+                watched();
             }
         }
-        self.active = wanted;
-        self.retry = false;
-        Ok(())
+        self.retry = true;
+        Ok(false)
     }
 }
+
+/// How many times one refresh looks for the directories to watch.
+const LOOKS: usize = 8;
 
 #[cfg(test)]
 mod tests;

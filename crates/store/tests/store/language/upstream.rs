@@ -60,7 +60,7 @@ fn upstream_gone_kept() {
         for path in &paths {
             let report = engine.import(std::slice::from_ref(path)).unwrap();
             assert!(report.refused.is_empty(), "{report:?}");
-            assert!(report.pass.errors.is_empty(), "{report:?}");
+            assert!(report.work.errors.is_empty(), "{report:?}");
         }
         drop(engine);
         let order = format!("newer first: {newer_first}");
@@ -125,7 +125,7 @@ fn a_prompt_deleted_in_drive_is_gone_and_keeps_its_revisions() {
         let report = collector
             .sync(&std::sync::atomic::AtomicBool::default())
             .unwrap();
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");
         collector.advance(&|_, _, _| Ok(true)).unwrap();
         report

@@ -113,14 +113,14 @@ fn the_next_hook_after_a_large_event_uses_one_spool_and_bounded_prefix_check() {
     let original = one_spool_file(&spool);
     let original_bytes = std::fs::read(&original).unwrap();
     assert!(original_bytes.len() > (64 << 10));
-    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
 
     let next = record(json!({"session_id": "capture", "tool_use_id": "small"}));
     assert_eq!(spool_files(&spool), vec![original.clone()]);
     let grown_bytes = std::fs::read(&original).unwrap();
     let new_bytes = grown_bytes.len() - original_bytes.len();
     assert!(grown_bytes.starts_with(&original_bytes));
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(
         pass.file_capture.prefix_bytes, 4096,
@@ -244,7 +244,7 @@ fn torn_last_line_is_preserved_and_next_event_recovers_in_archive() {
 
     let (archive, _lock) = Archive::open_or_create(&archive_path).unwrap();
     let mut engine = polylogue_engine::Engine::new(config, archive).unwrap();
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     let reads = polylogue_store::ReadPool::open(&engine.archive).unwrap();
     let reader = reads.reader().unwrap();

@@ -104,7 +104,7 @@ fn writes_between_pages_neither_refuse_nor_repeat_rows() {
         );
     }
     let (mut engine, _lock) = home.engine(64 << 20);
-    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
     let first = page(&home, None).unwrap();
     assert_eq!(first["count"], 3);
     assert_eq!(first["rows"][0]["id"], "claude-code:a");
@@ -113,7 +113,7 @@ fn writes_between_pages_neither_refuse_nor_repeat_rows() {
     // One session sorts before the cursor, one after it.
     home.append("aa.jsonl", &claude_user("aa1", "aa", "new earlier prompt"));
     home.append("d.jsonl", &claude_user("d1", "d", "new later prompt"));
-    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
     let second = page(&home, Some(cursor)).unwrap();
     assert_eq!(second["count"], 5);
     let ids: Vec<&str> = second["rows"]
@@ -233,7 +233,7 @@ fn edits_continue_after_the_last_row_and_rebuilds_retire_the_cursor() {
             );
         }
         let (mut engine, lock) = home.engine(64 << 20);
-        assert!(engine.run_pass().unwrap().errors.is_empty());
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
         let first = page(&home, None).unwrap();
         let cursor = first["next"].as_str().unwrap();
         if rebuild {
@@ -241,7 +241,7 @@ fn edits_continue_after_the_last_row_and_rebuilds_retire_the_cursor() {
             drop(lock);
             polylogue_testkit::delete_index(&home.root);
             let (mut reopened, _lock) = home.engine(64 << 20);
-            let rebuilt = reopened.run_pass().unwrap();
+            let rebuilt = reopened.run_until_idle().unwrap();
             assert!(rebuilt.errors.is_empty(), "{:?}", rebuilt.errors);
             // A cursor from an earlier index instance is `stale_cursor`
             // (docs/query.md, Paging, Refusals).
@@ -256,7 +256,7 @@ fn edits_continue_after_the_last_row_and_rebuilds_retire_the_cursor() {
                 claude_user("b1", "b", "after exact rewrite"),
             )
             .unwrap();
-            assert!(engine.run_pass().unwrap().errors.is_empty());
+            assert!(engine.run_until_idle().unwrap().errors.is_empty());
             assert_eq!(
                 page(&home, Some(cursor)).unwrap()["rows"][0]["id"],
                 "claude-code:c"
@@ -275,13 +275,13 @@ fn daemon_reopen_preserves_cursor_key_and_continues_the_page() {
         );
     }
     let (mut engine, lock) = home.engine(64 << 20);
-    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
     let first = page(&home, None).unwrap();
     let cursor = first["next"].as_str().unwrap();
     drop(engine);
     drop(lock);
     let (mut reopened, _lock) = home.engine(64 << 20);
-    assert!(reopened.run_pass().unwrap().errors.is_empty());
+    assert!(reopened.run_until_idle().unwrap().errors.is_empty());
     assert_eq!(
         page(&home, Some(cursor)).unwrap()["rows"][0]["id"],
         "claude-code:c"

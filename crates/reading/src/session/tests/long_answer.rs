@@ -206,7 +206,7 @@ fn a_long_final_answer_is_read_whole_across_pages_cut_at_the_transfer_bound() {
     .unwrap();
     {
         let (mut engine, _lock) = home.engine(64 << 20);
-        engine.run_pass().unwrap();
+        engine.run_until_idle().unwrap();
     }
     let pool = home.reads();
     let reader = pool.reader().unwrap();
@@ -417,7 +417,7 @@ fn next_and_previous_pages_tile_a_text_of_any_length_under_any_limits() {
     }
     {
         let (mut engine, _lock) = home.engine(64 << 20);
-        engine.run_pass().unwrap();
+        engine.run_until_idle().unwrap();
     }
     let pool = home.reads();
     let reader = pool.reader().unwrap();
@@ -581,7 +581,7 @@ fn raw_pages_with_large_session_instructions_match_the_stream() {
     .unwrap();
     {
         let (mut engine, _lock) = home.engine(64 << 20);
-        engine.run_pass().unwrap();
+        engine.run_until_idle().unwrap();
     }
     let pool = home.reads();
     let reader = pool.reader().unwrap();

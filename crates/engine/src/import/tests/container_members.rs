@@ -46,13 +46,13 @@ fn a_zip_is_recorded_and_its_members_survive_provider_removal_and_rebuild() {
         }
         let (mut engine, _lock) = engine(&w, 1024);
         if rebuild {
-            assert!(engine.run_pass().unwrap().errors.is_empty());
+            assert!(engine.run_until_idle().unwrap().errors.is_empty());
         } else {
             assert!(
                 engine
                     .import(std::slice::from_ref(&path))
                     .unwrap()
-                    .pass
+                    .work
                     .errors
                     .is_empty()
             );
@@ -152,7 +152,7 @@ fn raw_name_bytes_stay_apart_from_the_decoded_name() {
     original[central + 46] = 0xff;
     std::fs::write(&path, &original).unwrap();
     let (mut e, _lock) = engine(&w, 1024);
-    assert!(e.import(&[path]).unwrap().pass.errors.is_empty());
+    assert!(e.import(&[path]).unwrap().work.errors.is_empty());
     let mut container = zip::ZipArchive::new(std::io::Cursor::new(&original)).unwrap();
     let raw = container.by_index(0).unwrap().name_raw().to_vec();
     assert_eq!(raw[0], 0xff);
@@ -200,7 +200,7 @@ fn duplicate_zip_names_keep_every_attachment_at_its_original_position() {
     let (mut e, _lock) = engine(&w, 1024);
     let report = e.import(&[path]).unwrap();
     assert!(report.refused.is_empty(), "{:?}", report.refused);
-    assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+    assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
     assert_eq!(report.imported.len(), 3);
     let positions: Vec<_> = report
         .members
@@ -252,12 +252,12 @@ fn identical_and_changed_containers_keep_imports_while_sharing_member_bytes() {
     assert!(
         e.import(std::slice::from_ref(&path))
             .unwrap()
-            .pass
+            .work
             .errors
             .is_empty()
     );
     let observed = w.count("SELECT count(*) AS n FROM inputs.observation");
-    assert!(e.import(&[path]).unwrap().pass.errors.is_empty());
+    assert!(e.import(&[path]).unwrap().work.errors.is_empty());
     assert_eq!(
         w.count("SELECT count(*) AS n FROM inputs.observation"),
         observed
@@ -266,14 +266,14 @@ fn identical_and_changed_containers_keep_imports_while_sharing_member_bytes() {
     assert!(
         e.import(std::slice::from_ref(&other))
             .unwrap()
-            .pass
+            .work
             .errors
             .is_empty()
     );
     let mut changed = original;
     *changed.last_mut().unwrap() ^= 1;
     std::fs::write(&other, changed).unwrap();
-    assert!(e.import(&[other]).unwrap().pass.errors.is_empty());
+    assert!(e.import(&[other]).unwrap().work.errors.is_empty());
     // Three members stored once; the two containers recorded, not stored.
     // The changed container is another import of the same members.
     assert_eq!(w.count("SELECT count(*) AS n FROM inputs.input"), 3);

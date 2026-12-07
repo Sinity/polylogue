@@ -65,11 +65,14 @@ fn assert_status(status: &Value) {
     );
     assert_eq!(status["store"]["search_pending"], 0);
     assert!(
-        status["last_pass"]["errors"].as_array().unwrap().is_empty(),
+        status["last_report"]["errors"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
         "{status}"
     );
     assert!(
-        status["last_pass"]["unreadable_roots"]
+        status["last_report"]["unreadable_roots"]
             .as_array()
             .unwrap()
             .is_empty(),

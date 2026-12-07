@@ -36,7 +36,7 @@ fn watched_gemini_turns_keep_tools_notices_and_header_facts_through_rewrites_and
         for edited in [false, true] {
             let final_bytes = dialogue(edited);
             fs::write(&path, &final_bytes).unwrap();
-            let pass = e.run_pass().unwrap();
+            let pass = e.run_until_idle().unwrap();
             assert!(pass.errors.is_empty(), "{:?}", pass.errors);
             let r = e.reads.reader().unwrap();
             let sid = polylogue_model::SessionId::parse("gemini-cli:native-session").unwrap();
@@ -78,7 +78,7 @@ fn watched_gemini_turns_keep_tools_notices_and_header_facts_through_rewrites_and
     let before = polylogue_testkit::session_bundle(&w.reads().reader().unwrap(), &sid).unwrap();
     polylogue_testkit::delete_index(&w.root);
     let (mut e, _lock) = engine(&w, 8);
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let after = polylogue_testkit::session_bundle(&e.reads.reader().unwrap(), &sid).unwrap();
     assert_eq!(

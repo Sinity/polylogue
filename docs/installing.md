@@ -120,7 +120,7 @@ An upgrade is a version change in `status` and, when a release changed a parser 
 | no storage change | restart, continue from committed state | down for the restart |
 | a parser's version | that origin's chains become pending and are parsed again, newest first, with live files still first | each chain's earlier parse serves until its new parse replaces it; replies and `status` say how many files are being read again |
 | an index table group's tables or what its rows mean | the group and the groups that depend on it are emptied and computed again, newest first ([index groups](architecture.md#the-indexs-table-groups)) | the other groups serve; replies name what is missing and `status` shows the recompute with its time left |
-| the index's `base` group | rebuilding the index: catch-up from an empty index | recent sessions across source formats appear as their rows commit |
+| the index's `base` group | rebuilding the index: catch-up from an empty index | sessions appear newest first as their rows commit |
 | a table, index or nullable column added to an archive file | added in place at open; stored rows are untouched | down for the restart |
 | an archive file newer than the binary, or in a layout the binary does not read | refused, exit 78, not restarted; the files are left as they were | down |
 | the disk failed a sync of an archive file (any time, not an upgrade) | exit 74, not restarted, refuses until the machine reboots ([Storage failure](operations.md#storage-failure)) | down |
@@ -131,7 +131,7 @@ An upgrade is a version change in `status` and, when a release changed a parser 
 
 Run `polylogue rebuild-index` with the daemon running to rebuild a usable index. It needs room for both file sets while the replacement is built. The installed index keeps serving while capture and authored writes continue. The command reports the input and authored positions included when the replacement is installed. A read that already opened the old index finishes on those files. Its cursor expires when used on the replacement. The old files are released after their readers finish. A stop before selection leaves the installed index serving at the next start and discards the unfinished replacement.
 
-If there is no usable index at startup, the daemon installs an empty one and fills it with the same catch-up loop. This happens with a missing index, one from another archive, one that contains commits the archive lacks, or one whose `base` group the running version cannot read. The daemon starts with recent inputs across source formats, then walks older inputs ([catch-up](architecture.md#one-path)). Sessions and search results become readable as they commit. A stop keeps the work already installed. Rebuilds preserve original input bytes, authored records and paid vectors.
+If there is no usable index at startup, the daemon installs an empty one and fills it with the same catch-up loop. This happens with a missing index, one from another archive, one that contains commits the archive lacks, or one whose `base` group the running version cannot read. The daemon walks the stored inputs newest first, whatever tool wrote them ([catch-up](architecture.md#one-path)). Sessions and search results become readable as they commit. A stop keeps the work already installed. Rebuilds preserve original input bytes, authored records and paid vectors.
 
 ### Preparing an index for a newer release
 
@@ -148,7 +148,7 @@ When a release changes the archive's layout (which files exist and what their ta
 1. Stop the old daemon. Keep its archive and the build that reads it available for validation and rollback.
 2. Inventory the files at their sources and in the old archive. Use the old build to write out whole originals whose only copy is in the old archive, in each tool's own layout ([capture](capture.md#earlier-stores)). Earlier versions of files still at source stay in the old archive unless the move calls for them. Write out any authored records that need to move as a bundle (`polylogue 'annotations' read --to DIR --format jsonl`, and the same for deliveries, saved results and alternates).
 3. Start the new build on a new home. It captures every source root from the start, newest first.
-4. Import the written-out files and the bundles with `polylogue import`; Python Polylogue's paid vectors with `--origin python-vectors`.
+4. Import the written-out files and the bundles with `polylogue import`.
 5. Verify the new archive's source coverage, authored records and paid vectors against the inventory before switching readers.
 
 Previous query runs remain readable in the old archive. The new archive records every query run it executes.

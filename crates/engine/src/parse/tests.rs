@@ -1,8 +1,5 @@
 mod appends;
 
-#[allow(unused_imports)]
-use super::*;
-use crate::*;
 use polylogue_testkit::{ClaudeHome, claude_user};
 
 fn fragment(uuid: &str, text: &str) -> String {
@@ -25,9 +22,13 @@ fn restart_resumes_response_assembly_after_checking_the_stored_prefix() {
         .len();
     {
         let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");
-        let state = engine.inputs.get(&home.file("continuation.jsonl")).unwrap();
+        let state = engine
+            .capture
+            .locations
+            .get(&home.file("continuation.jsonl"))
+            .unwrap();
         let reader = engine.reads.reader().unwrap();
         let progress = reader.latest_chain(&state.input_id).unwrap().unwrap();
         let stored = reader.chain_state(&state.input_id, progress.chain).unwrap();
@@ -41,7 +42,7 @@ fn restart_resumes_response_assembly_after_checking_the_stored_prefix() {
     let suffix = fragment("last", "Final fragment.");
     home.append("continuation.jsonl", &suffix);
     let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(
         pass.bytes_read,
@@ -58,38 +59,9 @@ fn restart_resumes_response_assembly_after_checking_the_stored_prefix() {
     assert_eq!(messages[1].blocks[1].text(), Some("Final fragment."));
 }
 
-fn job(
-    engine: &Engine,
-    path: &std::path::Path,
-    origin: &'static polylogue_sources::OriginSpec,
-    size: u64,
-) -> crate::pool::Job {
-    let input = input_key(engine.location_id(path), origin, false);
-    let prepared = engine
-        .archive
-        .prepare_bytes(std::fs::File::open(path).unwrap())
-        .unwrap();
-    let mut batch = batch(input.clone(), Change::First, size);
-    batch.observation =
-        Some(engine.observation(path, Some(FileFacts::of(&std::fs::metadata(path).unwrap()))));
-    let receipt = engine.writer.store_bytes(prepared, batch).unwrap();
-    let stored = engine
-        .archive
-        .stored_chain(&input.id, receipt.chain, size)
-        .unwrap();
-    ParseWork::stored(
-        path.to_path_buf(),
-        origin,
-        input,
-        receipt.chain,
-        size,
-        0,
-        pool::Bytes::Stored(std::sync::Arc::new(stored)),
-        size,
-    )
-    .next_job()
-}
-
+/// docs/archive.md, Parser versions: a chain whose parse cannot go on
+/// (its carried state is gone) is read from its start, which gives the
+/// same parse.
 #[test]
 fn missing_parser_state_reads_the_chain_again_from_its_start() {
     let home = ClaudeHome::new();
@@ -99,26 +71,13 @@ fn missing_parser_state_reads_the_chain_again_from_its_start() {
     );
     let path = home.file("missing.jsonl");
     let prefix = std::fs::metadata(&path).unwrap().len();
-    let input;
     {
-        let (engine, _lock) = crate::import::tests::engine(&home, 1024);
-        let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
-        let first = job(&engine, &path, origin, prefix);
-        input = first.input.id.clone();
-        let (batch, done) = crate::pool::run(
-            first,
-            &engine.archive,
-            &engine.blobs,
-            &engine.writer(),
-            true,
-        );
-        assert!(done.outcome.is_ok());
-        let mut batch = batch.unwrap();
-        // A stored source parse whose parser control is unavailable.
-        batch.batch.parse.last_mut().unwrap().resume = None;
-        let result = engine.writer.store_group(vec![batch]).unwrap();
-        assert_eq!(result.len(), 1);
-        assert!(result[0].is_ok());
+        let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
+        let index = rusqlite::Connection::open(engine.archive.index_db()).unwrap();
+        index
+            .execute_batch("UPDATE parse_state SET parser_state=NULL")
+            .unwrap();
     }
     let mut suffix = String::new();
     for index in 0..20 {
@@ -130,64 +89,19 @@ fn missing_parser_state_reads_the_chain_again_from_its_start() {
     }
     home.append("missing.jsonl", &suffix);
     let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(pass.bytes_stored, suffix.len() as u64);
+    let input = engine.capture.location_id(&path);
     let reader = engine.reads.reader().unwrap();
     let progress = reader.latest_chain(&input).unwrap().unwrap();
     assert_eq!(progress.stored, prefix + suffix.len() as u64);
-    // docs/archive.md, Parse versions: without its carried state the
-    // chain is read from its start, which gives the same parse.
     assert_eq!(progress.state.parsed_to(), prefix + suffix.len() as u64);
-    assert_eq!(
-        reader
-            .stored_range(
-                &input,
-                progress.chain,
-                prefix,
-                progress.stored,
-                &engine.blobs
-            )
-            .unwrap(),
-        suffix.as_bytes()
-    );
     assert_eq!(home.texts("missing").len(), 21);
 }
 
 #[test]
-fn one_call_multiple_capture_steps_only_checkpoints_its_final_cursor() {
-    let home = ClaudeHome::new();
-    let path = home.dir.path().join("captures.json");
-    let payload = include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../examples/sources/browser-capture/python-chatgpt-capture/input.json"
-    ));
-    let mut bytes = polylogue_model::capture_log::MAGIC.to_vec();
-    for _ in 0..2 {
-        bytes.extend(polylogue_model::capture_log::Header::of(payload).encode());
-        bytes.extend(payload);
-    }
-    std::fs::write(&path, &bytes).unwrap();
-    let (engine, _lock) = crate::import::tests::engine(&home, 1024);
-    let origin = polylogue_sources::origin::by_name("browser-capture").unwrap();
-    let (batch, done) = crate::pool::run(
-        job(&engine, &path, origin, bytes.len() as u64),
-        &engine.archive,
-        &engine.blobs,
-        &engine.writer(),
-        false,
-    );
-    assert!(done.outcome.is_ok(), "{done:?}");
-    let steps = batch.unwrap().batch.parse;
-    assert_eq!(steps.len(), 2);
-    assert!(steps[0].resume.is_none());
-    assert!(steps[1].resume.is_some());
-    assert_eq!(steps[1].parsed_upto, bytes.len() as u64);
-    assert_eq!(steps[1].parse_version, origin.parse_version());
-}
-
-#[test]
-fn raw_only_capture_keeps_bytes_without_inventing_a_parser_checkpoint_or_replaying_them() {
+fn raw_only_capture_keeps_bytes_without_inventing_a_parser_checkpoint_or_parsing_them_again() {
     let home = ClaudeHome::new();
     let dir = home.home.join(".pi/agent/sessions");
     std::fs::create_dir_all(&dir).unwrap();
@@ -196,13 +110,13 @@ fn raw_only_capture_keeps_bytes_without_inventing_a_parser_checkpoint_or_replayi
     std::fs::write(&path, bytes).unwrap();
     for attempt in 0..3 {
         let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");
         if attempt > 0 {
             assert_eq!(pass.bytes_read, 0, "{pass:?}");
             assert_eq!(pass.bytes_stored, 0, "{pass:?}");
         }
-        let input = engine.location_id(&path);
+        let input = engine.capture.location_id(&path);
         let reader = engine.reads.reader().unwrap();
         let progress = reader.latest_chain(&input).unwrap().unwrap();
         assert_eq!(progress.stored, bytes.len() as u64);
@@ -320,7 +234,7 @@ fn a_response_without_uuids_keeps_its_id_across_commits_and_rewrite() {
         for &end in cuts {
             home.append("keyed.jsonl", &records[start..end].concat());
             let (mut engine, _lock) = crate::import::tests::engine(&home, chunk);
-            let pass = engine.run_pass().unwrap();
+            let pass = engine.run_until_idle().unwrap();
             assert!(pass.errors.is_empty(), "{cuts:?}: {pass:?}");
             start = end;
         }
@@ -386,7 +300,7 @@ fn a_response_without_uuids_keeps_its_id_across_commits_and_rewrite() {
                 keyed_fragment("replacement", "replacement", "Different text."),
             )
             .unwrap();
-            let pass = engine.run_pass().unwrap();
+            let pass = engine.run_until_idle().unwrap();
             assert!(pass.errors.is_empty(), "{pass:?}");
             let reader = engine.reads.reader().unwrap();
             let messages = reader.messages(&session, false).unwrap();
@@ -404,7 +318,7 @@ fn a_response_growing_across_appends_is_joined_from_the_chains_rows() {
         let suffix = keyed_fragment(uuid, "response-a", text);
         home.append("keyed.jsonl", &suffix);
         let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");
         if length > 0 {
             assert_eq!(
@@ -475,6 +389,17 @@ fn a_response_growing_across_appends_is_joined_from_the_chains_rows() {
 
 #[test]
 fn an_append_continues_an_earlier_response_and_resolves_its_alias() {
+    // An append stored in one range is read once by its parse. One stored
+    // in two ranges is read once when its parse begins after both are
+    // committed, and its first range once more when the parse begins
+    // between the two commits: catch-up parses what is committed and does
+    // not wait for a capture to end. The second case is forced here.
+    an_append_is_read(256, false);
+    #[cfg(feature = "faults")]
+    an_append_is_read(128, true);
+}
+
+fn an_append_is_read(chunk: u64, between: bool) {
     let home = ClaudeHome::new();
     home.append(
         "keyed.jsonl",
@@ -486,21 +411,34 @@ fn an_append_continues_an_earlier_response_and_resolves_its_alias() {
     let prefix = std::fs::metadata(home.file("keyed.jsonl")).unwrap().len();
     {
         let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");
     }
     let suffix = keyed_fragment("late", "response-a", "last");
     home.append("keyed.jsonl", &suffix);
     // The append joins a response stated before it from the chain's rows.
-    let chunk = 128;
-    assert!(suffix.len() as u64 > chunk && suffix.len() as u64 <= 2 * chunk);
+    assert_eq!(
+        suffix.len() as u64 > chunk,
+        between,
+        "{} bytes appended",
+        suffix.len()
+    );
+    assert!(suffix.len() as u64 <= 2 * chunk);
     let (mut engine, _lock) = crate::import::tests::engine(&home, chunk);
-    let pass = engine.run_pass().unwrap();
+    let pass = if between {
+        parsed_between_two_commits(&mut engine)
+    } else {
+        engine.run_until_idle().unwrap()
+    };
     assert!(pass.errors.is_empty(), "{pass:?}");
+    // One prefix comparison, one capture read and one read of the stored
+    // append by its parse; its first range once more when the parse began
+    // between the append's two commits.
+    let read = prefix + 2 * suffix.len() as u64;
     assert_eq!(
         pass.bytes_read,
-        prefix + chunk + 2 * suffix.len() as u64,
-        "one prefix comparison, one capture read, and two stored-parse reads of the split record"
+        read + if between { chunk } else { 0 },
+        "{pass:?}"
     );
     assert_eq!(pass.bytes_stored, suffix.len() as u64, "{pass:?}");
     let reader = engine.reads.reader().unwrap();
@@ -593,7 +531,7 @@ fn an_append_continues_an_earlier_response_and_resolves_its_alias() {
         })
         .unwrap();
     polylogue_store::fixture::older_parse(&engine.archive, "claude-code").unwrap();
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     let reader = engine.reads.reader().unwrap();
     let mut after = Vec::new();
@@ -635,7 +573,7 @@ fn lost_parser_state_reads_again_keeping_message_sessions() {
     }
     {
         let (mut engine, _lock) = crate::import::tests::engine(&home, 512);
-        assert!(engine.run_pass().unwrap().errors.is_empty());
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
         let index = rusqlite::Connection::open(engine.archive.index_db()).unwrap();
         index
             .execute_batch("UPDATE parse_state SET parser_state=NULL")
@@ -643,7 +581,7 @@ fn lost_parser_state_reads_again_keeping_message_sessions() {
     }
     home.append("keyed.jsonl", &keyed_fragment("late", "response-a", "last"));
     let (mut engine, _lock) = crate::import::tests::engine(&home, 512);
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     let reader = engine.reads.reader().unwrap();
     let messages = reader
@@ -678,7 +616,7 @@ fn an_append_numbers_equal_content_named_messages_after_the_committed_ones() {
     home.append("unnamed.jsonl", &unnamed("same words"));
     {
         let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");
     }
     home.append(
@@ -686,7 +624,7 @@ fn an_append_numbers_equal_content_named_messages_after_the_committed_ones() {
         &(unnamed("other words") + &unnamed("same words")),
     );
     let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     let reader = engine.reads.reader().unwrap();
     let ids: Vec<String> = reader
@@ -724,7 +662,7 @@ fn an_appended_sessionless_event_follows_the_resumed_sessions_response() {
     home.append("own.jsonl", &resumed("r2", "response-r", "second"));
     {
         let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");
     }
     home.append(
@@ -735,7 +673,7 @@ fn an_appended_sessionless_event_follows_the_resumed_sessions_response() {
         ),
     );
     let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     let reader = engine.reads.reader().unwrap();
     let placed = reader
@@ -748,30 +686,98 @@ fn an_appended_sessionless_event_follows_the_resumed_sessions_response() {
     assert_eq!(placed[0]["id"], "claude-code:q1");
 }
 
-/// A path a turn planned and never read (the turn yielded first) is new
-/// work for the next turn, read in its turn with the other new files; a
-/// path read, refused or stored before is a known input whose change makes
-/// it live work.
+/// Runs `engine` until idle with the capture of `keyed.jsonl` held before
+/// its second range until a parse of the first has begun.
+#[cfg(feature = "faults")]
+fn parsed_between_two_commits(engine: &mut crate::Engine) -> crate::Report {
+    use polylogue_store::fault::{self, Action};
+    use std::time::{Duration, Instant};
+    fault::clear();
+    fault::arm("read.source_range", "keyed.jsonl", Action::Hold, 1, 1);
+    fault::arm("parse", "keyed.jsonl", Action::Record, 0, u32::MAX);
+    let pass = std::thread::scope(|scope| {
+        let pass = scope.spawn(|| engine.run_until_idle().unwrap());
+        assert!(
+            fault::wait_held_within(Duration::from_secs(60)),
+            "the append's second range was never read"
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while fault::recorded("parse").is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "no parse began between the append's two commits"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fault::release();
+        pass.join().unwrap()
+    });
+    fault::clear();
+    pass
+}
+
+#[cfg(not(feature = "faults"))]
+fn parsed_between_two_commits(_: &mut crate::Engine) -> crate::Report {
+    unreachable!("the forced case needs fault injection")
+}
+
+/// What a pending chain is to the workers. A document longer than a part
+/// is a long file with a part that cannot be interrupted, also when the
+/// walk found it; a shorter one is an ordinary chain or a walked one.
 #[test]
-fn only_a_path_never_read_counts_as_new_work() {
-    let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
-    let planned = InputState::new("input".into(), origin);
-    assert!(planned.never_read());
-    let facts = polylogue_store::FileFacts {
-        device: 1,
-        inode: 1,
-        size: 10,
-        mtime_ns: 1,
-        ctime_ns: 1,
+fn a_document_longer_than_a_part_is_a_long_task_also_when_the_walk_found_it() {
+    use crate::pool::Kind;
+    use polylogue_model::chain::ChainState;
+    let home = ClaudeHome::new();
+    let (engine, _lock) = crate::import::tests::engine(&home, 64);
+    let (results, _kept) = crossbeam_channel::unbounded();
+    let task_of = |format: &str, walked: bool, stored: u64, state: ChainState<()>| {
+        let pending = polylogue_store::read::PendingChain {
+            input: format!("{format}:input"),
+            current: true,
+            format: format.into(),
+            path: Some(
+                if format == "antigravity" {
+                    "/home/op/document.json"
+                } else {
+                    "/home/op/session.jsonl"
+                }
+                .into(),
+            ),
+            chain: 1,
+            imported: false,
+            stored,
+            state,
+            parse_from: 0,
+            observed_at: Some(1),
+        };
+        let task = super::Pending::of(pending, walked, 64)
+            .expect("a pending chain")
+            .task(engine.writer(), results.clone());
+        (task.kind, task.long, task.keeps, task.work.bytes())
     };
-    let mut read = InputState::new("input".into(), origin);
-    read.facts = Some(facts);
-    assert!(!read.never_read());
-    let mut refused = InputState::new("input".into(), origin);
-    refused.unread = Some(facts);
-    assert!(!refused.never_read());
-    let mut stored = InputState::new("input".into(), origin);
-    stored.stored = 10;
-    stored.chain = Some(1);
-    assert!(!stored.never_read());
+    let task =
+        |walked: bool, stored: u64| task_of("antigravity", walked, stored, ChainState::Unparsed);
+    assert_eq!(task(false, 1_000), (Kind::Long, true, false, 1_000));
+    assert_eq!(task(true, 1_000), (Kind::Long, true, false, 1_000));
+    assert_eq!(task(false, 10), (Kind::Other, false, false, 10));
+    assert_eq!(task(true, 10), (Kind::Walk, false, false, 10));
+    // A chain of records counts one part of it. Parsed under another
+    // parser version it is parsed again: it keeps what it stages, is not
+    // set aside, and counts whole.
+    assert_eq!(
+        task_of("claude-code", true, 1_000, ChainState::Unparsed),
+        (Kind::Walk, false, false, 64)
+    );
+    let another = ChainState::Parsed {
+        version: "another".into(),
+        parsed_to: 1_000,
+        seen_to: 1_000,
+        resume: None,
+        counts: Default::default(),
+    };
+    assert_eq!(
+        task_of("claude-code", true, 1_000, another),
+        (Kind::Walk, true, true, 1_000)
+    );
 }

@@ -695,7 +695,7 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
     };
     let root = tempfile::tempdir().unwrap();
     let mut config = crate::test_daemon::engine_config(root.path().join("home"));
-    config.reads_sources = false;
+    config.captures = false;
     let runtime = crate::test_daemon::start_runtime(&root.path().join("archive"), config).unwrap();
     let d = &runtime.daemon;
     let _server = crate::daemon::server::Server::start(std::sync::Arc::clone(d)).unwrap();
@@ -730,7 +730,7 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
     assert_eq!(caught_up["caught_up"], true, "{caught_up}");
     assert_eq!(caught_up["store"]["file_walks"][0]["machine"], machine);
     d.status.update(|status| {
-        status.last_pass.archive_write = polylogue_store::ArchiveWriteWork {
+        status.last_report.archive_write = polylogue_store::ArchiveWriteWork {
             blobs_prepared: 1,
             decoded_bytes_prepared: 512,
             blob_catalog_lookups: 1,
@@ -770,13 +770,13 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
     );
     let value = default.value().unwrap();
     let compact = &value["store"]["file_walks"][0];
-    assert!(value["last_pass"].get("archive_write").is_none());
+    assert!(value["last_report"].get("archive_write").is_none());
     assert_eq!(compact["roots"][19]["path"], "/home/op/root-19");
     assert_eq!(compact["roots"][0]["collected"], 100);
     let details = request(true);
     let value = details.value().unwrap();
     assert_eq!(
-        value["last_pass"]["archive_write"]["decoded_bytes_prepared"],
+        value["last_report"]["archive_write"]["decoded_bytes_prepared"],
         512
     );
     let detailed = &value["store"]["file_walks"][0];
@@ -823,7 +823,7 @@ fn status_names_update_errors_and_failed_snapshot_parts() {
             .collect();
     *d.status_snapshot.latest.locked() = LatestSnapshot::Read(std::sync::Arc::new(snapshot));
     d.status.update(|s| {
-        s.last_pass.errors = vec![polylogue_model::Failure::stated(
+        s.last_report.errors = vec![polylogue_model::Failure::stated(
             "source root /home/op/root",
             polylogue_model::Cause::Environment,
             polylogue_model::Code::Io,
@@ -868,7 +868,7 @@ fn status_keeps_a_root_error_until_a_scan_finds_the_root_readable() {
     let root = daemon.home.join(".claude");
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).unwrap();
     daemon.wait_for(|status| {
-        status["last_pass"]["unreadable_roots"]
+        status["last_report"]["unreadable_roots"]
             .as_array()
             .is_some_and(|paths| paths.iter().any(|path| path.as_str() == root.to_str()))
     });
@@ -897,22 +897,22 @@ fn status_keeps_a_root_error_until_a_scan_finds_the_root_readable() {
                 .to_lowercase()
                 .contains("permission denied")
         );
-        let before = value["passes"].as_u64().unwrap();
+        let before = value["times_idle"].as_u64().unwrap();
         std::fs::write(
             daemon.home.join(format!(".codex/unrecognized-{n}")),
             "synthetic file",
         )
         .unwrap();
         daemon.wait_for(|status| {
-            status["passes"]
+            status["times_idle"]
                 .as_u64()
                 .is_some_and(|passes| passes > before)
         });
     }
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     daemon.wait_for(|status| {
-        status["last_pass"]["errors"] == serde_json::json!([])
-            && status["last_pass"]["unreadable_roots"] == serde_json::json!([])
+        status["last_report"]["errors"] == serde_json::json!([])
+            && status["last_report"]["unreadable_roots"] == serde_json::json!([])
     });
     let result = crate::test_daemon::Call::new("status", serde_json::json!({})).answer(d);
     assert_eq!(result.exit_code(), 0, "{result:?}");

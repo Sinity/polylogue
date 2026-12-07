@@ -1,4 +1,4 @@
-//! A second read after detected growth. Pin the planned bytes with a
+//! A second read after detected growth. Pin the compared bytes with a
 //! reflink where supported, or check the new file facts around a fresh read.
 
 use super::{File, FileFacts, FileSnapshot, check_source, file_snapshot};
@@ -13,9 +13,9 @@ pub(crate) struct FrozenFile {
 }
 
 impl FrozenFile {
-    /// Pins the exact planned file version without copying its bytes into
+    /// Pins the exact compared file version without copying its bytes into
     /// memory. Use the source's identity and times only if they survive the
-    /// clone. A different generation is left to the ordinary retry path.
+    /// clone. A file that changed again is left to the ordinary retry.
     pub(crate) fn sample(
         path: &Path,
         expected: FileFacts,
@@ -143,7 +143,7 @@ fn reflink(source: &File, staging: &Path, through: u64) -> Option<File> {
     if clone.metadata().ok()?.len() < through {
         return None;
     }
-    // Keep only the planned sample. The clone shares the source's blocks
+    // Keep only the compared sample. The clone shares the source's blocks
     // until either file writes them.
     clone.set_len(through).ok()?;
     Some(clone)

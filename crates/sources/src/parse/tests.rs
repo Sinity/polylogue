@@ -132,6 +132,14 @@ fn capture_logs_verify_complete_captures_and_wait_on_incomplete_suffixes() {
         .steps(None, &bytes[end..], end as u64, false)
         .unwrap();
     assert_eq!(waiting[0].consumed, 0);
+    // A log that holds its first line alone: one that may grow waits for
+    // a capture, one that will not is read to its end.
+    let (growing, _) = parser.steps(None, MAGIC, 0, false).unwrap();
+    assert_eq!(growing[0].consumed, 0);
+    let (finished, _) = parser.steps(None, MAGIC, 0, true).unwrap();
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].consumed, MAGIC.len() as u64);
+    assert!(finished[0].counts.unreadable.is_empty());
 }
 
 #[test]

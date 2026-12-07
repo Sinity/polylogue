@@ -34,7 +34,7 @@ fn import(bytes: &[u8], chunk: u64) -> (ClaudeHome, i64) {
     let (mut e, _lock) = engine(&w, chunk);
     let report = e.import(std::slice::from_ref(&path)).unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
-    assert!(report.pass.errors.is_empty(), "{report:?}");
+    assert!(report.work.errors.is_empty(), "{report:?}");
     let committed = w.count("SELECT count(DISTINCT commit_number) AS n FROM session");
     drop(e);
     (w, committed)
@@ -93,9 +93,9 @@ fn a_stopped_export_resumes_after_its_last_committed_batch() {
         fault::arm("parse", &path.to_string_lossy(), Action::Panic, 7, 1);
         let report = e.import(std::slice::from_ref(&path)).unwrap();
         fault::clear();
-        assert_eq!(report.pass.errors.len(), 1, "{report:?}");
+        assert_eq!(report.work.errors.len(), 1, "{report:?}");
         assert!(
-            report.pass.errors[0]
+            report.work.errors[0]
                 .to_string()
                 .contains("injected panic at parse"),
             "{report:?}"
@@ -114,7 +114,7 @@ fn a_stopped_export_resumes_after_its_last_committed_batch() {
     assert_eq!(w.count("SELECT parsed_length AS n FROM parse_state"), 0);
     let (mut e, _lock) = engine(&w, chunk);
     polylogue_store::fixture::older_parse(&e.archive, "chatgpt").unwrap();
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(all_texts(&w), all_texts(&whole));
     let records = "SELECT sum(used+skipped+unreadable) AS n FROM parse_state";

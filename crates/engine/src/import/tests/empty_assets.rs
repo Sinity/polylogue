@@ -57,7 +57,7 @@ fn package(home: &ClaudeHome, zipped: bool, empty: bool) -> PathBuf {
 fn import(engine: &mut Engine, path: &Path) {
     let report = engine.import(&[path.to_path_buf()]).unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
-    assert!(report.pass.errors.is_empty(), "{report:?}");
+    assert!(report.work.errors.is_empty(), "{report:?}");
 }
 
 fn observed(reader: &polylogue_store::Reader<'_>, member: &str) -> ObservedMember {
@@ -112,7 +112,7 @@ fn real_directory_and_zip_empty_members_survive_provider_removal_reopen_and_rebu
                 polylogue_testkit::delete_index(&home.root);
             }
             let (mut engine, _lock) = engine(&home, 1024);
-            let pass = engine.run_pass().unwrap();
+            let pass = engine.run_until_idle().unwrap();
             assert!(pass.errors.is_empty(), "{pass:?}");
             assert_eq!(available(&engine).0, expected);
             assert_eq!(
@@ -238,9 +238,13 @@ fn mismatched_source_reads_cannot_borrow_an_empty_body() {
             authorship: None,
             format: Some("export-file".into()),
         });
-        let mut source_read = engine
-            .source_read_context(&path, "export-file", ReadRoute::ExplicitImport)
-            .finish(RawRange { start: 0, end: 0 }, prepared.hash());
+        let mut source_read = crate::source_read::SourceReadContext::of(
+            &engine.config,
+            &path,
+            "export-file",
+            ReadRoute::ExplicitImport,
+        )
+        .finish(RawRange { start: 0, end: 0 }, prepared.hash());
         match invalid {
             "machine" => source_read.source.machine = "another-machine".into(),
             "path" => source_read.source.path_bytes = b"/synthetic/another-empty".to_vec(),
@@ -275,7 +279,9 @@ fn mismatched_source_reads_cannot_borrow_an_empty_body() {
         } else {
             // The writer accepts these; the reader refuses the mismatch.
             result.unwrap();
-            engine.refresh_import_assets(&mut Pass::default()).unwrap();
+            engine
+                .refresh_import_assets(&mut Report::default())
+                .unwrap();
         }
         unavailable(&engine);
         no_empty_input(&engine);

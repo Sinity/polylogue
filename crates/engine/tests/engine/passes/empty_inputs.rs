@@ -13,10 +13,10 @@ fn an_older_inputs_parse_prefix_does_not_commit_a_late_append_early() {
         .unwrap();
     let (mut e, _lock) = w.engine(64 << 20);
     e.config.chunk = 256;
-    assert!(e.run_pass().unwrap().errors.is_empty());
+    assert!(e.run_until_idle().unwrap().errors.is_empty());
     let later = user("u-later", "late", "late appended message");
     w.append("late.jsonl", &later);
-    assert!(e.run_pass().unwrap().errors.is_empty());
+    assert!(e.run_until_idle().unwrap().errors.is_empty());
     assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), 2);
     // An append at the same location writes no observation; its revision's
     // length is the captured prefix.
@@ -38,7 +38,7 @@ fn empty_live_inputs_keep_observations_and_later_appends_without_empty_extents()
     w.append("empty.jsonl", "");
     {
         let (mut e, _lock) = w.engine(64 << 20);
-        let first = e.run_pass().unwrap();
+        let first = e.run_until_idle().unwrap();
         assert!(first.errors.is_empty(), "{:?}", first.errors);
         assert_eq!(first.bytes_read, 0);
         assert_eq!(
@@ -51,14 +51,14 @@ fn empty_live_inputs_keep_observations_and_later_appends_without_empty_extents()
         );
         assert_eq!(w.count("SELECT count(*) AS n FROM inputs.extent"), 0);
         assert_eq!(w.count("SELECT count(*) AS n FROM session"), 0);
-        assert_eq!(e.run_pass().unwrap().inputs_changed, 0);
+        assert_eq!(e.run_until_idle().unwrap().inputs_changed, 0);
         assert_eq!(w.count("SELECT count(*) AS n FROM inputs.observation"), 1);
     }
     let (mut e, lock) = w.engine(64 << 20);
-    assert_eq!(e.run_pass().unwrap().inputs_changed, 0);
+    assert_eq!(e.run_until_idle().unwrap().inputs_changed, 0);
     let first = user("u1", "empty", "first actual message");
     w.append("empty.jsonl", &first);
-    assert!(e.run_pass().unwrap().errors.is_empty());
+    assert!(e.run_until_idle().unwrap().errors.is_empty());
     assert_eq!(w.texts("empty"), ["first actual message"]);
     assert_eq!(
         w.count("SELECT count(*) AS n FROM inputs.revision WHERE chain=1"),
@@ -71,7 +71,7 @@ fn empty_live_inputs_keep_observations_and_later_appends_without_empty_extents()
     // Emptied, the file holds no byte that differs from its chain: the
     // chain seen back holding nothing (docs/archive.md, observations).
     fs::write(w.file("empty.jsonl"), "").unwrap();
-    assert!(e.run_pass().unwrap().errors.is_empty());
+    assert!(e.run_until_idle().unwrap().errors.is_empty());
     assert_eq!(
         w.count("SELECT count(*) AS n FROM inputs.observation WHERE kind='back' AND revision IS NULL AND chain=1 AND length=0"),
         1
@@ -80,11 +80,11 @@ fn empty_live_inputs_keep_observations_and_later_appends_without_empty_extents()
     drop(e);
     drop(lock);
     let (mut e, _lock) = w.engine(64 << 20);
-    assert_eq!(e.run_pass().unwrap().inputs_changed, 0);
+    assert_eq!(e.run_until_idle().unwrap().inputs_changed, 0);
     let later = user("u2", "empty", "message after truncation");
     w.append("empty.jsonl", &later);
     // The bytes written after it differ from the chain's: a new chain.
-    assert!(e.run_pass().unwrap().errors.is_empty());
+    assert!(e.run_until_idle().unwrap().errors.is_empty());
     assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), 3);
     let rewritten = w.count("SELECT max(chain) AS n FROM inputs.revision");
     assert_ne!(rewritten, 1);

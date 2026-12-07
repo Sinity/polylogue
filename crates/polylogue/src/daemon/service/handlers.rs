@@ -44,8 +44,9 @@ impl Operation for RebuildIndex {
         let (reply, result) = sync_channel(1);
         let sent = daemon.loop_tx.lock().is_ok_and(|sender| {
             sender
-                .send(polylogue_engine::LoopMsg::ReplaceIndex {
+                .send(polylogue_engine::LoopMsg::NewIndex {
                     serving: std::sync::Arc::clone(&daemon.serving_writer),
+                    parent: call.invocation.parent_lifetime(),
                     reply,
                 })
                 .is_ok()
@@ -123,8 +124,6 @@ impl Operation for ImportStatus {
                     &chain.state,
                     &ChainFacts {
                         stored: chain.stored,
-                        repeated_by: None,
-                        own_from: 0,
                         parser: parser_version.clone(),
                         finished: true,
                     },
@@ -473,16 +472,11 @@ fn import_files(
             "{option} is for a provider import (`polylogue import chatgpt {option}`), not for files"
         )));
     }
-    if let Some(origin) = &arguments.origin
-        && origin != "python-vectors"
-    {
+    if let Some(origin) = &arguments.origin {
         use polylogue_sources::origin::ORIGINS;
         let importable = ORIGINS.iter().filter(|spec| spec.importable());
         if !importable.clone().any(|spec| spec.name == origin.as_str()) {
-            let known = importable
-                .map(|spec| spec.name)
-                .chain(["python-vectors"])
-                .collect();
+            let known = importable.map(|spec| spec.name).collect();
             return Err(Failure::refusal(polylogue_model::Reason::UnknownChoice {
                 field: "--origin".into(),
                 value: origin.clone(),
@@ -1047,7 +1041,7 @@ impl Operation for Reparse {
         let total = d.writer().again(Again::Origin(origin.clone()))?;
         if let Ok(loop_tx) = d.loop_tx.lock() {
             // The loop's catch-up sweep parses the pending chains.
-            let _ = loop_tx.send(polylogue_engine::LoopMsg::Sweep);
+            let _ = loop_tx.send(polylogue_engine::LoopMsg::WalkAgain);
         }
         again_stage(
             format!("parsing {origin} again"),

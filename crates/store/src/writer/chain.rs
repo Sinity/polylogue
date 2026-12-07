@@ -8,7 +8,7 @@ pub struct Replacement {
     path: tempfile::TempPath,
     first: bool,
     pub(crate) decoded: Vec<crate::staging::PreparedBatch>,
-    /// The chain this replacement ends into, for [`ParseSink::end`].
+    /// The chain this replacement ends into, for [`Self::end`].
     target: Option<Target>,
     /// What its parts say, noted as each is pushed: the writer checks a
     /// replacement and learns which stored bytes it names without reading
@@ -42,8 +42,15 @@ struct Target {
 }
 
 impl Replacement {
+    /// A replacement staged in the system's temporary directory, for
+    /// tests.
+    #[cfg(test)]
     pub(crate) fn new() -> Result<Self> {
-        let (file, path) = tempfile::NamedTempFile::new()?.into_parts();
+        Self::staged(tempfile::NamedTempFile::new()?)
+    }
+
+    fn staged(file: tempfile::NamedTempFile) -> Result<Self> {
+        let (file, path) = file.into_parts();
         Ok(Self {
             file: Some(BufWriter::new(file)),
             path,
@@ -55,7 +62,7 @@ impl Replacement {
     }
 
     /// A replacement of chain `chain` of `input`, stored to `length`, that
-    /// its [`ParseSink::end`] queues to `writer`; the receiver answers once
+    /// its [`Self::end`] queues to `writer`; the receiver answers once
     /// its transaction committed.
     pub fn of(
         writer: &WriterSender,
@@ -64,7 +71,11 @@ impl Replacement {
         length: u64,
     ) -> Result<(Self, std::sync::mpsc::Receiver<Result<u64>>)> {
         let (reply, wait) = std::sync::mpsc::sync_channel(1);
-        let mut replacement = Self::new()?;
+        // Staged beside the archive, on its disk: the system's temporary
+        // directory may be memory, and a staged chain can be gigabytes.
+        let mut replacement = Self::staged(tempfile::NamedTempFile::new_in(
+            writer.index.location.staging_dir(),
+        )?)?;
         replacement.target = Some(Target {
             writer: writer.clone(),
             input,
@@ -248,12 +259,14 @@ impl IndexWriterThread {
                 "one replacement has several parse versions".into(),
             ));
         }
-        let complete = facts
-            .last
-            .is_some_and(|(at_end, parsed_upto)| at_end && parsed_upto == length);
+        // The last part read through the end of the stored bytes (a suffix
+        // past it is a record still being written), or the parser could
+        // not go on.
+        let complete = facts.last.is_some_and(|(at_end, _)| at_end) || facts.failed;
         if facts.local_parts && !complete {
             return Err(StoreError::Invalid(
-                "a chain replacement with non-export steps must finish its stored source".into(),
+                "a chain replacement with non-export steps must read its stored bytes to their end"
+                    .into(),
             ));
         }
         let refused_or_failed = facts.failed;
@@ -318,12 +331,16 @@ pub(crate) struct ParseWrite<'a> {
     pub changes: &'a crate::change_summary::ChangeSummary,
 }
 
-impl crate::parse::ParseSink for Replacement {
-    fn part(&mut self, mut part: ParsePart) -> Result<()> {
+impl Replacement {
+    /// The chain's next part, in byte order from its first byte.
+    pub fn part(&mut self, mut part: ParsePart) -> Result<()> {
         self.push(&mut part)
     }
 
-    fn end(mut self: Box<Self>) -> Result<()> {
+    /// The chain's parts are all given: the replacement is queued for its
+    /// one index transaction. One dropped without this discards what it
+    /// was given: nothing of it reaches the index.
+    pub fn end(mut self) -> Result<()> {
         let Target {
             writer,
             input,
@@ -333,12 +350,7 @@ impl crate::parse::ParseSink for Replacement {
         } = self.target.take().ok_or_else(|| {
             StoreError::internal("a replacement made without its chain cannot end")
         })?;
-        writer.send_chain(input, chain, length, *self, reply)
-    }
-
-    fn decoded(&mut self, batch: crate::staging::PreparedBatch) -> Result<()> {
-        Replacement::decoded(self, batch);
-        Ok(())
+        writer.send_chain(input, chain, length, self, reply)
     }
 }
 

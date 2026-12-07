@@ -57,7 +57,7 @@ fn a_directory_and_its_negation_list_every_session_once() {
         home.append(&format!("{id}.jsonl"), &format!("{line}\n"));
     }
     let (mut engine, _lock) = home.engine(64 << 20);
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let pool = home.reads();
     let reader = pool.reader().unwrap();

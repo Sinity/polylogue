@@ -48,13 +48,13 @@ fn one_refused_file_does_not_block_other_named_files() {
         .unwrap();
 
     assert_eq!(report.imported, [paths[0].clone(), paths[2].clone()]);
-    assert_eq!(report.pass.errors.len(), 1, "{:?}", report.pass.errors);
+    assert_eq!(report.work.errors.len(), 1, "{:?}", report.work.errors);
     assert_eq!(
-        report.pass.errors[0].subject,
+        report.work.errors[0].subject,
         paths[1].display().to_string()
     );
     assert!(
-        report.pass.errors[0]
+        report.work.errors[0]
             .message
             .contains("synthetic import refusal")
     );
@@ -86,7 +86,7 @@ fn a_refused_import_commits_no_source_rows_and_keeps_its_put_blob() {
                     },
                 )
                 .unwrap();
-            assert!(!rejected.pass.errors.is_empty());
+            assert!(!rejected.work.errors.is_empty());
             assert_catalogued(&engine, &hash, true);
             assert_eq!(home.count("SELECT count(*) AS n FROM inputs.blob"), 1);
             for table in ["input", "revision", "extent", "observation"] {
@@ -102,7 +102,7 @@ fn a_refused_import_commits_no_source_rows_and_keeps_its_put_blob() {
             .execute_batch("DROP TRIGGER reject_first_import")
             .unwrap();
         let (mut engine, _lock) = engine(&home, 64);
-        assert!(engine.run_pass().unwrap().errors.is_empty());
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
         assert_catalogued(&engine, &hash, true);
         if changed {
             std::fs::write(
@@ -120,7 +120,7 @@ fn a_refused_import_commits_no_source_rows_and_keeps_its_put_blob() {
                 },
             )
             .unwrap();
-        assert!(retry.pass.errors.is_empty(), "{:?}", retry.pass.errors);
+        assert!(retry.work.errors.is_empty(), "{:?}", retry.work.errors);
         assert_catalogued(&engine, &hash, true);
     }
 }
@@ -134,7 +134,7 @@ fn equal_small_bytes_share_one_segment_extent_across_inputs() {
     std::fs::write(&path, &original).unwrap();
     let hash = hashed_blobs::Hash::of(original.as_bytes());
     let (mut engine, _lock) = engine(&home, 1024);
-    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
     let extent = engine.blobs.extent(&hash).unwrap();
     let segment = home.root.join("archive").join(&extent.segment);
     let before = std::fs::metadata(&segment).unwrap().len();
@@ -147,7 +147,7 @@ fn equal_small_bytes_share_one_segment_extent_across_inputs() {
             },
         )
         .unwrap();
-    assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+    assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
     assert_eq!(engine.blobs.extent(&hash).unwrap(), extent);
     assert_eq!(std::fs::metadata(segment).unwrap().len(), before);
     assert_eq!(home.count("SELECT count(*) AS n FROM inputs.blob"), 1);

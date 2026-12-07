@@ -14,7 +14,7 @@ fn reported_duration_and_result_time_keep_meaning() {
         "{\"type\":\"user\",\"uuid\":\"result-message-c\",\"sessionId\":\"timing\",\"timestamp\":\"2026-10-07T10:00:06Z\",\"toolUseResult\":{\"durationMs\":1000,\"exitCode\":0},\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call-c\",\"content\":\"synthetic\"}]}}\n"
     ));
     let (mut engine, _lock) = home.engine(64 << 20);
-    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
     let pool = home.reads();
     let fields = vec!["reported_duration".to_owned(), "result_at".to_owned()];
     let answer = run(

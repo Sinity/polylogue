@@ -30,7 +30,7 @@ fn rapid_captures_show_the_latest_and_keep_retry_identity() {
     assert_eq!(std::fs::read(&path).unwrap(), before);
     let sid = SessionId::parse("chatgpt:rapid").unwrap();
     let mut engine = Engine::new(config.clone(), archive.clone()).unwrap();
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     {
         let pool = ReadPool::open(&archive).unwrap();
@@ -42,7 +42,7 @@ fn rapid_captures_show_the_latest_and_keep_retry_identity() {
     }
     drop(engine);
     let mut engine = Engine::new(config, archive.clone()).unwrap();
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert_eq!(pass.bytes_read, 0, "restart must use stored progress");
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let pool = ReadPool::open(&archive).unwrap();
@@ -57,7 +57,7 @@ fn rapid_captures_show_the_latest_and_keep_retry_identity() {
     reversion["provenance"]["captured_at"] = json!("2026-03-01T11:00:00Z");
     let reversion = serde_json::to_vec(&reversion).unwrap();
     assert_eq!(store_capture(&host, &reversion).status, 200);
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let new_frame = (reversion.len() + polylogue_model::capture_log::HEADER_LEN) as u64;
     assert_eq!(pass.bytes_read, before.len() as u64 + 2 * new_frame);

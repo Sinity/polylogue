@@ -23,9 +23,9 @@ fn input_event_import_and_rebuild_keep_scope() {
             let (mut e, _lock) = engine(&w, chunk);
             let imported = e.import(std::slice::from_ref(&path)).unwrap();
             assert!(
-                imported.pass.errors.is_empty(),
+                imported.work.errors.is_empty(),
                 "{:?}",
-                imported.pass.errors
+                imported.work.errors
             );
             assert_eq!(w.count("SELECT COUNT(*) AS n FROM session"), 0);
             assert_eq!(w.count("SELECT COUNT(*) AS n FROM message"), 0);
@@ -47,12 +47,12 @@ fn input_event_import_and_rebuild_keep_scope() {
         polylogue_testkit::delete_index(&w.root);
         {
             let (mut e, _lock) = engine(&w, chunk);
-            assert!(e.run_pass().unwrap().errors.is_empty());
+            assert!(e.run_until_idle().unwrap().errors.is_empty());
             assert_eq!(events(&w), first);
         }
         polylogue_testkit::delete_index(&w.root);
         let (mut e, _lock) = engine(&w, chunk);
-        assert!(e.run_pass().unwrap().errors.is_empty());
+        assert!(e.run_until_idle().unwrap().errors.is_empty());
         assert_eq!(events(&w), first);
     }
 }
@@ -64,9 +64,9 @@ fn malformed_observer_suffix_never_commits_a_valid_prefix() {
     fs::write(&path,b"{\"atof_version\":\"0.1\",\"kind\":\"mark\",\"uuid\":\"synthetic\",\"name\":\"neutral\"}\n{").unwrap();
     let (mut e, _lock) = engine(&w, 7);
     let report = e.import(&[path]).unwrap();
-    assert_eq!(report.pass.errors.len(), 1, "{report:?}");
+    assert_eq!(report.work.errors.len(), 1, "{report:?}");
     assert!(
-        report.pass.errors[0].to_string().contains("incomplete"),
+        report.work.errors[0].to_string().contains("incomplete"),
         "{report:?}"
     );
     assert!(events(&w).is_empty());

@@ -1,0 +1,651 @@
+//! How files reach an archive: the order they are written in, each whole or
+//! in appends cut at any byte, and what happens between and during the
+//! steps: a new engine on the same archive, the index deleted and built
+//! again, a store interrupted at a commit, a file that grows, is cut back
+//! or is written again while its parse is under way, a parse that gives
+//! its worker up over a file that changes, an append during a re-parse or
+//! while a new index is built, a file cut back, written again or gone, a
+//! failure that passes, a new parser version, a new index built beside the
+//! serving one, and an export whose parse stops between two deliveries.
+//!
+//! Every schedule of the same files must give the same stored view
+//! (docs/architecture.md, One path).
+
+use polylogue_engine::{Engine, Lifetime, LoopMsg, SharedLoopStatus};
+use polylogue_store::ArchiveLock;
+use polylogue_store::fault::{self, Action};
+use polylogue_testkit::{ClaudeHome, File, claude_user, delete_index};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+/// How many times a task gave its worker up during the steps that hold a
+/// parse, in this process.
+pub static GAVE_WAY: AtomicUsize = AtomicUsize::new(0);
+
+pub const WHOLE_FILES: u64 = 64 << 20;
+
+/// The directory, under the home, of files that reach the archive through
+/// `import` and are watched by nothing.
+pub const EXPORTS: &str = "exports";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Schedule {
+    /// The most one part of a parse reads.
+    pub chunk: u64,
+    pub steps: Vec<ScheduleStep>,
+}
+
+/// Where a store is interrupted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interruption {
+    /// Bytes are stored and their archive commit is not made.
+    BeforeArchive,
+    /// The archive committed and nothing was told of it.
+    AfterArchive,
+    /// The index's commit of parsed rows fails.
+    Index,
+}
+
+impl Interruption {
+    fn point(self) -> &'static str {
+        match self {
+            Self::BeforeArchive => "capture.between_put_and_commit",
+            Self::AfterArchive => "capture.after_commit",
+            Self::Index => "write.index_commit",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleStep {
+    /// Appends the file's bytes from where the last write ended up to `end`.
+    Write { file: usize, end: usize },
+    /// Runs the engine until nothing is pending.
+    Store,
+    /// Drops the engine and starts another on the same archive.
+    Restart,
+    /// Drops the engine, deletes the index and stores again, building it
+    /// from the stored bytes.
+    Rebuild,
+    /// A store that fails at `at`, after which the process is gone: a new
+    /// engine starts on what the archive and the index hold.
+    Interrupted { at: Interruption },
+    /// A store during which the file grows to `end` while its parse is
+    /// under way (or just after, when it had nothing to parse).
+    WriteDuringParse { file: usize, end: usize },
+    /// A store with one worker during which the file grows to `end` while
+    /// the second part of its parse is held. The parse then gives its
+    /// worker up to the capture of the append and goes on over a file that
+    /// changed between two of its parts.
+    GivesWay { file: usize, end: usize },
+    /// A store during which the file is cut back to `end` bytes while its
+    /// parse is under way.
+    TruncateDuringParse { file: usize, end: usize },
+    /// A store during which the file is deleted and written again as a
+    /// new file while its parse is under way.
+    RecreateDuringParse { file: usize },
+    /// Marks every stored parse as made by an older parser version, then
+    /// stores; the file grows to `end` while it is parsed again.
+    WriteDuringReparse { file: usize, end: usize },
+    /// Builds a new index beside the serving one; the file grows to `end`
+    /// while a chain is parsed into the new index.
+    WriteDuringNewIndex { file: usize, end: usize },
+    /// A store with one worker that is stopped while the second part of
+    /// the file's parse is held and the file has grown to `end`: tasks set
+    /// aside or waiting are ended there, and a new engine goes on.
+    StopsDuringParse { file: usize, end: usize },
+    /// The file may not be read for one store, which says so, and may be
+    /// read again for the next, which must leave nothing failing.
+    Unreadable { file: usize },
+    /// Gives the file a modification time far in the future.
+    FutureTime { file: usize },
+    /// Builds a new index during which one parse fails as a busy database
+    /// does: the index serves, and the chain is parsed by a later store.
+    NewIndexFailsOnce,
+    /// A store whose first parse fails as a busy database does; the next
+    /// store tries it again.
+    FailsOnce,
+    /// Cuts the file back to `end` bytes; later writes append from there.
+    Truncate { file: usize, end: usize },
+    /// Deletes the file and writes the bytes it held as a new file.
+    Recreate { file: usize },
+    /// Deletes a file that is complete and stored.
+    Remove { file: usize },
+    /// Replaces a complete Codex rollout with its compressed form, where
+    /// Codex puts the sessions it archives.
+    Compress { file: usize },
+    /// Marks every stored parse as made by an older parser version.
+    OlderParser,
+    /// Builds a new index beside the serving one while what was written
+    /// since the last store is captured and parsed, and installs it.
+    NewIndex,
+    /// Imports an export. With `interrupted`, its parse fails after its
+    /// first delivery and the process is gone.
+    Import { file: usize, interrupted: bool },
+    /// Commits `rows` more rows to a tool's database, which capture reads
+    /// as rows on its own worker.
+    Database { rows: u8 },
+}
+
+impl Schedule {
+    /// Every file written whole, in order, then stored once; exports
+    /// imported whole.
+    pub fn whole(files: &[File]) -> Self {
+        let mut steps: Vec<ScheduleStep> = files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !is_export(f))
+            .map(|(file, f)| ScheduleStep::Write {
+                file,
+                end: f.bytes.len(),
+            })
+            .collect();
+        steps.push(ScheduleStep::Store);
+        steps.extend(
+            files
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| is_export(f))
+                .map(|(file, _)| ScheduleStep::Import {
+                    file,
+                    interrupted: false,
+                }),
+        );
+        Self {
+            chunk: WHOLE_FILES,
+            steps,
+        }
+    }
+}
+
+/// Whether `file` reaches the archive through `import`.
+pub fn is_export(file: &File) -> bool {
+    file.path.starts_with(EXPORTS)
+}
+
+/// Whether `file` is a document: a file parsed whole, and so written
+/// whole.
+pub fn is_document(file: &File) -> bool {
+    file.path.starts_with(".gemini")
+}
+
+/// A Gemini CLI chat of one prompt, which is a document.
+pub fn gemini_document(name: &str) -> File {
+    File {
+        path: Path::new(".gemini/tmp/project/chats").join(format!("session-{name}.json")),
+        bytes: serde_json::to_vec(&serde_json::json!({
+            "sessionId": name, "projectHash": "abc",
+            "startTime": "2026-03-14T18:01:43Z", "lastUpdated": "2026-03-14T18:01:43Z",
+            "messages": [{"id": format!("{name}-1"), "timestamp": "2026-03-14T18:01:43Z",
+                "type": "user", "content": [{"text": "a prompt in a document"}]}],
+        }))
+        .expect("a document"),
+    }
+}
+
+/// Whether `file` is a Codex rollout.
+pub fn is_rollout(file: &File) -> bool {
+    file.path.starts_with(".codex")
+}
+
+/// A delivery under way: the home, the engine on its archive, and how much
+/// of each file has been written.
+struct Delivery<'a> {
+    home: &'a ClaudeHome,
+    files: &'a [File],
+    chunk: u64,
+    written: Vec<usize>,
+    imported: Vec<bool>,
+    engine: Option<(Engine, ArchiveLock)>,
+    /// A file whose parse always fails, as a malformed one's does.
+    broken: Option<&'a str>,
+}
+
+impl Delivery<'_> {
+    fn engine(&mut self) -> &mut Engine {
+        if self.engine.is_none() {
+            self.engine = Some(self.engine_of(None));
+        }
+        &mut self.engine.as_mut().expect("an engine").0
+    }
+
+    /// An engine on the home's archive, with `workers` when given. With
+    /// small parts the workers may hold two parts' bytes at once, so
+    /// parses wait for room and tasks are taken only when their part fits.
+    fn engine_of(&self, workers: Option<usize>) -> (Engine, ArchiveLock) {
+        let mut config = self.home.config(self.chunk);
+        if self.chunk < WHOLE_FILES {
+            config.bytes_in_flight = 2 * self.chunk;
+        }
+        if let Some(workers) = workers {
+            config.workers = workers;
+        }
+        let (archive, lock) =
+            polylogue_store::Archive::open_or_create(&self.home.root).expect("the archive");
+        (Engine::new(config, archive).expect("an engine"), lock)
+    }
+
+    /// Ends every armed fault but the broken file's.
+    fn disarm(&self) {
+        fault::clear();
+        if let Some(broken) = self.broken {
+            fault::arm("parse", broken, Action::Panic, 0, u32::MAX);
+        }
+    }
+
+    /// A store that must leave nothing failing but the broken file.
+    fn store(&mut self) -> polylogue_engine::Report {
+        let broken = self.broken;
+        let report = self.engine().run_until_idle().expect("a store");
+        assert!(
+            report
+                .errors
+                .iter()
+                .all(|error| broken.is_some_and(|broken| error.to_string().contains(broken))),
+            "{report:?}"
+        );
+        report
+    }
+
+    fn append(&mut self, file: usize, end: usize) {
+        let f = &self.files[file];
+        let path = path_of(self.home, f);
+        std::fs::create_dir_all(path.parent().expect("a source directory")).unwrap();
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(&f.bytes[self.written[file]..end])
+            .unwrap();
+        self.written[file] = end;
+    }
+
+    fn step(&mut self, step: ScheduleStep) {
+        match step {
+            ScheduleStep::Write { file, end } => self.append(file, end),
+            ScheduleStep::Store => {
+                self.store();
+            }
+            ScheduleStep::Restart => {
+                self.engine = None;
+            }
+            ScheduleStep::Rebuild => {
+                self.engine = None;
+                delete_index(&self.home.root);
+                self.store();
+            }
+            ScheduleStep::Interrupted { at } => {
+                fault::arm(at.point(), "", Action::Fail, 0, 1);
+                // Whatever the store reports, the process is gone after it.
+                let _ = self.engine().run_until_idle();
+                self.engine = None;
+                self.disarm();
+            }
+            ScheduleStep::WriteDuringParse { file, end } => {
+                let name = self.name(file);
+                self.while_held(Run::Store, &name, 0, |delivery| delivery.append(file, end));
+            }
+            ScheduleStep::GivesWay { file, end } => {
+                // One worker, so the capture of the append waits for it.
+                self.engine = None;
+                self.engine = Some(self.engine_of(Some(1)));
+                fault::arm("pool.give_way", "", Action::Record, 0, u32::MAX);
+                let name = self.name(file);
+                self.while_held(Run::Store, &name, 1, |delivery| {
+                    delivery.append(file, end);
+                    // The watcher has the append before the held part
+                    // goes on.
+                    std::thread::sleep(Duration::from_millis(150));
+                });
+                self.engine = None;
+            }
+            ScheduleStep::TruncateDuringParse { file, end } => {
+                let name = self.name(file);
+                self.while_held(Run::Store, &name, 0, |delivery| {
+                    delivery.truncate(file, end)
+                });
+            }
+            ScheduleStep::RecreateDuringParse { file } => {
+                let name = self.name(file);
+                self.while_held(Run::Store, &name, 0, |delivery| delivery.recreate(file));
+            }
+            ScheduleStep::WriteDuringReparse { file, end } => {
+                self.older_parser();
+                let name = self.name(file);
+                self.while_held(Run::Store, &name, 0, |delivery| delivery.append(file, end));
+            }
+            ScheduleStep::WriteDuringNewIndex { file, end } => {
+                self.while_held(Run::NewIndex, "", 0, |delivery| delivery.append(file, end));
+            }
+            ScheduleStep::StopsDuringParse { file, end } => {
+                self.engine = None;
+                self.engine = Some(self.engine_of(Some(1)));
+                let stop = self.engine().archive.stop().clone();
+                let name = self.name(file);
+                self.while_held(Run::UntilStopped, &name, 1, |delivery| {
+                    delivery.append(file, end);
+                    std::thread::sleep(Duration::from_millis(50));
+                    stop.cancel();
+                });
+                // The stopped engine's archive is opened again.
+                self.engine = None;
+            }
+            ScheduleStep::Unreadable { file } => {
+                use std::os::unix::fs::PermissionsExt;
+                let path = path_of(self.home, &self.files[file]);
+                if path.exists() {
+                    let mode = |mode| {
+                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+                            .unwrap();
+                    };
+                    mode(0o000);
+                    // Whatever it reports is about the file that cannot be
+                    // read.
+                    let _ = self.engine().run_until_idle().expect("a store");
+                    mode(0o644);
+                    self.store();
+                }
+            }
+            ScheduleStep::FutureTime { file } => {
+                let path = path_of(self.home, &self.files[file]);
+                if let Ok(open) = std::fs::File::options().write(true).open(path) {
+                    let future =
+                        std::time::SystemTime::now() + Duration::from_secs(70 * 365 * 86_400);
+                    open.set_modified(future).unwrap();
+                }
+            }
+            ScheduleStep::NewIndexFailsOnce => {
+                fault::arm("parse", "", Action::Fail, 0, 1);
+                // The failure is shown while it lasts; the index serves.
+                let _ = run(self.engine(), Run::NewIndex);
+                self.disarm();
+            }
+            ScheduleStep::FailsOnce => {
+                fault::arm("parse", "", Action::Fail, 0, 1);
+                self.engine()
+                    .run_until_idle()
+                    .expect("a store with one failed parse");
+                self.disarm();
+            }
+            ScheduleStep::Truncate { file, end } => self.truncate(file, end),
+            ScheduleStep::Recreate { file } => self.recreate(file),
+            ScheduleStep::Remove { file } => {
+                self.complete(file);
+                std::fs::remove_file(path_of(self.home, &self.files[file])).unwrap();
+            }
+            ScheduleStep::Compress { file } => {
+                self.complete(file);
+                let f = &self.files[file];
+                let plain = path_of(self.home, f);
+                let archived = self.home.home.join(".codex/archived_sessions");
+                std::fs::create_dir_all(&archived).unwrap();
+                let mut name = plain.file_name().expect("a file name").to_owned();
+                name.push(".zst");
+                std::fs::write(
+                    archived.join(name),
+                    zstd::stream::encode_all(f.bytes.as_slice(), 1).unwrap(),
+                )
+                .unwrap();
+                std::fs::remove_file(plain).unwrap();
+            }
+            ScheduleStep::OlderParser => self.older_parser(),
+            ScheduleStep::NewIndex => {
+                let broken = self.broken;
+                let errors = run(self.engine(), Run::NewIndex);
+                assert!(only(&errors, broken), "{errors:?}");
+            }
+            ScheduleStep::Import { file, interrupted } => self.import(file, interrupted),
+            ScheduleStep::Database { rows } => {
+                let path = self.home.home.join(".codex/state_5.sqlite");
+                std::fs::create_dir_all(path.parent().expect("the tool's directory")).unwrap();
+                let conn = rusqlite::Connection::open(path).unwrap();
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS kept(id INTEGER PRIMARY KEY, body TEXT)",
+                )
+                .unwrap();
+                for _ in 0..rows {
+                    conn.execute("INSERT INTO kept(body) VALUES ('a row')", [])
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    /// A file a step takes away is whole and stored first.
+    fn complete(&mut self, file: usize) {
+        assert_eq!(
+            self.written[file],
+            self.files[file].bytes.len(),
+            "a file is taken away only when it is complete"
+        );
+        self.store();
+    }
+
+    fn name(&self, file: usize) -> String {
+        self.files[file]
+            .path
+            .file_name()
+            .expect("a file name")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn truncate(&mut self, file: usize, end: usize) {
+        let path = path_of(self.home, &self.files[file]);
+        if let Ok(open) = std::fs::OpenOptions::new().write(true).open(path) {
+            let end = end.min(self.written[file]);
+            open.set_len(end as u64).unwrap();
+            self.written[file] = end;
+        }
+    }
+
+    fn recreate(&mut self, file: usize) {
+        let path = path_of(self.home, &self.files[file]);
+        if path.exists() {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, &self.files[file].bytes[..self.written[file]]).unwrap();
+        }
+    }
+
+    fn older_parser(&mut self) {
+        for origin in ["claude-code", "codex", "chatgpt"] {
+            polylogue_store::fixture::older_parse(&self.engine().archive, origin)
+                .expect("mark the parses older");
+        }
+    }
+
+    /// Runs the engine on another thread with the parse of `subject` held
+    /// at its part after the first `skip`, does `meanwhile` while it is
+    /// held (or once the run has ended, when it had no such part), and
+    /// lets it go on to the end of the run.
+    fn while_held(
+        &mut self,
+        how: Run,
+        subject: &str,
+        skip: u32,
+        meanwhile: impl FnOnce(&mut Self),
+    ) {
+        fault::arm("parse", subject, Action::Hold, skip, 1);
+        let broken = self.broken;
+        self.engine();
+        let (mut engine, lock) = self.engine.take().expect("an engine");
+        let running = std::thread::spawn(move || {
+            let errors = run(&mut engine, how);
+            (engine, errors)
+        });
+        while !fault::wait_held_within(Duration::from_millis(5)) && !running.is_finished() {}
+        meanwhile(self);
+        fault::release();
+        let (engine, errors) = running.join().expect("the engine's thread");
+        GAVE_WAY.fetch_add(fault::recorded("pool.give_way").len(), Ordering::Relaxed);
+        // Only now: a hold cleared before its thread woke holds on.
+        self.disarm();
+        assert!(only(&errors, broken), "{errors:?}");
+        self.engine = Some((engine, lock));
+    }
+
+    fn import(&mut self, file: usize, interrupted: bool) {
+        let f = &self.files[file];
+        let path = path_of(self.home, f);
+        if self.written[file] == 0 {
+            std::fs::create_dir_all(path.parent().expect("an export directory")).unwrap();
+            std::fs::write(&path, &f.bytes).unwrap();
+            self.written[file] = f.bytes.len();
+        }
+        if interrupted {
+            fault::arm("export.delivery", "", Action::Fail, 1, 1);
+            let _ = self.engine().import(&[path]);
+            self.engine = None;
+            self.disarm();
+        } else {
+            let report = self.engine().import(&[path]).expect("an import");
+            assert!(report.work.errors.is_empty(), "{report:?}");
+        }
+        self.imported[file] = true;
+    }
+}
+
+/// What a step runs the engine for.
+#[derive(Clone, Copy)]
+enum Run {
+    /// Until nothing is pending.
+    Store,
+    /// Until nothing is pending or a stop is requested.
+    UntilStopped,
+    /// Until a new index, built beside the serving one, serves.
+    NewIndex,
+}
+
+/// Runs `engine` and gives what failed.
+fn run(engine: &mut Engine, how: Run) -> Vec<polylogue_model::Failure> {
+    match how {
+        Run::Store => engine.run_until_idle().expect("a store").errors,
+        Run::UntilStopped => engine
+            .run_until_idle()
+            .map(|report| report.errors)
+            .unwrap_or_default(),
+        Run::NewIndex => {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let status = Arc::new(SharedLoopStatus::default());
+            let serving = Arc::new(std::sync::RwLock::new(engine.writer()));
+            let (reply, answer) = std::sync::mpsc::sync_channel(1);
+            tx.send(LoopMsg::NewIndex {
+                serving,
+                parent: None,
+                reply,
+            })
+            .expect("the loop's inbox");
+            let summary = engine
+                .run(tx, rx, &status, Lifetime::UntilIdle, || {})
+                .expect("the loop");
+            answer
+                .try_recv()
+                .expect("the new index was answered")
+                .expect("the new index serves");
+            summary.work.errors
+        }
+    }
+}
+
+/// Whether nothing failed but the broken file.
+fn only(errors: &[polylogue_model::Failure], broken: Option<&str>) -> bool {
+    errors
+        .iter()
+        .all(|error| broken.is_some_and(|broken| error.to_string().contains(broken)))
+}
+
+/// Writes `files` into the home and stores them as `schedule` says, ending
+/// with a store. Every file must be complete by the end. Returns the
+/// engine, for a caller that runs it again.
+pub fn deliver(home: &ClaudeHome, files: &[File], schedule: &Schedule) -> (Engine, ArchiveLock) {
+    deliver_beside(home, files, schedule, None)
+}
+
+/// [`deliver`], with a watched file named `broken` whose parse always
+/// fails: the others' view is the same with it and without.
+pub fn deliver_beside(
+    home: &ClaudeHome,
+    files: &[File],
+    schedule: &Schedule,
+    broken: Option<&str>,
+) -> (Engine, ArchiveLock) {
+    {
+        let mut delivery = Delivery {
+            home,
+            files,
+            chunk: schedule.chunk,
+            written: vec![0; files.len()],
+            imported: vec![false; files.len()],
+            engine: None,
+            broken,
+        };
+        delivery.disarm();
+        if let Some(broken) = broken {
+            home.append(
+                broken,
+                &claude_user("broken-1", "broken", "a line its parser fails on"),
+            );
+        }
+        for step in &schedule.steps {
+            // Shown with a failure: the step a delivery stopped at.
+            eprintln!("{step:?}");
+            delivery.step(*step);
+        }
+        for (file, f) in files.iter().enumerate() {
+            assert_eq!(
+                delivery.written[file],
+                f.bytes.len(),
+                "{} is incomplete",
+                f.path.display()
+            );
+            if is_export(f) && !delivery.imported[file] {
+                delivery.import(file, false);
+            }
+        }
+        // A failure that passed is tried again by this store.
+        delivery.store();
+        fault::clear();
+        delivery.engine();
+        delivery.engine.take().expect("an engine")
+    }
+}
+
+/// Where `file` lies in `home`.
+pub fn path_of(home: &ClaudeHome, file: &File) -> PathBuf {
+    home.home.join(&file.path)
+}
+
+/// A ChatGPT export of `count` one-message conversations, for
+/// `exports/<name>`.
+pub fn chatgpt_export(name: &str, count: usize) -> File {
+    let conversations: Vec<_> = (0..count)
+        .map(|n| {
+            let id = format!("m{n}");
+            serde_json::json!({
+                "id": format!("conversation-{n}"),
+                "create_time": 1_700_000_000 + n as u64,
+                "current_node": id,
+                "mapping": {id.clone(): {"id": id, "parent": null, "children": [],
+                    "message": {"id": id, "author": {"role": "user"},
+                        "content": {"content_type": "text", "parts": [format!("export text {n} ").repeat(20)]},
+                        "create_time": 1_700_000_000 + n as u64}}}
+            })
+        })
+        .collect();
+    File {
+        path: Path::new(EXPORTS).join(name),
+        bytes: serde_json::to_vec(&conversations).expect("an export"),
+    }
+}
+
+/// Runs the engine until nothing is pending and reports a failure where it
+/// happened.
+pub fn store_pass(engine: &mut Engine) -> polylogue_engine::Report {
+    let report = engine.run_until_idle().expect("a store");
+    assert!(report.errors.is_empty(), "{report:?}");
+    report
+}

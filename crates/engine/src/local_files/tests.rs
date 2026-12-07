@@ -25,7 +25,7 @@ fn recorded_directory_captures_original_assets_and_reports_missing_and_unresolve
     )
     .unwrap();
     let (mut e, _lock) = engine(&w, 64);
-    let p = e.run_pass().unwrap();
+    let p = e.run_until_idle().unwrap();
     assert!(p.errors.is_empty(), "{p:?}");
     let id = blake3::hash(b"original image").to_hex().to_string();
     let r = e.reads.reader().unwrap();
@@ -65,7 +65,7 @@ fn every_reference_after_four_thousand_is_still_reported() {
     )
     .unwrap();
     let (mut e, _lock) = engine(&w, 4096);
-    let p = e.run_pass().unwrap();
+    let p = e.run_until_idle().unwrap();
     assert!(p.errors.is_empty(), "{p:?}");
     let reader = e.reads.reader().unwrap();
     let rows=reader.query("SELECT o.input FROM inputs.observation o JOIN inputs.input i ON i.id=o.input WHERE i.origin='tool-context' AND CAST(o.path_bytes AS TEXT)='codex-local-references/codex:rollout:many-native@test-machine.jsonl'",&[]).unwrap();
@@ -94,18 +94,12 @@ fn commit_rollout_before_reference_capture(engine: &mut Engine, path: &Path) -> 
         origin: polylogue_sources::origin::by_name("codex").unwrap(),
     };
     let facts = FileFacts::of(&std::fs::metadata(path).unwrap());
-    let crate::compressed::RolloutStep::Capture(work) = engine
-        .rollout_step(&found, facts, crate::pool::Priority::Live)
-        .unwrap()
+    let crate::compressed::RolloutStep::Capture(work) =
+        engine.capture.rollout_step(&found, facts).unwrap()
     else {
         panic!("a new rollout should be captured");
     };
-    let mut captured = work.run(
-        &engine.archive,
-        &engine.blobs,
-        &engine.writer(),
-        engine.config.reader_memory_per_connection().unwrap(),
-    );
+    let mut captured = work.run(&engine.worker_context());
     captured.answered();
     let input = captured.input;
     assert_eq!(
@@ -148,7 +142,7 @@ fn reopen_observes_local_references_after_raw_commit_before_parse() {
             std::fs::remove_file(&path).unwrap();
         }
         let (mut e, _lock) = engine(&w, 64);
-        let p = e.run_pass().unwrap();
+        let p = e.run_until_idle().unwrap();
         assert!(p.errors.is_empty(), "{p:?}");
         let id = blake3::hash(b"image after commit boundary")
             .to_hex()
@@ -187,9 +181,9 @@ fn a_loop_without_sources_reads_no_referenced_file() {
         );
     }
     let (mut e, _lock) = engine(&w, 64);
-    e.config.reads_sources = false;
+    e.config.captures = false;
     let before = polylogue_store::writer::record();
-    let p = e.run_pass().unwrap();
+    let p = e.run_until_idle().unwrap();
     assert!(p.errors.is_empty(), "{p:?}");
     let after = polylogue_store::writer::record();
     assert!(after.batches > before.batches, "the rollout was parsed");
@@ -223,8 +217,9 @@ fn regular_local_files_keep_binary_bytes_empty_files_and_descriptor_facts() {
         let link = home.dir.path().join(format!("{name}-link"));
         std::os::unix::fs::symlink(&path, &link).unwrap();
         for reference in [&path, &link] {
-            let mut pass = Pass::default();
+            let mut pass = Report::default();
             let id = engine
+                .capture
                 .capture_local_file(reference, &mut pass)
                 .unwrap()
                 .unwrap();
@@ -258,8 +253,9 @@ fn fifo_local_reference_child() {
     let home = ClaudeHome::new();
     let (mut engine, _lock) = engine(&home, 64);
     let row = serde_json::json!({"local_images":[PathBuf::from(path)]});
-    let mut pass = Pass::default();
+    let mut pass = Report::default();
     engine
+        .capture
         .capture_local_files(
             std::io::Cursor::new(format!("{row}\n")),
             polylogue_sources::codex::LOCAL_REFERENCES,
@@ -427,15 +423,16 @@ fn recorded_directory_follows_turn_context_and_ignores_relative_cwd() {
     ];
     let text = lines.iter().map(|l| format!("{l}\n")).collect::<String>();
     let (mut e, _lock) = engine(&w, 64);
-    e.capture_local_files(
-        std::io::Cursor::new(text.into_bytes()),
-        polylogue_sources::codex::LOCAL_REFERENCES,
-        0,
-        &mut || Ok(None),
-        "cwd-tracking",
-        &mut Pass::default(),
-    )
-    .unwrap();
+    e.capture
+        .capture_local_files(
+            std::io::Cursor::new(text.into_bytes()),
+            polylogue_sources::codex::LOCAL_REFERENCES,
+            0,
+            &mut || Ok(None),
+            "cwd-tracking",
+            &mut Report::default(),
+        )
+        .unwrap();
     let r = e.reads.reader().unwrap();
     let rows = r
         .query(
@@ -494,7 +491,7 @@ fn an_appended_rollout_reports_the_local_files_of_its_new_records() {
     }
     std::fs::write(&path, &first).unwrap();
     let (mut e, _lock) = engine(&w, 1 << 20);
-    let p = e.run_pass().unwrap();
+    let p = e.run_until_idle().unwrap();
     assert!(p.errors.is_empty(), "{p:?}");
     let late = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"late","local_images":["late.png"]}});
     std::fs::OpenOptions::new()
@@ -503,7 +500,7 @@ fn an_appended_rollout_reports_the_local_files_of_its_new_records() {
         .unwrap()
         .write_all(format!("{late}\n").as_bytes())
         .unwrap();
-    let p = e.run_pass().unwrap();
+    let p = e.run_until_idle().unwrap();
     assert!(p.errors.is_empty(), "{p:?}");
     let r = e.reads.reader().unwrap();
     let rows = r

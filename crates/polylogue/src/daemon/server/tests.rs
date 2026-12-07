@@ -473,7 +473,7 @@ fn a_daemon_run_until_idle_exits_with_its_summary_and_reads_sources_only_when_as
         &startup,
         DaemonRun {
             prepared_index: None,
-            reads_sources: false,
+            captures: false,
             lifetime: polylogue_engine::Lifetime::UntilIdle,
         },
     )
@@ -491,7 +491,7 @@ fn a_daemon_run_until_idle_exits_with_its_summary_and_reads_sources_only_when_as
         &startup,
         DaemonRun {
             prepared_index: None,
-            reads_sources: true,
+            captures: true,
             lifetime: polylogue_engine::Lifetime::UntilIdle,
         },
     )

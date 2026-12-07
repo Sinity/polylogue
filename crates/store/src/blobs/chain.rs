@@ -17,6 +17,18 @@ use extents::ExtentList;
 pub use reader::ChainReader;
 use reader::Cursor;
 
+/// One extent of a stored chain's bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainExtent {
+    pub offset: u64,
+    pub length: u64,
+    /// The BLAKE3 hash of exactly these bytes, when they are stored as one
+    /// whole blob.
+    pub blob: Option<BlobHash>,
+    /// The segment file under the blob store's root that holds the bytes.
+    pub segment: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct StoredChain {
     pub length: u64,
@@ -36,7 +48,7 @@ impl crate::Archive {
             limit.bind_scope(scope.clone())?;
         }
         let catalog = self.paths.inputs_db();
-        let conn = crate::timing::time(crate::timing::PassStage::BlobCatalog, || {
+        let conn = crate::timing::time(crate::timing::TimedStage::BlobCatalog, || {
             extents::open(&catalog)
         })?;
         let read_scope = scope.clone();
@@ -97,6 +109,20 @@ impl StoredChain {
         if let Some(extents) = &self.extents {
             extents.release();
         }
+    }
+
+    /// The chain's extents in order, each with the hash that proves its
+    /// bytes when it is stored as one whole blob. A reader that holds
+    /// other bytes (a source file) can verify such an extent by hashing
+    /// them, with no read of the stored bytes.
+    pub fn extents(&self) -> Result<Vec<ChainExtent>> {
+        let Some(list) = &self.extents else {
+            return Ok(Vec::new());
+        };
+        let extents = list.extents()?;
+        // The listing is one statement: nothing holds the snapshot open.
+        list.release();
+        Ok(extents)
     }
 
     /// A complete single file can use the blob store's sequential reader directly.

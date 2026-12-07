@@ -33,12 +33,12 @@ fn imported_ai_studio_branches_and_video_survive_index_rebuild() {
             }
             let (mut e, _lock) = engine(&w, 8);
             if rebuild {
-                let pass = e.run_pass().unwrap();
+                let pass = e.run_until_idle().unwrap();
                 assert!(pass.errors.is_empty(), "{:?}", pass.errors);
             } else {
                 let report = e.import(std::slice::from_ref(&path)).unwrap();
                 assert_eq!(report.imported.as_slice(), std::slice::from_ref(&path));
-                assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+                assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
                 fs::remove_file(&path).unwrap();
             }
             let reader = e.reads.reader().unwrap();
@@ -128,7 +128,7 @@ fn stored_ai_studio_chunks_survive_source_deletion_and_index_rebuild() {
         let captured = StagedImport::stream(&e.archive, fs::File::open(&path).unwrap()).unwrap();
         let origin = polylogue_sources::origin::by_name("ai-studio").unwrap();
         // Stop once the import is stored. The first parse must use stored bytes.
-        e.import_plan(&path, origin, captured, None, &mut ImportReport::default())
+        e.import_pending(&path, origin, captured, None, &mut ImportReport::default())
             .unwrap()
             .unwrap();
     }
@@ -139,7 +139,7 @@ fn stored_ai_studio_chunks_survive_source_deletion_and_index_rebuild() {
             polylogue_testkit::delete_index(&w.root);
         }
         let (mut e, _lock) = engine(&w, 8);
-        let pass = e.run_pass().unwrap();
+        let pass = e.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
         let r = e.reads.reader().unwrap();
         // An imported prompt carries no Drive file ID; it is named by its
@@ -232,7 +232,7 @@ fn watched_ai_studio_prompt_revisions_are_stored_before_chunk_parsing() {
     for text in ["first revision", "edited second revision"] {
         let bytes = prompt(text);
         fs::write(&path, &bytes).unwrap();
-        let pass = e.run_pass().unwrap();
+        let pass = e.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
         assert_eq!(texts(&w, "ai-studio:drive-id"), [text]);
         assert!(pass.bytes_stored > 0);
@@ -246,13 +246,13 @@ fn watched_ai_studio_prompt_revisions_are_stored_before_chunk_parsing() {
     }
     assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.revision"), 2);
     assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.extent"), 2);
-    assert_eq!(e.run_pass().unwrap().bytes_read, 0);
+    assert_eq!(e.run_until_idle().unwrap().bytes_read, 0);
     drop(e);
     drop(_lock);
     fs::remove_file(&path).unwrap();
     polylogue_testkit::delete_index(&w.root);
     let (mut e, _lock) = engine(&w, 8);
-    assert!(e.run_pass().unwrap().errors.is_empty());
+    assert!(e.run_until_idle().unwrap().errors.is_empty());
     assert_eq!(texts(&w, "ai-studio:drive-id"), ["edited second revision"]);
 }
 
@@ -265,14 +265,14 @@ fn an_appended_ai_studio_suffix_reuses_the_stored_prefix_without_duplicate_bytes
     let full = br#"{"chunkedPrompt":{"chunks":[{"role":"user","text":"now complete"}]}}"#;
     fs::write(&path, &full[..full.len() - 1]).unwrap();
     let (mut e, _lock) = engine(&w, 8);
-    assert!(e.run_pass().unwrap().errors.is_empty());
+    assert!(e.run_until_idle().unwrap().errors.is_empty());
     assert!(texts(&w, "ai-studio:incomplete").is_empty());
     let (input, old_chain, _) = watched_input(&e, &path);
     assert_eq!(
-        e.inputs[&path].facts,
+        e.capture.locations[&path].facts,
         Some(FileFacts::of(&fs::metadata(&path).unwrap()))
     );
-    assert_eq!(e.inputs[&path].chain, Some(old_chain));
+    assert_eq!(e.capture.locations[&path].chain, Some(old_chain));
     assert_eq!(
         e.reads
             .reader()
@@ -289,7 +289,7 @@ fn an_appended_ai_studio_suffix_reuses_the_stored_prefix_without_duplicate_bytes
         .unwrap()
         .write_all(b"}")
         .unwrap();
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(pass.bytes_stored, 1);
     assert!(pass.bytes_read >= full.len() as u64, "{pass:?}");
@@ -341,7 +341,7 @@ fn checked_export_append_stores_only_the_delta() {
     assert!(full.len() > 2 * 4096);
     fs::write(&path, &full[..full.len() - 1]).unwrap();
     let (mut e, _lock) = engine(&w, 8);
-    let first = e.run_pass().unwrap();
+    let first = e.run_until_idle().unwrap();
     assert!(first.errors.is_empty(), "{first:?}");
     let (input, old_chain, _) = watched_input(&e, &path);
     fs::OpenOptions::new()
@@ -350,7 +350,7 @@ fn checked_export_append_stores_only_the_delta() {
         .unwrap()
         .write_all(b"}")
         .unwrap();
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(pass.bytes_stored, 1);
     // One archived full scan plus the provider prefix and delta.
@@ -389,7 +389,7 @@ fn early_rewrite_with_an_unchanged_tail_keeps_both_export_chains() {
     );
     fs::write(&path, incomplete).unwrap();
     let (mut e, _lock) = engine(&w, 8);
-    let first = e.run_pass().unwrap();
+    let first = e.run_until_idle().unwrap();
     assert!(first.errors.is_empty(), "{first:?}");
     let (input, old_chain, old_length) = watched_input(&e, &path);
     fs::OpenOptions::new()
@@ -398,7 +398,7 @@ fn early_rewrite_with_an_unchanged_tail_keeps_both_export_chains() {
         .unwrap()
         .write_all(&current)
         .unwrap();
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(pass.bytes_stored, current.len() as u64);
     let (new_input, chain, length) = watched_input(&e, &path);
@@ -426,7 +426,7 @@ fn missing_stored_export_prefix_captures_a_full_rewrite() {
     let incomplete = &full[..full.len() - 1];
     fs::write(&path, incomplete).unwrap();
     let (mut e, _lock) = engine(&w, 8);
-    let first = e.run_pass().unwrap();
+    let first = e.run_until_idle().unwrap();
     assert!(first.errors.is_empty(), "{first:?}");
     let (input, old_chain, old_length) = watched_input(&e, &path);
     let stored = e
@@ -442,14 +442,14 @@ fn missing_stored_export_prefix_captures_a_full_rewrite() {
     fs::write(&path, full).unwrap();
     let facts = FileFacts::of(&fs::metadata(&path).unwrap());
     fs::rename(&segment, &held).unwrap();
-    let mut capture = crate::FileCaptureWork::default();
-    let plan = e.plan(&path, facts, &mut capture);
+    let mut capture = crate::CaptureTimes::default();
+    let plan = e.capture.compare_with_archive(&path, facts, &mut capture);
     // The original bytes become readable again before the worker stores
     // and parses the replacement.
     fs::rename(&held, &segment).unwrap();
     let plan = plan.unwrap().unwrap();
     assert_eq!(plan.change, Change::Rewritten);
-    let mut pass = Pass::default();
+    let mut pass = Report::default();
     e.execute_captures(vec![plan], &mut pass).unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(pass.bytes_stored, full.len() as u64);
@@ -475,19 +475,15 @@ fn replacement_during_prefix_comparison_is_refused() {
     let mut file = fs::File::open(&path).unwrap();
     let expected = FileFacts::of(&file.metadata().unwrap());
     let mut moved = false;
-    let result = read::prefix_matches(
-        &mut file,
-        &path,
-        expected,
-        original.len() as u64,
-        std::io::Cursor::new(&original),
-        |_| {
+    let length = original.len() as u64;
+    let result = read::prefix_matches(&mut file, &path, expected, length, |file| {
+        read::compare_prefix(file, length, std::io::Cursor::new(&original), |_| {
             if !moved {
                 fs::rename(&replacement, &path).unwrap();
                 moved = true;
             }
-        },
-    );
+        })
+    });
     assert!(moved);
     assert!(
         result.is_err(),
@@ -520,7 +516,7 @@ fn drive_and_takeout_copy_give_one_session() {
         let (mut e, lock) = engine(&w, 8);
         let drive = |e: &mut Engine| {
             fs::write(spool.join("drive-id.json"), &bytes).unwrap();
-            let pass = e.run_pass().unwrap();
+            let pass = e.run_until_idle().unwrap();
             assert!(pass.errors.is_empty(), "{:?}", pass.errors);
         };
         if drive_first {
@@ -528,7 +524,7 @@ fn drive_and_takeout_copy_give_one_session() {
         }
         let report = e.import(std::slice::from_ref(&takeout)).unwrap();
         assert!(report.refused.is_empty(), "{report:?}");
-        assert!(report.pass.errors.is_empty(), "{report:?}");
+        assert!(report.work.errors.is_empty(), "{report:?}");
         if !drive_first {
             drive(&mut e);
         }
@@ -538,7 +534,7 @@ fn drive_and_takeout_copy_give_one_session() {
             if rebuild {
                 polylogue_testkit::delete_index(&w.root);
                 let (mut e, lock) = engine(&w, 8);
-                let pass = e.run_pass().unwrap();
+                let pass = e.run_until_idle().unwrap();
                 assert!(pass.errors.is_empty(), "{:?}", pass.errors);
                 drop(e);
                 drop(lock);
@@ -648,13 +644,13 @@ fn a_copy_whose_alias_a_second_prompt_records_is_its_own_session_in_any_order() 
             if arrival == &["copy"] {
                 let report = e.import(std::slice::from_ref(&takeout)).unwrap();
                 assert!(report.refused.is_empty(), "{report:?}");
-                assert!(report.pass.errors.is_empty(), "{report:?}");
+                assert!(report.work.errors.is_empty(), "{report:?}");
                 continue;
             }
             for name in arrival {
                 fs::write(spool.join(format!("drive-{name}.json")), &bytes).unwrap();
             }
-            let pass = e.run_pass().unwrap();
+            let pass = e.run_until_idle().unwrap();
             assert!(pass.errors.is_empty(), "{:?}", pass.errors);
         }
         drop(e);
@@ -663,7 +659,7 @@ fn a_copy_whose_alias_a_second_prompt_records_is_its_own_session_in_any_order() 
             if rebuild {
                 polylogue_testkit::delete_index(&w.root);
                 let (mut e, lock) = engine(&w, 8);
-                let pass = e.run_pass().unwrap();
+                let pass = e.run_until_idle().unwrap();
                 assert!(pass.errors.is_empty(), "{:?}", pass.errors);
                 drop(e);
                 drop(lock);
@@ -730,14 +726,14 @@ fn a_copy_s_tool_calls_take_their_ids_in_the_drive_session() {
         let (mut e, lock) = engine(&w, 8);
         let drive = |e: &mut Engine| {
             fs::write(spool.join("drive-id.json"), prompt(&chunks)).unwrap();
-            let pass = e.run_pass().unwrap();
+            let pass = e.run_until_idle().unwrap();
             assert!(pass.errors.is_empty(), "{:?}", pass.errors);
         };
         if drive_first {
             drive(&mut e);
         }
         let report = e.import(std::slice::from_ref(&takeout)).unwrap();
-        assert!(report.pass.errors.is_empty(), "{report:?}");
+        assert!(report.work.errors.is_empty(), "{report:?}");
         if !drive_first {
             drive(&mut e);
         }
@@ -747,7 +743,7 @@ fn a_copy_s_tool_calls_take_their_ids_in_the_drive_session() {
             if rebuild {
                 polylogue_testkit::delete_index(&w.root);
                 let (mut e, lock) = engine(&w, 8);
-                let pass = e.run_pass().unwrap();
+                let pass = e.run_until_idle().unwrap();
                 assert!(pass.errors.is_empty(), "{:?}", pass.errors);
                 drop(e);
                 drop(lock);
@@ -940,17 +936,17 @@ fn takeout_attachment_evidence_uses_only_original_member_bytes_after_rebuild() {
         let report = engine
             .import(&[original.clone(), unrelated.clone()])
             .unwrap();
-        assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+        assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
         let before = verify(&engine, false, false);
         let report = engine.import(std::slice::from_ref(&evidence)).unwrap();
         assert!(report.refused.is_empty(), "{:?}", report.refused);
-        assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+        assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
         assert_ne!(verify(&engine, true, false), before);
         let report = engine
             .import(std::slice::from_ref(&second_evidence))
             .unwrap();
         assert!(report.refused.is_empty(), "{:?}", report.refused);
-        assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+        assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
         verify(&engine, true, true);
     }
     for path in [original, unrelated, evidence, second_evidence] {
@@ -958,7 +954,7 @@ fn takeout_attachment_evidence_uses_only_original_member_bytes_after_rebuild() {
     }
     polylogue_testkit::delete_index(&w.root);
     let (mut engine, _lock) = engine(&w, 4);
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     verify(&engine, true, true);
 }
@@ -1029,7 +1025,7 @@ fn watched_drive_assets_follow_the_shown_prompt_bytes_after_spool_removal() {
     let first_asset = publish(&first, "r1", b"first original bytes", "a1");
     {
         let (mut e, _lock) = engine(&w, 1024);
-        let pass = e.run_pass().unwrap();
+        let pass = e.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
         let first_version = check(
             &e,
@@ -1039,10 +1035,10 @@ fn watched_drive_assets_follow_the_shown_prompt_bytes_after_spool_removal() {
         assert!(first_version.is_some());
         fs::remove_file(first_asset).unwrap();
         fs::write(&prompt_path, &second).unwrap();
-        e.run_pass().unwrap();
+        e.run_until_idle().unwrap();
         check(&e, AttachmentState::Unknown, None);
         let second_asset = publish(&second, "r2", b"second original bytes", "a2");
-        e.run_pass().unwrap();
+        e.run_until_idle().unwrap();
         assert_ne!(
             check(
                 &e,
@@ -1053,14 +1049,14 @@ fn watched_drive_assets_follow_the_shown_prompt_bytes_after_spool_removal() {
         );
         fs::remove_file(second_asset).unwrap();
         let conflicting = publish(&second, "different-revision", b"other original bytes", "a3");
-        e.run_pass().unwrap();
+        e.run_until_idle().unwrap();
         check(&e, AttachmentState::Ambiguous, None);
         fs::remove_file(conflicting).unwrap();
     }
     fs::remove_file(prompt_path).unwrap();
     polylogue_testkit::delete_index(&w.root);
     let (mut e, _lock) = engine(&w, 1024);
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     check(&e, AttachmentState::Ambiguous, None);
 }

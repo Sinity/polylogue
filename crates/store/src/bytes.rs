@@ -368,7 +368,7 @@ fn run(
             }
             waiting.push(request);
         }
-        let _busy = crate::timing::start_stage(crate::timing::PassStage::Writer);
+        let _busy = crate::timing::start_stage(crate::timing::TimedStage::Writer);
         let answers: Vec<Result<PutResult>> = match put_group(&mut conn, &mut home, paths, &waiting)
         {
             Ok(answers) => {

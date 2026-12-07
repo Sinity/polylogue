@@ -1,7 +1,7 @@
 use super::*;
 use polylogue_model::{Block, ErrorReason, PromptKind, Role, ToolOutcome};
 
-fn tool_database(path: &Path, id: &str, prompt: &str) {
+pub(super) fn tool_database(path: &Path, id: &str, prompt: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let connection = rusqlite::Connection::open(path).unwrap();
     connection.execute_batch("CREATE TABLE schema_version(version INTEGER); INSERT INTO schema_version VALUES(16);
@@ -42,7 +42,7 @@ fn hermes_state_reads_roles_reasoning_and_outcomes() {
         "Question Ω",
     );
     let (mut engine, _lock) = w.engine(64 << 20);
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let ids = hermes_ids(&w);
     assert_eq!(
@@ -84,7 +84,7 @@ fn two_profiles_with_one_session_id_stay_apart_after_provider_removal_and_rebuil
     let before;
     {
         let (mut engine, _lock) = w.engine(64 << 20);
-        assert!(engine.run_pass().unwrap().errors.is_empty());
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
         before = hermes_ids(&w);
         assert_eq!(before.len(), 2);
         assert_ne!(before[0], before[1]);
@@ -108,7 +108,7 @@ fn two_profiles_with_one_session_id_stay_apart_after_provider_removal_and_rebuil
     fs::remove_file(second).unwrap();
     delete_index(&w.root);
     let (mut restored, _lock) = w.engine(64 << 20);
-    let pass = restored.run_pass().unwrap();
+    let pass = restored.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(hermes_ids(&w), before);
     for (id, body) in before
@@ -139,7 +139,7 @@ fn hermes_many_messages_in_records_keep_supplied_subagent_metadata() {
     tx.commit().unwrap();
     drop(db);
     let (mut e, _lock) = w.engine(64 << 20);
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let pool = w.reads();
     let r = pool.reader().unwrap();
@@ -232,8 +232,8 @@ fn hermes_snapshots_merge_with_the_profile_database_and_restore_from_the_record(
             delete_index(&w.root);
         }
         let (mut engine, _lock) = w.engine(64 << 20);
-        engine.config.reads_sources = !restoring;
-        let pass = engine.run_pass().unwrap();
+        engine.config.captures = !restoring;
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
         let pool = w.reads();
         let reader = pool.reader().unwrap();
@@ -327,7 +327,7 @@ fn a_hermes_snapshot_alone_yields_its_session() {
     )
     .unwrap();
     let (mut engine, _lock) = w.engine(64 << 20);
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let sessions =
         w.read(|reader| reader.query("SELECT id FROM session WHERE id LIKE 'hermes:%alone%'", &[]));

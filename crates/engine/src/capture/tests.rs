@@ -1,0 +1,274 @@
+use super::*;
+
+/// A location found and never read (no facts observed, no failed read,
+/// nothing stored) is read in its turn with the other new files; one read,
+/// refused or stored before is a known location whose change goes ahead.
+#[test]
+fn only_a_location_never_read_counts_as_new() {
+    let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
+    assert!(Location::new("input".into(), origin).never_read());
+    let facts = FileFacts {
+        device: 1,
+        inode: 1,
+        size: 10,
+        mtime_ns: 1,
+        ctime_ns: 1,
+    };
+    let read = Location {
+        facts: Some(facts),
+        ..Location::new("input".into(), origin)
+    };
+    assert!(!read.never_read());
+    let refused = Location {
+        unread: Some(facts),
+        ..Location::new("input".into(), origin)
+    };
+    assert!(!refused.never_read());
+    let stored = Location {
+        stored: 10,
+        chain: Some(1),
+        ..Location::new("input".into(), origin)
+    };
+    assert!(!stored.never_read());
+}
+
+fn engine_of(
+    home: &polylogue_testkit::ClaudeHome,
+) -> (crate::Engine, polylogue_store::ArchiveLock) {
+    crate::import::tests::engine(home, 64 << 20)
+}
+
+fn failure(about: &str) -> Failure {
+    Failure::bug(about, "a failure a test put there")
+}
+
+/// What is failing in `engine`'s capture, by what it is about.
+fn failing(engine: &crate::Engine) -> Vec<About> {
+    engine.capture.retries.keys().cloned().collect()
+}
+
+/// A failure ends when its cause is gone, and not before. A look that no
+/// longer finds a failing file as a file to store ends its failure and
+/// that of its references, whether the file is gone or a directory is
+/// there now; a failing file that is still there keeps its failure; a step's failure is not a file's. A
+/// failure is kept under the path, not its text: one of a path that is
+/// not text names that path.
+#[test]
+fn a_files_failure_ends_when_a_look_no_longer_finds_the_file() {
+    use std::os::unix::ffi::OsStringExt;
+    let home = polylogue_testkit::ClaudeHome::new();
+    home.append(
+        "stays.jsonl",
+        &polylogue_testkit::claude_user("u1", "stays", "kept"),
+    );
+    home.append(
+        "goes.jsonl",
+        &polylogue_testkit::claude_user("u2", "goes", "kept"),
+    );
+    home.append(
+        "becomes-a-directory.jsonl",
+        &polylogue_testkit::claude_user("u3", "dir", "kept"),
+    );
+    let odd = home.file("x").with_file_name(std::ffi::OsString::from_vec(
+        b"not-\xff-text.jsonl".to_vec(),
+    ));
+    std::fs::write(&odd, polylogue_testkit::claude_user("u4", "odd", "kept")).unwrap();
+    let (mut engine, _lock) = engine_of(&home);
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
+    let (stays, goes, dir) = (
+        home.file("stays.jsonl"),
+        home.file("goes.jsonl"),
+        home.file("becomes-a-directory.jsonl"),
+    );
+    // The collectors read no file whose name is not text, so such a path
+    // can fail only as a path given by hand; its failure names it exactly.
+    assert!(!engine.capture.locations.contains_key(&odd));
+    assert_ne!(
+        About::from(&odd),
+        About::from(&std::path::PathBuf::from(odd.display().to_string()))
+    );
+    // Three files whose capture failed; the one that stays still cannot
+    // be read.
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&stays, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(
+        std::fs::File::open(&stays).is_err(),
+        "this test needs a user that cannot open a mode 000 file"
+    );
+    let mut report = Report::default();
+    for path in [&stays, &goes, &dir] {
+        engine
+            .capture
+            .failed(path, failure(&path.display().to_string()), &mut report);
+    }
+    engine
+        .capture
+        .retries
+        .failed(About::References(goes.clone()), failure("references"), None);
+    engine
+        .capture
+        .failed("a step", failure("a step"), &mut report);
+
+    std::fs::remove_file(&goes).unwrap();
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    engine.capture.walk();
+    engine.run_until_idle().unwrap();
+    let mut left = failing(&engine);
+    left.sort();
+    // The walk also says that it could not read the file that stays.
+    let mut expected = vec![
+        About::File(stays),
+        About::Step("a step".into()),
+        About::Step("source walk".into()),
+    ];
+    expected.sort();
+    assert_eq!(left, expected);
+}
+
+/// A read that failed for a cause that may pass is tried again after a
+/// while with the file unchanged; one that was denied waits for the file
+/// to change.
+#[test]
+fn a_read_that_failed_for_a_passing_cause_is_tried_again() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    home.append(
+        "one.jsonl",
+        &polylogue_testkit::claude_user("u1", "one", "kept"),
+    );
+    home.append(
+        "two.jsonl",
+        &polylogue_testkit::claude_user("u2", "two", "kept"),
+    );
+    let (mut engine, _lock) = engine_of(&home);
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
+    let mut report = Report::default();
+    for (name, kind) in [
+        ("one.jsonl", std::io::ErrorKind::Other),
+        ("two.jsonl", std::io::ErrorKind::PermissionDenied),
+    ] {
+        let path = home.file(name);
+        let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
+        let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
+        let known = &engine.capture.locations[&path];
+        let file = crate::file_capture::FileCapture {
+            path: path.clone(),
+            origin,
+            input: crate::parse::input_key(known.input_id.clone(), origin, false),
+            facts,
+            at_once: true,
+            change: Change::Rewritten,
+            observation: engine.capture.observation(&path, Some(facts)),
+            stored: known.stored,
+            chain: known.chain,
+            frozen: None,
+            chunk: 64,
+            framing: crate::file_capture::Framing::Ranges,
+            context: engine.capture.source_read_context(&path, origin.name),
+        };
+        let mut captured = crate::file_capture::FileWork::new(file).finish(None);
+        captured.result = Err(std::io::Error::new(kind, "a read that failed").into());
+        engine
+            .capture
+            .in_flight
+            .insert(captured.file.input.id.clone(), path);
+        engine.capture.stored_file(captured, &mut report);
+    }
+    assert_eq!(report.errors.len(), 2);
+    let (one, two) = (home.file("one.jsonl"), home.file("two.jsonl"));
+    assert!(
+        engine.capture.retries.next().is_some(),
+        "the passing failure has a time to be tried again"
+    );
+    assert_eq!(engine.capture.locations[&one].unread, None);
+    assert!(engine.capture.locations[&two].unread.is_some());
+    // When its time has come, the file is looked at again, unchanged.
+    let due = engine
+        .capture
+        .retries
+        .due(Instant::now() + crate::retry::RETRY_AFTER * 2);
+    assert_eq!(due, [About::File(one)]);
+}
+
+/// A path the watcher names is looked at while a walk's files are still
+/// being compared, ahead of them.
+#[test]
+fn a_path_named_during_a_walk_is_looked_at_ahead_of_the_walks_files() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    for n in 0..40 {
+        home.append(
+            &format!("walked-{n:02}.jsonl"),
+            &polylogue_testkit::claude_user(&format!("u{n}"), &format!("walked-{n}"), "kept"),
+        );
+    }
+    let (mut engine, _lock) = engine_of(&home);
+    let mut report = Report::default();
+    let mut phases = crate::run::Phases::unseen();
+    engine.capture.load(&mut report, &mut phases).unwrap();
+    engine.capture.walk();
+    engine.capture.look(&mut report, &mut phases).unwrap();
+    assert!(engine.capture.walked.is_some());
+    assert_eq!(engine.capture.found.len(), 40);
+    // Written now, while the walk's files wait to be compared.
+    home.append(
+        "now.jsonl",
+        &polylogue_testkit::claude_user("n", "now", "written now"),
+    );
+    engine.capture.changed.insert(home.file("now.jsonl"));
+    engine.capture.look(&mut report, &mut phases).unwrap();
+    assert_eq!(engine.capture.found.len(), 41);
+    assert_eq!(engine.capture.found[0].0.path, home.file("now.jsonl"));
+    assert!(engine.capture.walked.is_some(), "the walk goes on");
+    assert!(engine.capture.changed.is_empty());
+}
+
+/// A capture that panicked is recorded as failing and waits for its file
+/// to change: it is not looked at again by itself.
+#[test]
+fn a_capture_that_panicked_waits_for_its_file_to_change() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    home.append(
+        "one.jsonl",
+        &polylogue_testkit::claude_user("u1", "one", "kept"),
+    );
+    let (mut engine, _lock) = engine_of(&home);
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
+    let path = home.file("one.jsonl");
+    let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
+    let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
+    let known = &engine.capture.locations[&path];
+    let file = crate::file_capture::FileCapture {
+        path: path.clone(),
+        origin,
+        input: crate::parse::input_key(known.input_id.clone(), origin, false),
+        facts,
+        at_once: true,
+        change: Change::Rewritten,
+        observation: engine.capture.observation(&path, Some(facts)),
+        stored: known.stored,
+        chain: known.chain,
+        frozen: None,
+        chunk: 64,
+        framing: crate::file_capture::Framing::Ranges,
+        context: engine.capture.source_read_context(&path, origin.name),
+    };
+    let captured = crate::file_capture::FileWork::new(file)
+        .finish(Some(crate::pool::Cut::Panicked("a defect".into())));
+    engine
+        .capture
+        .in_flight
+        .insert(captured.file.input.id.clone(), path.clone());
+    let mut report = Report::default();
+    engine.capture.stored_file(captured, &mut report);
+    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    assert_eq!(failing(&engine), [About::File(path.clone())]);
+    assert!(
+        engine.capture.locations[&path].unread.is_some(),
+        "the file is taken as unread until it changes"
+    );
+    assert!(
+        engine.capture.again.is_none(),
+        "the file is looked at again by itself"
+    );
+    assert!(engine.capture.retries.next().is_none());
+}

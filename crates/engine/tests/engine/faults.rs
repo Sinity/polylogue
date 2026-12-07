@@ -48,7 +48,7 @@ fn a_panicking_parser_loses_only_its_input() {
     let two = "7f3a2c10-0002-4000-8000-000000000002.jsonl";
     fault::arm("parse", two, Action::Panic, 0, u32::MAX);
     let (mut engine, _lock) = w.engine();
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(
         pass.errors
             .iter()
@@ -64,7 +64,7 @@ fn a_panicking_parser_loses_only_its_input() {
     drop(r);
     drop(pool);
     // Unchanged: not tried again.
-    let again = engine.run_pass().unwrap();
+    let again = engine.run_until_idle().unwrap();
     assert!(
         again.errors.is_empty(),
         "retried an unchanged failing input: {:?}",
@@ -80,7 +80,7 @@ fn a_panicking_parser_loses_only_its_input() {
     let mut text = fs::read_to_string(&file).unwrap();
     text.push_str("{\"type\":\"user\",\"uuid\":\"u2-late\",\"sessionId\":\"7f3a2c10-0002-4000-8000-000000000002\",\"timestamp\":\"2026-10-08T09:00:00Z\",\"promptSource\":\"typed\",\"message\":{\"role\":\"user\",\"content\":\"later\"}}\n");
     fs::write(&file, text).unwrap();
-    let after = engine.run_pass().unwrap();
+    let after = engine.run_until_idle().unwrap();
     assert!(after.errors.is_empty(), "{:?}", after.errors);
     drop(engine);
     assert!(

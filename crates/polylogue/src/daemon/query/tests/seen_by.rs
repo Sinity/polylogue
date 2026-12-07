@@ -18,7 +18,7 @@ fn seen_by_reads_the_rows_polylogue_had_then() {
     let home = ClaudeHome::new();
     home.append("a.jsonl", &claude_user("a1", "a", "first prompt"));
     let (mut engine, _lock) = home.engine(64 << 20);
-    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
     let first = query(&home, "messages | sort by first_seen").unwrap();
     let then = first["rows"][0]["first_seen"].as_str().unwrap().to_owned();
     // Each capture receives an explicit observation clock; elapsed wall time
@@ -29,7 +29,7 @@ fn seen_by_reads_the_rows_polylogue_had_then() {
     let mut engine =
         polylogue_engine::Engine::new(config, polylogue_store::Archive::at(&home.root)).unwrap();
     home.append("a.jsonl", &claude_user("a2", "a", "second prompt"));
-    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
     let all = query(&home, "messages | sort by first_seen").unwrap();
     assert_eq!(all["count"], 2);
     assert_eq!(all["rows"][0]["first_seen"], then.as_str(), "{all}");

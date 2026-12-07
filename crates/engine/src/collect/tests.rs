@@ -173,7 +173,7 @@ fn config(home: &Path) -> Config {
         host: "h".into(),
         chunk: 1 << 20,
         live_every: std::time::Duration::from_secs(2),
-        reads_sources: true,
+        captures: true,
     }
 }
 
@@ -738,7 +738,7 @@ fn reconciliation_reuses_classification_for_unchanged_known_files() {
     std::fs::write(&tracked, b"not json\n").unwrap();
     let facts = polylogue_store::FileFacts::of(&std::fs::metadata(&tracked).unwrap());
     let cc = polylogue_sources::origin::by_name("claude-code").unwrap();
-    let mut state = crate::plan::InputState::new("known-id".into(), cc);
+    let mut state = crate::capture::Location::new("known-id".into(), cc);
     state.facts = Some(facts);
     let mut known = std::collections::BTreeMap::new();
     known.insert(tracked.clone(), state);

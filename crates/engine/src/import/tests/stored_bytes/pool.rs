@@ -20,15 +20,15 @@ fn refused_watched_capture_keeps_its_blob_and_commits_no_source_rows() {
         std::fs::write(&path, &bytes).unwrap();
         let raw = hashed_blobs::Hash::of(bytes.as_bytes());
         let (mut engine, _lock) = engine(&home, 1 << 20);
-        let input = engine.location_id(&path);
+        let input = engine.capture.location_id(&path);
         let conn = rusqlite::Connection::open(home.root.join("archive/inputs.db")).unwrap();
         conn.execute_batch(&format!("CREATE TRIGGER reject_pool BEFORE INSERT ON input WHEN NEW.id='{input}' BEGIN SELECT RAISE(ABORT,'synthetic pool first write rejection'); END;")).unwrap();
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(!pass.errors.is_empty());
         assert_catalogued(&engine, &raw, true);
         assert_eq!(home.count("SELECT count(*) AS n FROM inputs.extent"), 0);
         conn.execute_batch("DROP TRIGGER reject_pool").unwrap();
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
         assert_catalogued(&engine, &raw, true);
         assert_eq!(home.count("SELECT count(*) AS n FROM inputs.revision"), 1);
@@ -84,7 +84,7 @@ fn decoded_bytes_survive_a_failed_index_write_and_a_rebuild_without_the_provider
         let (mut engine, _lock) = engine(&home, 1 << 20);
         let index = rusqlite::Connection::open(home.index_db()).unwrap();
         index.execute_batch("CREATE TRIGGER reject_decoded_message BEFORE INSERT ON message BEGIN SELECT RAISE(ABORT,'synthetic derived write refusal'); END;").unwrap();
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(!pass.errors.is_empty());
         assert_eq!(home.count("SELECT count(*) AS n FROM message"), 0);
         assert_blob(&engine, hash, &decoded);
@@ -92,19 +92,19 @@ fn decoded_bytes_survive_a_failed_index_write_and_a_rebuild_without_the_provider
     std::fs::remove_file(path).unwrap();
     polylogue_testkit::delete_index(&home.root);
     let (mut engine, _lock) = engine(&home, 1 << 20);
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(home.count("SELECT count(*) AS n FROM message"), 1);
     assert_blob(&engine, hash, &decoded);
 }
 
 #[test]
-fn a_private_index_replays_archived_bytes_while_the_serving_writer_stays_open() {
+fn an_index_being_replaced_follows_the_archive_and_then_serves() {
     let home = ClaudeHome::new();
     let first = home.file("serving.jsonl");
     std::fs::write(&first, claude_user("first", "serving", "serving text")).unwrap();
     let (mut serving, _lock) = engine(&home, 1 << 20);
-    let pass = serving.run_pass().unwrap();
+    let pass = serving.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     std::fs::remove_file(first).unwrap();
 
@@ -125,13 +125,11 @@ fn a_private_index_replays_archived_bytes_while_the_serving_writer_stays_open() 
     assert_catalogued(&serving, &hashed_blobs::Hash(hash.0), false);
     assert!(!path.exists());
 
-    let mut replacement = Engine::for_replay(
-        serving.config.clone(),
-        serving.archive.clone(),
-        serving.writer(),
-    )
-    .unwrap();
-    assert_eq!(reader.read_position().unwrap(), before);
+    let slot = std::sync::Arc::new(std::sync::RwLock::new(serving.writer()));
+    let (reply, replaced) = std::sync::mpsc::sync_channel(1);
+    serving.build_new_index(std::sync::Arc::clone(&slot), None, reply);
+    // What the archive commits while the new index is built is in it when
+    // it serves.
     let request = polylogue_store::fixture::authored::operator_request(
         "replacement-setting".into(),
         polylogue_model::user::UserWrite::SetSetting {
@@ -143,12 +141,16 @@ fn a_private_index_replays_archived_bytes_while_the_serving_writer_stays_open() 
     serving.writer.archive().user(request).unwrap();
     let through = serving.writer.archive().committed_position();
     assert!(through.authored > u64::try_from(before.authored).unwrap());
-    replacement.writer.followed(through, None).unwrap();
-    let pass = replacement.run_pass().unwrap();
+    let mut pass = Report::default();
+    serving
+        .drive(&mut pass, None, |engine| engine.new_index.is_none())
+        .unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
-    assert_blob(&replacement, hash, &decoded);
+    let position = replaced.recv().unwrap().unwrap();
+    assert!(position.index_covers(&through));
+    assert_blob(&serving, hash, &decoded);
     let session = polylogue_model::SessionId::parse("claude-code:archived-only").unwrap();
-    let rebuilt = replacement.reads.reader().unwrap();
+    let rebuilt = serving.reads.reader().unwrap();
     assert!(
         rebuilt
             .projected_archive_position()
@@ -167,20 +169,23 @@ fn a_private_index_replays_archived_bytes_while_the_serving_writer_stays_open() 
     );
     assert_eq!(rebuilt.messages(&session, false).unwrap().len(), 1);
     assert_eq!(rebuilt.messages(&first, false).unwrap().len(), 1);
-    assert!(reader.messages(&session, false).unwrap().is_empty());
-    assert_eq!(reader.read_position().unwrap(), before);
+    // The read that began on the earlier index keeps its files.
+    assert_eq!(
+        reader.read_position().unwrap().index_instance,
+        before.index_instance
+    );
     drop(rebuilt);
-    drop(replacement);
+    drop(reader);
 
     let after = home.file("after.jsonl");
     std::fs::write(
         &after,
-        claude_user("after", "after", "captured after replacement stopped"),
+        claude_user("after", "after", "captured after the replacement"),
     )
     .unwrap();
-    let pass = serving.run_pass().unwrap();
+    let pass = serving.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
-    assert_eq!(home.texts("after"), ["captured after replacement stopped"]);
+    assert_eq!(home.texts("after"), ["captured after the replacement"]);
 }
 
 #[cfg(feature = "faults")]
@@ -205,7 +210,7 @@ fn failed_uncommitted_bytes_retry_the_current_file_without_preserving_a_stale_ta
         {
             let (mut engine, _lock) = engine(&home, 1 << 20);
             fault::arm("segment.after_sync", "", Action::Fail, 0, 1);
-            assert!(!engine.run_pass().unwrap().errors.is_empty());
+            assert!(!engine.run_until_idle().unwrap().errors.is_empty());
             assert_eq!(home.count("SELECT count(*) AS n FROM inputs.revision"), 0);
             assert_catalogued(&engine, &raw, false);
             assert_catalogued(&engine, &image, false);
@@ -224,7 +229,7 @@ fn failed_uncommitted_bytes_retry_the_current_file_without_preserving_a_stale_ta
             .unwrap();
         }
         let (mut engine, _lock) = engine(&home, 1 << 20);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{edited}: {:?}", pass.errors);
         assert_eq!(home.count("SELECT count(*) AS n FROM inputs.revision"), 1);
         assert_catalogued(&engine, &raw, !edited);
@@ -242,4 +247,215 @@ fn failed_uncommitted_bytes_retry_the_current_file_without_preserving_a_stale_ta
         }
     }
     fault::clear();
+}
+
+/// Every chain waits to be parsed again under a new parser version when a
+/// new index is asked for. The new index parses them; the serving one,
+/// which is about to be replaced, parses none of them again.
+#[test]
+fn chains_a_new_index_will_hold_are_not_parsed_again_into_the_serving_one() {
+    use polylogue_testkit::{ClaudeHome, claude_user};
+    let w = ClaudeHome::new();
+    for n in 0..6 {
+        let session = format!("s{n}");
+        w.append(
+            &format!("{session}.jsonl"),
+            &claude_user(&format!("u{n}"), &session, "stored text"),
+        );
+    }
+    let (mut serving, _lock) = engine(&w, 64 << 20);
+    assert!(serving.run_until_idle().unwrap().errors.is_empty());
+    polylogue_store::fixture::older_parse(&serving.archive, "claude-code").unwrap();
+    serving.catch_up.walk_again();
+
+    let slot = std::sync::Arc::new(std::sync::RwLock::new(serving.writer()));
+    let (reply, replaced) = std::sync::mpsc::sync_channel(1);
+    serving.build_new_index(slot, None, reply);
+    let mut report = Report::default();
+    serving
+        .drive(&mut report, None, |engine| engine.new_index.is_none())
+        .unwrap();
+    replaced.recv().unwrap().unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        report.bytes_read, 0,
+        "the index that was replaced parsed its chains again"
+    );
+    // The index that serves holds them under the current version.
+    let idle = serving.run_until_idle().unwrap();
+    assert!(idle.errors.is_empty(), "{:?}", idle.errors);
+    assert_eq!(idle.bytes_read, 0);
+    assert_eq!(w.texts("s3"), ["stored text"]);
+    assert_eq!(
+        w.count("SELECT count(*) AS n FROM parse_state WHERE parser_version = 'older parse'"),
+        0
+    );
+}
+
+// ---- The pool's rules (crates/engine/src/pool.rs, module docs) ----
+
+use crate::pool::{Context, Cut, Kind, Pool, Rank, Reply, Shared, Task, Work};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+
+type Step = Box<dyn FnMut(&Arc<Shared>) + Send>;
+
+/// Work whose parts a test writes: each part runs the next step.
+struct Scripted {
+    name: usize,
+    bytes: u64,
+    steps: std::collections::VecDeque<Step>,
+    /// Told how the task ended: `None` after its last part.
+    ended: Sender<(usize, Option<&'static str>)>,
+    /// What ending it does first, for a test of a panic there.
+    ending: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Work<Context> for Scripted {
+    fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    fn part(&mut self, _: &Context, pool: &Arc<Shared>) -> bool {
+        if let Some(mut step) = self.steps.pop_front() {
+            step(pool);
+        }
+        !self.steps.is_empty()
+    }
+
+    fn end(mut self: Box<Self>, cut: Option<Cut>) -> Reply {
+        if let Some(ending) = self.ending.take() {
+            ending();
+        }
+        let how = match cut {
+            None => None,
+            Some(Cut::Stopped) => Some("stopped"),
+            Some(Cut::Panicked(_)) => Some("panicked"),
+        };
+        let (ended, name) = (self.ended.clone(), self.name);
+        Box::new(move || {
+            let _ = ended.send((name, how));
+        })
+    }
+}
+
+fn parse_rank(walked: bool, at: i64) -> Rank {
+    Rank::Parse {
+        walked,
+        activity: std::cmp::Reverse(Some(at)),
+    }
+}
+
+/// A pool of `workers` over `limit` bytes, and what its tasks end into.
+struct Tested {
+    pool: Pool,
+    ended: Sender<(usize, Option<&'static str>)>,
+    ends: std::sync::Mutex<Receiver<(usize, Option<&'static str>)>>,
+    lost: Arc<std::sync::Mutex<Vec<usize>>>,
+    _home: ClaudeHome,
+    _lock: polylogue_store::ArchiveLock,
+}
+
+impl Tested {
+    fn new(workers: usize, limit: u64) -> Self {
+        let home = ClaudeHome::new();
+        let (engine, lock) = engine(&home, 1 << 20);
+        let (answered, _answers) = crossbeam_channel::unbounded();
+        let (ended, ends) = channel();
+        Self {
+            pool: Pool::new(workers, limit, engine.worker_context(), answered),
+            ended,
+            ends: std::sync::Mutex::new(ends),
+            lost: Arc::default(),
+            _home: home,
+            _lock: lock,
+        }
+    }
+
+    fn task(&self, name: usize, kind: Kind, rank: Rank, bytes: u64, steps: Vec<Step>) -> Task {
+        let lost = Arc::clone(&self.lost);
+        Task {
+            kind,
+            rank,
+            long: false,
+            keeps: false,
+            doing: ("running a test's task", name.to_string()),
+            work: Box::new(Scripted {
+                name,
+                bytes,
+                steps: steps.into(),
+                ended: self.ended.clone(),
+                ending: None,
+            }),
+            lost: Box::new(move |_| lost.lock().unwrap().push(name)),
+        }
+    }
+
+    /// Queues `task` once the pool has room for it.
+    fn queue(&self, task: Task) {
+        while !self.pool.has_room(task.kind, task.rank).unwrap() {
+            std::thread::yield_now();
+        }
+        self.pool.submit(task);
+    }
+}
+
+/// Tasks of every rank and size, at a limit only a few of them fit under,
+/// handing parts to a writer that takes its time, all end, on one worker
+/// and on several; nothing stays counted.
+#[test]
+fn tasks_with_bytes_at_a_tight_limit_all_end() {
+    for workers in [1, 2, 4] {
+        let t = Tested::new(workers, 6);
+        // What stands for the writer: it lets go of each part a little
+        // after it was handed over.
+        let (hand, handed) = channel::<polylogue_store::InFlight>();
+        let writer = std::thread::spawn(move || {
+            for part in handed {
+                std::thread::sleep(Duration::from_micros(200));
+                drop(part);
+            }
+        });
+        let tasks = 240;
+        std::thread::scope(|scope| {
+            let (t, hand) = (&t, hand.clone());
+            scope.spawn(move || {
+                for n in 0..tasks {
+                    let bytes = 1 + (n as u64 * 7) % 5;
+                    let (kind, rank) = match n % 4 {
+                        0 => (Kind::Other, Rank::Changed),
+                        1 => (Kind::Other, parse_rank(false, n as i64)),
+                        2 => (Kind::Walk, parse_rank(true, n as i64)),
+                        _ => (Kind::Long, Rank::New(n as u64)),
+                    };
+                    let steps = (0..1 + n % 4)
+                        .map(|_| {
+                            let hand = hand.clone();
+                            Box::new(move |pool: &Arc<Shared>| {
+                                let _ = hand.send(crate::pool::hold(pool, bytes));
+                            }) as Step
+                        })
+                        .collect();
+                    t.queue(t.task(n, kind, rank, bytes, steps));
+                }
+            });
+            for task in 0..tasks {
+                let ended = t.ends.lock().unwrap().recv_timeout(Duration::from_secs(60));
+                assert!(
+                    ended.is_ok(),
+                    "{workers} workers: task {task} of {tasks} never ended"
+                );
+            }
+        });
+        drop(hand);
+        writer.join().unwrap();
+        let (in_flight, places, waiting, threads) = t.pool.figures();
+        assert_eq!(
+            (in_flight, places, waiting),
+            (0, [0, 0, 0], 0),
+            "{workers} workers"
+        );
+        assert_eq!(threads, workers + 1);
+    }
 }

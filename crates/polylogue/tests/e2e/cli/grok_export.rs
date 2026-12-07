@@ -151,7 +151,7 @@ fn grok_native_ids_blank_content_and_unknown_shapes_are_visible() {
     assert_eq!(report["imported"], json!([source]));
     assert_eq!(report["packages"][0]["sessions"], 1);
     assert_eq!(report["refused"], json!([]));
-    assert_eq!(report["pass"]["errors"], json!([]));
+    assert_eq!(report["work"]["errors"], json!([]));
     assert_eq!(
         report["readable"],
         json!({"when":"incomplete", "pending":[], "failed":[]})

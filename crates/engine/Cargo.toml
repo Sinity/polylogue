@@ -40,6 +40,7 @@ jiff.workspace = true
 mimalloc.workspace = true
 polylogue-store = { workspace = true, features = ["fixture"] }
 proptest.workspace = true
+shuttle.workspace = true
 polylogue-testkit.workspace = true
 rusqlite.workspace = true
 

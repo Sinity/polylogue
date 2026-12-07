@@ -29,7 +29,7 @@ pub fn seed_bytes(daemon: &TestDaemon, bytes: &[u8]) -> &'static str {
             .answer(&daemon.daemon);
     let data =
         crate::protocol::into_value(imported).unwrap_or_else(|failure| panic!("{failure:?}"));
-    assert_eq!(data["pass"]["errors"], serde_json::json!([]));
+    assert_eq!(data["work"]["errors"], serde_json::json!([]));
     std::fs::remove_dir_all(source).unwrap();
     "chatgpt:transport-message"
 }

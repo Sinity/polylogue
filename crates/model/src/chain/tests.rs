@@ -3,8 +3,6 @@ use super::*;
 fn facts(stored: u64) -> ChainFacts {
     ChainFacts {
         stored,
-        repeated_by: None,
-        own_from: 0,
         parser: Some("v2".into()),
         finished: false,
     }
@@ -122,22 +120,39 @@ fn a_new_parser_version_reads_every_state_again_whole() {
     }
 }
 
+/// A chain parsed while its last record was still being written, and
+/// finished since with no byte added (the same input was then imported):
+/// the suffix its state waits at is its last record, so it is read on from
+/// there, and it does not stay `waiting` for bytes that will never come.
 #[test]
-fn a_repeated_chain_has_no_parse_and_no_parser_reads_nothing() {
-    let mut repeated = facts(100);
-    repeated.repeated_by = Some(7);
+fn a_chain_that_became_finished_with_a_suffix_waiting_is_read_on() {
+    let mut finished = facts(100);
+    finished.finished = true;
     assert_eq!(
-        parse_need(&ChainState::<()>::Unparsed, &repeated),
+        parse_need(&parsed(90, 100, true), &finished),
+        ParseNeed::Extend { from: 90 }
+    );
+    assert_eq!(
+        parse_need(&parsed(90, 100, false), &finished),
+        ParseNeed::Whole
+    );
+    assert_eq!(
+        status(&parsed(90, 100, true), &finished),
+        ChainStatus::Parsing
+    );
+    // Read to its end, it is done; and one still growing waits as before.
+    assert_eq!(
+        parse_need(&parsed(100, 100, false), &finished),
         ParseNeed::No
     );
     assert_eq!(
-        parse_need(&parsed(100, 100, true), &repeated),
-        ParseNeed::Remove
+        parse_need(&parsed(90, 100, true), &facts(100)),
+        ParseNeed::No
     );
-    assert_eq!(
-        status(&parsed(100, 100, true), &repeated),
-        ChainStatus::Repeated
-    );
+}
+
+#[test]
+fn an_origin_with_no_parser_reads_nothing() {
     let mut no_parser = facts(100);
     no_parser.parser = None;
     assert_eq!(

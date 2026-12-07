@@ -43,7 +43,7 @@ fn initial_database_capture_takes_one_snapshot_per_origin_before_the_next() {
     fault::clear();
     fault::arm("database.after_row", "snapshot", Action::Record, 0, 3);
     let mut engine = Engine::new(config, archive.clone()).unwrap();
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(
         fault::recorded("database.after_row")
@@ -128,14 +128,14 @@ fn completed_records_wake_the_loop_and_unchanged_sources_need_no_archive_read() 
     assert!(done.errors.is_empty(), "{:?}", done.errors);
     let reads = ReadPool::open(&archive).unwrap();
     let reader = reads.reader().unwrap();
-    let [receipt] = done.stored.as_slice() else {
-        panic!("one database commit must produce one receipt");
+    let [stored] = done.stored.as_slice() else {
+        panic!("one database commit must name one stored input");
     };
     let known = reader.latest_chain("synthetic-input").unwrap().unwrap();
-    assert_eq!(receipt.path, db);
-    assert_eq!(receipt.input.input, "synthetic-input");
+    assert_eq!(stored.path, db);
+    assert_eq!(stored.input.input, "synthetic-input");
     assert_eq!(
-        (receipt.input.chain, receipt.input.length),
+        (stored.input.chain, stored.input.length),
         (known.chain, known.stored)
     );
     assert_eq!(
@@ -245,9 +245,9 @@ fn capture_continues_the_input_at_the_observed_path() {
     });
     let expected_suffix_length = serde_json::to_vec(&expected_header).unwrap().len() + 1;
     let mut engine = Engine::new(config, archive).unwrap();
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
-    assert_eq!(engine.inputs[&db].input_id, "stored-database");
+    assert_eq!(engine.capture.locations[&db].input_id, "stored-database");
     let reads = ReadPool::open(&engine.archive).unwrap();
     let reader = reads.reader().unwrap();
     assert_eq!(
@@ -307,7 +307,7 @@ fn capture_continues_the_input_at_the_observed_path() {
     assert_eq!(commit[0]["chain"], initial_chain);
     assert!(commit[0]["committed"].as_u64().unwrap() > 0);
     drop(reader);
-    let quiet = engine.run_pass().unwrap();
+    let quiet = engine.run_until_idle().unwrap();
     assert!(quiet.errors.is_empty(), "{quiet:?}");
     assert_eq!(quiet.bytes_stored, 0);
     let reader = reads.reader().unwrap();
@@ -323,7 +323,7 @@ fn capture_continues_the_input_at_the_observed_path() {
 }
 
 #[test]
-fn a_database_pass_yields_when_its_waiting_parser_has_no_local_work() {
+fn a_database_waits_for_the_parse_of_its_stored_rows_and_the_pass_still_ends() {
     let home = polylogue_testkit::ClaudeHome::new();
     let db = home.home.join(".codex/state_5.sqlite");
     std::fs::create_dir_all(db.parent().unwrap()).unwrap();
@@ -333,7 +333,7 @@ fn a_database_pass_yields_when_its_waiting_parser_has_no_local_work() {
         .unwrap();
     let (mut engine, _lock) = crate::import::tests::engine(&home, 64 << 10);
     let bytes = b"{\"t\":\"kept\"";
-    let input = engine.location_id(&db);
+    let input = engine.capture.location_id(&db);
     engine
         .writer
         .store_bytes(
@@ -356,10 +356,12 @@ fn a_database_pass_yields_when_its_waiting_parser_has_no_local_work() {
             },
         )
         .unwrap();
-    engine.load().unwrap();
     let origin = polylogue_sources::origin::by_name("codex-database").unwrap();
-    let mut discovering = Pass::default();
-    let (deferred, changed) = engine
+    let mut discovering = Report::default();
+    let mut phases = crate::run::Phases::default();
+    engine.capture.load(&mut discovering, &mut phases).unwrap();
+    engine
+        .capture
         .capture_databases(
             &[collect::FoundFile {
                 path: db.clone(),
@@ -369,16 +371,15 @@ fn a_database_pass_yields_when_its_waiting_parser_has_no_local_work() {
             &mut discovering,
         )
         .unwrap();
-    assert!(deferred);
-    assert!(!changed);
-    assert!(!discovering.more_work);
+    assert!(engine.capture.deferred_database);
     assert!(
-        !engine.captures.pending(),
+        !engine.capture.captures.pending(),
         "confirmed bytes need their first parse"
     );
-    let plan = engine.stored_plan(&db).unwrap().unwrap();
-    let mut parsed = Pass::default();
-    engine.execute_plans(vec![plan], &mut parsed).unwrap();
+    // The stored rows end inside a record: their parse waits for it, and
+    // the database, now gone, is not read again in its place.
+    std::fs::remove_file(&db).unwrap();
+    let parsed = engine.run_until_idle().unwrap();
     assert!(parsed.errors.is_empty(), "{parsed:?}");
     let before = engine
         .reads
@@ -390,12 +391,11 @@ fn a_database_pass_yields_when_its_waiting_parser_has_no_local_work() {
     assert_eq!(before.state.parsed_to(), 0);
     assert_eq!(before.state.seen_to(), bytes.len() as u64);
     assert_eq!(before.stored, bytes.len() as u64);
-    std::fs::remove_file(&db).unwrap();
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert!(!pass.more_work);
     assert_eq!(pass.bytes_read, 0);
-    assert!(!engine.captures.pending());
+    assert!(!engine.capture.captures.pending());
     assert_eq!(
         engine
             .reads
@@ -422,29 +422,29 @@ fn wal_only_change_settles_and_is_captured_without_stamp_suppression() {
     .unwrap();
 
     let (mut engine, _lock) = crate::import::tests::engine(&home, 64 << 10);
-    let first = engine.run_pass().unwrap();
+    let first = engine.run_until_idle().unwrap();
     assert!(first.errors.is_empty(), "{first:?}");
     assert!(first.bytes_stored > 0);
     // Once captured at current facts, DatabaseReader reports no check needed.
-    assert!(!engine.captures.needs_check(&db));
+    assert!(!engine.capture.captures.needs_check(&db));
 
     // Commit a WAL-only write (no checkpoint, so main file is unchanged).
     conn.execute("INSERT INTO kept VALUES (2, 'second')", [])
         .unwrap();
-    assert!(engine.captures.needs_check(&db));
+    assert!(engine.capture.captures.needs_check(&db));
 
     // First observation records the new WAL facts as settling (defers read).
-    let settling = engine.run_pass().unwrap();
+    let settling = engine.run_until_idle().unwrap();
     assert!(settling.errors.is_empty(), "{settling:?}");
     assert_eq!(settling.bytes_stored, 0);
     // DatabaseReader still knows the DB has not been captured at these facts.
-    assert!(engine.captures.needs_check(&db));
+    assert!(engine.capture.captures.needs_check(&db));
 
     // Second observation sees the same quiet WAL facts and captures the row.
-    let captured = engine.run_pass().unwrap();
+    let captured = engine.run_until_idle().unwrap();
     assert!(captured.errors.is_empty(), "{captured:?}");
     assert!(captured.bytes_stored > 0);
-    assert!(!engine.captures.needs_check(&db));
+    assert!(!engine.capture.captures.needs_check(&db));
 }
 
 #[test]
@@ -458,9 +458,9 @@ fn newly_discovered_database_checks_only_itself_beside_unchanged_neighbor() {
         .unwrap();
 
     let (mut engine, _lock) = crate::import::tests::engine(&home, 64 << 10);
-    let first = engine.run_pass().unwrap();
+    let first = engine.run_until_idle().unwrap();
     assert!(first.errors.is_empty(), "{first:?}");
-    assert!(!engine.captures.needs_check(&db1));
+    assert!(!engine.capture.captures.needs_check(&db1));
 
     // Add a second database beside the unchanged one.
     let db2 = home.home.join(".codex/state_6.sqlite");
@@ -468,15 +468,15 @@ fn newly_discovered_database_checks_only_itself_beside_unchanged_neighbor() {
         .unwrap()
         .execute_batch("CREATE TABLE kept(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO kept VALUES (1, 'b');")
         .unwrap();
-    assert!(!engine.captures.needs_check(&db1));
-    assert!(engine.captures.needs_check(&db2));
+    assert!(!engine.capture.captures.needs_check(&db1));
+    assert!(engine.capture.captures.needs_check(&db2));
 
-    let second = engine.run_pass().unwrap();
+    let second = engine.run_until_idle().unwrap();
     assert!(second.errors.is_empty(), "{second:?}");
     // Only the new database was seen/read by the worker.
     assert_eq!(second.inputs_seen, 1);
-    assert!(!engine.captures.needs_check(&db1));
-    assert!(!engine.captures.needs_check(&db2));
+    assert!(!engine.capture.captures.needs_check(&db1));
+    assert!(!engine.capture.captures.needs_check(&db2));
 }
 
 #[test]
@@ -492,22 +492,58 @@ fn forgotten_failed_database_is_checked_again_without_another_edit() {
     .unwrap();
 
     let (mut engine, _lock) = crate::import::tests::engine(&home, 64 << 10);
-    let first = engine.run_pass().unwrap();
+    let first = engine.run_until_idle().unwrap();
     assert!(first.errors.is_empty(), "{first:?}");
-    assert!(!engine.captures.needs_check(&db));
+    assert!(!engine.capture.captures.needs_check(&db));
 
     // Edit the database, then simulate a failed write that called
     // DatabaseReader::forget(&db) before any new observation committed.
     conn.execute("INSERT INTO kept VALUES (2, 'b')", [])
         .unwrap();
-    engine.captures.reader.as_mut().unwrap().0.forget(&db);
-    assert!(engine.captures.needs_check(&db));
+    engine.capture.captures.reader.as_mut().unwrap().forget(&db);
+    assert!(engine.capture.captures.needs_check(&db));
 
     // Without any further source edit, the next pass recalls the earlier
     // committed facts, sees the newer file facts, and captures row 2.
-    let retry = engine.run_pass().unwrap();
+    let retry = engine.run_until_idle().unwrap();
     assert!(retry.errors.is_empty(), "{retry:?}");
     assert_eq!(retry.inputs_seen, 1);
     assert!(retry.bytes_stored > 0);
-    assert!(!engine.captures.needs_check(&db));
+    assert!(!engine.capture.captures.needs_check(&db));
+}
+
+/// While capture is held for a new index only the results of what runs
+/// are taken. A tool-database read that ended is one of them: left
+/// untaken it would count as running, and the new index waits for it.
+#[test]
+fn a_database_read_that_ended_is_taken_with_the_results() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let db = home.home.join(".codex/state_5.sqlite");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE kept(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO kept(body) VALUES ('one');",
+    )
+    .unwrap();
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 64 << 10);
+    let first = engine.run_until_idle().unwrap();
+    assert!(first.errors.is_empty(), "{:?}", first.errors);
+    conn.execute_batch("INSERT INTO kept(body) VALUES ('two');")
+        .unwrap();
+    let mut report = Report::default();
+    engine
+        .capture
+        .capture_databases(&[], true, &mut report)
+        .unwrap();
+    assert!(engine.capture.captures.pending(), "a read began");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while engine.capture.captures.pending() {
+        assert!(
+            Instant::now() < deadline,
+            "the read that ended was never taken"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        engine.capture.take_results(&mut report);
+    }
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
 }

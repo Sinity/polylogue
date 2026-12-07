@@ -76,7 +76,7 @@ fn browser_import_mixes_native_and_normalized_provider_records() {
         .unwrap();
         append(&path, &bytes);
         let report = engine.import_with_options(&[path], &options).unwrap();
-        assert!(report.pass.errors.is_empty(), "{report:?}");
+        assert!(report.work.errors.is_empty(), "{report:?}");
         let id = SessionId::parse(&format!("{provider}:{session}")).unwrap();
         let messages = home.read(|reader| reader.messages(&id, false));
         assert_eq!(
@@ -123,7 +123,7 @@ fn claude_ai_keeps_the_first_message_in_each_capture_and_uses_the_latest_capture
         ("later capture", "2026-10-27T00:01:00Z"),
     ] {
         append(&path, &capture(text, at));
-        let report = engine.run_pass().unwrap();
+        let report = engine.run_until_idle().unwrap();
         assert!(report.errors.is_empty(), "{report:?}");
         assert_eq!(texts(), [text]);
     }
@@ -132,7 +132,7 @@ fn claude_ai_keeps_the_first_message_in_each_capture_and_uses_the_latest_capture
     std::fs::remove_file(path).unwrap();
     polylogue_testkit::delete_index(&home.root);
     let (mut engine, _lock) = super::engine(&home, 1 << 20);
-    let report = engine.run_pass().unwrap();
+    let report = engine.run_until_idle().unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
     assert_eq!(texts(), ["later capture"]);
 }
@@ -149,7 +149,7 @@ fn pending_files_survive_a_restart_and_known_hashes_can_be_reused() {
     let file = json!({"provider_attachment_id":"file1", "message_provider_id":"m1", "name":"file.txt", "not_fetched":"downloading"});
     append(&path, &capture(file, "2026-10-27T00:00:00Z"));
     let (mut engine, lock) = engine(&w, 64 << 20);
-    let report = engine.run_pass().unwrap();
+    let report = engine.run_until_idle().unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
     assert!(
         engine
@@ -172,7 +172,7 @@ fn pending_files_survive_a_restart_and_known_hashes_can_be_reused() {
     );
     let file = json!({"provider_attachment_id":"file1", "message_provider_id":"m1", "content_base64":"aGVsbG8="});
     append(&path, &capture(file, "2026-10-27T00:00:00Z"));
-    let report = engine.run_pass().unwrap();
+    let report = engine.run_until_idle().unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
     let reader = engine.reads.reader().unwrap();
     assert!(!reader.downloading_files(&session).unwrap());
@@ -189,7 +189,7 @@ fn pending_files_survive_a_restart_and_known_hashes_can_be_reused() {
     drop(reader);
     let file = json!({"provider_attachment_id":"file1", "message_provider_id":"m1", "blob":BlobHash::of(b"hello").to_string()});
     append(&path, &capture(file, "2026-10-27T00:01:00Z"));
-    let report = engine.run_pass().unwrap();
+    let report = engine.run_until_idle().unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
     let reader = engine.reads.reader().unwrap();
     assert_eq!(reader.stored_files(&session).unwrap(), files);
@@ -219,7 +219,7 @@ fn an_unknown_hash_keeps_the_conversation_and_leaves_the_file_not_fetched() {
             },
         )
         .unwrap();
-    assert!(report.pass.errors.is_empty(), "{report:?}");
+    assert!(report.work.errors.is_empty(), "{report:?}");
     let reader = engine.reads.reader().unwrap();
     let session = SessionId::parse("gemini-app:files").unwrap();
     assert_eq!(

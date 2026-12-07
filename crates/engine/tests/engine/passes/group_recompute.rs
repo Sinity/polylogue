@@ -34,7 +34,7 @@ fn sessions_parsed_again_after_a_rule_change_equal_their_first_fill() {
     }
     {
         let (mut engine, _lock) = w.engine(64 << 20);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     }
     let before = sessions(&w);
@@ -61,7 +61,7 @@ fn sessions_parsed_again_after_a_rule_change_equal_their_first_fill() {
             .unwrap();
     }
     let (mut engine, _lock) = w.engine(64 << 20);
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(sessions(&w), before);
 }
@@ -134,8 +134,8 @@ fn a_parse_group_recomputed_after_a_rule_change_equals_its_first_fill() {
     {
         let (mut engine, _lock) = w.engine(64 << 20);
         let report = engine.import(std::slice::from_ref(&export)).unwrap();
-        assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
-        let pass = engine.run_pass().unwrap();
+        assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     }
     let before = PARSE_TABLES.map(|table| rows(&w, table));
@@ -162,7 +162,7 @@ fn a_parse_group_recomputed_after_a_rule_change_equals_its_first_fill() {
             .unwrap();
     }
     let (mut engine, _lock) = w.engine(64 << 20);
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(PARSE_TABLES.map(|table| rows(&w, table)), before);
 }
@@ -191,8 +191,8 @@ fn an_exports_place_in_the_catch_up_order_is_the_same_after_its_group_is_recompu
     {
         let (mut engine, _lock) = w.engine(64 << 20);
         let report = engine.import(std::slice::from_ref(&export)).unwrap();
-        assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
-        assert!(engine.run_pass().unwrap().errors.is_empty());
+        assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
     }
     let before = rows(&w, "catch_up_order");
     assert!(
@@ -210,7 +210,7 @@ fn an_exports_place_in_the_catch_up_order_is_the_same_after_its_group_is_recompu
             .unwrap();
     }
     let (mut engine, _lock) = w.engine(64 << 20);
-    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
     drop(engine);
     assert_eq!(rows(&w, "catch_up_order"), before);
 }

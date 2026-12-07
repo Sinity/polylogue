@@ -33,7 +33,7 @@ fn project_sidecar_declares_only_its_own_member() {
             },
         )
         .unwrap();
-    assert!(report.pass.errors.is_empty(), "{report:?}");
+    assert!(report.work.errors.is_empty(), "{report:?}");
     assert!(report.imported.is_empty());
     let declared = report
         .members
@@ -70,7 +70,7 @@ fn standalone_project_documents_keep_text_identity_and_receiving_source() {
     let (mut engine, _lock) = crate::import::tests::engine(&home, 64);
     let report = engine.import(&[source]).unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
-    assert!(report.pass.errors.is_empty(), "{report:?}");
+    assert!(report.work.errors.is_empty(), "{report:?}");
     assert_eq!(report.imported, std::slice::from_ref(&path));
     assert_eq!(report.members.len(), 1);
     assert_eq!(report.members[0].origin.as_deref(), Some("claude-ai"));

@@ -42,7 +42,7 @@ pub(super) fn interleave_origins<T>(inputs: Vec<T>, origin: impl Fn(&T) -> &'sta
 }
 
 /// Reading a watched file or directory is not new input. In particular, the
-/// collector's own directory opens must not wake another collection pass.
+/// collector's own directory opens must not wake another look at the sources.
 pub(crate) fn requires_scan(event: &notify::Event) -> bool {
     use notify::EventKind;
     use notify::event::{AccessKind, AccessMode};
@@ -292,7 +292,7 @@ fn walk_paths(
     }
 }
 
-/// A database sidecar wakes capture of its database, never the file pass.
+/// A database sidecar wakes capture of its database, never a file's capture.
 pub(crate) fn database_path(config: &Config, path: &Path) -> Option<PathBuf> {
     let name = path.file_name()?.to_str()?;
     let name = name
@@ -350,7 +350,7 @@ pub fn scan_with_file_counts(config: &Config) -> Scan {
 
 pub(crate) fn scan_with_known(
     config: &Config,
-    known: &std::collections::BTreeMap<PathBuf, crate::plan::InputState>,
+    known: &std::collections::BTreeMap<PathBuf, crate::capture::Location>,
 ) -> Scan {
     use std::collections::{BTreeMap, BTreeSet};
     let mut areas = BTreeMap::new();

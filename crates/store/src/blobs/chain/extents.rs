@@ -55,6 +55,11 @@ row! {
             FROM inputs.extent e JOIN inputs.blob b ON b.hash=e.blob
             WHERE e.input=?1 AND e.chain=?2 AND e.chain_offset<=?3
             ORDER BY e.chain_offset DESC LIMIT 1";
+        const STORED = "SELECT e.chain_offset AS offset,e.length,e.blob,e.blob_offset,b.length AS size,
+                b.location AS storage
+            FROM inputs.extent e JOIN inputs.blob b ON b.hash=e.blob
+            WHERE e.input=?1 AND e.chain=?2 AND e.chain_offset<?3 AND e.chain_offset+e.length>?4
+            ORDER BY e.chain_offset";
         const RANGE = "SELECT e.chain_offset AS offset,e.length,e.blob,e.blob_offset,b.length AS size,
                 NULL AS storage
             FROM inputs.extent e JOIN inputs.blob b ON b.hash=e.blob
@@ -85,7 +90,7 @@ impl ExtentList {
         chain: i64,
         range: Range<u64>,
     ) -> Result<(Self, Option<BlobHash>)> {
-        let _timing = crate::timing::start_stage(crate::timing::PassStage::BlobCatalog);
+        let _timing = crate::timing::start_stage(crate::timing::TimedStage::BlobCatalog);
         let Range { start, end: length } = range;
         let checked = check(conn, input, chain, start, length)?;
         Ok((
@@ -116,9 +121,48 @@ impl ExtentList {
         }
     }
 
+    /// Every extent covering the loaded range, in order, cut to the
+    /// range's end.
+    pub fn extents(&self) -> Result<Vec<super::ChainExtent>> {
+        let _timing = crate::timing::start_stage(crate::timing::TimedStage::BlobCatalog);
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| crate::StoreError::internal("stored extents lock poisoned"))?;
+        if conn.is_none() {
+            *conn = Some(self.reopen()?);
+        }
+        let conn = conn.as_ref().expect("opened above");
+        let mut extents = Vec::new();
+        let _ = conn.each(
+            &ExtentRow::STORED,
+            params![
+                self.input,
+                self.chain,
+                self.length as i64,
+                self.start as i64
+            ],
+            |row: ExtentRow| {
+                let storage = hashed_blobs::Extent::decode(
+                    &row.storage.or_stored("missing blob storage descriptor")?,
+                )?;
+                let within = row.length.min(self.length.saturating_sub(row.offset));
+                extents.push(super::ChainExtent {
+                    offset: row.offset,
+                    length: within,
+                    blob: (row.blob_offset == 0 && row.length == row.size && within == row.length)
+                        .then_some(BlobHash(row.blob)),
+                    segment: storage.segment,
+                });
+                Ok(std::ops::ControlFlow::<()>::Continue(()))
+            },
+        )?;
+        Ok(extents)
+    }
+
     /// The extent holding byte `at`.
     pub fn select(&self, at: u64) -> Result<Extent> {
-        let _timing = crate::timing::start_stage(crate::timing::PassStage::BlobCatalog);
+        let _timing = crate::timing::start_stage(crate::timing::TimedStage::BlobCatalog);
         let mut conn = self
             .conn
             .lock()

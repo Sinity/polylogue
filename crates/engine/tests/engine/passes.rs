@@ -17,17 +17,23 @@ mod compaction;
 mod export_round_trip;
 mod export_turns;
 mod group_recompute;
+mod growing_files;
 mod hook_events;
 mod import_reply;
 mod large_sessions;
 mod live_during_catch_up;
 #[cfg(feature = "faults")]
 mod live_first;
+#[cfg(feature = "faults")]
+mod live_work;
+#[cfg(feature = "faults")]
+mod new_index;
 mod one_worker;
 mod parse_version;
+#[cfg(feature = "faults")]
+mod refused_parts;
 mod returning_files;
 mod rewritten_documents;
-mod started_inputs;
 
 #[test]
 fn a_build_stores_and_parses_and_a_second_pass_reads_nothing() {
@@ -37,11 +43,11 @@ fn a_build_stores_and_parses_and_a_second_pass_reads_nothing() {
         &(user("u1", "s1", "hello") + &assistant("a1", "s1", "hi")),
     );
     let (mut e, _lock) = w.engine(64 << 20);
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(pass.inputs_changed, 1);
     assert_eq!(w.texts("s1"), ["hello", "hi"]);
-    let again = e.run_pass().unwrap();
+    let again = e.run_until_idle().unwrap();
     assert_eq!(again.inputs_changed, 0);
     assert_eq!(again.bytes_read, 0);
 }
@@ -53,25 +59,25 @@ fn an_unchanged_incomplete_tail_waits_without_rereading_stored_bytes() {
     w.append("s1.jsonl", &(user("u1", "s1", "complete") + &partial[..20]));
     {
         let (mut e, _lock) = w.engine(64 << 20);
-        e.run_pass().unwrap();
+        e.run_until_idle().unwrap();
         assert_eq!(w.texts("s1"), ["complete"]);
-        let quiet = e.run_pass().unwrap();
+        let quiet = e.run_until_idle().unwrap();
         assert_eq!(quiet.bytes_read, 0, "unchanged pending bytes are not work");
     }
     let (mut e, _lock) = w.engine(64 << 20);
-    let quiet = e.run_pass().unwrap();
+    let quiet = e.run_until_idle().unwrap();
     assert_eq!(
         quiet.bytes_read, 0,
         "restart preserves the pending-tail wait"
     );
     w.append("s1.jsonl", &partial[20..]);
-    let grown = e.run_pass().unwrap();
+    let grown = e.run_until_idle().unwrap();
     assert!(grown.errors.is_empty(), "{:?}", grown.errors);
     assert_eq!(w.texts("s1"), ["complete", "still being written"]);
     let whole = ClaudeHome::new();
     whole.append("s1.jsonl", &(user("u1", "s1", "complete") + &partial));
     let (mut engine, _lock) = whole.engine(64 << 20);
-    engine.run_pass().unwrap();
+    engine.run_until_idle().unwrap();
     assert_eq!(w.export("claude-code:s1"), whole.export("claude-code:s1"));
 }
 
@@ -80,10 +86,10 @@ fn waiting_tail_retries_after_the_source_changes() {
     let w = ClaudeHome::new();
     w.append("s1.jsonl", &(user("u1", "s1", "before") + "{\"type\":"));
     let (mut e, _lock) = w.engine(64 << 20);
-    e.run_pass().unwrap();
-    assert_eq!(e.run_pass().unwrap().bytes_read, 0);
+    e.run_until_idle().unwrap();
+    assert_eq!(e.run_until_idle().unwrap().bytes_read, 0);
     fs::write(w.file("s1.jsonl"), user("u1", "s1", "rewritten")).unwrap();
-    e.run_pass().unwrap();
+    e.run_until_idle().unwrap();
     assert_eq!(w.texts("s1"), ["rewritten"]);
 }
 
@@ -93,16 +99,16 @@ fn appends_verify_the_prefix_and_a_partial_line_waits() {
     let first = user("u1", "s1", "one");
     w.append("s1.jsonl", &first);
     let (mut e, _lock) = w.engine(64 << 20);
-    e.run_pass().unwrap();
+    e.run_until_idle().unwrap();
     let second = user("u2", "s1", "two");
     let (head, rest) = second.split_at(10);
     w.append("s1.jsonl", head);
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert_eq!(pass.bytes_read, (first.len() + 2 * head.len()) as u64);
     assert_eq!(pass.bytes_stored, head.len() as u64);
     assert_eq!(w.texts("s1"), ["one"]);
     w.append("s1.jsonl", rest);
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert_eq!(
         pass.bytes_read,
         (first.len() + head.len() + rest.len() + second.len()) as u64,
@@ -139,7 +145,7 @@ fn after_restart_only_the_changed_input_resumes() {
     };
     let (before_changed, before_unchanged) = {
         let (mut e, _lock) = w.engine(64 << 20);
-        let pass = e.run_pass().unwrap();
+        let pass = e.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");
         (
             checkpoint(&e, &w.file("s1.jsonl")),
@@ -148,7 +154,7 @@ fn after_restart_only_the_changed_input_resumes() {
     };
     assert_eq!(before_changed.2.parsed_to(), first.len() as u64);
     let (mut e, _lock) = w.engine(64 << 20);
-    let quiet = e.run_pass().unwrap();
+    let quiet = e.run_until_idle().unwrap();
     assert!(quiet.errors.is_empty(), "{quiet:?}");
     assert_eq!(quiet.bytes_read, 0, "nothing is re-parsed at start-up");
     assert_eq!(quiet.bytes_stored, 0);
@@ -164,7 +170,7 @@ fn after_restart_only_the_changed_input_resumes() {
         .unwrap();
     let line = user("u2", "s1", "two");
     w.append("s1.jsonl", &line);
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(
         pass.bytes_read,
@@ -199,9 +205,9 @@ fn a_rewritten_file_starts_a_new_chain_and_its_content_wins() {
     let w = ClaudeHome::new();
     w.append("s1.jsonl", &user("u1", "s1", "draft"));
     let (mut e, _lock) = w.engine(64 << 20);
-    e.run_pass().unwrap();
+    e.run_until_idle().unwrap();
     fs::write(w.file("s1.jsonl"), user("u1", "s1", "final text, longer")).unwrap();
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(w.texts("s1"), ["final text, longer"]);
     assert_eq!(
@@ -220,7 +226,7 @@ fn large_files_go_in_chunks_and_a_record_longer_than_a_chunk_still_parses() {
     text += &user("big", "s1", &"x".repeat(2000));
     w.append("s1.jsonl", &text);
     let (mut e, _lock) = w.engine(300);
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let mut expected: Vec<String> = (0..40).map(|i| format!("message {i}")).collect();
     expected.push("x".repeat(2000));
@@ -277,7 +283,7 @@ fn a_session_growing_across_range_boundaries_stays_one_chain() {
         // A new engine at every step but the first: a restart while the
         // last record waits.
         let (mut e, _lock) = w.engine(CHUNK);
-        let pass = e.run_pass().unwrap();
+        let pass = e.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "step {step}: {:?}", pass.errors);
     }
     let expected: Vec<String> = (0..24)
@@ -312,9 +318,9 @@ fn a_vanished_file_is_observed_gone_and_its_messages_stay() {
     let w = ClaudeHome::new();
     w.append("s1.jsonl", &user("u1", "s1", "kept"));
     let (mut e, _lock) = w.engine(64 << 20);
-    e.run_pass().unwrap();
+    e.run_until_idle().unwrap();
     fs::remove_file(w.file("s1.jsonl")).unwrap();
-    e.run_pass().unwrap();
+    e.run_until_idle().unwrap();
     assert_eq!(w.texts("s1"), ["kept"]);
     assert_eq!(
         w.count("SELECT COUNT(*) AS n FROM inputs.observation WHERE kind = 'deleted'"),
@@ -328,15 +334,15 @@ fn a_deleted_index_is_built_again_from_stored_bytes_even_when_the_files_are_gone
     w.append("s1.jsonl", &user("u1", "s1", "first"));
     {
         let (mut e, _lock) = w.engine(64 << 20);
-        e.run_pass().unwrap();
+        e.run_until_idle().unwrap();
         // An append stored as its own new blob, so the chain has two extents.
         w.append("s1.jsonl", &assistant("a1", "s1", "second"));
-        e.run_pass().unwrap();
+        e.run_until_idle().unwrap();
     }
     fs::remove_file(w.file("s1.jsonl")).unwrap();
     delete_index(&w.root);
     let (mut e, _lock) = w.engine(64 << 20);
-    e.run_pass().unwrap();
+    e.run_until_idle().unwrap();
     assert_eq!(w.texts("s1"), ["first", "second"]);
 }
 
@@ -348,13 +354,13 @@ fn a_stored_input_is_parsed_from_its_stored_bytes_in_chunks() {
     }
     {
         let (mut e, _lock) = w.engine(64 << 20);
-        e.run_pass().unwrap();
+        e.run_until_idle().unwrap();
     }
     fs::remove_file(w.file("s2.jsonl")).unwrap();
     delete_index(&w.root);
     // A chunk far smaller than the file: the stored bytes are read by range.
     let (mut e, _lock) = w.engine(300);
-    e.run_pass().unwrap();
+    e.run_until_idle().unwrap();
     let expected: Vec<String> = (0..20).map(|i| format!("m{i}")).collect();
     assert_eq!(w.texts("s2"), expected);
 }
@@ -376,7 +382,7 @@ fn importing_the_same_bytes_twice_stores_them_once() {
         )
         .unwrap();
     assert!(first.refused.is_empty(), "{first:?}");
-    assert!(first.pass.errors.is_empty(), "{first:?}");
+    assert!(first.work.errors.is_empty(), "{first:?}");
     assert_eq!(first.imported, std::slice::from_ref(&outside));
     assert_eq!(w.texts("s9"), ["imported"]);
     let second = e
@@ -389,7 +395,7 @@ fn importing_the_same_bytes_twice_stores_them_once() {
         )
         .unwrap();
     assert!(second.refused.is_empty(), "{second:?}");
-    assert!(second.pass.errors.is_empty(), "{second:?}");
+    assert!(second.work.errors.is_empty(), "{second:?}");
     assert_eq!(second.already_stored, [outside]);
 }
 
@@ -411,7 +417,7 @@ fn import_without_final_newline_reads_last_record() {
         )
         .unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
-    assert!(report.pass.errors.is_empty(), "{report:?}");
+    assert!(report.work.errors.is_empty(), "{report:?}");
     assert_eq!(w.texts("s8"), ["first", "last"]);
     assert_eq!(
         w.count("SELECT COUNT(*) AS n FROM parse_state WHERE (state='parsed' AND waiting=0)"),
@@ -426,7 +432,7 @@ fn growing_live_file_without_newline_still_waits() {
     let bytes = user("u1", "s1", "first") + &assistant("a1", "s1", "last");
     w.append("s1.jsonl", bytes.trim_end_matches('\n'));
     let (mut e, _lock) = w.engine(64 << 20);
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(w.texts("s1"), ["first"]);
     assert_eq!(
@@ -434,7 +440,7 @@ fn growing_live_file_without_newline_still_waits() {
         1
     );
     w.append("s1.jsonl", "\n");
-    e.run_pass().unwrap();
+    e.run_until_idle().unwrap();
     assert_eq!(w.texts("s1"), ["first", "last"]);
 }
 
@@ -456,7 +462,7 @@ fn importing_a_directory_imports_every_file_under_it() {
         )
         .unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
-    assert!(report.pass.errors.is_empty(), "{report:?}");
+    assert!(report.work.errors.is_empty(), "{report:?}");
     assert_eq!(
         report.imported,
         [spool.join("a.jsonl"), spool.join("nested/b.jsonl")]
@@ -504,7 +510,7 @@ fn a_zip_export_imports_its_conversations_and_keeps_its_other_files() {
 
     let (mut e, _lock) = w.installed_engine(64 << 20);
     let report = e.import(std::slice::from_ref(&zip_path)).unwrap();
-    assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+    assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
     // The zip's members are imported; the zip itself is recorded, not stored.
     assert_eq!(report.imported.len(), 2, "{:?}", report.imported);
     assert!(!report.imported.contains(&zip_path));
@@ -538,7 +544,7 @@ fn array_conversations_parse_when_the_chunk_is_smaller_than_one_record() {
     // The array path stores one conversation independently of the line chunk.
     let (mut e, _lock) = w.installed_engine(64);
     let report = e.import(std::slice::from_ref(&path)).unwrap();
-    assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+    assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
     assert_eq!(messages_of(&w.root, "chatgpt:c1")[0].text(), "one");
     assert_eq!(messages_of(&w.root, "chatgpt:c2")[0].text(), "two");
 }
@@ -569,7 +575,7 @@ fn a_capture_rewritten_in_place_is_parsed_again_whole() {
     let file = dir.join("g1.json");
     fs::write(&file, capture_file(&["one"])).unwrap();
     let (mut e, _lock) = w.engine(64 << 20);
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let texts = |root: &Path| -> Vec<String> {
         messages_of(root, "grok:g1")
@@ -580,7 +586,7 @@ fn a_capture_rewritten_in_place_is_parsed_again_whole() {
     assert_eq!(texts(&w.root), ["one"]);
     // The extension rewrites the whole file when it captures again.
     fs::write(&file, capture_file(&["one", "two"])).unwrap();
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(texts(&w.root), ["one", "two"]);
 }
@@ -631,7 +637,7 @@ fn a_rollout_with_an_unread_record_and_an_unknown_item_is_read_to_its_end() {
     .unwrap();
 
     let (mut e, _lock) = w.engine(4 << 10);
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let reads = w.reads();
     let state = reads
@@ -706,7 +712,7 @@ fn gemini_and_codex_shell_and_file_calls_reach_failing_commands_and_files() {
     .unwrap();
 
     let (mut e, _lock) = w.engine(64 << 20);
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
 
     let reads = w.reads();
@@ -769,7 +775,7 @@ fn equal_timestamps_order_by_input_and_position_through_a_rebuild() {
     };
     {
         let (mut engine, _lock) = w.engine(64);
-        let captured = engine.run_pass().unwrap();
+        let captured = engine.run_until_idle().unwrap();
         assert!(captured.errors.is_empty(), "{:?}", captured.errors);
     }
     let before = view();
@@ -778,7 +784,7 @@ fn equal_timestamps_order_by_input_and_position_through_a_rebuild() {
     delete_index(&w.root);
     {
         let (mut engine, _lock) = w.engine(64);
-        let rebuilt = engine.run_pass().unwrap();
+        let rebuilt = engine.run_until_idle().unwrap();
         assert!(rebuilt.errors.is_empty(), "{:?}", rebuilt.errors);
         assert!(rebuilt.bytes_read > 0);
     }
@@ -926,26 +932,26 @@ fn copied_tool_history_keeps_items_after_restart() {
     fs::write(path(PARENT), &parent).unwrap();
     {
         let (mut engine, _lock) = home.engine(4 << 20);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");
     }
     let first = child(FIRST, "first");
     fs::write(path(FIRST), &first).unwrap();
     {
         let (mut engine, _lock) = home.engine(4 << 20);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");
     }
     let second = child(SECOND, "second");
     fs::write(path(SECOND), &second).unwrap();
     {
         let (mut engine, _lock) = home.engine(4 << 20);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");
     }
     fs::write(path(PARENT), &parent).unwrap();
     let (mut engine, _lock) = home.engine(4 << 20);
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     let reads = home.reads();
     let reader = reads.reader().unwrap();
@@ -1046,7 +1052,7 @@ fn a_repeated_rate_limit_reading_costs_the_appended_rows() {
     let path = rollouts.join(format!("rollout-2026-03-03T00-00-00-{thread}.jsonl"));
     fs::write(&path, &codex).unwrap();
     let (mut e, _lock) = w.engine(64 << 20);
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     // A prompt and the first parse again.
     let appended =
@@ -1058,7 +1064,7 @@ fn a_repeated_rate_limit_reading_costs_the_appended_rows() {
         .write_all(appended.as_bytes())
         .unwrap();
     let before = polylogue_store::summary::rows_summarized();
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let read = polylogue_store::summary::rows_summarized() - before;
     assert!(

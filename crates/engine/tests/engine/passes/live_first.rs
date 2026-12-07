@@ -46,7 +46,7 @@ fn a_spool_file_arriving_mid_pass_is_stored_before_the_backlog_ends() {
     fault::arm("parse", ".jsonl", Action::Hold, HELD_AT, 1);
     let mut engine = Engine::new(config, archive).unwrap();
     let pass = std::thread::spawn(move || {
-        let pass = engine.run_pass();
+        let pass = engine.run_until_idle();
         drop(lock);
         pass
     });

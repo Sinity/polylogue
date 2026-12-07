@@ -86,7 +86,7 @@ pub(crate) struct CollectorArchive {
     pub blobs: Arc<polylogue_store::blobs::Blobs>,
 }
 
-impl crate::Engine {
+impl crate::capture::Capture {
     pub(crate) fn collector_archive(&self) -> CollectorArchive {
         CollectorArchive {
             machine: self.config.machine.clone(),

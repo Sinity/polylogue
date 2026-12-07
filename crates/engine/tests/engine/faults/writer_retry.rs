@@ -38,7 +38,7 @@ fn a_new_input_retries_without_a_source_change_or_restart() {
         // Upkeep stores and reads the new input in one write.
         polylogue_testkit::install_empty_index(&mut engine);
         fault::arm(point, "", Action::Fail, 0, 64);
-        let failed = engine.run_pass().unwrap();
+        let failed = engine.run_until_idle().unwrap();
         assert!(!failed.errors.is_empty(), "{point}: {failed:?}");
         assert!(
             failed.errors.iter().all(|e| e
@@ -48,10 +48,10 @@ fn a_new_input_retries_without_a_source_change_or_restart() {
         );
         assert!(w.texts("new").is_empty(), "{point}");
         fault::clear();
-        let retry = engine.run_pass().unwrap();
+        let retry = engine.run_until_idle().unwrap();
         assert!(retry.errors.is_empty(), "{point}: {retry:?}");
         assert_eq!(w.texts("new"), ["new stored body"]);
-        assert!(engine.run_pass().unwrap().errors.is_empty());
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
         assert_eq!(w.texts("new"), ["new stored body"]);
         exactly_stored(&w, "new.jsonl");
     }
@@ -64,7 +64,7 @@ fn append_and_rewrite_failures_keep_other_inputs_and_retry_the_rejected_one() {
         let w = ClaudeHome::new();
         w.append("target.jsonl", &user("old", "target", "old body"));
         let (mut engine, _lock) = w.engine(256);
-        assert!(engine.run_pass().unwrap().errors.is_empty());
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
         let pool = w.reads();
         let r = pool.reader().unwrap();
         let known = r
@@ -96,12 +96,12 @@ fn append_and_rewrite_failures_keep_other_inputs_and_retry_the_rejected_one() {
         }
         w.append("unrelated.jsonl", &user("other", "other", "other stored"));
         fault::arm("write.input", &known.input_id, Action::Fail, 0, 64);
-        let failed = engine.run_pass().unwrap();
+        let failed = engine.run_until_idle().unwrap();
         assert!(!failed.errors.is_empty());
         assert_eq!(w.texts("target"), ["old body"]);
         assert_eq!(w.texts("other"), ["other stored"]);
         fault::clear();
-        let retry = engine.run_pass().unwrap();
+        let retry = engine.run_until_idle().unwrap();
         assert!(retry.errors.is_empty(), "rewrite={rewrite}: {retry:?}");
         // Ties in timestamp make the order unspecified, so compare sorted.
         let mut got = w.texts("target");
@@ -124,12 +124,12 @@ fn a_growing_rewrite_after_restart_replaces_the_input_with_its_new_contents() {
     w.append("rewrite.jsonl", &user("same", "target", "before"));
     {
         let (mut engine, _lock) = w.engine(256);
-        assert!(engine.run_pass().unwrap().errors.is_empty());
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
     }
     let body = "complete replacement ".repeat(50);
     fs::write(w.file("rewrite.jsonl"), user("same", "target", &body)).unwrap();
     let (mut engine, _lock) = w.engine(256);
-    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
     assert_eq!(w.texts("target"), [body]);
     exactly_stored(&w, "rewrite.jsonl");
     assert_eq!(

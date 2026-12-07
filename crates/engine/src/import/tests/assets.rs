@@ -44,12 +44,12 @@ fn source_scoped_assets_survive_provider_removal_and_rebuild_without_changing_me
         }
         let (mut engine, _lock) = engine(&w, 1024);
         let errors = if rebuild {
-            engine.run_pass().unwrap().errors
+            engine.run_until_idle().unwrap().errors
         } else {
             engine
                 .import(std::slice::from_ref(&directory))
                 .unwrap()
-                .pass
+                .work
                 .errors
         };
         assert!(errors.is_empty(), "{errors:?}");
@@ -88,7 +88,7 @@ fn identical_conversations_in_conflicting_imports_do_not_pick_an_asset() {
         std::fs::write(directory.join("conversations.json"), conversation()).unwrap();
         std::fs::write(directory.join("file-Native.dat"), bytes).unwrap();
         let report = engine.import(&[directory]).unwrap();
-        assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+        assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
     }
     let reader = engine.reads.reader().unwrap();
     let resolution = reader.attachment(&message_id(), 0, 0).unwrap();
@@ -111,7 +111,7 @@ fn directory_import_keeps_attachment_bytes_after_the_source_file_is_removed() {
     std::fs::write(directory.join("conversations.json"), conversation()).unwrap();
     let (mut engine, _lock) = engine(&w, 1024);
     let report = engine.import(&[directory]).unwrap();
-    assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+    assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
     std::fs::remove_file(&path).unwrap();
     let reader = engine.reads.reader().unwrap();
     let id = blake3::hash(bytes).to_hex().to_string();
@@ -149,7 +149,7 @@ fn duplicate_zip_member_content_keeps_each_member_association() {
     zip.finish().unwrap();
     let (mut engine, _lock) = engine(&w, 1024);
     let report = engine.import(&[path]).unwrap();
-    assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+    assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
     // Two inputs (the equal attachments share one), one observation per
     // member, and the ZIP's three members recorded; the ZIP is no input.
     assert_eq!(w.count("SELECT count(*) AS n FROM inputs.input"), 2);
@@ -212,7 +212,7 @@ fn sharded_export_keeps_an_archive_attachment_without_importing_its_contents() {
     let (mut engine, _lock) = engine(&w, 1024);
     let report = engine.import(std::slice::from_ref(&export)).unwrap();
     assert!(report.refused.is_empty(), "{:?}", report.refused);
-    assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+    assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
     assert_eq!(report.members.len(), 3);
     assert_eq!(w.count("SELECT count(*) AS n FROM message"), 2);
     let retry = engine.import(&[export]).unwrap();
@@ -245,9 +245,9 @@ fn sharded_export_keeps_an_archive_attachment_without_importing_its_contents() {
     assert_eq!(explicit.refused.len(), 1);
     assert!(explicit.refused[0].path.ends_with("generated/table.csv"));
     assert!(
-        explicit.pass.errors.is_empty(),
+        explicit.work.errors.is_empty(),
         "{:?}",
-        explicit.pass.errors
+        explicit.work.errors
     );
     assert_eq!(w.count("SELECT count(*) AS n FROM message"), 3);
 }
@@ -275,13 +275,13 @@ fn sidecar_parsing_is_scoped_to_its_declared_role_in_each_import() {
         if sidecar == "library_files.json" {
             assert!(
                 report
-                    .pass
+                    .work
                     .errors
                     .iter()
                     .any(|error| error.to_string().contains("asset sidecar"))
             );
         } else {
-            assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+            assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
         }
     }
     let reader = engine.reads.reader().unwrap();

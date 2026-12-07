@@ -25,8 +25,6 @@ mod morrow;
 mod process;
 mod sandbox;
 #[cfg(feature = "archives")]
-pub mod schedule;
-#[cfg(feature = "archives")]
 pub mod view;
 
 #[cfg(feature = "archives")]

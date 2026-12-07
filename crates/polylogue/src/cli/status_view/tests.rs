@@ -233,9 +233,9 @@ fn caught_up_and_idle() {
         side("codex", "memories", 1_904, 0),
         side("codex", "attachments", 956, 900),
     ];
-    status.loop_status.passes = 12;
-    status.loop_status.last_pass_at = Some(at(today(13, 58, 4)));
-    status.loop_status.last_pass.inputs_seen = 4_120;
+    status.loop_status.times_idle = 12;
+    status.loop_status.last_report_at = Some(at(today(13, 58, 4)));
+    status.loop_status.last_report.inputs_seen = 4_120;
     assert_eq!(
         plain(&status, &[]),
         "\

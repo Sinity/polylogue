@@ -804,12 +804,21 @@ fn read_replay_receipts(
     .map(Some)
 }
 
+/// The activity time an observation or a revision states, as SQL over its
+/// row: its file's modification time, else when it was read; never later
+/// than when it was read, so a file time in the future is no newer than
+/// what is written after the file was seen.
+pub(crate) const ACTIVITY_AT: &str = "min(coalesce(file_mtime_ns / 1000000, seen_at), \
+     coalesce(seen_at, file_mtime_ns / 1000000))";
+
 /// Takes in what the index keeps of inputs.db commits after `after` through
 /// `through` (group `capture_facts`, docs/architecture.md, the index's table groups): each touched input's
 /// place in the catch-up order, with its newest activity (the newest
 /// message time its parsed export deliveries state; else the file's
 /// modification time when the observation has file facts, else the time it
-/// was read), and, for an input whose path is a side file of its origin, the
+/// was read; never later than the time it was read, so a file time in the
+/// future is no newer than what is written after it was seen), and, for an
+/// input whose path is a side file of its origin, the
 /// file's kind and the session its path names. Upserts only, so taking a
 /// commit in again changes nothing.
 pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64) -> Result<()> {
@@ -821,10 +830,10 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64) -> Resul
                           WHERE r.input = t.input AND r.commit_number <= ?2
                           ORDER BY r.number DESC LIMIT 1), 0),
                 coalesce({stated}, max(t.at))
-         FROM (SELECT input, coalesce(file_mtime_ns / 1000000, seen_at) AS at FROM inputs.observation
+         FROM (SELECT input, {ACTIVITY_AT} AS at FROM inputs.observation
                WHERE commit_number > ?1 AND commit_number <= ?2
                UNION ALL
-               SELECT input, coalesce(file_mtime_ns / 1000000, seen_at) FROM inputs.revision
+               SELECT input, {ACTIVITY_AT} FROM inputs.revision
                WHERE commit_number > ?1 AND commit_number <= ?2) t
          JOIN inputs.input i ON i.id = t.input
          WHERE true
@@ -893,10 +902,10 @@ pub(crate) fn take_in_stated_activity(tx: &Connection, input: &str) -> Result<()
         "UPDATE catch_up_order SET observed_at = coalesce(
              {},
              (SELECT max(at) FROM (
-                  SELECT coalesce(file_mtime_ns / 1000000, seen_at) AS at
+                  SELECT {ACTIVITY_AT} AS at
                   FROM inputs.observation WHERE input = ?1
                   UNION ALL
-                  SELECT coalesce(file_mtime_ns / 1000000, seen_at)
+                  SELECT {ACTIVITY_AT}
                   FROM inputs.revision WHERE input = ?1)))
          WHERE input = ?1",
         stated_activity("?1")

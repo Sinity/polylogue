@@ -1815,7 +1815,7 @@ fn the_writer_s_record_becomes_named_figures() {
 #[test]
 fn an_import_without_all_its_entries_cannot_certify_a_completed_run() {
     let pending = json!({"outcome":"degraded","value":{
-        "refused":[], "pass":{"errors":[]}, "readable":{"pending":["input"],"failed":[]}
+        "refused":[], "work":{"errors":[]}, "readable":{"pending":["input"],"failed":[]}
     }});
     assert!(!cold::import_incomplete(Some(5), &pending));
     let mut partial = pending.clone();

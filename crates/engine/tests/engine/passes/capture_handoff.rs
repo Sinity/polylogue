@@ -36,7 +36,7 @@ fn captured_input_survives_stop_before_parse_and_deleted_source() {
     uninterrupted.append("handoff.jsonl", &body);
     {
         let (mut engine, _lock) = uninterrupted.engine(64 << 20);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     }
 
@@ -51,7 +51,7 @@ fn captured_input_survives_stop_before_parse_and_deleted_source() {
     let mut engine = Engine::new(w.config(64 << 20), archive).unwrap();
     let run = std::thread::spawn(move || {
         let _lock = lock;
-        engine.run_pass()
+        engine.run_until_idle()
     });
 
     wait_until("archive commit hold", fault::held);
@@ -86,7 +86,7 @@ fn captured_input_survives_stop_before_parse_and_deleted_source() {
     // strictly from stored bytes.
     {
         let (mut engine, _lock) = w.engine(64 << 20);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     }
     assert_eq!(
@@ -113,7 +113,7 @@ fn a_stored_input_no_longer_watched_is_indexed_from_its_bytes() {
     let mut engine = Engine::new(w.config(64 << 20), archive).unwrap();
     let run = std::thread::spawn(move || {
         let _lock = lock;
-        engine.run_pass()
+        engine.run_until_idle()
     });
     wait_until("archive commit hold", fault::held);
     stop.cancel();
@@ -123,12 +123,12 @@ fn a_stored_input_no_longer_watched_is_indexed_from_its_bytes() {
 
     assert!(w.texts("unwatched").is_empty());
 
-    // Restart with reads_sources = false so no watched folders are scanned.
+    // Restart with captures = false so no watched folders are scanned.
     let mut config = w.config(64 << 20);
-    config.reads_sources = false;
+    config.captures = false;
     let (archive, _lock) = Archive::open_or_create(&w.root).unwrap();
     let mut engine = Engine::new(config, archive).unwrap();
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(
         w.texts("unwatched"),
@@ -148,7 +148,7 @@ fn late_parse_cannot_move_reading_backward_after_live_append() {
     w.append("late.jsonl", &first);
     {
         let (mut engine, _lock) = w.engine(64 << 20);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     }
 
@@ -169,7 +169,7 @@ fn late_parse_cannot_move_reading_backward_after_live_append() {
     w.append("late.jsonl", &(second.clone() + &third));
     {
         let (mut engine, _lock) = w.engine(64 << 20);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     }
     let mid_len = (first.len() + second.len()) as u64;
@@ -241,9 +241,8 @@ fn late_parse_cannot_move_reading_backward_after_live_append() {
         first.len() as u64,
     )
     .unwrap();
-    use polylogue_store::parse::ParseSink as _;
     replacement.push(&mut first_part).unwrap();
-    Box::new(replacement).end().unwrap();
+    replacement.end().unwrap();
     assert!(
         matches!(
             committed.recv().unwrap(),

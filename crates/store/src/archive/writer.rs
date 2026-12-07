@@ -666,7 +666,7 @@ impl WriterThread {
     fn run_capture(&mut self, rx: &Receiver<Capture>) {
         let mut idle = crate::archive::Idle::default();
         while let Some(first) = idle.receive(rx, || self.restart_full_log(0)) {
-            let _busy = crate::timing::start_stage(crate::timing::PassStage::Writer);
+            let _busy = crate::timing::start_stage(crate::timing::TimedStage::Writer);
             let _doing = crate::activity::doing("writing captured inputs");
             let mut stopping = false;
             let mut groups = Vec::new();
@@ -694,7 +694,7 @@ impl WriterThread {
     fn run_queue(&mut self, rx: &Receiver<Signal>, queue: Queue) {
         let mut idle = crate::archive::Idle::default();
         while let Some(signal) = idle.receive(rx, || self.restart_full_log(0)) {
-            let _busy = crate::timing::start_stage(crate::timing::PassStage::Writer);
+            let _busy = crate::timing::start_stage(crate::timing::TimedStage::Writer);
             let _doing = crate::activity::doing(match queue {
                 Queue::Authored => "writing authored records",
                 Queue::Queries => "writing query records",

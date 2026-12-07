@@ -1,6 +1,6 @@
 //! Rollouts share recorded identities across locations and encodings. Decoding
 //! streams into compressed preparation; no plaintext transcript is staged.
-use crate::plan::InputState;
+use crate::capture::{Capture, Location};
 use crate::*;
 use polylogue_sources::origin::{InputIdentity, RecordedId};
 use polylogue_store::staging::{PreparedBatch, PreparedBytes};
@@ -140,8 +140,8 @@ fn matching_revision(
     Ok(found)
 }
 
-/// What the feeder decides for a found rollout: a plan over what is already
-/// stored, or a capture of its bytes for a parse worker to run.
+/// What capture decides for a found rollout: nothing, or a capture of its
+/// bytes for a worker to run.
 pub(crate) enum RolloutStep {
     Unchanged,
     Capture(Box<RolloutCapture>),
@@ -163,20 +163,17 @@ pub(crate) struct RolloutCapture {
     pub(crate) path: PathBuf,
     /// The input named by the rollout or, when it names none, by its location.
     pub(crate) input: String,
-    pub(crate) priority: pool::Priority,
     pub(crate) found_origin: &'static OriginSpec,
     pub(crate) facts: FileFacts,
     context: crate::source_read::SourceReadContext,
     observation: Observation,
-    /// Its place in discovery order.
-    pub(crate) turn: Option<usize>,
 }
 
 /// What a worker's rollout capture did, for the feeder to record.
 pub(crate) struct CapturedRollout {
     pub(crate) path: PathBuf,
     pub(crate) input: String,
-    pub(crate) capture: crate::FileCaptureWork,
+    pub(crate) times: crate::CaptureTimes,
     found_origin: &'static OriginSpec,
     facts: FileFacts,
     /// None when the file changed before or while it was read: nothing was
@@ -194,13 +191,13 @@ struct RolloutCaptureState {
 
 impl CapturedRollout {
     /// Waits for the writer's answer to the stored group: off the thread
-    /// that hands out work, which then plans the parse.
+    /// that hands out work.
     pub(crate) fn answered(&mut self) {
         let Some(reply) = self.reply.take() else {
             return;
         };
         let outcomes = reply.receiver.recv();
-        self.capture.write_ack_seconds = reply.queued_at.elapsed().as_secs_f64();
+        self.times.write_ack_seconds = reply.queued_at.elapsed().as_secs_f64();
         let outcomes = match outcomes {
             Ok(outcomes) => outcomes,
             Err(_) => {
@@ -221,19 +218,15 @@ impl RolloutCapture {
     /// Prepares the rollout's bytes (and a compressed file's own bytes) and
     /// hands them to the writer as one group. Runs on a parse worker, which
     /// goes on to other work while the writer stores them.
-    pub(crate) fn run(
-        self,
-        archive: &polylogue_store::Archive,
-        blobs: &Arc<polylogue_store::blobs::Blobs>,
-        writer: &polylogue_store::writer::WriterSender,
-        read_memory: u64,
-    ) -> CapturedRollout {
+    pub(crate) fn run(self, context: &crate::pool::Context) -> CapturedRollout {
+        let (archive, blobs) = (&context.archive, &context.blobs);
+        let (writer, read_memory) = (context, context.read_memory);
         let (path, input, facts) = (self.path.clone(), self.input.clone(), self.facts);
         let found_origin = self.found_origin;
-        let mut capture = crate::FileCaptureWork::default();
+        let mut capture = crate::CaptureTimes::default();
         let started = std::time::Instant::now();
         let stored =
-            polylogue_store::timing::time(polylogue_store::timing::PassStage::Store, || {
+            polylogue_store::timing::time(polylogue_store::timing::TimedStage::Store, || {
                 let compressed = self.found_origin.compressed_form_of.is_some();
                 // A live plain rollout can grow again while its committed
                 // prefix is read. Pin one version before expensive comparison
@@ -277,7 +270,7 @@ impl RolloutCapture {
         CapturedRollout {
             path,
             input,
-            capture,
+            times: capture,
             found_origin,
             facts,
             outcome,
@@ -289,10 +282,10 @@ impl RolloutCapture {
         &self,
         archive: &polylogue_store::Archive,
         blobs: &Arc<polylogue_store::blobs::Blobs>,
-        writer: &polylogue_store::writer::WriterSender,
+        serving: &crate::pool::Context,
         read_memory: u64,
         frozen: Option<&read::FrozenFile>,
-        work: &mut crate::FileCaptureWork,
+        work: &mut crate::CaptureTimes,
     ) -> Result<Option<(RolloutCaptureState, RolloutReply)>, EngineError> {
         let path = &self.path;
         let id = &self.input;
@@ -302,7 +295,7 @@ impl RolloutCapture {
         let mut observation = self.observation.clone();
         let origin = read_as(found_origin);
         let compressed = found_origin.compressed_form_of.is_some();
-        let reads = writer.read_pool(1, read_memory)?;
+        let reads = serving.writer().read_pool(1, read_memory)?;
         let (mut source, observed) = match frozen {
             Some(frozen) => {
                 let source = frozen.open()?;
@@ -468,13 +461,13 @@ impl RolloutCapture {
         } else {
             polylogue_store::source_read::RawStreamRole::ProviderBytes
         };
-        group.push(Engine::rollout_batch(
+        group.push(Capture::rollout_batch(
             change,
             observation,
             prepared,
             context,
             context.observed_file(
-                crate::plan::input_key(id.clone(), origin, false),
+                crate::parse::input_key(id.clone(), origin, false),
                 observed.clone(),
                 role,
                 polylogue_store::source_read::RawRange {
@@ -484,7 +477,12 @@ impl RolloutCapture {
             ),
         ));
         let queued_at = std::time::Instant::now();
-        let reply = writer.enqueue_group(group, polylogue_store::writer::Waits::Sender)?;
+        // The writer of the index that serves now, taken where the bytes
+        // are handed over: the comparison above can take minutes, and an
+        // index selected meanwhile has another writer.
+        let reply = serving
+            .writer()
+            .enqueue_group(group, polylogue_store::writer::Waits::Sender)?;
         Ok(Some((
             RolloutCaptureState {
                 added,
@@ -510,7 +508,7 @@ fn compare_rollout_prefix(
     mut stored: impl Read,
     source: &mut impl Read,
     path: &std::path::Path,
-    work: &mut crate::FileCaptureWork,
+    work: &mut crate::CaptureTimes,
 ) -> std::io::Result<RolloutPrefix> {
     let _doing = polylogue_store::activity::doing_on(
         "comparing a source prefix",
@@ -541,26 +539,22 @@ fn compare_rollout_prefix(
     result
 }
 
-impl Engine {
-    /// Decides what a found rollout needs. What is already stored is planned
-    /// here; new bytes become a [`RolloutCapture`] for a parse worker.
+impl Capture {
+    /// Decides what a found rollout needs: nothing when its facts are the
+    /// archive's, else a [`RolloutCapture`] for a worker, which compares
+    /// its bytes with the stored chain.
     pub(crate) fn rollout_step(
         &mut self,
         found: &collect::FoundFile,
         facts: FileFacts,
-        priority: pool::Priority,
     ) -> Result<RolloutStep, EngineError> {
         let path = &found.path;
         let origin = read_as(found.origin);
         let compressed = is_compressed(found);
-        let mut context = self.source_read_context(
-            path,
-            origin.name,
-            polylogue_store::source_read::ReadRoute::NativeCapture,
-        );
+        let mut context = self.source_read_context(path, origin.name);
         context.facts = Some(facts);
         if self
-            .inputs
+            .locations
             .get(path)
             .is_some_and(|s| s.facts == Some(facts))
         {
@@ -577,72 +571,85 @@ impl Engine {
         Ok(RolloutStep::Capture(Box::new(RolloutCapture {
             path: path.clone(),
             input,
-            priority,
             found_origin: found.origin,
             facts,
             context,
             observation: self.observation(path, Some(facts)),
-            turn: None,
         })))
     }
 
-    /// Acknowledges the archive capture and acquires external references
-    /// from the captured range. The index separately checks what is due.
-    pub(crate) fn captured_rollout(
-        &mut self,
-        captured: CapturedRollout,
-        pass: &mut Pass,
-    ) -> Result<bool, EngineError> {
+    /// A rollout's capture ended: the location takes what the archive
+    /// now holds of its input, and local files the captured range names
+    /// are captured.
+    pub(crate) fn stored_rollout(&mut self, captured: CapturedRollout, report: &mut Report) {
         let CapturedRollout {
             path,
             input: id,
-            capture,
+            times,
             found_origin,
             facts,
             outcome,
             reply,
         } = captured;
         debug_assert!(reply.is_none(), "a capture is recorded once answered");
-        pass.file_capture.add(capture);
-        let outcome = match outcome {
-            Err(error) if error.source_changed() => Ok(None),
-            Err(EngineError::Store(error))
-                if polylogue_model::HasCause::cause(&error)
-                    == polylogue_model::Cause::Transient =>
-            {
-                Ok(None)
+        self.ended(&id);
+        report.file_capture.add(times);
+        let failing = PathBuf::from(&path);
+        let failed = |error: &EngineError| {
+            polylogue_model::Failure::new(path.display(), error).doing("capture")
+        };
+        let stored = outcome.and_then(|stored| match stored {
+            Some(stored) => {
+                let latest = self
+                    .reads
+                    .reader()?
+                    .latest_stored_chain(&id)?
+                    .ok_or_else(|| {
+                        EngineError::internal("captured rollout input has no current revision")
+                    })?;
+                Ok(Some((stored, latest)))
             }
-            outcome => outcome,
+            None => Ok(None),
+        });
+        let (stored, latest) = match stored {
+            Ok(Some(stored)) => stored,
+            // The file changed before or while it was read, or the archive
+            // was busy: nothing was stored, and it is looked at again.
+            Ok(None) => return self.look_again(path),
+            Err(error)
+                if error.source_changed()
+                    || polylogue_model::HasCause::cause(&error).retryable() =>
+            {
+                return self.look_again(path);
+            }
+            Err(error) => {
+                let failure = failed(&error);
+                return self.failed(failing, failure, report);
+            }
         };
-        let Some(captured) = outcome? else {
-            self.retry_source(path, pass);
-            return Ok(false);
-        };
-        pass.bytes_read += captured.read;
-        pass.bytes_stored += captured.added;
-        let progress = self
-            .reads
-            .reader()?
-            .latest_stored_chain(&id)?
-            .ok_or_else(|| {
-                EngineError::internal("captured rollout input has no current revision")
-            })?;
+        self.works(&failing);
+        report.bytes_read += stored.read;
+        report.bytes_stored += stored.added;
         let origin = read_as(found_origin);
-        if captured.added > 0 {
+        if stored.added > 0 {
             self.capture_referenced_files(
                 origin,
+                &path,
                 &id,
-                progress.chain,
-                progress.stored.saturating_sub(captured.added)..progress.stored,
-                pass,
+                latest.chain,
+                latest.stored.saturating_sub(stored.added)..latest.stored,
+                report,
             );
         }
-        let mut state = InputState::new(id, origin);
-        state.facts = Some(facts);
-        state.stored = progress.stored;
-        state.chain = Some(progress.chain);
-        self.inputs.insert(path, state);
-        Ok(true)
+        self.locations.insert(
+            path,
+            Location {
+                facts: Some(facts),
+                stored: latest.stored,
+                chain: Some(latest.chain),
+                ..Location::new(id, origin)
+            },
+        );
     }
 
     fn rollout_batch(
@@ -665,7 +672,7 @@ impl Engine {
                 file_state,
             )
         });
-        let mut batch = crate::plan::batch(input, change, length);
+        let mut batch = crate::capture::batch(input, change, length);
         batch.observation = Some(observation);
         let blob = bytes
             .as_ref()

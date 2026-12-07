@@ -1,5 +1,6 @@
 //! Local-image references in session files are read when observed. Recorded directories
 //! alone resolve relative paths; coverage facts survive with the captured bytes.
+use crate::capture::Capture;
 use crate::*;
 use polylogue_model::Json;
 use polylogue_sources::origin::LocalReferences;
@@ -69,13 +70,15 @@ fn directory_before(
     Ok(None)
 }
 
-impl Engine {
+impl Capture {
     /// Reopens a local observation whose original bytes committed before
-    /// the reference capture could finish. Only the serving source loop
-    /// does this. An index-only replay has no access to external paths.
-    pub(crate) fn resume_local_file_capture(&mut self, pass: &mut Pass) -> Result<(), EngineError> {
+    /// the reference capture could finish.
+    pub(crate) fn resume_local_file_capture(
+        &mut self,
+        report: &mut Report,
+    ) -> Result<(), EngineError> {
         let inputs: std::collections::BTreeSet<_> = self
-            .inputs
+            .locations
             .values()
             .filter(|state| state.origin.local_references.is_some())
             .map(|state| state.input_id.clone())
@@ -84,12 +87,12 @@ impl Engine {
         let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
         for batch in inputs.chunks(128) {
             self.archive.stop().check()?;
-            let due = self.reads.reader()?.pending_chains_for(
+            let pending = self.reads.reader()?.pending_chains_for(
                 batch,
                 crate::parser_versions(),
                 through,
             )?;
-            for chain in due {
+            for chain in pending {
                 if !chain.current || chain.imported {
                     continue;
                 }
@@ -112,7 +115,7 @@ impl Engine {
                     chain.chain,
                     chain.parse_from,
                     chain.stored,
-                    pass,
+                    report,
                 )?;
             }
         }
@@ -122,28 +125,36 @@ impl Engine {
     pub(crate) fn capture_referenced_files(
         &mut self,
         origin: &'static OriginSpec,
+        path: &Path,
         input: &str,
         chain: i64,
         captured: std::ops::Range<u64>,
-        pass: &mut Pass,
+        report: &mut Report,
     ) {
         let Some(references) = origin.local_references else {
             return;
         };
-        if captured.is_empty() || !self.config.reads_sources {
+        if captured.is_empty() {
             return;
         }
-        if let Err(error) = self.capture_chain_references(
+        // The failure is about the file whose bytes name them: it ends
+        // when a later range's references are stored, or with the file.
+        let step = crate::capture::About::References(path.to_path_buf());
+        match self.capture_chain_references(
             references,
             input,
             chain,
             captured.start,
             captured.end,
-            pass,
+            report,
         ) {
-            pass.errors.push(
-                polylogue_model::Failure::new(input, &error).doing("capture local references"),
-            );
+            Ok(_) => self.retries.ended(&step),
+            Err(error) => {
+                let failure =
+                    polylogue_model::Failure::new(input, &error).doing("capture local references");
+                report.errors.push(failure.clone());
+                self.retries.failed(step, failure, None);
+            }
         }
     }
 
@@ -154,7 +165,7 @@ impl Engine {
         chain: i64,
         from: u64,
         size: u64,
-        pass: &mut Pass,
+        report: &mut Report,
     ) -> Result<Option<LocalFileScan>, EngineError> {
         let stored = self.reads.reader()?.stored_chain(input, chain, size)?;
         // The previous acquisition may have ended inside a record. Finish
@@ -177,7 +188,7 @@ impl Engine {
             start,
             &mut before,
             input,
-            pass,
+            report,
         )
         .map(Some)
     }
@@ -189,7 +200,7 @@ impl Engine {
         start: u64,
         directory_before: &mut dyn FnMut() -> Result<Option<PathBuf>, EngineError>,
         transcript: &str,
-        pass: &mut Pass,
+        report: &mut Report,
     ) -> Result<LocalFileScan, EngineError> {
         let mut manifest = None;
         let mut directory: Option<PathBuf> = None;
@@ -222,7 +233,7 @@ impl Engine {
                     };
                     let mut record = serde_json::json!({"type":"polylogue.local_reference","transcript":transcript,"source_start":offset,"source_end":offset+line.len() as u64,"reference":raw,"cwd":directory.as_ref().map(|p|p.to_string_lossy()),"path":resolved.as_ref().map(|p|p.to_string_lossy())});
                     if let Some(path) = resolved {
-                        self.observe_local_file(&path, &mut record, pass);
+                        self.observe_local_file(&path, &mut record, report);
                         retry |= record["status"] != "collected";
                     } else {
                         record["status"] = "unresolved".into();
@@ -248,8 +259,8 @@ impl Engine {
         }
     }
 
-    fn observe_local_file(&mut self, path: &Path, record: &mut Json, pass: &mut Pass) {
-        match self.capture_local_file(path, pass) {
+    fn observe_local_file(&mut self, path: &Path, record: &mut Json, report: &mut Report) {
+        match self.capture_local_file(path, report) {
             Ok(Some(hash)) => {
                 record["status"] = "collected".into();
                 record["input"] = hash.into();
@@ -315,15 +326,11 @@ impl Engine {
     fn capture_local_file(
         &mut self,
         path: &Path,
-        pass: &mut Pass,
+        report: &mut Report,
     ) -> Result<Option<String>, EngineError> {
         let origin =
             polylogue_sources::origin::by_name("codex-local-file").expect("declared origin");
-        let context = self.source_read_context(
-            path,
-            origin.name,
-            polylogue_store::source_read::ReadRoute::NativeCapture,
-        );
+        let context = self.source_read_context(path, origin.name);
         // A FIFO can block during open, before metadata can reject it. Check
         // the opened descriptor so replacing the path cannot bypass the check.
         let mut file = match std::fs::OpenOptions::new()
@@ -356,7 +363,7 @@ impl Engine {
             .into());
         }
         let id = prepared.hash().to_string();
-        pass.bytes_read += prepared.len();
+        report.bytes_read += prepared.len();
         let exists = self.reads.reader()?.latest_chain(&id)?.is_some();
         let observation = self.observation(path, Some(facts));
         let source_read = context.finish(
@@ -387,7 +394,7 @@ impl Engine {
             release: Default::default(),
         };
         if !exists {
-            pass.bytes_stored += prepared.len();
+            report.bytes_stored += prepared.len();
         }
         // Equal content may have another observed source path.
         if exists {

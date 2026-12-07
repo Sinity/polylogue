@@ -15,7 +15,7 @@ impl StagedImport {
 }
 
 impl Engine {
-    /// Stores one captured import and reads it.
+    /// Stores one captured import and brings the index to it.
     pub(crate) fn import_captured(
         &mut self,
         path: &Path,
@@ -24,30 +24,30 @@ impl Engine {
         facts: Option<FileFacts>,
         report: &mut ImportReport,
     ) -> Result<(), EngineError> {
-        if let Some(plan) = self.import_plan(path, origin, captured, facts, report)? {
-            self.execute_plans(vec![plan], &mut report.pass)?;
+        if let Some(due) = self.import_pending(path, origin, captured, facts, report)? {
+            self.execute(vec![due], &mut report.work)?;
         }
         Ok(())
     }
 
-    /// Stores the complete import once, then plans its reading from stored bytes.
-    pub(crate) fn import_plan(
+    /// Stores the complete import once and reads its chain as pending;
+    /// `None` when the writer refused it or nothing is pending.
+    pub(crate) fn import_pending(
         &mut self,
         path: &Path,
         origin: &'static OriginSpec,
         captured: StagedImport,
         facts: Option<FileFacts>,
         report: &mut ImportReport,
-    ) -> Result<Option<ParseWork>, EngineError> {
+    ) -> Result<Option<crate::parse::Pending>, EngineError> {
         let size = captured.prepared.len();
         let hash = captured.prepared.hash();
         let batch = self.import_batch(path, origin, captured.member, facts, hash, size);
-        let input = batch.input.clone();
         let stored = match self.writer.store_bytes(captured.prepared, batch) {
             Ok(stored) => stored,
             Err(error) => {
                 report
-                    .pass
+                    .work
                     .errors
                     .push(polylogue_model::Failure::new(path.display(), &error));
                 return Ok(None);
@@ -57,9 +57,63 @@ impl Engine {
             report.already_stored.push(path.to_path_buf());
         } else {
             report.imported.push(path.to_path_buf());
-            report.pass.bytes_stored += size;
+            report.work.bytes_stored += size;
         }
-        self.stored_import_plan(path, origin, (origin.open)(path).as_ref(), input, &stored)
+        self.pending(&stored.input)
+    }
+
+    /// The latest chain of `input` as pending work, when the index is
+    /// behind it.
+    pub(crate) fn pending(
+        &self,
+        input: &str,
+    ) -> Result<Option<crate::parse::Pending>, EngineError> {
+        let pending = self.reads.reader()?.pending_chains_for(
+            &[input],
+            crate::parser_versions(),
+            u64::MAX >> 1,
+        )?;
+        Ok(pending
+            .into_iter()
+            .find(|chain| chain.current)
+            .and_then(|chain| crate::parse::Pending::of(chain, false, self.config.chunk)))
+    }
+
+    /// Hands chains read as pending to catch-up and waits for their parses.
+    pub(crate) fn execute(
+        &mut self,
+        pending: Vec<crate::parse::Pending>,
+        report: &mut Report,
+    ) -> Result<(), EngineError> {
+        for chain in pending {
+            self.catch_up.queue(chain);
+        }
+        self.drive_catch_up(report, None, |engine| {
+            engine.catch_up.walked() && engine.catch_up.quiet()
+        })?;
+        self.flush(report)
+    }
+
+    /// Parses `chain` on this thread, with the origin's export parser or
+    /// the one given, and waits for the writer's answer.
+    pub(crate) fn parse_now(
+        &self,
+        mut chain: crate::parse::Pending,
+        export_parser: Option<&mut dyn polylogue_sources::export::ExportParser>,
+    ) -> crate::parse::Parsed {
+        assert!(
+            chain.go_on_from(&self.reads).unwrap(),
+            "a stale chain state"
+        );
+        let mut parsed = crate::parse::parse(
+            chain,
+            &self.worker_context(),
+            &self.writer.sender(),
+            self.pool.shared(),
+            export_parser,
+        );
+        parsed.answered();
+        parsed
     }
 }
 
@@ -84,7 +138,7 @@ fn capture_keeps_original_identity_after_the_source_is_rewritten_or_deleted() {
         engine
             .import_captured(&path, origin, captured, None, &mut report)
             .unwrap();
-        assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+        assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
         assert_eq!(w.texts("s1"), ["captured"]);
         let reader = engine.reads.reader().unwrap();
         let stored = reader
@@ -112,11 +166,11 @@ fn a_registered_import_retries_after_restart_without_storing_part_blobs() {
         let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
         let mut report = ImportReport::default();
         // Simulate a stop after committing the source and before the parse job.
-        let plan = engine
-            .import_plan(&path, origin, captured, None, &mut report)
+        let due = engine
+            .import_pending(&path, origin, captured, None, &mut report)
             .unwrap()
             .unwrap();
-        assert_eq!(plan.size, original.len() as u64);
+        assert_eq!(due.stored, original.len() as u64);
     }
     let (mut engine, _lock) = engine(&w, 64);
     let retry = engine
@@ -128,9 +182,9 @@ fn a_registered_import_retries_after_restart_without_storing_part_blobs() {
             },
         )
         .unwrap();
-    assert!(retry.pass.errors.is_empty(), "{:?}", retry.pass.errors);
+    assert!(retry.work.errors.is_empty(), "{:?}", retry.work.errors);
     assert_eq!(retry.already_stored, [path]);
-    assert_eq!(retry.pass.bytes_stored, 0);
+    assert_eq!(retry.work.bytes_stored, 0);
     assert_eq!(retry.readable, Readable::Now);
     assert_eq!(w.texts("s1"), ["stored before parse"]);
     assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.revision"), 1);
@@ -138,6 +192,7 @@ fn a_registered_import_retries_after_restart_without_storing_part_blobs() {
     assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.blob"), 1);
 }
 
+#[cfg(feature = "faults")]
 fn commit_import_prefix(
     home: &polylogue_testkit::ClaudeHome,
     path: &std::path::Path,
@@ -145,24 +200,27 @@ fn commit_import_prefix(
     original: &str,
     cursor: u64,
 ) {
+    use polylogue_store::fault::{self, Action};
     let (mut engine, _lock) = engine(home, cursor);
     let origin = polylogue_sources::origin::by_name(origin).unwrap();
     let captured = StagedImport::stream(&engine.archive, original.as_bytes()).unwrap();
-    let mut plan = engine
-        .import_plan(path, origin, captured, None, &mut ImportReport::default())
+    let due = engine
+        .import_pending(path, origin, captured, None, &mut ImportReport::default())
         .unwrap()
         .unwrap();
-    engine.load_stored(&mut plan).unwrap();
-    let job = plan.next_job();
-    assert_eq!((job.start, job.end), (0, cursor));
-    let (batch, done) = pool::run(job, &engine.archive, &engine.blobs, &engine.writer(), true);
-    assert!(done.outcome.is_ok(), "{done:?}");
-    assert_eq!(done.parsed_upto, cursor);
-    for result in engine.writer.store_group(vec![batch.unwrap()]).unwrap() {
-        result.unwrap();
-    }
+    let (input, chain) = (due.input.id.clone(), due.chain);
+    // The parse ends after its first range, as a stopped daemon's does.
+    fault::arm("parse", &path.to_string_lossy(), Action::Fail, 1, 1);
+    let parsed = engine.parse_now(due, None);
+    fault::clear();
+    assert!(
+        matches!(parsed.end, crate::parse::End::Failed(_)),
+        "{:?}",
+        parsed.end
+    );
+    engine.writer.flush().unwrap();
     let reader = engine.reads.reader().unwrap();
-    let state = reader.chain_state(&plan.input.id, plan.chain).unwrap();
+    let state = reader.chain_state(&input, chain).unwrap();
     assert_eq!(state.version(), Some(origin.parse_version().as_str()));
     assert_eq!(state.parsed_to(), cursor);
     assert!(state.resume().is_some());
@@ -183,11 +241,14 @@ fn reimport_replaces_the_parse_written_by_an_older_parser() {
     let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
     let captured = StagedImport::stream(&engine.archive, original.as_bytes()).unwrap();
     let plan = engine
-        .import_plan(&path, origin, captured, None, &mut ImportReport::default())
+        .import_pending(&path, origin, captured, None, &mut ImportReport::default())
         .unwrap()
         .unwrap();
-    let mut batch =
-        crate::plan::batch(plan.input, Change::Reparse { chain: plan.chain }, plan.size);
+    let mut batch = crate::capture::batch(
+        plan.input,
+        Change::Reparse { chain: plan.chain },
+        plan.stored,
+    );
     let obsolete = SessionId::parse("claude-code:obsolete").unwrap();
     let mut part = ParsePart::new(
         Output {
@@ -195,7 +256,7 @@ fn reimport_replaces_the_parse_written_by_an_older_parser() {
             ..Default::default()
         },
         Default::default(),
-        0..plan.size,
+        0..plan.stored,
         true,
     );
     part.parse_version = "obsolete-parser".into();
@@ -229,7 +290,7 @@ fn reimport_replaces_the_parse_written_by_an_older_parser() {
             },
         )
         .unwrap();
-    assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+    assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
     assert_eq!(report.already_stored, [path]);
     assert_eq!(home.texts("correct"), ["original from the archive"]);
     assert!(
@@ -243,6 +304,7 @@ fn reimport_replaces_the_parse_written_by_an_older_parser() {
     );
 }
 
+#[cfg(feature = "faults")]
 #[test]
 fn a_claude_import_reopens_its_response_from_the_exact_committed_offset() {
     use polylogue_model::{BlobHash, MessageId, SessionId};
@@ -277,12 +339,12 @@ fn a_claude_import_reopens_its_response_from_the_exact_committed_offset() {
         )
         .unwrap();
     assert!(
-        retry.refused.is_empty() && retry.pass.errors.is_empty(),
+        retry.refused.is_empty() && retry.work.errors.is_empty(),
         "{retry:?}"
     );
     assert_eq!(retry.already_stored.as_slice(), std::slice::from_ref(&path));
-    assert_eq!(retry.pass.bytes_read, suffix.len() as u64);
-    assert_eq!(retry.pass.bytes_stored, 0);
+    assert_eq!(retry.work.bytes_read, suffix.len() as u64);
+    assert_eq!(retry.work.bytes_stored, 0);
     let reader = engine.reads.reader().unwrap();
     let messages = reader
         .messages(
@@ -316,6 +378,7 @@ fn a_claude_import_reopens_its_response_from_the_exact_committed_offset() {
     assert_eq!(home.count("SELECT count(*) AS n FROM inputs.extent"), 1);
 }
 
+#[cfg(feature = "faults")]
 #[test]
 fn a_codex_import_retry_reads_only_after_its_committed_checkpoint() {
     let home = polylogue_testkit::ClaudeHome::new();
@@ -356,12 +419,12 @@ fn a_codex_import_retry_reads_only_after_its_committed_checkpoint() {
         .import_with_options(std::slice::from_ref(&path), &options)
         .unwrap();
     assert!(
-        retry.refused.is_empty() && retry.pass.errors.is_empty(),
+        retry.refused.is_empty() && retry.work.errors.is_empty(),
         "{retry:?}"
     );
     assert_eq!(retry.already_stored.as_slice(), std::slice::from_ref(&path));
-    assert_eq!(retry.pass.bytes_stored, 0);
-    assert_eq!(retry.pass.bytes_read, suffix.len() as u64);
+    assert_eq!(retry.work.bytes_stored, 0);
+    assert_eq!(retry.work.bytes_read, suffix.len() as u64);
     let reader = engine.reads.reader().unwrap();
     let session = polylogue_model::SessionId::parse(&format!("codex:{thread}")).unwrap();
     let messages = reader.messages(&session, false).unwrap();
@@ -407,7 +470,7 @@ fn file_of_declared_origin_without_parser_is_stored_by_import() {
     let (mut engine, _lock) = engine(&w, 64);
     let report = engine.import(std::slice::from_ref(&path)).unwrap();
     assert!(
-        report.refused.is_empty() && report.pass.errors.is_empty(),
+        report.refused.is_empty() && report.work.errors.is_empty(),
         "{report:?}"
     );
     assert_eq!(report.imported, std::slice::from_ref(&path));
@@ -520,12 +583,20 @@ pub(crate) fn engine(
     w: &polylogue_testkit::ClaudeHome,
     chunk: u64,
 ) -> (Engine, polylogue_store::ArchiveLock) {
+    engine_with_workers(w, chunk, 3)
+}
+
+pub(crate) fn engine_with_workers(
+    w: &polylogue_testkit::ClaudeHome,
+    chunk: u64,
+    workers: usize,
+) -> (Engine, polylogue_store::ArchiveLock) {
     let (archive, lock) = Archive::open_or_create(&w.root).unwrap();
     let config = Config {
         clock: polylogue_model::WallClock::fixed("2026-10-07T10:00:00Z".parse().unwrap()),
         home: w.home.clone(),
         tool_dirs: Default::default(),
-        workers: 3,
+        workers,
         memory_budget: Default::default(),
         reader_memory_bytes: 128 << 20,
         bytes_in_flight: 1 << 20,
@@ -536,7 +607,7 @@ pub(crate) fn engine(
         // slow the machine: these tests assert parse outcomes, not the
         // reply deadline (`passes::import_reply` tests that).
         live_every: std::time::Duration::from_secs(3600),
-        reads_sources: true,
+        captures: true,
     };
     let engine = Engine::new(config, archive).unwrap();
     (engine, lock)
@@ -561,10 +632,10 @@ fn line_import_keeps_a_partial_tail_without_duplicate_parts_on_retry() {
             )
             .unwrap();
         assert!(report.refused.is_empty(), "{report:?}");
-        assert!(report.pass.errors.is_empty(), "{report:?}");
+        assert!(report.work.errors.is_empty(), "{report:?}");
         assert_eq!(w.texts("s1"), ["x".repeat(2048)]);
         if attempt == 1 {
-            assert_eq!(report.pass.bytes_read, 0);
+            assert_eq!(report.work.bytes_read, 0);
         }
         assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.extent"), 1);
         assert_eq!(
@@ -596,7 +667,7 @@ fn duplicate_container_members_share_one_blob_and_the_container_is_not_stored() 
     zip.finish().unwrap();
     let (mut engine, _lock) = engine(&w, 1024);
     let report = engine.import(std::slice::from_ref(&path)).unwrap();
-    assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+    assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
     assert_eq!(
         report.imported,
         [
@@ -660,7 +731,7 @@ fn import_reads_bounded_frames_and_keeps_only_a_recognition_prefix() {
 }
 
 #[test]
-fn restart_replays_a_registered_import_after_the_original_is_deleted() {
+fn restart_parses_a_registered_import_again_after_the_original_is_deleted() {
     use polylogue_testkit::{ClaudeHome, claude_user};
     let w = ClaudeHome::new();
     let path = w.dir.path().join("s1.jsonl");
@@ -672,12 +743,12 @@ fn restart_replays_a_registered_import_after_the_original_is_deleted() {
             StagedImport::stream(&engine.archive, std::fs::File::open(&path).unwrap()).unwrap();
         let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
         engine
-            .import_plan(&path, origin, captured, None, &mut ImportReport::default())
+            .import_pending(&path, origin, captured, None, &mut ImportReport::default())
             .unwrap();
     }
     std::fs::remove_file(&path).unwrap();
     let (mut engine, _lock) = engine(&w, 64);
-    let report = engine.run_pass().unwrap();
+    let report = engine.run_until_idle().unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(w.texts("s1"), ["stored, source gone"]);
     assert_eq!(w.count(SHOWN_FROM_COPY), 1);
@@ -691,7 +762,7 @@ const SHOWN_FROM_COPY: &str = "SELECT count(*) AS n FROM message m JOIN message_
     WHERE s.route = 'copy'";
 
 #[test]
-fn replayed_import_keeps_the_captured_winner() {
+fn an_import_parsed_again_keeps_the_captured_winner() {
     use polylogue_testkit::{ClaudeHome, claude_user};
     let w = ClaudeHome::new();
     w.append("s1.jsonl", &claude_user("u1", "s1", "native winner"));
@@ -700,17 +771,17 @@ fn replayed_import_keeps_the_captured_winner() {
     std::fs::write(&path, &original).unwrap();
     {
         let (mut engine, _lock) = engine(&w, 64);
-        engine.run_pass().unwrap();
+        engine.run_until_idle().unwrap();
         let captured =
             StagedImport::stream(&engine.archive, std::fs::File::open(&path).unwrap()).unwrap();
         let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
         engine
-            .import_plan(&path, origin, captured, None, &mut ImportReport::default())
+            .import_pending(&path, origin, captured, None, &mut ImportReport::default())
             .unwrap();
     }
     std::fs::remove_file(&path).unwrap();
     let (mut engine, _lock) = engine(&w, 64);
-    let report = engine.run_pass().unwrap();
+    let report = engine.run_until_idle().unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(w.texts("s1"), ["native winner"]);
     assert_eq!(w.count(SHOWN_FROM_COPY), 0);
@@ -757,7 +828,8 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
             .store_import_group(vec![item], &[1], &mut report, &mut None)
             .unwrap();
     }
-    assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+    reference.execute(Vec::new(), &mut report.work).unwrap();
+    assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
     let expected = serial.texts("session");
     assert_eq!(expected.len(), 2);
 
@@ -771,18 +843,19 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
         receiver
             .store_import_group(items, &[1, 1], &mut report, &mut None)
             .unwrap();
-        assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+        receiver.execute(Vec::new(), &mut report.work).unwrap();
+        assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
         assert_eq!(batched.texts("session"), expected);
         assert_eq!(
             batched.count("SELECT COUNT(*) AS n FROM inputs.revision"),
             2
         );
-        assert_eq!(report.pass.bytes_stored == 0, repeat);
+        assert_eq!(report.work.bytes_stored == 0, repeat);
     }
 }
 
 mod browser_files;
-mod replay;
+mod rebuilt;
 
 mod assets;
 mod derivation;
@@ -812,7 +885,7 @@ fn repeated_explicit_import_keeps_a_failed_chain_until_its_parser_version_change
         .import_with_options(std::slice::from_ref(&path), &options)
         .unwrap();
     fault::clear();
-    assert!(!failed.pass.errors.is_empty(), "{failed:?}");
+    assert!(!failed.work.errors.is_empty(), "{failed:?}");
     let config = engine.config.clone();
     let archive = engine.archive.clone();
     drop(engine);
@@ -820,8 +893,8 @@ fn repeated_explicit_import_keeps_a_failed_chain_until_its_parser_version_change
     let repeat = engine
         .import_with_options(std::slice::from_ref(&path), &options)
         .unwrap();
-    assert!(repeat.pass.errors.is_empty(), "{repeat:?}");
-    assert_eq!(repeat.pass.bytes_read, 0, "{repeat:?}");
+    assert!(repeat.work.errors.is_empty(), "{repeat:?}");
+    assert_eq!(repeat.work.bytes_read, 0, "{repeat:?}");
     let Readable::Incomplete { pending, failed } = &repeat.readable else {
         panic!("the failed checkpoint was reported as readable: {repeat:?}");
     };
@@ -836,9 +909,9 @@ fn repeated_explicit_import_keeps_a_failed_chain_until_its_parser_version_change
     let retried = engine
         .import_with_options(std::slice::from_ref(&path), &options)
         .unwrap();
-    assert!(retried.pass.errors.is_empty(), "{retried:?}");
-    assert_eq!(retried.pass.bytes_read, content.len() as u64, "{retried:?}");
-    assert_eq!(retried.pass.bytes_stored, 0, "{retried:?}");
+    assert!(retried.work.errors.is_empty(), "{retried:?}");
+    assert_eq!(retried.work.bytes_read, content.len() as u64, "{retried:?}");
+    assert_eq!(retried.work.bytes_stored, 0, "{retried:?}");
     assert_eq!(
         home.count("SELECT count(*) AS n FROM parse_state WHERE state='parsed'"),
         1

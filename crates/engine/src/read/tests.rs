@@ -41,7 +41,7 @@ fn stored_bytes_are_opened_at_their_first_read() {
         &polylogue_testkit::claude_user("u1", "s", &body),
     );
     let (mut engine, _lock) = crate::import::tests::engine(&home, 64 << 20);
-    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
     let blobs = std::sync::Arc::clone(&engine.blobs);
     let (input, chain, length): (String, i64, i64) =
         rusqlite::Connection::open(home.root.join("archive/inputs.db"))
@@ -64,10 +64,11 @@ fn stored_bytes_are_opened_at_their_first_read() {
     let aside = home.root.join("aside.hb");
     std::fs::rename(&file, &aside).unwrap();
     // A plan holds no open file: making one succeeds, reading it fails.
-    let mut missing = ImportedBlobReader::from_chain(stored.clone(), std::sync::Arc::clone(&blobs));
+    let mut missing =
+        ImportedBlobReader::from_chain(stored.clone(), std::sync::Arc::clone(&blobs), 0);
     assert!(missing.read_range(0, 16).is_err());
     std::fs::rename(&aside, &file).unwrap();
-    let mut present = ImportedBlobReader::from_chain(stored, blobs);
+    let mut present = ImportedBlobReader::from_chain(stored, blobs, 0);
     assert_eq!(present.read_range(0, 1).unwrap(), b"{");
 }
 
@@ -152,331 +153,6 @@ fn export_scanning_uses_one_forward_pass_over_checked_frames() {
     assert_eq!(verified.decoded_bytes, 0);
     assert_eq!(stats.decoded_bytes, bytes.len() as u64);
     assert_eq!(stats.frames, verified.frames + 1);
-}
-
-#[test]
-fn stored_chain_pool_releases_consumed_chunks_before_done_is_drained() {
-    use crate::plan::ParseWork;
-    use crate::pool::{Bytes, Pool};
-    use polylogue_store::InputKey;
-    use std::sync::{Arc, Mutex, mpsc::channel};
-
-    const CHUNK: usize = 64 << 10;
-    const INPUTS: usize = 32;
-    let budget = 2 * CHUNK;
-    let home = polylogue_testkit::ClaudeHome::new();
-    let mut expected = Vec::new();
-    for i in 0..INPUTS {
-        let session = format!("stored-{i}");
-        let first_id = format!("first-{i}");
-        let empty = polylogue_testkit::claude_user(&first_id, &session, "");
-        let body = "x".repeat(CHUNK - 3 - empty.len());
-        let first = polylogue_testkit::claude_user(&first_id, &session, &body);
-        assert_eq!(first.len(), CHUNK - 3);
-        let last = format!("last complete record {i}");
-        let second = polylogue_testkit::claude_user(&format!("last-{i}"), &session, &last);
-        let path = home.file(&format!("stored-{i}.jsonl"));
-        std::fs::write(&path, first + &second).unwrap();
-        expected.push((path, session, body, last, second.as_bytes()[..3].to_vec()));
-    }
-    {
-        let (mut seed, _lock) = crate::import::tests::engine(&home, CHUNK as u64);
-        let pass = seed.run_pass().unwrap();
-        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
-    }
-    for (path, ..) in &expected {
-        std::fs::remove_file(path).unwrap();
-    }
-    polylogue_testkit::delete_index(&home.root);
-    let (engine, _lock) = crate::import::tests::engine(&home, CHUNK as u64);
-    let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
-    let mut plans = Vec::new();
-    for (path, ..) in &expected {
-        let input = engine.location_id(path);
-        let reader = engine.reads.reader().unwrap();
-        let progress = reader.latest_chain(&input).unwrap().unwrap();
-        let stored = reader
-            .stored_chain(&input, progress.chain, progress.stored)
-            .unwrap();
-        plans.push(ParseWork::stored(
-            path.clone(),
-            origin,
-            InputKey {
-                id: input,
-                format: "claude-code".into(),
-                route: polylogue_model::Route::Live,
-            },
-            progress.chain,
-            progress.stored,
-            0,
-            Bytes::Import(Arc::new(Mutex::new(ImportedBlobReader::from_chain(
-                stored,
-                Arc::clone(&engine.blobs),
-            )))),
-            CHUNK as u64,
-        ));
-    }
-    let (done, received) = channel();
-    let pool = Pool::new(
-        3,
-        budget as u64,
-        engine.writer.sender(),
-        Arc::clone(&engine.blobs),
-        engine.archive.clone(),
-        done,
-        crate::pool::ChainSettings {
-            read_memory: engine.config.reader_memory_per_connection().unwrap(),
-            yielding: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        },
-    );
-    // Match the scheduler's read-ahead: kept plans are not advanced while
-    // their completed jobs release the byte budget and later inputs enter.
-    for plan in &mut plans {
-        assert!(pool.submit(plan.next_job()));
-    }
-    drop(pool);
-    engine.writer.flush().unwrap();
-    let kept: usize = plans
-        .iter()
-        .zip(&expected)
-        .map(|(plan, (_, _, _, _, suffix))| {
-            let Bytes::Import(source) = &plan.source else {
-                unreachable!()
-            };
-            let source = source.lock().unwrap();
-            assert_eq!(&source.pending, suffix);
-            source.pending.capacity()
-        })
-        .sum();
-    let completed: Vec<_> = received
-        .into_iter()
-        .map(|finished| match finished {
-            crate::pool::FinishedJob::Range(done) => *done,
-            crate::pool::FinishedJob::Chain(_)
-            | crate::pool::FinishedJob::File(_)
-            | crate::pool::FinishedJob::Captured(_)
-            | crate::pool::FinishedJob::Export(_) => {
-                panic!("expected a range")
-            }
-        })
-        .collect();
-    assert_eq!(completed.len(), INPUTS);
-    for result in completed {
-        assert!(result.outcome.is_ok(), "{:?}", result.outcome);
-        let plan = plans.iter_mut().find(|p| p.path == result.path).unwrap();
-        let chain = plan.chain;
-        assert_eq!(
-            result.chain,
-            Some(chain),
-            "the writer acknowledges the selected stored chain"
-        );
-        plan.apply(result);
-        assert_eq!(plan.chain, chain);
-    }
-    let (done, received) = channel();
-    let pool = Pool::new(
-        3,
-        budget as u64,
-        engine.writer.sender(),
-        Arc::clone(&engine.blobs),
-        engine.archive.clone(),
-        done,
-        crate::pool::ChainSettings {
-            read_memory: engine.config.reader_memory_per_connection().unwrap(),
-            yielding: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        },
-    );
-    for plan in &mut plans {
-        assert!(pool.submit(plan.next_job()));
-    }
-    drop(pool);
-    engine.writer.flush().unwrap();
-    for result in received {
-        let crate::pool::FinishedJob::Range(result) = result else {
-            panic!("expected a range");
-        };
-        let result = *result;
-        assert!(result.outcome.is_ok(), "{:?}", result.outcome);
-        let plan = plans.iter_mut().find(|p| p.path == result.path).unwrap();
-        let chain = plan.chain;
-        assert_eq!(
-            result.chain,
-            Some(chain),
-            "the writer acknowledges the selected stored chain"
-        );
-        plan.apply(result);
-        assert_eq!(plan.chain, chain);
-        assert!(plan.finished());
-    }
-    for (_, session, first, last, _) in &expected {
-        assert_eq!(home.texts(session), [first.clone(), last.clone()]);
-    }
-    assert!(
-        kept <= budget,
-        "consumed chunks kept {kept} bytes outside the {budget}-byte pool budget"
-    );
-}
-
-/// The pass can submit a job that does not fit (a continuation enlarged for
-/// a long record) while the queue holds the budget. After a stop, workers
-/// take no queued job, so that room never comes back: the submit must
-/// return on the stop, and the parse already started still commits.
-#[test]
-fn a_submit_waiting_for_room_returns_when_a_stop_is_requested() {
-    use crate::plan::ParseWork;
-    use crate::pool::{Bytes, Pool};
-    use polylogue_store::InputKey;
-    use polylogue_store::fault::{self, Action};
-    use std::sync::{Arc, Mutex, mpsc::channel};
-    use std::time::Duration;
-
-    const CHUNK: usize = 64 << 10;
-    let home = polylogue_testkit::ClaudeHome::new();
-    let mut paths = Vec::new();
-    // The third job reads twice the span, as a continuation enlarged for a
-    // long record does, so it and the queued job together exceed the budget
-    // even after the started parse gives its bytes back.
-    let spans = [CHUNK, CHUNK, 2 * CHUNK];
-    for (i, span) in spans.iter().enumerate() {
-        let session = format!("room-{i}");
-        let body = "x".repeat(*span);
-        let records = polylogue_testkit::claude_user(&format!("first-{i}"), &session, &body)
-            + &polylogue_testkit::claude_user(&format!("last-{i}"), &session, "last");
-        let path = home.file(&format!("room-{i}.jsonl"));
-        std::fs::write(&path, records).unwrap();
-        paths.push(path);
-    }
-    {
-        let (mut seed, _lock) = crate::import::tests::engine(&home, CHUNK as u64);
-        let pass = seed.run_pass().unwrap();
-        assert!(pass.errors.is_empty(), "{:?}", pass.errors);
-    }
-    for path in &paths {
-        std::fs::remove_file(path).unwrap();
-    }
-    polylogue_testkit::delete_index(&home.root);
-    let (engine, _lock) = crate::import::tests::engine(&home, CHUNK as u64);
-    let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
-    let mut jobs = Vec::new();
-    for (path, span) in paths.iter().zip(spans) {
-        let input = engine.location_id(path);
-        let reader = engine.reads.reader().unwrap();
-        let progress = reader.latest_chain(&input).unwrap().unwrap();
-        let stored = reader
-            .stored_chain(&input, progress.chain, progress.stored)
-            .unwrap();
-        let mut plan = ParseWork::stored(
-            path.clone(),
-            origin,
-            InputKey {
-                id: input,
-                format: "claude-code".into(),
-                route: polylogue_model::Route::Live,
-            },
-            progress.chain,
-            progress.stored,
-            0,
-            Bytes::Import(Arc::new(Mutex::new(ImportedBlobReader::from_chain(
-                stored,
-                Arc::clone(&engine.blobs),
-            )))),
-            span as u64,
-        );
-        jobs.push(plan.next_job());
-    }
-    let [started, queued, waiting] = <[_; 3]>::try_from(jobs).ok().unwrap();
-    let (done, received) = channel();
-    let stop = engine.archive.stop().clone();
-    let pool = Arc::new(Pool::new(
-        1,
-        2 * CHUNK as u64,
-        engine.writer.sender(),
-        Arc::clone(&engine.blobs),
-        engine.archive.clone(),
-        done,
-        crate::pool::ChainSettings {
-            read_memory: engine.config.reader_memory_per_connection().unwrap(),
-            yielding: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        },
-    ));
-    fault::clear();
-    fault::arm("parse", "room-0", Action::Hold, 0, 1);
-    assert!(pool.submit(started));
-    assert!(
-        fault::wait_held_within(std::time::Duration::from_secs(30)),
-        "no thread reached the held point"
-    );
-    // With the worker held, this job stays queued and the budget is full.
-    assert!(pool.submit(queued));
-    let (submitted, answer) = channel();
-    let submitter = Arc::clone(&pool);
-    let submitter = std::thread::spawn(move || {
-        let _ = submitted.send(submitter.submit(waiting));
-    });
-    stop.cancel();
-    fault::release();
-    let queued = answer
-        .recv_timeout(Duration::from_secs(5))
-        .expect("a submit waiting for room returns once a stop is requested");
-    submitter.join().unwrap();
-    assert!(!queued, "a job submitted after the stop is not queued");
-    assert_eq!(
-        pool.cancel_queued().len(),
-        1,
-        "the queued job is taken back"
-    );
-    drop(Arc::into_inner(pool).expect("the submitter has ended"));
-    // Only now has the held worker certainly passed its point.
-    fault::clear();
-    engine.writer.flush().unwrap();
-    let completed: Vec<_> = received
-        .into_iter()
-        .map(|finished| match finished {
-            crate::pool::FinishedJob::Range(done) => *done,
-            crate::pool::FinishedJob::Chain(_)
-            | crate::pool::FinishedJob::File(_)
-            | crate::pool::FinishedJob::Captured(_)
-            | crate::pool::FinishedJob::Export(_) => {
-                panic!("expected a range")
-            }
-        })
-        .collect();
-    assert_eq!(completed.len(), 1, "only the started parse reports");
-    assert_eq!(completed[0].path, paths[0]);
-    assert!(
-        matches!(
-            completed[0].outcome,
-            crate::pool::JobOutcome::Cancelled(None)
-        ),
-        "the started private parse is cancelled: {:?}",
-        completed[0].outcome
-    );
-    assert!(
-        completed[0].chain.is_none(),
-        "no private parse was committed"
-    );
-    assert_eq!(completed[0].parsed_upto, 0);
-    assert!(completed[0].parser_state.is_none());
-    let reads = polylogue_store::ReadPool::open(&engine.archive.reopened()).unwrap();
-    let reader = reads.reader().unwrap();
-    let input = engine.location_id(&paths[0]);
-    let progress = reader.latest_chain(&input).unwrap().unwrap();
-    assert_eq!(progress.state.parsed_to(), 0);
-    assert!((progress.state == polylogue_model::chain::ChainState::Unparsed));
-    let source = reader
-        .stored_chain(&input, progress.chain, progress.stored)
-        .unwrap();
-    let bytes = source
-        .read_range(&engine.blobs, 0, progress.stored)
-        .unwrap();
-    let body = "x".repeat(CHUNK);
-    let original = polylogue_testkit::claude_user("first-0", "room-0", &body)
-        + &polylogue_testkit::claude_user("last-0", "room-0", "last");
-    assert_eq!(
-        bytes,
-        original.as_bytes(),
-        "kept import bytes stay unchanged"
-    );
 }
 
 #[test]
@@ -565,8 +241,7 @@ fn new_empty_file_has_body_and_eof_without_progress() {
         origin,
         input: input.clone(),
         facts,
-        priority: crate::pool::Priority::Live,
-        turn: None,
+        at_once: true,
         change: polylogue_store::Change::First,
         observation: engine.observation(&path, Some(facts)),
         stored: 0,
@@ -574,25 +249,13 @@ fn new_empty_file_has_body_and_eof_without_progress() {
         frozen: None,
         chunk: 64,
         framing: crate::file_capture::Framing::Ranges,
+        context: engine.capture.source_read_context(&path, origin.name),
     };
-    let mut context = engine.source_read_context(
-        &path,
-        origin.name,
-        polylogue_store::source_read::ReadRoute::NativeCapture,
-    );
-    context.facts = Some(facts);
-    let mut captured = file.run(
-        &engine.archive,
-        &engine.blobs,
-        &engine.writer(),
-        context,
-        &std::sync::atomic::AtomicBool::default(),
-        polylogue_store::InFlight::default(),
-    );
+    let mut captured = file.run(&engine.worker_context(), engine.pool.shared());
     captured.answered();
     captured.result.unwrap();
     assert_eq!(captured.stored, 0);
-    assert!(captured.work.chain.is_some());
+    assert!(captured.file.chain.is_some());
     let hash = hashed_blobs::Hash(*blake3::hash(b"").as_bytes());
     assert_eq!(engine.blobs.extent(&hash).unwrap().decoded_len, 0);
     let reader = engine.reads.reader().unwrap();
@@ -617,7 +280,7 @@ fn malformed_middle_is_unreadable_and_later_facts_stay() {
     let mut commit = None;
     for attempt in 0..2 {
         let (mut engine, lock) = crate::import::tests::engine(&home, first.len() as u64);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "attempt {attempt}: {pass:?}");
         if attempt == 1 {
             assert_eq!(pass.bytes_stored, 0);
@@ -700,6 +363,24 @@ fn parser_error_keeps_checkpoint_and_eof_across_reopen() {
     .concat();
     home.append("failed.jsonl", std::str::from_utf8(&bytes).unwrap());
     assert!(bytes.len() > 3 * first.len());
+    {
+        // The file is stored whole before any of it is parsed, so the
+        // parse below reads a chain that no longer changes and its
+        // failure stands across a reopen. A parse that fails while its
+        // file is still being stored is in tests/engine/passes/live_work.rs.
+        let (mut engine, _lock) = crate::import::tests::engine(&home, 64 << 20);
+        fault::clear();
+        fault::arm(
+            "parse",
+            &home.file("failed.jsonl").to_string_lossy(),
+            Action::Fail,
+            0,
+            u32::MAX,
+        );
+        let stored = engine.run_until_idle().unwrap();
+        fault::clear();
+        assert_eq!(stored.bytes_stored, bytes.len() as u64);
+    }
     let mut commit = None;
     let mut kept_checkpoint = None;
     for attempt in 0..2 {
@@ -716,7 +397,7 @@ fn parser_error_keeps_checkpoint_and_eof_across_reopen() {
             u32::from(attempt == 0),
             1,
         );
-        let result = engine.run_pass();
+        let result = engine.run_until_idle();
         fault::clear();
         let pass = result.unwrap();
         if attempt == 0 {
@@ -818,63 +499,4 @@ fn parser_error_keeps_checkpoint_and_eof_across_reopen() {
         drop(engine);
         drop(lock);
     }
-}
-
-#[test]
-fn a_stale_queued_continuation_preserves_the_committed_parse_on_failure() {
-    use crate::plan::ParseWork;
-    use crate::pool::Bytes;
-    use polylogue_store::InputKey;
-    use polylogue_store::fault::{self, Action};
-    use polylogue_testkit::{ClaudeHome, claude_user};
-
-    let home = ClaudeHome::new();
-    let first = claude_user("first", "s", "one");
-    home.append(
-        "s.jsonl",
-        &(first.clone() + &claude_user("last", "s", "two")),
-    );
-    let path = home.file("s.jsonl");
-    let (mut engine, _lock) = crate::import::tests::engine(&home, 128 << 10);
-    assert!(engine.run_pass().unwrap().errors.is_empty());
-    std::fs::remove_file(&path).unwrap();
-    let input = engine.location_id(&path);
-    let latest = engine
-        .reads
-        .reader()
-        .unwrap()
-        .latest_chain(&input)
-        .unwrap()
-        .unwrap();
-    let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
-    let stale = ParseWork::stored(
-        path.clone(),
-        origin,
-        InputKey {
-            id: input,
-            format: origin.name.into(),
-            route: polylogue_model::Route::Live,
-        },
-        latest.chain,
-        latest.stored,
-        first.len() as u64,
-        Bytes::Unloaded {
-            chain: latest.chain,
-            length: latest.stored,
-            decoded: false,
-        },
-        128 << 10,
-    );
-    // The plan's earlier checkpoint is gone. The first attempt to reparse
-    // the whole chain fails before it can commit a replacement.
-    fault::arm("reparse.prepare", &stale.input.id, Action::Fail, 0, 1);
-    let mut pass = crate::Pass::default();
-    engine.execute_plans(vec![stale], &mut pass).unwrap();
-    assert_eq!(pass.errors.len(), 1, "{pass:?}");
-    assert!(
-        pass.errors[0]
-            .to_string()
-            .contains("injected fault at reparse.prepare")
-    );
-    assert_eq!(home.texts("s"), ["one", "two"]);
 }

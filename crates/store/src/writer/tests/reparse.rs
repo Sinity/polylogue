@@ -545,7 +545,7 @@ fn a_replacement_of_two_parser_versions_or_short_of_its_source_changes_nothing()
     assert!(
         refused
             .to_string()
-            .contains("must finish its stored source"),
+            .contains("must read its stored bytes to their end"),
         "{refused}"
     );
     assert_eq!(natural_rows(&w), before);

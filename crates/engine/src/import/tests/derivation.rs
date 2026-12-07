@@ -37,6 +37,15 @@ fn unrelated_reading(engine: &Engine, home: &ClaudeHome) {
         0,
         1,
     );
+    // The parse is at this build's parser version and reaches the stored
+    // length: catch-up finds nothing pending in it.
+    let version = polylogue_sources::origin::by_name("claude-code")
+        .unwrap()
+        .parse_version();
+    for part in &mut batch.parse {
+        part.parse_version.clone_from(&version);
+        part.at_end = true;
+    }
     let mut raw = batch.clone();
     raw.parse.clear();
     let prepared = engine.archive.prepare_bytes(&b"r\n"[..]).unwrap();
@@ -81,7 +90,7 @@ fn unchanged_import_returns_while_unrelated_derivation_is_held_and_wakes_it() {
     std::fs::write(&path, &original).unwrap();
     let (mut engine, _lock) = engine(&home, 4096);
     let initial = import(&mut engine, &path);
-    assert!(initial.pass.errors.is_empty(), "{initial:?}");
+    assert!(initial.work.errors.is_empty(), "{initial:?}");
     assert!(!details_pending(&home));
     let commits = engine.writer.completion_commits();
     let (returned, held) = held_derivation(&engine);
@@ -97,14 +106,14 @@ fn unchanged_import_returns_while_unrelated_derivation_is_held_and_wakes_it() {
         held.join().unwrap(),
         "unchanged import waited for derivation"
     );
-    assert!(repeat.pass.errors.is_empty(), "{repeat:?}");
+    assert!(repeat.work.errors.is_empty(), "{repeat:?}");
     assert_eq!(repeat.already_stored, [path]);
     assert!(repeat.imported.is_empty(), "{repeat:?}");
-    assert!(repeat.pass.derivation_pending, "{repeat:?}");
-    assert_eq!(repeat.pass.inputs_seen, 0, "{repeat:?}");
-    assert_eq!(repeat.pass.bytes_read, 0, "{repeat:?}");
-    assert_eq!(repeat.pass.bytes_stored, 0, "{repeat:?}");
-    assert_eq!(repeat.pass.sessions_derived, 0, "{repeat:?}");
+    assert!(repeat.work.derivation_pending, "{repeat:?}");
+    assert_eq!(repeat.work.inputs_seen, 0, "{repeat:?}");
+    assert_eq!(repeat.work.bytes_read, 0, "{repeat:?}");
+    assert_eq!(repeat.work.bytes_stored, 0, "{repeat:?}");
+    assert_eq!(repeat.work.sessions_derived, 0, "{repeat:?}");
     assert!(pending);
     assert_eq!(
         home.count("SELECT COUNT(*) AS n FROM inputs.revision"),
@@ -123,7 +132,7 @@ fn unchanged_import_returns_while_unrelated_derivation_is_held_and_wakes_it() {
     }
     assert_eq!(home.count("SELECT COUNT(*) AS n FROM summary_pending"), 0);
     let current = import(&mut engine, &repeat.already_stored[0]);
-    assert!(!current.pass.derivation_pending, "{current:?}");
+    assert!(!current.work.derivation_pending, "{current:?}");
 }
 
 /// The summary worker runs after every commit, so an unrelated wave can be in
@@ -140,7 +149,7 @@ fn changed_import_finishes_its_summaries_after_an_unrelated_wave_in_progress() {
     std::fs::write(&path, &first).unwrap();
     let (mut engine, _lock) = engine(&home, 4096);
     let initial = import(&mut engine, &path);
-    assert!(initial.pass.errors.is_empty(), "{initial:?}");
+    assert!(initial.work.errors.is_empty(), "{initial:?}");
     // The unrelated wave is held while it is computed, then released after
     // a while, as a slow wave would be.
     let pause = engine.writer.pause_derive_for_test();
@@ -154,13 +163,13 @@ fn changed_import_finishes_its_summaries_after_an_unrelated_wave_in_progress() {
     std::fs::write(&path, &changed_bytes).unwrap();
     let changed = import(&mut engine, &path);
     slow_wave.join().unwrap();
-    assert!(changed.pass.errors.is_empty(), "{changed:?}");
+    assert!(changed.work.errors.is_empty(), "{changed:?}");
     assert_eq!(
-        changed.pass.bytes_read,
+        changed.work.bytes_read,
         changed_bytes.len() as u64,
         "{changed:?}"
     );
-    assert_eq!(changed.pass.messages_written, 1, "{changed:?}");
+    assert_eq!(changed.work.messages_written, 1, "{changed:?}");
     assert_eq!(changed.readable, crate::Readable::Now);
     // The import's own session is summarized when it returns.
     assert_eq!(

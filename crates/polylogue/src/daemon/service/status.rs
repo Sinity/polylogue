@@ -4,6 +4,10 @@ use polylogue_model::LockExt as _;
 use polylogue_model::missing::Missing;
 use polylogue_store::activity::Stage;
 
+/// How many failed files `status` names with their reasons; the counts
+/// cover the rest.
+const FAILED_CHAINS_SHOWN: usize = 5;
+
 /// What the scope worker reads from the index after content or authored
 /// changes. A status request reads only memory and never waits for a reader,
 /// the writer's lock or a query whose cost grows with the archive.
@@ -25,6 +29,9 @@ struct Snapshot {
     missing: polylogue_store::Result<Vec<Missing>>,
     /// Every stored file's state by origin.
     files: Result<polylogue_store::read::FileCounts, String>,
+    /// Some of the chains whose parse failed, with the reasons their
+    /// states hold.
+    failed: Result<Vec<polylogue_store::read::FailedChain>, String>,
     side_files: Result<Vec<polylogue_store::read::SideFiles>, String>,
     origins: Result<Vec<polylogue_store::read::OriginSessions>, String>,
     /// The Drive collector has no token: AI Studio through Drive is not
@@ -64,6 +71,7 @@ impl Snapshot {
             )
             .map_err(text),
             files: reader.file_counts(&contracts).map_err(text),
+            failed: reader.failed_chains(FAILED_CHAINS_SHOWN).map_err(text),
             side_files: reader.side_files().map_err(text),
             origins: reader.origin_sessions().map_err(text),
             drive_unauthorized: polylogue_sources::ai_studio::drive::needs_authorization(
@@ -381,10 +389,16 @@ fn compose(
     } else {
         with_stage_time_left(&mut missing, &work);
     }
-    problems.extend(loop_status.last_pass.errors.iter().map(ToString::to_string));
     problems.extend(
         loop_status
-            .last_pass
+            .last_report
+            .errors
+            .iter()
+            .map(ToString::to_string),
+    );
+    problems.extend(
+        loop_status
+            .last_report
             .unreadable_roots
             .iter()
             .map(|path| format!("{}: cannot be read", path.display())),
@@ -508,7 +522,7 @@ fn fill_from_snapshot(
             let mut store = crate::protocol::status::Store::from_snapshot(
                 store.clone(),
                 details,
-                &status.loop_status.last_pass.errors,
+                &status.loop_status.last_report.errors,
                 &d.config.identity.machine,
             );
             for coverage in &mut store.file_walks {
@@ -527,7 +541,21 @@ fn fill_from_snapshot(
         Ok(files) => {
             // The files' plain sentences lead; the failures behind them
             // follow with their details.
-            problems.splice(0..0, file_problems(files));
+            let counted = file_problems(files);
+            let details = counted.len();
+            problems.splice(0..0, counted);
+            match &snapshot.failed {
+                Ok(failed) => {
+                    problems.splice(
+                        details..details,
+                        failed.iter().map(|failed| match &failed.path {
+                            Some(path) => format!("{}: {}", path.display(), failed.detail),
+                            None => format!("{}: {}", failed.input, failed.detail),
+                        }),
+                    );
+                }
+                Err(error) => problems.push(format!("failed files: {error}")),
+            }
             status.files = Some(files.clone());
         }
         Err(error) => problems.push(format!("file counts: {error}")),
@@ -734,7 +762,7 @@ fn shown_work(
 fn loop_status(d: &Daemon, details: bool) -> polylogue_engine::LoopStatus {
     let mut status = d.status.get();
     if !details {
-        status.last_pass.archive_write = Default::default();
+        status.last_report.archive_write = Default::default();
     }
     status
 }

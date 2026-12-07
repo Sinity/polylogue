@@ -374,7 +374,7 @@ fn raise_open_file_limit() {
 /// and whether it stops once its loop is idle.
 #[derive(Debug, Clone)]
 pub struct DaemonRun {
-    pub reads_sources: bool,
+    pub captures: bool,
     pub prepared_index: Option<String>,
     pub lifetime: polylogue_engine::Lifetime,
 }
@@ -415,7 +415,7 @@ pub fn serve(
         super::lifecycle::Supervisor::start(&startup.lifecycle).map_err(ServeFailure::Start)?;
     let root = &startup.config.archive;
     let mut engine = startup.engine.clone();
-    engine.reads_sources = run.reads_sources;
+    engine.captures = run.captures;
     let runtime = service::start_with_prepared_index(
         Arc::clone(&startup.config),
         engine,
@@ -439,7 +439,7 @@ pub fn serve(
         "serving {} on {}{}",
         root.display(),
         socket.display(),
-        if run.reads_sources {
+        if run.captures {
             ""
         } else {
             ", reading no sources"

@@ -20,7 +20,7 @@ const SUM: &str = "kind:* | agg sum(messages)";
 fn pending_counts_the_sessions_stored_before_their_summary_and_none_after() {
     let morrow = Morrow::lay_out(MorrowSet::Main);
     let (mut engine, _lock) = morrow.engine();
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let pool = morrow.reads();
     // Sessions #1-#6 (FACTS.md): 12 + 18 + 6 + 11 + 13 + 10 own messages.
@@ -57,7 +57,7 @@ fn pending_counts_the_sessions_stored_before_their_summary_and_none_after() {
         background.release();
         requested.release();
         let report = import.join().unwrap().expect("the main set imports");
-        assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+        assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
     });
     assert_eq!(
         rows(&pool.reader().unwrap(), SUM, &[]),

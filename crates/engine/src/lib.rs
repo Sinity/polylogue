@@ -1,54 +1,56 @@
-//! The loop. One loop runs in the daemon:
+//! The engine: capture, and catch-up.
 //!
 //! ```text
-//! collect -> store -> parse -> derive -> wait
+//! capture:   a source changed  -> bytes and an observation commit to the archive
+//! catch-up:  archive chains x one index's chain states -> parse what differs
 //! ```
 //!
-//! Each step finds its work by comparing what exists with what should
-//! exist; there is no repair path, and `status` calls the same comparison.
-//!
-//! A parser's carried state is restored from the chain's committed parse
-//! state when a plan continues it.
+//! The two share the archive and a pool of workers. [`catch_up`] never
+//! reads a source, and is told only that the archive committed.
+//! [`capture`] reads the serving index in three places, listed in
+//! docs/architecture.md (One path): what a tool database's rows are
+//! compared with, where a rollout's parse stands when its local references
+//! are collected again after a restart, and the directories the indexed
+//! sessions name. What is pending is computed
+//! from the archive and the index each time it is needed, by the comparison
+//! `status` reports, so there is no repair path and nothing to resume: a
+//! restart reads the difference again. [`parse`] is the one way stored
+//! bytes become index rows, for a file that grew, a first start, a new
+//! parser version and an index being rebuilt alike.
 
+mod capture;
+mod catch_up;
 pub mod collect;
 mod compressed;
 mod local_files;
+mod new_index;
+mod parse;
 mod pool;
 mod read;
-mod replacement;
 mod repo_lookup;
 pub mod resources;
+mod run;
 mod watch;
 
-use databases::Databases;
-use plan::{InputState, ParseWork};
 use polylogue_model::LockExt;
 use polylogue_sources::{ORIGINS, OriginSpec, Support};
 use polylogue_store::{
-    Archive, Change, FileFacts, InputKey, KnownInput, Observation, ReadPool, WriteReport, Writer,
+    Archive, Change, FileFacts, InputKey, Observation, ReadPool, WriteReport, Writer,
 };
-use pool::{Pool, Priority};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, SyncSender, channel};
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-mod catch_up;
 mod chain_names;
 mod collectors;
 mod databases;
-mod failure_log;
 mod file_capture;
 mod import;
+mod retry;
 mod source_read;
-pub use import::census::{
-    Band, Census, ImportItem, OriginCensus, RefusedPath, Rows, Sessions, census,
-};
-pub use import::python_polylogue::{ClassCount, PythonImportReport, RefusedRow};
-mod pass;
-mod plan;
 
 /// An origin has a parse only when its declared parser or generic row-dump
 /// reader supplies one. Unparsed provider bytes have no parser version to invent.
@@ -81,7 +83,7 @@ pub fn parser_contracts() -> Vec<polylogue_store::ParserContract> {
 }
 
 /// Each parsed origin's name and current parse version: the origins whose
-/// chains planning judges due.
+/// chains catch-up judges.
 pub(crate) fn parser_versions() -> &'static [(String, String)] {
     static VERSIONS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
     VERSIONS.get_or_init(|| {
@@ -112,7 +114,7 @@ pub enum EngineError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Watch(#[from] notify::Error),
-    /// The archive's stop request was made while a pass ran
+    /// The archive's stop request was made while the loop worked
     /// ([`polylogue_store::Archive::stop`]).
     #[error("the loop was asked to stop")]
     Stopped,
@@ -150,7 +152,7 @@ impl polylogue_model::HasCause for EngineError {
 }
 
 impl EngineError {
-    /// The source file changed since its read was planned.
+    /// The source file changed since it was compared with the archive.
     pub(crate) fn source_changed(&self) -> bool {
         let store = match self {
             Self::Store(error) => Some(error),
@@ -214,20 +216,21 @@ pub struct Config {
     /// `/etc/machine-id`: paths from two machines never collide.
     pub machine: String,
     pub host: String,
-    /// The range one job reads at most (default 16 MiB), so a large file
-    /// is stored and parsed in steps (a document origin's file is read whole
-    /// in one job); an export's items commit in batches
+    /// The range one part reads at most (default 16 MiB), so a large file
+    /// is stored and parsed in parts (a document origin's file is read
+    /// whole); an export's items commit in deliveries
     /// of about this many of its bytes. Not a limit: a record longer than
     /// this doubles the range for its input until it fits.
     pub chunk: u64,
-    /// While a pass runs, its spools and recently written files are looked
-    /// at this often, and what changed there goes ahead of the pass's
-    /// remaining work (two seconds).
+    /// How often tool databases are read again, how long an import waits
+    /// for its parse before it answers, and how long a source that moved
+    /// while it was read waits to be read again (two seconds).
     pub live_every: Duration,
-    /// Whether the loop reads capture sources: provider locations, spools,
-    /// tool databases and collectors. Without them it parses and derives
-    /// only what the archive already stores, and imports what it is given.
-    pub reads_sources: bool,
+    /// Whether the daemon captures: provider locations, spools, tool
+    /// databases and collectors (`daemon --no-sources` turns it off).
+    /// Without capture the loop parses what the archive already stores and
+    /// imports what it is given.
+    pub captures: bool,
 }
 
 impl Config {
@@ -338,7 +341,7 @@ impl Config {
             host,
             chunk: 16 << 20,
             live_every: Duration::from_secs(2),
-            reads_sources: true,
+            captures: true,
         })
     }
 }
@@ -346,13 +349,17 @@ impl Config {
 /// Time and input bytes spent capturing ordinary files. Parallel ranges
 /// contribute their durations separately.
 #[derive(Debug, Default, Clone, Copy, Serialize, serde::Deserialize, schemars::JsonSchema)]
-pub struct FileCaptureWork {
+pub struct CaptureTimes {
     /// Source bytes read to establish equality with the archived prefix.
     pub prefix_bytes: u64,
+    /// Of those, the bytes compared with stored bytes read back from the
+    /// archive; the others were proved by the hash of a whole stored blob.
+    #[serde(default)]
+    pub prefix_stored_bytes: u64,
     pub prefix_seconds: f64,
-    /// From worker submission to the start of the job.
+    /// From handing the capture to the pool to a worker starting it.
     pub worker_queue_seconds: f64,
-    /// Whole job time, including range reads, parsing, and preparing writes.
+    /// The worker's whole time, including range reads and preparing writes.
     pub worker_seconds: f64,
     /// Range checks and reads, apart from prefix comparison.
     pub range_read_seconds: f64,
@@ -361,9 +368,10 @@ pub struct FileCaptureWork {
     pub write_ack_seconds: f64,
 }
 
-impl FileCaptureWork {
+impl CaptureTimes {
     fn add(&mut self, other: Self) {
         self.prefix_bytes += other.prefix_bytes;
+        self.prefix_stored_bytes += other.prefix_stored_bytes;
         self.prefix_seconds += other.prefix_seconds;
         self.worker_queue_seconds += other.worker_queue_seconds;
         self.worker_seconds += other.worker_seconds;
@@ -383,22 +391,23 @@ impl FileCaptureWork {
     }
 }
 
-/// What one pass of the loop found and did, for `status`.
+/// What the loop found and did over some time (between two idle points,
+/// during one import, since it started), for `status`.
 #[derive(Debug, Default, Clone, Serialize, serde::Deserialize, schemars::JsonSchema)]
-pub struct Pass {
-    /// Historical effects accepted during stored-input replay.
+pub struct Report {
+    /// Authored records restored from imported bundles.
     pub authored: UserStateReport,
-    /// Whole-location scans, excluding changed paths and live-file checks.
+    /// Walks of every source, apart from looks at paths the watcher named.
     pub full_scans: u64,
-    /// Input visits, summed across turns by run_pass.
+    /// Source files looked at.
     pub inputs_seen: u64,
     pub inputs_changed: u64,
     /// Bytes read from input files and stored chains (captured bytes plus parsed bytes).
     pub bytes_read: u64,
-    #[serde(default, skip_serializing_if = "FileCaptureWork::is_empty")]
-    pub file_capture: FileCaptureWork,
-    /// Bytes the pass added to the archive: a blob or chunk it already
-    /// held counts nothing.
+    #[serde(default, skip_serializing_if = "CaptureTimes::is_empty")]
+    pub file_capture: CaptureTimes,
+    /// Bytes added to the archive: a blob or chunk it already held counts
+    /// nothing.
     pub bytes_stored: u64,
     pub segment_syncs: u64,
     pub segment_bytes_written: u64,
@@ -410,7 +419,7 @@ pub struct Pass {
     )]
     pub archive_write: polylogue_store::ArchiveWriteWork,
     pub messages_written: u64,
-    /// Sessions whose derived products the pass recomputed.
+    /// Sessions whose summaries were computed while a caller waited.
     pub sessions_derived: u64,
     /// An import left previously queued derived values to the background worker.
     #[serde(default)]
@@ -420,18 +429,19 @@ pub struct Pass {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stages: Vec<(String, f64)>,
     pub unreadable_roots: Vec<PathBuf>,
-    /// What failed in the pass, each with what it happened to and its cause.
+    /// What failed, each with what it happened to and its cause. In
+    /// `status`, what is failing now.
     pub errors: Vec<polylogue_model::Failure>,
-    /// True when the pass left unfinished work (pending catch-up, database
-    /// capture, source retries, or a yielded turn).
+    /// True when work is left that waits for a time to come: a source
+    /// that moved while it was read, a chain to be read again.
     #[serde(default)]
     pub more_work: bool,
 }
 
-impl Pass {
-    /// Adds a later pass's work to this one; unreadable roots and errors
-    /// accumulate. Phases describe one pass and are not aggregated.
-    pub fn add(&mut self, next: Pass) {
+impl Report {
+    /// Adds what was done later; unreadable roots and errors accumulate.
+    /// Phases describe one report and are not added.
+    pub fn add(&mut self, next: Report) {
         self.authored.applied += next.authored.applied;
         self.authored.present += next.authored.present;
         self.full_scans += next.full_scans;
@@ -464,6 +474,7 @@ impl Pass {
         self.segment_bytes_written += report.segment_bytes_written;
         self.blobs_appended += report.blobs_appended;
         self.blobs_deduplicated += report.blobs_deduplicated;
+        self.archive_write.add(report.archive_write);
         self.errors.extend(report.errors);
     }
 }
@@ -473,7 +484,7 @@ impl Pass {
 pub enum Lifetime {
     /// Until it is told to stop: the daemon's service.
     UntilStopped,
-    /// Until a pass ends with no work pending and nothing queued
+    /// Until the loop is idle with nothing queued
     /// (`daemon --until-idle`).
     UntilIdle,
 }
@@ -481,33 +492,35 @@ pub enum Lifetime {
 /// What a loop did from its start to its end, for `daemon --until-idle`.
 #[derive(Debug, Default, Clone, Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct RunSummary {
-    /// Passes the loop ran.
-    pub passes: u64,
+    /// Times the loop went from working to idle.
+    pub times_idle: u64,
     /// Imports it took while running.
     pub imports: u64,
-    /// The passes' work added together; `seconds` is the time spent in passes.
-    pub work: Pass,
+    /// Everything done, added together; `seconds` is the time the loop
+    /// thread worked.
+    pub work: Report,
 }
 
 /// What the running loop reports, for `status`. A client that waits for a
-/// change to be read waits until the change shows and the loop is not busy:
-/// rows become visible to readers before the pass that wrote them has
-/// derived from them.
+/// change to be read waits until the change shows and the loop is not
+/// busy: rows become visible to readers before their summaries are.
 #[derive(Debug, Default, Clone, Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct LoopStatus {
     pub full_scans: u64,
-    /// A pass or import is running, or a capture continues
-    /// in the next pass.
+    /// Capture or catch-up has something found, pending or in flight, an
+    /// import is being taken, or summaries are being computed.
     pub busy: bool,
-    /// Passes finished since the loop started.
-    pub passes: u64,
-    pub last_pass: Pass,
-    /// Every pass's work added together since the loop started.
+    /// Times the loop went from working to idle since it started.
+    pub times_idle: u64,
+    /// What was done the last time the loop worked, with what is failing
+    /// now.
+    pub last_report: Report,
+    /// Everything done since the loop started, added together.
     #[serde(default)]
-    pub since_start: Pass,
-    /// When `last_pass` ended.
+    pub since_start: Report,
+    /// When `last_report` ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_pass_at: Option<polylogue_model::Timestamp>,
+    pub last_report_at: Option<polylogue_model::Timestamp>,
 }
 
 /// The running loop's [`LoopStatus`] and a count of the changes to what
@@ -656,10 +669,8 @@ pub struct ImportReport {
     pub already_stored: Vec<PathBuf>,
     /// The user state Polylogue exports carried.
     pub user_state: UserStateReport,
-    pub pass: Pass,
-    /// What became of each vector of a Python Polylogue vector store.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub python_import: Option<PythonImportReport>,
+    /// What the import did.
+    pub work: Report,
     /// When what the import stored can be read.
     #[serde(default)]
     pub readable: Readable,
@@ -723,87 +734,61 @@ pub enum LoopMsg {
     Changed,
     Import {
         paths: Vec<PathBuf>,
-        /// The declared structure the paths are read as, or
-        /// `python-vectors` for a Python Polylogue vector store.
+        /// The declared structure the paths are read as.
         format: Option<String>,
         dry_run: bool,
         authorship: polylogue_model::authorship::Authorship,
         parent: Option<Arc<polylogue_store::writer::ParentLifetime>>,
         reply: SyncSender<Result<ImportReport, ImportFailure>>,
     },
-    /// Chains were made pending outside the loop (`dev reparse`): the next
-    /// turn runs a catch-up sweep, after the running one if any.
-    Sweep,
-    /// Build a new index beside the installed one and switch when caught up.
-    ReplaceIndex {
+    /// Chains were made pending outside the loop (`dev reparse`): the
+    /// walk reads every input again.
+    WalkAgain,
+    /// Build a new index beside the serving one, which serves once it has
+    /// caught up.
+    NewIndex {
         serving: Arc<std::sync::RwLock<polylogue_store::WriterSender>>,
+        /// The request that asked: when it is cancelled or its deadline
+        /// passes, the build is given up.
+        parent: Option<Arc<polylogue_store::writer::ParentLifetime>>,
         reply: SyncSender<Result<polylogue_store::archive::writer::Position, EngineError>>,
     },
-    /// The private engine ended its current replay turn.
-    ReplacementReady,
-    /// Ends the loop at its next turn: a pass in progress yields as it does
-    /// for an import, then [`Engine::run`] returns. The archive's stop
-    /// request sends it to wake a loop waiting between passes; that request
-    /// also ends the pass's reads and parsing at once.
+    /// Ends the loop: [`Engine::run`] returns once the tasks in flight have
+    /// ended. The archive's stop request sends it to wake a waiting loop;
+    /// that request also ends reads and parsing at their next check.
     Stop,
 }
 
-struct Requests {
-    receiver: crossbeam_channel::Receiver<LoopMsg>,
-    pending: Option<LoopMsg>,
-    yielding: Arc<std::sync::atomic::AtomicBool>,
-    serving: bool,
-    /// End of the watched-file turn between import requests.
-    live_until: Option<Instant>,
-}
-
 pub struct Engine {
-    requests: Option<Requests>,
-    replacement: Option<replacement::Replay>,
-    collect_indexes: bool,
-    /// What is failing, logged when it starts and when it clears.
-    failure_log: failure_log::FailureLog,
-    /// The files the current pass planned to read.
-    planned: HashSet<PathBuf>,
-    /// Durable archive write work survives an error after an intermediate flush.
-    archive_write: polylogue_store::ArchiveWriteWork,
-    collectors: collectors::Collectors,
     pub config: Config,
     pub archive: Archive,
-    /// Kept between runs. Drop the pool before the writer so that queued
-    /// folds are released and workers can finish using the writer.
-    parse_workers: Option<pool::Workers>,
+    /// Dropped before the writers: workers finish what they hold first.
+    pool: pool::Pool,
+    /// Signalled when a task's result is with its owner.
+    answered: crossbeam_channel::Receiver<()>,
+    capture: capture::Capture,
+    /// Brings the serving index to the archive.
+    catch_up: catch_up::CatchUp,
+    /// An empty index catching up beside the serving one, until it serves.
+    new_index: Option<new_index::NewIndex>,
     writer: Writer,
+    /// The serving index's readers.
     reads: Arc<ReadPool>,
     import_reads: ReadPool,
-    /// Authored acquisition resumes once at open and after a failed import.
-    bundles_to_restore: bool,
-    /// The existing archive scope that committed the cached confirmed state.
-    read_scope: Option<polylogue_store::ReadScopeToken>,
     blobs: Arc<polylogue_store::blobs::Blobs>,
-    inputs: BTreeMap<PathBuf, InputState>,
-    /// `inputs` holds the watched inputs the index knows, for this scope.
-    watched_loaded: bool,
-    /// Paths whose new file facts the loop used before their observation commits.
-    unconfirmed_observations: std::collections::BTreeSet<PathBuf>,
-    /// Where the catch-up sweep of pending stored chains stands.
-    catch_up: catch_up::CatchUp,
-    /// When an import's parse stops waiting and the import answers.
-    captures: Databases,
-    /// Rollout captures waiting for a parse worker, the live ones first
-    /// ([`compressed::RolloutCapture`]).
-    rollout_captures: std::collections::VecDeque<compressed::RolloutCapture>,
-    /// Sources that moved during a read and need their next observation.
-    source_retries: std::collections::BTreeSet<PathBuf>,
-    wake: Option<crossbeam_channel::Sender<LoopMsg>>,
-    watcher: Option<watch::Roots>,
-    databases: BTreeMap<PathBuf, &'static OriginSpec>,
-    last_source_walk: Option<Instant>,
-    collectors_at: Option<Instant>,
-    capture_checked: Option<Instant>,
-    lookups: repo_lookup::Background,
-    /// When repository lookups were last refreshed; at most once a minute.
-    lookups_at: Option<Instant>,
+    /// What the loop thread is doing since it was last idle.
+    phases: run::Phases,
+    /// The failure of the loop's last step, until a step works.
+    loop_failure: Option<polylogue_model::Failure>,
+    /// Authored records of imported bundles are restored once at open and
+    /// after an import that could not finish restoring them.
+    bundles_to_restore: bool,
+    /// Index files no reader holds any more wait to be collected.
+    collect_indexes: bool,
+    /// A table group may wait to be recomputed: looked at when no input
+    /// waits.
+    recomputing: bool,
+    recompute_stage: Option<polylogue_store::activity::StageHandle>,
 }
 
 impl Engine {
@@ -813,24 +798,7 @@ impl Engine {
         self.writer.sender()
     }
 
-    /// Commits the rows the writer holds and reports how many of each it wrote.
-    fn flush_writes(&mut self) -> Result<WriteReport, EngineError> {
-        let _doing = polylogue_store::activity::doing("waiting for the writer");
-        let report = self.writer.flush_rows();
-        let observed = std::mem::take(&mut self.unconfirmed_observations);
-        if !observed.is_empty() && !matches!(&report, Ok(report) if report.errors.is_empty()) {
-            // The aggregate report cannot confirm all the observations used
-            // in memory. Reload their durable facts before planning again.
-            self.source_retries.extend(observed);
-            self.discard_confirmed_progress();
-        }
-        let report = report?;
-        self.archive_write.add(report.archive_write);
-        polylogue_store::activity::progressed();
-        Ok(report)
-    }
-
-    /// Starts the writer on an archive the caller has locked.
+    /// Starts the writers on an archive the caller has locked.
     pub fn new(config: Config, archive: Archive) -> Result<Self, EngineError> {
         let budget = config.memory_budget;
         let config = config.with_memory_budget(budget);
@@ -847,124 +815,58 @@ impl Engine {
     }
 
     fn with_writer(config: Config, archive: Archive, writer: Writer) -> Result<Self, EngineError> {
-        let reader_memory = config.reader_memory_per_connection()?;
-        let reads = Arc::new(writer.read_pool(1, reader_memory)?);
-        let import_reads = writer.read_pool(1, reader_memory)?;
-        let (_, parsing_position) = reads.reader()?.parsing_position_mark()?;
+        let read_memory = config.reader_memory_per_connection()?;
         let blobs = Arc::new(archive.blobs()?);
+        let (answer, answered) = crossbeam_channel::bounded(1);
+        let pool = pool::Pool::new(
+            config.workers,
+            config.bytes_in_flight,
+            pool::Context {
+                archive: archive.clone(),
+                blobs: Arc::clone(&blobs),
+                chunk: config.chunk,
+                read_memory,
+                serving: std::sync::RwLock::new(writer.sender()),
+            },
+            answer,
+        );
+        let catch_up = catch_up::CatchUp::new(
+            writer.sender(),
+            Arc::clone(&blobs),
+            read_memory,
+            config.chunk,
+        )?;
+        pool.lend_to(&catch_up.writer);
+        let reads = Arc::clone(&catch_up.reads);
         Ok(Self {
+            capture: capture::Capture::new(
+                config.clone(),
+                archive.clone(),
+                Arc::clone(&blobs),
+                writer.sender(),
+                Arc::clone(&reads),
+            ),
+            import_reads: writer.read_pool(1, read_memory)?,
             config,
             archive,
-            parse_workers: None,
+            pool,
+            answered,
+            catch_up,
+            new_index: None,
             writer,
             reads,
-            import_reads,
-            bundles_to_restore: true,
-            read_scope: None,
             blobs,
-            inputs: BTreeMap::new(),
-            watched_loaded: false,
-            unconfirmed_observations: Default::default(),
-            catch_up: catch_up::CatchUp::new(parsing_position == 0),
-            captures: Databases::default(),
-            rollout_captures: Default::default(),
-            source_retries: Default::default(),
-            wake: None,
-            watcher: None,
-            databases: BTreeMap::new(),
-            last_source_walk: None,
-            collectors_at: None,
-            capture_checked: None,
-            lookups: repo_lookup::Background::default(),
-            lookups_at: None,
-            collectors: collectors::Collectors::default(),
-            requests: None,
-            replacement: None,
+            phases: Default::default(),
+            loop_failure: None,
+            bundles_to_restore: true,
             collect_indexes: false,
-            failure_log: Default::default(),
-            planned: HashSet::new(),
-            archive_write: Default::default(),
+            recomputing: true,
+            recompute_stage: None,
         })
     }
 
-    fn location_id(&self, path: &Path) -> String {
-        location_id(&self.config.machine, path)
-    }
-
-    /// Cached confirmed state keeps its original token until invalidation.
-    /// A reset between the caller's entry check and this call must not bind
-    /// old state to a newly obtained token.
-    fn cached_scope(&mut self) -> Result<polylogue_store::ReadScopeToken, EngineError> {
-        let scope = match &self.read_scope {
-            Some(scope) => scope.clone(),
-            None => self.archive.scope_token()?,
-        };
-        scope.check()?;
-        if self.read_scope.is_none() {
-            self.read_scope = Some(scope.clone());
-        }
-        Ok(scope)
-    }
-
-    fn load(&mut self) -> Result<(), EngineError> {
-        if self
-            .read_scope
-            .as_ref()
-            .is_some_and(|scope| scope.check().is_err())
-        {
-            self.discard_confirmed_state();
-        }
-        let scope = self.cached_scope()?;
-        // Kept replay plans from stored chains, not machine locations.
-        // Leave discovery unloaded so enabling sources can still restore it.
-        if !self.config.reads_sources || self.watched_loaded {
-            return Ok(());
-        }
-        let reader = self.reads.reader()?;
-
-        let known: Vec<KnownInput> = reader.known_watched_inputs(&self.config.machine)?;
-        drop(reader);
-        for mut k in known {
-            let path_bytes = std::mem::take(&mut k.path_bytes);
-            use std::os::unix::ffi::OsStringExt;
-            let path = PathBuf::from(std::ffi::OsString::from_vec(path_bytes));
-            self.adopt_watched_input(&path, k);
-        }
-        scope.check()?;
-        self.watched_loaded = true;
-        Ok(())
-    }
-
-    /// A watched location resolves identity before adopting its chain progress.
-    /// Database refresh uses its selected input ID instead of resolving the path.
-    fn adopt_watched_input(&mut self, path: &Path, known: KnownInput) {
-        let Some(origin) = ORIGINS.iter().find(|origin| origin.name == known.format) else {
-            return;
-        };
-        self.inputs
-            .entry(path.to_path_buf())
-            .or_insert_with(|| InputState::new(known.input_id.clone(), origin))
-            .adopt_confirmed(
-                &known.input_id,
-                origin,
-                known.facts,
-                known.chain,
-                known.stored,
-            );
-    }
-
     fn observation(&self, path: &Path, facts: Option<FileFacts>) -> Observation {
-        Observation {
-            machine: self.config.machine.clone(),
-            host: self.config.host.clone(),
-            path: path.display().to_string(),
-            path_bytes: path.as_os_str().as_encoded_bytes().to_vec(),
-            facts,
-            seen_at_ms: self.config.clock.now().as_millisecond(),
-            import: None,
-            container: None,
-            database: None,
-        }
+        self.capture.observation(path, facts)
     }
 }
 
@@ -986,6 +888,34 @@ pub(crate) fn location_id(machine: &str, path: &Path) -> String {
     h.update(b"\0");
     h.update(real.as_os_str().as_encoded_bytes());
     h.finalize().to_hex()[..32].to_owned()
+}
+
+#[cfg(test)]
+impl Engine {
+    /// What a worker's task reads from, for a test that runs one itself.
+    pub(crate) fn worker_context(&self) -> pool::Context {
+        pool::Context {
+            archive: self.archive.clone(),
+            blobs: Arc::clone(&self.blobs),
+            chunk: self.config.chunk,
+            read_memory: self.config.reader_memory_per_connection().unwrap(),
+            serving: std::sync::RwLock::new(self.writer.sender()),
+        }
+    }
+
+    /// Hands captures a test compared itself to the workers and waits for
+    /// them and for the parses they lead to.
+    pub(crate) fn execute_captures(
+        &mut self,
+        files: Vec<file_capture::FileCapture>,
+        report: &mut Report,
+    ) -> Result<(), EngineError> {
+        for file in files {
+            self.capture.queue_file(file);
+        }
+        self.drive(report, None, Self::quiet)?;
+        self.flush(report)
+    }
 }
 
 #[cfg(test)]

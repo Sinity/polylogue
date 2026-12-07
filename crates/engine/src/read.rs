@@ -4,7 +4,7 @@
 
 mod growing;
 
-use crate::FileCaptureWork;
+use crate::CaptureTimes;
 pub(crate) use growing::FrozenFile;
 use growing::GrowingFile;
 use polylogue_store::{FileFacts, source_read::FileSnapshot};
@@ -23,7 +23,7 @@ fn read_exact_checked(reader: &mut impl Read, bytes: &mut [u8]) -> io::Result<()
     Ok(())
 }
 
-/// Reads from the file version the plan compared. A changed descriptor or
+/// Reads from the file version that was compared. A changed descriptor or
 /// path invalidates that comparison, including when the file grew.
 pub(crate) fn read_source_range(
     path: &Path,
@@ -65,28 +65,94 @@ fn source_changed(reason: &'static str) -> io::Error {
     io::Error::other(polylogue_store::StoreError::SourceChanged(reason))
 }
 
-/// Compare the opened file with exactly the archived prefix. An unreadable
-/// archived prefix cannot establish continuity. Refuse a moving source
-/// before returning either comparison result.
+/// Compare the opened file with exactly the archived prefix of `length`
+/// bytes, as `compare` does. An unreadable archived prefix cannot establish
+/// continuity. Refuse a moving source before returning either comparison
+/// result.
 pub(crate) fn prefix_matches(
     file: &mut File,
     path: &Path,
     expected: FileFacts,
     length: u64,
-    prior: impl Read,
-    observed: impl FnMut(u64),
+    compare: impl FnOnce(&mut File) -> io::Result<bool>,
 ) -> io::Result<bool> {
     if FileFacts::of(&file.metadata()?) != expected || length > expected.size {
         return Err(source_changed(
             "source file changed before comparing its prefix",
         ));
     }
-    let result = compare_prefix(file, length, prior, observed);
+    let result = compare(file);
     check_source(file, path, expected)?;
     result
 }
 
-fn compare_prefix(
+/// Whether `file` begins with `chain`'s bytes and the archive still holds
+/// them. An extent the archive holds as one whole blob is proved by the
+/// hash of the file's bytes over it, which is that blob's name: nothing of
+/// it is read from the archive or decoded, and its segment file is only
+/// looked for. Any other extent is compared with its stored bytes.
+fn compare_stored(
+    file: &mut File,
+    chain: &polylogue_store::blobs::StoredChain,
+    blobs: &polylogue_store::blobs::Blobs,
+    work: &mut CaptureTimes,
+) -> io::Result<bool> {
+    let extents = chain.extents().map_err(io::Error::other)?;
+    file.rewind()?;
+    let mut bytes = vec![0; 1 << 16];
+    let mut at = 0;
+    let mut present = std::collections::HashSet::new();
+    for extent in extents {
+        if extent.offset != at {
+            // The stored bytes do not cover the prefix: nothing proves it.
+            return Ok(false);
+        }
+        // Bytes the archive lost cannot be gone on from: the file is then
+        // stored whole again.
+        if extent.blob.is_some()
+            && !present.contains(&extent.segment)
+            && !blobs
+                .root()
+                .join(&extent.segment)
+                .try_exists()
+                .unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        present.insert(extent.segment.clone());
+        let mut hasher = extent.blob.is_some().then(blake3::Hasher::new);
+        let mut left = extent.length;
+        while left > 0 {
+            let size = left.min(bytes.len() as u64) as usize;
+            read_exact_checked(file, &mut bytes[..size])?;
+            work.prefix_bytes += size as u64;
+            polylogue_store::cancellation::check_current().map_err(io::Error::other)?;
+            match &mut hasher {
+                Some(hasher) => {
+                    hasher.update(&bytes[..size]);
+                }
+                None => {
+                    work.prefix_stored_bytes += size as u64;
+                    let from = extent.offset + extent.length - left;
+                    let stored = chain.read_range(blobs, from, from + size as u64);
+                    if !stored.is_ok_and(|stored| stored == bytes[..size]) {
+                        return Ok(false);
+                    }
+                }
+            }
+            left -= size as u64;
+        }
+        if let (Some(hasher), Some(blob)) = (hasher, extent.blob)
+            && *hasher.finalize().as_bytes() != blob.0
+        {
+            return Ok(false);
+        }
+        at += extent.length;
+    }
+    Ok(at == chain.length)
+}
+
+pub(crate) fn compare_prefix(
     file: &mut File,
     mut length: u64,
     mut prior: impl Read,
@@ -115,7 +181,7 @@ pub(crate) fn stored_prefix_intact(
     chain: polylogue_store::blobs::StoredChain,
     blobs: &std::sync::Arc<polylogue_store::blobs::Blobs>,
     staging: &Path,
-    work: &mut FileCaptureWork,
+    work: &mut CaptureTimes,
 ) -> io::Result<(bool, Option<FrozenFile>)> {
     let _doing = polylogue_store::activity::doing_on(
         "comparing a source prefix",
@@ -132,14 +198,9 @@ pub(crate) fn stored_prefix_intact(
         Err(error) => return Err(error),
     };
     let started = Instant::now();
-    let compare = prefix_matches(
-        &mut file,
-        path,
-        expected,
-        chain.length,
-        chain.reader(std::sync::Arc::clone(blobs)),
-        |size| work.prefix_bytes += size,
-    );
+    let compare = prefix_matches(&mut file, path, expected, chain.length, |file| {
+        compare_stored(file, &chain, blobs, work)
+    });
     work.prefix_seconds += started.elapsed().as_secs_f64();
     match compare {
         Ok(equal) => Ok((equal, None)),
@@ -148,12 +209,7 @@ pub(crate) fn stored_prefix_intact(
                 return Err(error);
             };
             let started = Instant::now();
-            let compared = compare_prefix(
-                &mut source.file,
-                chain.length,
-                chain.reader(std::sync::Arc::clone(blobs)),
-                |size| work.prefix_bytes += size,
-            );
+            let compared = compare_stored(&mut source.file, &chain, blobs, work);
             work.prefix_seconds += started.elapsed().as_secs_f64();
             let snapshot = source.finish(path)?;
             Ok((compared?, snapshot))
@@ -183,7 +239,7 @@ pub(crate) fn stored_tail_intact(
     stored_length: u64,
     tail: &[u8],
     staging: &Path,
-    work: &mut FileCaptureWork,
+    work: &mut CaptureTimes,
 ) -> io::Result<(bool, Option<FrozenFile>)> {
     let _doing =
         polylogue_store::activity::doing_on("comparing a spool tail", path.display().to_string());
@@ -263,7 +319,7 @@ pub(crate) fn read_after_growth<R: Read>(
     committed: u64,
     chain: impl FnOnce() -> io::Result<R>,
     staging: &Path,
-    work: &mut FileCaptureWork,
+    work: &mut CaptureTimes,
 ) -> io::Result<Option<RangeAfterGrowth>> {
     let Some(mut source) = GrowingFile::open(path, expected, staging)? else {
         return Ok(None);
@@ -295,7 +351,7 @@ pub(crate) fn read_after_growth<R: Read>(
 }
 
 /// One imported blob, verified once and decoded forward. Only an incomplete
-/// record overlaps parser jobs; consuming a prefix releases that buffer.
+/// record spans parts; consuming a prefix releases that buffer.
 pub struct ImportedBlobReader {
     reader: Decoder,
     start: u64,
@@ -311,12 +367,12 @@ impl std::fmt::Debug for ImportedBlobReader {
 }
 
 enum Decoder {
-    /// Stored bytes not read yet. A pass plans every input it parses again
-    /// before it reads any, so a plan opens no file until its first job.
+    /// Stored bytes not read yet: nothing is opened before the first read.
     Unopened(
         Box<(
             polylogue_store::blobs::StoredChain,
             std::sync::Arc<polylogue_store::blobs::Blobs>,
+            u64,
         )>,
     ),
     Plain(Box<polylogue_store::blobs::BlobReader>),
@@ -326,14 +382,18 @@ enum Decoder {
 impl Read for Decoder {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if let Self::Unopened(stored) = self {
-            let (chain, store) = &**stored;
-            *self = match chain.single_file_blob() {
+            let (chain, store, start) = &**stored;
+            *self = match chain.single_file_blob().filter(|_| *start == 0) {
                 Some(hash) => Self::Plain(Box::new(
                     store
                         .read_plain(&hashed_blobs::Hash(hash.0), chain.length, || Ok(()))
                         .map_err(io::Error::other)?,
                 )),
-                None => Self::Chain(Box::new(chain.reader(std::sync::Arc::clone(store)))),
+                None => Self::Chain(Box::new(
+                    chain
+                        .reader_from(std::sync::Arc::clone(store), *start)
+                        .map_err(io::Error::other)?,
+                )),
             };
         }
         match self {
@@ -345,14 +405,16 @@ impl Read for Decoder {
 }
 
 impl ImportedBlobReader {
-    /// A chain's stored bytes, opened when they are first read.
+    /// A chain's stored bytes from `start` on, opened when they are first
+    /// read and decoded forward once.
     pub fn from_chain(
         chain: polylogue_store::blobs::StoredChain,
         store: std::sync::Arc<polylogue_store::blobs::Blobs>,
+        start: u64,
     ) -> Self {
         Self {
-            reader: Decoder::Unopened(Box::new((chain, store))),
-            start: 0,
+            reader: Decoder::Unopened(Box::new((chain, store, start))),
+            start,
             pending: Vec::new(),
         }
     }
@@ -371,8 +433,7 @@ impl ImportedBlobReader {
         let previous = self.pending.len();
         self.pending.resize(length, 0);
         let read = self.reader.read_exact(&mut self.pending[previous..]);
-        // The next range is read by a later job: the chain holds no read
-        // transaction while that job waits in the pool.
+        // The chain holds no read transaction between two parts.
         if let Decoder::Chain(chain) = &self.reader {
             chain.release();
         }
@@ -383,8 +444,8 @@ impl ImportedBlobReader {
     pub fn consume(&mut self, upto: u64) {
         let consumed = (upto - self.start) as usize;
         if consumed > 0 {
-            // Plans can outlive their jobs' byte reservations. Keep only the
-            // incomplete suffix, not the allocation of a consumed chunk.
+            // Keep only the incomplete suffix, not the allocation of a
+            // consumed chunk.
             self.pending = self.pending.split_off(consumed);
         }
         self.start = upto;

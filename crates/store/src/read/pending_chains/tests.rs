@@ -440,8 +440,6 @@ fn a_chain_waiting_at_its_stored_length_is_due_once_the_length_changes() {
             &latest.state,
             &polylogue_model::chain::ChainFacts {
                 stored: latest.stored,
-                repeated_by: None,
-                own_from: 0,
                 parser: Some("v".into()),
                 finished: false,
             },
@@ -533,6 +531,73 @@ fn failed_and_refused_chains_wait_for_new_bytes_or_a_new_parser_version() {
         20,
     );
     assert_eq!(pending("v"), vec![("failed".into(), 0)]);
+}
+
+/// A file whose time is in the future counts as active when it was read:
+/// a file written after that goes before it, in the pages and by the time
+/// each chain states. A time already recorded in the future is bounded
+/// when it is read.
+#[test]
+fn an_activity_time_is_never_later_than_when_the_bytes_were_read() {
+    let fixture = WriterArchive::new();
+    let file = |input: &str, modified_ms: i64, seen_at: i64| {
+        let mut observation = at(format!("/home/op/{input}").as_bytes(), seen_at, None).unwrap();
+        observation.facts = Some(crate::FileFacts {
+            device: 1,
+            inode: seen_at as u64,
+            size: 10,
+            mtime_ns: i128::from(modified_ms) * 1_000_000,
+            ctime_ns: 0,
+        });
+        store(
+            &fixture,
+            input,
+            "native",
+            Change::First,
+            Some(observation),
+            &[b'r'; 10],
+            10,
+        );
+    };
+    const FAR: i64 = 4_000_000_000_000;
+    file("future", FAR, 1_000);
+    file("later", 2_000, 2_500);
+    file("earlier", 500, 2_600);
+    let page = |fixture: &WriterArchive| -> Vec<(String, Option<i64>)> {
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let mut after = None;
+        let mut found = Vec::new();
+        loop {
+            let page = reader
+                .pending_chains(&versions(&["native"]), after.as_ref(), ALL, 1)
+                .unwrap();
+            found.extend(page.chains.into_iter().map(|c| (c.input, c.observed_at)));
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break found,
+            }
+        }
+    };
+    let bounded = vec![
+        ("later".to_owned(), Some(2_000)),
+        ("future".to_owned(), Some(1_000)),
+        ("earlier".to_owned(), Some(500)),
+    ];
+    assert_eq!(page(&fixture), bounded);
+    // As an index written before the bound holds it: the page it comes in
+    // follows the recorded time, the time it states is bounded.
+    rusqlite::Connection::open(fixture.archive.paths.index_db())
+        .unwrap()
+        .execute(
+            "UPDATE catch_up_order SET observed_at = ?1 WHERE input = 'future'",
+            [FAR],
+        )
+        .unwrap();
+    assert_eq!(
+        page(&fixture),
+        vec![bounded[1].clone(), bounded[0].clone(), bounded[2].clone()]
+    );
 }
 
 #[test]
@@ -801,43 +866,6 @@ fn parser_paths_keep_raw_bytes_of_one_observation() {
         Some(b"/selected-without-bytes.json".as_slice())
     );
     assert_eq!(find("fallback").format, "claude-export");
-}
-
-#[test]
-fn the_first_turn_reads_recent_formats_before_a_second_input_of_each() {
-    let fixture = WriterArchive::new();
-    let day = 86_400_000;
-    for (input, format, seen_at) in [
-        ("a-new", "a", 10 * day),
-        ("a-next", "a", 9 * day),
-        ("a-third", "a", 8 * day),
-        ("b-new", "b", 7 * day),
-        ("b-next", "b", 6 * day),
-        ("old", "c", day),
-        ("unsupported", "z", 10 * day),
-    ] {
-        store(
-            &fixture,
-            input,
-            format,
-            Change::First,
-            at(input.as_bytes(), seen_at, None),
-            b"stored",
-            6,
-        );
-    }
-    store(&fixture, "undated", "c", Change::First, None, b"stored", 6);
-    let pool = fixture.reads().unwrap();
-    let reader = pool.reader().unwrap();
-    let versions = versions(&["a", "b", "c"]);
-    assert_eq!(
-        reader.first_inputs_by_format(&versions).unwrap(),
-        ["a-new", "b-new", "a-next", "b-next"]
-    );
-    let page = reader.pending_chains(&versions, None, ALL, 10).unwrap();
-    assert!(page.chains.iter().any(|chain| chain.input == "old"));
-    assert!(page.chains.iter().any(|chain| chain.input == "a-third"));
-    assert!(page.chains.iter().any(|chain| chain.input == "undated"));
 }
 
 #[test]

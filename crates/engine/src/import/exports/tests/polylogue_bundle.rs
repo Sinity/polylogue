@@ -31,14 +31,14 @@ fn bundle_keeps_authorship_apart_from_import_observation() {
     let (mut engine, _lock) = engine(&w, 64);
     let report = engine.import(std::slice::from_ref(&path)).unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
-    assert!(report.pass.errors.is_empty(), "{report:?}");
+    assert!(report.work.errors.is_empty(), "{report:?}");
     assert_eq!(report.packages[0].sessions, 1);
     assert_eq!(report.user_state.applied, 1);
     assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 1);
     assert_eq!(w.count("SELECT count(*) AS n FROM authored.annotation WHERE id='setting-request' AND kind='setting' AND key='browser.actions' AND json_extract(value,'$.value.value')=1 AND author='operator' AND via='cli' AND machine='exported-machine' AND created_at=1767225600000"),1);
     assert_eq!(import_actors(&engine), ["script:polylogue-import"]);
     let again = engine.import(std::slice::from_ref(&path)).unwrap();
-    assert!(again.pass.errors.is_empty(), "{again:?}");
+    assert!(again.work.errors.is_empty(), "{again:?}");
     assert_eq!((again.user_state.applied, again.user_state.present), (0, 1));
     assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 1);
 }
@@ -93,10 +93,10 @@ fn authored_crash_child() {
         // slow the machine: these tests assert parse outcomes, not the
         // reply deadline (`passes::import_reply` tests that).
         live_every: std::time::Duration::from_secs(3600),
-        reads_sources: true,
+        captures: true,
     };
     let mut engine = Engine::new(config, archive).unwrap();
-    engine.run_pass().unwrap();
+    engine.run_until_idle().unwrap();
     polylogue_store::fault::arm(
         &point,
         "",
@@ -106,7 +106,7 @@ fn authored_crash_child() {
     );
     let report = engine.import(&[base.join("records.jsonl")]).unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
-    assert!(report.pass.errors.is_empty(), "{report:?}");
+    assert!(report.work.errors.is_empty(), "{report:?}");
     panic!("the configured crash point was not reached");
 }
 
@@ -141,7 +141,7 @@ fn interrupt_authored_import(w: &ClaudeHome, point: &str) {
 
 #[cfg(feature = "faults")]
 #[test]
-fn open_replays_stored_authored_state_after_real_interruption() {
+fn open_restores_stored_authored_state_after_real_interruption() {
     for point in [
         "import.before_authored_restore",
         "import.after_authored_restore",
@@ -152,7 +152,7 @@ fn open_replays_stored_authored_state_after_real_interruption() {
         interrupt_authored_import(&w, point);
         fs::remove_file(&path).unwrap();
         let (mut engine, _lock) = engine(&w, 64);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");
         assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 1);
         assert_eq!(
@@ -186,7 +186,7 @@ fn explicit_receiver_after_interruption_does_not_rewrite_historical_authorship()
         )
         .unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
-    assert!(report.pass.errors.is_empty(), "{report:?}");
+    assert!(report.work.errors.is_empty(), "{report:?}");
     assert_eq!(report.user_state.present, 1);
     assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 1);
     assert_eq!(w.count("SELECT count(*) AS n FROM authored.annotation WHERE id='setting-request' AND kind='setting' AND author='operator' AND via='cli' AND machine='exported-machine' AND json_extract(value,'$.value.value')=1"), 1);
@@ -194,7 +194,7 @@ fn explicit_receiver_after_interruption_does_not_rewrite_historical_authorship()
         import_actors(&engine),
         ["script:polylogue-import", "script:receiver-b"]
     );
-    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
     assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 1);
     assert_eq!(
         w.count("SELECT count(*) AS n FROM authored.annotation WHERE kind='setting'"),

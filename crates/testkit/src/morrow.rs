@@ -4,7 +4,7 @@
 //! files out in a temporary home exactly where each tool writes them, runs
 //! the engine's loop over that home, and imports the exports.
 
-use polylogue_engine::{Config, Engine, ImportReport, Pass};
+use polylogue_engine::{Config, Engine, ImportReport, Report};
 use polylogue_model::SessionId;
 use polylogue_store::{Archive, ArchiveLock, ReadPool};
 use std::collections::BTreeMap;
@@ -97,7 +97,7 @@ impl Morrow {
     /// The set run, with its exports imported.
     pub fn build(set: MorrowSet) -> Self {
         let morrow = Self::lay_out(set);
-        let (pass, _) = morrow.run_pass();
+        let (pass, _) = morrow.run_until_idle();
         assert!(
             pass.errors.is_empty(),
             "build Morrow archive: {:?}",
@@ -120,7 +120,7 @@ impl Morrow {
             host: "morrow".into(),
             chunk: 64 << 20,
             live_every: std::time::Duration::from_secs(2),
-            reads_sources: true,
+            captures: true,
         }
     }
 
@@ -137,9 +137,9 @@ impl Morrow {
     }
 
     /// One pass of the loop, then the set's exports imported.
-    pub fn run_pass(&self) -> (Pass, Option<ImportReport>) {
+    pub fn run_until_idle(&self) -> (Report, Option<ImportReport>) {
         let (mut engine, _lock) = self.engine();
-        let pass = engine.run_pass().expect("a pass");
+        let pass = engine.run_until_idle().expect("a pass");
         let report = self.import_exports(&mut engine);
         (pass, report)
     }

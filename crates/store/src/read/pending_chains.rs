@@ -12,6 +12,16 @@ use polylogue_model::missing::MissingKind;
 use std::os::unix::ffi::OsStringExt as _;
 use std::path::PathBuf;
 
+/// One chain whose state in the index is failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedChain {
+    pub input: String,
+    /// The path the input was last observed at, when it has one.
+    pub path: Option<PathBuf>,
+    /// The reason the state holds.
+    pub detail: String,
+}
+
 /// One revision chain the index has not parsed to its stored length or
 /// under its parser's version, in catch-up order.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,7 +43,10 @@ pub struct PendingChain {
     /// The byte to resume at, or 0 for a whole parse.
     pub parse_from: u64,
     /// The input's latest activity (Unix ms) that orders catch-up; `None`
-    /// when unknown, which sorts after every known time.
+    /// when unknown, which sorts after every known time. It is never
+    /// later than when Polylogue last read bytes of the input, by its own
+    /// clock: a file time or message time in the future counts as that
+    /// moment, so work observed after it goes first.
     pub observed_at: Option<i64>,
 }
 
@@ -167,8 +180,6 @@ impl ChainCount {
 fn facts(stored: u64, parser: Option<&str>, imported: bool) -> ChainFacts {
     ChainFacts {
         stored,
-        repeated_by: None,
-        own_from: 0,
         parser: parser.map(str::to_owned),
         finished: imported,
     }
@@ -266,36 +277,6 @@ impl Reader<'_> {
         Ok(Page { chains, next })
     }
 
-    /// Up to two recent inputs per supported stored format, one turn per
-    /// format before its second. This precedes the ordinary ordered sweep
-    /// on an empty index. The sweep still checks every pending chain.
-    pub fn first_inputs_by_format(&self, versions: &[(String, String)]) -> Result<Vec<String>> {
-        let conn = self.conn()?;
-        let Some(newest) =
-            conn.scalar::<Option<i64>>("SELECT max(observed_at) FROM catch_up_order", [])?
-        else {
-            return Ok(Vec::new());
-        };
-        let mut inputs = Vec::new();
-        let mut statement = conn.prepare_cached(
-            "SELECT input, observed_at FROM catch_up_order
-             WHERE format=?1 AND observed_at >= ?2
-             ORDER BY observed_at DESC, input LIMIT 2",
-        )?;
-        let cutoff = newest.saturating_sub(7 * 86_400_000);
-        for (format, _) in versions {
-            let rows = statement.query_map(params![format, cutoff], |row| {
-                <(String, i64)>::try_from(row)
-            })?;
-            for (turn, row) in rows.enumerate() {
-                let (input, at) = row?;
-                inputs.push((turn, std::cmp::Reverse(at), input));
-            }
-        }
-        inputs.sort_unstable();
-        Ok(inputs.into_iter().map(|(_, _, input)| input).collect())
-    }
-
     /// Inputs whose revisions, extents or observations committed in `(after, through]`,
     /// ordered newest first by `catch_up_order`. Catch-up and the parsing census
     /// use this range to refresh only inputs whose stored facts changed.
@@ -323,6 +304,36 @@ impl Reader<'_> {
         )?;
         token.check()?;
         Ok(inputs)
+    }
+
+    /// Up to `limit` chains whose state in the index is failed, with the
+    /// reason each state holds, in no particular order. A failed chain
+    /// whose bytes or parser changed since is pending, and is listed until
+    /// its new parse replaces the state.
+    pub fn failed_chains(&self, limit: usize) -> Result<Vec<FailedChain>> {
+        let token = self.scope_token();
+        let conn = self.conn()?;
+        let failed = conn
+            .prepare_cached(
+                "SELECT k.id, p.failure_detail,
+                    (SELECT o.path_bytes FROM inputs.observation o
+                     WHERE o.input = k.id AND o.path_bytes IS NOT NULL
+                     ORDER BY o.id DESC LIMIT 1)
+                 FROM parse_state p JOIN input_key k ON k.pk = p.input_pk
+                 WHERE p.state = 'failed' LIMIT ?1",
+            )?
+            .query_map([limit as i64], |row| {
+                Ok(FailedChain {
+                    input: row.get(0)?,
+                    detail: row.get(1)?,
+                    path: row
+                        .get::<_, Option<Vec<u8>>>(2)?
+                        .map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes))),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        token.check()?;
+        Ok(failed)
     }
 
     /// The committed bytes of imported bundles, in their original
@@ -378,12 +389,21 @@ impl Reader<'_> {
         let sql = format!(
             "WITH chosen AS MATERIALIZED (SELECT value AS input FROM json_each(?1)),
              revisions AS MATERIALIZED (
-                 SELECT r.input, r.chain, r.number, r.length, r.kind, r.commit_number
+                 SELECT r.input, r.chain, r.number, r.length, r.kind, r.commit_number, r.seen_at
                  FROM chosen CROSS JOIN inputs.revision r ON r.input = chosen.input
              ),
+
              observations AS MATERIALIZED (
-                 SELECT o.input, o.path_bytes, o.id, o.kind, o.commit_number, o.details_json
+                 SELECT o.input, o.path_bytes, o.id, o.kind, o.commit_number, o.details_json,
+                     o.seen_at
                  FROM chosen CROSS JOIN inputs.observation o ON o.input = chosen.input
+             ),
+             -- When the input was last read or looked at.
+             seen AS MATERIALIZED (
+                 SELECT input, max(seen_at) AS seen_at FROM (
+                     SELECT input, seen_at FROM revisions
+                     UNION ALL SELECT input, seen_at FROM observations
+                 ) GROUP BY input
              ),
              -- SQLite takes bare columns from the row holding the one max().
              latest AS MATERIALIZED (
@@ -403,11 +423,13 @@ impl Reader<'_> {
                  SELECT input, format, path_bytes FROM ({formats}) WHERE choice = 1
              )
              SELECT c.input, c.chain, c.length, s.current_chain = c.chain, s.imported,
-                 COALESCE(f.format, i.origin), COALESCE(f.path_bytes, fp.path_bytes), w.observed_at,
+                 COALESCE(f.format, i.origin), COALESCE(f.path_bytes, fp.path_bytes),
+                 CASE WHEN w.observed_at > se.seen_at THEN se.seen_at ELSE w.observed_at END,
                  {state}
              FROM chains c JOIN inputs.input i ON i.id = c.input
              JOIN latest s ON s.input = c.input
              LEFT JOIN catch_up_order w ON w.input = c.input
+             LEFT JOIN seen se ON se.input = c.input
              LEFT JOIN formats f ON f.input = c.input
              LEFT JOIN first_paths fp ON fp.input = c.input
              LEFT JOIN input_key ir ON ir.id = c.input
@@ -647,7 +669,7 @@ impl ChainRow {
         ) {
             ParseNeed::Extend { from } => from,
             ParseNeed::Whole => 0,
-            ParseNeed::No | ParseNeed::Remove => return None,
+            ParseNeed::No => return None,
         };
         Some(PendingChain {
             input: self.input,

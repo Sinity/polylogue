@@ -27,7 +27,7 @@ fn interrupted_import_keeps_committed_bytes_across_restart() {
                     },
                 )
                 .unwrap();
-            assert!(!report.pass.errors.is_empty(), "{point}");
+            assert!(!report.work.errors.is_empty(), "{point}");
             assert_catalogued(&engine, &hash, committed);
             assert_eq!(
                 home.count("SELECT count(*) AS n FROM inputs.revision"),
@@ -45,7 +45,7 @@ fn interrupted_import_keeps_committed_bytes_across_restart() {
         )
         .unwrap();
         let (mut engine, _lock) = engine(&home, 64);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
         if committed {
             assert_eq!(
@@ -65,9 +65,9 @@ fn interrupted_import_keeps_committed_bytes_across_restart() {
             )
             .unwrap();
         assert!(
-            replacement.pass.errors.is_empty(),
+            replacement.work.errors.is_empty(),
             "{:?}",
-            replacement.pass.errors
+            replacement.work.errors
         );
         assert_eq!(home.texts("replacement-session"), ["synthetic replacement"]);
         assert_catalogued(&engine, &hash, committed);
