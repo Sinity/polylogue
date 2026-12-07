@@ -869,7 +869,7 @@ pub fn run(reader: &Reader<'_>, ask: QueryRequest<'_>) -> Result<QueryAnswer, Fa
 /// One page of a query without the exact count of all its rows, for a
 /// caller that reads only the page: the count can cost far more than it.
 pub fn page(reader: &Reader<'_>, ask: QueryRequest<'_>) -> Result<QueryAnswer, Failure> {
-    prepare(reader, ask)?.without_count()
+    prepare(reader, ask)?.without_exact_count()
 }
 
 /// A stale cursor names the query to run again from its first page, in
