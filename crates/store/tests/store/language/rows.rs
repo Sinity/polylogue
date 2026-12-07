@@ -277,7 +277,6 @@ fn prose_words_rank_a_query_that_also_searches_output() {
 #[test]
 fn attached_rows_follow_each_session() {
     let w = morrow();
-    // 32.
     let v = q(
         &w,
         "origin:claude-code with messages(id, role)[role:assistant, last:1]",
