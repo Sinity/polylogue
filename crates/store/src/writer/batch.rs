@@ -150,7 +150,7 @@ pub struct ParsePart {
 
 mod export;
 mod prepared;
-pub(crate) use prepared::PreparedRows;
+pub(crate) use prepared::{InputEvents, PreparedRows};
 
 impl ParsePart {
     /// The comparison hashes of the row-dump records parsed in this step.

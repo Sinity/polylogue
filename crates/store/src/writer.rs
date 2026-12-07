@@ -2470,7 +2470,7 @@ fn prepare_batches(writer: &WriterQueue, batches: &mut [&mut Batch]) -> Result<(
     for batch in batches.iter_mut() {
         for step in &mut batch.parse {
             step.prepare();
-            step.check_events(&batch.input.id)?;
+            step.input_events().check(&batch.input.id)?;
         }
     }
     let archive = open_archive_reads(&writer.location)?;

@@ -28,6 +28,8 @@ struct Said {
     last: Option<(bool, u64)>,
     /// The stored bytes its attachments name.
     blobs: std::collections::BTreeSet<BlobHash>,
+    /// The events about their input that it holds.
+    input_events: crate::writer::batch::InputEvents,
 }
 
 /// Where a replacement goes when it ends, and who hears its commit.
@@ -91,6 +93,7 @@ impl Replacement {
         said.failed |= step.failure.is_some();
         said.local_parts |= step.delivery.is_none();
         said.last = Some((step.at_end, step.parsed_upto));
+        said.input_events.add(step.input_events());
         for block in step
             .output
             .messages
@@ -123,6 +126,7 @@ impl Replacement {
     }
 
     /// Complete parse steps are read without resolving local cache keys first.
+    #[cfg(test)]
     pub(crate) fn visit_source(
         &mut self,
         mut apply: impl FnMut(&ParsePart) -> Result<()>,
@@ -148,8 +152,7 @@ impl Replacement {
                 "a chain replacement has no parse".into(),
             ));
         }
-        self.visit_source(|step| step.check_events(input))?;
-        Ok(())
+        self.said.input_events.check(input)
     }
 }
 
