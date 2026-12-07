@@ -425,3 +425,52 @@ fn claude_sidechains_keep_their_sessions_when_parsed_in_pieces() {
         assert_eq!(divided, whole, "cut at {cut}");
     }
 }
+
+/// docs/architecture.md, Parsers: settlement renames only names the parser
+/// typed as content names. A provider's own ID spelled like one, a reference
+/// to it, and source text in an event that looks like a message reference
+/// are kept as the source wrote them.
+#[test]
+fn source_ids_and_text_that_look_like_content_names_are_kept() {
+    let parser = crate::codex::open(Path::new("rollout-fixture.jsonl")).unwrap();
+    let native = "native~user-0000000000000000@5";
+    let literal = format!("codex:{native}");
+    let records = [
+        serde_json::json!({"type": "session_meta",
+            "payload": {"id": "fixture-thread", "instructions": literal}}),
+        serde_json::json!({"type": "response_item", "payload": {
+            "type": "message", "id": native, "role": "user",
+            "content": [{"type": "input_text", "text": "hello"}]}}),
+    ];
+    let bytes: String = records.iter().map(|r| format!("{r}\n")).collect();
+    let (step, _) = parser.step(None, bytes.as_bytes(), 0).unwrap();
+    let mut step = settled(&[step]).remove(0);
+    let [row] = step.output.messages.as_slice() else {
+        panic!("one message")
+    };
+    assert_eq!(row.message.id.native().as_str(), native);
+    let meta = step
+        .output
+        .events
+        .iter()
+        .find(|event| event.kind == "session_meta")
+        .unwrap();
+    assert_eq!(meta.data["instructions"], literal.as_str());
+
+    // A later step that names the native message as a parent keeps it too.
+    let mut child = content_row("B", 9);
+    child.message.parent = Some(row.message.id.clone());
+    step.output.messages = vec![child];
+    let mut names = ChainNames::new(NoEarlierRows);
+    names.settle(&mut step.output).unwrap();
+    assert_eq!(
+        step.output.messages[0]
+            .message
+            .parent
+            .as_ref()
+            .unwrap()
+            .native()
+            .as_str(),
+        native
+    );
+}

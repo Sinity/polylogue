@@ -9,13 +9,12 @@
 //! tool result can sit in the assistant message that made the call.
 
 use polylogue_model::JsonExt;
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-ai", 1);
 
-parser_modules! {
-    mod fields;
-    mod sidecars;
-}
+mod fields;
+mod sidecars;
 
 use crate::fields::ExpectedType as T;
 

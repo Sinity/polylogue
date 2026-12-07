@@ -6,10 +6,10 @@
 //! (a `plan` event from the transcript).
 
 use polylogue_model::JsonExt;
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
-
-parser_modules! {}
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart =
+    crate::origin::ParserPart::new("claude-code-side-files", 1);
 
 use super::session_id;
 use crate::lines::Record;

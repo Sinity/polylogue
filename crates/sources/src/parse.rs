@@ -5,10 +5,9 @@
 //! of that record and on nothing else: names that belong to the chain are
 //! settled afterwards from its rows ([`crate::chain_names`]).
 
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
-
-parser_modules! {}
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("record-readers", 2);
 
 use crate::Records;
 use crate::lines::{self, Record};
@@ -214,6 +213,10 @@ pub fn run_document<D: DocumentParser + ?Sized>(
         row.offset = 0;
         row.end = bytes.len() as u64;
     }
+    for alias in &mut output.aliases {
+        alias.offset = 0;
+        alias.end = bytes.len() as u64;
+    }
     for event in &mut output.events {
         event.range.get_or_insert((0, bytes.len() as u64));
     }
@@ -335,8 +338,14 @@ fn capture_steps(
 ) -> Result<Vec<ParseStep>, ParseError> {
     use polylogue_model::capture_log::{HEADER_LEN, Header, MAGIC};
     let mut position = 0usize;
+    // At the end of an input that will not grow, a capture still being
+    // written never completes: it is one unreadable record.
     if base == 0 {
         if MAGIC.starts_with(bytes) && bytes.len() < MAGIC.len() {
+            if finished && !bytes.is_empty() {
+                let reason = "the capture log ends inside its first line";
+                return Ok(vec![unreadable_capture(reason, 0, bytes.len())?]);
+            }
             return empty_steps();
         }
         if bytes.starts_with(MAGIC) {
@@ -346,7 +355,13 @@ fn capture_steps(
             match serde_json::from_slice::<serde::de::IgnoredAny>(
                 crate::document::after_byte_order_mark(bytes),
             ) {
-                Err(error) if error.is_eof() => return empty_steps(),
+                Err(error) if error.is_eof() => {
+                    if finished && !bytes.is_empty() {
+                        let reason = "the capture ends inside its JSON";
+                        return Ok(vec![unreadable_capture(reason, 0, bytes.len())?]);
+                    }
+                    return empty_steps();
+                }
                 _ => {}
             }
             let mut step = run_document(parser, bytes)?;
@@ -432,6 +447,10 @@ fn mark_whole_capture(step: &mut ParseStep, start: u64, end: u64) {
     for row in &mut step.output.documents {
         row.offset = start;
         row.end = end;
+    }
+    for alias in &mut step.output.aliases {
+        alias.offset = start;
+        alias.end = end;
     }
     for event in &mut step.output.events {
         event.range = Some((start, end));

@@ -1,7 +1,6 @@
-/// Version of the attachment byte claims all callers record.
-pub const VERSION: u32 = 1;
-
-parser_modules! {}
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("inline-bytes", 1);
 
 use crate::parse::ExtractedBlob;
 use base64::Engine as _;

@@ -1,12 +1,8 @@
 //! ATIF trajectory files: each becomes a transcript document and a
 //! `hermes_trajectory` event. Its run ID is not a session ID, and a step's
 //! role does not say who wrote it.
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
 
-parser_modules! {
-    mod step;
-}
+mod step;
 
 use crate::fields::ExpectedType as T;
 use polylogue_model::JsonExt;

@@ -16,16 +16,15 @@
 //! and their parent session, and the rest is accounted as copied.
 
 use polylogue_model::JsonExt;
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 3;
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 4);
 
-parser_modules! {
-    mod fields;
-    mod index;
-    mod items;
-    mod usage;
-    mod header;
-}
+mod fields;
+mod header;
+mod index;
+mod items;
+mod usage;
 
 pub mod database;
 
@@ -116,7 +115,11 @@ fn local_references(
 }
 
 /// A rollout is named by the session its first record states
-/// (`codex:rollout:<session id>`), wherever Codex moves or compresses it.
+/// (`codex:rollout:<session id>`), wherever Codex moves or compresses it. A
+/// later page of a paginated thread, whose header continues the thread's own
+/// history up to a record (`history_base`), is its own input named by that
+/// record too (`codex:rollout:<session id>:page:<record>`): two files of one
+/// thread are never one input's rewrites of each other.
 pub const ROLLOUT_ID: crate::origin::ProviderId = crate::origin::ProviderId {
     named: |path| matches!(File::from_path(path), Some(File::Rollout { .. })),
     read: |reader| {
@@ -212,6 +215,12 @@ impl File {
             "session_index.jsonl" => Some(Self::SessionIndex),
             _ => {
                 let stem = name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
+                // A later page of a paginated thread is
+                // `rollout-<time>-<thread>_<page>`: the thread precedes the page.
+                let stem = match stem.rsplit_once('_') {
+                    Some((thread, page)) if page.len() == 36 => thread,
+                    _ => stem,
+                };
                 // `rollout-<time>-<uuid>`: the ASCII UUID occupies the last 36 bytes.
                 let thread = stem
                     .len()
@@ -222,6 +231,28 @@ impl File {
                 Some(Self::Rollout { thread })
             }
         }
+    }
+}
+
+/// Who wrote a user message of `session` that a rollout holds: a
+/// subagent's own prompts are the delegating agent's, and a thread started
+/// without a terminal took its prompts from a program, whose source is
+/// unknown (`None`). A message copied from a parent keeps its kind.
+fn prompt_writer(
+    parser_state: &ParserState,
+    session: &SessionId,
+    kind: PromptKind,
+) -> Option<PromptKind> {
+    let own = parser_state.session.as_ref().filter(|s| s.id == *session);
+    if !matches!(kind, PromptKind::Prose | PromptKind::Command) || own.is_none() {
+        return Some(kind);
+    }
+    if own.is_some_and(|s| s.kind == SessionKind::Subagent) {
+        Some(PromptKind::Model)
+    } else if parser_state.supplied_prompts {
+        None
+    } else {
+        Some(kind)
     }
 }
 
@@ -270,10 +301,15 @@ pub(crate) struct ParserState {
     copied_history_complete: bool,
     /// The last copied item, where the child branched.
     branch_point: Option<MessageId>,
-    /// The subagent threads whose `started` activity has stated a spawn.
+    /// The running subagent threads whose `started` activity has stated a
+    /// spawn; a child leaves when its `completed` activity arrives.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     spawned: BTreeSet<String>,
     model: Option<String>,
+    /// The thread runs without a terminal (`codex exec`): the program that
+    /// started it supplied its prompts, so who wrote them is unknown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    supplied_prompts: bool,
     #[serde(default)]
     usage: usage::Observer,
     #[serde(default)]
@@ -428,6 +464,8 @@ impl Rollout {
             );
             return self.event(parser_state, p, "session_meta", at, out);
         }
+        parser_state.supplied_prompts =
+            p.str("source") == Some("exec") || p.str("originator") == Some("codex_exec");
         let subagent = p.str("thread_source").filter(|s| !s.is_empty()) == Some("subagent")
             || p.get("source").and_then(|s| s.get("subagent")).is_some();
         let kind = if subagent {
@@ -805,7 +843,11 @@ impl Rollout {
                 let content = item.get("content").unwrap_or(&Json::Null);
                 let blocks = items::message_blocks(content, &mut out.blobs);
                 match item.str("role").filter(|s| !s.is_empty()) {
-                    Some("user") => (Role::User, Some(items::prompt_kind(content)), blocks),
+                    Some("user") => (
+                        Role::User,
+                        prompt_writer(parser_state, session, items::prompt_kind(content)),
+                        blocks,
+                    ),
                     Some("assistant") => (Role::Assistant, None, blocks),
                     _ => (Role::System, None, blocks),
                 }
@@ -1081,6 +1123,13 @@ impl Rollout {
                 RecordOutcome::Used
             }
             "SubAgentActivity" => {
+                // A completed child is closed: forgetting it keeps the
+                // carried state to the children still running.
+                if item.str("kind") == Some("completed")
+                    && let Some(child) = item.str("agent_thread_id").and_then(session_id)
+                {
+                    parser_state.spawned.remove(&child.to_string());
+                }
                 // An interaction may name the current agent's parent or peer.
                 if item.str("kind") == Some("started")
                     && let (Some(parent), Some(child)) = (

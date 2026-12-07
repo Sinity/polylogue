@@ -15,14 +15,13 @@
 //! once. Copying is recorded independently of explicit provider links.
 
 use polylogue_model::JsonExt;
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 2);
 pub const ORIGIN: &str = "claude-code";
 
-parser_modules! {
-    mod blocks;
-    mod fields;
-}
+mod blocks;
+mod fields;
 
 pub mod side;
 
@@ -175,8 +174,6 @@ pub(crate) struct ParserState {
     sidechains: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     open_tasks: BTreeMap<String, BTreeMap<String, String>>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    subagent_prompt_seen: bool,
 }
 
 impl ParserState {
@@ -702,6 +699,7 @@ impl ClaudeCode {
         let content = msg.get("content").unwrap_or(&Json::Null);
         let mut blocks = blocks::blocks(v, content, &mut out.blobs);
         let end = range(record).1;
+        let copied = fork.is_some();
         let (id, id_kind) = if let Some((parent, message)) = fork {
             let child = child.expect("a copy has a named child");
             out.prefix_members.push(polylogue_model::PrefixMember {
@@ -738,17 +736,17 @@ impl ClaudeCode {
             parser_state.record_tasks(&session, &blocks);
         }
         let prompt_kind = if role == Role::User {
+            // A subagent's prompts come from the agent that started it: its
+            // opening prompt, a fork's boilerplate and directive, and later
+            // messages that agent sends. A record copied from the parent
+            // keeps the parent's writer.
             let own_subagent = session_kind == SessionKind::Subagent
                 && matches!(&self.file, File::Subagent { stem } if stem == session.native().as_str());
-            let delegated = sidechain_start
-                || session_kind == SessionKind::Subagent
-                    && (written_parent(v).is_none()
-                        || own_subagent && !parser_state.subagent_prompt_seen);
-            let kind = prompt_kind(v, content, session_kind, delegated);
-            if own_subagent && kind.is_some_and(|kind| !kind.is_harness()) {
-                parser_state.subagent_prompt_seen = true;
-            }
-            kind
+            let delegated = !copied
+                && (sidechain_start
+                    || session_kind == SessionKind::Subagent
+                        && (written_parent(v).is_none() || own_subagent));
+            prompt_kind(v, content, session_kind, delegated)
         } else {
             None
         };
@@ -891,6 +889,8 @@ impl ClaudeCode {
 }
 
 /// Explicit authorship wins over the position of the prompt in the file.
+/// `None` when the writer is unknown: a prompt a program supplied through
+/// the SDK, which may relay a person's words or another agent's.
 fn prompt_kind(
     v: &Json,
     content: &Json,
@@ -902,11 +902,15 @@ fn prompt_kind(
     }
     let kind = blocks::prompt_kind(v, content);
     let human = v.pointer("/origin/kind").and_then(Json::as_str) == Some("human");
+    let written = matches!(kind, PromptKind::Prose | PromptKind::Command);
     if kind == PromptKind::Prose && session_kind == SessionKind::Compaction && !human {
         return None;
     }
-    if delegated && !human && matches!(kind, PromptKind::Prose | PromptKind::Command) {
+    if delegated && !human && written {
         return Some(PromptKind::Model);
+    }
+    if !human && written && v.str("promptSource") == Some("sdk") {
+        return None;
     }
     Some(kind)
 }
@@ -1692,10 +1696,7 @@ impl ClaudeCode {
             };
             // An embedded message is named and joined like one in the
             // agent's own file; nothing carries over.
-            let mut embedded_state = ParserState {
-                subagent_prompt_seen: written_parent(&embedded).is_some(),
-                ..ParserState::default()
-            };
+            let mut embedded_state = ParserState::default();
             let embedded_session = agent.record_session(&embedded_state, &embedded);
             let embedded_record = Decoded {
                 record,

@@ -2,10 +2,6 @@
 use super::*;
 use crate::export::ItemSink;
 
-pub const VERSION: u32 = 1;
-
-parser_modules! {}
-
 #[derive(serde::Deserialize, serde::Serialize)]
 struct RecordedSpan {
     parent: Option<String>,

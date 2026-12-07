@@ -191,8 +191,8 @@ fn every_declaration_checks_its_parse_version() {
         .filter(|o| o.support == polylogue_sources::Support::Parsed)
     {
         assert!(
-            !origin.modules.is_empty(),
-            "{} declares no modules",
+            !origin.parts.is_empty(),
+            "{} declares no parser parts",
             origin.name
         );
         let dir = examples().join(origin.name);
@@ -235,7 +235,7 @@ fn every_declaration_checks_its_parse_version() {
         if let Some(previous) = saved.get(origin.name) {
             assert!(
                 previous.1 == tuple.1 || previous.0 != tuple.0,
-                "{} output changed without a parser module version bump",
+                "{} output changed without a parser part version raise",
                 origin.name
             );
         }
@@ -243,6 +243,6 @@ fn every_declaration_checks_its_parse_version() {
     }
     assert_eq!(
         current, saved,
-        "review changed output against the input format, bump its parser module version, and update parse_versions.json"
+        "review changed output against the input format, raise its parser part's version, and update parse_versions.json"
     );
 }

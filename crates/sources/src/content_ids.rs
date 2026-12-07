@@ -18,10 +18,9 @@
 //! record (`<session>~<role>-<hash>@<position>`), and the number is settled
 //! when the chain's parse is formed ([`crate::chain_names`]).
 
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
-
-parser_modules! {}
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("content-names", 2);
 
 use polylogue_model::{MessageId, Role, SessionId};
 use serde::Serialize;

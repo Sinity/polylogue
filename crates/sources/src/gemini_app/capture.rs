@@ -19,11 +19,6 @@
 //! by the repeated-turn rule (docs/measures.md). Everything else in a turn
 //! stays in the stored capture.
 
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
-
-parser_modules! {}
-
 use super::ORIGIN;
 use crate::RecordOutcome;
 use crate::document::{Sink, message_id, session_id};

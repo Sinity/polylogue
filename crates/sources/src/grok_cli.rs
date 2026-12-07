@@ -10,10 +10,9 @@
 //! run stopped before that message.
 
 use polylogue_model::JsonExt;
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
-
-parser_modules! {}
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("grok-cli", 1);
 
 use crate::document::{first_key, session_id, text_of};
 use crate::fields::ExpectedType as T;

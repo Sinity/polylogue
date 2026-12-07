@@ -35,6 +35,8 @@ struct Counts {
     bytes: u64,
     counts: RecordCounts,
     messages: u64,
+    /// Messages by who wrote them (`written_by`).
+    written_by: BTreeMap<String, u64>,
     documents: u64,
     events: u64,
     links: u64,
@@ -179,6 +181,16 @@ fn scan_reader(parser: &Parse, mut reader: impl Read) -> ScannedInput {
             .unwrap_or_else(|error| panic!("settling names: {error}"));
             counts.counts.merge(&step.counts);
             counts.messages += step.output.messages.len() as u64;
+            for row in &step.output.messages {
+                *counts
+                    .written_by
+                    .entry(
+                        polylogue_model::WrittenBy::of(&row.message)
+                            .as_str()
+                            .to_owned(),
+                    )
+                    .or_default() += 1;
+            }
             counts.documents += step.output.documents.len() as u64;
             counts.events += step.output.events.len() as u64;
             counts.links += step.output.links.len() as u64;
@@ -274,6 +286,9 @@ fn run(selection: input::Selection) -> (serde_json::Value, bool) {
         total.bytes += result.counts.bytes;
         total.counts.merge(&result.counts.counts);
         total.messages += result.counts.messages;
+        for (writer, count) in &result.counts.written_by {
+            *total.written_by.entry(writer.clone()).or_default() += count;
+        }
         total.documents += result.counts.documents;
         total.events += result.counts.events;
         total.links += result.counts.links;
@@ -298,6 +313,7 @@ fn run(selection: input::Selection) -> (serde_json::Value, bool) {
             "unreadable": total.counts.unreadable.values().sum::<u64>(),
             "messages": total.messages, "documents": total.documents, "events": total.events, "links": total.links, "prefix_copies": total.prefix_copies,"prefix_members":total.prefix_members,
             "background_updates": total.background, "sessions": total.sessions,
+            "messages_by_writer": total.written_by,
             "skipped_by_reason": top(&total.counts.skipped),
             "unreadable_by_reason": top(&total.counts.unreadable),
             "unread_fields": top(&total.counts.unread_fields),

@@ -1,11 +1,8 @@
 //! Helpers shared by the parsers of whole documents (exports, captures):
 //! a running position for the rows they emit, and small JSON readers.
 
-/// Parse version of these shared helpers. Every origin's parse version
-/// includes it, so raise it when what any helper returns changes.
-pub const VERSION: u32 = 1;
-
-parser_modules! {}
+/// This module is versioned with [`crate::parse::PART`].
+pub const PART: crate::origin::ParserPart = crate::parse::PART;
 
 use crate::Records;
 use crate::parse::Output;

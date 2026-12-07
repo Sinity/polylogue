@@ -4,10 +4,9 @@
 //! rebuild gives every session the same repository.
 
 use polylogue_model::JsonExt;
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
-
-parser_modules! {}
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("repo-lookup", 1);
 
 use crate::parse::{DocumentParser, Output, Parse};
 use crate::{RecordOutcome, Records};

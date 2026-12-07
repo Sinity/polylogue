@@ -1,7 +1,11 @@
 //! Current bundle records, framed one record at a time.
-pub const VERSION: u32 = 1;
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("polylogue-bundle", 1);
+/// The bundle record format, versioned where the model defines it.
+pub const FORMAT: crate::origin::ParserPart =
+    crate::origin::ParserPart::new("bundle-format", polylogue_model::bundle::VERSION);
 
-parser_modules! {}
 pub const ORIGIN: &str = "polylogue-bundle";
 use crate::RecordOutcome;
 use crate::document::Sink;

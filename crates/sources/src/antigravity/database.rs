@@ -10,9 +10,11 @@ use crate::{RecordOutcome, Records};
 use polylogue_model::{Event, Json, JsonExt, Link, LinkKind, Session, SessionKind, TitleSource};
 use std::path::Path;
 
-pub const VERSION: u32 = 1;
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart =
+    crate::origin::ParserPart::new("antigravity-database", 1);
 
-parser_modules! {}
 pub const LOCATIONS: &[&str] = &[".gemini/antigravity-cli/conversation_summaries.db"];
 
 pub fn is_database(path: &Path) -> bool {

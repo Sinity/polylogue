@@ -293,3 +293,32 @@ fn a_document_starts_after_a_byte_order_mark_and_spans_the_whole_input() {
     assert_eq!(step.output.events[0].range, Some((0, 5)));
     assert_eq!(step.consumed, 5);
 }
+
+/// A finished input whose capture never completes (part of the log's first
+/// line, or an unframed capture whose JSON stops) is one unreadable record
+/// covering its bytes; the same bytes of an input that can still grow wait.
+#[test]
+fn a_finished_incomplete_capture_is_one_unreadable_record() {
+    let parser = Parse::CaptureLog(Box::new(EmptyDocument));
+    for bytes in [
+        &polylogue_model::capture_log::MAGIC[..1],
+        b"{".as_slice(),
+        br#"{"capture_id":"#.as_slice(),
+    ] {
+        let (steps, _) = parser.steps(None, bytes, 0, true).unwrap();
+        let [step] = steps.as_slice() else {
+            panic!("one step for {bytes:?}")
+        };
+        assert_eq!(
+            (
+                step.consumed,
+                step.counts.records,
+                step.counts.unreadable.values().sum::<u64>()
+            ),
+            (bytes.len() as u64, 1, 1),
+            "{bytes:?}"
+        );
+        let (waiting, _) = parser.steps(None, bytes, 0, false).unwrap();
+        assert_eq!(waiting[0].consumed, 0, "{bytes:?}");
+    }
+}

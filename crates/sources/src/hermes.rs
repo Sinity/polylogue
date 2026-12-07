@@ -1,19 +1,18 @@
 //! Hermes state rows, read from one stored row dump. Session facts
 //! and record identities are metadata; message bodies are decoded one at a time.
 use polylogue_model::JsonExt;
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hermes", 1);
 
 pub mod snapshot;
 
-parser_modules! {
-    mod identity;
-    mod message;
-    mod observer;
-    mod outcome;
-    mod trajectory;
-    mod verification;
-}
+mod identity;
+mod message;
+mod observer;
+mod outcome;
+mod trajectory;
+mod verification;
 
 use crate::fields::ExpectedType as T;
 

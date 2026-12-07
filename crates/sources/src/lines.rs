@@ -2,10 +2,8 @@
 //! its newline is not a record yet and is left for the next append, unless the input is
 //! finished (an import, an export member): then the end of the bytes ends the last record.
 
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
-
-parser_modules! {}
+/// This module is versioned with [`crate::parse::PART`].
+pub const PART: crate::origin::ParserPart = crate::parse::PART;
 
 use crate::document::after_byte_order_mark;
 

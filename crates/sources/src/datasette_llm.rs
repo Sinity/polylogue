@@ -16,9 +16,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 pub const ORIGIN: &str = "llm";
-pub const VERSION: u32 = 1;
-
-parser_modules! {}
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("datasette-llm", 1);
 
 pub fn is_database(path: &Path) -> bool {
     path.file_name()

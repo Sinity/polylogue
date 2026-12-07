@@ -386,63 +386,55 @@ impl Capture {
 /// ID, or `None` when that session cannot be resumed on its own.
 pub type Resume = fn(&str) -> Option<Vec<String>>;
 
-/// One module contributing to an origin's reading.
-#[derive(Debug, Clone, Copy)]
-pub struct ParserModule {
+/// A part of the parsers with its own version: one origin's parser, or a
+/// piece several parsers share. Its name is written beside the code it
+/// versions and never derived from where that code lives, so moving or
+/// renaming a module changes no stored parser version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParserPart {
+    /// Lowercase words joined by hyphens; never holds `=` or `,`.
     pub name: &'static str,
     pub version: u32,
 }
 
-/// Every origin's parse version includes it: raise it when a change to these
-/// declarations changes the rows parsers write.
-pub const VERSION: u32 = 1;
+impl ParserPart {
+    pub const fn new(name: &'static str, version: u32) -> Self {
+        Self { name, version }
+    }
+}
 
-parser_modules! {}
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: ParserPart = ParserPart::new("origin-table", 1);
 
-macro_rules! modules {
-    (@entry $name:expr, $module:path) => {
-        ParserModule {
-            name: $name,
-            version: { use $module as parser; parser::VERSION },
-        }
+/// The command line reader every parser classifies prompts with.
+const COMMANDS: ParserPart = ParserPart::new("commands", polylogue_model::command::VERSION);
+
+/// The parts an origin's parser is made of: the shared record readers and
+/// command reader, then (for an origin with a parser) content names, the
+/// export reader and this table, then the origin's own parts.
+macro_rules! parts {
+    (@no_parser $($part:expr),* $(,)?) => {
+        &[crate::parse::PART, COMMANDS, $($part),*]
     };
-    (@children source $module:path) => {{ use $module as parser; parser::MODULES }};
-    (@children external $module:path) => { &[] };
-    (@list $($kind:ident $name:expr => $module:path),* $(,)?) => {
-        parser_modules!(@join
-            &[$(modules!(@entry $name, $module)),*],
-            $(modules!(@children $kind $module)),*
-        )
+    ($($part:expr),* $(,)?) => {
+        &[
+            crate::parse::PART,
+            COMMANDS,
+            crate::content_ids::PART,
+            crate::export::PART,
+            PART,
+            $($part),*
+        ]
     };
-    (@base $($kind:ident $name:expr => $module:path),* $(,)?) => { modules!(@list
-        source "parse" => crate::parse,
-        source "lines" => crate::lines,
-        source "records" => crate::records,
-        source "fields" => crate::fields,
-        source "document" => crate::document,
-        source "time" => crate::time,
-        external "command" => polylogue_model::command,
-        $($kind $name => $module),*
-    ) };
-    (@no_parser $module:path) => { modules!(@base
-        source concat!(stringify!($module), "::VERSION") => $module
-    ) };
-    ($($module:path),* $(,)?) => { modules!($($module),*;) };
-    ($($module:path),*; $($external:path),* $(,)?) => { modules!(@base
-        source "content_ids" => crate::content_ids,
-        source "chain_names" => crate::chain_names,
-        source "export" => crate::export,
-        source "origin" => crate::origin,
-        $(source concat!(stringify!($module), "::VERSION") => $module,)*
-        $(external concat!(stringify!($external), "::VERSION") => $external),*
-    ) };
-
 }
 
 /// One origin's whole declaration: where its files live, how they are
 /// recognized, parsed, resumed and collected.
 pub struct OriginSpec {
-    pub modules: &'static [ParserModule],
+    /// The parts of the parsers that read this origin's inputs, each with
+    /// its version: together they are the parser version of its chains.
+    pub parts: &'static [ParserPart],
     pub name: &'static str,
     pub support: Support,
     pub arrival: Arrival,
@@ -594,16 +586,18 @@ pub struct LinkPrefix {
 }
 
 impl OriginSpec {
-    /// Stable, ordered tuple of module names and versions.
+    /// The parser version of this origin's chains: its parts' names and
+    /// numbers in declaration order (`record-readers=1,…,codex=4`).
     pub fn parse_version(&self) -> String {
-        let modules = if self.support == Support::NoParser && self.capture.is_row_dump() {
-            modules!(@no_parser crate::row_dump)
-        } else {
-            self.modules
-        };
-        modules
+        let parts: &[ParserPart] =
+            if self.support == Support::NoParser && self.capture.is_row_dump() {
+                parts!(@no_parser crate::row_dump::PART)
+            } else {
+                self.parts
+            };
+        parts
             .iter()
-            .map(|m| format!("{}={}", m.name, m.version))
+            .map(|part| format!("{}={}", part.name, part.version))
             .collect::<Vec<_>>()
             .join(",")
     }
@@ -697,7 +691,7 @@ fn opens_nothing(_: &Path) -> Option<Parse> {
 
 /// The fields most live origins share; each declaration names what differs.
 const LIVE: OriginSpec = OriginSpec {
-    modules: &[],
+    parts: &[],
     name: "",
     support: Support::Parsed,
     arrival: Arrival::Live,
@@ -733,7 +727,7 @@ const IMPORTED: OriginSpec = OriginSpec {
 
 const CLAUDE_CODE: OriginSpec = OriginSpec {
     name: crate::claude_code::ORIGIN,
-    modules: modules!(crate::claude_code, crate::inline_bytes),
+    parts: parts!(crate::claude_code::PART, crate::inline_bytes::PART),
     root: crate::claude_code::ROOT,
     locations: crate::claude_code::LOCATIONS,
     recognize: crate::claude_code::recognize,
@@ -748,10 +742,10 @@ pub static ORIGINS: &[OriginSpec] = &[
     CLAUDE_CODE,
     OriginSpec {
         name: "claude-code-side",
-        modules: modules!(
-            crate::claude_code,
-            crate::claude_code::side,
-            crate::inline_bytes
+        parts: parts!(
+            crate::claude_code::PART,
+            crate::claude_code::side::PART,
+            crate::inline_bytes::PART
         ),
         root: crate::claude_code::ROOT,
         locations: crate::claude_code::side::SIDE_LOCATIONS,
@@ -762,10 +756,10 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         name: "claude-code-history",
-        modules: modules!(
-            crate::claude_code,
-            crate::claude_code::side,
-            crate::inline_bytes
+        parts: parts!(
+            crate::claude_code::PART,
+            crate::claude_code::side::PART,
+            crate::inline_bytes::PART
         ),
         root: crate::claude_code::ROOT,
         locations: crate::claude_code::side::HISTORY_LOCATIONS,
@@ -787,7 +781,11 @@ pub static ORIGINS: &[OriginSpec] = &[
         },
         local_references: Some(crate::codex::LOCAL_REFERENCES),
         name: "codex",
-        modules: modules!(crate::codex, crate::hook_spool, crate::inline_bytes),
+        parts: parts!(
+            crate::codex::PART,
+            crate::hook_spool::PART,
+            crate::inline_bytes::PART
+        ),
         input_identity: InputIdentity::ProviderId(crate::codex::ROLLOUT_ID),
         root: crate::codex::ROOT,
         locations: crate::codex::LOCATIONS,
@@ -800,12 +798,12 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         name: "codex-database",
-        modules: modules!(
-            crate::codex,
-            crate::codex::database,
-            crate::hook_spool,
-            crate::row_dump,
-            crate::inline_bytes
+        parts: parts!(
+            crate::codex::PART,
+            crate::codex::database::PART,
+            crate::hook_spool::PART,
+            crate::row_dump::PART,
+            crate::inline_bytes::PART
         ),
         root: crate::codex::database::ROOT,
         locations: crate::codex::database::LOCATIONS,
@@ -818,7 +816,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         name: "gemini-cli",
-        modules: modules!(crate::gemini_cli),
+        parts: parts!(crate::gemini_cli::PART),
         locations: crate::gemini_cli::LOCATIONS,
         recognize: crate::gemini_cli::recognize,
         open: crate::gemini_cli::open,
@@ -827,7 +825,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         name: "antigravity",
-        modules: modules!(crate::antigravity, crate::antigravity::cli),
+        parts: parts!(crate::antigravity::PART, crate::antigravity::cli::PART),
         locations: crate::antigravity::LOCATIONS,
         recognize: crate::antigravity::recognize,
         open: crate::antigravity::open,
@@ -835,7 +833,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         name: "antigravity-database",
-        modules: modules!(crate::antigravity::database, crate::row_dump),
+        parts: parts!(crate::antigravity::database::PART, crate::row_dump::PART),
         locations: crate::antigravity::database::LOCATIONS,
         capture: Capture::RowDump {
             is_input: crate::antigravity::database::is_row_dump,
@@ -846,7 +844,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         name: "antigravity-exports",
-        modules: modules!(crate::antigravity, crate::antigravity::cli),
+        parts: parts!(crate::antigravity::PART, crate::antigravity::cli::PART),
         arrival: Arrival::Spool,
         route: Route::Capture,
         root: Root::STATE,
@@ -863,7 +861,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             holds_package: always,
         },
         name: "hermes",
-        modules: modules!(crate::hermes, crate::row_dump),
+        parts: parts!(crate::hermes::PART, crate::row_dump::PART),
         root: crate::locations::HERMES_ROOT,
         locations: crate::hermes::LOCATIONS,
         capture: Capture::RowDump {
@@ -876,7 +874,11 @@ pub static ORIGINS: &[OriginSpec] = &[
     OriginSpec {
         import: Import::NOT_IMPORTED,
         name: crate::hermes::snapshot::ORIGIN,
-        modules: modules!(crate::hermes::snapshot, crate::hermes, crate::row_dump),
+        parts: parts!(
+            crate::hermes::snapshot::PART,
+            crate::hermes::PART,
+            crate::row_dump::PART
+        ),
         route: Route::Capture,
         root: crate::locations::HERMES_ROOT,
         locations: crate::hermes::snapshot::LOCATIONS,
@@ -886,7 +888,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         name: "grok-cli",
-        modules: modules!(crate::grok_cli),
+        parts: parts!(crate::grok_cli::PART),
         locations: crate::grok_cli::LOCATIONS,
         recognize: crate::grok_cli::recognize,
         open: crate::grok_cli::open,
@@ -894,7 +896,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         name: "polylogue-repo-lookup",
-        modules: modules!(crate::repo_lookup),
+        parts: parts!(crate::repo_lookup::PART),
         arrival: Arrival::Spool,
         route: Route::Recorded,
         root: Root::STATE,
@@ -905,7 +907,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         name: crate::hook_spool::ORIGIN,
-        modules: modules!(crate::hook_spool),
+        parts: parts!(crate::hook_spool::PART),
         arrival: Arrival::Spool,
         route: Route::Recorded,
         root: Root::STATE,
@@ -917,14 +919,14 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         name: crate::browser_capture::ORIGIN,
-        modules: modules!(
-            crate::browser_capture,
-            crate::chatgpt,
-            crate::claude_ai,
-            crate::codex_cloud,
-            crate::gemini_app,
-            crate::grok,
-            crate::inline_bytes
+        parts: parts!(
+            crate::browser_capture::PART,
+            crate::chatgpt::PART,
+            crate::claude_ai::PART,
+            crate::codex_cloud::PART,
+            crate::gemini_app::PART,
+            crate::grok::PART,
+            crate::inline_bytes::PART
         ),
         arrival: Arrival::Spool,
         route: Route::Capture,
@@ -948,7 +950,7 @@ pub static ORIGINS: &[OriginSpec] = &[
     OriginSpec {
         import: Import::NOT_IMPORTED,
         name: crate::datasette_llm::ORIGIN,
-        modules: modules!(crate::datasette_llm, crate::row_dump),
+        parts: parts!(crate::datasette_llm::PART, crate::row_dump::PART),
         root: Root {
             env: None,
             default: ".config/io.datasette.llm",
@@ -1006,7 +1008,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             holds_package: always,
         },
         name: crate::codex_cloud::ORIGIN,
-        modules: modules!(crate::codex_cloud),
+        parts: parts!(crate::codex_cloud::PART),
         recognize: crate::codex_cloud::recognize,
         open: crate::codex_cloud::open,
         ..IMPORTED
@@ -1021,7 +1023,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             holds_package: always,
         },
         name: "aider",
-        modules: modules!(crate::aider),
+        parts: parts!(crate::aider::PART),
         recognize: crate::aider::recognize,
         open: crate::aider::open,
         ..IMPORTED
@@ -1035,7 +1037,10 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         name: crate::polylogue_bundle::ORIGIN,
-        modules: modules!(crate::polylogue_bundle; polylogue_model::bundle),
+        parts: parts!(
+            crate::polylogue_bundle::PART,
+            crate::polylogue_bundle::FORMAT
+        ),
         route: Route::Copy,
         recognize: crate::polylogue_bundle::recognize,
         open: crate::polylogue_bundle::open,
@@ -1051,7 +1056,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             holds_package: always,
         },
         name: "chatgpt",
-        modules: modules!(crate::chatgpt),
+        parts: parts!(crate::chatgpt::PART),
         recognize: crate::chatgpt::recognize,
         open: crate::chatgpt::open,
         web: Some(WebChat {
@@ -1084,7 +1089,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             holds_package: |path| !crate::claude_ai::project_path(path),
         },
         name: "claude-ai",
-        modules: modules!(crate::claude_ai, crate::inline_bytes),
+        parts: parts!(crate::claude_ai::PART, crate::inline_bytes::PART),
         recognize: crate::claude_ai::recognize,
         open: crate::claude_ai::open,
         web: Some(WebChat {
@@ -1108,7 +1113,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             holds_package: always,
         },
         name: "claude-design",
-        modules: modules!(crate::claude_ai, crate::inline_bytes),
+        parts: parts!(crate::claude_ai::PART, crate::inline_bytes::PART),
         recognize: crate::claude_ai::recognize_design,
         open: crate::claude_ai::open_design,
         ..IMPORTED
@@ -1123,7 +1128,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             holds_package: always,
         },
         name: crate::ai_studio::ORIGIN,
-        modules: modules!(crate::ai_studio, crate::inline_bytes),
+        parts: parts!(crate::ai_studio::PART, crate::inline_bytes::PART),
         arrival: Arrival::Spool,
         route: Route::Capture,
         root: Root::STATE,
@@ -1182,7 +1187,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             holds_package: always,
         },
         name: crate::gemini_app::ORIGIN,
-        modules: modules!(crate::gemini_app),
+        parts: parts!(crate::gemini_app::PART),
         recognize: crate::gemini_app::recognize,
         open: crate::gemini_app::open,
         web: Some(WebChat {
@@ -1206,7 +1211,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             holds_package: always,
         },
         name: "grok",
-        modules: modules!(crate::grok),
+        parts: parts!(crate::grok::PART),
         recognize: crate::grok::recognize,
         open: crate::grok::open,
         web: Some(WebChat {
@@ -1227,7 +1232,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             holds_package: always,
         },
         name: crate::otel_genai::ORIGIN,
-        modules: modules!(crate::otel_genai),
+        parts: parts!(crate::otel_genai::PART),
         recognize: crate::otel_genai::recognize,
         open: crate::otel_genai::open,
         ..IMPORTED
@@ -1239,7 +1244,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             holds_package: always,
         },
         name: crate::openrouter::ORIGIN,
-        modules: modules!(crate::openrouter),
+        parts: parts!(crate::openrouter::PART),
         recognize: crate::openrouter::recognize,
         open: crate::openrouter::open,
         ..IMPORTED
@@ -1253,7 +1258,7 @@ pub static ORIGINS: &[OriginSpec] = &[
             holds_package: always,
         },
         name: crate::openai_chat::ORIGIN,
-        modules: modules!(crate::openai_chat),
+        parts: parts!(crate::openai_chat::PART),
         recognize: crate::openai_chat::recognize,
         open: crate::openai_chat::open,
         ..IMPORTED

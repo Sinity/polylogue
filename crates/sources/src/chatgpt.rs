@@ -17,10 +17,9 @@
 
 use crate::document::first_byte;
 use polylogue_model::JsonExt;
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
-
-parser_modules! {}
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("chatgpt", 2);
 
 use crate::fields::ExpectedType as T;
 pub mod assets;
@@ -351,6 +350,28 @@ fn conversation_with_sessions(
             .unwrap_or("?")
             .to_owned();
         sink.records.fields(&kind, msg, &MESSAGE_FIELDS);
+        if let Some(answer) = tree.streamed_tail_of(node_id) {
+            // The node stands for the answer whose end it repeats, for any
+            // child or leaf that names it.
+            if let (Some(name), Some(target)) = (
+                tree.message_native(node_id)
+                    .and_then(|name| message_id(ORIGIN, name)),
+                message_id(ORIGIN, answer),
+            ) {
+                let offset = sink.position();
+                sink.out.aliases.push(polylogue_model::Alias {
+                    offset,
+                    end: offset + 1,
+                    name,
+                    target: Some(target),
+                });
+            }
+            sink.records.record(
+                &kind,
+                &RecordOutcome::skipped("a hidden copy of the end of the answer before it"),
+            );
+            continue;
+        }
         match message(&sid, node_id, msg, &tree, default_model.as_deref()) {
             Ok(m) => {
                 // The same parse as the stored time, so a string time
@@ -546,6 +567,36 @@ impl<'a> Tree<'a> {
             .get(node)?
             .pointer("/message/author/role")?
             .as_str()
+    }
+
+    /// The answer a node repeats the end of, when it is a copy ChatGPT writes
+    /// while it streams a long answer: an assistant message on the `final`
+    /// channel, hidden from the conversation, whose parent is the answer
+    /// itself, an assistant message on the `final` channel of the same turn
+    /// exchange. Later captures of the conversation no longer hold the copy.
+    fn streamed_tail_of(&self, node: &str) -> Option<&str> {
+        let message = |n: &str| self.nodes.get(n)?.get("message").filter(|m| !m.is_null());
+        let final_answer = |m: &Json| {
+            m.pointer("/author/role").and_then(Json::as_str) == Some("assistant")
+                && m.str("channel") == Some("final")
+        };
+        let copy = message(node)?;
+        let meta = copy.get("metadata")?;
+        if !final_answer(copy) || meta.bool("is_visually_hidden_from_conversation") != Some(true) {
+            return None;
+        }
+        let parent = self.parent(node)?;
+        let answer = message(parent)?;
+        let exchange = meta.str("turn_exchange_id").filter(|s| !s.is_empty())?;
+        (final_answer(answer)
+            && answer.pointer("/metadata/is_visually_hidden_from_conversation")
+                != Some(&Json::Bool(true))
+            && answer
+                .pointer("/metadata/turn_exchange_id")
+                .and_then(Json::as_str)
+                == Some(exchange))
+        .then(|| self.message_native(parent))
+        .flatten()
     }
 
     /// The nearest node at or above `node` that holds a message.

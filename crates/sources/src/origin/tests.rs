@@ -73,14 +73,54 @@ fn only_session_tools_resume_and_take_bare_ids() {
 fn capture_only_database_reading_tracks_metadata_parser_and_shared_readers() {
     let origin = by_name("tool-database").unwrap();
     assert_eq!(origin.support, Support::NoParser);
-    let version = origin.parse_version();
-    assert!(version.contains(&format!(
-        "crate::row_dump::VERSION={}",
-        crate::row_dump::VERSION
-    )));
-    assert!(version.contains(&format!("fields={}", crate::fields::VERSION)));
-    assert!(version.contains(&format!("parse={}", crate::parse::VERSION)));
+    assert_eq!(
+        origin.parse_version(),
+        format!(
+            "record-readers={},commands={},row-dump={}",
+            crate::parse::PART.version,
+            polylogue_model::command::VERSION,
+            crate::row_dump::PART.version
+        )
+    );
     assert!(by_name("tool-context").unwrap().parse_version().is_empty());
+}
+
+/// A parser version is the list of declared part names and numbers, never
+/// a path into the source tree, so moving a module changes no stored
+/// version.
+#[test]
+fn parser_versions_are_declared_names_and_numbers() {
+    let mut names = std::collections::BTreeMap::new();
+    for origin in ORIGINS {
+        for part in origin.parts {
+            assert!(
+                !part.name.is_empty()
+                    && part
+                        .name
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "{}: part name {:?} is not lowercase words joined by hyphens",
+                origin.name,
+                part.name
+            );
+            let version = names.entry(part.name).or_insert(part.version);
+            assert_eq!(*version, part.version, "two parts are named {}", part.name);
+        }
+    }
+    assert_eq!(
+        by_name("codex").unwrap().parse_version(),
+        format!(
+            "record-readers={},commands={},content-names={},export-reader={},origin-table={},codex={},hook-spool={},inline-bytes={}",
+            crate::parse::PART.version,
+            polylogue_model::command::VERSION,
+            crate::content_ids::PART.version,
+            crate::export::PART.version,
+            PART.version,
+            crate::codex::PART.version,
+            crate::hook_spool::PART.version,
+            crate::inline_bytes::PART.version,
+        )
+    );
 }
 
 /// The extension's checked-in provider table is the registry's current output;
@@ -94,33 +134,35 @@ fn extension_origin_table_is_current() {
     );
 }
 
+/// Every parser module an origin's parser can reach belongs to a part the
+/// origin declares: its own module, its private children, the public
+/// children it names and every `crate::` module it references.
 #[test]
 fn parser_versions_include_referenced_modules() {
     use std::collections::BTreeSet;
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let parts = declared_parts(&root);
     let opens = declared_opens(include_str!("../origin.rs"));
     assert_eq!(opens.len(), ORIGINS.len());
     for (origin, open) in ORIGINS.iter().zip(opens) {
         let version = origin.parse_version();
-        let declared: BTreeSet<_> = version
+        let declared: BTreeSet<&str> = version
             .split(',')
-            .filter_map(|entry| entry.split_once('='))
-            .map(|(name, _)| {
-                name.strip_prefix("crate::")
-                    .or_else(|| name.strip_prefix("polylogue_sources::"))
-                    .unwrap_or(name)
-                    .trim_end_matches("::VERSION")
-                    .to_owned()
-            })
+            .filter_map(|entry| Some(entry.split_once('=')?.0))
             .collect();
-        if let Some(open) = open.strip_prefix("crate::") {
-            let (module, _) = open.rsplit_once("::").unwrap();
+        let check = |module: &str, by: &str| {
+            let part = part_of(&parts, module)
+                .unwrap_or_else(|| panic!("module {module} declares no parser part"));
             assert!(
-                declared.contains(module),
-                "{}: parser version is missing module {module}",
+                declared.contains(part),
+                "{}: parser version is missing part {part} of module {module} (reached from {by})",
                 origin.name
             );
+        };
+        if let Some(open) = open.strip_prefix("crate::") {
+            let (module, _) = open.rsplit_once("::").unwrap();
+            check(module, "its open function");
         } else {
             assert_eq!(
                 open, "opens_nothing,",
@@ -128,72 +170,56 @@ fn parser_versions_include_referenced_modules() {
                 origin.name
             );
         }
-        let mut files: Vec<_> = declared
+        let mut modules: Vec<String> = parts
             .iter()
-            .filter(|name| !name.starts_with("polylogue_model::") && *name != "command")
-            .map(|name| root.join(name.replace("::", "/")).with_extension("rs"))
+            .filter(|(module, declares)| {
+                !matches!(declares, Declared::Inherits)
+                    && part_of(&parts, module).is_some_and(|p| declared.contains(p))
+            })
+            .map(|(module, _)| module.clone())
             .collect();
         let mut read = BTreeSet::new();
-        while let Some(path) = files.pop() {
-            if !read.insert(path.clone()) {
+        while let Some(module) = modules.pop() {
+            if !read.insert(module.clone()) {
                 continue;
             }
+            let path = root.join(module.replace("::", "/")).with_extension("rs");
             let source = std::fs::read_to_string(&path).unwrap();
             let mut test_only = false;
             let mut references = String::new();
+            let mut public = Vec::new();
             for line in source.lines().map(str::trim) {
                 if line == "#[cfg(test)]" {
                     test_only = true;
                     continue;
                 }
-                if std::mem::take(&mut test_only) {
+                if std::mem::take(&mut test_only) || line.starts_with("//") {
                     continue;
                 }
-                if line.starts_with("//") {
-                    continue;
-                }
-                // A declaration outside the macro must not omit a child.
                 if let Some(child) = line.strip_prefix("mod ").and_then(|s| s.strip_suffix(';'))
                     && child != "tests"
                 {
-                    let child_path = path.with_extension("").join(child);
-                    let module = child_path
-                        .strip_prefix(&root)
-                        .unwrap()
-                        .to_str()
-                        .unwrap()
-                        .replace('/', "::");
-                    assert!(
-                        declared.contains(&module),
-                        "{}: parser version is missing module {module}",
-                        origin.name
-                    );
-                    files.push(child_path.with_extension("rs"));
+                    let child = format!("{module}::{child}");
+                    check(&child, &module);
+                    modules.push(child);
+                } else if let Some(child) = line
+                    .strip_prefix("pub mod ")
+                    .and_then(|s| s.strip_suffix(';'))
+                {
+                    public.push(child.to_owned());
                 }
-                references.push_str(line);
+                // Declaring a part names its type, which reads nothing.
+                references.push_str(&line.replace("crate::origin::ParserPart", "ParserPart"));
             }
-            for child in source
-                .lines()
-                .filter_map(|line| line.trim().strip_prefix("pub mod ")?.strip_suffix(';'))
-            {
+            for child in public {
                 if references.contains(&format!("{child}::")) {
-                    let child_path = path.with_extension("").join(child);
-                    let module = child_path
-                        .strip_prefix(&root)
-                        .unwrap()
-                        .to_str()
-                        .unwrap()
-                        .replace('/', "::");
-                    assert!(
-                        declared.contains(&module),
-                        "{}: parser version is missing module {module}",
-                        origin.name
-                    );
-                    files.push(child_path.with_extension("rs"));
+                    let child = format!("{module}::{child}");
+                    check(&child, &module);
+                    modules.push(child);
                 }
             }
             // Other origins in the registry do not contribute to this parser.
-            if path == root.join("origin.rs") {
+            if module == "origin" {
                 continue;
             }
             for reference in references.split("crate::").skip(1) {
@@ -202,30 +228,103 @@ fn parser_versions_include_referenced_modules() {
                     |group| group.split('}').next().unwrap().split(',').collect(),
                 );
                 for reference in names {
-                    let reference = reference.trim();
-                    let module: String = reference
+                    let reference: String = reference
+                        .trim()
                         .chars()
                         .take_while(|c| c.is_ascii_lowercase() || *c == '_')
                         .collect();
                     // Metadata readers use only the shared line interface.
                     if origin.support != Support::Parsed
-                        && module == "export"
-                        && path == root.join("parse.rs")
+                        && reference == "export"
+                        && module == "parse"
                     {
                         continue;
                     }
-                    if module.is_empty() || !root.join(&module).with_extension("rs").exists() {
-                        continue;
+                    if parts.contains_key(&reference) {
+                        check(&reference, &module);
+                        modules.push(reference);
                     }
-                    assert!(
-                        declared.contains(&module),
-                        "{}: parser version is missing module {module} (referenced by {})",
-                        origin.name,
-                        path.strip_prefix(&root).unwrap().display()
-                    );
                 }
             }
         }
+    }
+}
+
+/// What each module of the crate says about its parser part: its own name,
+/// another module whose part it shares, or nothing (it belongs to the part
+/// of the nearest module above it). Read from the source text, keyed by
+/// module path (`codex::items`).
+fn declared_parts(root: &Path) -> std::collections::BTreeMap<String, Declared> {
+    fn walk(dir: &Path, root: &Path, out: &mut std::collections::BTreeMap<String, Declared>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, root, out);
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs")
+                || path.file_stem().is_some_and(|s| s == "tests" || s == "lib")
+            {
+                continue;
+            }
+            let module = path
+                .with_extension("")
+                .strip_prefix(root)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace('/', "::");
+            if module.split("::").any(|segment| segment == "tests") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            let declared = source
+                .split("pub const PART: crate::origin::ParserPart =")
+                .nth(1)
+                .or_else(|| source.split("pub const PART: ParserPart =").nth(1))
+                .map(|rest| {
+                    let rest = rest.trim_start();
+                    match rest.split_once("ParserPart::new(\"") {
+                        Some((_, name))
+                            if !rest.starts_with("crate::")
+                                || rest.starts_with("crate::origin::") =>
+                        {
+                            Declared::Named(name.split('"').next().unwrap().to_owned())
+                        }
+                        _ => Declared::Shares(
+                            rest.trim_start_matches("crate::")
+                                .split("::PART")
+                                .next()
+                                .unwrap()
+                                .to_owned(),
+                        ),
+                    }
+                })
+                .unwrap_or(Declared::Inherits);
+            out.insert(module, declared);
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+enum Declared {
+    Named(String),
+    Shares(String),
+    Inherits,
+}
+
+/// The part a module belongs to, or `None` when neither it nor a module
+/// above it declares one.
+fn part_of<'a>(
+    parts: &'a std::collections::BTreeMap<String, Declared>,
+    module: &str,
+) -> Option<&'a str> {
+    match parts.get(module)? {
+        Declared::Named(name) => Some(name),
+        Declared::Shares(other) => part_of(parts, other),
+        Declared::Inherits => part_of(parts, module.rsplit_once("::")?.0),
     }
 }
 

@@ -1234,7 +1234,7 @@ fn opening_sidechain_prompt_is_written_by_a_model() {
 }
 
 #[test]
-fn first_subagent_prompt_after_copied_messages_is_written_by_a_model() {
+fn a_subagents_prompts_after_copied_messages_are_written_by_a_model() {
     use polylogue_model::WrittenBy;
     let agent = ClaudeCode {
         file: File::Subagent {
@@ -1250,6 +1250,8 @@ fn first_subagent_prompt_after_copied_messages_is_written_by_a_model() {
                "message":{"role":"user","content":"Check the appendix."}}),
         json!({"type":"user","uuid":"later","sessionId":"s1","agentId":"next","parentUuid":"delegated",
                "message":{"role":"user","content":"That is enough."}}),
+        json!({"type":"user","uuid":"typed","sessionId":"s1","agentId":"next","parentUuid":"later",
+               "origin":{"kind":"human"},"message":{"role":"user","content":"Stop here."}}),
     ];
     check_appended(&agent, &records, |steps| {
         let messages = final_messages(steps);
@@ -1269,9 +1271,115 @@ fn first_subagent_prompt_after_copied_messages_is_written_by_a_model() {
                 ("agent-first", "original", WrittenBy::Model),
                 ("agent-first", "answer", WrittenBy::Model),
                 ("agent-next", "delegated", WrittenBy::Model),
-                ("agent-next", "later", WrittenBy::Human),
+                ("agent-next", "later", WrittenBy::Model),
+                ("agent-next", "typed", WrittenBy::Human),
             ]
         );
         assert_eq!(messages[2].prompt_kind, Some(PromptKind::Model));
     });
+}
+
+/// Who wrote a prompt, as Claude Code records it: a fork's boilerplate
+/// (beside the result of the call that started it) and the coordinating
+/// agent's messages are a model's; a prompt a program supplied through the
+/// SDK has an unknown writer; a typed prompt that opens with a heading is
+/// prose, and a one-line `#` note is a command.
+#[test]
+fn prompt_writers_follow_what_the_harness_records() {
+    use polylogue_model::WrittenBy;
+    let agent = ClaudeCode {
+        file: File::Subagent {
+            stem: "agent-fork".into(),
+        },
+    };
+    let fork = [
+        json!({"type":"assistant","uuid":"call","sessionId":"s1","agentId":"fork","parentUuid":null,
+               "message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Agent","input":{}}]}}),
+        json!({"type":"user","uuid":"boilerplate","sessionId":"s1","agentId":"fork","parentUuid":"call",
+               "message":{"role":"user","content":[
+                   {"type":"tool_result","tool_use_id":"toolu_1","content":"started"},
+                   {"type":"text","text":"<fork-boilerplate>You are a worker fork.</fork-boilerplate>"}]}}),
+        json!({"type":"user","uuid":"directive","sessionId":"s1","agentId":"fork","parentUuid":"boilerplate",
+               "message":{"role":"user","content":"You have inherited the context above. Fix the test."}}),
+        json!({"type":"user","uuid":"message","sessionId":"s1","agentId":"fork","parentUuid":"directive",
+               "isMeta":true,"origin":{"kind":"coordinator"},
+               "message":{"role":"user","content":"Also update the page."}}),
+    ];
+    let writers = |parser: &ClaudeCode, records: &[Json]| {
+        let step = run(parser, &mut ParserState::default(), &jsonl(records), 0).unwrap();
+        final_messages(&[step])
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .map(|m| {
+                (
+                    m.id.native().as_str().to_owned(),
+                    WrittenBy::of(m),
+                    m.prompt_kind,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        writers(&agent, &fork),
+        [
+            (
+                "boilerplate".to_owned(),
+                WrittenBy::Model,
+                Some(PromptKind::Model)
+            ),
+            (
+                "directive".to_owned(),
+                WrittenBy::Model,
+                Some(PromptKind::Model)
+            ),
+            (
+                "message".to_owned(),
+                WrittenBy::Model,
+                Some(PromptKind::Model)
+            ),
+        ]
+    );
+    let prompt = |uuid: &str, text: &str, extra: Json| {
+        let mut record = json!({"type":"user","uuid":uuid,"sessionId":"s1","parentUuid":null,
+                                "message":{"role":"user","content":text}});
+        for (key, value) in extra.as_object().unwrap() {
+            record[key] = value.clone();
+        }
+        record
+    };
+    let main = [
+        prompt("sdk", "Review the change.", json!({"promptSource":"sdk"})),
+        prompt(
+            "heading",
+            "# Assignment\n\nReview the change.",
+            json!({"promptSource":"typed","origin":{"kind":"human"}}),
+        ),
+        prompt("note", "# keep tests fast", json!({})),
+        prompt(
+            "typed",
+            "Review the change.",
+            json!({"promptSource":"typed","origin":{"kind":"human"}}),
+        ),
+    ];
+    assert_eq!(
+        writers(&main_file("s1"), &main),
+        [
+            ("sdk".to_owned(), WrittenBy::Unknown, None),
+            (
+                "heading".to_owned(),
+                WrittenBy::Human,
+                Some(PromptKind::Prose)
+            ),
+            (
+                "note".to_owned(),
+                WrittenBy::Human,
+                Some(PromptKind::Command)
+            ),
+            (
+                "typed".to_owned(),
+                WrittenBy::Human,
+                Some(PromptKind::Prose)
+            ),
+        ]
+    );
 }
