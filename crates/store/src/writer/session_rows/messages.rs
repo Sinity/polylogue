@@ -278,12 +278,10 @@ pub(crate) fn stated_each(
     }
     let list = serde_json::to_string(ids)?;
     {
-        let mut query = conn.prepare_cached(concat!(
-            "SELECT ",
+        let mut query = conn.prepare_cached(&format!(
+            "SELECT {}, m.source_message_id IS NULL FROM {} WHERE {ROWS_SHOWN_UNDER}",
             row_columns!(),
-            ", m.source_message_id IS NULL FROM ",
             row_tables!(),
-            " WHERE m.id IN (SELECT value FROM json_each(?1))"
         ))?;
         let mut rows = query.query([&list])?;
         while let Some(row) = rows.next()? {
@@ -298,20 +296,13 @@ pub(crate) fn stated_each(
     let mut others = Vec::new();
     statements(
         conn,
-        concat!(
-            "SELECT ",
-            row_columns!(),
-            " FROM ",
-            row_tables!(),
-            " WHERE m.source_message_id IS NOT NULL
-               AND m.source_message_id IN (SELECT value FROM json_each(?1))"
-        ),
+        &format!("SELECT {ON_ROW} WHERE {ROWS_STATED_UNDER}"),
         [&list],
         &mut others,
     )?;
     statements(
         conn,
-        &format!("SELECT {BESIDE} WHERE o.message_id IN (SELECT value FROM json_each(?1))"),
+        &format!("SELECT {BESIDE} WHERE {BESIDE_STATED_UNDER}"),
         [&list],
         &mut others,
     )?;
@@ -323,6 +314,43 @@ pub(crate) fn stated_each(
             .push(held);
     }
     Ok(found)
+}
+
+/// What the writer finds message statements by: a chain, a stated session
+/// or stated IDs, each for the statements on rows and for those beside
+/// them.
+const ROWS_OF_CHAIN: &str = "m.input_pk=?1 AND m.source_chain=?2";
+const BESIDE_OF_CHAIN: &str = "o.input_pk=?1 AND o.chain=?2";
+const ROWS_SHOWN_IN_THEIR_STATED_SESSION: &str =
+    "m.session_pk=(SELECT pk FROM session WHERE id=?1) AND m.stated_session IS NULL";
+const ROWS_STATED_IN_ANOTHER_SESSION: &str = "m.stated_session=?1";
+const BESIDE_OF_SESSION: &str = "o.session_id=?1";
+const ROWS_SHOWN_UNDER: &str = "m.id IN (SELECT value FROM json_each(?1))";
+const ROWS_STATED_UNDER: &str = "m.source_message_id IS NOT NULL
+    AND m.source_message_id IN (SELECT value FROM json_each(?1))";
+const BESIDE_STATED_UNDER: &str = "o.message_id IN (SELECT value FROM json_each(?1))";
+/// Where a chain's messages of one session end.
+const SESSION_END: &str = "SELECT position,record_position,order_time FROM chain_session_end
+     WHERE input_pk=?1 AND chain=?2 AND session_id=?3";
+
+/// Every statement the writer reads message statements with, for the test
+/// of their plans.
+#[cfg(test)]
+pub(crate) fn statement_reads() -> Vec<String> {
+    let rows = [
+        ROWS_OF_CHAIN,
+        ROWS_SHOWN_IN_THEIR_STATED_SESSION,
+        ROWS_STATED_IN_ANOTHER_SESSION,
+        ROWS_SHOWN_UNDER,
+        ROWS_STATED_UNDER,
+    ]
+    .map(|found_by| format!("SELECT {ON_ROW} WHERE {found_by}"));
+    let beside = [BESIDE_OF_CHAIN, BESIDE_OF_SESSION, BESIDE_STATED_UNDER]
+        .map(|found_by| format!("SELECT {BESIDE} WHERE {found_by}"));
+    rows.into_iter()
+        .chain(beside)
+        .chain([SESSION_END.to_owned()])
+        .collect()
 }
 
 /// The statements made under the stated ID `id`.
@@ -339,13 +367,13 @@ pub(crate) fn of_chain(
     let mut found = Vec::new();
     statements(
         conn,
-        &format!("SELECT {ON_ROW} WHERE m.input_pk=?1 AND m.source_chain=?2"),
+        &format!("SELECT {ON_ROW} WHERE {ROWS_OF_CHAIN}"),
         params![input_pk, chain],
         &mut found,
     )?;
     statements(
         conn,
-        &format!("SELECT {BESIDE} WHERE o.input_pk=?1 AND o.chain=?2"),
+        &format!("SELECT {BESIDE} WHERE {BESIDE_OF_CHAIN}"),
         params![input_pk, chain],
         &mut found,
     )?;
@@ -357,22 +385,19 @@ pub(crate) fn of_session(conn: &Connection, session: &str) -> Result<Vec<Message
     let mut found = Vec::new();
     statements(
         conn,
-        &format!(
-            "SELECT {ON_ROW} WHERE m.session_pk=(SELECT pk FROM session WHERE id=?1)
-                 AND m.stated_session IS NULL"
-        ),
+        &format!("SELECT {ON_ROW} WHERE {ROWS_SHOWN_IN_THEIR_STATED_SESSION}"),
         [session],
         &mut found,
     )?;
     statements(
         conn,
-        &format!("SELECT {ON_ROW} WHERE m.stated_session=?1"),
+        &format!("SELECT {ON_ROW} WHERE {ROWS_STATED_IN_ANOTHER_SESSION}"),
         [session],
         &mut found,
     )?;
     statements(
         conn,
-        &format!("SELECT {BESIDE} WHERE o.session_id=?1"),
+        &format!("SELECT {BESIDE} WHERE {BESIDE_OF_SESSION}"),
         [session],
         &mut found,
     )?;
@@ -589,10 +614,7 @@ fn session_end(
     session: &str,
 ) -> Result<Option<SessionEnd>> {
     Ok(tx
-        .prepare_cached(
-            "SELECT position,record_position,order_time FROM chain_session_end
-             WHERE input_pk=?1 AND chain=?2 AND session_id=?3",
-        )?
+        .prepare_cached(SESSION_END)?
         .query_row(params![chain.input_pk, chain.chain, session], |r| {
             Ok(SessionEnd {
                 place: (r.get(0)?, r.get(1)?),

@@ -178,6 +178,37 @@ pub(crate) fn stated(conn: &Connection, id: &str, writes: bool) -> Result<Stated
 
 /// Every statement of each of the stated IDs `ids`, read together: an ID
 /// nothing states has no entry.
+/// What the writer finds event statements by: a chain, a stated session,
+/// stated IDs or the keys of the rows shown under them, each for the
+/// statements on rows and for those beside them.
+const ROWS_OF_CHAIN: &str = "e.input_pk=?1 AND e.source_chain=?2";
+const BESIDE_OF_CHAIN: &str = "o.input_pk=?1 AND o.chain=?2";
+const ROWS_SHOWN_IN_THEIR_STATED_SESSION: &str =
+    "e.session_pk=(SELECT pk FROM session WHERE id=?1) AND e.stated_session IS NULL";
+const ROWS_STATED_IN_ANOTHER_SESSION: &str = "e.stated_session=?1";
+const BESIDE_OF_SESSION: &str = "o.session_id=?1";
+const ROWS_WITH_KEYS: &str = "e.pk IN (SELECT value FROM json_each(?1))";
+const ROWS_STATED_UNDER: &str =
+    "e.stated_id IS NOT NULL AND e.stated_id IN (SELECT value FROM json_each(?1))";
+const BESIDE_STATED_UNDER: &str = "o.event_id IN (SELECT value FROM json_each(?1))";
+
+/// Every statement the writer reads event statements with, for the test of
+/// their plans.
+#[cfg(test)]
+pub(crate) fn statement_reads() -> Vec<String> {
+    let rows = [
+        ROWS_OF_CHAIN,
+        ROWS_SHOWN_IN_THEIR_STATED_SESSION,
+        ROWS_STATED_IN_ANOTHER_SESSION,
+        ROWS_WITH_KEYS,
+        ROWS_STATED_UNDER,
+    ]
+    .map(|found_by| format!("SELECT {ON_ROW} WHERE {found_by}"));
+    let beside = [BESIDE_OF_CHAIN, BESIDE_OF_SESSION, BESIDE_STATED_UNDER]
+        .map(|found_by| format!("SELECT {BESIDE} WHERE {found_by}"));
+    rows.into_iter().chain(beside).collect()
+}
+
 fn stated_each(conn: &Connection, ids: &[String], writes: bool) -> Result<HashMap<String, Stated>> {
     let mut found = HashMap::<String, Stated>::new();
     if ids.is_empty() {
@@ -191,12 +222,10 @@ fn stated_each(conn: &Connection, ids: &[String], writes: bool) -> Result<HashMa
     };
     let rows: Vec<i64> = rows.into_values().flatten().collect();
     if !rows.is_empty() {
-        let mut query = conn.prepare_cached(concat!(
-            "SELECT ",
+        let mut query = conn.prepare_cached(&format!(
+            "SELECT {}, e.stated_id IS NULL FROM {} WHERE {ROWS_WITH_KEYS}",
             row_columns!(),
-            ", e.stated_id IS NULL FROM ",
             row_tables!(),
-            " WHERE e.pk IN (SELECT value FROM json_each(?1))"
         ))?;
         let mut rows = query.query([serde_json::to_string(&rows)?])?;
         while let Some(row) = rows.next()? {
@@ -211,19 +240,13 @@ fn stated_each(conn: &Connection, ids: &[String], writes: bool) -> Result<HashMa
     let mut others = Vec::new();
     statements(
         conn,
-        concat!(
-            "SELECT ",
-            row_columns!(),
-            " FROM ",
-            row_tables!(),
-            " WHERE e.stated_id IS NOT NULL AND e.stated_id IN (SELECT value FROM json_each(?1))"
-        ),
+        &format!("SELECT {ON_ROW} WHERE {ROWS_STATED_UNDER}"),
         [&list],
         &mut others,
     )?;
     statements(
         conn,
-        &format!("SELECT {BESIDE} WHERE o.event_id IN (SELECT value FROM json_each(?1))"),
+        &format!("SELECT {BESIDE} WHERE {BESIDE_STATED_UNDER}"),
         [&list],
         &mut others,
     )?;
@@ -242,13 +265,13 @@ fn of_chain(conn: &Connection, input_pk: i64, chain: i64) -> Result<Vec<EventSta
     let mut found = Vec::new();
     statements(
         conn,
-        &format!("SELECT {ON_ROW} WHERE e.input_pk=?1 AND e.source_chain=?2"),
+        &format!("SELECT {ON_ROW} WHERE {ROWS_OF_CHAIN}"),
         params![input_pk, chain],
         &mut found,
     )?;
     statements(
         conn,
-        &format!("SELECT {BESIDE} WHERE o.input_pk=?1 AND o.chain=?2"),
+        &format!("SELECT {BESIDE} WHERE {BESIDE_OF_CHAIN}"),
         params![input_pk, chain],
         &mut found,
     )?;
@@ -260,22 +283,19 @@ pub(crate) fn of_session(conn: &Connection, session: &str) -> Result<Vec<EventSt
     let mut found = Vec::new();
     statements(
         conn,
-        &format!(
-            "SELECT {ON_ROW} WHERE e.session_pk=(SELECT pk FROM session WHERE id=?1)
-                 AND e.stated_session IS NULL"
-        ),
+        &format!("SELECT {ON_ROW} WHERE {ROWS_SHOWN_IN_THEIR_STATED_SESSION}"),
         [session],
         &mut found,
     )?;
     statements(
         conn,
-        &format!("SELECT {ON_ROW} WHERE e.stated_session=?1"),
+        &format!("SELECT {ON_ROW} WHERE {ROWS_STATED_IN_ANOTHER_SESSION}"),
         [session],
         &mut found,
     )?;
     statements(
         conn,
-        &format!("SELECT {BESIDE} WHERE o.session_id=?1"),
+        &format!("SELECT {BESIDE} WHERE {BESIDE_OF_SESSION}"),
         [session],
         &mut found,
     )?;

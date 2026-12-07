@@ -208,6 +208,19 @@ fn archive_row_counts(w: &ClaudeHome) -> Vec<(String, i64)> {
     .collect()
 }
 
+/// Marks the index as written by a build whose rule for `group` was
+/// another: the next open drops the group with those computed from it.
+fn move_group_rule(w: &ClaudeHome, group: &str) {
+    let index = rusqlite::Connection::open(w.index_db()).unwrap();
+    index
+        .execute(
+            "UPDATE meta SET value = json_set(value, '$.' || ?1 || '.rule', 0)
+             WHERE key = 'group_versions'",
+            [group],
+        )
+        .unwrap();
+}
+
 fn write_whole(w: &ClaudeHome, c: &Corpus) {
     for (name, lines) in &c.files {
         w.append(name, &lines.concat());
@@ -314,24 +327,40 @@ proptest! {
 
     /// Files arriving one by one in any order, a pass after each, read in
     /// batches of any size, give the view of running a pass over them all
-    /// at once (children before parents included).
+    /// at once (children before parents included), also when the index is
+    /// opened on the way by a build whose rule for one table group moved:
+    /// that group and the groups computed from it are filled again.
     #[test]
     fn order_independence(
         s in shape(),
         order in prop::collection::vec(any::<u32>(), 8),
         chunk in prop::sample::select(vec![1u64, 97, 4096, 64 << 20]),
+        moved in prop::option::of((
+            0usize..8,
+            prop::sample::select(vec!["parse", "summary", "live", "capture_facts", "search"]),
+        )),
     ) {
         let c = corpus(&s);
         let whole = view(&run_all_at_once(&c));
         let mut idx: Vec<usize> = (0..c.files.len()).collect();
         idx.sort_by_key(|i| (order[i % order.len()], *i));
         let w = ClaudeHome::new();
-        let (mut e, _lock) = w.engine(chunk);
-        for i in idx {
-            let (name, lines) = &c.files[i];
+        let mut engine = Some(w.engine(chunk));
+        for (arrival, i) in idx.iter().enumerate() {
+            if let Some((at, group)) = moved
+                && at % idx.len() == arrival
+            {
+                // The engine holds the archive's lock until it is dropped.
+                drop(engine.take());
+                move_group_rule(&w, group);
+                engine = Some(w.engine(chunk));
+            }
+            let (name, lines) = &c.files[*i];
             w.append(name, &lines.concat());
+            let (e, _) = engine.as_mut().unwrap();
             prop_assert!(e.run_pass().unwrap().errors.is_empty());
         }
+        drop(engine);
         prop_assert_eq!(&view(&w), &whole);
     }
 

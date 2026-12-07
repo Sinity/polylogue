@@ -118,3 +118,35 @@ fn the_statements_of_one_shown_message_are_found_by_its_row() {
         crate::query::fields::first_seen_of("m")
     ));
 }
+
+/// The writer's own reads of statements: a chain's, a session's, those
+/// under a step's stated IDs, and where a chain's messages of a session
+/// end. A step appended to a long session reads that end by its key, and
+/// nothing reads a chain's or a session's statements by walking a table.
+#[test]
+fn the_writer_finds_statements_by_chain_session_and_stated_id() {
+    let reads = crate::writer::session_rows::message_statement_reads()
+        .into_iter()
+        .chain(crate::writer::session_rows::event_statement_reads());
+    for sql in reads {
+        let sql = sql
+            .replace("json_each(?1)", "json_each('[1]')")
+            .replace("?1", "1")
+            .replace("?2", "1")
+            .replace("?3", "'s'");
+        let plan = plan(&sql);
+        assert!(
+            !plan
+                .iter()
+                .any(|step| step.starts_with("SCAN") && !step.contains("json_each")),
+            "{sql}\n{plan:#?}"
+        );
+    }
+    let end = plan(
+        "SELECT position FROM chain_session_end WHERE input_pk=1 AND chain=1 AND session_id='s'",
+    );
+    assert_eq!(
+        end,
+        ["SEARCH chain_session_end USING PRIMARY KEY (input_pk=? AND chain=? AND session_id=?)"]
+    );
+}

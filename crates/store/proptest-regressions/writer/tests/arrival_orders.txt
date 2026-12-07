@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 9ea99a169e0fc62efa16aaa53211485995aab5068bbe5fa2c6bfe75704d382d0 # shrinks to world = World { live: [[Turn { id: "t3", content_named: false, at: None, text: 0, stop: false }], []], capture: [Turn { id: "t3", content_named: false, at: None, text: 0, stop: false }], export: [Turn { id: "t3", content_named: false, at: Some(1000), text: 0, stop: false }], first_contents: [], kept: [], events: [] }, priorities = [0, 0, 0, 0, 0, 0, 0, 0], flush = [false, false, false, false, false, false, false, false], recompute = None

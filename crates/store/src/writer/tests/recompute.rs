@@ -100,7 +100,7 @@ fn filled() -> TestArchive {
     w
 }
 
-fn settled(w: &TestArchive) {
+pub(super) fn settled(w: &TestArchive) {
     assert!(w.writer.flush().unwrap().errors.is_empty());
     w.writer.derive().unwrap();
     w.writer.finish_search().unwrap();
@@ -234,7 +234,7 @@ fn rows(w: &TestArchive, groups: &[&str]) -> Vec<String> {
 /// Opens the archive again with `group`'s stored rule moved, as a build
 /// whose rule for the group changed opens it, and runs the recompute the
 /// open queued to its end, one row per step.
-fn recomputed(w: TestArchive, group: &str) -> (TestArchive, Vec<String>) {
+pub(super) fn recomputed(w: TestArchive, group: &str) -> (TestArchive, Vec<String>) {
     let TestArchive {
         mut writer,
         _lock,

@@ -36,6 +36,11 @@ pub(in crate::writer) use messages::{
     withdraw_unrestated as withdraw_unrestated_messages, write as write_messages_of_step,
 };
 pub(crate) use messages::{one as message_statement, statements_of as message_statements};
+#[cfg(test)]
+pub(crate) use {
+    events::statement_reads as event_statement_reads,
+    messages::statement_reads as message_statement_reads,
+};
 
 /// Whether some event statement names the stated session `?1`: on a row
 /// shown in it, on a row shown in another session, or beside a row. Each is

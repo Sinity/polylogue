@@ -24,6 +24,7 @@ impl WriterSender {
 
 mod annotations;
 mod append_cost;
+mod arrival_orders;
 mod batches;
 mod build_upkeep;
 mod capture_commits;

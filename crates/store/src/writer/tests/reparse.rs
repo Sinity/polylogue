@@ -1298,7 +1298,7 @@ fn status_totals_equal_a_recount_across_imports_reparses_and_retractions() {
 }
 
 /// Texts that have no owner or whose stored count disagrees with the parses.
-fn text_custody(w: &TestArchive) -> Json {
+pub(super) fn text_custody(w: &TestArchive) -> Json {
     let pool = ReadPool::open(&w.archive).unwrap();
     let r = pool.reader().unwrap();
     json!(
