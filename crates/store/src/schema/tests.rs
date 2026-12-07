@@ -212,3 +212,49 @@ fn qualified_sql_creates_in_the_attached_file_and_compares_unqualified() {
 }
 
 mod evolution;
+
+#[test]
+fn observations_gain_the_host_name_their_machine_table_proves() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = attached(dir.path(), ArchiveSchema::Inputs);
+    let before_hosts = ArchiveFile {
+        additions: &INPUTS.additions[..1],
+        ..INPUTS
+    };
+    assert_eq!(
+        archive_file::open(&conn, &before_hosts, None, &id()).unwrap(),
+        2
+    );
+    conn.execute_batch(
+        "INSERT INTO inputs.input(id, origin) VALUES ('i', 'codex');
+         INSERT INTO inputs.machine(id, host, first_seen_at) VALUES
+             ('m1', 'alpha', 100), ('m2', 'beta', 100), ('m2', 'gamma', 300);
+         INSERT INTO inputs.observation(id, input, machine, kind, polylogue_version, seen_at,
+             commit_number, path_bytes) VALUES
+             ('o1', 'i', 'm1', 'first', 'v', 150, 1, x'61'),
+             ('o2', 'i', 'm2', 'first', 'v', 200, 1, x'62'),
+             ('o3', 'i', 'm2', 'deleted', 'v', 400, 2, x'62');",
+    )
+    .unwrap();
+    assert_eq!(
+        archive_file::open(&conn, &INPUTS, Some(2), &id()).unwrap(),
+        INPUTS.format()
+    );
+    let hosts: Vec<(String, Option<String>)> = conn
+        .prepare("SELECT id, host FROM inputs.observation ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    // `o3` was made after `m2` had been seen as both beta and gamma, and
+    // which one it was made under was never recorded.
+    assert_eq!(
+        hosts,
+        [
+            ("o1".to_owned(), Some("alpha".to_owned())),
+            ("o2".to_owned(), Some("beta".to_owned())),
+            ("o3".to_owned(), None),
+        ]
+    );
+}

@@ -15,7 +15,8 @@ use rusqlite::Connection;
 /// declared format nor reachable by additions, and a file of another archive.
 /// `recorded` is the format `archive.json` names for the file (`None` or 0
 /// when it names none). Returns the format the file is now at; the caller
-/// records it in `archive.json`. Rows are never rewritten.
+/// records it in `archive.json`. No stored value is rewritten; an addition
+/// may only fill the column it adds.
 pub fn open(
     conn: &Connection,
     file: &ArchiveFile,

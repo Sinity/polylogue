@@ -152,3 +152,4 @@ CREATE INDEX container_member_input ON container_member(input) WHERE input IS NO
 
 CREATE INDEX extent_commit_number ON extent(commit_number);
 ALTER TABLE observation ADD COLUMN host TEXT;
+UPDATE observation SET host = (SELECT m.host FROM machine m WHERE m.id = observation.machine AND m.first_seen_at <= observation.seen_at) WHERE (SELECT count(*) FROM machine m WHERE m.id = observation.machine AND m.first_seen_at <= observation.seen_at) = 1;
