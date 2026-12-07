@@ -199,7 +199,8 @@ fn one_session_adapter_block_does_not_delay_another() {
         reports,
     ));
     let start = |text: &str| {
-        let hosted = HostedCodex::start(&program, &socket, "/home/op/work", text).unwrap();
+        let mut hosted = HostedCodex::create(&program, &socket, "/home/op/work").unwrap();
+        hosted.send(text).unwrap();
         acts.host_codex(hosted, &polylogue_model::Author::Operator)
             .unwrap()
     };
@@ -269,8 +270,12 @@ fn a_delivery_is_released_even_when_the_flag_cannot_be_raised() {
 fn a_failed_codex_answer_keeps_the_request_pending() {
     let dir = tempfile::tempdir().unwrap();
     let program = blocking_codex(dir.path());
-    let mut hosted =
-        HostedCodex::start(&program, &dir.path().join("socket"), "/home/op", "hello").unwrap();
+    let mut hosted = {
+        let mut hosted =
+            HostedCodex::create(&program, &dir.path().join("socket"), "/home/op").unwrap();
+        hosted.send("hello").unwrap();
+        hosted
+    };
     hosted.requests.push_back((
         json!(7),
         "item/permissions/requestApproval".into(),

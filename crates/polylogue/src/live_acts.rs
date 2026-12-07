@@ -52,13 +52,9 @@ pub(crate) struct HostedCodex {
 }
 
 impl HostedCodex {
-    /// Starts a thread in `cwd` with `text` as its first turn.
-    pub(crate) fn start(
-        program: &Path,
-        socket: &Path,
-        cwd: &str,
-        text: &str,
-    ) -> std::io::Result<Self> {
+    /// Starts an empty thread in `cwd`; its first turn is a [`Self::send`]
+    /// made once that turn's delivery is recorded.
+    pub(crate) fn create(program: &Path, socket: &Path, cwd: &str) -> std::io::Result<Self> {
         let mut connection = CodexConnection::open(program, socket)?;
         let started = connection.call("thread/start", json!({"cwd": cwd}))?;
         let thread = started
@@ -66,14 +62,12 @@ impl HostedCodex {
             .and_then(Value::as_str)
             .ok_or_else(|| std::io::Error::other("thread/start answered no thread"))?
             .to_owned();
-        let mut hosted = Self {
+        Ok(Self {
             connection,
             thread,
             turn: None,
             requests: VecDeque::new(),
-        };
-        hosted.send(text)?;
-        Ok(hosted)
+        })
     }
 
     /// Connects again to a thread the shared app-server kept, after a
