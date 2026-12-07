@@ -19,7 +19,6 @@
 //! by the repeated-turn rule (docs/measures.md). Everything else in a turn
 //! stays in the stored capture.
 
-
 use super::ORIGIN;
 use crate::RecordOutcome;
 use crate::document::{Sink, message_id, session_id};
