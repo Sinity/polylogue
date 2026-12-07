@@ -36,14 +36,14 @@ impl Usage {
         *self == Self::default()
     }
 
-    /// Sum of the input counts, or `None` when none was reported.
+    /// Sum of the input counts, or `None` when none was reported or the sum
+    /// does not fit in a `u64`, so an unknown total is never a clamped one.
     pub fn total_input(&self) -> Option<u64> {
-        let inputs = [self.input, self.cached_input, self.cache_write];
-        inputs
-            .iter()
-            .flatten()
-            .copied()
-            .reduce(|a, b| a.saturating_add(b))
+        let mut reported = [self.input, self.cached_input, self.cache_write]
+            .into_iter()
+            .flatten();
+        let first = reported.next()?;
+        reported.try_fold(first, u64::checked_add)
     }
 }
 

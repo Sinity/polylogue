@@ -75,3 +75,34 @@ fn a_request_is_checked_and_shaped_into_an_action_row() {
             .request_hash
     );
 }
+
+#[test]
+fn files_with_equal_bytes_and_another_name_or_media_type_are_another_request() {
+    let file = ChatFile {
+        name: "notes.txt".into(),
+        media_type: "text/plain".into(),
+        bytes: b"same bytes".to_vec(),
+    };
+    let blob = BlobHash::of(&file.bytes);
+    let hash = |file: &ChatFile| {
+        new_action(
+            "same-key",
+            &request(None, false),
+            vec![attachment(file, blob)],
+            false,
+        )
+        .unwrap()
+        .request_hash
+    };
+    let renamed = ChatFile {
+        name: "other.txt".into(),
+        ..file.clone()
+    };
+    let retyped = ChatFile {
+        media_type: "application/octet-stream".into(),
+        ..file.clone()
+    };
+    assert_eq!(hash(&file), hash(&file.clone()));
+    assert_ne!(hash(&file), hash(&renamed));
+    assert_ne!(hash(&file), hash(&retyped));
+}

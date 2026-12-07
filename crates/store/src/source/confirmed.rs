@@ -12,7 +12,7 @@ pub(crate) fn confirmed_source(
     selector: &SourceSelector,
 ) -> Result<(SourceStatus, Option<ConfirmedSource>)> {
     let found: Option<(String, ObservationRow, SeenColumns)> = conn.query_row(
-            "SELECT o.input,o.id,o.machine,m.host,o.path_bytes,o.kind,o.revision,o.chain,o.length,o.file_device,o.file_inode,o.file_length,o.file_mtime_ns,o.file_ctime_ns,o.polylogue_version,o.seen_at,o.details_json FROM inputs.observation o JOIN inputs.input i ON i.id=o.input JOIN inputs.machine m ON m.id=o.machine WHERE i.origin=?1 AND o.machine=?2 AND o.path_bytes=?3 ORDER BY o.id DESC LIMIT 1",
+            "SELECT o.input,o.id,o.machine,o.host,o.path_bytes,o.kind,o.revision,o.chain,o.length,o.file_device,o.file_inode,o.file_length,o.file_mtime_ns,o.file_ctime_ns,o.polylogue_version,o.seen_at,o.details_json FROM inputs.observation o JOIN inputs.input i ON i.id=o.input WHERE i.origin=?1 AND o.machine=?2 AND o.path_bytes=?3 ORDER BY o.id DESC LIMIT 1",
             params![selector.origin,selector.machine,selector.path_bytes],
             |row| Ok((row.get(0)?,ObservationRow {
                 id:row.get(1)?,machine:row.get(2)?,host:row.get(3)?,path_bytes:row.get(4)?,seen:ObservationEffect::Deleted,device:row.get(9)?,inode:row.get(10)?,size:row.get(11)?,mtime_ns:row.get(12)?,ctime_ns:row.get(13)?,polylogue_version:row.get(14)?,seen_at:row.get(15)?,details_json:row.get(16)?,container:None,

@@ -1428,13 +1428,14 @@ impl Reader<'_> {
     /// The commit numbers and the index identity of this reader's read.
     pub fn read_position(&self) -> Result<polylogue_model::ReadPosition> {
         let position = self.conn()?.one(&ReadPosition::CURRENT, [])?;
-        Ok(polylogue_model::ReadPosition {
-            index_instance: position.index_instance,
-            index: position.index,
-            inputs: position.inputs,
-            authored: position.authored,
-            queries: position.queries,
-        })
+        polylogue_model::ReadPosition::new(
+            position.index_instance,
+            position.index,
+            position.inputs,
+            position.authored,
+            position.queries,
+        )
+        .ok_or_else(|| crate::StoreError::stored_data("the index holds an invalid read position"))
     }
 
     /// The archive commits taken in by the index in this read.

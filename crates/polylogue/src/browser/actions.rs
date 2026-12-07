@@ -126,7 +126,16 @@ pub fn new_action(
     let request = serde_json::to_value(req)
         .map_err(|_| ChatActionRefusal(polylogue_model::Code::InvalidAction))?;
     let mut hashed = request.clone();
-    hashed["files"] = json!(files.iter().map(|f| f.blob.to_string()).collect::<Vec<_>>());
+    // A file's name and media type are what the provider is handed with its
+    // bytes, so they are part of what the request asks for.
+    hashed["files"] = json!(
+        files
+            .iter()
+            .map(
+                |f| json!({"blob": f.blob.to_string(), "name": f.name, "media_type": f.media_type})
+            )
+            .collect::<Vec<_>>()
+    );
     let request_hash = BlobHash(
         *canonical_json::canonical_hash("polylogue-browser-action", &hashed)
             .map_err(|_| ChatActionRefusal(polylogue_model::Code::InvalidAction))?
