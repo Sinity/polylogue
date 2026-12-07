@@ -16,16 +16,16 @@ fn each_harness_and_use_names_one_session() {
         (Capture, GeminiCli, "gemini-cli:p1"),
         (Context, ClaudeCode, "claude-code:agent-a1"),
         (Context, Codex, "codex:a1"),
-        (Context, Hermes, "hermes:p1"),
-        (Context, GeminiCli, "gemini-cli:p1"),
+        (Context, Hermes, ""),
+        (Context, GeminiCli, ""),
         (StandingAnswer, ClaudeCode, "claude-code:p1"),
         (StandingAnswer, Codex, "codex:p1"),
         (StandingAnswer, Hermes, "hermes:p1"),
         (StandingAnswer, GeminiCli, "gemini-cli:p1"),
         (Authorship, ClaudeCode, "claude-code:agent-a1"),
         (Authorship, Codex, "codex:a1"),
-        (Authorship, Hermes, "hermes:p1"),
-        (Authorship, GeminiCli, "gemini-cli:p1"),
+        (Authorship, Hermes, ""),
+        (Authorship, GeminiCli, ""),
     ];
     let mut pairs = Vec::new();
     for purpose in EventUse::ALL {
@@ -44,14 +44,19 @@ fn each_harness_and_use_names_one_session() {
     for (purpose, harness, session) in expected {
         let root = SessionId::parse(&format!("{}:p1", harness.origin())).unwrap();
         assert_eq!(
-            session_for(*purpose, *harness, root.clone(), Some("a1")).to_string(),
+            session_for(*purpose, *harness, root.clone(), Some("a1"))
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
             *session,
             "{purpose:?} of a {harness:?} subagent event"
         );
         // A main-thread event, or an empty `agent_id`, is the payload's
         // session's for every use.
         for agent in [None, Some("")] {
-            assert_eq!(session_for(*purpose, *harness, root.clone(), agent), root);
+            assert_eq!(
+                session_for(*purpose, *harness, root.clone(), agent),
+                Some(root.clone())
+            );
         }
     }
 }

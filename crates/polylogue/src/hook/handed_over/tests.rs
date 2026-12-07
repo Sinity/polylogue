@@ -119,3 +119,36 @@ fn a_subagent_transcript_is_found_where_it_appears() {
     std::fs::write(run.join("agent-a1.jsonl"), "").unwrap();
     assert_eq!(located(&recorded), run.join("agent-a1.jsonl"));
 }
+
+/// Not yet: a user item the harness wrote for the transcript only (a
+/// compaction summary, a transcript-only record) is shown as a user turn.
+#[test]
+#[ignore = "transcript-only and compaction-summary user records still count; fixed with the native routes"]
+fn transcript_only_user_records_show_nothing() {
+    let ids = vec!["d1".to_owned()];
+    for flag in ["isCompactSummary", "isVisibleInTranscriptOnly"] {
+        let mut item = serde_json::json!({"type": "user",
+            "message": {"role": "user", "content": "notes naming delivery:d1"}});
+        item[flag] = serde_json::json!(true);
+        assert!(shown(&line(item), &ids).is_empty(), "{flag}");
+    }
+}
+
+/// Not yet: a person's own prompt that quotes a reference is taken for the
+/// harness inserting the delivery.
+#[test]
+#[ignore = "a human prompt quoting the reference still counts; the inserted item must be told from typed text, fixed with the native routes"]
+fn a_typed_prompt_quoting_a_reference_shows_nothing() {
+    let typed = line(serde_json::json!({"type": "user", "userType": "external",
+        "message": {"role": "user", "content": "what happened to delivery:d1?"}}));
+    assert!(shown(&typed, &["d1".to_owned()]).is_empty());
+}
+
+/// Not yet: an ID followed by `.` or `:` and more of a longer ID matches
+/// the shorter one.
+#[test]
+#[ignore = "IDs may contain dots and colons, so the token boundary must be the ID set's own; fixed with the native routes"]
+fn a_longer_dotted_or_colon_id_does_not_name_a_shorter_one() {
+    assert!(!names_delivery("see delivery:r.1 now", "r"));
+    assert!(!names_delivery("see delivery:r:1 now", "r"));
+}

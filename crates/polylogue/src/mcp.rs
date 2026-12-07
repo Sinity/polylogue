@@ -330,7 +330,7 @@ async fn answer_call(
     // the daemon qualifies it with the author it computes for the call
     // ([`crate::daemon::handler::qualified`]), which this process, shared
     // by a session and its subagents, cannot tell apart.
-    let derived = !arguments.contains_key("request_id");
+    let derived = arguments.get("request_id").is_none_or(Value::is_null);
     let mut arguments = Value::Object(arguments);
     arguments["operation"] = json!(command.name);
     let mut request = crate::commands::declarations()

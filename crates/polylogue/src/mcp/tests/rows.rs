@@ -47,6 +47,15 @@ fn mcp_retry_without_request_id_repeats() {
         second["reply"]["steps"][0]["outcome"]["reply"]["reply"]["repeat"],
         true
     );
+    // A client that sends `"request_id": null` gives no request ID either.
+    let mut with_null = json!({"arguments":{"selection":"session:claude-code:s1","steps":[{"verb":"note","text":"The timeout follows the read."}]}});
+    with_null["request_id"] = Value::Null;
+    let (_, third, failed) = invoke(&daemon.daemon.archive, Tool::Write, with_null);
+    assert!(!failed, "{third:?}");
+    assert_eq!(
+        third.value().unwrap()["reply"]["steps"][0]["outcome"]["reply"]["reply"]["repeat"],
+        true
+    );
     let (_, notes, failed) = invoke(
         &daemon.daemon.archive,
         Tool::Read,
