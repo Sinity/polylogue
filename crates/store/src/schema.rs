@@ -35,7 +35,8 @@ pub const SEARCH: &str = include_str!("schema/search.sql");
 
 /// One archive file: its base schema and the additions appended since. A
 /// released addition is never edited; a change appends one. An addition only
-/// creates tables, indexes or views, or adds a nullable column.
+/// creates tables, indexes or views, or adds a nullable column, which it may
+/// set on existing rows from what the file already records.
 pub struct ArchiveFile {
     pub schema: ArchiveSchema,
     pub base: &'static str,
@@ -54,8 +55,13 @@ pub const INPUTS: ArchiveFile = ArchiveFile {
     base: include_str!("schema/inputs.sql"),
     additions: &[
         "CREATE INDEX extent_commit_number ON extent(commit_number);",
-        // The machine's host name when the observation was made.
-        "ALTER TABLE observation ADD COLUMN host TEXT;",
+        // The machine's host name when the observation was made. Each
+        // observation before this column wrote its host name's first sighting
+        // into `machine`, so one whose machine had been seen under exactly one
+        // name by then was made under that name; after a rename it is unknown.
+        // The subqueries name this file's own tables: no other file has them.
+        "ALTER TABLE observation ADD COLUMN host TEXT;
+UPDATE observation SET host = (SELECT m.host FROM machine m WHERE m.id = observation.machine AND m.first_seen_at <= observation.seen_at) WHERE (SELECT count(*) FROM machine m WHERE m.id = observation.machine AND m.first_seen_at <= observation.seen_at) = 1;",
     ],
 };
 pub const AUTHORED: ArchiveFile = ArchiveFile {
@@ -197,6 +203,7 @@ fn qualified(sql: &str, schema: &str) -> String {
             "CREATE VIRTUAL TABLE ",
             "ALTER TABLE ",
             "INSERT INTO ",
+            "UPDATE ",
         ] {
             if let Some(rest) = line.strip_prefix(head) {
                 out.push_str(head);
