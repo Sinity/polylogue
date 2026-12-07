@@ -4,7 +4,6 @@
 //! while the index serves. Each step commits on its own and records where it
 //! stands, so a stop loses at most one step and the next start continues.
 use super::*;
-use std::collections::BTreeSet;
 
 /// The queue the open path leaves: group names, in group order.
 const QUEUE_KEY: &str = crate::schema::groups::RECOMPUTE_QUEUE;
@@ -127,24 +126,47 @@ impl IndexWriterThread {
     }
 }
 
-/// Composes whole, from the parses present, every session the inputs
-/// `input_pks` state, by the code that composes touched sessions; their
-/// summaries start again from their first rows.
+/// Composes again, from the parses present, everything the inputs
+/// `input_pks` state, by the code that composes touched names: the sessions
+/// their chains name in a session's facts, a message, an event or a link,
+/// each whole, and the documents and the events about an input that belong
+/// to no session. The sessions' summaries start again from their first
+/// rows.
 pub(crate) fn recompose_inputs(tx: &Connection, counter: i64, input_pks: &[i64]) -> Result<()> {
-    let mut sessions = BTreeSet::new();
+    let mut touched = parses::ChangedNames::default();
     for pk in input_pks {
-        for session in tx
-            .prepare_cached("SELECT DISTINCT session_id FROM session_parse WHERE input_pk = ?1")?
+        for sql in [
+            "SELECT session_id FROM session_parse WHERE input_pk = ?1",
+            "SELECT DISTINCT session_id FROM message_parse WHERE input_pk = ?1",
+            "SELECT DISTINCT session_id FROM event_parse
+             WHERE input_pk = ?1 AND session_id IS NOT NULL",
+            "SELECT parent_id FROM link_parse WHERE input_pk = ?1",
+            "SELECT child_id FROM link_parse WHERE input_pk = ?1",
+        ] {
+            for session in tx
+                .prepare_cached(sql)?
+                .query_map([pk], |row| row.get::<_, String>(0))?
+            {
+                touched.whole.insert(session?);
+            }
+        }
+        for document in tx
+            .prepare_cached("SELECT DISTINCT document_id FROM document_parse WHERE input_pk = ?1")?
             .query_map([pk], |row| row.get::<_, String>(0))?
         {
-            sessions.insert(session?);
+            touched.documents.insert(document?);
+        }
+        for event in tx
+            .prepare_cached(
+                "SELECT DISTINCT event_id FROM event_parse
+                 WHERE input_pk = ?1 AND session_id IS NULL",
+            )?
+            .query_map([pk], |row| row.get::<_, String>(0))?
+        {
+            touched.events.entry(event?).or_default();
         }
     }
-    recompose_whole(tx, counter, sessions)
-}
-
-fn recompose_whole(tx: &Connection, counter: i64, sessions: BTreeSet<String>) -> Result<()> {
-    let names: Vec<String> = sessions.iter().cloned().collect();
+    let names: Vec<String> = touched.whole.iter().cloned().collect();
     let changes = crate::change_summary::ChangeSummary::start(tx)?;
     session_rows::compose(
         &session_rows::Context {
@@ -152,10 +174,7 @@ fn recompose_whole(tx: &Connection, counter: i64, sessions: BTreeSet<String>) ->
             counter,
             changes: &changes,
         },
-        parses::ChangedNames {
-            whole: sessions,
-            ..Default::default()
-        },
+        touched,
     )?;
     for session in &names {
         if let Some(pk) = tx

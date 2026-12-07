@@ -1347,3 +1347,47 @@ fn a_rewrite_back_to_an_earlier_chain_shows_that_chain_again() {
     w.writer.derive().unwrap();
     assert_eq!(texts(&w, "s"), ["first"]);
 }
+
+/// A file that states no session facts, a message, and an event about the
+/// file itself is rewritten and then saved back to its first bytes: what
+/// the first contents state is shown again.
+#[test]
+fn a_rewrite_back_shows_the_earlier_chain_of_a_file_without_session_facts() {
+    let w = test_archive();
+    let parse = |text: &str, kind: &str| {
+        let mut read = batch(
+            "file",
+            Route::Live,
+            0,
+            vec![row(1, text_message("m", "s", Role::User, text, None))],
+            &[],
+        );
+        read.parse[0].output.events.push(Event {
+            at_quality: polylogue_model::TimeQuality::Unknown,
+            at_precision: None,
+            at_until: None,
+            session: None,
+            kind: kind.into(),
+            at: None,
+            after: None,
+            range: Some((10, 20)),
+            data: Json::Null,
+        });
+        read
+    };
+    w.store_reading(parse("first", "first-kind"), Some(&[b'a'; 100]))
+        .unwrap();
+    let mut second = parse("second", "second-kind");
+    second.change = Change::Rewritten;
+    w.store_reading(second, Some(&[b'b'; 100])).unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    assert_eq!(texts(&w, "s"), ["second"]);
+    let mut back = batch("file", Route::Live, 0, vec![], &[]);
+    back.change = Change::Rewritten;
+    back.parse.clear();
+    let stored = w.store_reading(back, Some(&[b'a'; 100])).unwrap();
+    assert_eq!(stored.chain, 1);
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    w.writer.derive().unwrap();
+    assert_eq!(texts(&w, "s"), ["first"]);
+}
