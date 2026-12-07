@@ -1,8 +1,25 @@
 //! The real local installer under synthetic captured harness environments.
 use std::{fs, path::Path};
 
+/// Runs `install HARNESS --instructions` in the synthetic environment. The
+/// installer asks each harness program for its version; stubs that print
+/// none stand first on `PATH`, so a harness installed on the host neither
+/// answers (slowly, and with a version that changes what is registered)
+/// nor runs.
 fn run(root: &Path, harness: &str, extra: &[&str]) -> std::process::Output {
+    use std::os::unix::fs::PermissionsExt;
+    let stubs = root.join("harness-stubs");
+    fs::create_dir_all(&stubs).unwrap();
+    for program in ["claude", "codex", "gemini", "hermes"] {
+        let path = stubs.join(program);
+        fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut path = std::ffi::OsString::from(&stubs);
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
     crate::command(root)
+        .env("PATH", path)
         .env("CLAUDE_CONFIG_DIR", root.join("custom claude"))
         .env("CODEX_HOME", root.join("custom codex"))
         .args(["install", harness, "--instructions"])
