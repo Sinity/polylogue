@@ -86,6 +86,11 @@ pub const IGNORED: &[Ignored] = &[
         reason: "the transcript's saved state holds row IDs; the lines it produces are compared",
     },
     Ignored {
+        table: "session_field_count",
+        column: "rows with count 0",
+        reason: "a value a session no longer has keeps a row with count 0, so Tab completion sees the removal; whether the session ever showed the value follows arrival order",
+    },
+    Ignored {
         table: "summary_pending",
         column: "marked, waiting_since",
         reason: "how often and when a session was marked follows the transactions; both are empty once summaries are done",
@@ -228,8 +233,12 @@ fn table_query(conn: &Connection, table: &str) -> Result<String> {
                 .map(|expression| format!("'{column}=' || quote({expression})"))
         })
         .collect();
+    let rows = match table {
+        "session_field_count" => " WHERE t.count > 0",
+        _ => "",
+    };
     Ok(format!(
-        "SELECT {}, {} FROM \"{table}\" t",
+        "SELECT {}, {} FROM \"{table}\" t{rows}",
         parts.join(" || ' ' || "),
         content_expression(table).unwrap_or("NULL")
     ))

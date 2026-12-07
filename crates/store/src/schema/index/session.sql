@@ -7,7 +7,7 @@
 -- `error_count` and `prompt_title`, `repo`, `repo_root`, `last_active_*` are
 -- written by session summaries; the `live_*` columns by the live group.
 CREATE TABLE session (
-  pk                INTEGER PRIMARY KEY,
+  pk                INTEGER PRIMARY KEY AUTOINCREMENT, -- never reused: threads keep a session's state in memory under it
   id                TEXT NOT NULL UNIQUE,    -- '<origin>:<native id>'
   origin            TEXT NOT NULL,
   native_id         TEXT NOT NULL,

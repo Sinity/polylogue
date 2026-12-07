@@ -221,6 +221,13 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
         }
     }
     drop_undeclared(&tx)?;
+    if recompute.contains(&"search") {
+        // The full-text entries are keyed by text rows, and a recreated
+        // text table numbers its rows from the start: the entries of the
+        // rows before would name other texts. The group starts with an
+        // empty set of files; the old set is swept.
+        crate::search::files::create(&tx)?;
+    }
     for group in GROUPS {
         stored.insert(group.name.to_owned(), identity(group));
     }
