@@ -1,7 +1,8 @@
-//! Group recomputes (layout/GROUPS.md): an index whose group rule moved
-//! drops that group and its dependents at open, and `recompute_step` fills
-//! them again. Each test compares the recomputed groups with the same groups
-//! filled by the ordinary writer from the same inputs.
+//! Group recomputes (docs/architecture.md, the index's table groups): an
+//! index whose group rule moved drops that group and its dependents at
+//! open, and `recompute_step` fills them again. Each test compares the
+//! recomputed groups with the same groups filled by the ordinary writer
+//! from the same inputs.
 use super::*;
 
 /// A session with prose, a tool call and its result, hook events that give
