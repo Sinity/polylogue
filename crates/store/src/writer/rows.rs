@@ -220,6 +220,16 @@ pub(crate) fn finish(
     // A chain replaced in this transaction has made its new statements:
     // what it stated before and not again leaves.
     for ((input_pk, chain), restated) in std::mem::take(&mut touched.replaced) {
+        // A session the replaced parse stated and the new one does not is
+        // no longer recorded by the chain: its messages there are composed
+        // again.
+        if !restated.kinds.is_empty() {
+            for held in super::session_rows::message_statements_of_chain(tx, input_pk, chain)? {
+                if restated.kinds.contains_key(&held.session) {
+                    touched.messages.entry(held.id).or_default();
+                }
+            }
+        }
         super::session_rows::withdraw_unrestated_messages(
             tx,
             input_pk,

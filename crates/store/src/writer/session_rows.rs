@@ -32,8 +32,9 @@ pub(in crate::writer) use events::{
 pub(in crate::writer) use insert::{Follows, NewBlock, NewMessage, write_messages};
 pub(crate) use messages::{ChangedMessage, MessageStatement, Restated};
 pub(in crate::writer) use messages::{
-    of_chain as message_statements_of_chain, read as read_messages_of_step,
-    withdraw_unrestated as withdraw_unrestated_messages, write as write_messages_of_step,
+    of_chain as message_statements_of_chain, of_session as message_statements_of_session,
+    read as read_messages_of_step, withdraw_unrestated as withdraw_unrestated_messages,
+    write as write_messages_of_step,
 };
 pub(crate) use messages::{one as message_statement, statements_of as message_statements};
 #[cfg(test)]
@@ -634,6 +635,21 @@ impl<'c> CompositionWork<'_, 'c> {
         self.tx()
             .execute("DELETE FROM message_route WHERE message_pk=?1", [pk])?;
         self.events_after(id, true)?;
+        // The statements beside the row state a message that is shown
+        // elsewhere now or not at all: they stand beside no row until that
+        // message is composed, which follows.
+        let beside: Vec<String> = self
+            .tx()
+            .prepare_cached(
+                "UPDATE message_other_parse SET message_pk=NULL WHERE message_pk=?1
+                 RETURNING message_id",
+            )?
+            .query_map([pk], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for stated in beside {
+            let message = self.ids.message(&stated)?;
+            self.displaced.push(message);
+        }
         self.tx().execute("DELETE FROM message WHERE pk=?1", [pk])?;
         self.context.changes.session(session_pk);
         Ok(())

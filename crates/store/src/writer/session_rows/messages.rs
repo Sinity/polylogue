@@ -651,6 +651,7 @@ fn set_session_end(
 /// already stored, or the step's message `stepped`.
 struct InPlace<'a> {
     place: (i64, i64),
+    id: &'a str,
     at: Option<i64>,
     stored: Option<&'a MessageStatement>,
     stepped: usize,
@@ -919,7 +920,7 @@ pub(in crate::writer) fn read(
     let distinct: Vec<&str> = by_id.values().map(|of_id| ids[of_id[0]].as_str()).collect();
     // What is stored under the step's IDs, read once; an ID the step takes
     // a second time is read again, after its first statement is written.
-    let stored = stated_each(tx, &distinct)?;
+    let mut stored = stated_each(tx, &distinct)?;
     let mut reader = crate::content::Reader::with_group_cache();
     let replacing = touched
         .replaced
@@ -971,7 +972,9 @@ pub(in crate::writer) fn read(
     }
     let mut chain_statements: Option<Vec<MessageStatement>> = None;
     for (session, indexes) in &mut by_session {
-        indexes.sort_by_key(|&i| places[i]);
+        // Statements a source gives one place are ordered by their IDs, as
+        // the session's order breaks its ties.
+        indexes.sort_by(|&a, &b| (places[a], &ids[a]).cmp(&(places[b], &ids[b])));
         let end = session_end(tx, chain, session)?;
         let at = |i: usize| step.output.messages[i].message.at.map(Timestamp::unix_ms);
         let after_end = end.is_none_or(|end| end.place < places[indexes[0]]);
@@ -996,7 +999,17 @@ pub(in crate::writer) fn read(
         // Among the chain's stored statements of the session: all of them
         // in place order, with this step's in the places it gives them.
         if chain_statements.is_none() {
-            chain_statements = Some(of_chain(tx, chain.input_pk, chain.chain)?);
+            // A statement this transaction changed waits beside the row
+            // that still carries the one it replaces; the one on the row is
+            // the chain's no longer.
+            let mut standing = of_chain(tx, chain.input_pk, chain.chain)?;
+            standing.retain(|held| {
+                !(matches!(held.kept, Kept::OnRow(_))
+                    && touched.messages.get(&held.id).is_some_and(|change| {
+                        change.withdrawn.contains(&(chain.input_pk, chain.chain))
+                    }))
+            });
+            chain_statements = Some(standing);
         }
         let stepped: HashMap<&str, usize> = indexes.iter().map(|&i| (ids[i].as_str(), i)).collect();
         let mut ordered = Vec::<InPlace<'_>>::new();
@@ -1012,6 +1025,7 @@ pub(in crate::writer) fn read(
             }
             ordered.push(InPlace {
                 place: held.place(),
+                id: &held.id,
                 at: held.at,
                 stored: Some(held),
                 stepped: 0,
@@ -1020,12 +1034,13 @@ pub(in crate::writer) fn read(
         for &i in indexes.iter() {
             ordered.push(InPlace {
                 place: places[i],
+                id: &ids[i],
                 at: at(i),
                 stored: None,
                 stepped: i,
             });
         }
-        ordered.sort_by_key(|placed| placed.place);
+        ordered.sort_by(|a, b| (a.place, a.id).cmp(&(b.place, b.id)));
         let mut time = None;
         let mut last = None;
         for placed in ordered {
@@ -1039,6 +1054,15 @@ pub(in crate::writer) fn read(
                 Some(held) if held.order_time != time => {
                     set_order_time(tx, held, time)?;
                     touch(held, touched);
+                    // What was read under the step's IDs before this loop
+                    // is written from below: it takes the time too.
+                    if let Some(found) = stored.get_mut(&held.id) {
+                        for stated in &mut found.statements {
+                            if stated.of(chain.input_pk, chain.chain) {
+                                stated.order_time = time;
+                            }
+                        }
+                    }
                 }
                 Some(_) => {}
             }
@@ -1545,30 +1569,6 @@ impl<'c> CompositionWork<'_, 'c> {
         if standing.is_empty() && rows.is_empty() {
             return Ok(Vec::new());
         }
-        // A message shown whole from the one statement on its row, in its
-        // session and place, is as composition would write it.
-        if let ([held], 1) = (standing.as_slice(), rows.len())
-            && let Some(row) = held.row()
-            && row.id == shown
-            && !row.routed
-            && held.layout.is_complete()
-            && held.text_keys.is_none()
-            && !(held.content_named && self.facts.newer_complete(tx, held.input_pk, held.chain)?)
-        {
-            let session = self.ids.session(&held.session)?;
-            let order = crate::encoding::message_order_key(
-                held.order_time,
-                &held.input,
-                held.position,
-                held.record_position,
-            );
-            if self.session_pk(&session)? == Some(row.session_pk)
-                && row.order == order
-                && row.in_progress == (held.completion == FinishState::InProgress)
-            {
-                return Ok(vec![session]);
-            }
-        }
         self.composed += 1;
         let keys = standing
             .iter()
@@ -1587,8 +1587,14 @@ impl<'c> CompositionWork<'_, 'c> {
                 held.content_named && self.facts.newer_complete(tx, held.input_pk, held.chain)?;
         }
         candidates.retain(|&i| !retracted[i]);
+        // One chain can state a message twice under two IDs (a copy's and
+        // the session's own): the stated ID orders those.
         candidates.sort_by(|&a, &b| {
-            (&standing[a].input, standing[a].chain).cmp(&(&standing[b].input, standing[b].chain))
+            (&standing[a].input, standing[a].chain, &standing[a].id).cmp(&(
+                &standing[b].input,
+                standing[b].chain,
+                &standing[b].id,
+            ))
         });
         let mut shown_row = None;
         let mut main = None;
@@ -1819,9 +1825,10 @@ impl<'c> CompositionWork<'_, 'c> {
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 if before[..CONTENT_COLUMNS] == new_row[..CONTENT_COLUMNS]
                     && stored_routes == routes
+                    && self.shows_blocks(pk, &blocks)?
                 {
-                    // The same content may be stored elsewhere (another
-                    // statement of it): its blocks name it there.
+                    // The same blocks may be stored elsewhere (another
+                    // statement of the content): they name it there.
                     self.move_blocks(pk, &value.pieces)?;
                     self.context.changes.message(tx, pk)?;
                     if before[CONTENT_COLUMNS..] != new_row[CONTENT_COLUMNS..] {
@@ -1911,6 +1918,35 @@ impl<'c> CompositionWork<'_, 'c> {
         }
         self.written += 1;
         Ok((pk, main, session))
+    }
+
+    /// Whether a message's block rows are `blocks` in all but where their
+    /// content lies: the same blocks of the source's message in the same
+    /// places, naming the same texts and calls. Equal content columns do
+    /// not say so: statements that each hold some blocks of one version
+    /// can hold others with the same words, and a call ID follows the
+    /// names its session has.
+    fn shows_blocks(&self, message_pk: i64, blocks: &[NewBlock]) -> Result<bool> {
+        let stored = self
+            .tx()
+            .prepare_cached(
+                "SELECT position,kind,text_id,call_id,source_position FROM block
+                 WHERE message_pk=?1 ORDER BY position",
+            )?
+            .query_map([message_pk], |r| {
+                <(i64, String, Option<i64>, Option<String>, Option<String>)>::try_from(r)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(stored.len() == blocks.len()
+            && stored.iter().zip(blocks).enumerate().all(
+                |(idx, ((position, kind, text_id, call_id, source_position), block))| {
+                    *position == idx as i64
+                        && kind == block.facts.kind
+                        && *text_id == block.text_id
+                        && *call_id == block.facts.call_id
+                        && *source_position == block.source_position
+                },
+            ))
     }
 
     /// Points a message's blocks at the pieces given, where they differ.

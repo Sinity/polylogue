@@ -620,13 +620,13 @@ pub(in crate::writer) fn write(
         return Ok(());
     }
     let stated_ids = step.event_identities(chain.input, chain.chain)?;
-    // What is stored under the step's IDs, read once; an ID the step states
-    // a second time is read again, after its first statement is written.
+    // What is stored under the step's IDs, read once. An ID the step states
+    // a second time, or one an earlier event of the step is now shown
+    // under, is read again after that write: a copy's event named by its
+    // content takes the ID it has in the session that records the copy,
+    // which a later event of the step can state itself.
     let mut stored = stated_each(tx, &stated_ids, true)?;
     let mut met = std::collections::HashSet::new();
-    // IDs an earlier event of the step is now shown under: a copy's event
-    // named by its content takes the ID it has in the session that records
-    // the copy, which a later event of the step can state itself.
     let mut shown_here = std::collections::HashSet::<String>::new();
     let mut reader = crate::content::Reader::with_group_cache();
     let mut decoded = None;

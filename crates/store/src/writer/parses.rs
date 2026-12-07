@@ -376,10 +376,10 @@ fn write_background_outcomes(
         "INSERT INTO background_outcome(input_pk,chain,session_id,call_id,position,body) VALUES (?1,?2,?3,?4,?5,?6)
          ON CONFLICT(input_pk,chain,session_id,call_id) DO UPDATE SET position=excluded.position,body=excluded.body",
     )?;
-    for (n, update, call_id) in named {
+    for (_, update, call_id) in named {
         // Replacing a previous outcome also puts this row last in its chain.
         last = last
-            .checked_add(1 + n as i64)
+            .checked_add(1)
             .ok_or_else(|| StoreError::internal("background outcome position overflow"))?;
         let session = update.session.to_string();
         insert.execute(params![
@@ -458,24 +458,43 @@ fn write_sessions(
                 touch_copy(tx, alias, touched)?;
             }
         }
-        // The session's kind decides whether its messages' statements come
-        // from a main session and whether it was explicitly recorded: the
-        // chain's messages of a session whose kind changed, since its
-        // stored statement or since the parse being replaced, are composed
-        // again.
+        // Whether the chain states the session, and with which kind,
+        // decides whether its messages' statements come from a main session
+        // and whether the session was explicitly recorded. The chain's
+        // messages of a session it states for the first time, or with
+        // another kind than its stored statement or the parse being
+        // replaced had, are composed again.
+        let key = (chain.input_pk, chain.chain);
+        let replaced = touched
+            .replaced
+            .get_mut(&key)
+            .and_then(|replaced| replaced.kinds.remove(&id));
         let before = match &stored {
-            Some(stored) => Some(Some(super::session_rows::name(&stored.kind))),
-            None => touched
-                .replaced
-                .get(&(chain.input_pk, chain.chain))
-                .and_then(|replaced| replaced.kinds.get(&id).cloned()),
+            Some(stored) => Some(super::session_rows::name(&stored.kind)),
+            None => replaced.flatten(),
         };
-        if before.is_some_and(|before| before != Some(super::session_rows::name(&merged.kind))) {
-            for held in
-                super::session_rows::message_statements_of_chain(tx, chain.input_pk, chain.chain)?
-            {
-                if held.session == id {
-                    touched.messages.entry(held.id).or_default();
+        if before.as_deref() != Some(super::session_rows::name(&merged.kind).as_str()) {
+            if touched.replaced.contains_key(&key) {
+                // The replaced parse's statements stay until they are
+                // stated again or withdrawn.
+                for held in super::session_rows::message_statements_of_chain(
+                    tx,
+                    chain.input_pk,
+                    chain.chain,
+                )? {
+                    if held.session == id {
+                        touched.messages.entry(held.id).or_default();
+                    }
+                }
+            } else if tx.exists(
+                "SELECT EXISTS(SELECT 1 FROM chain_session_end
+                 WHERE input_pk=?1 AND chain=?2 AND session_id=?3)",
+                params![chain.input_pk, chain.chain, id],
+            )? {
+                for held in super::session_rows::message_statements_of_session(tx, &id)? {
+                    if held.of(chain.input_pk, chain.chain) {
+                        touched.messages.entry(held.id).or_default();
+                    }
                 }
             }
         }
