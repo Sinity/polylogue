@@ -135,3 +135,19 @@ fn money_cells_never_round_a_known_amount_to_zero() {
     let t = String::from_utf8(out).unwrap();
     assert!(t.contains("$0.0000123"), "{t}");
 }
+
+/// Durations keep their unit in a table: a millisecond column and a second
+/// column read differently, and an unknown duration stays a dash.
+#[test]
+fn duration_columns_keep_their_unit() {
+    let data = json!({
+        "columns": [{"name": "wall", "kind": "duration"}, {"name": "wait", "kind": "duration_seconds"}],
+        "rows": [{"wall": 1250, "wait": 2.5}, {"wall": null, "wait": 3}],
+        "count": 2, "next": null, "notes": [], "incomplete": [],
+    });
+    let mut out = vec![];
+    linked_html(&data, &mut out, &|_, _| None).unwrap();
+    let html = String::from_utf8(out).unwrap();
+    assert!(html.contains("<td>1250 ms</td><td>2.5 s</td>"), "{html}");
+    assert!(html.contains("<td>–</td><td>3 s</td>"), "{html}");
+}

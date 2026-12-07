@@ -173,7 +173,14 @@ pub struct Prices {
     /// prices are in force.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Models responses of the last seven days name that the catalog has
+    /// no price for, from the snapshot: their cost is unknown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unpriced_models: Vec<polylogue_store::measure::UnpricedModel>,
 }
+
+/// How far back status looks for models with no price.
+pub const UNPRICED_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 impl Prices {
     pub fn in_force(error: Option<String>) -> Self {
@@ -182,6 +189,7 @@ impl Prices {
             hash: catalog.hash(),
             label: catalog.version.clone(),
             error,
+            unpriced_models: Vec::new(),
         }
     }
 }

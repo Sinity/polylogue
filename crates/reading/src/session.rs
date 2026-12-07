@@ -251,6 +251,9 @@ impl SessionReading {
         });
         let options = layout.as_ref().unwrap_or(options);
         let mut runs = compose::runs(reader, &composed, options)?;
+        if let Some((session, at)) = &runs.anchor {
+            runs.request = reader.recorded_request(session, *at)?;
+        }
         let omission = window::apply(reader, &composed, &mut runs, &mut accepted, &scope.session)?;
         still_wanted(reader)?;
         let mut read_session = reader

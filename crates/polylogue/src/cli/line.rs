@@ -337,18 +337,8 @@ fn joined_text(
     std::iter::once(text.join(" ")).chain(options).collect()
 }
 
-/// Unit names the design gives that this build has no producer for, with
-/// the page that designs each. As first words they are taken from
-/// plain-word search like every unit name, and refused.
-const UNBUILT_UNITS: &[(&str, &str)] = &[
-    ("attachments", "query.md#units-and-fields"),
-    ("pastes", "query.md#units-and-fields"),
-    ("pages", "pages.md"),
-    ("slots", "pages.md"),
-    ("prices", "measures.md#the-price-catalog"),
-    ("commits", "query.md#units-and-fields"),
-];
-
+/// The command line's form of the query's refusal of an unbuilt unit name
+/// ([`polylogue_query::units::unbuilt`]), with the word shell-quoted.
 fn unbuilt_unit(unit: &str, page: &str, position: usize) -> Refusal {
     let units: Vec<String> = polylogue_query::ast::Unit::all()
         .map(|unit| unit.name().to_owned())
@@ -445,9 +435,9 @@ pub(crate) fn parse(
         ));
     }
     if parsed.first == FirstWord::SearchWord
-        && let Some((unit, page)) = UNBUILT_UNITS.iter().find(|(unit, _)| *unit == args[index])
+        && let Some(page) = polylogue_query::units::unbuilt(&args[index])
     {
-        return Err(unbuilt_unit(unit, page, index));
+        return Err(unbuilt_unit(&args[index], page, index));
     }
     match &parsed.first {
         FirstWord::Nothing | FirstWord::Verb => {}

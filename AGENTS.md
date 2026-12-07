@@ -95,7 +95,6 @@ copy.
 | `crates/render` | text, markdown and HTML over typed replies |
 | `crates/reading` | reading stored sessions and records as pages and streams: composition, paging both ways, the links walk, layout facts, the invocation context. No SQL |
 | `crates/engine` | discovery and capture, the catch-up loop and its worker pool, exports, tool-database capture, recognition |
-| `crates/sinex` | Polylogue's kind declarations and its event encoders and decoders for Sinex, kept for primary mode; no other crate depends on it yet |
 | `crates/polylogue` | daemon, CLI, MCP, web, browser host and brief builder |
 | `crates/testkit` | test archives built through the real loop: the synthetic Morrow archive (`examples/morrow/`), independent goldens |
 | `clients/python/` | standard-library Python client and real-daemon contract tests |
@@ -392,10 +391,9 @@ of it (the path, else `$POLYLOGUE_SINEX_COMMON`, else
 `.cargo/local.toml`, and Cargo.lock then names the local crates, so the lock
 is not committed in that state. `cargo xtask unlink-common` restores the lock.
 The common pull request's `products` jobs run this workspace's checks against
-its head. Merge the common pull request first. Polylogue also pins Sinex by
-revision (`crates/sinex/Cargo.toml`), and that Sinex revision's own common
-dependencies must resolve against the same common commit, so Polylogue moves
-after Sinex: once Sinex's master adopts the common commit, common's `Update
-product locks` workflow opens or updates the pull request here, on the
-`update-polylogue-sinex-common` branch, that moves the Sinex revision and the
-common lock together. Convert the callers on that branch.
+its head. Merge the common pull request first. Common's `Update product
+locks` workflow then opens or updates the pull request here, on the
+`update-polylogue-sinex-common` branch, that moves the common lock; it still
+waits until Sinex's master has adopted the same common commit, a wait
+Polylogue no longer needs since it pins no Sinex revision. Convert the
+callers on that branch.

@@ -16,3 +16,22 @@ impl std::fmt::Display for Format {
         f.write_str(self.name())
     }
 }
+
+impl Format {
+    /// The format a file named `path` is written in when the read names
+    /// none: by its extension, Markdown otherwise (docs/reading.md, Formats
+    /// and destinations).
+    pub fn for_file(path: &std::path::Path) -> Format {
+        match path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("html" | "htm") => Format::Html,
+            Some("json") => Format::Json,
+            Some("jsonl") => Format::Jsonl,
+            _ => Format::Markdown,
+        }
+    }
+}

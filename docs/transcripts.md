@@ -99,7 +99,7 @@ The context view reconstructs what the model had at the selected message from th
 - At each boundary the view lists the references it evicted.
 - Positions are in the composed transcript. A child with no compaction of its own sees its parent's composed prefix unchanged; a parent's compaction reaches a child only when the child's source says so.
 - The newest boundary that fits is chosen before it is checked. An incomplete newest boundary gives the available prefix with `context.complete: false` and the reason, and never falls back to an older summary.
-- System prompts and tool definitions are not recorded; the view begins `not recorded: system prompt, tool definitions`.
+- The view begins with what the harness recorded sending the model: the newest recorded request at or before the selected message (Claude Code writes each request with its parameters, `api_request`, and its system prompt and tool definitions once per change, `api_request_shape`). It shows the request's parameters, the system prompt in full and the tool names, with the shape record that holds each tool's definition. A request whose shape is not in the session names the missing shape. Where no request is recorded (other harnesses, and Claude Code before it began recording them) the view begins `not recorded: system prompt, tool definitions`. A `--diff` shows only what left and entered.
 - `brief` composes context with this same function.
 - The selection is the message (`polylogue message:codex:019d0f2a:m41 read --view context`); its context includes the earlier prefix, up to that message, with the same recorded parent branch cut. A session selection means its latest message. Paged `--at TIME|POSITION` selects the annotations separately ([reading.md](reading.md#ranges)); continuations bind the accepted message, so later appends cannot move that anchor. `--diff MESSAGE` or `--diff compaction[:N]` (just before the last or the Nth-last boundary) shows what left the context between the two places, as omission lines, and what entered, as the reading.
 
@@ -168,6 +168,7 @@ The context view reconstructs what the model had at the selected message from th
 - Default in the terminal: one dim line `thinking (N words)`, `thinking (encrypted)` or `thinking (redacted)`. Runs of empty thinking blocks compact to `thinking absent · N blocks`. The web reader shows the first sentence ([web.md](web.md)).
 - `--show thinking:full` shows the text (in `<details>` in Markdown and HTML).
 - `dialogue` leaves thinking out.
+- A message between agents whose body the harness encrypted (Codex since July 2026) shows `… 1 message body: encrypted by the harness` where the body would be; the ciphertext stays in the stored record.
 
 ## Attachments
 

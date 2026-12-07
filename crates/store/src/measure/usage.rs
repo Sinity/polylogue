@@ -257,6 +257,43 @@ pub fn usage(reader: &Reader<'_>, selection: &Selection) -> Result<UsageMeasure>
     })
 }
 
+/// A model responses name that the price catalog has no row for, so
+/// their cost is unknown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct UnpricedModel {
+    pub model: String,
+    /// Own responses naming it.
+    pub responses: u64,
+    /// The newest of them, Unix milliseconds.
+    pub newest_at: i64,
+}
+
+/// The models responses at or after `since` (Unix ms) name that the price
+/// catalog does not know, most responses first. Read with the status
+/// snapshot, so a stale price list shows the day a new model appears.
+pub fn unpriced_models_since(reader: &Reader<'_>, since: i64) -> Result<Vec<UnpricedModel>> {
+    let conn = reader.conn()?;
+    let mut stmt = conn.prepare(
+        "SELECT m.model, count(*), max(m.at) FROM message m
+         WHERE m.at >= ?1 AND m.model IS NOT NULL AND m.cost_nusd IS NULL
+           AND m.duplicate_of IS NULL AND m.role = 'assistant' AND m.written_by = 'model'
+         GROUP BY m.model",
+    )?;
+    let catalog = polylogue_model::Catalog::active();
+    let mut models = stmt
+        .query_map([since], |r| {
+            Ok(UnpricedModel {
+                model: r.get(0)?,
+                responses: r.get::<_, i64>(1)? as u64,
+                newest_at: r.get(2)?,
+            })
+        })?
+        .filter(|row| row.as_ref().map_or(true, |m| !catalog.knows(&m.model)))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    models.sort_by(|a, b| b.responses.cmp(&a.responses).then(a.model.cmp(&b.model)));
+    Ok(models)
+}
+
 /// One session's usage at both grains: `own` counts the responses
 /// stored in the session, each response once across the archive; `with_parents`
 /// counts what the session shows, the responses it inherited through fork
@@ -359,6 +396,9 @@ pub struct RecordedUsage {
     pub known_usage: polylogue_model::Usage,
     pub known_api_cost: Option<Amount>,
     pub unpriced_observations: u64,
+    /// Models these observations name that the catalog has no price for,
+    /// with their observation counts.
+    pub unpriced_models: Vec<(String, u64)>,
     /// Observations whose provider spend/measurement time is absent.
     pub untimed_observations: u64,
 }
@@ -450,11 +490,25 @@ pub(super) fn recorded_with(
                 })?));
             } else {
                 out.unpriced_observations += 1;
+                if let Some(model) = value.model.as_deref()
+                    && !polylogue_model::Catalog::active().knows(model)
+                {
+                    match out
+                        .unpriced_models
+                        .iter_mut()
+                        .find(|(name, _)| name == model)
+                    {
+                        Some((_, count)) => *count += 1,
+                        None => out.unpriced_models.push((model.to_owned(), 1)),
+                    }
+                }
             }
             visit(at, &value, cost)?;
             Ok(())
         },
     )?;
+    out.unpriced_models
+        .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     Ok(out)
 }
 

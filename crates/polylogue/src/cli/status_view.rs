@@ -580,6 +580,30 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
     } else if let Some(error) = &status.totals_error {
         lines.push(view.error(&format!("totals unavailable: {error}")));
     }
+    let unpriced = &status.prices.unpriced_models;
+    if !unpriced.is_empty() {
+        let models = unpriced
+            .iter()
+            .map(|m| {
+                format!(
+                    "{} ({} responses, newest {})",
+                    clean(&m.model),
+                    count_words(m.responses),
+                    view.time(m.newest_at)
+                )
+            })
+            .collect::<Vec<_>>();
+        lines.push(format!(
+            "no price for {} {} of the last 7 days, cost unknown: {}",
+            unpriced.len(),
+            if unpriced.len() == 1 {
+                "model"
+            } else {
+                "models"
+            },
+            models.join(", ")
+        ));
+    }
     if let Some(vectors) = &status.vectors {
         for key in &vectors.keys {
             let mut line = match key.dims {

@@ -430,6 +430,35 @@ fn not_built_what(text: &str) -> String {
     }
 }
 
+/// A query that starts with the bare name of a unit the build lacks asks
+/// for that unit, on every surface; quoted, the word is searched for
+/// (docs/interfaces.md, the selection word).
+#[test]
+fn a_bare_unbuilt_unit_name_is_refused_and_a_quoted_one_searched() {
+    for (text, unit) in [
+        ("pages", "pages"),
+        ("  prices", "prices"),
+        ("commits since:1d", "commits"),
+        ("attachments | count", "attachments"),
+    ] {
+        match compile(text, &opts(&[])) {
+            Err(QueryError::UnbuiltUnit { unit: refused, .. }) => assert_eq!(refused, unit),
+            other => panic!("{text}: expected the unbuilt unit, got {other:?}"),
+        }
+    }
+    let error = compile("pages", &opts(&[])).unwrap_err();
+    assert_eq!(error.kind(), polylogue_model::Code::NotBuilt);
+    assert!(error.to_string().contains("quote it: \"pages\""), "{error}");
+    for text in [
+        "\"pages\"",
+        "sessions where \"pages\"",
+        "pagination",
+        "since:1d pages",
+    ] {
+        compile(text, &opts(&[])).unwrap_or_else(|error| panic!("{text}: {error}"));
+    }
+}
+
 #[test]
 fn a_unit_without_a_producer_is_an_unknown_unit() {
     // docs/query.md marks these units not built; the catalog has only the

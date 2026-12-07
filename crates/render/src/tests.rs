@@ -4144,3 +4144,31 @@ fn microcompaction_line_counts_the_removed_tool_results_when_named() {
         "tool results removed from context"
     );
 }
+/// A Codex message between agents whose body the harness encrypted says so
+/// where the body would be, and carries no ciphertext into the reading.
+#[test]
+fn an_encrypted_agent_message_body_says_it_is_encrypted() {
+    let items = layout(
+        message(vec![Block::Other {
+            type_name: "encrypted_agent_message".into(),
+            data: json!({"ciphertext": "gAAAAsynthetic"}),
+        }]),
+        &ReadOptions::default(),
+        &LayoutFacts::default(),
+    );
+    assert_eq!(
+        items[1].kind,
+        ItemKind::Omission {
+            count: ValueState::known(1),
+            unit: "message body".into(),
+            why: "encrypted by the harness".into(),
+            continue_call: None,
+        }
+    );
+    let text = encode(&document(items), Format::Terminal);
+    assert!(
+        text.contains("… 1 message body: encrypted by the harness"),
+        "{text}"
+    );
+    assert!(!text.contains("gAAAA"), "{text}");
+}

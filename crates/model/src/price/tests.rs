@@ -98,6 +98,11 @@ fn the_models_in_use_are_priced() {
         ("claude-haiku-5-5", 100_000, 500_000),
         ("gpt-6.1-sol", 2_000_000, 10_000_000),
         ("gpt-6-luna", 100_000, 500_000),
+        ("claude-fable-5-2", 8_000_000, 40_000_000),
+        ("gpt-6.2-sol", 2_000_000, 10_000_000),
+        ("gpt-6.2-astra", 8_000_000, 40_000_000),
+        ("gpt-6.1-terra", 1_000_000, 5_000_000),
+        ("gemini-3.8-flash", 750_000, 3_750_000),
     ] {
         assert_eq!(
             c.price(model, None).map(|price| (
@@ -329,5 +334,41 @@ fn rows_apply_from_their_effective_day() {
     assert_eq!(
         Catalog::builtin().cost_nusd(Some("claude-opus-4-1"), None, &u),
         Some(15_000_000)
+    );
+}
+
+/// Rates from the providers' pricing pages as read on 2026-12-07.
+#[test]
+fn the_december_list_prices_its_new_rows() {
+    let c = Catalog::builtin();
+    let day = |text: &str| Effective::try_from(text.to_owned()).unwrap().from_ms;
+    // Fable 5.2 reads its cache at 0.025x input ($0.20) and Sonnet 5.5 at
+    // 0.05x ($0.10).
+    let cached = usage(0, Some(1_000_000), None, 0);
+    assert_eq!(
+        c.cost_nusd(Some("claude-fable-5-2"), None, &cached),
+        Some(200_000_000)
+    );
+    assert_eq!(
+        c.cost_nusd(Some("claude-sonnet-5-5"), None, &cached),
+        Some(100_000_000)
+    );
+    // gpt-6.2-sol's Ultrafast is 3x until the end of February 2027 and 6x
+    // after: 100K input (under the long-context size) at $2 per million.
+    let mut ultrafast = usage(100_000, None, None, 0);
+    ultrafast.service_tier = Some("ultrafast".into());
+    let at = |when: &str| c.cost_nusd(Some("gpt-6.2-sol"), Some(day(when)), &ultrafast);
+    assert_eq!(at("2026-12-07"), Some(600_000_000));
+    assert_eq!(at("2027-03-01"), Some(1_200_000_000));
+    // gemini-3.8-flash doubles on 2027-01-01: 1M output at $3.75, then $7.50.
+    let output = usage(0, None, None, 1_000_000);
+    let gemini = |when: &str| c.cost_nusd(Some("gemini-3.8-flash"), Some(day(when)), &output);
+    assert_eq!(gemini("2026-12-31"), Some(3_750_000_000));
+    assert_eq!(gemini("2027-01-01"), Some(7_500_000_000));
+    // Gemini 3.1 Pro switches to its long-context rates above 200K.
+    let long = usage(200_001, None, None, 0);
+    assert_eq!(
+        c.cost_nusd(Some("gemini-3.1-pro-preview"), None, &long),
+        Some(800_004_000)
     );
 }

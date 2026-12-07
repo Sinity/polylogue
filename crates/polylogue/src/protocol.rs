@@ -401,6 +401,9 @@ pub fn query_failure(error: &polylogue_store::query::QueryError) -> Failure {
         QueryError::Ambiguous { candidates, .. } => candidates.clone(),
         QueryError::UnknownField { similar, .. } => similar.clone(),
         QueryError::Language { error, .. } => error.candidates.clone(),
+        QueryError::UnbuiltUnit { .. } => polylogue_query::ast::Unit::all()
+            .map(|unit| unit.name().to_owned())
+            .collect(),
         _ => Vec::new(),
     });
     failure.position = position.map(|offset| InputSpan { offset, length: 1 });

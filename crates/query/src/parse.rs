@@ -50,8 +50,42 @@ pub fn with_catalog(
         }
         QueryError::language(error, text)
     })?;
+    refuse_unbuilt_unit(text, &query)?;
     read_lone_revision_as_annotations(&mut query);
     Ok(query)
+}
+
+/// A query whose first word is the bare name of a unit this build lacks
+/// (`pages`, `prices`) asks for that unit, not for rows holding the word.
+fn refuse_unbuilt_unit(text: &str, query: &Query) -> Result<(), QueryError> {
+    let Source::Unit {
+        implicit: true,
+        condition: Some(condition),
+        ..
+    } = &query.source
+    else {
+        return Ok(());
+    };
+    let start = text.len() - text.trim_start().len();
+    let mut first = condition;
+    while let ConditionKind::And { conditions } = &first.kind
+        && let Some(leading) = conditions.first()
+    {
+        first = leading;
+    }
+    if first.span.start == start
+        && let ConditionKind::Text {
+            text: word,
+            mode: query_language::ast::TextMode::Word,
+        } = &first.kind
+        && let Some(page) = crate::units::unbuilt(word)
+    {
+        return Err(QueryError::UnbuiltUnit {
+            unit: word.clone(),
+            page: page.to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// A diagnostic-only catalog leaves accepted queries and captured bindings unchanged.

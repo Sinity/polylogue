@@ -29,8 +29,8 @@ use crate::query::fields::STRUCTURAL_KINDS;
 pub(crate) use usage::{RESPONSE_ROWS, cost_of, own_responses_sum, responses_query, unpriced_in};
 
 pub use usage::{
-    ModelUsage, Money, RecordedUsage, SessionUsage, TokenCount, TokensByKind, Totals, UsageMeasure,
-    sessions, usage,
+    ModelUsage, Money, RecordedUsage, SessionUsage, TokenCount, TokensByKind, Totals,
+    UnpricedModel, UsageMeasure, sessions, unpriced_models_since, usage,
 };
 
 use crate::ConnExt as _;
