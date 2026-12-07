@@ -754,7 +754,7 @@ impl PreparedQuery<'_, '_> {
         self.answer.outcome == Outcome::Empty
     }
 
-    pub(super) fn without_count(self) -> Result<QueryAnswer, Failure> {
+    pub(super) fn without_exact_count(self) -> Result<QueryAnswer, Failure> {
         let mut answer = self.answer;
         if let Some(program) = &self.why_program {
             explain_counts(self.reader, program, self.similarity.as_ref(), &mut answer)?;

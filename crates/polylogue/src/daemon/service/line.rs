@@ -901,7 +901,7 @@ fn rows_page<'daemon>(
         crate::daemon::query::listing(&reader, ask, call, waiting, |prepared| {
             let wait_again = may_wait && prepared.is_empty();
             let answer = if wait_again {
-                prepared.without_count()?
+                prepared.without_exact_count()?
             } else {
                 crate::daemon::handler::hand_over("optional query count")?;
                 prepared.complete_within(call.limit)?

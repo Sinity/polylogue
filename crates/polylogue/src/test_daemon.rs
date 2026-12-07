@@ -62,8 +62,8 @@ pub(crate) fn start_with_deployment(
 /// Waits until the daemon's loop has finished a pass and is idle, asking the
 /// writer after each finished pass for the summaries of every session marked
 /// so far, as a caller waiting for all summaries does (docs/measures.md,
-/// changes arriving together); without that the loop stays busy while
-/// background changes settle. A loop that never idles is ended by the test
+/// changes arriving together); without that the loop stays busy through the
+/// quiet interval before background changes are summarized. A loop that never idles is ended by the test
 /// runner's timeout.
 pub(crate) fn wait_until_idle(daemon: &Daemon) {
     let status = &daemon.status;
@@ -228,8 +228,8 @@ impl TestDaemon {
     /// finishes it asks the writer for the summaries of every session marked
     /// so far, as a caller waiting for all summaries does
     /// (docs/measures.md, changes arriving together); otherwise background
-    /// changes settle for a quiet interval first and every test start would
-    /// wait that long. A caught-up answer means the pass that made `ok` hold
+    /// changes wait for a quiet interval before they are summarized and every
+    /// test start would wait that long. A caught-up answer means the pass that made `ok` hold
     /// has also derived from its rows. A state that never comes is ended by
     /// the test runner's timeout.
     pub(crate) fn wait_for(&self, ok: impl Fn(&serde_json::Value) -> bool) {
