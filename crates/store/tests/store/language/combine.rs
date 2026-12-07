@@ -161,15 +161,15 @@ fn in_compares_with_the_values_a_query_groups_by() {
 }
 
 /// An independently restored current definition with its stored object.
-fn saved(w: &mut WriterArchive, name: &str, text: &str) {
+fn saved(w: &WriterArchive, name: &str, text: &str) {
     save_definition(w, name, text);
 }
 
 #[test]
 fn saved_queries_take_their_parameters_as_values() {
-    let mut w = morrow();
-    saved(&mut w, "by-outcome", "tool_calls where outcome:$outcome");
-    saved(&mut w, "costly", "sessions where cost > $over");
+    let w = morrow();
+    saved(&w, "by-outcome", "tool_calls where outcome:$outcome");
+    saved(&w, "costly", "sessions where cost > $over");
     let v = q(&w, "query:by-outcome(outcome=error)");
     assert_eq!(count(&v), count(&q(&w, "tool_calls where outcome:error")));
     assert_eq!(v["definitions"][0]["name"], "by-outcome");
@@ -198,8 +198,8 @@ fn saved_queries_take_their_parameters_as_values() {
 
 #[test]
 fn a_name_two_saved_queries_share_is_refused() {
-    let mut w = morrow();
-    saved(&mut w, "twice", "origin:codex");
+    let w = morrow();
+    saved(&w, "twice", "origin:codex");
     // The second definition was written apart and restored: two current
     // definitions, which the operator's own writes never make.
     save_restored_definition(&w, "twice", "origin:chatgpt");

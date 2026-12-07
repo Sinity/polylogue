@@ -697,7 +697,7 @@ impl compiler_cases::Executor<Plan> for Execution {
             },
             next: answer["next"]
                 .as_array()
-                .map(|after| SealedCursor::from_wire(&Value::from(after.clone()).to_string())),
+                .map(|after| SealedCursor::from_wire(Value::from(after.clone()).to_string())),
         })
     }
 }

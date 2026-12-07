@@ -150,14 +150,14 @@ fn unresolved_ancestry_stays_separate_and_does_not_use_a_stale_root() {
 
 #[test]
 fn saved_sessions_fold_their_own_matches() {
-    let mut w = logical_work();
-    save_definition(&mut w, "other_directory", "sessions where cwd:/w/c");
+    let w = logical_work();
+    save_definition(&w, "other_directory", "sessions where cwd:/w/c");
     assert_eq!(
         ids(&q(&w, "sessions where query:other_directory")),
         ["codex:work-root"]
     );
     save_definition(
-        &mut w,
+        &w,
         "physical_directory",
         "sessions where physical:true cwd:/w/c",
     );
