@@ -610,7 +610,10 @@ What a change costs:
 A group recompute runs at idle priority after live inputs. A stop during it
 leaves the group partly filled, and the next start continues it. The session
 rows are in the `parse` group because each holds what a chain states of it:
-they are made again by parsing the chains again, and from nothing else.
+they are made again by parsing the chains again, and from nothing else. An
+emptied `search` group starts with a new, empty set of full-text files; its
+entries name text rows, and the rows of an emptied `parse` group are
+numbered again from the start.
 
 ### Targets
 
