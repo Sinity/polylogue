@@ -1,0 +1,507 @@
+//! The live view, the change feed and the signal notices as queries:
+//! `sessions` with live fields, the `feed` unit and `deliveries`.
+
+use super::{QueryRequest, clock, run};
+use polylogue_model::{Event, Json, Output, Session, SessionId, SessionKind, Timestamp};
+use polylogue_store::ReadPool;
+use polylogue_store::fixture::writer::WriterArchive;
+use polylogue_store::query::fields::{live_state, live_until};
+use serde_json::{Value, json};
+
+fn ask(text: &str, now: i64) -> QueryRequest<'_> {
+    QueryRequest {
+        page_size: Some(100),
+        clock: clock(now, "UTC", 0),
+        ..super::ask(text)
+    }
+}
+
+const MIN: i64 = 60_000;
+/// 2026-10-18 14:00 UTC.
+const T0: i64 = 1_792_332_000_000;
+
+fn sid(n: &str) -> SessionId {
+    SessionId::parse(&format!("claude-code:{n}")).unwrap()
+}
+
+/// Stores hook lines `(session, kind, minutes after T0, payload)` as one
+/// step of the hook spool.
+fn hooks(w: &mut WriterArchive, lines: &[(&str, &str, i64, Json)]) {
+    let lines: Vec<(&str, String, i64, Json)> = lines
+        .iter()
+        .map(|(s, kind, min, data)| (*s, format!("hook_{kind}"), *min, data.clone()))
+        .collect();
+    append_live_lines(w, &lines);
+}
+
+/// Stores live event lines `(session, full kind, minutes after T0,
+/// data)` as one step of the hook spool.
+fn append_live_lines<K: AsRef<str>>(w: &mut WriterArchive, lines: &[(&str, K, i64, Json)]) {
+    let start = w.offset();
+    let events: Vec<Event> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, (s, kind, min, data))| Event {
+            session: Some(sid(s)),
+            kind: kind.as_ref().to_owned(),
+            at: Timestamp::from_unix_ms(T0 + min * MIN),
+            at_quality: polylogue_model::TimeQuality::Intrinsic,
+            at_precision: Some(polylogue_model::Precision::Instant),
+            at_until: None,
+            after: None,
+            range: Some((start + i as u64, start + i as u64 + 1)),
+            data: data.clone(),
+        })
+        .collect();
+    let mut sessions: Vec<Session> = vec![];
+    for (s, ..) in lines {
+        if !sessions.iter().any(|x| x.id == sid(s)) {
+            sessions.push(Session::new(sid(s), SessionKind::Main));
+        }
+    }
+    let output = Output {
+        sessions,
+        events,
+        ..Output::default()
+    };
+    w.write_output("spool", "hook-spool", "/spool", output, lines.len() as u64);
+}
+
+/// A person's prompt in session `n` at `at` ms.
+fn prompt(n: &str, at: i64) -> polylogue_model::Message {
+    polylogue_store::fixture::writer::message_in(
+        &sid(n).to_string(),
+        &format!("claude-code:{n}-prompt"),
+        polylogue_model::Role::User,
+        at,
+        vec![polylogue_model::Block::Text {
+            text: "a prompt".into(),
+        }],
+    )
+}
+
+/// As [`hooks`], with each line's minutes counted from `at` ms instead of
+/// [`T0`].
+fn append_hooks_at(w: &mut WriterArchive, lines: &[(&str, &str, i64, Json)], at: i64) {
+    let shifted: Vec<(&str, String, i64, Json)> = lines
+        .iter()
+        .map(|(s, kind, min, data)| (*s, format!("hook_{kind}"), *min, data.clone()))
+        .collect();
+    let events: Vec<Event> = shifted
+        .iter()
+        .map(|(s, kind, min, data)| Event {
+            session: Some(sid(s)),
+            kind: kind.clone(),
+            at: Timestamp::from_unix_ms(at + min * MIN),
+            at_quality: polylogue_model::TimeQuality::Intrinsic,
+            at_precision: Some(polylogue_model::Precision::Instant),
+            at_until: None,
+            after: None,
+            range: None,
+            data: data.clone(),
+        })
+        .collect();
+    let output = Output {
+        events,
+        ..Output::default()
+    };
+    w.write_output("spool", "hook-spool", "/spool", output, lines.len() as u64);
+}
+
+/// `(session, state, until in minutes after T0)` at `min` minutes.
+fn states(w: &WriterArchive, min: i64) -> Vec<(String, String, Option<i64>)> {
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let r = pool.reader().unwrap();
+    let now = T0 + min * MIN;
+    let rows = r
+        .query(
+            &format!(
+                "SELECT s.id, {} AS live, {} AS until FROM session s ORDER BY s.id",
+                live_state("s", now),
+                live_until("s", now)
+            ),
+            &[],
+        )
+        .unwrap();
+    rows.iter()
+        .map(|r| {
+            (
+                r["id"]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches("claude-code:")
+                    .to_owned(),
+                r["live"].as_str().unwrap().to_owned(),
+                r["until"].as_i64().map(|u| (u - T0) / MIN),
+            )
+        })
+        .collect()
+}
+
+fn st(s: &str, state: &str, until: Option<i64>) -> (String, String, Option<i64>) {
+    (s.to_owned(), state.to_owned(), until)
+}
+
+#[test]
+fn live_state_follows_stored_lines_and_the_time() {
+    // Live state on hook events alone (no process lines). Without
+    // process lines, hook events hold for the live window and the
+    // session is stale afterwards, until a day after its latest event
+    // (live-sessions design §3.3: the live table holds "sessions with a
+    // live root or activity in the last 24 h").
+    let mut w = WriterArchive::new();
+    hooks(
+        &mut w,
+        &[
+            ("v1", "session_start", 0, json!({})),
+            ("v1", "user_prompt_submit", 1, json!({})),
+            (
+                "v1",
+                "notification",
+                41,
+                json!({"notification_type": "permission_prompt"}),
+            ),
+            ("v2", "user_prompt_submit", 50, json!({})),
+            (
+                "v2",
+                "pre_tool_use",
+                55,
+                json!({"tool_name": "Bash", "tool_use_id": "t1"}),
+            ),
+            ("v3", "user_prompt_submit", 10, json!({})),
+            ("v3", "stop", 20, json!({})),
+        ],
+    );
+    assert_eq!(
+        states(&w, 56),
+        vec![
+            st("v1", "waiting", Some(56)),
+            st("v2", "working", Some(70)),
+            st("v3", "stale", Some(20 + 24 * 60)),
+        ]
+    );
+    // Asking twice at different times with no write between gives the
+    // states for each time.
+    assert_eq!(
+        states(&w, 60),
+        vec![
+            st("v1", "stale", Some(41 + 24 * 60)),
+            st("v2", "working", Some(70)),
+            st("v3", "stale", Some(20 + 24 * 60)),
+        ]
+    );
+    // A Stop makes it idle; a SessionEnd ends it for good.
+    hooks(&mut w, &[("v2", "stop", 61, json!({}))]);
+    assert_eq!(states(&w, 62)[1], st("v2", "idle", Some(76)));
+    hooks(&mut w, &[("v2", "session_end", 63, json!({}))]);
+    assert_eq!(states(&w, 64)[1], st("v2", "ended", None));
+    // A line applied late (older than the stored one) changes nothing.
+    hooks(&mut w, &[("v2", "pre_tool_use", 58, json!({}))]);
+    assert_eq!(states(&w, 64)[1], st("v2", "ended", None));
+    // A day after their latest event, stale sessions have ended.
+    assert_eq!(
+        states(&w, 26 * 60),
+        vec![
+            st("v1", "ended", None),
+            st("v2", "ended", None),
+            st("v3", "ended", None),
+        ]
+    );
+}
+
+#[test]
+fn a_wait_ends_with_the_next_event_and_an_idle_notice_is_not_a_wait() {
+    let mut w = WriterArchive::new();
+    hooks(
+        &mut w,
+        &[
+            (
+                "s",
+                "notification",
+                0,
+                json!({"notification_type": "permission_prompt"}),
+            ),
+            ("s", "post_tool_use", 1, json!({})),
+        ],
+    );
+    assert_eq!(states(&w, 2), vec![st("s", "working", Some(16))]);
+    hooks(
+        &mut w,
+        &[(
+            "s",
+            "notification",
+            3,
+            json!({"notification_type": "idle_prompt"}),
+        )],
+    );
+    assert_eq!(states(&w, 4), vec![st("s", "idle", Some(18))]);
+}
+
+#[test]
+fn live_state_is_total_for_sessions_without_hooks() {
+    // Historical sessions with no hook or process lines have
+    // ended; one whose transcript grew within the window is `unknown`, and
+    // ended once the window has passed (live-sessions design §8: "Time-only
+    // inference survives only as the `unknown` row").
+    let mut f = WriterArchive::new();
+    for (id, last) in [("old", T0 - 24 * 60 * MIN), ("new", T0)] {
+        f.write_session(
+            Session::new(sid(id), SessionKind::Main),
+            vec![prompt(id, last)],
+        );
+    }
+    let pool = f.reads().unwrap();
+    let r = pool.reader().unwrap();
+    let at = |min: i64| -> Vec<Value> {
+        let now = T0 + min * MIN;
+        r.query(
+            &format!(
+                "SELECT s.native_id AS id, {} AS live FROM session s ORDER BY s.id",
+                live_state("s", now)
+            ),
+            &[],
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        at(60),
+        vec![
+            json!({"id": "new", "live": "ended"}),
+            json!({"id": "old", "live": "ended"})
+        ]
+    );
+    assert_eq!(
+        at(10),
+        vec![
+            json!({"id": "new", "live": "unknown"}),
+            json!({"id": "old", "live": "ended"})
+        ]
+    );
+}
+
+#[test]
+fn peers_are_symmetric() {
+    // Peers are symmetric, through the live query.
+    let mut f = WriterArchive::new();
+    let now = T0 + MIN;
+    // d, e and f work in checkouts of one repository, whose root commit
+    // the repository lookups of their directories read.
+    let root = "1111111111111111111111111111111111111111";
+    f.repo_lookups = ["/x", "/y"]
+        .map(|path| polylogue_model::RepoLookup {
+            path: path.into(),
+            remote: None,
+            root_commits: vec![root.into()],
+        })
+        .into();
+    // (id, latest event, waiting on, cwd)
+    let rows = [
+        ("a", "pre_tool_use", None, "/src/tide"),
+        ("b", "notification", Some("permission_request"), "/src/tide"),
+        ("c", "stop", None, "/src/tide/web"),
+        ("d", "pre_tool_use", None, "/x"),
+        ("e", "stop", None, "/y"),
+        ("f", "stop", None, "/y"),
+    ];
+    for (id, event, waiting, cwd) in rows {
+        // f's latest line is two days old: it has ended.
+        let at = if id == "f" { T0 - 48 * 60 * MIN } else { T0 };
+        let mut session = Session::new(sid(id), SessionKind::Main);
+        session.cwd = vec![cwd.into()];
+        f.write_session(session, vec![prompt(id, at)]);
+        let mut lines = vec![(id, event, 0, Json::Null)];
+        lines.extend(waiting.map(|kind| (id, kind, 0, Json::Null)));
+        append_hooks_at(&mut f, &lines, at);
+    }
+    let pool = f.reads().unwrap();
+    let r = pool.reader().unwrap();
+    let fields = ["id".to_owned(), "live".to_owned(), "peers".to_owned()];
+    let out = run(
+        &r,
+        QueryRequest {
+            fields: &fields,
+            ..ask("sessions | sort by id", now)
+        },
+    )
+    .unwrap();
+    let peers: std::collections::BTreeMap<String, Vec<String>> = out["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let id = row["id"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("claude-code:")
+                .to_owned();
+            let p = row["peers"]
+                .as_str()
+                .unwrap_or("")
+                .split_whitespace()
+                .map(|p| p.trim_start_matches("claude-code:").to_owned())
+                .collect();
+            (id, p)
+        })
+        .collect();
+    assert_eq!(peers["a"], ["b"]);
+    assert_eq!(peers["b"], ["a"]);
+    assert!(
+        peers["c"].is_empty(),
+        "a directory below another with no repository identity is not the same worktree"
+    );
+    assert_eq!(peers["d"], ["e"]);
+    assert!(peers["f"].is_empty(), "an ended session has no peers");
+    for (a, pa) in &peers {
+        for (b, pb) in &peers {
+            assert_eq!(pa.contains(b), pb.contains(a), "{a} {b}");
+        }
+    }
+    // The live view lists waiting before working before idle, and leaves
+    // ended sessions out.
+    let live = run(&r, ask("query:running", now)).unwrap();
+    let order: Vec<&str> = live["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            row["id"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("claude-code:")
+        })
+        .collect();
+    assert_eq!(order.len(), 5, "{order:?}");
+    // b waits; a and d work; c and e are idle; f has ended.
+    assert_eq!(order[0], "b");
+    let mut working = order[1..3].to_vec();
+    working.sort_unstable();
+    assert_eq!(working, ["a", "d"], "{order:?}");
+    let mut idle = order[3..].to_vec();
+    idle.sort_unstable();
+    assert_eq!(idle, ["c", "e"], "{order:?}");
+}
+
+#[test]
+fn the_change_feed_continues_from_its_cursor() {
+    let mut w = WriterArchive::new();
+    hooks(
+        &mut w,
+        &[
+            ("a", "user_prompt_submit", 0, json!({})),
+            ("b", "user_prompt_submit", 0, json!({})),
+        ],
+    );
+    let refs = |v: &Value| -> Vec<String> {
+        v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["kind"] == "session")
+            .map(|r| r["ref"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let r = pool.reader().unwrap();
+    let all = run(&r, ask("feed", T0)).unwrap();
+    assert_eq!(refs(&all), ["claude-code:a", "claude-code:b"]);
+    let cursor = all["read_position"]["cursor"].as_str().unwrap().to_owned();
+    let after = format!("feed where after:{cursor}");
+    assert!(refs(&run(&r, ask(&after, T0)).unwrap()).is_empty());
+    drop(r);
+    drop(pool);
+    hooks(&mut w, &[("b", "stop", 1, json!({}))]);
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let r = pool.reader().unwrap();
+    let later = run(&r, ask(&after, T0)).unwrap();
+    assert_eq!(refs(&later), ["claude-code:b"]);
+    assert!(later["rows"][0]["live_changed"].is_i64());
+    // A malformed cursor is refused, not read as "from the start".
+    assert_eq!(
+        run(&r, ask("feed where after:12", T0)).unwrap_err().code(),
+        "invalid_query"
+    );
+}
+
+#[test]
+fn stored_facts_equal_applying_the_stored_lines() {
+    let lines = [
+        ("f", "user_prompt_submit", 1, json!({})),
+        ("f", "permission_request", 2, json!({})),
+        ("f", "post_tool_use", 2, json!({})),
+        ("f", "stop", 4, json!({})),
+        // Arrives after the stop but happened before it.
+        (
+            "f",
+            "pre_tool_use",
+            3,
+            json!({"tool_name": "Bash", "tool_use_id": "t"}),
+        ),
+    ];
+    let mut w = WriterArchive::new();
+    // One line per step, so equal and late instants arrive separately.
+    for line in &lines {
+        hooks(&mut w, std::slice::from_ref(line));
+    }
+    w.writer.derive().unwrap();
+    // The expected rows: the lines applied in (time, offset) order.
+    let mut ordered: Vec<_> = lines.iter().enumerate().collect();
+    ordered.sort_by_key(|(i, (_, _, min, _))| (*min, *i));
+    let mut facts = polylogue_model::live::LiveFacts::default();
+    let mut closed = Vec::new();
+    for (_, (_, kind, min, data)) in ordered {
+        closed.extend(polylogue_model::live::apply_live_event(
+            &mut facts,
+            &format!("hook_{kind}"),
+            T0 + min * MIN,
+            data,
+        ));
+    }
+    let stored = w.rows("SELECT live_facts FROM session WHERE id = 'claude-code:f'");
+    let stored_facts: polylogue_model::live::LiveFacts =
+        serde_json::from_str(stored[0]["live_facts"].as_str().unwrap()).unwrap();
+    assert_eq!(stored_facts, facts);
+    let intervals = w.rows(
+        "SELECT aspect, value, started_at, ended_at FROM live_interval ORDER BY started_at, aspect",
+    );
+    closed.sort_by(|a, b| (a.start, a.aspect.as_str()).cmp(&(b.start, b.aspect.as_str())));
+    let expected: Vec<Value> = closed
+        .iter()
+        .map(|i| json!({"aspect": i.aspect.as_str(), "value": i.value, "started_at": i.start, "ended_at": i.end}))
+        .collect();
+    assert_eq!(intervals, expected);
+}
+
+/// A session's end closes the rows of its processes, children and harness
+/// alike: the watcher stops watching an ended session.
+#[test]
+fn a_session_end_closes_its_process_rows() {
+    let identity = |pid: u32, role: &str| json!({"pid": pid, "start": 7, "boot_id": "boot-a", "role": role, "comm": "x"});
+    let mut w = WriterArchive::new();
+    append_live_lines(
+        &mut w,
+        &[
+            (
+                "p",
+                "hook_user_prompt_submit",
+                0,
+                json!({"harness_pid": 10, "harness_start": 7, "boot_id": "boot-a"}),
+            ),
+            ("p", "process_started", 1, identity(10, "harness")),
+            ("p", "process_started", 2, identity(11, "child")),
+            ("p", "process_ended", 3, identity(11, "child")),
+            ("p", "process_started", 4, identity(12, "child")),
+            ("p", "hook_session_end", 5, json!({})),
+        ],
+    );
+    let rows = w.rows("SELECT pid, ended_at FROM live_process ORDER BY pid");
+    let ended: Vec<(i64, i64)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r["pid"].as_i64().unwrap(),
+                (r["ended_at"].as_i64().unwrap() - T0) / MIN,
+            )
+        })
+        .collect();
+    assert_eq!(ended, vec![(10, 5), (11, 3), (12, 5)]);
+}

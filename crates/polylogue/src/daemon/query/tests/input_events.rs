@@ -4,7 +4,7 @@ use polylogue_store::ReadPool;
 use polylogue_store::fixture::writer::WriterArchive;
 
 #[test]
-fn input_observations_are_typed_general_rows_and_do_not_enter_session_scopes() {
+fn kept_input_observations_keep_their_data_and_their_missing_session() {
     let mut w = WriterArchive::new();
     let sid = SessionId::parse("hermes:conversation").unwrap();
     let data = json!({"approved":false,"exit_code":null,"paths":[" λ.rs "],"nested":{"count":0}});
@@ -32,53 +32,6 @@ fn input_observations_are_typed_general_rows_and_do_not_enter_session_scopes() {
     );
     let pool = ReadPool::open(&w.archive).unwrap();
     let reader = pool.reader().unwrap();
-    let all = run(&reader, ask("events")).unwrap();
-    assert_eq!(all["count"], 2);
-    let rows = all["rows"].as_array().unwrap();
-    assert_eq!(
-        rows.iter()
-            .filter(|r| r.get("session") == Some(&Value::Null))
-            .count(),
-        1
-    );
-    for row in rows {
-        assert_eq!(row["input"], "ledger");
-        assert_eq!(row["source"], "hermes");
-        assert_eq!(row["data"], data);
-    }
-    let mut scoped = ask("events where self");
-    scoped.session = Some(sid.to_string());
-    assert_eq!(run(&reader, scoped).unwrap()["count"], 1);
-    assert_eq!(run(&reader, ask("sessions | events")).unwrap()["count"], 1);
-    assert_eq!(reader.events(&sid).unwrap().len(), 1);
-    let fields = ["input".into(), "source".into(), "data".into()];
-    let mut query_fields = ask("events");
-    query_fields.fields = &fields;
-    let projected = run(&reader, query_fields).unwrap();
-    assert_eq!(projected["count"], 2);
-    for row in projected["rows"].as_array().unwrap() {
-        assert_eq!(row["input"], "ledger");
-        assert_eq!(row["source"], "hermes");
-        assert_eq!(row["data"], data);
-    }
-    assert_eq!(
-        run(&reader, ask("events where text:λ.rs")).unwrap()["count"],
-        2
-    );
-    assert_eq!(
-        run(&reader, ask("events where text:missing")).unwrap()["count"],
-        0
-    );
-    assert_eq!(
-        run(&reader, ask("events where text:0")).unwrap()["count"],
-        0,
-        "numbers do not become searchable text"
-    );
-    assert_eq!(
-        run(&reader, ask("events where text:approved")).unwrap()["count"],
-        0,
-        "field labels are not supplied textual values"
-    );
     let kept = save_rows(&reader, ask("events")).unwrap();
     let kept_rows = kept["rows"].as_array().unwrap();
     assert_eq!(kept_rows.len(), 2);

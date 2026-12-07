@@ -21,8 +21,8 @@ fn selected_money_field_keeps_the_declared_dollar_unit() {
 fn empty_exists_and_scoped_matches_use_real_child_fields() {
     let mut archive = morrow();
     // A session whose one message calls no tool.
-    archive.fx.write_session(
-        super::session("codex:empty-exists"),
+    archive.write_session(
+        session("codex:empty-exists"),
         vec![msg(
             "codex:empty-exists",
             "codex:empty-exists-prompt",
@@ -113,7 +113,7 @@ fn grouped_aggregate_keeps_partial_count_and_nullable_key_order() {
             messages,
         );
     }
-    let archive = TestArchive { fx };
+    let archive = fx;
     let implicit = q(
         &archive,
         "sessions | group by repo | where count > 1 | sort by count",
@@ -148,26 +148,120 @@ fn grouped_aggregate_keeps_partial_count_and_nullable_key_order() {
         assert_eq!(east["sum_cost"], 1.0);
         assert_eq!(east["unknown_cost"], 1);
         assert_eq!(east["partial_cost"], 1);
+        let pool = archive.reads().unwrap();
+        let reader = pool.reader().unwrap();
         for page_size in 1..=3 {
-            let mut rows = Vec::new();
-            let mut cursor: Option<String> = None;
-            loop {
-                let page = run_q(
-                    &archive,
-                    QueryRequest {
-                        page_size: Some(page_size),
-                        cursor: cursor.as_deref(),
-                        ..ask(&text)
-                    },
-                )
-                .unwrap();
-                rows.extend(page["rows"].as_array().unwrap().iter().cloned());
-                cursor = page["next"].as_str().map(str::to_owned);
-                if cursor.is_none() {
-                    break;
-                }
-            }
+            let (rows, _) = every_page(
+                &reader,
+                QueryRequest {
+                    page_size: Some(page_size),
+                    ..ask(&text)
+                },
+            );
             assert_eq!(&rows, expected, "{direction} page size {page_size}");
         }
     }
+}
+
+#[test]
+fn aggregate_counts_report_pending_and_compute_current_rows() {
+    let mut archive = morrow();
+    // A prompt appended to #8 while the summary worker is held: #8 is
+    // pending until the worker folds it.
+    let pause = archive.writer.sender().pause_derive_for_test();
+    let c8 = "claude-ai:abc-8";
+    archive.write_from_underived(
+        "input-abc-8",
+        session_with(c8, SessionKind::Main, None, None, at(7, 9)),
+        vec![msg(
+            c8,
+            &scoped(c8, "m8p1"),
+            Role::User,
+            "And shorter still.",
+            at(7, 10),
+        )],
+    );
+    pause.wait().unwrap();
+    let answer = q(&archive, "sessions | agg sum(messages)");
+    assert!(answer["rows"][0]["sum_messages"].as_i64().unwrap() > 0);
+    assert!(answer["rows"][0]["pending_messages"].as_i64().unwrap() > 0);
+    pause.release();
+}
+
+#[test]
+fn unknown_session_endings_and_clock_sources_match_unknown_conditions() {
+    let mut archive = morrow();
+    // A session whose one message has no time and states no author.
+    let mut untimed = msg(
+        "codex:untimed",
+        "codex:untimed-m",
+        Role::User,
+        "a note",
+        None,
+    );
+    untimed.prompt_kind = None;
+    archive.write_session(session("codex:untimed"), vec![untimed]);
+    archive.writer.derive().unwrap();
+    // Each condition selects the untimed session and not every session.
+    let total = q(&archive, "sessions where kind:*")["count"]
+        .as_u64()
+        .unwrap();
+    for condition in [
+        "ends_with:unknown",
+        "time_source:unknown",
+        // The stored word for an untimed session is also accepted as a value.
+        "time_source:absent",
+    ] {
+        let result = q(&archive, &format!("sessions where kind:* {condition}"));
+        assert!(
+            ids(&result).contains(&"codex:untimed".to_owned()),
+            "{condition}: {result}"
+        );
+        assert!(result["count"].as_u64().unwrap() < total, "{condition}");
+    }
+}
+
+#[test]
+fn stored_counts_match_morrow_after_the_real_loop() {
+    let archive = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
+    let pool = archive.reads();
+    let reader = pool.reader().unwrap();
+    let fields = vec![
+        "messages".into(),
+        "human_prompts".into(),
+        "tool_calls".into(),
+        "errors".into(),
+        "wall_span".into(),
+        "clustered_time".into(),
+    ];
+    let mut request =
+        ask(r#"sessions where id:"claude-code:7f3a2c10-0002-4000-8000-000000000002""#);
+    request.fields = &fields;
+    let answer = run(&reader, request).unwrap();
+    assert_eq!(answer["rows"][0]["messages"], 18);
+    assert_eq!(answer["rows"][0]["human_prompts"], 3);
+    assert_eq!(answer["rows"][0]["tool_calls"], 13);
+    assert_eq!(answer["rows"][0]["errors"], 1);
+}
+
+#[test]
+fn tool_time_aggregates_report_unmeasured_calls() {
+    use polylogue_store::fixture::writer::bash;
+    let mut archive = WriterArchive::new();
+    let mut measured = bash("tool-times", 1, 0, "cargo test", true, "ok");
+    measured[1].at = polylogue_model::Timestamp::from_unix_ms(120);
+    let mut unmeasured = bash("tool-times", 2, 180, "cargo build", true, "ok");
+    unmeasured[1].at = polylogue_model::Timestamp::from_unix_ms(180);
+    measured.extend(unmeasured);
+    archive.write("tool-times", measured);
+    let pool = polylogue_store::ReadPool::open(&archive.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let answer = run(
+        &reader,
+        ask("sessions | agg sum(tool_time), sum(tool_time_union)"),
+    )
+    .unwrap();
+    assert_eq!(answer["rows"][0]["sum_tool_time"], 120);
+    assert_eq!(answer["rows"][0]["unmeasured_calls_tool_time"], 1);
+    assert_eq!(answer["rows"][0]["unmeasured_calls_tool_time_union"], 1);
 }

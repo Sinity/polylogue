@@ -184,14 +184,14 @@ fn saved_relations_bind_defaults_before_the_caller_narrows_them() {
     );
 }
 
-fn save(w: &mut TestArchive, name: &str, text: &str) {
+fn save(w: &mut WriterArchive, name: &str, text: &str) {
     save_definition(w, name, text);
 }
 
 #[test]
 fn parameterized_saved_references_agree_with_direct_references() {
     let mut w = morrow();
-    w.fx.note(
+    w.note(
         "hidden",
         None,
         None,

@@ -20,9 +20,9 @@ fn config(cases: u32) -> ProptestConfig {
     ProptestConfig {
         cases,
         // Seeds of past failures are kept beside this file; cargo runs
-        // unit tests from the package directory.
+        // integration tests from the package directory.
         failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
-            "src/daemon/query/tests/generated/regressions.txt",
+            "tests/store/language/generated/regressions.txt",
         ))),
         ..ProptestConfig::default()
     }
@@ -558,7 +558,7 @@ fn generated_cases_include_query_boundaries() {
 /// and messages in the order `order` gives: each `(i, j)` appends session
 /// `i`'s next message to its input, so every message keeps its place in
 /// session order while sessions interleave as `order` says.
-fn write(rows: &Rows, order: &[(usize, usize)]) -> TestArchive {
+fn write(rows: &Rows, order: &[(usize, usize)]) -> WriterArchive {
     let mut fx = WriterArchive::new();
     let mut next = vec![0usize; rows.sessions.len()];
     for &(i, _) in order {
@@ -596,7 +596,7 @@ fn write(rows: &Rows, order: &[(usize, usize)]) -> TestArchive {
             vec![message],
         );
     }
-    TestArchive { fx }
+    fx
 }
 
 /// Message `j` of session `i` as a parser states it: its speaker's role and
@@ -669,7 +669,7 @@ fn written_order(rows: &Rows) -> Vec<(usize, usize)> {
 }
 
 /// The generated rows written into an archive, each session in one write.
-fn build(rows: &Rows) -> TestArchive {
+fn build(rows: &Rows) -> WriterArchive {
     let mut fx = WriterArchive::new();
     fx.write_sessions_with_events(rows.sessions.iter().enumerate().map(|(i, s)| {
         let id = reference::session_id(rows, i);
@@ -700,12 +700,12 @@ fn build(rows: &Rows) -> TestArchive {
             events,
         )
     }));
-    TestArchive { fx }
+    fx
 }
 
 /// Runs a query for its whole answer.
-fn all(w: &TestArchive, text: &str) -> Value {
-    all_through(&w.fx.reads().unwrap().reader().unwrap(), text)
+fn all(w: &WriterArchive, text: &str) -> Value {
+    all_through(&w.reads().unwrap().reader().unwrap(), text)
 }
 
 /// [`all`] through a reader the caller keeps for several queries.
@@ -760,7 +760,7 @@ fn generated_call_keys_preserve_distinct_time_conditions() {
         }];
         m
     };
-    w.fx.write_session(
+    w.write_session(
         session(s),
         [None, Some(FIRST_DAY)]
             .into_iter()
@@ -794,7 +794,7 @@ fn generated_call_keys_preserve_distinct_time_conditions() {
         Some(FIRST_DAY + 2 * DAY),
         vec![(format!("{opposing}-c"), ToolOutcome::Ok, "read")],
     );
-    w.fx.write_session(session(s), vec![read(opposing, Some(FIRST_DAY)), result]);
+    w.write_session(session(s), vec![read(opposing, Some(FIRST_DAY)), result]);
     let matching = all(&w, &format!("{query} at < 2026-10-02"));
     assert_eq!(matching["count"], 2);
     let opposing = matching["rows"]
@@ -1124,8 +1124,9 @@ proptest! {
 proptest! {
     #![proptest_config(config(12))]
 
-    /// Pages of every size, followed by cursor, concatenate to the unpaged
-    /// answer, and every page carries the same count.
+    /// Pages of every size, each continuing after the last row of the one
+    /// before, concatenate to the unpaged answer, and every page carries the
+    /// same count.
     #[test]
     fn pages_of_every_size_concatenate_to_the_whole_answer(
         rows in rows(),
@@ -1134,7 +1135,7 @@ proptest! {
         c in cond(Unit::ToolCalls),
     ) {
         let w = build(&rows);
-        let pool = w.fx.reads().unwrap();
+        let pool = w.reads().unwrap();
         let reader = pool.reader().unwrap();
         let queries = [
             over(Unit::Sessions, &format!("({})", s.text())),
@@ -1153,21 +1154,10 @@ proptest! {
             let whole = all_through(&reader, query);
             let want = result_rows(&whole);
             for size in 1..=want.len() as u64 + 1 {
-                let mut got = vec![];
-                let mut cursor: Option<String> = None;
-                loop {
-                    let mut request = ask(query);
-                    request.page_size = Some(size);
-                    request.cursor = cursor.as_deref();
-                    let page = run(&reader, request)
-                        .unwrap_or_else(|f| panic!("{query} by {size}: {} {}", f.code(), f.message));
-                    prop_assert_eq!(&page["count"], &whole["count"], "{} by {}", query, size);
-                    got.extend(result_rows(&page));
-                    cursor = page["next"].as_str().map(str::to_owned);
-                    if cursor.is_none() {
-                        break;
-                    }
-                }
+                let mut request = ask(query);
+                request.page_size = Some(size);
+                let (got, count) = every_page(&reader, request);
+                prop_assert_eq!(&count, &whole["count"], "{} by {}", query, size);
                 prop_assert_eq!(&got, &want, "{} by {}", query, size);
             }
         }
@@ -1258,8 +1248,8 @@ proptest! {
             over(Unit::Sessions, &format!("seq(({a}) -> [next] ({b})) | matches")),
             over(Unit::ToolCalls, &format!("({a})")),
         ];
-        let answers = |w: &TestArchive| -> Vec<Value> {
-            let pool = w.fx.reads().unwrap();
+        let answers = |w: &WriterArchive| -> Vec<Value> {
+            let pool = w.reads().unwrap();
             let reader = pool.reader().unwrap();
             queries.iter().map(|q| all_through(&reader, q)["rows"].clone()).collect()
         };
@@ -1392,58 +1382,6 @@ fn shuffle<T>(items: &mut [T], seed: u64) {
         let j = (state % (i as u64 + 1)) as usize;
         items.swap(i, j);
     }
-}
-
-/// Similarities for `similar:` from vectors stored for the prose of the
-/// sessions `has_vector` accepts (by session ID); other texts have none.
-pub(super) fn vectors_for(
-    w: &TestArchive,
-    has_vector: impl Fn(&str) -> bool,
-) -> std::sync::Arc<polylogue_store::vectors::Similarity> {
-    let pool = w.fx.reads().unwrap();
-    let reader = pool.reader().unwrap();
-    let texts = reader
-        .query(
-            "SELECT DISTINCT hex(t.hash) AS h, s.id AS session FROM text t \
-             JOIN block b ON b.text_id = t.id JOIN session s ON s.pk = b.session_pk \
-             WHERE b.kind = 'text'",
-            &[],
-        )
-        .unwrap();
-    let mut vectors: Vec<polylogue_store::vectors::Vector> = vec![];
-    for row in &texts {
-        if !has_vector(row["session"].as_str().unwrap_or_default()) {
-            continue;
-        }
-        let hex = row["h"].as_str().unwrap();
-        let text_hash: Vec<u8> = (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-            .collect();
-        if vectors.iter().any(|v| v.text_hash == text_hash) {
-            continue;
-        }
-        // A text's vector depends on the text alone, so storing it again for
-        // another selection stores the same vector.
-        let angle = f32::from(u16::from_le_bytes([text_hash[0], text_hash[1]])) / 64.0;
-        vectors.push(polylogue_store::vectors::Vector {
-            text_hash,
-            chunk: 0,
-            values: vec![angle.cos(), angle.sin()],
-        });
-    }
-    let key = "local/test/2/document/unit";
-    reader
-        .vectors_writer()
-        .unwrap()
-        .put(
-            key,
-            &vectors,
-            &polylogue_model::WallClock::new(jiff::Timestamp::now),
-        )
-        .unwrap();
-    let loaded = std::sync::Arc::new(reader.vectors().unwrap().load(key).unwrap());
-    std::sync::Arc::new(loaded.similarity(&[1.0, 0.0]).unwrap())
 }
 
 #[test]

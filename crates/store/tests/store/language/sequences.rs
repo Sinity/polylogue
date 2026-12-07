@@ -5,7 +5,7 @@ use super::*;
 /// A session whose provider times run backwards: two failing and
 /// succeeding `cargo test` pairs written in that order, each call stamped
 /// earlier than the one before it.
-fn backwards() -> TestArchive {
+fn backwards() -> WriterArchive {
     let s = "claude-code:backwards";
     let calls = [
         ("cargo test", 101, 18),

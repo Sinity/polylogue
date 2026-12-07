@@ -39,9 +39,10 @@ fn every_agent_string_gets_rows_or_a_corrected_query() {
             .map(|v| panic!("{text} was answered: {v}"))
             .unwrap_err();
         assert!(!f.message.is_empty(), "{text}: no message");
-        let suggestion = crate::protocol::suggestion_text(&f)
+        let suggestion = f
+            .suggestion()
             .unwrap_or_else(|| panic!("{text}: no corrected query: {} {}", f.code(), f.message))
-            .into_owned();
+            .to_owned();
         if let Err(again) = run_q(&w, ask(&suggestion)) {
             panic!(
                 "{text}: the corrected query {suggestion:?} fails too: {} {}",
@@ -58,7 +59,7 @@ fn every_agent_string_gets_rows_or_a_corrected_query() {
 #[test]
 fn a_reference_two_sessions_share_is_refused_listing_both() {
     let mut w = morrow();
-    w.fx.note(
+    w.note(
         "decision",
         None,
         Some("the one meant"),
@@ -103,7 +104,7 @@ fn a_reference_two_sessions_share_is_refused_listing_both() {
         }
     }
     let copy = "claude-code:7f3a2c10-0002-4000-8000-000000000002-copy";
-    w.fx.write_session(
+    w.write_session(
         session_with(copy, SessionKind::Main, None, None, at(9, 9)),
         vec![msg(copy, "claude-code:copy1", Role::User, "copy", at(9, 9))],
     );

@@ -6,6 +6,7 @@
 pub mod authored;
 pub mod notices;
 pub mod options;
+pub mod query_archives;
 pub mod writer;
 
 use crate::Result;
