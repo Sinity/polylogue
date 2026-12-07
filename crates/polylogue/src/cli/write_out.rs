@@ -163,7 +163,13 @@ pub(crate) fn line_stream(
                 }
             }
             if wire["format"].is_null() {
-                wire["format"] = serde_json::json!("markdown");
+                let format = match &step.to {
+                    Some(super::line::Destination::File(path)) if !directory => {
+                        polylogue_render::Format::for_file(path)
+                    }
+                    _ => polylogue_render::Format::Markdown,
+                };
+                wire["format"] = serde_json::json!(format.name());
             }
         }
     }
@@ -510,15 +516,13 @@ fn write_read_stream(
                 };
                 let directory = matches!(&step.to, Some(Destination::Dir(_)))
                     || destination.is_some_and(|path| path.is_dir());
-                let format =
-                    polylogue_render::Format::parse(step.step["format"].as_str().unwrap_or(
-                        if destination.is_some() {
-                            "markdown"
-                        } else {
-                            "terminal"
-                        },
-                    ))
-                    .ok_or_else(|| io::Error::other("unknown read format"))?;
+                let format = match (step.step["format"].as_str(), destination) {
+                    (Some(name), _) => polylogue_render::Format::parse(name)
+                        .ok_or_else(|| io::Error::other("unknown read format"))?,
+                    (None, Some(path)) if !directory => polylogue_render::Format::for_file(path),
+                    (None, Some(_)) => polylogue_render::Format::Markdown,
+                    (None, None) => polylogue_render::Format::Terminal,
+                };
                 let package_format = match format {
                     polylogue_render::Format::Json => Some(polylogue_model::bundle::Format::Json),
                     polylogue_render::Format::Jsonl => Some(polylogue_model::bundle::Format::Jsonl),
@@ -574,6 +578,8 @@ fn write_read_stream(
                                 &header,
                                 format,
                                 polylogue_render::EncodeOptions {
+                                    // A written HTML document is a whole page.
+                                    standalone_html: true,
                                     commands: Some(crate::commands::declarations()),
                                     ..Default::default()
                                 },

@@ -710,3 +710,20 @@ fn read_token_choices_preserve_the_current_stored_page_caps() {
         );
     }
 }
+
+/// A file a read writes without a named format takes it from the
+/// extension, so `--to report.html` is an HTML document.
+#[test]
+fn a_written_file_takes_its_format_from_its_extension() {
+    use std::path::Path;
+    for (path, format) in [
+        ("report.html", Format::Html),
+        ("REPORT.HTM", Format::Html),
+        ("rows.json", Format::Json),
+        ("rows.jsonl", Format::Jsonl),
+        ("notes.md", Format::Markdown),
+        ("plain", Format::Markdown),
+    ] {
+        assert_eq!(Format::for_file(Path::new(path)), format, "{path}");
+    }
+}

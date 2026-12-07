@@ -28,13 +28,13 @@ fn render_table(
     target: Option<&LinkTarget<'_>>,
     color: bool,
 ) -> io::Result<()> {
-    let described: Vec<(String, bool)> = data["columns"]
+    let described: Vec<(String, &str)> = data["columns"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|c| {
             let name = c["name"].as_str()?;
-            Some((name.to_owned(), c["kind"] == "money"))
+            Some((name.to_owned(), c["kind"].as_str().unwrap_or_default()))
         })
         .collect();
     let columns: Vec<String> = described.iter().map(|(name, _)| name.clone()).collect();
@@ -44,13 +44,17 @@ fn render_table(
         .map(|r| {
             described
                 .iter()
-                .map(|(c, money)| {
+                .map(|(c, kind)| {
                     let value = &r[c.as_str()];
-                    if let (true, Value::Number(n)) = (money, value)
+                    if let ("money", Value::Number(n)) = (*kind, value)
                         && let Some(text) = polylogue_model::money::nusd_from_usd(&n.to_string())
                             .map(polylogue_model::money::usd_display)
                     {
                         text
+                    } else if let (Some(unit), Value::Number(_)) = (duration_unit(kind), value) {
+                        // A duration keeps its unit: milliseconds and seconds
+                        // are both plain numbers in the reply.
+                        format!("{} {unit}", cell(value))
                     } else if format == Format::Terminal {
                         terminal_cell(value)
                     } else {
@@ -65,6 +69,15 @@ fn render_table(
         None => terminal(&columns, &cells, &rows, out, color)?,
     }
     footer(data, format, out)
+}
+
+/// The unit a duration column's numbers are in, by its kind.
+fn duration_unit(kind: &str) -> Option<&'static str> {
+    match kind {
+        "duration" => Some("ms"),
+        "duration_seconds" => Some("s"),
+        _ => None,
+    }
 }
 
 fn cell(v: &Value) -> String {
