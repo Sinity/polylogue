@@ -65,6 +65,7 @@ pub mod query_objects;
 pub mod read;
 pub mod reference;
 mod repo_lookup;
+pub mod requests;
 pub(crate) mod row;
 pub mod schema;
 pub mod schema_inputs;

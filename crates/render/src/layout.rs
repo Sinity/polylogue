@@ -629,6 +629,16 @@ fn block_items(
         Block::Image(attachment) | Block::File(attachment) => {
             attachment_kind(attachment, &source, 0, facts)?
         }
+        // Codex encrypts the bodies of some messages between agents; the
+        // ciphertext stays in the stored record and is no reading.
+        Block::Other { type_name, .. } if type_name == "encrypted_agent_message" => {
+            ItemKind::Omission {
+                count: ValueState::known(1),
+                unit: "message body".into(),
+                why: "encrypted by the harness".into(),
+                continue_call: None,
+            }
+        }
         Block::Other { type_name, data } => ItemKind::Other {
             type_name: type_name.clone(),
             data: data.clone(),

@@ -86,15 +86,21 @@ pub(super) fn lead_items(
         });
     }
     if let Some((complete, reason)) = &runs.context {
-        out.push(ReadItem {
-            source: source.clone(),
-            kind: ItemKind::Omission {
-                count: ValueState::NotRecorded,
-                unit: "system prompt, tool definitions".into(),
-                why: "not recorded in context".into(),
-                continue_call: None,
-            },
-        });
+        // A difference shows only what left and entered.
+        if !runs.left {
+            match &runs.request {
+                Some(request) => out.extend(request_items(request)),
+                None => out.push(ReadItem {
+                    source: source.clone(),
+                    kind: ItemKind::Omission {
+                        count: ValueState::NotRecorded,
+                        unit: "system prompt, tool definitions".into(),
+                        why: "not recorded in context".into(),
+                        continue_call: None,
+                    },
+                }),
+            }
+        }
         // One line per unit for everything that left: a message counts
         // once, whatever header and blocks of it left.
         let why = if runs.left {
@@ -145,6 +151,103 @@ pub(super) fn lead_items(
             });
         }
     }
+    out
+}
+
+/// What the harness recorded sending the model at the context's place:
+/// the request's parameters, then the system prompt and tool definitions of
+/// the shape it names, or what of them is missing.
+pub(super) fn request_items(
+    recorded: &polylogue_store::requests::RecordedRequest,
+) -> Vec<ReadItem> {
+    let request = &recorded.request.event.data;
+    let text = |value: &serde_json::Value| value.as_str().map(str::to_owned);
+    let params = &request["params"];
+    let mut facts = Vec::new();
+    for (name, value) in [
+        ("model", text(&params["model"])),
+        (
+            "max_tokens",
+            params["max_tokens"].as_u64().map(|n| n.to_string()),
+        ),
+        ("thinking", text(&params["thinking"]["type"])),
+        ("effort", text(&params["output_config"]["effort"])),
+    ] {
+        if let Some(value) = value {
+            facts.push(format!("{name} {value}"));
+        }
+    }
+    let harness =
+        text(&request["version"]).map_or_else(String::new, |v| format!(" by harness version {v}"));
+    let mut out = vec![ReadItem {
+        source: Source::record(&recorded.request.reference),
+        kind: ItemKind::Text {
+            text: format!(
+                "Request recorded{harness}: {}",
+                if facts.is_empty() {
+                    "no parameters".into()
+                } else {
+                    facts.join(", ")
+                }
+            ),
+        },
+    }];
+    let Some(shape) = &recorded.shape else {
+        out.push(ReadItem {
+            source: Source::record(&recorded.request.reference),
+            kind: ItemKind::Omission {
+                count: ValueState::NotRecorded,
+                unit: "system prompt, tool definitions".into(),
+                why: format!(
+                    "the request names shape {}, which the session did not record",
+                    text(&request["shapeHash"]).unwrap_or_default()
+                ),
+                continue_call: None,
+            },
+        });
+        return out;
+    };
+    let source = Source::record(&shape.reference);
+    let shape_data = &shape.event.data["shape"];
+    let system: Vec<String> = match &shape_data["system"] {
+        serde_json::Value::String(text) => vec![text.clone()],
+        serde_json::Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| text(&block["text"]))
+            .collect(),
+        _ => Vec::new(),
+    };
+    out.push(ReadItem {
+        source: source.clone(),
+        kind: ItemKind::Text {
+            text: if system.is_empty() {
+                "System prompt: none in the recorded request".into()
+            } else {
+                format!("System prompt:\n\n{}", system.join("\n\n"))
+            },
+        },
+    });
+    let tools: Vec<String> = shape_data["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|tool| text(&tool["name"]).unwrap_or_else(|| "(unnamed)".into()))
+        .collect();
+    out.push(ReadItem {
+        source,
+        kind: ItemKind::Text {
+            text: if tools.is_empty() {
+                "Tool definitions: none in the recorded request".into()
+            } else {
+                format!(
+                    "Tool definitions ({}): {}; {} holds each in full",
+                    tools.len(),
+                    tools.join(", "),
+                    shape.reference
+                )
+            },
+        },
+    });
     out
 }
 

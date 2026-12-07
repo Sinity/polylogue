@@ -551,6 +551,12 @@ pub(super) struct Runs {
     /// A context difference: `evicted` is what left between the two places
     /// and the spans are what entered.
     pub left: bool,
+    /// The context view's place, as the session and time a recorded request
+    /// is looked up at; `None` outside the context view, for a difference,
+    /// and for an untimed place.
+    pub anchor: Option<(SessionId, i64)>,
+    /// The request recorded at the anchor, filled once the runs are known.
+    pub request: Option<polylogue_store::requests::RecordedRequest>,
 }
 
 pub(super) fn runs(
@@ -570,6 +576,8 @@ pub(super) fn runs(
             evicted: Vec::new(),
             context: None,
             left: false,
+            anchor: None,
+            request: None,
         });
     }
     // The context view shows what the model had up to its place: it reads
@@ -610,6 +618,11 @@ pub(super) fn runs(
             evicted: keys(&context.evicted),
             context: Some((context.complete, context.reason)),
             left: false,
+            anchor: entries(at.part)
+                .get(at.entry)
+                .and_then(|entry| entry.at)
+                .map(|time| (composed.parts[at.part].session.clone(), time)),
+            request: None,
         });
     };
     // The other place: a message, or just before the Nth-last boundary.
@@ -666,6 +679,8 @@ pub(super) fn runs(
         evicted: keys(&difference.left),
         context: Some((later.complete, later.reason)),
         left: true,
+        anchor: None,
+        request: None,
     })
 }
 
