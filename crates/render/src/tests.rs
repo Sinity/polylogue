@@ -2524,6 +2524,30 @@ fn prose_encoders_show_a_fragment_as_the_text_it_holds() {
 }
 
 #[test]
+fn fragment_text_takes_the_reading_compact_json_allows() {
+    use crate::encode::fragment_text;
+    // Starts inside the string `"...is true"`: read from outside a string it
+    // lexes as words and punctuation, but a string cannot follow `true`.
+    assert_eq!(fragment_text(r#"true","a":"real"}"#, false), "true\nreal");
+    assert_eq!(fragment_text(r#"use","a":"null"}"#, false), "use\nnull");
+    // Starts between values: the outside reading is the only one.
+    assert_eq!(fragment_text(r#","a":"x","b":[1,true,null]}"#, false), "x");
+    // A UTF-16 pair decodes to its character; a lone half is shown as U+FFFD.
+    assert_eq!(
+        fragment_text(r#"{"text":"a \uD83D\uDE00 b"}"#, true),
+        "a \u{1F600} b"
+    );
+    assert_eq!(
+        fragment_text(r#"{"text":"a \uD83D b \uDE00"}"#, true),
+        "a \u{FFFD} b \u{FFFD}"
+    );
+    // An escape the fragment cuts is left out.
+    assert_eq!(fragment_text(r#"{"text":"a \u00"#, true), "a ");
+    // Text that is no part of compact JSON is shown as it is.
+    assert_eq!(fragment_text("plain prose", true), "plain prose");
+}
+
+#[test]
 fn authored_selection_keeps_the_stored_request_and_coverage() {
     use polylogue_model::{
         Author, Reference, Timestamp,
