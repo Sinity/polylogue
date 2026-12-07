@@ -108,6 +108,10 @@ impl MemoryBudget {
     pub fn in_flight(self) -> u64 {
         self.total / 16
     }
+    /// The most the daemon's resident set may hold: an eighth.
+    pub fn resident(self) -> u64 {
+        self.total / 8
+    }
     /// The share for materializing summary results in parallel, sized in
     /// messages and events. A KiB per row estimates transcript entries, fold
     /// state, and intermediate rows. A larger session keeps the share to itself.

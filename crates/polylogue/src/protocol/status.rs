@@ -348,6 +348,28 @@ pub struct CacheSummary {
     pub vectors: Option<Vectors>,
     pub vector_loads: u64,
     pub query_vectors_reused: u64,
+    /// The resident set, once it was first prepared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident: Option<Resident>,
+}
+/// What the resident set holds and how often reads found it
+/// (docs/operations.md, The daemon's cache).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Resident {
+    /// The bytes it may hold now.
+    pub budget_bytes: u64,
+    pub sessions: u64,
+    pub session_bytes: u64,
+    /// Reads of a session's transcript lines answered from memory, and
+    /// those read from the index, once per read and session.
+    pub session_hits: u64,
+    pub session_misses: u64,
+    pub groups: u64,
+    pub group_bytes: u64,
+    /// Decoded content groups found in memory, and those decoded again.
+    pub group_hits: u64,
+    pub group_misses: u64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

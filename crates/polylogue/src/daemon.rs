@@ -16,6 +16,7 @@ pub(crate) mod lifecycle;
 pub(crate) mod measure;
 pub(crate) mod output;
 pub(crate) mod query;
+mod resident;
 pub(crate) mod schema;
 pub(crate) mod scope;
 pub mod server;

@@ -125,6 +125,7 @@ pub struct DaemonCache {
     vectors: Mutex<VectorCache>,
     query_vectors: Mutex<QueryVectors>,
     counts: Counts,
+    resident: Mutex<polylogue_store::ResidentView>,
 }
 
 /// The cache lock guards only pointer swaps, never SQL or quantization, so
@@ -150,6 +151,7 @@ impl DaemonCache {
                 loading: Default::default(),
             }),
             counts: Counts::default(),
+            resident: Mutex::default(),
         }
     }
 
@@ -434,7 +436,25 @@ impl DaemonCache {
             vectors,
             vector_loads: self.counts.vector_loads.load(Ordering::Relaxed),
             query_vectors_reused: self.counts.query_vectors_reused.load(Ordering::Relaxed),
+            resident: self.resident.locked().summary().map(|summary| {
+                crate::protocol::status::Resident {
+                    budget_bytes: summary.budget_bytes,
+                    sessions: summary.sessions,
+                    session_bytes: summary.session_bytes,
+                    session_hits: summary.session_hits,
+                    session_misses: summary.session_misses,
+                    groups: summary.groups,
+                    group_bytes: summary.group_bytes,
+                    group_hits: summary.group_hits,
+                    group_misses: summary.group_misses,
+                }
+            }),
         }
+    }
+
+    /// The resident set the last preparation filled, for `status`.
+    pub(crate) fn set_resident(&self, view: polylogue_store::ResidentView) {
+        *self.resident.locked() = view;
     }
 }
 

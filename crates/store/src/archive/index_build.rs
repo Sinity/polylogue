@@ -61,7 +61,7 @@ pub(crate) struct IndexFiles {
     pub(crate) identity: (u64, u64),
     pub(crate) census: crate::read::completeness::CensusCache,
     pub(crate) summaries: crate::summary::ask::SummaryWorkerHandle,
-    pub(crate) resident: Arc<crate::content::ResidentGroups>,
+    pub(crate) resident: Arc<crate::resident::ResidentSet>,
     _pin: File,
 }
 

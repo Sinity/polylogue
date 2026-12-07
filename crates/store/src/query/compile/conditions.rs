@@ -409,11 +409,17 @@ impl<'a> Compiler<'a> {
         if let Some(me) = self.opts.self_session.clone() {
             conditions.push(format!("{n}.id <> {}", self.text_param(&me)));
         }
+        // Alone, the newest session is the first match walking the activity
+        // index backward (NULL times sort last), where a scan would read and
+        // sort every session; other conditions keep their own access path.
+        let from = match &within {
+            None => format!("session {n} INDEXED BY session_last_active"),
+            Some(_) => base_from(Unit::Sessions, inner),
+        };
         conditions.extend(within);
         format!(
-            "{outer}.pk = (SELECT {n}.pk FROM {} WHERE {} \
-             ORDER BY {n}.last_active_at IS NULL, {n}.last_active_at DESC, {n}.pk DESC LIMIT 1)",
-            base_from(Unit::Sessions, inner),
+            "{outer}.pk = (SELECT {n}.pk FROM {from} WHERE {} \
+             ORDER BY {n}.last_active_at DESC, {n}.id DESC LIMIT 1)",
             conditions.join(" AND ")
         )
     }

@@ -116,6 +116,9 @@ fn every_catalog_key_changes_an_output() {
         ("notice.interrupts_per_hour", "9", &[], |s| {
             format!("{:?}", s.standalone_attention())
         }),
+        ("daemon.resident_memory", "512MiB", &[], |s| {
+            format!("{:?}", s.resident_memory())
+        }),
         ("embed.provider", "local", &[], provider_output),
         (
             "embed.calls",

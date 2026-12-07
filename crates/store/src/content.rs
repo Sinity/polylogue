@@ -23,6 +23,7 @@ use rusqlite::Connection;
 use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Uncompressed bytes a group collects before it is closed. A piece longer
 /// than this is a group of its own.
@@ -33,9 +34,15 @@ const LEVEL: i32 = 3;
 /// no larger than this, so a group holding one very large piece is not held.
 const KEPT_GROUP_BYTES: usize = 4 * GROUP_BYTES;
 
-/// Decoded groups kept by one physical index. Group keys are never reused
-/// within those files, including after a source is retracted.
-pub(crate) struct ResidentGroups(quick_cache::sync::Cache<i64, Arc<Vec<u8>>, GroupWeight>);
+/// Decoded groups kept by one physical index, within the capacity the
+/// daemon's resident set gives them ([`crate::resident`]); none until it
+/// does. Group keys are never reused within those files, including after a
+/// source is retracted.
+pub(crate) struct ResidentGroups {
+    cache: quick_cache::sync::Cache<i64, Arc<Vec<u8>>, GroupWeight>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
 
 #[derive(Clone)]
 struct GroupWeight;
@@ -48,17 +55,17 @@ impl quick_cache::Weighter<i64, Arc<Vec<u8>>> for GroupWeight {
 
 impl Default for ResidentGroups {
     fn default() -> Self {
-        Self(quick_cache::sync::Cache::with_weighter(
-            1024,
-            64 << 20,
-            GroupWeight,
-        ))
+        Self {
+            cache: quick_cache::sync::Cache::with_weighter(4096, 0, GroupWeight),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
     }
 }
 
 impl ResidentGroups {
     pub(crate) fn prepare(&self, conn: &Connection, group: i64) -> Result<()> {
-        if !self.0.contains_key(&group) {
+        if self.cache.capacity() > 0 && !self.cache.contains_key(&group) {
             let body: Option<Vec<u8>> = conn.value(
                 "SELECT pl_group_body(body,at,length) FROM content_group WHERE id=?1 AND length<=?2",
                 [group, KEPT_GROUP_BYTES as i64],
@@ -67,10 +74,39 @@ impl ResidentGroups {
                 && let Ok(Some(length)) = zstd::zstd_safe::get_frame_content_size(&body)
                 && length <= KEPT_GROUP_BYTES as u64
             {
-                self.0.insert(group, Arc::new(decode(&body)?));
+                self.cache.insert(group, Arc::new(decode(&body)?));
             }
         }
         Ok(())
+    }
+
+    /// Evicts down to `bytes` at once when it is lower than what is held.
+    pub(crate) fn set_capacity(&self, bytes: u64) {
+        if self.cache.capacity() != bytes {
+            self.cache.set_capacity(bytes);
+        }
+    }
+
+    /// Groups held and their bytes.
+    pub(crate) fn size(&self) -> (u64, u64) {
+        (self.cache.len() as u64, self.cache.weight())
+    }
+
+    /// Lookups that found their group, and those that did not.
+    pub(crate) fn counts(&self) -> (u64, u64) {
+        (self.hits.load(Relaxed), self.misses.load(Relaxed))
+    }
+
+    fn get(&self, group: i64) -> Option<Arc<Vec<u8>>> {
+        if self.cache.capacity() == 0 {
+            return None;
+        }
+        let found = self.cache.try_get(&group).ok().flatten();
+        match found {
+            Some(_) => self.hits.fetch_add(1, Relaxed),
+            None => self.misses.fetch_add(1, Relaxed),
+        };
+        found
     }
 }
 
@@ -761,7 +797,7 @@ impl Reader {
         } else if let Some(bytes) = self
             .resident
             .as_ref()
-            .and_then(|groups| groups.0.try_get(&stretch.group).ok().flatten())
+            .and_then(|groups| groups.get(stretch.group))
         {
             self.held.insert((stretch.group, bytes)).1.as_slice()
         } else {

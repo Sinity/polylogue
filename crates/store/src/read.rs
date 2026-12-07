@@ -415,6 +415,9 @@ pub struct Reader<'a> {
     vectors: std::cell::RefCell<Option<crate::vectors::Vectors>>,
     calendar: crate::sql_functions::CalendarContext,
     annotation_history_ready: std::cell::RefCell<std::collections::BTreeSet<i64>>,
+    /// Sessions whose resident lines this read checked, and what it found.
+    pub(crate) resident_seen:
+        std::cell::RefCell<HashMap<i64, Option<Arc<crate::resident::ResidentSession>>>>,
     /// How many times the read was ended for a newer one ([`Self::restarts`]).
     restarts: std::cell::Cell<u64>,
     /// The read was ended ([`Self::restart`]); the next access starts a new
@@ -786,47 +789,6 @@ impl ReadPool {
         self.acquire(ConnectionClass::Ordinary, limit::ReadLimit::current())
     }
 
-    /// Prepare recent transcript content for ordinary readers of the same
-    /// index. A short background read can stop between any two groups.
-    pub fn prepare_recent_content(
-        &self,
-        since: i64,
-        limit: &limit::ReadLimit,
-        idle: impl Fn() -> bool,
-    ) -> Result<()> {
-        let reader = self.checkout(ConnectionClass::Background, limit)?;
-        let conn = reader.conn()?;
-        let groups = reader.resident_groups();
-        let sessions: Vec<i64> = conn.values(
-            "SELECT pk FROM session WHERE last_active_at>=?1 AND has_transcript=1
-             ORDER BY last_active_at DESC,id DESC LIMIT 8",
-            [since],
-        )?;
-        let mut blocks = conn.prepare_cached(
-            "WITH recent AS MATERIALIZED (
-                SELECT pk FROM message WHERE session_pk=?1 ORDER BY session_order DESC,id DESC LIMIT 64
-             )
-             SELECT b.content_group,t.group_id FROM recent m JOIN block b ON b.message_pk=m.pk
-             LEFT JOIN text t ON t.id=b.text_id LIMIT 256",
-        )?;
-        for session in sessions {
-            let mut rows = blocks.query([session])?;
-            while idle()
-                && let Some(row) = rows.next()?
-            {
-                reader.check()?;
-                groups.prepare(conn, row.get(0)?)?;
-                if let Some(group) = row.get(1)? {
-                    groups.prepare(conn, group)?;
-                }
-            }
-            if !idle() {
-                break;
-            }
-        }
-        Ok(())
-    }
-
     /// Checks of SQLite's file structure need a new connection. FTS5's
     /// integrity check can use a cached segment list from an earlier read.
     pub(crate) fn verification_reader(&self) -> Result<Reader<'_>> {
@@ -938,6 +900,7 @@ impl ReadPool {
             vectors: std::cell::RefCell::new(None),
             calendar: crate::sql_functions::CalendarContext::new(),
             annotation_history_ready: std::cell::RefCell::new(Default::default()),
+            resident_seen: Default::default(),
             restarts: std::cell::Cell::new(0),
             ended: std::cell::Cell::new(false),
         };
@@ -1366,6 +1329,7 @@ impl Reader<'_> {
             started.latest().conn.execute_batch("ROLLBACK; BEGIN")?;
             self.ended.set(true);
             self.annotation_history_ready.borrow_mut().clear();
+            self.resident_seen.borrow_mut().clear();
         }
         self.restarts.set(self.restarts.get() + 1);
         Ok(())
@@ -1500,8 +1464,11 @@ impl Reader<'_> {
         if let Some(stated) = source.source_message_id {
             ids.push(stated);
         }
+        let mut content = crate::content::Reader::with_resident(Arc::clone(self.resident_groups()));
         let (mut message, selection) =
-            crate::writer::parses::read_version(conn, &ids, &hash)?.ok_or_else(missing)?;
+            crate::writer::parses::read_version_parse(conn, &mut content, &ids, &hash)?
+                .map(|stored| (stored.message, stored.selection))
+                .ok_or_else(missing)?;
         // A message read whole shows what its parse left in the stored
         // bytes. Reading a message does not depend on those bytes being at
         // hand (docs/archive.md, text): without them the value keeps its
@@ -1584,6 +1551,7 @@ impl Reader<'_> {
             .latest()
             .files
             .resident
+            .groups
     }
 
     /// Visits the session's messages in order, from message `from` (a key)

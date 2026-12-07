@@ -132,13 +132,15 @@ fn written_tool_text_searches_output_and_snippets_and_retracts_without_losing_in
             assert_eq!(decoded, call(Some("written needle Łódź")));
             let original = message(Some("written needle Łódź"));
             let version = original.content_hash().unwrap();
-            let (kept, block_selection) = crate::writer::parses::read_version(
+            let stored = crate::writer::parses::read_version_parse(
                 r.conn().unwrap(),
+                &mut crate::content::Reader::default(),
                 &[original.id.to_string()],
                 &version.0,
             )
             .unwrap()
             .unwrap();
+            let (kept, block_selection) = (stored.message, stored.selection);
             assert_eq!(kept, original);
             assert_eq!(kept.content_hash().unwrap(), block_selection.source_version);
             let terms = [polylogue_query::search::SnippetTerms::Word {
