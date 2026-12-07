@@ -796,3 +796,21 @@ fn a_failed_codex_connection_waits_longer_each_time_up_to_a_minute() {
     }
     assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
 }
+
+/// The workstation's own Codex app-server answers this connection: run by
+/// hand with `--ignored` where one runs (read-only: `initialize`,
+/// `thread/loaded/list`).
+#[test]
+#[ignore = "needs a running Codex app-server at the user's control socket"]
+fn the_workstations_codex_app_server_answers() {
+    let home = std::env::var_os("HOME").unwrap();
+    let socket = Path::new(&home).join(".codex/app-server-control/app-server-control.sock");
+    let mut connection = CodexConnection::open(&socket).unwrap();
+    assert!(
+        connection.user_agent.contains("codex"),
+        "{}",
+        connection.user_agent
+    );
+    let loaded = connection.call("thread/loaded/list", json!({})).unwrap();
+    assert!(loaded["data"].is_array(), "{loaded}");
+}

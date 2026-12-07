@@ -1401,6 +1401,7 @@ mod environment;
 pub(crate) mod event_session;
 use event_session::EventUse;
 mod handed_over;
+pub(crate) use handed_over::names_delivery;
 mod settings;
 pub use settings::{HarnessVersion, install, probe_version, settings_path};
 

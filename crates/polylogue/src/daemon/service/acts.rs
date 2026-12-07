@@ -575,6 +575,212 @@ fn protocol_send(
     })
 }
 
+/// How every outcome a session's inbox gives a delivery begins.
+const INBOX: &str = "inbox: ";
+
+/// Why a caller may not wake a session through its inbox.
+const WAKE_REFUSED: &str = "waking a session through its inbox is for the operator's local command line and agent sessions running on this machine";
+
+/// Whether a request may wake an idle session through its inbox: the
+/// operator's own command line, or an agent session identified by its
+/// process on this machine. A request over HTTP, from the browser or the
+/// desktop application, or one whose author is not an identified local
+/// session (a script, a gateway, an unattributed caller), may not.
+fn may_wake(authorship: &polylogue_model::authorship::Authorship) -> bool {
+    use polylogue_model::{Author, authorship::Channel as Via};
+    !matches!(authorship.via, Via::Web | Via::Extension | Via::Desktop)
+        && matches!(authorship.author, Author::Operator | Author::Agent(Some(_)))
+}
+
+/// Writes an accepted message to a Claude Code session's own inbox. The
+/// inbox answers nothing, so a write it took is `unknown` (handed toward
+/// the session), and the hand-over is noted for the session's hook, which
+/// records `in_conversation` once the session's transcript shows the
+/// message. An inbox no longer found, or a socket that took nothing, is
+/// `not_sent`.
+fn inbox_send(
+    d: &Daemon,
+    invocation: &Invocation,
+    session: &SessionId,
+    delivery: &str,
+    pack: &str,
+) -> Result<DeliveredSession, Failure> {
+    let row = |outcome, reason, note: Option<String>| DeliveredSession {
+        session: session.clone(),
+        delivery: Some(delivery.to_owned()),
+        channel: Some(Channel::Inbox),
+        outcome,
+        reason,
+        note,
+        started: None,
+    };
+    let not_sent = |message: String| -> Result<DeliveredSession, Failure> {
+        let reason = NotSentReason::Failed { message };
+        record_outcome(
+            d,
+            invocation,
+            delivery,
+            DeliveryOutcome::NotSent,
+            format!("{INBOX}{reason}"),
+        )?;
+        Ok(row(ActOutcome::NotSent, Some(reason), None))
+    };
+    let Some(inbox) = crate::inbox::find(&d.acts.claude_sessions(), session, &d.acts.inbox_host())
+    else {
+        return not_sent("the session's inbox is gone".into());
+    };
+    let offset = inbox
+        .transcript
+        .as_deref()
+        .map(|path| std::fs::metadata(path).map_or(0, |m| m.len()));
+    let detail = match crate::inbox::send(&inbox, pack) {
+        Err(crate::inbox::SendError::NotSent(message)) => return not_sent(message),
+        Err(crate::inbox::SendError::Unknown(message)) => message,
+        Ok(()) => "written to the session's inbox socket, which acknowledges nothing".into(),
+    };
+    record_outcome(
+        d,
+        invocation,
+        delivery,
+        DeliveryOutcome::Unknown,
+        format!("{INBOX}{detail}"),
+    )?;
+    if let (Some(transcript), Some(offset)) = (inbox.transcript, offset) {
+        let noted =
+            crate::mailbox::update_handed_over(d.acts.mail(), session, true, |mut entries| {
+                entries.push(crate::mailbox::HandedOver {
+                    transcript,
+                    offset,
+                    deliveries: vec![delivery.to_owned()],
+                });
+                (entries, ())
+            });
+        if let Err(error) = noted {
+            d.acts
+                .mailbox_failed(&format!("note the inbox message for {session}"), error);
+        }
+    }
+    Ok(row(
+        ActOutcome::Unknown,
+        None,
+        Some(format!(
+            "{detail}; it starts a turn in an idle session whose inbound setting accepts it, and is recorded in_conversation once the session's transcript shows it"
+        )),
+    ))
+}
+
+/// How long the Codex queue route waits for a turn to take what it queued.
+const QUEUE_TAKEN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Puts an accepted message in a Codex thread's queue on the shared
+/// app-server (`thread/queue/add`, with the delivery ID as the client
+/// message ID). Queued, started and delivered are different facts: the
+/// app-server's answer says only that the submission is queued, and a
+/// queued submission can still be edited or dropped, so it is recorded
+/// `unknown` and the reply says `queued`. The route then waits a moment for
+/// the app-server to report a turn or item that carries the delivery's
+/// reference, which is `delivered`. A refusal is `not_sent`; an answer lost
+/// after the request was written is `unknown`. Codex does not deduplicate
+/// client message IDs, so nothing is submitted again for this delivery: a
+/// retry repeats the accepted act.
+fn codex_queue_send(
+    d: &Daemon,
+    invocation: &Invocation,
+    session: &SessionId,
+    delivery: &str,
+    pack: &str,
+) -> Result<DeliveredSession, Failure> {
+    use crate::live_events::{CodexConnection, CodexRefusal, WaitOutcome};
+    use polylogue_model::JsonExt as _;
+    let row = |outcome, reason, note: Option<String>| DeliveredSession {
+        session: session.clone(),
+        delivery: Some(delivery.to_owned()),
+        channel: Some(Channel::Inbox),
+        outcome,
+        reason,
+        note,
+        started: None,
+    };
+    let record = |outcome: DeliveryOutcome, detail: &str| {
+        record_outcome(d, invocation, delivery, outcome, format!("{INBOX}{detail}"))
+    };
+    let not_sent = |message: String| -> Result<DeliveredSession, Failure> {
+        let reason = NotSentReason::Failed { message };
+        record(DeliveryOutcome::NotSent, &reason.to_string())?;
+        Ok(row(ActOutcome::NotSent, Some(reason), None))
+    };
+    let thread = session.native().as_str();
+    let mut connection = match d
+        .acts
+        .codex_for_act()
+        .and_then(|socket| CodexConnection::open_experimental(&socket))
+    {
+        Ok(connection) => connection,
+        Err(error) => {
+            return not_sent(format!("Codex's app-server could not be reached: {error}"));
+        }
+    };
+    let added = connection.call(
+        "thread/queue/add",
+        json!({
+            "threadId": thread,
+            "clientUserMessageId": delivery,
+            "input": [{"type": "text", "text": pack}],
+        }),
+    );
+    let submission = match added {
+        Ok(answer) => answer
+            .pointer("/queuedSubmission/id")
+            .and_then(Value::as_str)
+            .unwrap_or("unnamed")
+            .to_owned(),
+        Err(error)
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.downcast_ref::<CodexRefusal>().is_some()) =>
+        {
+            return not_sent(error.to_string());
+        }
+        Err(error) => {
+            let detail = format!("the thread queue's answer was lost: {error}");
+            record(DeliveryOutcome::Unknown, &detail)?;
+            return Ok(row(ActOutcome::Unknown, None, Some(detail)));
+        }
+    };
+    let queued = format!(
+        "queued on the thread by Codex's app-server as submission {submission}; a queued submission can still be dropped, so it is not yet delivered"
+    );
+    record(DeliveryOutcome::Unknown, &queued)?;
+    // A turn that takes the submission carries its text, and so the
+    // delivery's reference.
+    let taken = |message: &Value| {
+        message
+            .str("method")
+            .is_some_and(|m| m.starts_with("turn/") || m.starts_with("item/"))
+            && message.pointer("/params/threadId").and_then(Value::as_str) == Some(thread)
+            && crate::hook::names_delivery(&message.to_string(), delivery)
+    };
+    let mut started = connection.take_pending().iter().any(taken);
+    let until = std::time::Instant::now() + QUEUE_TAKEN;
+    let never = crossbeam_channel::never();
+    while !started {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match connection.next(left, &never) {
+            WaitOutcome::Arrived(message) => started = taken(&message),
+            _ => break,
+        }
+    }
+    if !started {
+        return Ok(row(ActOutcome::Queued, None, Some(queued)));
+    }
+    let detail = format!("a turn on the thread took submission {submission}");
+    record(DeliveryOutcome::Delivered, &detail)?;
+    Ok(row(ActOutcome::Delivered, None, Some(detail)))
+}
+
 /// Settles what the hosted sessions connected again at start can tell:
 /// prompts their relays still run are recorded `delivered`; a session whose
 /// start was never accepted (the daemon stopped between creating it and
@@ -1718,6 +1924,20 @@ pub(crate) fn run_reports(
                 let _ = queue_lines.append(&daemon.acts.spool, &boot, &[line]);
             }
             Report::Sent { delivery, sent } => record_sent(&daemon, &delivery, sent),
+            Report::Failed { delivery, detail } => {
+                let invocation = daemon.invocation(
+                    &polylogue_reading::operation::Context::worker_authorship("hosted"),
+                );
+                if let Err(error) = outcome_event(
+                    &daemon,
+                    &invocation,
+                    &delivery,
+                    DeliveryOutcome::Failed,
+                    format!("failed(the agent answered the prompt with an error: {detail})"),
+                ) {
+                    daemon.acts.delivery_write_failed(&delivery, &error.message);
+                }
+            }
             Report::Resume(run, started) => resume_session(&daemon, run, started),
             Report::DeliveryWrite { id, written } => match written.recv() {
                 Ok(Ok(_)) => {}

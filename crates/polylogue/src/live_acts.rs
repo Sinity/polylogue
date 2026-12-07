@@ -304,6 +304,8 @@ impl HostedSession {
 /// records outcomes and runs resumes; the acts hold no reference to the
 /// daemon.
 pub(crate) enum Report {
+    /// A delivered prompt the harness answered with an error.
+    Failed { delivery: String, detail: String },
     /// A message that waited for a running prompt was written, or dropped.
     Sent {
         delivery: String,
@@ -380,8 +382,9 @@ pub(crate) struct LiveActs {
     /// The hosted sessions' records and host sockets.
     pub(crate) hosts: PathBuf,
     /// Claude Code's per-process registry, which names each running
-    /// session's messaging socket.
-    claude_sessions: PathBuf,
+    /// session's messaging socket, and the directories it binds those
+    /// sockets in.
+    inbox: Mutex<(PathBuf, Vec<PathBuf>)>,
     /// The hook spool, whose `registry/` hosts write status lines to.
     pub(crate) spool: PathBuf,
     reports: Mutex<std::sync::mpsc::Sender<Report>>,
@@ -400,7 +403,7 @@ impl LiveActs {
         reports: std::sync::mpsc::Sender<Report>,
     ) -> Self {
         Self {
-            claude_sessions,
+            inbox: Mutex::new((claude_sessions, crate::inbox::Host::this().socket_dirs)),
             hosts,
             spool,
             mail,
@@ -427,13 +430,21 @@ impl LiveActs {
 
     /// Claude Code's per-process registry directory.
     pub(crate) fn claude_sessions(&self) -> PathBuf {
-        self.claude_sessions.clone()
+        self.inbox.locked().0.clone()
     }
 
-    /// Points the inbox lookup at a fixture registry.
+    /// How the inbox lookup checks a registry record against this host.
+    pub(crate) fn inbox_host(&self) -> crate::inbox::Host<'static> {
+        crate::inbox::Host {
+            socket_dirs: self.inbox.locked().1.clone(),
+            ..crate::inbox::Host::this()
+        }
+    }
+
+    /// Points the inbox lookup at a fixture registry and socket directory.
     #[cfg(test)]
-    pub(crate) fn set_claude_sessions(&mut self, registry: PathBuf) {
-        self.claude_sessions = registry;
+    pub(crate) fn set_inbox(&self, registry: PathBuf, socket_dirs: Vec<PathBuf>) {
+        *self.inbox.locked() = (registry, socket_dirs);
     }
 
     /// Where the status reader records whether Codex's app-server answers.
@@ -616,6 +627,13 @@ impl LiveActs {
                 let _ = reports.send(Report::Sent {
                     delivery: delivery.to_owned(),
                     sent,
+                });
+            }));
+            let reports = self.reports.locked().clone();
+            stdio.on_failed(Arc::new(move |delivery: &str, detail| {
+                let _ = reports.send(Report::Failed {
+                    delivery: delivery.to_owned(),
+                    detail,
                 });
             }));
             let reports = self.reports.locked().clone();
@@ -885,10 +903,8 @@ pub(crate) fn probe(
     let declared_inbox = polylogue_model::live::channel::harness(&harness).is_some_and(|h| h.inbox);
     let (inbox, idle) = match harness.as_str() {
         _ if !declared_inbox || subagent => (false, None),
-        "claude-code" => {
-            crate::inbox::find(&acts.claude_sessions, session, &crate::inbox::Host::this())
-                .map_or((false, None), |inbox| (true, inbox.idle))
-        }
+        "claude-code" => crate::inbox::find(&acts.claude_sessions(), session, &acts.inbox_host())
+            .map_or((false, None), |inbox| (true, inbox.idle)),
         "codex" => codex_thread(acts, session),
         _ => (false, None),
     };

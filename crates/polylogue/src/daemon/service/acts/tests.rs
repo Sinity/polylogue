@@ -1074,3 +1074,190 @@ fn a_role_start_repeats_after_the_role_is_edited() {
     assert_eq!(repeated["role"], "reviewer");
     assert_eq!(turns(fixture.path()).len(), 1);
 }
+
+/// A registry record of this test process running `claude-code:s1`, idle,
+/// with its messaging socket listening; returns the received lines.
+fn inbox_fixture(
+    d: &test_daemon::TestDaemon,
+) -> (tempfile::TempDir, std::sync::mpsc::Receiver<String>) {
+    use std::io::Read as _;
+    let dir = tempfile::tempdir().unwrap();
+    let (registry, sockets) = (dir.path().join("sessions"), dir.path().join("cc-socks"));
+    std::fs::create_dir_all(&registry).unwrap();
+    std::fs::create_dir_all(&sockets).unwrap();
+    let me = crate::live_events::identity(std::process::id()).unwrap();
+    let socket = sockets.join(format!("{}.sock", me.pid));
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (lines, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut text = String::new();
+            let _ = stream.unwrap().read_to_string(&mut text);
+            if lines.send(text).is_err() {
+                return;
+            }
+        }
+    });
+    std::fs::write(
+        registry.join("a.json"),
+        json!({"pid": me.pid, "sessionId": "s1", "procStart": me.start.to_string(),
+            "updatedAt": jiff::Timestamp::now().as_millisecond(), "status": "idle",
+            "messagingSocketPath": socket})
+        .to_string(),
+    )
+    .unwrap();
+    d.daemon.acts.set_inbox(registry, vec![sockets]);
+    (dir, received)
+}
+
+/// A message to an idle session without a hook goes to its inbox when the
+/// caller is the operator's command line or an agent session on this
+/// machine: `unknown`, since the socket acknowledges nothing. From the web,
+/// or from a caller that is no identified local session, the inbox route is
+/// refused with the reason and nothing is written.
+#[test]
+fn only_local_callers_wake_a_session_through_its_inbox() {
+    use polylogue_model::authorship::{Authorship, Channel as Via};
+    let d = test_daemon::start_with_clock("inbox", at("2026-03-01T10:05:00Z"));
+    let (_fixture, received) = inbox_fixture(&d);
+    let send = |author: polylogue_model::Author, via: Via| {
+        let mut caller = invocation(&d);
+        caller.authorship = Authorship { author, via };
+        crate::test_answers::json(
+            super::send(
+                &d.daemon,
+                &caller,
+                &polylogue_store::user_writes::new_request_id(),
+                "claude-code:s1",
+                "pick up the release notes",
+                false,
+                None,
+            )
+            .unwrap(),
+        )["deliveries"][0]
+            .clone()
+    };
+    let operator = send(polylogue_model::Author::Operator, Via::Cli);
+    assert_eq!(operator["channel"], "inbox", "{operator}");
+    assert_eq!(operator["outcome"], "unknown", "{operator}");
+    let written = received
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let line: Value = serde_json::from_str(written.trim()).unwrap();
+    assert_eq!(line["type"], "user");
+    assert!(
+        line["message"]["content"]
+            .as_str()
+            .unwrap()
+            .contains(&format!(
+                "delivery:{}",
+                operator["delivery"].as_str().unwrap()
+            )),
+        "{line}"
+    );
+    let agent = send(
+        polylogue_model::Author::Agent(Some(SessionId::parse("codex:peer").unwrap())),
+        Via::Mcp,
+    );
+    assert_eq!(agent["outcome"], "unknown", "{agent}");
+    received
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    for (author, via) in [
+        (polylogue_model::Author::Operator, Via::Web),
+        (polylogue_model::Author::Unattributed, Via::Cli),
+        (
+            polylogue_model::Author::Script("gateway.service".into()),
+            Via::Cli,
+        ),
+    ] {
+        let refused = send(author, via);
+        assert_eq!(refused["outcome"], "not_sent", "{refused}");
+        assert_eq!(
+            refused["reason"],
+            json!({"kind": "unsupported", "message": super::WAKE_REFUSED})
+        );
+    }
+    assert!(
+        received
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .is_err(),
+        "a refused caller wrote nothing"
+    );
+}
+
+/// A message to a Codex thread goes into its queue on the shared
+/// app-server under its delivery ID. Queued is not delivered: the queue's
+/// answer is recorded `unknown` and the reply says `queued`, until the
+/// app-server reports a turn that carries the delivery's reference, which
+/// is `delivered`. A refusal is `not_sent`.
+#[test]
+fn a_codex_queue_records_queued_and_delivered_apart() {
+    use crate::live_events::fake_codex::{FakeCodex, Reply};
+    let d = test_daemon::start_with_clock("codex queue", at("2026-03-01T10:05:00Z"));
+    let dir = tempfile::tempdir().unwrap();
+    let server = FakeCodex::start(&dir.path().join("control.sock"), Vec::new(), |request| {
+        let text = request["params"]["input"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        match request["method"].as_str() {
+            Some("thread/queue/add") if text.contains("refuse") => Reply {
+                answer: Err(json!({"code": -32600, "message": "thread not loaded"})),
+                then: Vec::new(),
+            },
+            Some("thread/queue/add") => Reply {
+                answer: Ok(json!({"queuedSubmission": {"id": "q1", "input": []}})),
+                // An idle thread starts a turn with it; a busy one keeps it.
+                then: if text.contains("busy") {
+                    Vec::new()
+                } else {
+                    vec![
+                        json!({"method": "turn/started", "params": {"threadId": "t9",
+                        "turn": {"id": "u1", "status": "inProgress",
+                            "items": [{"type": "userMessage", "content": [{"type": "text", "text": text}]}]}}}),
+                    ]
+                },
+            },
+            _ => json!({}).into(),
+        }
+    });
+    d.daemon.acts.set_codex(server.socket.clone());
+    let session = SessionId::parse("codex:t9").unwrap();
+    let send = |text: &str| {
+        let delivery = polylogue_store::user_writes::new_request_id();
+        let pack = format!("delivery:{delivery}\n{text}");
+        author(
+            &d.daemon,
+            &invocation(&d),
+            delivery.clone(),
+            UserWrite::Deliver(Delivery {
+                recipient_kind: "session".into(),
+                recipient_id: Some(session.to_string()),
+                sender: DeliverySender::Act,
+                event: DeliveryEvent::Message,
+                cwd: None,
+                text: pack.clone(),
+                refs: Vec::new(),
+                left_out: Vec::new(),
+                read_position: None,
+            }),
+        )
+        .unwrap();
+        let row = super::codex_queue_send(&d.daemon, &invocation(&d), &session, &delivery, &pack)
+            .unwrap();
+        let reader = d.daemon.reads.reader().unwrap();
+        let (stored, _) = reader.delivery(&delivery).unwrap().unwrap();
+        (row, stored.events)
+    };
+    let (started, events) = send("check the parser");
+    assert_eq!(started.outcome, ActOutcome::Delivered);
+    assert_eq!(started.channel, Some(Channel::Inbox));
+    assert_eq!(events, ["unknown", "delivered"]);
+    let (queued, events) = send("while busy");
+    assert_eq!(queued.outcome, ActOutcome::Queued);
+    assert_eq!(events, ["unknown"]);
+    let (refused, events) = send("refuse this");
+    assert_eq!(refused.outcome, ActOutcome::NotSent);
+    assert_eq!(events, ["not_sent"]);
+}
