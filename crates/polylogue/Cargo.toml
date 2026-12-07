@@ -45,6 +45,7 @@ clap_complete.workspace = true
 serde.workspace = true
 canonical-json.workspace = true
 serde_json.workspace = true
+tungstenite.workspace = true
 tokio.workspace = true
 axum.workspace = true
 tokio-rustls.workspace = true

@@ -54,8 +54,8 @@ pub(crate) struct HostedCodex {
 impl HostedCodex {
     /// Starts an empty thread in `cwd`; its first turn is a [`Self::send`]
     /// made once that turn's delivery is recorded.
-    pub(crate) fn create(program: &Path, socket: &Path, cwd: &str) -> std::io::Result<Self> {
-        let mut connection = CodexConnection::open(program, socket)?;
+    pub(crate) fn create(socket: &Path, cwd: &str) -> std::io::Result<Self> {
+        let mut connection = CodexConnection::open(socket)?;
         let started = connection.call("thread/start", json!({"cwd": cwd}))?;
         let thread = started
             .pointer("/thread/id")
@@ -72,8 +72,8 @@ impl HostedCodex {
 
     /// Connects again to a thread the shared app-server kept, after a
     /// daemon restart: `thread/resume` subscribes this connection to it.
-    pub(crate) fn reattach(program: &Path, socket: &Path, thread: &str) -> std::io::Result<Self> {
-        let mut connection = CodexConnection::open(program, socket)?;
+    pub(crate) fn reattach(socket: &Path, thread: &str) -> std::io::Result<Self> {
+        let mut connection = CodexConnection::open(socket)?;
         let resumed = connection.call("thread/resume", json!({"threadId": thread}))?;
         let turn = resumed
             .pointer("/thread/turns")
@@ -314,8 +314,10 @@ pub(crate) struct LiveActs {
     resuming: Mutex<BTreeMap<String, VecDeque<ResumeRun>>>,
     hosted: Mutex<BTreeMap<String, Handle>>,
     permission_hook: OnceLock<()>,
-    /// The program that proxies Codex's control socket, and the socket.
-    codex: Mutex<(PathBuf, PathBuf)>,
+    /// Codex's app-server control socket.
+    codex: Mutex<PathBuf>,
+    /// Whether it answers, as the status reader last found it.
+    codex_reach: crate::live_events::CodexReach,
     /// The hosted sessions' records and host sockets.
     pub(crate) hosts: PathBuf,
     /// The hook spool, whose `registry/` hosts write status lines to.
@@ -332,7 +334,6 @@ impl LiveActs {
         hosts: PathBuf,
         spool: PathBuf,
         codex_socket: PathBuf,
-        codex_program: PathBuf,
         reports: std::sync::mpsc::Sender<Report>,
     ) -> Self {
         Self {
@@ -344,7 +345,8 @@ impl LiveActs {
             resuming: Mutex::new(BTreeMap::new()),
             hosted: Mutex::new(BTreeMap::new()),
             permission_hook: OnceLock::new(),
-            codex: Mutex::new((codex_program, codex_socket)),
+            codex: Mutex::new(codex_socket),
+            codex_reach: crate::live_events::CodexReach::default(),
             reports: Mutex::new(reports),
             delivery_write_failures: AtomicU64::new(0),
             mailbox_failures: AtomicU64::new(0),
@@ -352,15 +354,33 @@ impl LiveActs {
         }
     }
 
-    /// The program that proxies Codex's control socket, and the socket.
-    pub(crate) fn codex(&self) -> (PathBuf, PathBuf) {
+    /// Codex's app-server control socket.
+    pub(crate) fn codex(&self) -> PathBuf {
         self.codex.locked().clone()
+    }
+
+    /// Where the status reader records whether Codex's app-server answers.
+    pub(crate) fn codex_reach(&self) -> crate::live_events::CodexReach {
+        self.codex_reach.clone()
+    }
+
+    /// The control socket an act reaches Codex through, or `unavailable` at
+    /// once when the status reader found that it does not answer.
+    pub(crate) fn codex_for_act(&self) -> std::io::Result<PathBuf> {
+        let socket = self.codex();
+        match self.codex_reach.unavailable(&socket) {
+            Some(reason) => Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                format!("unavailable: Codex's app-server does not answer: {reason}"),
+            )),
+            None => Ok(socket),
+        }
     }
 
     /// Points the Codex client at a fixture app-server.
     #[cfg(test)]
-    pub(crate) fn set_codex(&self, program: PathBuf, socket: PathBuf) {
-        *self.codex.locked() = (program, socket);
+    pub(crate) fn set_codex(&self, socket: PathBuf) {
+        *self.codex.locked() = socket;
     }
 
     fn report(&self, report: Report) -> bool {
@@ -544,7 +564,7 @@ impl LiveActs {
     /// the submitted deliveries the surviving hosts could identify.
     pub(crate) fn reattach(&self) -> Vec<(SessionId, String)> {
         use polylogue_model::live::channel::HostProtocol;
-        let (codex_program, codex_socket) = self.codex();
+        let codex_socket = self.codex_for_act();
         let mut submitted = Vec::new();
         for item in crate::hosting::records(&self.hosts) {
             let (key, record) = match item {
@@ -571,12 +591,16 @@ impl LiveActs {
                 continue;
             };
             let hosted = match record.protocol {
-                HostProtocol::CodexAppServer => HostedCodex::reattach(
-                    &codex_program,
-                    &codex_socket,
-                    record.protocol_session.as_deref().unwrap_or_default(),
-                )
-                .map(|hosted| (HostedSession::Codex(hosted), Vec::new())),
+                HostProtocol::CodexAppServer => codex_socket
+                    .as_ref()
+                    .map_err(|error| std::io::Error::new(error.kind(), error.to_string()))
+                    .and_then(|socket| {
+                        HostedCodex::reattach(
+                            socket,
+                            record.protocol_session.as_deref().unwrap_or_default(),
+                        )
+                    })
+                    .map(|hosted| (HostedSession::Codex(hosted), Vec::new())),
                 _ => crate::hosting::HostedStdio::reattach(
                     &crate::hosting::socket_path(&self.hosts, &key),
                     &record,

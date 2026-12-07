@@ -36,6 +36,7 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 query-language = { git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master", default-features = false, features = ["conformance"] }
 quote = { version = "1" }
+rand = { version = "0.10" }
 rusqlite = { version = "0.40", features = ["backup", "blob", "bundled", "fallible_uint", "functions", "hooks", "trace"] }
 rustix = { version = "1", features = ["event", "net", "process", "pty"] }
 schemars = { version = "1", features = ["chrono04", "uuid1"] }
@@ -49,6 +50,7 @@ tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net",
 tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
 toml_datetime = { version = "1", features = ["serde"] }
 toml_parser = { version = "1" }
+typenum = { version = "1", default-features = false, features = ["const-generics"] }
 uuid = { version = "1", features = ["serde", "v4", "v7"] }
 winnow = { version = "1" }
 zeroize = { version = "1", features = ["derive"] }

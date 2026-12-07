@@ -42,7 +42,6 @@ fn resumed_runs_of_one_session_queue_in_order() {
         PathBuf::from("/nonexistent"),
         PathBuf::new(),
         PathBuf::new(),
-        PathBuf::new(),
         reports,
     );
     let session = SessionId::parse("codex:0199a1b2-3c4d-7e8f-9012-345678901234").unwrap();
@@ -82,7 +81,6 @@ fn a_resume_nobody_can_run_leaves_the_session_free() {
     let acts = LiveActs::new(
         PathBuf::from("/nonexistent"),
         PathBuf::from("/nonexistent"),
-        PathBuf::new(),
         PathBuf::new(),
         PathBuf::new(),
         reports,
@@ -148,36 +146,31 @@ fn hosted_answers_take_each_request_shape() {
     );
 }
 
-/// A fixture Codex app-server behind `codex app-server proxy`: each
-/// `thread/start` makes thread `t<N>`; a `turn/start` whose text says
-/// `block` is held unanswered until the file `release` exists, and marks
-/// `blocked` meanwhile.
-fn blocking_codex(dir: &std::path::Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let program = dir.join("codex");
-    std::fs::write(
-        &program,
-        r#"#!/bin/sh
-dir=$(dirname "$0")
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-  [ -z "$id" ] && continue
-  case "$line" in
-    *'"thread/start"'*)
-      n=$(cat "$dir/threads" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$dir/threads"
-      printf '{"id":%s,"result":{"thread":{"id":"t%s"}}}\n' "$id" "$n" ;;
-    *'"turn/start"'*'block'*)
-      touch "$dir/blocked"
-      while [ ! -e "$dir/release" ]; do sleep 0.01; done
-      printf '{"id":%s,"result":{}}\n' "$id" ;;
-    *) printf '{"id":%s,"result":{}}\n' "$id" ;;
-  esac
-done
-"#,
+/// A Codex app-server in `dir`: each `thread/start` makes thread `t<N>`; a
+/// `turn/start` whose text says `block` is held unanswered until the file
+/// `release` exists, and marks `blocked` meanwhile.
+fn blocking_codex(dir: &std::path::Path) -> crate::live_events::fake_codex::FakeCodex {
+    use crate::live_events::fake_codex::FakeCodex;
+    let threads = std::sync::atomic::AtomicU64::new(0);
+    let dir = dir.to_owned();
+    FakeCodex::start(
+        &dir.clone().join("app-server-control.sock"),
+        Vec::new(),
+        move |request| match request["method"].as_str() {
+            Some("thread/start") => {
+                let n = threads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                json!({"thread": {"id": format!("t{n}")}})
+            }
+            Some("turn/start") if request.to_string().contains("block") => {
+                std::fs::write(dir.join("blocked"), "").unwrap();
+                while !dir.join("release").exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                json!({})
+            }
+            _ => json!({}),
+        },
     )
-    .unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    program
 }
 
 /// An act waiting on one hosted session's adapter holds only that
@@ -185,8 +178,8 @@ done
 #[test]
 fn one_session_adapter_block_does_not_delay_another() {
     let fixture = tempfile::tempdir().unwrap();
-    let program = blocking_codex(fixture.path());
-    let socket = fixture.path().join("app-server-control.sock");
+    let server = blocking_codex(fixture.path());
+    let socket = server.socket.clone();
     let hosts = fixture.path().join("hosts");
     std::fs::create_dir_all(&hosts).unwrap();
     let (reports, _received) = std::sync::mpsc::channel();
@@ -195,11 +188,10 @@ fn one_session_adapter_block_does_not_delay_another() {
         hosts,
         fixture.path().join("spool"),
         socket.clone(),
-        program.clone(),
         reports,
     ));
     let start = |text: &str| {
-        let mut hosted = HostedCodex::create(&program, &socket, "/home/op/work").unwrap();
+        let mut hosted = HostedCodex::create(&socket, "/home/op/work").unwrap();
         hosted.send(text).unwrap();
         acts.host_codex(hosted, &polylogue_model::Author::Operator)
             .unwrap()
@@ -248,7 +240,6 @@ fn a_delivery_is_released_even_when_the_flag_cannot_be_raised() {
         PathBuf::new(),
         PathBuf::new(),
         PathBuf::new(),
-        PathBuf::new(),
         reports,
     );
     let session = SessionId::parse("claude-code:s1").unwrap();
@@ -269,10 +260,9 @@ fn a_delivery_is_released_even_when_the_flag_cannot_be_raised() {
 #[test]
 fn a_failed_codex_answer_keeps_the_request_pending() {
     let dir = tempfile::tempdir().unwrap();
-    let program = blocking_codex(dir.path());
+    let server = blocking_codex(dir.path());
     let mut hosted = {
-        let mut hosted =
-            HostedCodex::create(&program, &dir.path().join("socket"), "/home/op").unwrap();
+        let mut hosted = HostedCodex::create(&server.socket, "/home/op").unwrap();
         hosted.send("hello").unwrap();
         hosted
     };
@@ -296,12 +286,16 @@ fn a_failed_codex_answer_keeps_the_request_pending() {
     assert_eq!(hosted.requests.front().unwrap().0, json!(7));
     // A closed connection fails the send and keeps the request as well.
     hosted.requests.pop_front();
-    let _ = hosted.connection.child.kill();
-    let _ = hosted.connection.child.wait();
-    assert_eq!(
-        hosted.answer(true, None).unwrap_err().kind(),
-        std::io::ErrorKind::BrokenPipe
-    );
+    server.close_connections();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while hosted.connection.is_running() {
+        assert!(
+            std::time::Instant::now() < until,
+            "the connection never closed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(hosted.answer(true, None).is_err());
     assert_eq!(hosted.requests.len(), 1);
     assert!(!hosted.connection.is_running());
 }

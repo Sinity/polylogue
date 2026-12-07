@@ -276,6 +276,10 @@ pub struct PendingWrites {
     pub delivery_write_failures: u64,
     pub mailbox_failures: u64,
     pub host_reattachment_failures: u64,
+    /// Why Codex's app-server does not answer, while the status reader
+    /// finds so; acts that would reach it are refused as unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_unreachable: Option<String>,
     pub live_event_lines: u64,
     pub last_error: Option<String>,
 }
