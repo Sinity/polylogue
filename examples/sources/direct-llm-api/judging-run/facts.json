@@ -1,0 +1,119 @@
+{
+  "sessions": [
+    {
+      "id": "direct-llm-api:judging",
+      "kind": "main",
+      "messages": [
+        {
+          "id": "direct-llm-api:m1:system",
+          "role": "system",
+          "at": 1796650000.25,
+          "parent": null,
+          "text": "Judge the claim."
+        },
+        {
+          "id": "direct-llm-api:m1:request:1",
+          "role": "user",
+          "at": 1796650000.25,
+          "parent": null,
+          "text": "Claim one."
+        },
+        {
+          "id": "direct-llm-api:m2:system",
+          "role": "system",
+          "at": 1796650001.25,
+          "parent": null,
+          "text": "Judge the claim."
+        },
+        {
+          "id": "direct-llm-api:m2:request:1",
+          "role": "user",
+          "at": 1796650001.25,
+          "parent": null,
+          "text": "Claim two."
+        },
+        {
+          "id": "direct-llm-api:m1:answer",
+          "role": "assistant",
+          "at": 1796650003.25,
+          "parent": null,
+          "text": "true"
+        },
+        {
+          "id": "direct-llm-api:m2:answer",
+          "role": "assistant",
+          "at": 1796650005.25,
+          "parent": null,
+          "text": "false"
+        },
+        {
+          "id": "direct-llm-api:m3:system",
+          "role": "system",
+          "at": 1796650006.25,
+          "parent": null,
+          "text": "Judge the claim."
+        },
+        {
+          "id": "direct-llm-api:m3:request:1",
+          "role": "user",
+          "at": 1796650006.25,
+          "parent": null,
+          "text": "Claim three."
+        }
+      ]
+    }
+  ],
+  "links": [
+    {
+      "kind": "spawn",
+      "parent": "codex:019a0000-0000-7000-8000-000000000001",
+      "child": "direct-llm-api:judging"
+    }
+  ],
+  "events": [
+    {
+      "session": "direct-llm-api:judging",
+      "kind": "api_request",
+      "at": 1796650000.25
+    },
+    {
+      "session": "direct-llm-api:judging",
+      "kind": "api_request",
+      "at": 1796650001.25
+    },
+    {
+      "session": "direct-llm-api:judging",
+      "kind": "api_result",
+      "at": 1796650002.25
+    },
+    {
+      "session": "direct-llm-api:judging",
+      "kind": "api_result",
+      "at": 1796650003.25
+    },
+    {
+      "session": "direct-llm-api:judging",
+      "kind": "api_request",
+      "at": 1796650004.25
+    },
+    {
+      "session": "direct-llm-api:judging",
+      "kind": "api_result",
+      "at": 1796650005.25
+    },
+    {
+      "session": "direct-llm-api:judging",
+      "kind": "api_request",
+      "at": 1796650006.25
+    }
+  ],
+  "counts": {
+    "records": 7,
+    "used": {
+      "request": 4,
+      "result": 3
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
+}

@@ -22,6 +22,7 @@ pub mod codex;
 pub mod codex_cloud;
 pub mod content_ids;
 pub mod datasette_llm;
+pub mod direct_llm_api;
 pub mod document;
 pub mod export;
 pub mod fields;

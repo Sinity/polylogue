@@ -20,7 +20,7 @@ use polylogue_model::JsonExt;
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 2);
 pub const ORIGIN: &str = "claude-code";
 
-mod blocks;
+pub mod blocks;
 mod fields;
 
 pub mod side;
@@ -1169,7 +1169,8 @@ fn message_attrs(record: &Json, message: &Json, blocks: &[Block]) -> serde_json:
     attrs
 }
 
-fn usage(u: &Json) -> Usage {
+/// The usage object of an Anthropic Messages response.
+pub(crate) fn usage(u: &Json) -> Usage {
     let n = |k: &str| u.u64(k);
     let thinking = n("thinking_tokens").or_else(|| {
         u.pointer("/output_tokens_details/thinking_tokens")

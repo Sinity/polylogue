@@ -628,6 +628,24 @@ pub static TOOLS: &[Tool] = &[
         locations: &[],
         ignored: &[("logs.db-*", "database sidecar")],
     },
+    // The capture files are the `direct-llm-api` origin's location; this
+    // entry holds the capture writer's own files.
+    Tool {
+        name: "sinnix-llm",
+        profiles: None,
+        other_roots: &[],
+        user_projects: false,
+        parsed_by: None,
+        compressed: None,
+        root: crate::direct_llm_api::ROOT,
+        locations: &[],
+        ignored: &[
+            ("*-index.jsonl", "the capture writer's index"),
+            ("*.hw", "the capture writer's index"),
+            ("*.seq", "the capture writer's sequence counter"),
+            ("*.lock", "the capture writer's lock"),
+        ],
+    },
     Tool {
         name: "antigravity-state",
         profiles: None,

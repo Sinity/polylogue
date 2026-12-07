@@ -362,6 +362,7 @@ Hermes uses the platform or tool message ID when both the state database and the
 | Report | Query |
 |---|---|
 | sessions, prompts, tool calls and API-equivalent cost per key | `'repo:sinex since:30d \| group by origin \| agg count(), sum(prompts), sum(tool_calls), sum(cost)'` |
+| direct API spend by calendar month and model, against a monthly allowance | `'messages where origin:direct-llm-api role:assistant \| group by month(at), model \| agg sum(cost)'` |
 | cost | `\| measure outlook` for the quota and plan outlook first, then `\| measure usage`: per key the five token kinds, API-equivalent and provider-reported; recorded reports apart |
 | tools | `\| measure outcomes`: calls, ok, error, unknown, pending, failure bounds, exit ≠ 0 |
 | time | `\| measure time`: wall span, clustered time, tool time by command, waiting for model, waiting for human |

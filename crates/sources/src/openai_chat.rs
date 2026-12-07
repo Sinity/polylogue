@@ -263,7 +263,8 @@ impl OpenAiChat {
     }
 }
 
-fn blocks(m: &Json, role: Role) -> Vec<Block> {
+/// The blocks of one chat message.
+pub(crate) fn blocks(m: &Json, role: Role) -> Vec<Block> {
     let mut blocks = Vec::new();
     for key in ["reasoning_content", "reasoning"] {
         if let Some(text) = m.str(key).filter(|s| !s.is_empty()) {
