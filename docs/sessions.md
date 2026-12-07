@@ -119,6 +119,7 @@ An attachment is a stored entity, not a flag on a block:
 
 - In a Claude.ai export, the conversation’s `name` supplies its title when present and nonempty. An empty name leaves the normal title fallback in effect. Each nonempty `attachments[].extracted_content` is a document that records its conversation, source message position, and attachment position. The original file remains listed on the message.
 - In a ChatGPT export, an attachment is matched to the stored export members by the native file ID and the export's naming and library sidecars; a file ID can match without a name, and several distinct matching files stay separate matches.
+- A ChatGPT answer that links a file the code interpreter wrote (`sandbox:/mnt/data/report.md`) holds a file block for each linked file, in the order first linked: named by the path's last part, with the link as its URL and the message and link as its source ID, because the provider's download takes both. A link to a directory names no file. Live capture fetches the bytes while the sandbox lasts ([extension.md](extension.md#live-capture)). The file of a sandbox that expired before capture fetched it, or of an answer only an export holds, has no bytes and stays `unfetched`.
 - `polylogue attachment:<message>#<n> read --to FILE` works for every origin and writes the exact bytes for any caller, through a temporary file that replaces `FILE` only once the length and hash agree ([reading.md](reading.md#attachments)).
 
 ## Pastes
