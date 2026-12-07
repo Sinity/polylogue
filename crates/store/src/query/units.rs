@@ -1180,6 +1180,8 @@ pub(crate) fn chat_action_holder(a: &Aliases, now: i64) -> String {
 }
 pub(crate) const IMPORT_JOB_POSITION: &str = "(SELECT {r}_ev.provider_position FROM authored.import_job_event {r}_ev WHERE {r}_ev.job={r}.id AND {r}_ev.provider_position IS NOT NULL ORDER BY {r}_ev.at DESC, {r}_ev.request DESC LIMIT 1)";
 pub(crate) const IMPORT_JOB_UPDATED: &str = "coalesce((SELECT max({r}_ev.at) FROM authored.import_job_event {r}_ev WHERE {r}_ev.job={r}.id),{r}.created_at)";
+/// The files a chat action sends, in the order the extension sends them.
+pub(crate) const CHAT_ACTION_ATTACHMENTS: &str = "(SELECT json_group_array(json_object('name',{r}_at.name,'media_type',{r}_at.media_type,'size',{r}_at.size)) FROM (SELECT name,media_type,size FROM authored.chat_action_attachment WHERE action={r}.id ORDER BY id) {r}_at)";
 pub(crate) const CHAT_ACTION_UPDATED: &str = "coalesce((SELECT max({r}_ev.at) FROM authored.chat_action_event {r}_ev WHERE {r}_ev.action={r}.id),{r}.created_at)";
 pub(crate) const CHAT_ACTION_PHASE: &str = concat!(
     "coalesce((SELECT {r}_ev.phase FROM authored.chat_action_event {r}_ev WHERE {r}_ev.action={r}.id ORDER BY ",
@@ -1263,6 +1265,7 @@ static CHAT_ACTIONS: UnitSpec = UnitSpec {
         ("updated_at", T(CHAT_ACTION_UPDATED), Time),
         ("claimed_by", Expr::Clock(chat_action_holder), Text),
         ("detail", T(CHAT_ACTION_DETAIL), Text),
+        ("attachments", T(CHAT_ACTION_ATTACHMENTS), Json),
     ],
     time: "{r}.created_at",
     newest_first: true,

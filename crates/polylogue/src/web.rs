@@ -574,6 +574,18 @@ fn browser_response<T: serde::Serialize + serde::de::DeserializeOwned>(
 
 /// All answer details appear together before the view's content.
 fn answer_page<T>(answers: &[(&Answer<T>, &str)], render: impl FnOnce() -> String) -> HttpResponse {
+    answer_page_keeping(answers, "", "", render)
+}
+
+/// [`answer_page`] for a view the user asked with a query: a failure page
+/// keeps that query in the search field and the view's own controls
+/// (`recovery`), so the user can narrow the request and try again.
+fn answer_page_keeping<T>(
+    answers: &[(&Answer<T>, &str)],
+    query: &str,
+    recovery: &str,
+    render: impl FnOnce() -> String,
+) -> HttpResponse {
     let failure = answers
         .iter()
         .find_map(|(answer, cli)| match &answer.outcome {
@@ -590,7 +602,7 @@ fn answer_page<T>(answers: &[(&Answer<T>, &str)], render: impl FnOnce() -> Strin
         });
     let content = pages::answer_content(answers);
     let html = if let Some((_, cli)) = failure {
-        pages::layout("Read failed", "", cli, &content)
+        pages::layout("Read failed", query, cli, &format!("{content}{recovery}"))
     } else {
         // Both product templates and typed read pages use the shared frame.
         render().replacen(
@@ -686,7 +698,7 @@ async fn search(
     )
     .await;
     let cli = pages::query_command(&p.q, true, p.cursor.as_deref());
-    answer_page(&[(&answer, &cli)], || {
+    answer_page_keeping(&[(&answer, &cli)], &p.q, "", || {
         pages::search(&p.q, &answer.value().unwrap()["reply"], p.cursor.as_deref())
     })
 }
@@ -705,7 +717,7 @@ async fn cost(
     let text = pages::cost_query(scope);
     let cli = pages::query_command(&text, false, None);
     let answer = view::<Line>(&web, &lifetime, line(text, None, false), None).await;
-    answer_page(&[(&answer, &cli)], || {
+    answer_page_keeping(&[(&answer, &cli)], "", &pages::cost_form(scope), || {
         pages::cost(scope, &answer.value().unwrap()["reply"]["data"])
     })
 }

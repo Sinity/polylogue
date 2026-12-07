@@ -486,6 +486,7 @@ pub fn rule(id: FieldId) -> Rule {
         ChatActionsUpdatedAt => Rule::NONE.sql(super::units::CHAT_ACTION_UPDATED),
         ChatActionsClaimedBy => Rule::NONE.sql_clock(super::units::chat_action_holder),
         ChatActionsDetail => Rule::NONE.sql(super::units::CHAT_ACTION_DETAIL),
+        ChatActionsAttachments => Rule::NONE.sql(super::units::CHAT_ACTION_ATTACHMENTS),
         ChatActionsSince => Rule::NONE.custom(custom::since),
         ChatActionsUntil => Rule::NONE.custom(custom::until),
         ChatActionsMonthDay => Rule::NONE.sql("pl_month_day({r}.created_at)"),

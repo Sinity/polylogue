@@ -907,29 +907,50 @@ pub fn shape_value(
 }
 
 /// How many rows one clause of an empty query matches, of the rows its
-/// unit has.
+/// unit has. A count the deadline stopped is unknown (`null`).
 #[derive(
     Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
 )]
 #[serde(deny_unknown_fields)]
 pub struct Explanation {
     pub clause: String,
-    pub matches: u64,
-    pub of: u64,
+    pub matches: Option<u64>,
+    pub of: Option<u64>,
 }
 
 /// Each default with the rows it keeps of the rows without it, then each
 /// top-level condition counted alone against the rows the defaults keep:
-/// `repo:other → 0 of 5`.
+/// `repo:other → 0 of 5`. The counts are optional extras beside a page: one
+/// the request's deadline stops is unknown, and the rest still run.
 pub fn why(
     reader: &Reader<'_>,
     program: &Program,
     params: &[SqlValue],
 ) -> Result<Vec<Explanation>, SelectionError> {
     reader.with_clock(&program.clock, || {
-        let count = |sql: &str| -> Result<u64, SelectionError> {
-            let r = reader.query(sql, params)?;
-            Ok(r.first().and_then(|r| r["count(*)"].as_u64()).unwrap_or(0))
+        let count = |sql: &str| -> Result<Option<u64>, SelectionError> {
+            let counted = (|| {
+                let rows = reader.query(sql, params)?;
+                rows.first()
+                    .and_then(|row| row["count(*)"].as_u64())
+                    .ok_or_else(|| {
+                        SelectionError::invalid(
+                            polylogue_model::Code::Internal,
+                            "an explanation count returned no count",
+                        )
+                    })
+            })();
+            match counted {
+                Ok(count) => Ok(Some(count)),
+                Err(SelectionError::Store(crate::StoreError::ReadDeadlineExceeded)) => {
+                    reader.scope_token().check()?;
+                    if let Some(limit) = reader.limit() {
+                        limit.cancellation.check()?;
+                    }
+                    Ok(None)
+                }
+                Err(error) => Err(error),
+            }
         };
         let of = count(&program.why_of)?;
         // Each default first: the rows it keeps of the rows without it.

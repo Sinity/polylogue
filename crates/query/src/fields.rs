@@ -363,6 +363,7 @@ fields! {
     ChatActionsUpdatedAt = f(ChatActions,"updated_at",Time,"when its latest event was recorded"),
     ChatActionsClaimedBy = f(ChatActions,"claimed_by",Match,"the extension instance holding an unexpired claim"),
     ChatActionsDetail = f(ChatActions,"detail",Substring,"the latest event's detail"),
+    ChatActionsAttachments = f(ChatActions,"attachments",Substring,"the files the turn sends before its text: name, media type and size of each").json(),
     ChatActionsSince = sp(ChatActions,"since","Time of this row"),
     ChatActionsUntil = sp(ChatActions,"until","Time of this row"),
     ChatActionsMonthDay = f(ChatActions,"month_day",Match,MONTH_DAY_HELP),

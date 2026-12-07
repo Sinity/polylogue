@@ -580,6 +580,7 @@ pub static UNITS: &[UnitSpec] = &[
             column("updated_at", Time),
             column("claimed_by", Text),
             column("detail", Text),
+            column("attachments", Json),
         ],
         words: Words::Substring,
         relations: &[],

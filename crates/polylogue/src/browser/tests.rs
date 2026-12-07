@@ -303,6 +303,19 @@ fn the_extension_claims_and_reports_actions_the_operator_queued() {
     };
     let a = send(&w, "k1", chat_request(None, false), vec![file.clone()]).unwrap();
     let a_id = a["id"].as_str().unwrap().to_owned();
+    // The listing the popup shows names each file the turn sends.
+    let listed = call(&host, "rows", json!({"selection": "chat_actions"})).json();
+    let row = listed["reply"]["rows"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{listed}"))
+        .iter()
+        .find(|row| row["id"] == a_id.as_str())
+        .unwrap_or_else(|| panic!("{listed}"))
+        .clone();
+    assert_eq!(
+        row["attachments"],
+        json!([{"name": "notes.txt", "media_type": "text/plain", "size": 14}])
+    );
     // The same request again is the same action.
     let again = send(&w, "k1", chat_request(None, false), vec![file]).unwrap();
     assert_eq!(again["id"], a_id.as_str());
