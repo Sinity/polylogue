@@ -1,14 +1,16 @@
 //! The store read through query text over archives the real engine built:
 //! Morrow (`examples/morrow/`, its numbers in `FACTS.md`) and small homes
-//! of hand-written Claude Code lines. Each test compares whole rows,
-//! numbers or typed refusals with values worked out from those inputs and
-//! the docs; none names a stored table or column.
+//! of hand-written Claude Code lines, and in `language` also over archives
+//! written row by row through the real writer. Each test compares whole
+//! rows, numbers or typed refusals with values worked out from those inputs
+//! and the docs.
 
 mod aggregates;
 mod complements;
 mod count_cache;
 mod facets;
 mod fields;
+mod language;
 mod measures;
 mod saved;
 

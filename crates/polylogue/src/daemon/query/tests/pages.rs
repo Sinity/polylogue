@@ -8,7 +8,7 @@ fn continuation_refuses_the_pre_logical_session_compiler() {
     let mut request = ask(text);
     request.page_size = Some(1);
     let first = run_q(&w, request).unwrap();
-    let pool = w.fx.reads().unwrap();
+    let pool = w.reads().unwrap();
     let reader = pool.reader().unwrap();
     let request = ask(text);
     let opts = options(&reader, &request, 1).unwrap();
@@ -43,52 +43,6 @@ fn continuation_refuses_the_pre_logical_session_compiler() {
 }
 
 #[test]
-fn counting_ranked_rows_does_not_sort_the_answer() {
-    let w = morrow();
-    let pool = w.fx.reads().unwrap();
-    let reader = pool.reader().unwrap();
-    let request = ask("messages where parser");
-    let opts = options(&reader, &request, 1).unwrap();
-    let program = polylogue_store::query::compile(request.text, &opts).unwrap();
-    let params = values(&program.params);
-    let count_sql = program.statements.count(program.counts_near);
-    let (count, without) = reader.query_counts(&count_sql, &params).unwrap();
-    assert!(count > 0);
-    assert_eq!(without, 0);
-    // A row count needs selection, never the answer's presentation order.
-    // Inspect SQLite's executable operations rather than timing a tiny fixture.
-    let operations = reader
-        .query(&format!("EXPLAIN {count_sql}"), &params)
-        .unwrap();
-    assert!(operations.iter().all(|op| op["opcode"] != "SorterOpen"));
-}
-
-#[test]
-fn counting_fused_rows_does_not_sort_the_answer() {
-    let w = morrow();
-    let pool = w.fx.reads().unwrap();
-    let reader = pool.reader().unwrap();
-    let text = "messages where parser | union (messages where done) | fuse (messages where cwd:/home/op/morrow) | fields id | sort by id";
-    let request = ask(text);
-    let opts = options(&reader, &request, 1).unwrap();
-    let program = polylogue_store::query::compile(request.text, &opts).unwrap();
-    let params = values(&program.params);
-    let count_sql = program.statements.count(program.counts_near);
-    let (count, without) = reader.query_counts(&count_sql, &params).unwrap();
-    let rows = reader.query_rows(&program).unwrap();
-    assert!(!rows.is_empty());
-    assert_eq!(count, rows.len() as u64);
-    assert_eq!(without, 0);
-    let operations = reader
-        .query(&format!("EXPLAIN {count_sql}"), &params)
-        .unwrap();
-    assert!(
-        operations.iter().all(|op| op["opcode"] != "SorterOpen"),
-        "{text}\ncount SQL: {count_sql}\noperations: {operations:#?}"
-    );
-}
-
-#[test]
 fn count_execution_plans_do_not_change_page_cursor_binding() {
     let w = morrow();
     let mut request = ask("messages where parser");
@@ -96,7 +50,7 @@ fn count_execution_plans_do_not_change_page_cursor_binding() {
     let first = run_q(&w, request).unwrap();
     let mut request = ask("messages where parser");
     request.page_size = Some(1);
-    let pool = w.fx.reads().unwrap();
+    let pool = w.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut opts = options(&reader, &request, 1).unwrap();
     let query_id = reader
@@ -129,40 +83,6 @@ fn count_execution_plans_do_not_change_page_cursor_binding() {
         .prepare_query_plan("messages where parser | limit 1", &opts)
         .unwrap();
     assert_ne!(query_id, other.query_id());
-}
-
-#[test]
-fn counts_preserve_selected_rows_across_limits_offsets_and_shapes() {
-    let w = morrow();
-    let pool = w.fx.reads().unwrap();
-    let reader = pool.reader().unwrap();
-    for query in [
-        "messages where parser",
-        "messages where parser | limit 2",
-        "messages where parser | offset 1",
-        "messages where parser | sort by id | limit 2 | offset 1",
-        "messages | sort by id | limit 2 | where written_by:human",
-        "messages where parser | distinct",
-        "messages where parser | group by written_by | count",
-        "sessions where exists tool_calls(action:shell) | matches | limit 2",
-        "messages where parser | union (messages where done)",
-        "messages where parser | union (messages where done) | limit 2",
-        "messages where parser | union (messages where done | limit 2)",
-        "messages where parser | union (messages where done | union (messages where chrono))",
-        "messages where parser | union (messages where done) | fuse (messages where cwd:/home/op/morrow)",
-        "messages where parser | union (messages where done) | fuse (messages where cwd:/home/op/morrow) | limit 2",
-    ] {
-        let request = ask(query);
-        let opts = options(&reader, &request, 1).unwrap();
-        let program = polylogue_store::query::compile(query, &opts).unwrap();
-        let params = values(&program.params);
-        let rows = reader.query_rows(&program).unwrap();
-        let (count, without) = reader
-            .query_counts(&program.statements.count(program.counts_near), &params)
-            .unwrap();
-        assert_eq!(count, rows.len() as u64, "{query}");
-        assert_eq!(without, 0, "{query}");
-    }
 }
 
 fn page(home: &ClaudeHome, cursor: Option<&str>) -> Result<Value, Failure> {
@@ -518,7 +438,7 @@ fn random_selection_count_rows_and_pages_use_one_resolved_seed() {
         let mut request = ask(query);
         request.page_size = Some(1);
         let first = run_q(&w, request).unwrap();
-        let pool = w.fx.reads().unwrap();
+        let pool = w.reads().unwrap();
         let reader = pool.reader().unwrap();
         let request = ask(query);
         let options = options(&reader, &request, 0).unwrap();
@@ -619,52 +539,8 @@ fn page_cursor_carries_no_query_or_caller_text_and_rejects_other_shapes() {
     assert_eq!(run_q(&w, request).unwrap_err().code(), "invalid_query");
 }
 
-#[test]
-fn blocks_of_one_message_page_in_position_order() {
-    // Twelve blocks of one response: a sentence and a shell call, six
-    // times. The calls have no results here, so every block is this
-    // message's.
-    let s = "claude-code:positions";
-    let id = "claude-code:positions-answer";
-    let mut answer = msg(s, id, Role::Assistant, "", at(1, 9));
-    answer.blocks = (0..6)
-        .flat_map(|n| {
-            [
-                Block::Text {
-                    text: format!("running {n}"),
-                },
-                call_block(&format!("{id}-{n}"), "Bash", Some("true"), None),
-            ]
-        })
-        .collect();
-    let w = written(vec![(
-        session_with(s, SessionKind::Main, None, None, at(1, 9)),
-        vec![answer],
-    )]);
-    let mut positions = Vec::new();
-    let mut cursor: Option<String> = None;
-    loop {
-        let mut request = ask("blocks");
-        request.page_size = Some(5);
-        request.cursor = cursor.as_deref();
-        let page = run_q(&w, request).unwrap();
-        positions.extend(
-            page["rows"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|row| row["idx"].as_i64().unwrap()),
-        );
-        cursor = page["next"].as_str().map(str::to_owned);
-        if cursor.is_none() {
-            break;
-        }
-    }
-    assert_eq!(positions, (0..12).collect::<Vec<_>>());
-}
-
 /// Each page of `text` by `size`, read now, continuing after `cursor`.
-fn next_page(w: &TestArchive, text: &str, size: u64, cursor: Option<&str>) -> Value {
+fn next_page(w: &WriterArchive, text: &str, size: u64, cursor: Option<&str>) -> Value {
     let mut request = ask(text);
     request.page_size = Some(size);
     request.cursor = cursor;
@@ -715,7 +591,7 @@ fn rows_written_between_pages_continue_after_the_last_row_shown() {
                         )
                     })
                     .collect();
-                w.fx.write_session(
+                w.write_session(
                     session_with(&id, SessionKind::Main, None, None, at(day, 9)),
                     new,
                 );

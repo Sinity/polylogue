@@ -1,8 +1,9 @@
-//! Shared independent cases through the product compiler, fixture store and pager.
-use super::super::*;
-use super::{fixture_clock, fixture_context, run};
+//! Shared independent cases through the product compiler, fixture store and
+//! keyset pages.
+use super::{QueryRequest, clock, run};
 use polylogue_model::{Precision, SessionId, TimeAccuracy, TimeQuality, Timestamp, Usage};
 use polylogue_store::fixture::writer::{WriterArchive, message_in, result_block};
+use polylogue_store::query::{Options, Shape};
 use query_language::cursor::{PageRequest, SealedCursor};
 use query_language::{
     Error, ErrorKind,
@@ -30,7 +31,7 @@ fn error(message: impl ToString) -> Error {
 }
 fn options(fields: Vec<String>) -> Options {
     Options {
-        clock: fixture_clock(0, "UTC", 240),
+        clock: clock(0, "UTC", 240),
         origins: vec!["claude-code".into()],
         page_size: None,
         random_seed: Some(7),
@@ -606,19 +607,21 @@ impl compiler_cases::Executor<Plan> for Execution {
             }
         };
         let loaded = &self.loaded[index];
+        // A cursor here is the order values of the page's last row.
+        let after = request
+            .cursor
+            .as_ref()
+            .map(|cursor| serde_json::from_str(cursor.as_str()))
+            .transpose()
+            .map_err(error)?;
         let answer = run(
             &loaded.reads.reader().map_err(error)?,
             QueryRequest {
-                text: &plan.text,
-                cursor: request.cursor.as_ref().map(SealedCursor::as_str),
                 page_size: Some(request.page_size.get() as u64),
-                why: false,
-                session: None,
-                context: fixture_context(0, "UTC", 240),
-                embeddings: false,
-                ranking_identity: None,
-                near: None,
+                after,
+                clock: clock(0, "UTC", 240),
                 fields: &plan.display,
+                ..super::ask(&plan.text)
             },
         )
         .map_err(|failure| error(failure.message.clone()))?;
@@ -692,12 +695,30 @@ impl compiler_cases::Executor<Plan> for Execution {
                     .as_u64()
                     .ok_or_else(|| error("query omitted total"))? as usize,
             },
-            next: answer["next"].as_str().map(SealedCursor::from_wire),
+            next: answer["next"]
+                .as_array()
+                .map(|after| SealedCursor::from_wire(Value::from(after.clone()).to_string())),
         })
     }
 }
+/// The kept installations hold more files open than a soft limit of 1,024
+/// allows; the daemon raises its soft limit to the hard one, as here.
+fn raise_open_file_limit() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let limit = getrlimit(Resource::Nofile);
+    setrlimit(
+        Resource::Nofile,
+        Rlimit {
+            current: limit.maximum,
+            maximum: limit.maximum,
+        },
+    )
+    .unwrap();
+}
+
 #[test]
 fn shared_language_laws_run_through_product_compilation_and_keyset_pages() {
+    raise_open_file_limit();
     let cases = compiler_cases::cases(&compiler_cases::Vocabulary {
         outer: "sessions".into(),
         children: "tool_calls".into(),
@@ -717,6 +738,7 @@ fn shared_language_laws_run_through_product_compilation_and_keyset_pages() {
 #[test]
 fn lowering_equals_reference() {
     use query_language::conformance::ReferenceEvaluator;
+    raise_open_file_limit();
     let dataset = reference_dataset();
     let catalog = polylogue_query::catalog::catalog(&options(vec![]).origins);
     let reference = ReferenceEvaluator::new(&dataset).with_catalog(&catalog);

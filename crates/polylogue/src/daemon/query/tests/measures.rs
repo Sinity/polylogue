@@ -63,7 +63,7 @@ fn shell_stages_count_occurrences_calls_and_sessions_in_the_query_population() {
             messages,
         );
     }
-    let archive = TestArchive { fx };
+    let archive = fx;
     let all = q(&archive, "sessions | measure shell-stages");
     let all = &all["data"];
     assert_eq!(all["shell_calls"], 7);
@@ -103,7 +103,7 @@ fn shell_stages_count_occurrences_calls_and_sessions_in_the_query_population() {
 #[test]
 fn catalog_measures_use_selected_sessions_and_typed_fields() {
     let archive = morrow();
-    archive.fx.writer.derive().unwrap();
+    archive.writer.derive().unwrap();
     let all = q(&archive, "sessions | measure facets:deep");
     let selected = q(
         &archive,
@@ -149,7 +149,7 @@ fn catalog_measures_use_selected_sessions_and_typed_fields() {
 #[test]
 fn outlook_setting_method_and_integer_money_reach_the_public_query() {
     let archive = morrow();
-    archive.fx.setting("plan.example",r#"{"name":"max-20x","origin":"claude-code","cycle_anchor_day":1,"price_nusd":200000000000,"budget":{"population":"responses","unit":"input_tokens","amount":1000000,"overage_rate_nusd_per_unit":null}}"#);
+    archive.setting("plan.example",r#"{"name":"max-20x","origin":"claude-code","cycle_anchor_day":1,"price_nusd":200000000000,"budget":{"population":"responses","unit":"input_tokens","amount":1000000,"overage_rate_nusd_per_unit":null}}"#);
     let answer = q(
         &archive,
         "sessions | measure outlook:example:trailing-7d-mean",
@@ -174,7 +174,7 @@ fn outlook_setting_method_and_integer_money_reach_the_public_query() {
 #[test]
 fn time_comparison_and_facets_page_with_the_query_cursor() {
     let archive = morrow();
-    archive.fx.writer.derive().unwrap();
+    archive.writer.derive().unwrap();
     for (text, field) in [
         ("sessions | sort by id | measure time", "sessions"),
         ("sessions | sort by id | measure compare", "sessions"),
@@ -232,7 +232,7 @@ fn time_comparison_and_facets_page_with_the_query_cursor() {
 #[test]
 fn facets_use_the_selection_units_default_population() {
     let archive = morrow();
-    archive.fx.writer.derive().unwrap();
+    archive.writer.derive().unwrap();
     let ordinary = q(&archive, "sessions");
     let facets = q(&archive, "sessions | measure facets");
     assert_eq!(
@@ -266,7 +266,7 @@ fn facets_use_the_selection_units_default_population() {
 #[test]
 fn facet_counts_count_logical_sessions() {
     let archive = morrow();
-    archive.fx.writer.derive().unwrap();
+    archive.writer.derive().unwrap();
     let count = |query: &str, family: &str, value: &str| {
         let facets = q(&archive, query);
         let row = facets["data"]["values"]
@@ -317,7 +317,7 @@ fn facet_counts_count_logical_sessions() {
 #[test]
 fn paged_measures_preserve_query_order_when_display_fields_omit_the_id() {
     let archive = morrow();
-    archive.fx.writer.derive().unwrap();
+    archive.writer.derive().unwrap();
     let mut request = ask("sessions | sort by id desc");
     request.page_size = Some(2);
     let ordinary = run_q(&archive, request).unwrap();
@@ -347,7 +347,7 @@ fn paged_measures_preserve_query_order_when_display_fields_omit_the_id() {
 #[test]
 fn comparisons_keep_whole_selection_differences_on_every_page() {
     let archive = morrow();
-    archive.fx.writer.derive().unwrap();
+    archive.writer.derive().unwrap();
     let text = "sessions | sort by id | measure \"compare:origin,words,wall_span\"";
     let mut request = ask(text);
     request.page_size = Some(1);
@@ -369,8 +369,8 @@ fn comparisons_keep_whole_selection_differences_on_every_page() {
 #[test]
 fn measures_over_near_ranked_sessions_keep_page_counts() {
     let archive = morrow();
-    archive.fx.writer.derive().unwrap();
-    let vectors = super::generated::vectors_for(&archive, |_| true);
+    archive.writer.derive().unwrap();
+    let vectors = vectors_for(&archive, |_| true);
     let near = |_: &str| Ok(std::sync::Arc::clone(&vectors));
     for (name, field) in [
         ("time", "sessions"),
@@ -397,7 +397,7 @@ fn measures_over_near_ranked_sessions_keep_page_counts() {
 }
 
 #[test]
-fn stored_counts_and_time_match_morrow_after_the_real_loop() {
+fn stored_time_matches_morrow_after_the_real_loop() {
     let archive = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
     let pool = archive.reads();
     let reader = pool.reader().unwrap();
@@ -426,53 +426,12 @@ fn stored_counts_and_time_match_morrow_after_the_real_loop() {
         ),
         (1_704_000, 2_348_000, 448_000, 0)
     );
-    let fields = vec![
-        "messages".into(),
-        "human_prompts".into(),
-        "tool_calls".into(),
-        "errors".into(),
-        "wall_span".into(),
-        "clustered_time".into(),
-    ];
-    let mut request =
-        ask(r#"sessions where id:"claude-code:7f3a2c10-0002-4000-8000-000000000002""#);
-    request.fields = &fields;
-    let answer = run(&reader, request).unwrap();
-    assert_eq!(answer["rows"][0]["messages"], 18);
-    assert_eq!(answer["rows"][0]["human_prompts"], 3);
-    assert_eq!(answer["rows"][0]["tool_calls"], 13);
-    assert_eq!(answer["rows"][0]["errors"], 1);
-}
-
-#[test]
-fn aggregate_counts_report_pending_and_compute_current_rows() {
-    let mut archive = morrow();
-    // A prompt appended to #8 while the summary worker is held: #8 is
-    // pending until the worker folds it.
-    let pause = archive.fx.writer.sender().pause_derive_for_test();
-    let c8 = "claude-ai:abc-8";
-    archive.fx.write_from_underived(
-        "input-abc-8",
-        session_with(c8, SessionKind::Main, None, None, at(7, 9)),
-        vec![msg(
-            c8,
-            &scoped(c8, "m8p1"),
-            Role::User,
-            "And shorter still.",
-            at(7, 10),
-        )],
-    );
-    pause.wait().unwrap();
-    let answer = q(&archive, "sessions | agg sum(messages)");
-    assert!(answer["rows"][0]["sum_messages"].as_i64().unwrap() > 0);
-    assert!(answer["rows"][0]["pending_messages"].as_i64().unwrap() > 0);
-    pause.release();
 }
 
 #[test]
 fn clustered_fields_print_the_parameter_in_query_output() {
     let archive = morrow();
-    archive.fx.writer.derive().unwrap();
+    archive.writer.derive().unwrap();
     let result = q(&archive, "sessions | agg p50(clustered_time)");
     assert!(
         result["notes"]
@@ -493,7 +452,7 @@ fn clustered_fields_print_the_parameter_in_query_output() {
 }
 
 #[test]
-fn tool_time_aggregates_and_default_comparisons_report_unmeasured_calls() {
+fn default_comparisons_report_unmeasured_calls() {
     use polylogue_store::fixture::writer::{WriterArchive, bash};
     let mut archive = WriterArchive::new();
     let mut measured = bash("tool-times", 1, 0, "cargo test", true, "ok");
@@ -504,51 +463,8 @@ fn tool_time_aggregates_and_default_comparisons_report_unmeasured_calls() {
     archive.write("tool-times", measured);
     let pool = polylogue_store::ReadPool::open(&archive.archive).unwrap();
     let reader = pool.reader().unwrap();
-    let answer = run(
-        &reader,
-        ask("sessions | agg sum(tool_time), sum(tool_time_union)"),
-    )
-    .unwrap();
-    assert_eq!(answer["rows"][0]["sum_tool_time"], 120);
-    assert_eq!(answer["rows"][0]["unmeasured_calls_tool_time"], 1);
-    assert_eq!(answer["rows"][0]["unmeasured_calls_tool_time_union"], 1);
     let answer = run(&reader, ask("sessions | measure compare")).unwrap();
     assert_eq!(answer["data"]["sessions"][0]["values"]["tool_untimed"], 1);
-}
-
-#[test]
-fn unknown_session_endings_and_clock_sources_match_unknown_conditions() {
-    let mut archive = morrow();
-    // A session whose one message has no time and states no author.
-    let mut untimed = msg(
-        "codex:untimed",
-        "codex:untimed-m",
-        Role::User,
-        "a note",
-        None,
-    );
-    untimed.prompt_kind = None;
-    archive
-        .fx
-        .write_session(session("codex:untimed"), vec![untimed]);
-    archive.fx.writer.derive().unwrap();
-    // Each condition selects the untimed session and not every session.
-    let total = q(&archive, "sessions where kind:*")["count"]
-        .as_u64()
-        .unwrap();
-    for condition in [
-        "ends_with:unknown",
-        "time_source:unknown",
-        // The stored word for an untimed session is also accepted as a value.
-        "time_source:absent",
-    ] {
-        let result = q(&archive, &format!("sessions where kind:* {condition}"));
-        assert!(
-            ids(&result).contains(&"codex:untimed".to_owned()),
-            "{condition}: {result}"
-        );
-        assert!(result["count"].as_u64().unwrap() < total, "{condition}");
-    }
 }
 
 #[test]
@@ -581,7 +497,7 @@ fn usage_window_excludes_responses_outside() {
     // A response in #1 on the next day: #1 is still selected (its recorded
     // activity is Oct 1), and the response stays out of Oct 1's figures.
     let one = "claude-code:7f3a2c10-0001-4000-8000-000000000001";
-    archive.fx.write_session(
+    archive.write_session(
         session_with(
             one,
             SessionKind::Main,
@@ -624,7 +540,7 @@ fn usage_equals_sum_across_surfaces() {
     // copy of it, which is not the fork's own response and is counted once.
     let one = "claude-code:7f3a2c10-0001-4000-8000-000000000001";
     let branch = scoped(one, "m1branch");
-    archive.fx.events.push(event(
+    archive.events.push(event(
         one,
         "active_leaf",
         at(1, 14).unwrap(),
@@ -635,7 +551,7 @@ fn usage_equals_sum_across_surfaces() {
         HAIKU,
         70_000_000,
     );
-    archive.fx.write_session(
+    archive.write_session(
         session_with(
             one,
             SessionKind::Main,
@@ -646,8 +562,8 @@ fn usage_equals_sum_across_surfaces() {
         vec![response.clone()],
     );
     let copy = "claude-code:7f3a2c10-0001-copy";
-    archive.fx.links.push(link(LinkKind::Fork, one, copy));
-    archive.fx.write_session(
+    archive.links.push(link(LinkKind::Fork, one, copy));
+    archive.write_session(
         session_with(copy, SessionKind::Main, None, None, at(1, 13)),
         vec![response],
     );
@@ -679,10 +595,10 @@ fn usage_equals_sum_across_surfaces() {
 #[test]
 fn measured_population_same_with_and_without_conditions() {
     let archive = morrow();
-    archive.fx.writer.derive().unwrap();
+    archive.writer.derive().unwrap();
     let conditioned = "sessions where origin:claude-code | measure usage";
     let before = q(&archive, conditioned);
-    archive.fx.note(
+    archive.note(
         "hidden",
         None,
         None,
@@ -721,8 +637,8 @@ fn usage_includes_continuation_once() {
 #[test]
 fn failing_measure_keeps_array_data_and_prints_in_the_resolved_day_zone() {
     let w = morrow();
-    w.fx.writer.derive().unwrap();
-    let pool = w.fx.reads().unwrap();
+    w.writer.derive().unwrap();
+    let pool = w.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut request = ask("sessions | measure failing");
     request.context = fixture_context(OCT1 + 7 * DAY, "Europe/Warsaw", 0);

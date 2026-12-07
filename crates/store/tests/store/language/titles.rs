@@ -35,7 +35,7 @@ fn session_query_uses_the_derived_title_without_replacing_recorded_values() {
             at(1, 2),
         )],
     );
-    let w = TestArchive { fx };
+    let w = fx;
     let rows = q(&w, "sessions")["rows"].as_array().unwrap().clone();
     let row = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap();
     assert_eq!(row("claude-code:derived")["title"], "First human question");
@@ -59,7 +59,7 @@ fn session_query_uses_the_derived_title_without_replacing_recorded_values() {
         assert_eq!(shown["title"], row(shown["id"].as_str().unwrap())["title"]);
         assert_eq!(shown.as_object().unwrap().len(), 2);
     }
-    let pool = w.fx.reads().unwrap();
+    let pool = w.reads().unwrap();
     let reader = pool.reader().unwrap();
     let recorded = reader
         .query(

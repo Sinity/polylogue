@@ -156,13 +156,13 @@ fn membership_refuses_group_values_of_another_type() {
 
 #[test]
 fn saved_relations_bind_defaults_before_the_caller_narrows_them() {
-    let mut w = morrow();
+    let w = morrow();
     for (name, text) in [
         ("children", "sessions where kind:subagent"),
         ("child-ref", "session:claude-code:7f3a2c10-0003"),
         ("abandoned", "messages where active:false"),
     ] {
-        save_definition(&mut w, name, text);
+        save_definition(&w, name, text);
     }
     for query in [
         "sessions where query:children",
@@ -184,22 +184,22 @@ fn saved_relations_bind_defaults_before_the_caller_narrows_them() {
     );
 }
 
-fn save(w: &mut TestArchive, name: &str, text: &str) {
+fn save(w: &WriterArchive, name: &str, text: &str) {
     save_definition(w, name, text);
 }
 
 #[test]
 fn parameterized_saved_references_agree_with_direct_references() {
-    let mut w = morrow();
-    w.fx.note(
+    let w = morrow();
+    w.note(
         "hidden",
         None,
         None,
         "session:claude-code:7f3a2c10-0002-4000-8000-000000000002",
     );
-    save(&mut w, "pick", "$id");
-    save(&mut w, "forward", "query:pick(id=$id)");
-    save(&mut w, "nested", "query:forward(id=$id)");
+    save(&w, "pick", "$id");
+    save(&w, "forward", "query:pick(id=$id)");
+    save(&w, "nested", "query:forward(id=$id)");
     for id in [
         "7f3a2c10-0003-4000-8000-000000000003",
         "7f3a2c10-0002-4000-8000-000000000002",
@@ -249,10 +249,10 @@ fn parameterized_saved_references_agree_with_direct_references() {
 
 #[test]
 fn saved_references_under_or_and_not_keep_outer_defaults() {
-    let mut w = morrow();
-    save(&mut w, "pick", "$id");
-    save(&mut w, "either", "query:pick(id=$id) OR origin:claude-code");
-    save(&mut w, "other", "NOT query:pick(id=$id)");
+    let w = morrow();
+    save(&w, "pick", "$id");
+    save(&w, "either", "query:pick(id=$id) OR origin:claude-code");
+    save(&w, "other", "NOT query:pick(id=$id)");
     let id = "7f3a2c10-0003";
     for (name, condition) in [
         ("either", format!("{id} OR origin:claude-code")),
@@ -283,10 +283,10 @@ fn saved_references_under_or_and_not_keep_outer_defaults() {
 
 #[test]
 fn saved_relation_errors_reach_the_query_error_path() {
-    let mut w = morrow();
-    save(&mut w, "pick", "$id");
-    save(&mut w, "forward", "query:pick(id=$id)");
-    save(&mut w, "twice", "origin:codex");
+    let w = morrow();
+    save(&w, "pick", "$id");
+    save(&w, "forward", "query:pick(id=$id)");
+    save(&w, "twice", "origin:codex");
     // Written apart and restored: a second current definition.
     save_restored_definition(&w, "twice", "origin:claude-code");
     for (call, kind, message) in [
