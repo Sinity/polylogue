@@ -648,3 +648,94 @@ fn browsing_and_project_facts_match_between_export_and_browser_capture() {
     assert_eq!(exported_facts.len(), 1);
     assert_eq!(facts(&captured), exported_facts);
 }
+
+#[test]
+fn files_an_answer_links_in_its_sandbox_are_file_blocks_to_fetch() {
+    let answer = msg(
+        "a",
+        "assistant",
+        2.0,
+        text(&[concat!(
+            "Kit delivered.\n\n",
+            "**[Download the ZIP](sandbox:/mnt/data/compiler-kit.zip)**\n",
+            "[Checksum](sandbox:/mnt/data/compiler-kit.zip.sha256): `abc`\n",
+            "See [the prompts dir](sandbox:/mnt/data/compiler-kit/prompts/), ",
+            "again [the ZIP](sandbox:/mnt/data/compiler-kit.zip), ",
+            "and the report at sandbox:/mnt/data/out/report.md."
+        )]),
+    );
+    let question = msg(
+        "u",
+        "user",
+        1.0,
+        text(&["please regenerate sandbox:/mnt/data/old.zip"]),
+    );
+    let c = conv(
+        "c9",
+        "n-a",
+        vec![
+            node("n-u", None, question),
+            node("n-a", Some("n-u"), answer),
+        ],
+    );
+    let step = export(std::slice::from_ref(&c));
+    let files = |index: usize| -> Vec<(Option<String>, Option<String>, Option<String>)> {
+        step.output.messages[index]
+            .message
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::File(a) => {
+                    assert_eq!(a.direction, AttachmentDirection::Output);
+                    assert_eq!(a.blob, None);
+                    Some((a.name.clone(), a.url.clone(), a.source_id.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let file = |name: &str, path: &str| {
+        (
+            Some(name.to_owned()),
+            Some(format!("sandbox:{path}")),
+            Some(format!("a:sandbox:{path}")),
+        )
+    };
+    assert_eq!(files(0), []);
+    assert_eq!(
+        files(1),
+        [
+            file("compiler-kit.zip", "/mnt/data/compiler-kit.zip"),
+            file(
+                "compiler-kit.zip.sha256",
+                "/mnt/data/compiler-kit.zip.sha256"
+            ),
+            file("report.md", "/mnt/data/out/report.md"),
+        ]
+    );
+    // Capture lists them, by message, for the extension to fetch.
+    let capture = serde_json::to_vec(&json!({
+        "polylogue_capture_kind":"conversation", "schema_version":1, "source":"browser-extension",
+        "provenance":{"source_url":"https://chatgpt.com/c/c9",
+                      "captured_at":"2026-02-01T00:00:00Z", "capture_mode":"auto"},
+        "provider_meta":{}, "raw_provider_payload":c,
+        "session":{"provider":"chatgpt", "provider_session_id":"c9", "turns":[]}
+    }))
+    .unwrap();
+    let listed = crate::browser_capture::files(&capture).unwrap();
+    let urls: Vec<&str> = listed["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|file| file["message"] == "a")
+        .map(|file| file["url"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        urls,
+        [
+            "sandbox:/mnt/data/compiler-kit.zip",
+            "sandbox:/mnt/data/compiler-kit.zip.sha256",
+            "sandbox:/mnt/data/out/report.md"
+        ]
+    );
+}

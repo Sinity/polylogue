@@ -129,6 +129,25 @@ describe("the ChatGPT page script", () => {
     expect(await signedOut.window.polylogueProvider.fetchConversation(null)).toEqual({ status: 401, error: "signed_out" });
   });
 
+  it("downloads a file an answer links in the code interpreter's sandbox, and reports one gone", async () => {
+    const download = "https://chatgpt.com/backend-api/conversation/c1/interpreter/download?message_id=m1&sandbox_path=%2Fmnt%2Fdata%2Freport.md";
+    const { window, fetched } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js"], {
+      routes: Object.fromEntries([chatgptSession,
+        [download, [200, { download_url: "https://files.example.test/report", file_name: "report.md" }]],
+        ["https://files.example.test/report", [200, "# Report", { "content-type": "text/markdown" }]],
+      ]),
+    });
+    const file = { id: "m1:sandbox:/mnt/data/report.md", message: "m1", name: "report.md", url: "sandbox:/mnt/data/report.md" };
+    const answer = await window.polylogueProvider.fetchFile(file, "c1");
+    expect(answer.status).toBe(200);
+    expect(answer.info).toEqual({ name: "report.md", media_type: "text/markdown" });
+    expect(await answer.body.text()).toBe("# Report");
+    expect(fetched.map((f) => f.href)).toContain(download);
+    // A sandbox that expired answers with no download.
+    const gone = await window.polylogueProvider.fetchFile({ ...file, url: "sandbox:/mnt/data/old.zip" }, "c1");
+    expect(gone).toEqual({ status: 404, error: "chatgpt_http_404" });
+  });
+
   it("answers a provider's request to wait with its delay", async () => {
     const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js"], {
       routes: { "https://chatgpt.com/api/auth/session": [429, "", { "retry-after": "30" }] },

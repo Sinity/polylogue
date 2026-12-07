@@ -754,7 +754,7 @@ impl PreparedQuery<'_, '_> {
         self.answer.outcome == Outcome::Empty
     }
 
-    pub(super) fn without_count(self) -> Result<QueryAnswer, Failure> {
+    pub(super) fn without_exact_count(self) -> Result<QueryAnswer, Failure> {
         let mut answer = self.answer;
         if let Some(program) = &self.why_program {
             explain_counts(self.reader, program, self.similarity.as_ref(), &mut answer)?;
@@ -869,7 +869,7 @@ pub fn run(reader: &Reader<'_>, ask: QueryRequest<'_>) -> Result<QueryAnswer, Fa
 /// One page of a query without the exact count of all its rows, for a
 /// caller that reads only the page: the count can cost far more than it.
 pub fn page(reader: &Reader<'_>, ask: QueryRequest<'_>) -> Result<QueryAnswer, Failure> {
-    prepare(reader, ask)?.without_count()
+    prepare(reader, ask)?.without_exact_count()
 }
 
 /// A stale cursor names the query to run again from its first page, in

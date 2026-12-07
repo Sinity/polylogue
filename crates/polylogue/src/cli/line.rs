@@ -290,12 +290,10 @@ fn option_words(
     if assigned.is_some() {
         return Some(1);
     }
-    let takes_value = match name {
-        "--deadline" | "--request-id" | "--wait" | "--page-size" | "--fields" | "--to"
-        | "--cursor" | "--budget" => true,
-        "--json" | "--fresh" | "--dry-run" | "--explain" | "--all" | "--why" => false,
-        _ => {
-            let field = name.trim_start_matches('-').replace('-', "_");
+    let takes_value = match line_or_listing_option(name) {
+        Some(takes_value) => takes_value,
+        None => {
+            let field = option_field(name);
             declarations
                 .verbs()
                 .iter()
@@ -309,23 +307,127 @@ fn option_words(
     Some(if takes_value { 2 } else { 1 })
 }
 
-/// The words of `range` joined into one text, followed by the options
-/// found among them, each with its value, in their order: a suggested line
-/// keeps an option such as `--dry-run` an option instead of quoting it into
-/// the text it would then search for or write.
+/// Whether a line or listing option takes a value; `None` for any other
+/// option name.
+fn line_or_listing_option(name: &str) -> Option<bool> {
+    match name {
+        "--deadline" | "--request-id" | "--wait" | "--page-size" | "--fields" | "--to"
+        | "--cursor" | "--budget" => Some(true),
+        "--json" | "--fresh" | "--dry-run" | "--explain" | "--all" | "--why" => Some(false),
+        _ => None,
+    }
+}
+
+/// The declared argument an option word names: `--save-as` is `save_as`.
+fn option_field(word: &str) -> String {
+    split_option(word)
+        .0
+        .trim_start_matches('-')
+        .replace('-', "_")
+}
+
+/// The verbs that declare the option `word` (`--format` is `read`'s), in
+/// declaration order.
+fn verbs_taking(word: &str, declarations: &command_surface::StepDeclarations) -> Vec<String> {
+    let field = option_field(word);
+    declarations
+        .verbs()
+        .iter()
+        .filter(|verb| {
+            verb.arguments()
+                .iter()
+                .any(|argument| argument.name == field && argument.form != ArgumentForm::Positional)
+        })
+        .map(|verb| verb.verb().to_owned())
+        .collect()
+}
+
+/// `words` with the options of a verb (`--format json`) placed where the
+/// line parser reads them: after the first word from `from` on that is a
+/// verb declaring the first of them, else after that verb written at the
+/// end (`read` when it declares the option). `None` when no verb declares it.
+fn with_verb_options(
+    mut words: Vec<String>,
+    from: usize,
+    options: Vec<String>,
+    declarations: &command_surface::StepDeclarations,
+) -> Option<Vec<String>> {
+    let Some(first) = options.first() else {
+        return Some(words);
+    };
+    let verbs = verbs_taking(first, declarations);
+    if let Some(at) = (from..words.len()).find(|&at| verbs.contains(&words[at])) {
+        words.splice(at + 1..at + 1, options);
+        return Some(words);
+    }
+    let verb = verbs
+        .iter()
+        .find(|verb| *verb == "read")
+        .or(verbs.first())?
+        .clone();
+    words.push(verb);
+    words.extend(options);
+    Some(words)
+}
+
+/// The refusal of an option before the selection that is neither a line nor
+/// a listing option. An option some verb declares, such as `read --format`,
+/// gets the line with it moved after that verb.
+fn unknown_leading_option(
+    args: &[String],
+    index: usize,
+    declarations: &command_surface::StepDeclarations,
+) -> Refusal {
+    let width = option_words(args, index, declarations)
+        .unwrap_or(1)
+        .min(args.len() - index);
+    let verbs = verbs_taking(&args[index], declarations);
+    if verbs.is_empty() {
+        return Refusal {
+            position: Some(index),
+            ..Refusal::new(Code::BadRequest, format!("unknown option {}", args[index]))
+        };
+    }
+    let mut rest = args[..index].to_vec();
+    rest.extend_from_slice(&args[index + width..]);
+    let options = args[index..index + width].to_vec();
+    let refusal = Refusal::new(
+        Code::BadRequest,
+        format!(
+            "{} is an option of {}; it goes after that verb",
+            split_option(&args[index]).0,
+            verbs.join(", ")
+        ),
+    );
+    match with_verb_options(rest, index, options, declarations) {
+        Some(line) => refusal.at(index, &line),
+        None => refusal,
+    }
+}
+
+/// The words of `range` joined into one text, followed by the line and
+/// listing options found among them, each with its value, in their order:
+/// a suggested line keeps an option such as `--dry-run` an option instead
+/// of quoting it into the text it would then search for or write. The
+/// second list holds the other options, which belong after a verb.
 fn joined_text(
     args: &[String],
     range: Range<usize>,
     declarations: &command_surface::StepDeclarations,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<String>) {
     let mut text = Vec::new();
     let mut options = Vec::new();
+    let mut verb_options = Vec::new();
     let mut index = range.start;
     while index < range.end {
         match option_words(args, index, declarations) {
             Some(width) => {
                 let end = (index + width).min(range.end);
-                options.extend_from_slice(&args[index..end]);
+                if line_or_listing_option(split_option(&args[index]).0).is_some() {
+                    options.extend_from_slice(&args[index..end]);
+                } else {
+                    verb_options.extend_from_slice(&args[index..end]);
+                }
                 index = end;
             }
             None => {
@@ -334,7 +436,10 @@ fn joined_text(
             }
         }
     }
-    std::iter::once(text.join(" ")).chain(options).collect()
+    (
+        std::iter::once(text.join(" ")).chain(options).collect(),
+        verb_options,
+    )
 }
 
 /// The command line's form of the query's refusal of an unbuilt unit name
@@ -408,6 +513,11 @@ pub(crate) fn parse(
     };
     let mut index = 0;
     leading_options(args, &mut index, &mut parsed.line, &mut parsed.listing)?;
+    if args.get(index).is_some_and(|word| {
+        word.starts_with('-') && word != "-" && word != "--" && !saved.is_command(word)
+    }) {
+        return Err(unknown_leading_option(args, index, &declarations));
+    }
     let selection_index = index;
     let literal_selection = args.get(index).is_some_and(|word| word == "--");
     if literal_selection {
@@ -489,10 +599,12 @@ pub(crate) fn parse(
                 // The `--` marker stays its own word, so the suggested line
                 // keeps taking the next word literally.
                 let query_start = selection_index + usize::from(literal_selection);
+                let (joined, verb_options) = joined_text(args, query_start..end, &declarations);
                 let mut line = args[..query_start].to_vec();
-                line.extend(joined_text(args, query_start..end, &declarations));
+                line.extend(joined);
+                let verb_at = line.len();
                 line.extend_from_slice(&args[end..]);
-                corrected = Some(line);
+                corrected = with_verb_options(line, verb_at, verb_options, &declarations);
                 message.push_str("; a query is one argument");
             } else if let Some(step) = parsed.steps.last() {
                 let words = declarations
@@ -520,12 +632,11 @@ pub(crate) fn parse(
                     // a selection.
                     corrected = None;
                 } else if matches!(step.verb, "note" | "send" | "edit" | "answer") {
+                    let (joined, verb_options) =
+                        joined_text(args, step.words.start + 1..args.len(), &declarations);
                     let mut line = args[..step.words.start + 1].to_vec();
-                    line.extend(joined_text(
-                        args,
-                        step.words.start + 1..args.len(),
-                        &declarations,
-                    ));
+                    line.extend(joined);
+                    line.extend(verb_options);
                     corrected = Some(line);
                 }
             }

@@ -19,7 +19,7 @@ use crate::document::first_byte;
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("chatgpt", 2);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("chatgpt", 3);
 
 use crate::fields::ExpectedType as T;
 pub mod assets;
@@ -701,6 +701,10 @@ fn message(
         content_blocks(content, direction)
     };
     blocks.extend(metadata_attachments(meta, direction));
+    if role == Role::Assistant && recipient.is_none() {
+        let linked = sandbox_files(native, &blocks);
+        blocks.extend(linked);
+    }
     if role_name == "tool" && blocks.len() > 1 {
         // Files a tool produced belong to its result.
         let extra: Vec<Block> = blocks.drain(1..).collect();
@@ -1101,6 +1105,49 @@ fn metadata_attachments(meta: &Json, direction: AttachmentDirection) -> Vec<Bloc
         }
     }
     out
+}
+
+/// Files the code interpreter wrote that an answer links in its text
+/// (`sandbox:/mnt/data/report.md`), in order, each once. The answer names
+/// them only by the link and they expire with the sandbox, so each is a file
+/// block for capture to fetch: named by the path's last part, with the link
+/// as its URL and the message and link as its source ID, since the
+/// provider's download takes both. A link to a directory names no file.
+fn sandbox_files(native: &str, blocks: &[Block]) -> Vec<Block> {
+    const LINK: &str = "sandbox:/mnt/data/";
+    let mut links: Vec<&str> = Vec::new();
+    for block in blocks {
+        let Block::Text { text } = block else {
+            continue;
+        };
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find(LINK) {
+            let link = &rest[at..];
+            let end = link
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | '<' | '>')
+                })
+                .unwrap_or(link.len());
+            // Prose punctuation after a bare link is not part of it.
+            let found = link[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '*', '`']);
+            rest = &link[end.max(LINK.len())..];
+            if !found.ends_with('/') && !links.contains(&found) {
+                links.push(found);
+            }
+        }
+    }
+    links
+        .into_iter()
+        .map(|link| {
+            Block::File(Attachment {
+                name: link.rsplit('/').next().map(str::to_owned),
+                url: Some(link.to_owned()),
+                source_id: Some(format!("{native}:{link}")),
+                direction: AttachmentDirection::Output,
+                ..Attachment::default()
+            })
+        })
+        .collect()
 }
 
 /// What a ChatGPT tool does, by the recipient name a message is addressed
