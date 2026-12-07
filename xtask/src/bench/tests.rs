@@ -228,8 +228,93 @@ fn a_reindex_copies_only_the_record_and_other_non_index_files() {
         assert!(dir.path().join(name).exists());
         assert!(!copy.join(name).exists());
     }
-    assert!(cold::copy_without_index(&copy, &tmp.path().join("missing"), &patterns).is_err());
+    // An archive kept without its index is the stored record already.
+    let again = tmp.path().join("again");
+    assert!(
+        cold::copy_without_index(&copy, &again, &patterns)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(fs::read(again.join("archive.db")).unwrap(), b"x");
     assert!(cold::index_entry("index", "index") && !cold::index_entry("indexes", "index"));
+}
+
+#[test]
+fn a_reparse_takes_a_kept_archive_with_the_cold_options() {
+    use clap::Parser as _;
+    let parsed = crate::Cli::try_parse_from([
+        "xtask",
+        "bench",
+        "pair",
+        "--before",
+        "a=/a",
+        "--after",
+        "b=/b",
+        "--out",
+        "/o",
+        "reparse",
+        "--archive",
+        "/kept",
+        "--sample",
+        "/s",
+        "--memory-max",
+        "5G",
+    ])
+    .unwrap();
+    let Bench {
+        command:
+            BenchCommand::Pair {
+                workload: Workload::Reparse(args),
+                ..
+            },
+        ..
+    } = bench_of(parsed)
+    else {
+        panic!("a pair of reparses");
+    };
+    assert_eq!(args.archive, Path::new("/kept"));
+    assert_eq!(args.cold.memory_max.as_deref(), Some("5G"));
+}
+
+#[test]
+fn memory_limit_events_are_read_from_the_cgroup_counts() {
+    let events =
+        daemon::MemoryEvents::parse("low 0\nhigh 12\nmax 3\noom 1\noom_kill 1\noom_group_kill 0\n");
+    assert_eq!(
+        events,
+        daemon::MemoryEvents {
+            high: 12,
+            max: 3,
+            oom_kill: 1
+        }
+    );
+    assert_eq!(
+        events.add(events),
+        daemon::MemoryEvents {
+            high: 24,
+            max: 6,
+            oom_kill: 2
+        }
+    );
+}
+
+#[test]
+fn the_exit_timings_give_stage_seconds_and_cpu_by_kind_of_thread() {
+    let log = "<6>polylogue: stopped in 0.027 s\n{\"pipeline_timings\":{\"rows\":22.5,\"writer\":26.25},\"workers\":[{\"name\":\"polylogue-writer\",\"started\":0.1,\"seconds\":40.0,\"cpu_seconds\":23.5,\"run_queue_seconds\":0.5},{\"name\":\"polylogue-parse-0\",\"started\":0.1,\"seconds\":40.0,\"cpu_seconds\":4.75,\"run_queue_seconds\":null},{\"name\":\"polylogue-parse-11\",\"started\":0.1,\"seconds\":40.0,\"cpu_seconds\":1.25,\"run_queue_seconds\":null},{\"name\":\"polylogue-codex-status\",\"started\":0.1,\"seconds\":1.0,\"cpu_seconds\":0.5,\"run_queue_seconds\":null},{\"name\":\"polylogue-warm\",\"started\":0.1,\"seconds\":1.0,\"cpu_seconds\":null,\"run_queue_seconds\":null}]}\nArena 0:\n";
+    let (stages, threads) = daemon::exit_timings(log);
+    assert_eq!(
+        stages,
+        BTreeMap::from([("rows".to_owned(), 22.5), ("writer".to_owned(), 26.25)])
+    );
+    assert_eq!(
+        threads,
+        BTreeMap::from([
+            ("codex-status".to_owned(), 0.5),
+            ("parse".to_owned(), 6.0),
+            ("writer".to_owned(), 23.5),
+        ])
+    );
+    assert_eq!(daemon::exit_timings("no record"), Default::default());
 }
 
 // The inventory.
@@ -1782,4 +1867,37 @@ fn a_reference_build_s_status_without_a_missing_list_is_judged_by_its_freshness(
         }
         .summarized()
     );
+}
+
+#[test]
+fn a_reparse_marks_the_chains_of_the_named_formats_or_every_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = dir.path().join("index.db");
+    let made = std::process::Command::new("sqlite3")
+        .arg(&index)
+        .arg(
+            "CREATE TABLE input_key(pk INTEGER PRIMARY KEY, origin TEXT);
+             CREATE TABLE parse_state(input_pk INTEGER, chain INTEGER, parser_version TEXT);
+             INSERT INTO input_key VALUES (1,'claude-code'),(2,'claude-code-side'),(3,'codex');
+             INSERT INTO parse_state VALUES (1,0,'v'),(1,1,'v'),(2,0,'v'),(3,0,'v');",
+        )
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let versions = || {
+        let out = std::process::Command::new("sqlite3")
+            .arg(&index)
+            .arg("SELECT group_concat(input_pk || ':' || parser_version, ' ') FROM parse_state ORDER BY input_pk, chain")
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let origins = ["claude-code".to_owned(), "codex".to_owned()];
+    assert_eq!(
+        cold::mark_parsed_by_another_parser(&index, &origins).unwrap(),
+        3
+    );
+    assert_eq!(versions(), "1: 1: 2:v 3:");
+    assert_eq!(cold::mark_parsed_by_another_parser(&index, &[]).unwrap(), 4);
+    assert_eq!(versions(), "1: 1: 2: 3:");
 }
