@@ -939,6 +939,9 @@ fn pending(status: &Answer, view: &View<'_>) -> Vec<String> {
             )));
         }
     }
+    if let Some(reason) = &pending.codex_unreachable {
+        lines.push(view.error(&format!("Codex's app-server does not answer: {reason}")));
+    }
     if let Some(error) = &pending.last_error {
         lines.push(view.error(error));
     }

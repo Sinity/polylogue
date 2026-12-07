@@ -1889,12 +1889,13 @@ fn start_session(
     let failed = |e: std::io::Error| Failure::io(format!("{}: {e}", protocol.as_str()));
     let (created, session) = match protocol {
         HostProtocol::CodexAppServer => {
-            let hosted = crate::live_acts::HostedCodex::create(
-                &d.acts.codex().0,
-                &d.acts.codex().1,
-                &new.cwd.to_string_lossy(),
-            )
-            .map_err(failed)?;
+            let hosted = d
+                .acts
+                .codex_for_act()
+                .and_then(|socket| {
+                    crate::live_acts::HostedCodex::create(&socket, &new.cwd.to_string_lossy())
+                })
+                .map_err(failed)?;
             let session =
                 match d
                     .acts

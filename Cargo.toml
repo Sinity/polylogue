@@ -54,6 +54,9 @@ tempfile = "3"
 base64 = "0.23"
 zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate2"] }
 uuid = { version = "1", features = ["v7", "v4"] }
+# The WebSocket transport of Codex's app-server control socket; synchronous,
+# over a Unix stream, with no TLS.
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "signal", "sync", "macros", "fs", "io-util"] }
 unicode-normalization = "0.1"
 strsim = "0.11"
