@@ -91,6 +91,7 @@ static NATIVE_SESSION_FIELDS: Fields = Fields::new(
     "native_session",
     &[
         ("provider", Rule::Read(T::String)),
+        ("provider_session_id", Rule::Read(T::String)),
         ("session_kind", Rule::Read(T::String)),
         ("attachments", Rule::Read(T::Array)),
     ],
