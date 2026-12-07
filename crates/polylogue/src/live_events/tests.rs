@@ -828,3 +828,46 @@ fn a_message_that_did_not_go_out_whole_is_never_sent_later() {
         Vec::<String>::new()
     );
 }
+
+/// A connect to an app-server that accepts no connection is bounded like
+/// the handshake and reads: a listener whose accept queue is full refuses
+/// the open within the answer time rather than holding it forever.
+#[test]
+fn a_connect_to_an_app_server_that_accepts_nothing_is_bounded() {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("codex.sock");
+    let listener = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+    rustix::net::bind(&listener, &SocketAddrUnix::new(&socket).unwrap()).unwrap();
+    rustix::net::listen(&listener, 0).unwrap();
+    // Fills the accept queue: nothing accepts it.
+    let _waiting = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    let (opened, open) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = opened.send(CodexConnection::open(&socket).is_err());
+    });
+    assert_eq!(open.recv_timeout(Duration::from_secs(10)), Ok(true));
+}
+
+/// A frame whose header declares more than Polylogue reads ends the
+/// connection with a reason naming the limit, before anything of that size
+/// is reserved.
+#[test]
+fn a_frame_larger_than_the_limit_is_refused_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("codex.sock");
+    // A binary frame declaring 2^40 bytes, of which none follow.
+    let header = vec![0x82, 127, 0, 0, 1, 0, 0, 0, 0, 0];
+    let _server = super::fake_codex::ScriptedServer::start(
+        &socket,
+        vec![super::fake_codex::Script {
+            raw: header,
+            ..Default::default()
+        }],
+        |_| json!({}),
+    );
+    let mut connection = CodexConnection::open(&socket).unwrap();
+    let error = connection.call("thread/read", json!({})).unwrap_err();
+    assert!(error.to_string().contains("larger than"), "{error}");
+    assert!(!connection.is_running());
+}

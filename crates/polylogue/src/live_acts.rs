@@ -104,7 +104,11 @@ impl HostedCodex {
     /// connection are not carried over: one may have been answered.
     fn connect_again(&mut self) -> std::io::Result<()> {
         if self.connection.abandoned() {
-            *self = Self::reattach(&self.socket, &self.thread)?;
+            // Nothing of the act was written yet, whatever the reconnection
+            // met: its failure is never the act's `unknown`.
+            *self = Self::reattach(&self.socket, &self.thread).map_err(|error| {
+                std::io::Error::new(error.kind(), format!("connecting again: {error}"))
+            })?;
         }
         Ok(())
     }
@@ -177,21 +181,49 @@ impl HostedCodex {
         .map(drop)
     }
 
-    /// Answers the oldest pending approval request.
-    pub(crate) fn answer(&mut self, approve: bool, text: Option<&str>) -> std::io::Result<()> {
-        self.connect_again()?;
+    /// Answers the pending request `request` names (its ID as
+    /// [`HostedSession::request`] showed it), and no other. A request is
+    /// the same one on a new connection when the app-server sends it again
+    /// with the same method and parameters; its ID is the connection's own.
+    pub(crate) fn answer(
+        &mut self,
+        request: &str,
+        approve: bool,
+        text: Option<&str>,
+    ) -> std::io::Result<()> {
         self.absorb();
+        let (method, params) = self
+            .requests
+            .iter()
+            .find(|(id, _, _)| shown_id(id) == request)
+            .map(|(_, method, params)| (method.clone(), params.clone()))
+            .ok_or_else(|| {
+                std::io::Error::other(format!(
+                    "request {request} is no longer pending on the hosted thread"
+                ))
+            })?;
+        if self.connection.abandoned() {
+            self.connect_again()?;
+            self.absorb();
+        }
         // The request stays pending until the app-server has been sent the
         // answer, so an answer refused before it was written can be given
         // again; one that may have gone out drops the connection, and the
         // request with it.
-        let (id, method, params) = self
+        let at = self
             .requests
-            .front()
-            .ok_or_else(|| std::io::Error::other("no request is pending on the hosted thread"))?;
+            .iter()
+            .position(|(_, m, p)| *m == method && *p == params)
+            .ok_or_else(|| {
+                std::io::Error::other(format!(
+                    "request {request} is not pending on the app-server's new connection; \
+                     nothing was answered"
+                ))
+            })?;
+        let (id, method, params) = &self.requests[at];
         let result = answer_result(method, params, approve, text)?;
         self.connection.answer(id, result)?;
-        self.requests.pop_front();
+        self.requests.remove(at);
         Ok(())
     }
 
@@ -264,13 +296,18 @@ impl HostedSession {
         }
     }
 
+    /// Answers the pending request `request` names, and no other.
     fn answer(
         &mut self,
+        request: &str,
         approve: bool,
         text: Option<&str>,
     ) -> Result<Option<crate::protocol::acts::AnswerCancellation>, SendFailure> {
         match self {
-            Self::Codex(h) => h.answer(approve, text).map(|()| None),
+            Self::Codex(h) => h.answer(request, approve, text).map(|()| None),
+            Self::Stdio(h) if h.request().as_deref() != Some(request) => Err(
+                std::io::Error::other(format!("request {request} is no longer the pending one")),
+            ),
             Self::Stdio(h) => h.answer(approve, text),
         }
         .map_err(act_failure)
@@ -307,11 +344,16 @@ impl HostedSession {
         match self {
             Self::Codex(h) => {
                 h.absorb();
-                h.requests.front().map(|(id, _, _)| id.to_string())
+                h.requests.front().map(|(id, _, _)| shown_id(id))
             }
             Self::Stdio(h) => h.request(),
         }
     }
+}
+
+/// A Codex request's ID as an answer names it: its JSON text.
+fn shown_id(id: &Value) -> String {
+    id.to_string()
 }
 
 /// What a failed act on a hosted connection did: `Unknown` when it may
@@ -819,13 +861,16 @@ impl LiveActs {
             })
     }
 
+    /// Answers the request of a hosted session that `request` names (its
+    /// ID as [`Self::host_request`] gave it).
     pub(crate) fn host_answer(
         &self,
         session: &SessionId,
+        request: &str,
         approve: bool,
         text: Option<&str>,
     ) -> Result<Option<crate::protocol::acts::AnswerCancellation>, SendFailure> {
-        self.with_hosted(session, |h| h.answer(approve, text))
+        self.with_hosted(session, |h| h.answer(request, approve, text))
     }
 
     pub(crate) fn host_interrupt(&self, session: &SessionId) -> Result<(), SendFailure> {

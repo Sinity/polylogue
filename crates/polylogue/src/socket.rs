@@ -32,6 +32,35 @@ pub(crate) fn connect(path: &Path) -> io::Result<UnixStream> {
     with_short_path(path, |path| UnixStream::connect(path))
 }
 
+/// Connects within `timeout`. A Unix connect to a listener whose accept
+/// queue is full waits up to the socket's send timeout, unbounded by
+/// default, so the timeout is set before connecting; it stays the stream's
+/// send timeout.
+pub(crate) fn connect_within(path: &Path, timeout: std::time::Duration) -> io::Result<UnixStream> {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, sockopt};
+    with_short_path(path, |path| {
+        let fd = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )?;
+        sockopt::set_socket_timeout(&fd, sockopt::Timeout::Send, Some(timeout))?;
+        match rustix::net::connect(&fd, &SocketAddrUnix::new(path)?) {
+            Ok(()) => Ok(UnixStream::from(fd)),
+            Err(rustix::io::Errno::AGAIN) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "{} accepted no connection within {} ms",
+                    path.display(),
+                    timeout.as_millis()
+                ),
+            )),
+            Err(error) => Err(error.into()),
+        }
+    })
+}
+
 /// Publishes a managed MCP address after the archive's own listener is ready.
 /// The service owns this path for the lifetime of its private runtime directory.
 /// Leaving a dangling link during a stop avoids an old instance unlinking

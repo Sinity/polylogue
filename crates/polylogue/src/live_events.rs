@@ -613,6 +613,9 @@ pub(crate) struct CodexConnection {
         std::sync::Arc<std::sync::Mutex<tungstenite::WebSocket<std::os::unix::net::UnixStream>>>,
     lines: crossbeam_channel::Receiver<Value>,
     open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Why the reader ended the connection, when it was for a reason of its
+    /// own (a message over the size limit).
+    ended: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// A frame did not go out whole, so the connection was dropped.
     abandoned: bool,
     next_id: u64,
@@ -626,6 +629,16 @@ pub(crate) struct CodexConnection {
 /// How long the reader holds the connection for one read before it lets a
 /// writer in.
 const CODEX_READ_SLICE: Duration = Duration::from_millis(20);
+
+/// The largest WebSocket frame or message read from Codex's app-server.
+/// `thread/resume` answers with every turn of a thread, so this bounds the
+/// threads Polylogue can reattach to; long Codex threads reach hundreds of
+/// megabytes of events, whose turns are a fraction of that. The library
+/// checks a frame's declared length against it before reserving room, and
+/// a message is held about three times over (frame, text, parsed value), so
+/// this stays well inside the daemon's memory limit. A thread whose answer
+/// is larger is refused with a reason naming the limit.
+const CODEX_MESSAGE_LIMIT: usize = 1 << 30;
 
 /// Why a Codex app-server could not be talked to: its control socket does
 /// not speak the WebSocket JSON-RPC this Polylogue speaks.
@@ -652,27 +665,36 @@ impl CodexConnection {
                 cause,
             })
         };
-        let stream = crate::socket::connect(socket)?;
+        let stream = crate::socket::connect_within(socket, CODEX_ANSWER)?;
         stream.set_read_timeout(Some(CODEX_ANSWER))?;
         stream.set_write_timeout(Some(CODEX_ANSWER))?;
-        // A thread's answer (`thread/resume` returns every turn) is as large
-        // as the thread: no size limit on what is read.
-        let unlimited = tungstenite::protocol::WebSocketConfig::default()
-            .max_message_size(None)
-            .max_frame_size(None);
+        let limits = tungstenite::protocol::WebSocketConfig::default()
+            .max_message_size(Some(CODEX_MESSAGE_LIMIT))
+            .max_frame_size(Some(CODEX_MESSAGE_LIMIT));
         let (websocket, _) =
-            tungstenite::client::client_with_config("ws://localhost/", stream, Some(unlimited))
+            tungstenite::client::client_with_config("ws://localhost/", stream, Some(limits))
                 .map_err(|error| refused(format!("handshake: {error}")))?;
         websocket
             .get_ref()
             .set_read_timeout(Some(CODEX_READ_SLICE))?;
         let socket_handle = Arc::new(Mutex::new(websocket));
         let open = Arc::new(AtomicBool::new(true));
+        let ended = Arc::new(Mutex::new(None));
         let (sender, lines) = crossbeam_channel::unbounded();
         {
             let socket_handle = Arc::clone(&socket_handle);
             let open = Arc::clone(&open);
+            let ended = Arc::clone(&ended);
             polylogue_model::spawn_named("polylogue-codex", move || {
+                // The connection is closed however the reader ends, a panic
+                // included.
+                struct Closes(Arc<AtomicBool>);
+                impl Drop for Closes {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _closes = Closes(Arc::clone(&open));
                 while open.load(Ordering::Acquire) {
                     let read = polylogue_model::unpoisoned(socket_handle.lock()).read();
                     match read {
@@ -694,16 +716,25 @@ impl CodexConnection {
                             // Let a writer in between reads.
                             std::thread::yield_now();
                         }
+                        Err(tungstenite::Error::Capacity(cause)) => {
+                            *polylogue_model::unpoisoned(ended.lock()) = Some(format!(
+                                "Codex's app-server sent a message larger than the {} MiB \
+                                 Polylogue reads ({cause}); the thread stays readable \
+                                 through its transcript",
+                                CODEX_MESSAGE_LIMIT >> 20
+                            ));
+                            break;
+                        }
                         Err(_) => break,
                     }
                 }
-                open.store(false, Ordering::Release);
             })?;
         }
         let mut connection = Self {
             socket: socket_handle,
             lines,
             open,
+            ended,
             abandoned: false,
             next_id: 0,
             pending: Vec::new(),
@@ -733,7 +764,7 @@ impl CodexConnection {
         if !self.open.load(Ordering::Acquire) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
-                "the connection to Codex's app-server is closed",
+                self.why_closed("the connection to Codex's app-server is closed"),
             ));
         }
         let Err(error) = socket.send(tungstenite::Message::text(text)) else {
@@ -753,6 +784,14 @@ impl CodexConnection {
             ),
             refused => std::io::Error::other(refused),
         })
+    }
+
+    /// `what`, with the reason the reader ended the connection, if it did.
+    fn why_closed(&self, what: &str) -> String {
+        match &*polylogue_model::unpoisoned(self.ended.lock()) {
+            Some(reason) => format!("{what}: {reason}"),
+            None => what.to_owned(),
+        }
     }
 
     /// Whether this side dropped the connection after a message did not go
@@ -783,7 +822,9 @@ impl CodexConnection {
             let message = self.lines.recv_timeout(left).map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    CodexUnsure(format!("codex app-server did not answer {method}")),
+                    CodexUnsure(
+                        self.why_closed(&format!("codex app-server did not answer {method}")),
+                    ),
                 )
             })?;
             if message.u64("id") == Some(id) && message.get("method").is_none() {

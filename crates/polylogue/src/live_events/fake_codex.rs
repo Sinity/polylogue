@@ -176,3 +176,100 @@ impl StallingServer {
         let _ = self.resume.send(());
     }
 }
+
+/// What one connection to a [`ScriptedServer`] does, in the order the
+/// client's connections arrive.
+#[derive(Default)]
+pub(crate) struct Script {
+    /// Sent once the client says `initialized`.
+    pub(crate) notifications: Vec<Value>,
+    /// Raw bytes written on the stream after those notifications.
+    pub(crate) raw: Vec<u8>,
+    /// After answering this method the connection reads nothing more.
+    pub(crate) stall_after: Option<&'static str>,
+}
+
+/// An app-server that serves each connection by its [`Script`] and reports
+/// every message it reads as (connection number, message), then
+/// (connection number, `null`) when that connection ends.
+pub(crate) struct ScriptedServer {
+    pub(crate) received: std::sync::mpsc::Receiver<(usize, Value)>,
+}
+
+impl ScriptedServer {
+    pub(crate) fn start(
+        socket: &Path,
+        scripts: Vec<Script>,
+        handler: impl Fn(&Value) -> Value + Send + Sync + 'static,
+    ) -> Self {
+        use std::io::Write as _;
+        let listener = UnixListener::bind(socket).expect("bind the fixture socket");
+        let (seen, received) = std::sync::mpsc::channel();
+        let handler: Arc<Handler> = Arc::new(handler);
+        std::thread::spawn(move || {
+            for (number, script) in scripts.into_iter().enumerate() {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let (seen, handler) = (seen.clone(), Arc::clone(&handler));
+                std::thread::spawn(move || {
+                    let Ok(mut websocket) = tungstenite::accept(stream) else {
+                        return;
+                    };
+                    while let Ok(message) = websocket.read() {
+                        let tungstenite::Message::Text(text) = message else {
+                            continue;
+                        };
+                        let Ok(message) = serde_json::from_str::<Value>(text.as_str()) else {
+                            continue;
+                        };
+                        let _ = seen.send((number, message.clone()));
+                        let method = message["method"].as_str().unwrap_or_default();
+                        if method == "initialized" {
+                            for notification in &script.notifications {
+                                let _ = websocket
+                                    .send(tungstenite::Message::text(notification.to_string()));
+                            }
+                            let _ = websocket.get_mut().write_all(&script.raw);
+                            continue;
+                        }
+                        if method.is_empty() || message.get("id").is_none() {
+                            continue;
+                        }
+                        let result = if method == "initialize" {
+                            json!({})
+                        } else {
+                            handler(&message)
+                        };
+                        let answer =
+                            json!({"jsonrpc": "2.0", "id": message["id"], "result": result});
+                        let _ = websocket.send(tungstenite::Message::text(answer.to_string()));
+                        if script.stall_after == Some(method) {
+                            // Holds the connection open and reads nothing.
+                            loop {
+                                std::thread::park();
+                            }
+                        }
+                    }
+                    let _ = seen.send((number, Value::Null));
+                });
+            }
+        });
+        Self { received }
+    }
+
+    /// Every message connection `number` read, until it ended.
+    pub(crate) fn read_by(&self, number: usize) -> Vec<Value> {
+        let mut messages = Vec::new();
+        while let Ok((from, message)) = self.received.recv() {
+            if from != number {
+                continue;
+            }
+            if message.is_null() {
+                break;
+            }
+            messages.push(message);
+        }
+        messages
+    }
+}

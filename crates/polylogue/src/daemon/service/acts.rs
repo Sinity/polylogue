@@ -1314,7 +1314,7 @@ pub(crate) fn answer(
     };
     // A hosted session's requests come to Polylogue's connection; an
     // observed one's from its permission hook, into its live facts.
-    let (reference, tool, input) = if chosen == Channel::Protocol {
+    let (reference, tool, input, shown) = if chosen == Channel::Protocol {
         let Some(request) = d.acts.host_request(session) else {
             return Ok(error(
                 polylogue_model::Code::Refused,
@@ -1325,6 +1325,7 @@ pub(crate) fn answer(
             format!("request:{session}#{request}"),
             Value::Null,
             Value::Null,
+            request,
         )
     } else {
         let Some(pending) = reach.facts.pending_request else {
@@ -1337,6 +1338,7 @@ pub(crate) fn answer(
             request_reference(session, pending.at),
             Value::String(pending.tool),
             pending.input,
+            String::new(),
         )
     };
     let starter = (chosen == Channel::Protocol)
@@ -1402,7 +1404,9 @@ pub(crate) fn answer(
     }
     match chosen {
         Channel::Protocol => {
-            let result = d.acts.host_answer(session, approve, text.as_deref());
+            let result = d
+                .acts
+                .host_answer(session, &shown, approve, text.as_deref());
             let (outcome, what, detail, cancellation, note) = match result {
                 Ok(None) => (
                     ActOutcome::Delivered,

@@ -282,7 +282,7 @@ fn a_failed_codex_answer_keeps_the_request_pending() {
     // The first request is a kind Polylogue does not answer: nothing is
     // sent and both requests remain, oldest first.
     assert_eq!(
-        hosted.answer(true, None).unwrap_err().to_string(),
+        hosted.answer("7", true, None).unwrap_err().to_string(),
         "unsupported: Polylogue does not answer item/permissions/requestApproval requests"
     );
     assert_eq!(hosted.requests.len(), 2);
@@ -298,7 +298,66 @@ fn a_failed_codex_answer_keeps_the_request_pending() {
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert!(hosted.answer(true, None).is_err());
+    assert!(hosted.answer("8", true, None).is_err());
     assert_eq!(hosted.requests.len(), 1);
     assert!(!hosted.connection.is_running());
+}
+
+/// An answer goes only to the request it names. After a message that did
+/// not go out whole, the next act connects again; a different request
+/// pending on the new connection is not answered in place of the one shown,
+/// and nothing is written.
+#[test]
+fn an_answer_after_a_reconnect_goes_only_to_the_request_it_names() {
+    use crate::live_events::fake_codex::{Script, ScriptedServer};
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("codex.sock");
+    let request = |item: &str| {
+        json!({"jsonrpc": "2.0", "id": 0, "method": "item/commandExecution/requestApproval",
+            "params": {"threadId": "t1", "turnId": "u1", "itemId": item}})
+    };
+    let server = ScriptedServer::start(
+        &socket,
+        vec![
+            Script {
+                notifications: vec![request("shown")],
+                stall_after: Some("thread/start"),
+                ..Default::default()
+            },
+            Script {
+                notifications: vec![request("never-shown")],
+                ..Default::default()
+            },
+        ],
+        |message| match message["method"].as_str() {
+            Some("thread/start") => json!({"thread": {"id": "t1"}}),
+            Some("thread/resume") => json!({"thread": {"id": "t1", "turns": []}}),
+            _ => json!({}),
+        },
+    );
+    let mut hosted = HostedCodex::create(&socket, "/home/op").unwrap();
+    let shown = loop {
+        hosted.absorb();
+        if let Some((id, _, _)) = hosted.requests.front() {
+            break id.to_string();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    // Larger than the socket's buffers while the app-server reads nothing.
+    assert!(matches!(
+        hosted.send(&"x".repeat(8 << 20)),
+        Err(SendFailure::Unknown(_))
+    ));
+    let answered = hosted.answer(&shown, true, None).unwrap_err();
+    assert!(
+        matches!(act_failure(answered), SendFailure::NotSent(_)),
+        "nothing was written"
+    );
+    drop(hosted);
+    let answers: Vec<Value> = server
+        .read_by(1)
+        .into_iter()
+        .filter(|message| message.get("method").is_none())
+        .collect();
+    assert_eq!(answers, Vec::<Value>::new());
 }
