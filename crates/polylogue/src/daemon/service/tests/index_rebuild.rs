@@ -98,8 +98,12 @@ fn online_rebuild_keeps_reads_and_writes_live_and_reopens_the_new_index() {
     };
     let found = crate::test_answers::ok(query("messages where \"second replacement marker\""));
     assert_eq!(found["reply"]["count"], 1, "{found}");
-    let stale = crate::test_answers::refusal(query(&format!("feed where after:{old_position}")));
-    assert_eq!(stale.code.as_deref(), Some("resync_required"));
+    // A cursor from the replaced index lists the sessions again
+    // (operations.md, The change feed).
+    let stale = crate::test_answers::ok(query(&format!(
+        "feed where after:{old_position} AND kind:session"
+    )));
+    assert!(stale["reply"]["count"].as_u64().unwrap() > 0, "{stale}");
 
     let after = d.home.join(".claude/projects/-p/after-replacement.jsonl");
     std::fs::write(

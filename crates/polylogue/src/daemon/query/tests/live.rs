@@ -3,7 +3,7 @@
 //! the store.
 
 use super::fixture_context;
-use super::{run, save_rows};
+use super::run;
 use crate::daemon::query::*;
 use polylogue_model::Timestamp;
 

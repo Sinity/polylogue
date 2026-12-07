@@ -4,7 +4,7 @@ use polylogue_store::query::{ColKind, execute::shape_value};
 use polylogue_testkit::{ClaudeHome, claude_user, delete_index};
 
 #[test]
-fn a_rebuilt_index_refuses_old_change_cursors_before_query_composition() {
+fn an_old_change_cursor_after_a_rebuild_lists_the_index_side_again() {
     let home = ClaudeHome::new();
     home.append("s.jsonl", &claude_user("m1", "s", "stored exact text"));
     let (mut engine, lock) = home.engine(64 << 20);
@@ -62,28 +62,24 @@ fn a_rebuilt_index_refuses_old_change_cursors_before_query_composition() {
     assert_eq!(texts[0], "stored exact text");
     let pool = home.reads();
     let reader = pool.reader().unwrap();
-    for query in [
-        format!("feed where after:{cursor}"),
-        format!("feed where after:{cursor} AND kind:session"),
-        format!("feed where after:{cursor} | limit 1"),
-        format!("feed where after:{cursor} | group by kind | count"),
-        format!("sessions where exists feed(after:{cursor}) | count"),
-        format!("feed where NOT after:{cursor} OR kind:annotation"),
-        "query:old-feed".into(),
-    ] {
-        let error = run(&reader, ask(&query, T0)).unwrap_err();
-        assert_eq!(error.code(), "resync_required", "{query}: {error:?}");
-        assert!(
-            error.message.starts_with("the index generation changed"),
-            "{query}: {}",
-            error.message
-        );
-        assert_eq!(
-            save_rows(&reader, ask(&query, T0)).unwrap_err().code(),
-            "resync_required",
-            "keep {query}"
-        );
-    }
+    // A cursor from the index before the rebuild names every current
+    // session again and continues the authored side from its position
+    // (operations.md, The change feed); nothing asks for a resync.
+    let count = |query: String| run(&reader, ask(&query, T0)).unwrap()["count"].clone();
+    assert_eq!(
+        count(format!("feed where after:{cursor} AND kind:session")),
+        1
+    );
+    assert_eq!(
+        count(format!("feed where after:{cursor} AND kind:removed")),
+        0
+    );
+    // The saved query written after the cursor, once.
+    assert_eq!(
+        count(format!("feed where after:{cursor} AND kind:annotation")),
+        1
+    );
+    assert!(run(&reader, ask("query:old-feed", T0)).is_ok());
     let fresh = run(&reader, ask("sessions", T0)).unwrap();
     assert_ne!(
         fresh["read_position"]["index_instance"],
@@ -210,29 +206,4 @@ fn scalar_sqlite_selection_values_are_not_treated_as_missing() {
             polylogue_model::Code::Store
         );
     }
-}
-
-#[test]
-fn save_refuses_a_stale_change_cursor_without_keeping_a_result() {
-    let daemon = crate::test_daemon::start("synthetic source");
-    let result = crate::test_daemon::Call::new(
-        "rows",
-        serde_json::json!({"selection":"feed where after:obsolete:0:0:0:0 | limit 1", "steps":[{"verb":"save"}]}),
-    )
-    .id("stale-keep")
-    .answer(&daemon.daemon);
-    assert!(
-        matches!(result, command_surface::Answer { outcome: command_surface::Outcome::Error(ref error), .. } if error.code.as_deref() == Some("resync_required"))
-    );
-    let pool = polylogue_store::ReadPool::open(&daemon.daemon.archive).unwrap();
-    assert_eq!(
-        pool.reader()
-            .unwrap()
-            .query(
-                "SELECT count(*) AS n FROM authored.saved_result WHERE id='stale-keep-1'",
-                &[]
-            )
-            .unwrap()[0]["n"],
-        0
-    );
 }

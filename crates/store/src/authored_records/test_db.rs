@@ -8,7 +8,13 @@ use rusqlite::Connection;
 fn qualified(sql: &str, schema: &str) -> String {
     sql.lines()
         .map(|line| {
-            for prefix in ["CREATE TABLE ", "CREATE UNIQUE INDEX ", "CREATE INDEX "] {
+            for prefix in [
+                "CREATE TABLE ",
+                "CREATE UNIQUE INDEX ",
+                "CREATE INDEX ",
+                "ALTER TABLE ",
+                "UPDATE ",
+            ] {
                 if let Some(rest) = line.strip_prefix(prefix) {
                     return format!("{prefix}{schema}.{rest}");
                 }
@@ -31,10 +37,18 @@ pub(crate) fn archive() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
     crate::sql_functions::register(&conn).unwrap();
-    attach(&conn, "inputs", crate::schema::INPUTS.base);
-    attach(&conn, "authored", crate::schema::AUTHORED.base);
-    attach(&conn, "queries", crate::schema::QUERIES.base);
+    attach(&conn, "inputs", &current(&crate::schema::INPUTS));
+    attach(&conn, "authored", &current(&crate::schema::AUTHORED));
+    attach(&conn, "queries", &current(&crate::schema::QUERIES));
     conn
+}
+
+/// A file's schema at this build's format: its base and every addition.
+fn current(file: &crate::schema::ArchiveFile) -> String {
+    std::iter::once(file.base)
+        .chain(file.additions.iter().copied())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A connection with `authored` attached from the file at `path`, created
@@ -43,15 +57,15 @@ pub(crate) fn archive_at(path: &std::path::Path) -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
     crate::sql_functions::register(&conn).unwrap();
-    attach(&conn, "inputs", crate::schema::INPUTS.base);
+    attach(&conn, "inputs", &current(&crate::schema::INPUTS));
     let new = !path.exists();
     conn.execute("ATTACH DATABASE ?1 AS authored", [path.to_str().unwrap()])
         .unwrap();
     if new {
-        conn.execute_batch(&qualified(crate::schema::AUTHORED.base, "authored"))
+        conn.execute_batch(&qualified(&current(&crate::schema::AUTHORED), "authored"))
             .unwrap();
     }
-    attach(&conn, "queries", crate::schema::QUERIES.base);
+    attach(&conn, "queries", &current(&crate::schema::QUERIES));
     conn
 }
 
