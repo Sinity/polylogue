@@ -220,6 +220,18 @@ fn unpriced_models_stay_unknown_and_credits_stay_apart() {
     assert_eq!(all.api_cost.known, Some(Amount(30_000_000_000)));
     assert_eq!(all.api_cost.unpriced_messages, 2);
 
+    // Status names the unpriced models of a recent window, with how many
+    // responses name each and the newest of them.
+    assert_eq!(
+        super::unpriced_models_since(&r, T0).unwrap(),
+        vec![super::UnpricedModel {
+            model: "gpt-9-imaginary".into(),
+            responses: 2,
+            newest_at: T0,
+        }]
+    );
+    assert_eq!(super::unpriced_models_since(&r, T0 + 1).unwrap(), vec![]);
+
     // Credits are reported in their own place, never as dollars.
     let o = quota::quota(&r, T0 + 1, KNOWN).unwrap();
     let codex = o.tools.iter().find(|t| t.tool == "codex").unwrap();

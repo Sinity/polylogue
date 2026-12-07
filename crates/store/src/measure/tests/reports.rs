@@ -359,3 +359,37 @@ fn complete_request_usage_keeps_its_daily_values_and_baseline() {
     assert!(!daily.unknown_spend_time);
     assert_eq!(daily.baseline_7d[7], Some(12.0));
 }
+
+/// A recorded usage report naming a model the catalog does not know is
+/// unpriced, and the measure names that model with its observation count.
+#[test]
+fn recorded_usage_names_the_models_it_could_not_price() {
+    let mut fixture = WriterArchive::new();
+    let mut unknown = measured("unknown-model", 7);
+    unknown.model = Some("gpt-9-imaginary".into());
+    fixture.write_output(
+        "input",
+        "codex",
+        "/synthetic/rollout.jsonl",
+        Output {
+            sessions: vec![Session::new(sid("observed"), SessionKind::Main)],
+            events: vec![
+                event("usage_report", T0, measured("priced", 10)),
+                event("usage_report", T0 + 1, unknown),
+            ],
+            ..Output::default()
+        },
+        2,
+    );
+    fixture.writer.derive().unwrap();
+    let pool = crate::ReadPool::open(&fixture.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let recorded = usage(&reader, &Selection::default())
+        .unwrap()
+        .recorded_usage;
+    assert_eq!(recorded.unpriced_observations, 1);
+    assert_eq!(
+        recorded.unpriced_models,
+        vec![("gpt-9-imaginary".to_owned(), 1)]
+    );
+}

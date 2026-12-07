@@ -19,6 +19,8 @@ struct Snapshot {
     running: Result<polylogue_store::RunningCandidates, String>,
     /// Each subscription limit's current window as of `read_at`.
     quota: Result<Vec<polylogue_store::measure::quota::CurrentWindow>, String>,
+    /// Models of the last seven days the price catalog does not know.
+    unpriced_models: Result<Vec<polylogue_store::measure::UnpricedModel>, String>,
     /// What the index has not caught up on.
     missing: polylogue_store::Result<Vec<Missing>>,
     /// Every stored file's state by origin.
@@ -54,6 +56,11 @@ impl Snapshot {
                 now,
                 &crate::daemon::measure::quota_limits(),
                 &mut d.status_snapshot.quota.locked(),
+            )
+            .map_err(text),
+            unpriced_models: polylogue_store::measure::unpriced_models_since(
+                reader,
+                now - crate::protocol::status::UNPRICED_WINDOW_MS,
             )
             .map_err(text),
             files: reader.file_counts(&contracts).map_err(text),
@@ -523,6 +530,10 @@ fn fill_from_snapshot(
             problems.push(format!("subscription quota: {error}"));
             status.quota_error = Some(error.clone());
         }
+    }
+    match &snapshot.unpriced_models {
+        Ok(models) => status.prices.unpriced_models = models.clone(),
+        Err(error) => problems.push(format!("models without a price: {error}")),
     }
     let notices = match &snapshot.notices {
         Ok(notices) => notices.clone(),

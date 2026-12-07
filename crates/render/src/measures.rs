@@ -125,8 +125,21 @@ fn usage_at(u: &Value, indent: &str) -> String {
             "prices: {}\n",
             u["price_catalog"].as_str().unwrap_or("")
         ));
+        if let Some(models) = unpriced_models(&u["unpriced_models"]) {
+            out.push_str(&format!("no price, cost unknown: {models} responses\n"));
+        }
     }
     out
+}
+
+/// `[[model, count], ...]` as `model (count), ...`, or `None` when empty.
+fn unpriced_models(models: &Value) -> Option<String> {
+    let models = models
+        .as_array()?
+        .iter()
+        .map(|m| format!("{} ({})", m[0].as_str().unwrap_or(""), m[1]))
+        .collect::<Vec<_>>();
+    (!models.is_empty()).then(|| models.join(", "))
 }
 
 fn recorded_usage(usage: &Value, indent: &str) -> String {
@@ -150,10 +163,14 @@ fn recorded_usage(usage: &Value, indent: &str) -> String {
         count(&known["output"]),
         count(&known["reasoning"])
     );
-    if let Some(usd) = amount(&usage["known_api_cost"]) {
+    let usd = amount(&usage["known_api_cost"]).unwrap_or_else(|| "unknown".into());
+    text.push_str(&format!(
+        "{indent}recorded known API-equivalent {usd} ({} unpriced observations)\n",
+        usage["unpriced_observations"]
+    ));
+    if let Some(models) = unpriced_models(&usage["unpriced_models"]) {
         text.push_str(&format!(
-            "{indent}recorded known API-equivalent {usd} ({} unpriced observations)\n",
-            usage["unpriced_observations"]
+            "{indent}no price, cost unknown: {models} observations\n"
         ));
     }
     text

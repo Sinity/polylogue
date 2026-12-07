@@ -51,6 +51,7 @@ fn answer() -> Answer {
             hash: "4f1c2a9be07d55e3a1".into(),
             label: "synthetic prices".into(),
             error: None,
+            unpriced_models: Vec::new(),
         },
         figures_from: FiguresFrom::Snapshot {
             read_at: at(NOW - MINUTE),
