@@ -30,6 +30,15 @@ pub(in crate::writer) use events::{
 };
 pub(crate) use fresh::{FreshPart, Placed, insert as insert_fresh};
 
+/// Whether some event statement names the stated session `?1`: on a row
+/// shown in it, on a row shown in another session, or beside a row. Each is
+/// found by the session; the `event_parse` view would read every event.
+pub(crate) const SESSION_STATED_BY_AN_EVENT: &str =
+    "SELECT EXISTS(SELECT 1 FROM event_other_parse WHERE session_id=?1)
+         OR EXISTS(SELECT 1 FROM event WHERE stated_session=?1)
+         OR EXISTS(SELECT 1 FROM session s JOIN event e ON e.session_pk=s.pk
+                   WHERE s.id=?1 AND e.stated_session IS NULL)";
+
 /// What composition writes with.
 pub(crate) struct Context<'a> {
     pub tx: &'a Connection,
@@ -522,11 +531,7 @@ impl<'c> CompositionWork<'_, 'c> {
                  OR EXISTS(SELECT 1 FROM message_parse WHERE session_id=?1)",
                 [id],
             )?;
-            stated_at_all |= own
-                || self.tx().exists(
-                    "SELECT EXISTS(SELECT 1 FROM event_parse WHERE session_id=?1)",
-                    [id],
-                )?;
+            stated_at_all |= own || self.tx().exists(SESSION_STATED_BY_AN_EVENT, [id])?;
         }
         let held = self.session_pk(session)?;
         match (held, stated_at_all) {

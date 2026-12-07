@@ -33,6 +33,16 @@ fn scans(plan: &[String], tables: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn the_events_that_state_a_session_are_found_by_the_session() {
+    let plan = plan(&crate::writer::session_rows::SESSION_STATED_BY_AN_EVENT.replace("?1", "'s'"));
+    assert_eq!(
+        scans(&plan, &["e", "s", "event", "event_other_parse"]),
+        Vec::<String>::new(),
+        "{plan:#?}"
+    );
+}
+
+#[test]
 fn the_sessions_an_input_states_are_found_by_the_inputs_key() {
     let plan = plan(&super::super::import_counts::PENDING_IMPORT_SUMMARIES.replace("?1", "'[]'"));
     assert_eq!(
