@@ -82,8 +82,8 @@ pub const IGNORED: &[Ignored] = &[
     },
     Ignored {
         table: "summary_state",
-        column: "state of transcript_lines",
-        reason: "the transcript's saved state holds row IDs; the lines it produces are compared",
+        column: "append_seq and rewrite_version in the state of transcript_lines",
+        reason: "they count how often lines were added and rewritten, which follows how the rows arrived; the state's line count, counts and links are compared as `transcript totals`",
     },
     Ignored {
         table: "session_field_count",
@@ -122,13 +122,13 @@ pub const IGNORED: &[Ignored] = &[
     },
     Ignored {
         table: "tool_call_trigram, alternate_fts",
-        column: "*",
-        reason: "full-text indexes kept by triggers from tool_call and alternate_text, which are compared",
+        column: "row IDs",
+        reason: "an entry is under its row's ID; the indexes are compared by their terms, with how many rows and occurrences each has",
     },
     Ignored {
         table: "search files",
         column: "which file holds an entry",
-        reason: "entries are split among the files by text row ID; the entries of all files are compared together by text hash and token counts",
+        reason: "entries are split among the files by text row ID; the entries of all files are compared together by text hash and token counts, and the terms of all files with how many texts and occurrences each has",
     },
 ];
 
@@ -277,9 +277,15 @@ impl Opened {
     }
 
     /// Calls `each` with every row of `table`, a table of the index or one
-    /// of the names [`SEARCH_TABLES`] gives the full-text entries.
+    /// of the names [`OTHER_COMPARISONS`] gives the full-text entries.
     fn rows(&self, table: &str, mut each: impl FnMut(&str)) -> Result<()> {
-        if SEARCH_TABLES.contains(&table) {
+        if table == "transcript totals" {
+            return self.transcript_totals(each);
+        }
+        if let Some(index) = table.strip_suffix(" terms") {
+            return self.terms(index, each);
+        }
+        if OTHER_COMPARISONS.contains(&table) {
             return self.search_rows(table, each);
         }
         let mut statement = self.conn.prepare(&table_query(&self.conn, table)?)?;
@@ -291,6 +297,69 @@ impl Opened {
                 text.push_str(&blake3::hash(&content).to_hex()[..32]);
             }
             each(&text);
+        }
+        Ok(())
+    }
+
+    /// Each session's transcript totals: how many lines it has, the counts
+    /// over all of them, and the identity of the links that compose it.
+    fn transcript_totals(&self, mut each: impl FnMut(&str)) -> Result<()> {
+        let mut statement = self.conn.prepare(
+            "SELECT (SELECT id FROM session WHERE pk = t.session_pk), t.state
+             FROM summary_state t WHERE t.name = 'transcript_lines' AND t.state IS NOT NULL",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let session: Option<String> = row.get(0)?;
+            let state: Vec<u8> = row.get(1)?;
+            let state = <crate::summary::lines::LineState as crate::row::Row>::from_bytes(
+                &mut state.as_slice(),
+            )?;
+            each(&format!(
+                "session={} entries={} counts={} links={}",
+                session.as_deref().unwrap_or("no session row"),
+                state.entries,
+                blake3::hash(&state.counts).to_hex(),
+                blake3::hash(&state.links).to_hex(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The terms of one full-text index, over all its files when it is one
+    /// of the search files' indexes: each with how many rows hold it and
+    /// how often it occurs.
+    fn terms(&self, index: &str, mut each: impl FnMut(&str)) -> Result<()> {
+        let schemas: Vec<String> = match index.strip_prefix("search ") {
+            Some(_) if !crate::search::files::attached(&self.conn)? => return Ok(()),
+            Some(_) => (0..crate::search::files::FILES)
+                .map(crate::search::files::schema)
+                .collect(),
+            None => vec!["main".to_owned()],
+        };
+        let fts = index.trim_start_matches("search ");
+        let mut terms = BTreeMap::<String, (i64, i64)>::new();
+        for schema in &schemas {
+            let vocabulary = format!("terms_{schema}_{fts}");
+            self.conn.execute_batch(&format!(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS temp.{vocabulary}
+                 USING fts5vocab({schema}, {fts}, 'row')"
+            ))?;
+            let mut statement = self
+                .conn
+                .prepare(&format!("SELECT term, doc, cnt FROM temp.{vocabulary}"))?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let term = terms.entry(row.get(0)?).or_default();
+                term.0 += row.get::<_, i64>(1)?;
+                // An index that keeps no positions counts no occurrences.
+                term.1 += row.get::<_, Option<i64>>(2)?.unwrap_or(0);
+            }
+        }
+        for (term, (rows, occurrences)) in terms {
+            each(&format!(
+                "term={term:?} rows={rows} occurrences={occurrences}"
+            ));
         }
         Ok(())
     }
@@ -351,13 +420,23 @@ impl Opened {
         self.tables
             .iter()
             .cloned()
-            .chain(SEARCH_TABLES.iter().map(|name| (*name).to_owned()))
+            .chain(OTHER_COMPARISONS.iter().map(|name| (*name).to_owned()))
             .collect()
     }
 }
 
-/// The full-text entries, under names no table of the index has.
-const SEARCH_TABLES: &[&str] = &["search text_fts", "search output_fts", "search totals"];
+/// What is compared beside the tables' rows, under names no table of the
+/// index has: the full-text entries and terms, and the transcripts' totals.
+const OTHER_COMPARISONS: &[&str] = &[
+    "search text_fts",
+    "search output_fts",
+    "search totals",
+    "search text_fts terms",
+    "search output_fts terms",
+    "tool_call_trigram terms",
+    "alternate_fts terms",
+    "transcript totals",
+];
 
 /// The rows of one table only one of two indexes holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
