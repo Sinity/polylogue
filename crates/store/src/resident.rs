@@ -1,0 +1,587 @@
+//! The daemon's resident set (docs/operations.md, The daemon's cache): the
+//! decoded transcript lines of the sessions most likely to be read next, and
+//! the decoded content groups of their latest messages, held in memory for
+//! one physical index under one byte budget.
+//!
+//! A session's lines are served only when the line state this read sees
+//! (the counters cursors bind and the line count) equals the state they
+//! were read at, so a late or missed refresh costs a read from SQLite and
+//! never a different answer. Groups never change, so they need no check.
+//!
+//! The preparer fills the set in one order, between requests: sessions with
+//! live events, then sessions active in the last seven days by activity,
+//! then sessions named in recent query runs. The seven-day sessions take at
+//! most three quarters of the lines' share before the named ones get theirs.
+//! Lines are read in short stretches that yield to foreground requests, and
+//! a load cut short continues on the next turn.
+use crate::content::ResidentGroups;
+use crate::items::{LineVersion, StoredEntry, line_version, read_entries};
+use crate::read::limit::ReadLimit;
+use crate::row::Rows as _;
+use crate::{ConnectionClass, ReadPool, Reader, Result};
+use polylogue_model::read::{EntryClass, EntryKey, EntryKind, IndexEntry};
+use rusqlite::Connection;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+
+/// Lines read in one stretch of a load: a stretch is the unit a foreground
+/// request waits for.
+const LINES_PER_STRETCH: i64 = 2048;
+/// A line's size before any is read; then the mean of those read. A session
+/// that cannot fit is passed over without reading it.
+const ESTIMATED_LINE_BYTES: u64 = 192;
+/// The latest messages of each prepared session whose groups are prepared,
+/// and at most this many blocks of them.
+const TAIL_MESSAGES: i64 = 64;
+const TAIL_BLOCKS: i64 = 256;
+
+/// One session's lines at one line state.
+pub(crate) struct ResidentSession {
+    version: LineVersion,
+    entries: Vec<StoredEntry>,
+    bytes: u64,
+}
+
+impl ResidentSession {
+    /// The lines in `range`, forward from its start or backward from its
+    /// end, at most `limit` of those whose class `wanted` accepts: what
+    /// [`read_entries`] reads from the table at the same state.
+    pub(crate) fn window(
+        &self,
+        range: std::ops::Range<u64>,
+        forward: bool,
+        limit: usize,
+        wanted: impl Fn(EntryClass) -> bool,
+    ) -> Vec<StoredEntry> {
+        let start = self.entries.partition_point(|line| line.seq < range.start);
+        let end = self.entries.partition_point(|line| line.seq < range.end);
+        let lines = self.entries[start..end.max(start)].iter();
+        let kept = |line: &&StoredEntry| wanted(line.class);
+        if forward {
+            lines.filter(kept).take(limit).cloned().collect()
+        } else {
+            lines.rev().filter(kept).take(limit).cloned().collect()
+        }
+    }
+}
+
+/// A session's lines being read across turns.
+struct Loading {
+    session: i64,
+    version: LineVersion,
+    entries: Vec<StoredEntry>,
+    bytes: u64,
+}
+
+/// The resident set of one physical index.
+#[derive(Default)]
+pub(crate) struct ResidentSet {
+    pub(crate) groups: Arc<ResidentGroups>,
+    sessions: RwLock<HashMap<i64, Arc<ResidentSession>>>,
+    loading: Mutex<Option<Loading>>,
+    budget: AtomicU64,
+    /// Lines read and their bytes, for the size of a session not yet read.
+    lines_read: AtomicU64,
+    line_bytes_read: AtomicU64,
+    session_hits: AtomicU64,
+    session_misses: AtomicU64,
+}
+
+impl ResidentSet {
+    fn session_bytes(&self) -> u64 {
+        let sessions = self.sessions.read().unwrap_or_else(|e| e.into_inner());
+        sessions.values().map(|held| held.bytes).sum::<u64>()
+            + self
+                .loading
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map_or(0, |loading| loading.bytes)
+    }
+
+    fn summary(&self) -> ResidentSummary {
+        let (groups, group_bytes) = self.groups.size();
+        let (group_hits, group_misses) = self.groups.counts();
+        ResidentSummary {
+            budget_bytes: self.budget.load(Relaxed),
+            sessions: self
+                .sessions
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .len() as u64,
+            session_bytes: self.session_bytes(),
+            session_hits: self.session_hits.load(Relaxed),
+            session_misses: self.session_misses.load(Relaxed),
+            groups,
+            group_bytes,
+            group_hits,
+            group_misses,
+        }
+    }
+}
+
+/// What the resident set holds and how often reads found it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResidentSummary {
+    /// The bytes it may hold now.
+    pub budget_bytes: u64,
+    pub sessions: u64,
+    /// The sessions' lines, with a load in progress.
+    pub session_bytes: u64,
+    /// Reads of a session's lines answered from memory, and those read from
+    /// the index, each counted once per read transaction and session.
+    pub session_hits: u64,
+    pub session_misses: u64,
+    pub groups: u64,
+    pub group_bytes: u64,
+    /// Content groups found decoded in memory, and those decoded again.
+    pub group_hits: u64,
+    pub group_misses: u64,
+}
+
+/// The resident set of the index the last preparation used; it ends with
+/// that index.
+#[derive(Clone, Default)]
+pub struct ResidentView(Weak<ResidentSet>);
+
+impl ResidentView {
+    pub fn summary(&self) -> Option<ResidentSummary> {
+        self.0.upgrade().map(|set| set.summary())
+    }
+}
+
+/// The sessions to hold, in the order they are filled, by session key.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResidentOrder {
+    /// Sessions with live events, latest first.
+    pub live: Vec<i64>,
+    /// Sessions active in the window, latest first.
+    pub recent: Vec<i64>,
+    /// Sessions named in recent query runs, most recently named first.
+    pub named: Vec<i64>,
+}
+
+impl ResidentOrder {
+    fn ranks(&self) -> HashMap<i64, usize> {
+        let mut ranks = HashMap::new();
+        for (rank, session) in self
+            .live
+            .iter()
+            .chain(&self.recent)
+            .chain(&self.named)
+            .enumerate()
+        {
+            ranks.entry(*session).or_insert(rank);
+        }
+        ranks
+    }
+}
+
+/// How a preparation turn ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Prepared {
+    /// The set holds what the order and budget select.
+    Complete,
+    /// A foreground request or the turn's limit stopped it; the next turn
+    /// continues.
+    Stopped,
+}
+
+impl Reader<'_> {
+    /// A session's resident lines when they are at the line state this read
+    /// sees.
+    pub(crate) fn resident_session(&self, session_pk: i64) -> Result<Option<Arc<ResidentSession>>> {
+        if let Some(found) = self.resident_seen.borrow().get(&session_pk) {
+            return Ok(found.clone());
+        }
+        let set = &self.index_files()?.resident;
+        let held = set
+            .sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&session_pk)
+            .cloned();
+        let found = match held {
+            Some(held) if line_version(self.conn()?, session_pk)? == Some(held.version) => {
+                Some(held)
+            }
+            _ => None,
+        };
+        match found {
+            Some(_) => set.session_hits.fetch_add(1, Relaxed),
+            None => set.session_misses.fetch_add(1, Relaxed),
+        };
+        self.resident_seen
+            .borrow_mut()
+            .insert(session_pk, found.clone());
+        Ok(found)
+    }
+}
+
+impl ReadPool {
+    /// The sessions the resident set would hold now, in fill order: those
+    /// with live events at `now`, those active since `since`, and those named
+    /// by query runs started since `since`.
+    pub fn resident_order(&self, now: i64, since: i64, limit: &ReadLimit) -> Result<ResidentOrder> {
+        use polylogue_model::live::{LIVE_WINDOW_MS, STALE_FOR_MS};
+        let reader = self.checkout(ConnectionClass::Background, limit)?;
+        let conn = reader.conn()?;
+        let live = conn.values(
+            "SELECT pk FROM session INDEXED BY session_live
+             WHERE live_last_at >= ?1 AND has_transcript = 1
+             ORDER BY live_last_at DESC, id DESC",
+            [now.saturating_sub(STALE_FOR_MS + LIVE_WINDOW_MS)],
+        )?;
+        let recent = conn.values(
+            "SELECT pk FROM session INDEXED BY session_last_active
+             WHERE last_active_at >= ?1 AND has_transcript = 1
+             ORDER BY last_active_at DESC, id DESC",
+            [since],
+        )?;
+        // A run names a session by a reference to it or to one of its
+        // messages, or by its ID in an `id`, `parent` or `child` condition.
+        let named = conn.values(
+            "WITH run AS (
+                 SELECT query, max(started_at) AS at FROM queries.query_run
+                 WHERE started_at >= ?1 AND query IS NOT NULL GROUP BY query
+             ),
+             named(text, at) AS MATERIALIZED (
+                 SELECT j.atom, r.at FROM run r
+                 JOIN queries.query q ON q.hash = r.query
+                 JOIN json_tree(q.normal_form) j
+                 WHERE j.type = 'text'
+             ),
+             found(pk, at) AS (
+                 SELECT s.pk, n.at FROM named n
+                 JOIN session s ON s.id = coalesce(pl_reference_session(n.text), n.text)
+                 UNION ALL
+                 SELECT m.session_pk, n.at FROM named n
+                 JOIN message m ON m.id = pl_reference_message(n.text)
+             )
+             SELECT f.pk FROM found f JOIN session s ON s.pk = f.pk
+             WHERE s.has_transcript = 1
+             GROUP BY f.pk ORDER BY max(f.at) DESC, f.pk DESC",
+            [since],
+        )?;
+        Ok(ResidentOrder {
+            live,
+            recent,
+            named,
+        })
+    }
+
+    /// Brings the current index's resident set to what `order` selects
+    /// within `budget` bytes: a quarter for content groups, the rest for
+    /// lines. Memory over a lowered budget is given back before anything is
+    /// read. Stops between two stretches when `idle` turns false or the
+    /// limit ends.
+    pub fn prepare_resident(
+        &self,
+        order: &ResidentOrder,
+        budget: u64,
+        limit: &ReadLimit,
+        idle: impl Fn() -> bool,
+    ) -> Result<(Prepared, ResidentView)> {
+        let reader = self.checkout(ConnectionClass::Background, limit)?;
+        let set = Arc::clone(&reader.index_files()?.resident);
+        let view = ResidentView(Arc::downgrade(&set));
+        let prepared = Filling::new(&reader, &set, order, budget).run(order, &idle)?;
+        Ok((prepared, view))
+    }
+}
+
+/// One preparation turn over one read transaction.
+struct Filling<'r> {
+    reader: &'r Reader<'r>,
+    set: &'r ResidentSet,
+    ranks: HashMap<i64, usize>,
+    /// The lines' share of the budget.
+    room: u64,
+    /// Sessions this turn decided to hold, and their bytes.
+    kept: HashSet<i64>,
+    kept_bytes: u64,
+    seen: HashSet<i64>,
+}
+
+impl<'r> Filling<'r> {
+    fn new(
+        reader: &'r Reader<'r>,
+        set: &'r ResidentSet,
+        order: &ResidentOrder,
+        budget: u64,
+    ) -> Self {
+        set.budget.store(budget, Relaxed);
+        let groups = budget / 4;
+        set.groups.set_capacity(groups);
+        let filling = Self {
+            reader,
+            set,
+            ranks: order.ranks(),
+            room: budget - groups,
+            kept: HashSet::new(),
+            kept_bytes: 0,
+            seen: HashSet::new(),
+        };
+        let mut loading = set.loading.lock().unwrap_or_else(|e| e.into_inner());
+        let partial = loading.as_ref().map_or(0, |loading| loading.bytes);
+        if !filling.make_room(partial) {
+            *loading = None;
+            filling.make_room(0);
+        }
+        drop(loading);
+        filling
+    }
+
+    fn run(mut self, order: &ResidentOrder, idle: &impl Fn() -> bool) -> Result<Prepared> {
+        let mut deferred = Vec::new();
+        let recent_room = self.room / 4 * 3;
+        for &session in &order.live {
+            if self.visit(session, idle)? == Prepared::Stopped {
+                return Ok(Prepared::Stopped);
+            }
+        }
+        for (at, &session) in order.recent.iter().enumerate() {
+            if self.kept_bytes >= recent_room {
+                deferred = order.recent[at..].to_vec();
+                break;
+            }
+            if self.visit(session, idle)? == Prepared::Stopped {
+                return Ok(Prepared::Stopped);
+            }
+        }
+        for &session in order.named.iter().chain(&deferred) {
+            if self.visit(session, idle)? == Prepared::Stopped {
+                return Ok(Prepared::Stopped);
+            }
+        }
+        let kept = &self.kept;
+        self.set
+            .sessions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|session, _| kept.contains(session));
+        let mut loading = self.set.loading.lock().unwrap_or_else(|e| e.into_inner());
+        if loading.as_ref().is_some_and(|l| !kept.contains(&l.session)) {
+            *loading = None;
+        }
+        Ok(Prepared::Complete)
+    }
+
+    /// Keeps a session's lines current, reading what changed, when they fit.
+    fn visit(&mut self, session: i64, idle: &impl Fn() -> bool) -> Result<Prepared> {
+        if !self.seen.insert(session) {
+            return Ok(Prepared::Complete);
+        }
+        self.reader.check()?;
+        let conn = self.reader.conn()?;
+        let Some(version) = line_version(conn, session)? else {
+            return Ok(Prepared::Complete);
+        };
+        let held = self
+            .set
+            .sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&session)
+            .cloned();
+        if let Some(held) = &held
+            && held.version == version
+        {
+            self.keep(session, held.bytes);
+            return Ok(Prepared::Complete);
+        }
+        if held.is_some() {
+            // Not servable at this state; its lines may still seed the load.
+            self.set
+                .sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&session);
+        }
+        let line = match self.set.lines_read.load(Relaxed) {
+            0 => ESTIMATED_LINE_BYTES,
+            lines => self.set.line_bytes_read.load(Relaxed) / lines,
+        };
+        let estimate = version.entries.saturating_mul(line);
+        if version.entries == 0 || self.kept_bytes.saturating_add(estimate) > self.room {
+            return Ok(Prepared::Complete);
+        }
+        if !idle() {
+            return Ok(Prepared::Stopped);
+        }
+        // Lines of the same rewrite only grow at the end: the last unit can
+        // change in place and units follow it. Earlier lines stay.
+        let resumed = self
+            .set
+            .loading
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .filter(|loading| loading.session == session)
+            .map(|loading| (loading.version, loading.entries));
+        let mut entries = match resumed.or_else(|| {
+            held.as_ref()
+                .map(|held| (held.version, held.entries.clone()))
+        }) {
+            Some((from, mut entries))
+                if from.versions.rewrite_version == version.versions.rewrite_version =>
+            {
+                let unit = entries
+                    .iter()
+                    .rposition(|line| starts_unit(&line.entry))
+                    .unwrap_or(0);
+                entries.truncate(unit);
+                entries
+            }
+            _ => Vec::new(),
+        };
+        let mut bytes = entries.iter().map(line_bytes).sum::<u64>();
+        loop {
+            let from = entries.last().map_or(0, |line| line.seq as i64 + 1);
+            if from as u64 >= version.entries {
+                break;
+            }
+            if !idle() || self.reader.check().is_err() {
+                *self.set.loading.lock().unwrap_or_else(|e| e.into_inner()) = Some(Loading {
+                    session,
+                    version,
+                    entries,
+                    bytes,
+                });
+                return Ok(Prepared::Stopped);
+            }
+            let read = read_entries(
+                conn,
+                session,
+                from..from + LINES_PER_STRETCH,
+                true,
+                usize::MAX,
+                |_| true,
+            )?;
+            if read.is_empty() {
+                break;
+            }
+            let read_bytes = read.iter().map(line_bytes).sum::<u64>();
+            self.set.lines_read.fetch_add(read.len() as u64, Relaxed);
+            self.set.line_bytes_read.fetch_add(read_bytes, Relaxed);
+            bytes += read_bytes;
+            entries.extend(read);
+            if !self.make_room(bytes) {
+                return Ok(Prepared::Complete);
+            }
+        }
+        // Held lines are served for every place below the line count, so
+        // they must be every line, one per place.
+        let whole = entries.len() as u64 == version.entries
+            && entries
+                .iter()
+                .enumerate()
+                .all(|(place, line)| line.seq == place as u64);
+        if !whole || !self.make_room(bytes) {
+            return Ok(Prepared::Complete);
+        }
+        entries.shrink_to_fit();
+        let held = Arc::new(ResidentSession {
+            version,
+            entries,
+            bytes,
+        });
+        self.set
+            .sessions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session, held);
+        self.keep(session, bytes);
+        prepare_tail_groups(conn, &self.set.groups, session, idle)?;
+        Ok(Prepared::Complete)
+    }
+
+    fn keep(&mut self, session: i64, bytes: u64) {
+        self.kept.insert(session);
+        self.kept_bytes += bytes;
+    }
+
+    /// Gives back sessions not kept this turn, the latest in the order
+    /// first, until `loading` more bytes fit beside what is held; false
+    /// when they cannot fit beside what this turn keeps.
+    fn make_room(&self, loading: u64) -> bool {
+        if self.kept_bytes.saturating_add(loading) > self.room {
+            return false;
+        }
+        let mut sessions = self.set.sessions.write().unwrap_or_else(|e| e.into_inner());
+        let mut held: u64 = sessions.values().map(|held| held.bytes).sum();
+        if held.saturating_add(loading) <= self.room {
+            return true;
+        }
+        let mut evictable: Vec<(usize, i64, u64)> = sessions
+            .iter()
+            .filter(|(session, _)| !self.kept.contains(session))
+            .map(|(session, entry)| {
+                let rank = self.ranks.get(session).copied().unwrap_or(usize::MAX);
+                (rank, *session, entry.bytes)
+            })
+            .collect();
+        evictable.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        for (_, session, bytes) in evictable {
+            if held.saturating_add(loading) <= self.room {
+                break;
+            }
+            sessions.remove(&session);
+            held -= bytes;
+        }
+        held.saturating_add(loading) <= self.room
+    }
+}
+
+/// A message's first line or an event's line: where a unit starts.
+fn starts_unit(entry: &IndexEntry) -> bool {
+    matches!(entry.kind, EntryKind::Header | EntryKind::Event)
+}
+
+/// What one held line costs: the value and the text it owns.
+fn line_bytes(line: &StoredEntry) -> u64 {
+    let entry = &line.entry;
+    let key = match &entry.key {
+        EntryKey::Message { message, .. } => {
+            message.origin().as_str().len() + message.native().as_str().len()
+        }
+        EntryKey::Event { event } => event.len(),
+    };
+    let owned = [&entry.target, &entry.call_id, &entry.event_kind]
+        .into_iter()
+        .flatten()
+        .map(String::len)
+        .sum::<usize>()
+        + entry.cleared.iter().map(|id| id.len() + 24).sum::<usize>();
+    (std::mem::size_of::<StoredEntry>() + key + owned) as u64
+}
+
+/// Decodes the groups of a session's latest messages into the group cache.
+fn prepare_tail_groups(
+    conn: &Connection,
+    groups: &ResidentGroups,
+    session: i64,
+    idle: &impl Fn() -> bool,
+) -> Result<()> {
+    let mut statement = conn.prepare_cached(
+        "WITH recent AS MATERIALIZED (
+            SELECT pk FROM message WHERE session_pk=?1 ORDER BY session_order DESC,id DESC LIMIT ?2
+         )
+         SELECT b.content_group,t.group_id FROM recent m JOIN block b ON b.message_pk=m.pk
+         LEFT JOIN text t ON t.id=b.text_id LIMIT ?3",
+    )?;
+    let mut rows = statement.query([session, TAIL_MESSAGES, TAIL_BLOCKS])?;
+    while idle()
+        && let Some(row) = rows.next()?
+    {
+        groups.prepare(conn, row.get(0)?)?;
+        if let Some(group) = row.get(1)? {
+            groups.prepare(conn, group)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

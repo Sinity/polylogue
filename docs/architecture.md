@@ -154,11 +154,10 @@ every client over its socket; a command that needs the archive with no daemon
 running fails with `not_running`, naming the archive and `polylogue daemon`
 ([exit codes](interfaces.md#exit-codes)).
 
-Between requests the daemon prepares decoded content for the tails of
-recently active transcripts. This uses a bounded background read and yields
-when a foreground request starts. Readers share the prepared bytes by
-content group within one set of index files. Every request still selects
-its messages and blocks from its own read transaction.
+Between requests the daemon keeps the sessions most likely to be read next
+prepared in memory, within a byte budget; a request uses a prepared session
+only at the version its own read sees, so preparation changes how fast a read
+answers and never what it answers ([the daemon's cache](operations.md#the-daemons-cache)).
 
 ## Stores
 

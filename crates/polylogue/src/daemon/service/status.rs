@@ -144,6 +144,28 @@ impl StatusSnapshot {
         d.status.changed();
     }
 
+    /// Whether stored files are still being read: never read, read again by
+    /// an updated reader, an index being filled, or sessions put together
+    /// again. Assumed until a snapshot says otherwise. A live file's new
+    /// lines are not this.
+    pub(crate) fn catching_up(&self) -> bool {
+        use polylogue_model::missing::MissingKind;
+        match self.latest() {
+            LatestSnapshot::Read(snapshot) => snapshot.missing.as_ref().map_or(true, |missing| {
+                missing.iter().any(|item| {
+                    matches!(
+                        item.kind,
+                        MissingKind::FilesNotRead
+                            | MissingKind::FilesReadAgain
+                            | MissingKind::IndexBuilding
+                            | MissingKind::SessionsRebuilt
+                    )
+                })
+            }),
+            LatestSnapshot::NotRead(_) => true,
+        }
+    }
+
     /// How long the pending work will take, from the samples so far.
     pub(crate) fn time_left(&self) -> super::time_left::TimeLeft {
         self.progress.locked().time_left(std::time::Instant::now())

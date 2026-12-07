@@ -64,6 +64,8 @@ pub mod query;
 pub mod query_objects;
 pub mod read;
 pub mod reference;
+mod resident;
+pub use resident::{Prepared, ResidentOrder, ResidentSummary, ResidentView};
 mod repo_lookup;
 pub(crate) mod row;
 pub mod schema;

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Owns the application workers and writer lock. Transports must stop
 /// before this runtime; external daemon references cannot keep workers alive.
@@ -456,6 +456,7 @@ pub(crate) fn start_with_prepared_index(
     Ok(runtime)
 }
 
+/// Loads the vectors in use, then keeps the resident set filled.
 fn prepare_reads(daemon: &Daemon) {
     if let Ok(reader) = daemon.reads.reader()
         && let Ok(settings) = reader.settings_snapshot(daemon.config.requests.machine())
@@ -466,26 +467,5 @@ fn prepare_reads(daemon: &Daemon) {
     {
         let _ = daemon.warm.vectors(&reader, &provider);
     }
-    let stop = daemon.archive.stop();
-    let (wake, stopped) = crossbeam_channel::bounded(1);
-    let _wake = stop.on_cancel(move || {
-        let _ = wake.try_send(());
-    });
-    while !stop.is_cancelled() {
-        let limit =
-            polylogue_store::read::limit::ReadLimit::new(Duration::from_millis(150), stop.clone());
-        limit.scope(|| {
-            let Ok(_turn) = daemon.idle_gate.background() else {
-                return;
-            };
-            let week_ms = 7 * 24 * 60 * 60 * 1_000;
-            let since = daemon.clock.now_ms().saturating_sub(week_ms);
-            let _ = daemon
-                .reads
-                .prepare_recent_content(since, &limit, || !daemon.idle_gate.has_foreground());
-        });
-        if stopped.recv_timeout(Duration::from_secs(30)).is_ok() {
-            break;
-        }
-    }
+    crate::daemon::resident::run(daemon);
 }

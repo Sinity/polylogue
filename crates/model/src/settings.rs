@@ -20,6 +20,7 @@ pub enum Kind {
     Endpoint,
     NonnegativeNumber,
     Plan,
+    Bytes,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Declaration {
@@ -129,6 +130,16 @@ pub const CATALOG: &[Declaration] = &[
         standalone_only: false,
         operator_only: Some(SENDS_OR_SPENDS),
     },
+    // What the daemon may hold of sessions likely to be read next; the
+    // process allowance caps it (docs/operations.md, The daemon's cache).
+    Declaration {
+        key: "daemon.resident_memory",
+        kind: Kind::Bytes,
+        default: Some("1GiB"),
+        scope: Scope::Host,
+        standalone_only: false,
+        operator_only: None,
+    },
     Declaration {
         key: "plan.*",
         kind: Kind::Plan,
@@ -156,6 +167,8 @@ pub enum Value {
     /// A price in USD per million tokens, held exactly (see [`crate::Rate`]).
     NonnegativeNumber(#[serde(deserialize_with = "buffered_value")] crate::Rate),
     Plan(Plan),
+    /// A size in bytes, written with a binary unit (`512MiB`, `1GiB`).
+    Bytes(u64),
 }
 // Tagged authored values pass through serde's buffered content. Normalize
 // arbitrary-precision JSON number representations before decoding f64 fields.
@@ -199,6 +212,7 @@ impl Value {
             Self::Text(value) | Self::Endpoint(value) => value.clone(),
             Self::NonnegativeNumber(value) => serde_json::Number::from(*value).to_string(),
             Self::Plan(value) => serde_json::to_string(value)?,
+            Self::Bytes(value) => bytes_text(*value),
         })
     }
 }
@@ -397,6 +411,9 @@ pub fn parse(key: &str, text: &str, mode: SettingMode) -> Result<Value, Error> {
             let number: serde_json::Number = text.trim().parse().map_err(|_| refused())?;
             Value::NonnegativeNumber(crate::Rate::try_from(number).map_err(|_| refused())?)
         }
+        Kind::Bytes => Value::Bytes(
+            parse_bytes(text).ok_or_else(|| invalid("a whole number of bytes, KiB, MiB or GiB"))?,
+        ),
         Kind::Plan => {
             let value: Plan =
                 serde_json::from_str(text).map_err(|_| invalid("a typed subscription plan"))?;
@@ -405,6 +422,30 @@ pub fn parse(key: &str, text: &str, mode: SettingMode) -> Result<Value, Error> {
         }
     })
 }
+const BYTE_UNITS: [(&str, u64); 3] = [("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)];
+
+/// A size in its largest whole binary unit.
+fn bytes_text(bytes: u64) -> String {
+    BYTE_UNITS
+        .iter()
+        .find(|(_, unit)| bytes != 0 && bytes.is_multiple_of(*unit))
+        .map_or_else(
+            || bytes.to_string(),
+            |(name, unit)| format!("{}{name}", bytes / unit),
+        )
+}
+
+fn parse_bytes(text: &str) -> Option<u64> {
+    let (digits, unit) = BYTE_UNITS
+        .iter()
+        .find_map(|(name, unit)| text.strip_suffix(name).map(|digits| (digits, *unit)))
+        .unwrap_or((text, 1));
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok()?.checked_mul(unit)
+}
+
 pub fn current(key: &str, stored: Option<&str>, mode: SettingMode) -> Result<Option<Value>, Error> {
     let spec = declaration(key)?;
     // A primary consumer must never turn a missing Sinex value into a local default.
@@ -460,6 +501,17 @@ impl Snapshot {
             _ => Err(Error::Invalid {
                 key: "browser.actions".into(),
                 expected: "a typed boolean snapshot entry",
+            }),
+        }
+    }
+    /// What the daemon may hold in its resident set, before the process
+    /// allowance caps it.
+    pub fn resident_memory(&self) -> Result<u64, Error> {
+        match self.get("daemon.resident_memory")? {
+            Some(Value::Bytes(value)) => Ok(*value),
+            _ => Err(Error::Invalid {
+                key: "daemon.resident_memory".into(),
+                expected: "a typed byte size snapshot entry",
             }),
         }
     }

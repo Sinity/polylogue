@@ -1,0 +1,304 @@
+use super::*;
+use crate::fixture::writer::{WriterArchive, message_in};
+use polylogue_model::{Block, MessageRow, Output, Role, Session, SessionId, SessionKind};
+use std::time::Duration;
+
+fn limit() -> ReadLimit {
+    ReadLimit::new(Duration::from_secs(10), Default::default())
+}
+
+/// Message `n` of `session`: a prompt, or a reply with a text and a tool
+/// call, so a session's lines mix headers and later lines.
+fn message_row(session: &str, n: usize) -> MessageRow {
+    let (role, blocks) = if n.is_multiple_of(2) {
+        (
+            Role::User,
+            vec![Block::Text {
+                text: format!("Question {n}"),
+            }],
+        )
+    } else {
+        (
+            Role::Assistant,
+            vec![
+                Block::Text {
+                    text: format!("Answer {n}"),
+                },
+                Block::ToolCall {
+                    call_id: Some(format!("call-{n}")),
+                    tool: Some("Read".into()),
+                    action: Default::default(),
+                    input: serde_json::json!({"file_path": format!("/home/op/{n}.txt")}),
+                    written_text: None,
+                    command: None,
+                    path: Some(format!("/home/op/{n}.txt")),
+                    run_by_script: false,
+                },
+            ],
+        )
+    };
+    MessageRow {
+        response: None,
+        page_text: false,
+        id_kind: polylogue_model::IdKind::Native,
+        offset: 0,
+        end: 1,
+        message: message_in(
+            session,
+            &format!("{session}-m{n}"),
+            role,
+            1_000 + n as i64,
+            blocks,
+        ),
+    }
+}
+
+/// Writes `messages` more messages of `session`, from message `from`.
+fn write_messages(fixture: &mut WriterArchive, session: &str, from: usize, messages: usize) {
+    fixture.write_output(
+        &format!("input-{session}"),
+        "claude-code",
+        &format!("/p/{session}"),
+        Output {
+            sessions: vec![Session::new(
+                SessionId::parse(session).unwrap(),
+                SessionKind::Main,
+            )],
+            messages: (from..from + messages)
+                .map(|n| message_row(session, n))
+                .collect(),
+            ..Default::default()
+        },
+        1,
+    );
+}
+
+fn archive_with(messages: usize) -> (WriterArchive, SessionId) {
+    let mut fixture = WriterArchive::new();
+    write_messages(&mut fixture, "claude-code:resident", 0, messages);
+    (fixture, SessionId::parse("claude-code:resident").unwrap())
+}
+
+fn order_of(reads: &ReadPool, session: &SessionId) -> ResidentOrder {
+    let reader = reads.reader().unwrap();
+    let pk = reader.session_pk(session).unwrap().unwrap().0;
+    ResidentOrder {
+        recent: vec![pk],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn held_lines_answer_every_window_as_the_table_does() {
+    let (fixture, session) = archive_with(9);
+    let reads = fixture.reads().unwrap();
+    let order = order_of(&reads, &session);
+    let (prepared, view) = reads
+        .prepare_resident(&order, 64 << 20, &limit(), || true)
+        .unwrap();
+    assert_eq!(prepared, Prepared::Complete);
+    assert_eq!(view.summary().unwrap().sessions, 1);
+    let reader = reads.reader().unwrap();
+    let pk = order.recent[0];
+    let count = reader.item_state(&session).unwrap().unwrap().entries;
+    assert!(count > 9);
+    let wanted: [fn(EntryClass) -> bool; 2] = [|_| true, EntryClass::is_header];
+    for start in 0..=count + 1 {
+        for end in start..=count + 1 {
+            for forward in [true, false] {
+                for limit in [1, 3, usize::MAX] {
+                    for which in wanted {
+                        let held = reader.item_window(pk, start..end, forward, limit, which);
+                        let table = read_entries(
+                            reader.conn().unwrap(),
+                            pk,
+                            start as i64..end as i64,
+                            forward,
+                            limit,
+                            which,
+                        );
+                        assert_eq!(
+                            held.unwrap(),
+                            table.unwrap(),
+                            "{start}..{end} {forward} {limit}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let summary = view.summary().unwrap();
+    assert_eq!((summary.session_hits, summary.session_misses), (1, 0));
+}
+
+#[test]
+fn prepared_groups_are_used_by_another_reader() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::Cell;
+
+    thread_local! { static GROUP_READS: Cell<usize> = const { Cell::new(0) }; }
+    let (fixture, session) = archive_with(1);
+    let reads = fixture.reads().unwrap();
+    let read = |reader: &Reader<'_>| {
+        GROUP_READS.set(0);
+        reader.conn().unwrap().trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(|event| {
+                if let TraceEvent::Stmt(statement, _) = event
+                    && statement.sql()
+                        == "SELECT pl_group_body(body,at,length) FROM content_group WHERE id=?1"
+                {
+                    GROUP_READS.set(GROUP_READS.get() + 1);
+                }
+            }),
+        );
+        let messages = reader.messages(&session, false).unwrap();
+        reader
+            .conn()
+            .unwrap()
+            .trace_v2(TraceEventCodes::empty(), None);
+        (messages, GROUP_READS.get())
+    };
+    let (cold, loads) = read(&reads.reader().unwrap());
+    assert_eq!(cold.len(), 1);
+    assert!(loads > 0);
+    let order = order_of(&reads, &session);
+    reads
+        .prepare_resident(&order, 64 << 20, &limit(), || true)
+        .unwrap();
+    let (warm, loads) = read(&reads.reader().unwrap());
+    assert_eq!(warm, cold);
+    assert_eq!(loads, 0);
+}
+
+#[test]
+fn lines_changed_by_a_commit_after_preparation_are_read_from_the_index() {
+    let (mut fixture, session) = archive_with(3);
+    let reads = fixture.reads().unwrap();
+    let order = order_of(&reads, &session);
+    let pk = order.recent[0];
+    let (_, view) = reads
+        .prepare_resident(&order, 64 << 20, &limit(), || true)
+        .unwrap();
+    let lines = |reader: &Reader<'_>| {
+        let count = reader.item_state(&session).unwrap().unwrap().entries;
+        let held = reader
+            .item_window(pk, 0..count, true, usize::MAX, |_| true)
+            .unwrap();
+        let table = read_entries(
+            reader.conn().unwrap(),
+            pk,
+            0..count as i64,
+            true,
+            usize::MAX,
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(held, table);
+        held
+    };
+    let before = lines(&reads.reader().unwrap());
+    assert_eq!(view.summary().unwrap().session_hits, 1);
+
+    write_messages(&mut fixture, "claude-code:resident", 3, 1);
+    let after = lines(&reads.reader().unwrap());
+    let added = polylogue_model::MessageId::parse("claude-code:resident-m3").unwrap();
+    assert!(
+        !before
+            .iter()
+            .any(|line| line.entry.key == EntryKey::header(&added))
+    );
+    assert!(
+        after
+            .iter()
+            .any(|line| line.entry.key == EntryKey::header(&added))
+    );
+    let stale = view.summary().unwrap();
+    assert_eq!((stale.session_hits, stale.session_misses), (1, 1));
+
+    // The next turn reads what was appended, and reads use it again.
+    reads
+        .prepare_resident(&order, 64 << 20, &limit(), || true)
+        .unwrap();
+    assert_eq!(lines(&reads.reader().unwrap()), after);
+    assert_eq!(view.summary().unwrap().session_hits, 2);
+}
+
+#[test]
+fn the_budget_bounds_what_is_held_when_more_sessions_qualify_than_fit() {
+    let mut fixture = WriterArchive::new();
+    let names: Vec<String> = (0..6)
+        .map(|n| format!("claude-code:qualifies-{n}"))
+        .collect();
+    for name in &names {
+        write_messages(&mut fixture, name, 0, 40);
+    }
+    let reads = fixture.reads().unwrap();
+    let pks: Vec<i64> = {
+        let reader = reads.reader().unwrap();
+        names
+            .iter()
+            .map(|name| {
+                reader
+                    .session_pk(&SessionId::parse(name).unwrap())
+                    .unwrap()
+                    .unwrap()
+                    .0
+            })
+            .collect()
+    };
+    let order = ResidentOrder {
+        recent: pks.clone(),
+        ..Default::default()
+    };
+    let (_, view) = reads
+        .prepare_resident(&order, 64 << 20, &limit(), || true)
+        .unwrap();
+    let all = view.summary().unwrap();
+    assert_eq!(all.sessions, 6);
+    let each = all.session_bytes / 6;
+
+    // Room for three and a half sessions' lines: the groups take a quarter.
+    let budget = each * 7 / 2 * 4 / 3;
+    let room = budget - budget / 4;
+    reads
+        .prepare_resident(&order, budget, &limit(), || true)
+        .unwrap();
+    let shrunk = view.summary().unwrap();
+    assert_eq!(shrunk.sessions, 3);
+    assert!(shrunk.session_bytes <= room);
+    assert!(shrunk.group_bytes <= budget / 4);
+
+    // Refilled from empty in turns cut short after every few steps, the
+    // first sessions in the order end up held and the bound holds after
+    // every turn.
+    reads
+        .prepare_resident(&order, 0, &limit(), || true)
+        .unwrap();
+    assert_eq!(view.summary().unwrap().session_bytes, 0);
+    let mut turns = 0;
+    loop {
+        let steps = std::cell::Cell::new(0);
+        let (prepared, _) = reads
+            .prepare_resident(&order, budget, &limit(), || {
+                steps.set(steps.get() + 1);
+                steps.get() < 4
+            })
+            .unwrap();
+        let held = view.summary().unwrap();
+        assert!(held.session_bytes <= room, "{held:?}");
+        turns += 1;
+        if prepared == Prepared::Complete {
+            break;
+        }
+        assert!(turns < 100, "the fill did not finish");
+    }
+    let reader = reads.reader().unwrap();
+    for (n, pk) in pks.iter().enumerate() {
+        assert_eq!(
+            reader.resident_session(*pk).unwrap().is_some(),
+            n < 3,
+            "{n}"
+        );
+    }
+}

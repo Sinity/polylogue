@@ -170,3 +170,41 @@ fn drive_client_id_is_text() {
         Value::Text("synthetic-client".into())
     );
 }
+
+#[test]
+fn byte_sizes_take_binary_units_and_keep_their_largest_whole_unit() {
+    let key = "daemon.resident_memory";
+    for (text, bytes, canonical) in [
+        ("1GiB", 1 << 30, "1GiB"),
+        ("1536MiB", 1536 << 20, "1536MiB"),
+        ("2048MiB", 2 << 30, "2GiB"),
+        ("64KiB", 64 << 10, "64KiB"),
+        ("1000", 1000, "1000"),
+        ("0", 0, "0"),
+    ] {
+        let value = parse(key, text, SettingMode::Standalone).unwrap();
+        assert_eq!(value, Value::Bytes(bytes), "{text}");
+        assert_eq!(value.text().unwrap(), canonical, "{text}");
+        value.validate_for(key, SettingMode::Standalone).unwrap();
+    }
+    for text in ["1 GiB", "1GB", "-1GiB", "GiB", "1.5GiB", "99999999999GiB"] {
+        assert_eq!(
+            parse(key, text, SettingMode::Standalone),
+            Err(Error::Invalid {
+                key: key.into(),
+                expected: "a whole number of bytes, KiB, MiB or GiB",
+            }),
+            "{text}"
+        );
+    }
+    let defaults = Snapshot::new([SettingValue {
+        key: key.into(),
+        kind: Kind::Bytes,
+        default: None,
+        scope: Scope::Host,
+        value: current(key, None, SettingMode::Standalone).unwrap(),
+        authored: None,
+        conflicts: Vec::new(),
+    }]);
+    assert_eq!(defaults.resident_memory(), Ok(1 << 30));
+}

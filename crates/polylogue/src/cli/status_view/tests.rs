@@ -95,6 +95,7 @@ fn answer() -> Answer {
             vectors: None,
             vector_loads: 0,
             query_vectors_reused: 0,
+            resident: None,
         },
         recent_log: Vec::new(),
         threads: Vec::new(),

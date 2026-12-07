@@ -1961,22 +1961,11 @@ pub(crate) fn remove_released_texts(tx: &Connection, released: &BTreeSet<i64>) -
     Ok(())
 }
 
-/// A message version as its parses hold it: parses of one version that
-/// each hold some of its blocks (sparse exports) together hold every block
-/// any of them holds. `ids` are the message's IDs as its parses name it.
-pub(crate) fn read_version(
-    conn: &Connection,
-    ids: &[String],
-    hash: &[u8],
-) -> Result<Option<(Message, polylogue_model::bundle::ShownBlocks)>> {
-    Ok(
-        read_version_parse(conn, &mut crate::content::Reader::default(), ids, hash)?
-            .map(|stored| (stored.message, stored.selection)),
-    )
-}
-
-/// [`read_version`], with where each block's piece lies: each block is named
-/// in the content of a parse that holds it.
+/// A message version as its parses hold it, with where each block's piece
+/// lies: parses of one version that each hold some of its blocks (sparse
+/// exports) together hold every block any of them holds, and each block is
+/// named in the content of a parse that holds it. `ids` are the message's
+/// IDs as its parses name it.
 pub(crate) fn read_version_parse(
     conn: &Connection,
     reader: &mut crate::content::Reader,
