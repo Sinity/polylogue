@@ -349,12 +349,12 @@ const UNBUILT_UNITS: &[(&str, &str)] = &[
     ("commits", "query.md#units-and-fields"),
 ];
 
-fn unbuilt_unit(unit: &str, page: &str) -> Refusal {
+fn unbuilt_unit(unit: &str, page: &str, position: usize) -> Refusal {
     let units: Vec<String> = polylogue_query::ast::Unit::all()
         .map(|unit| unit.name().to_owned())
         .collect();
     Refusal {
-        position: Some(0),
+        position: Some(position),
         candidates: units.clone(),
         ..Refusal::new(
             Code::NotBuilt,
@@ -447,7 +447,7 @@ pub(crate) fn parse(
     if parsed.first == FirstWord::SearchWord
         && let Some((unit, page)) = UNBUILT_UNITS.iter().find(|(unit, _)| *unit == args[index])
     {
-        return Err(unbuilt_unit(unit, page));
+        return Err(unbuilt_unit(unit, page, index));
     }
     match &parsed.first {
         FirstWord::Nothing | FirstWord::Verb => {}
