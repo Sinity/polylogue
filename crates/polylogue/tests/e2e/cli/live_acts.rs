@@ -401,43 +401,37 @@ done
     assert_eq!(stopped.status.code(), Some(0), "{stopped:?}");
 }
 
-/// A message claimed by a session's hook survives the daemon being killed
-/// between the claim (the hand-over) and the hook's receipt: the restarted
-/// daemon neither offers it again nor marks it `not_sent`, its outcome
-/// stays `unknown`, and the late receipt resolves it.
-#[test]
-fn a_claimed_message_stays_unknown_and_unoffered_after_a_kill_before_its_receipt() {
-    use rustix::process::{Pid, Signal, kill_process};
+/// Runs the Claude Code hook for `event` with `payload` and returns what it
+/// printed for the harness.
+fn claude_code_hook(env: &crate::Fixture, event: &str, payload: &Value) -> std::process::Output {
     use std::io::Write as _;
-    let root = tempfile::tempdir().unwrap();
-    let (env, mut daemon) = fixture(root.path(), "claude", "#!/bin/sh\nexit 99\n");
-    // A session-start hook event makes s1 a running session with a hook.
     let mut hook = env.command();
-    hook.args([
-        "internal",
-        "hook",
-        "SessionStart",
-        "--harness",
-        "claude-code",
-    ])
-    .stdin(std::process::Stdio::piped())
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::piped());
+    hook.args(["internal", "hook", event, "--harness", "claude-code"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     let mut child = hook.spawn().unwrap();
     child
         .stdin
         .take()
         .unwrap()
-        .write_all(
-            json!({"session_id": "s1", "cwd": root.path(), "hook_event_name": "SessionStart", "source": "startup"})
-                .to_string()
-                .as_bytes(),
-        )
+        .write_all(payload.to_string().as_bytes())
         .unwrap();
-    let started = child.wait_with_output().unwrap();
-    assert!(started.status.success(), "{started:?}");
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    out
+}
+
+/// Makes s1 a running Claude Code session with a hook, sends it a message,
+/// and returns the message's delivery ID, which waits in the mailbox.
+fn message_waiting_for_s1(root: &Path, env: &crate::Fixture) -> String {
+    let started = claude_code_hook(
+        env,
+        "SessionStart",
+        &json!({"session_id": "s1", "cwd": root, "hook_event_name": "SessionStart", "source": "startup"}),
+    );
     let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    wait_status(&env, |status| {
+    wait_status(env, |status| {
         let running = status["running"]["sessions"]
             .as_array()
             .is_some_and(|sessions| {
@@ -452,7 +446,7 @@ fn a_claimed_message_stays_unknown_and_unoffered_after_a_kill_before_its_receipt
         running
     });
     let sent = cli(
-        &env,
+        env,
         &[
             "--json",
             "session:claude-code:s1",
@@ -464,7 +458,50 @@ fn a_claimed_message_stays_unknown_and_unoffered_after_a_kill_before_its_receipt
     let row = step(&json(&sent))["reached"][0]["deliveries"][0].clone();
     assert_eq!(row["channel"], "hook", "{row}");
     assert_eq!(row["outcome"], "prepared", "{row}");
-    let delivery = row["delivery"].as_str().unwrap().to_owned();
+    row["delivery"].as_str().unwrap().to_owned()
+}
+
+/// The delivery's `deliveries` row (`id`, `outcome`) once no outcome write
+/// is pending.
+fn delivery_outcome(env: &crate::Fixture, delivery: &str) -> Value {
+    let mut rows = None;
+    wait_status(env, |status| {
+        if status["pending_writes"]["delivery_outcomes"] != 0 {
+            return false;
+        }
+        let out = cli(
+            env,
+            &[
+                "--json",
+                &format!("deliveries where id:{delivery}"),
+                "--fields",
+                "id,outcome",
+            ],
+        );
+        // The receipt also appends a hook event. The listing can see it
+        // pending after the status snapshot reported the archive caught up.
+        let answer: command_surface::Answer<Value> = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|error| panic!("invalid delivery listing: {error}: {out:?}"));
+        if matches!(&answer.outcome, command_surface::Outcome::Degraded { .. }) {
+            assert_eq!(out.status.code(), Some(i32::from(answer.exit_code())));
+            return false;
+        }
+        rows = Some(query_rows(&out)["rows"].clone());
+        true
+    });
+    rows.unwrap()
+}
+
+/// A message claimed by a session's hook survives the daemon being killed
+/// between the claim (the hand-over) and the hook's receipt: the restarted
+/// daemon neither offers it again nor marks it `not_sent`, its outcome
+/// stays `unknown`, and the late receipt resolves it.
+#[test]
+fn a_claimed_message_stays_unknown_and_unoffered_after_a_kill_before_its_receipt() {
+    use rustix::process::{Pid, Signal, kill_process};
+    let root = tempfile::tempdir().unwrap();
+    let (env, mut daemon) = fixture(root.path(), "claude", "#!/bin/sh\nexit 99\n");
+    let delivery = message_waiting_for_s1(root.path(), &env);
     let claim = || {
         let out = cli(
             &env,
@@ -479,34 +516,7 @@ fn a_claimed_message_stays_unknown_and_unoffered_after_a_kill_before_its_receipt
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         json(&out)["deliveries"].clone()
     };
-    let outcome = || {
-        let mut rows = None;
-        wait_status(&env, |status| {
-            if status["pending_writes"]["delivery_outcomes"] != 0 {
-                return false;
-            }
-            let out = cli(
-                &env,
-                &[
-                    "--json",
-                    &format!("deliveries where id:{delivery}"),
-                    "--fields",
-                    "id,outcome",
-                ],
-            );
-            // The receipt also appends a hook event. The listing can see it
-            // pending after the status snapshot reported the archive caught up.
-            let answer: command_surface::Answer<Value> = serde_json::from_slice(&out.stdout)
-                .unwrap_or_else(|error| panic!("invalid delivery listing: {error}: {out:?}"));
-            if matches!(&answer.outcome, command_surface::Outcome::Degraded { .. }) {
-                assert_eq!(out.status.code(), Some(i32::from(answer.exit_code())));
-                return false;
-            }
-            rows = Some(query_rows(&out)["rows"].clone());
-            true
-        });
-        rows.unwrap()
-    };
+    let outcome = || delivery_outcome(&env, &delivery);
     // The hook takes the message: from here it may reach the model.
     let claimed = claim();
     assert_eq!(claimed[0]["id"], delivery.as_str(), "{claimed}");
@@ -533,4 +543,57 @@ fn a_claimed_message_stays_unknown_and_unoffered_after_a_kill_before_its_receipt
     );
     assert_eq!(receipt.status.code(), Some(0), "{receipt:?}");
     assert_eq!(outcome(), json!([{"id": delivery, "outcome": "delivered"}]));
+}
+
+/// Claude Code runs a subagent's hooks with its parent's `session_id` and
+/// adds `agent_id`. A message to the parent waits through the subagent's
+/// tool results and is handed over at the parent's own (session-control.md,
+/// The mailbox).
+#[test]
+fn a_subagents_hook_leaves_mail_for_its_parent_session() {
+    let root = tempfile::tempdir().unwrap();
+    let (env, _daemon) = fixture(root.path(), "claude", "#!/bin/sh\nexit 99\n");
+    let delivery = message_waiting_for_s1(root.path(), &env);
+    let tool_result = |agent: Option<&str>| {
+        let mut payload = json!({
+            "session_id": "s1",
+            "cwd": root.path(),
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "true"},
+            "tool_response": {"stdout": "", "stderr": ""},
+            "tool_use_id": "t1",
+        });
+        if let Some(agent) = agent {
+            payload["agent_id"] = json!(agent);
+            payload["agent_type"] = json!("implementer");
+        }
+        claude_code_hook(&env, "PostToolUse", &payload)
+    };
+
+    let subagent = tool_result(Some("a1"));
+    assert_eq!(
+        String::from_utf8_lossy(&subagent.stdout),
+        "",
+        "{subagent:?}"
+    );
+    assert_eq!(
+        delivery_outcome(&env, &delivery),
+        json!([{"id": delivery, "outcome": "prepared"}])
+    );
+
+    let own = tool_result(None);
+    let printed: Value = serde_json::from_slice(&own.stdout).unwrap();
+    let context = printed["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        context.contains(&format!("delivery:{delivery}")),
+        "{context}"
+    );
+    assert!(context.contains("pick up the release notes"), "{context}");
+    assert_eq!(
+        delivery_outcome(&env, &delivery),
+        json!([{"id": delivery, "outcome": "delivered"}])
+    );
 }

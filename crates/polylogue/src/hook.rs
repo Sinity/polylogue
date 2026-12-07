@@ -395,6 +395,19 @@ fn session_of(harness: Harness, payload: &Value, startup: &Startup) -> Option<Se
     }
 }
 
+/// The session whose context a hook's output enters, which is the session
+/// mail and standing answers addressed to it are for. Claude Code runs a
+/// subagent's hooks with its parent's `session_id` and adds `agent_id`; the
+/// archive names that subagent's session `agent-<agent_id>`.
+fn addressee_of(harness: Harness, payload: &Value, startup: &Startup) -> Option<SessionId> {
+    match payload["agent_id"].as_str().filter(|id| !id.is_empty()) {
+        Some(agent) if harness == Harness::ClaudeCode => {
+            SessionId::parse(&format!("{}:agent-{agent}", harness.origin())).ok()
+        }
+        _ => session_of(harness, payload, startup),
+    }
+}
+
 /// Session IDs pasted into a prompt: `origin:native` forms Polylogue
 /// prints, and bare UUIDs, which name a session of each origin that takes
 /// them.
@@ -1123,11 +1136,12 @@ fn run_event(
         }
     };
     let session = session_of(harness, &payload, startup);
+    let addressee = addressee_of(harness, &payload, startup);
     if harness == Harness::ClaudeCode
         && event == "PermissionRequest"
-        && let Some(session) = &session
+        && let Some(addressee) = &addressee
     {
-        permission(startup, session, &payload, until);
+        permission(startup, addressee, &payload, until);
         return ExitCode::SUCCESS;
     }
     let recorder = EmissionRecorder {
@@ -1135,13 +1149,13 @@ fn run_event(
         harness,
         event,
         invocation: Some(&invocation),
-        session: session.clone(),
+        session: addressee.clone(),
         observed: &observed,
         startup,
     };
     // Messages and notices waiting in the mailbox: one `stat`, and a claim
     // only when the flag is up. Never before a tool runs.
-    let mail = session
+    let mail = addressee
         .as_ref()
         .filter(|_| accepts_mail(harness, event))
         .filter(|s| {
