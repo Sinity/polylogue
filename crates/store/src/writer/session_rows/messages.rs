@@ -1602,10 +1602,12 @@ impl<'c> CompositionWork<'_, 'c> {
         // message: the statement comes off it and its own message is
         // composed with it.
         for row in rows.values() {
-            // A withdrawn statement leaves with the row instead.
+            // A withdrawn statement leaves with the row instead, and is seen
+            // there for the last time: a statement on a row under its key
+            // later stands.
             if !carrying.contains(&row.pk)
                 && let Some(other) = on_row_of(tx, &row.id)?
-                && !withdrawn.contains(&other.key())
+                && !withdrawn.remove(&other.key())
             {
                 put_beside(tx, &other, &other.texts(tx)?, None)?;
                 let message = self.shown_message(&other)?;

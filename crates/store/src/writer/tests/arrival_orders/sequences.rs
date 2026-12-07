@@ -1448,3 +1448,57 @@ fn a_replaced_parse_that_drops_an_alias_gives_the_copy_its_messages_back() {
         ]
     );
 }
+
+/// A session states a message under an ID of a copy and then records the
+/// copy, whose own source states the message too: both statements are of
+/// the one message the session shows.
+#[test]
+fn a_message_under_a_copys_id_joins_the_copys_statement_when_its_session_records_the_copy() {
+    let named_as_the_copys = |header: Option<Header>| Part {
+        header,
+        ..stating(vec![Turn {
+            id_elsewhere: true,
+            ..turn("t0", None, Body::Text(0))
+        }])
+    };
+    let world = World {
+        inputs: vec![
+            Input {
+                repeats: true,
+                ..input(
+                    "a",
+                    Route::Live,
+                    vec![
+                        named_as_the_copys(None),
+                        named_as_the_copys(records_the_copy()),
+                    ],
+                )
+            },
+            Input {
+                session: "c",
+                repeats: true,
+                delivered: true,
+                ..input(
+                    "x",
+                    Route::Export,
+                    vec![Part {
+                        header: None,
+                        ..stating(vec![Turn {
+                            stop: true,
+                            ..turn("t0", Some(2_000), Body::Text(0))
+                        }])
+                    }],
+                )
+            },
+        ],
+        ..World::default()
+    };
+    assert_orders_agree(
+        &world,
+        &[
+            vec![part(1, 0), part(0, 0), part(0, 1)],
+            vec![part(0, 0), part(1, 0), part(0, 1)],
+            vec![part(0, 0), part(0, 1), part(1, 0)],
+        ],
+    );
+}
