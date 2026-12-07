@@ -1,4 +1,4 @@
-//! Shared synthetic source for the real MCP and HTTP attachment operations.
+//! A synthetic ChatGPT export with one stored file attachment, for attachment tests.
 use super::*;
 
 pub const PAYLOAD: &[u8] = b"--secret=synthetic-secret-file-bytes\n-----BEGIN PRIVATE KEY-----\nsynthetic body\n-----END PRIVATE KEY-----\n\0\xff";

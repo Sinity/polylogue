@@ -86,6 +86,18 @@ fn value(answer: command_surface::Answer<Value>) -> Result<Value, command_surfac
     }
 }
 
+/// The command line's typed answer to `text`, whose exit status it checks.
+fn cli_answer(env: &crate::Fixture, text: &str) -> command_surface::Answer<Value> {
+    let out = cli(env, &["--json", text]);
+    let answer: command_surface::Answer<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(i32::from(answer.exit_code())),
+        "{out:?}"
+    );
+    answer
+}
+
 /// The whole typed answer one surface gave, with the CLI's exit status.
 fn surface_answer(
     env: &crate::Fixture,
@@ -94,17 +106,7 @@ fn surface_answer(
     text: &str,
 ) -> command_surface::Answer<Value> {
     match surface {
-        "cli" => {
-            let out = cli(env, &["--json", text]);
-            let answer: command_surface::Answer<Value> =
-                serde_json::from_slice(&out.stdout).unwrap();
-            assert_eq!(
-                out.status.code(),
-                Some(i32::from(answer.exit_code())),
-                "{out:?}"
-            );
-            answer
-        }
+        "cli" => cli_answer(env, text),
         "socket" => {
             let mut stream = UnixStream::connect(env.socket()).unwrap();
             let request = command_surface::Request {
@@ -145,15 +147,6 @@ fn surface_answer(
         }
         _ => unreachable!(),
     }
-}
-
-fn answer(
-    env: &crate::Fixture,
-    mcp: &mut Mcp,
-    surface: &str,
-    text: &str,
-) -> Result<Value, command_surface::Failure> {
-    value(surface_answer(env, mcp, surface, text))
 }
 
 #[test]
@@ -342,13 +335,14 @@ fn same_query(actual: &str, expected: &str) {
     assert_eq!(identity(actual), identity(expected));
 }
 
-/// A command word or a near miss of a unit or command at the start of a
-/// query, and a value outside a field's closed set, are refused on every
-/// surface with what to write instead, never answered with an empty
-/// search; the same words quoted, a field comparison, a unit, short words
-/// and correct values run as queries.
+/// The command line hands a line's words to the daemon as they were
+/// typed: a command word runs its command, a near miss of one still runs
+/// it, a quoted command word is a search, and a misspelt unit is refused
+/// with its correction and the refusal's exit status. What the daemon makes
+/// of each kind of word is
+/// line_words_run_commands_correct_near_misses_and_refuse_closed_set_values.
 #[test]
-fn every_surface_preserves_query_words_unit_corrections_and_closed_sets() {
+fn the_command_line_passes_query_words_to_the_daemon_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let archive = dir.path().join("archive");
@@ -363,95 +357,19 @@ fn every_surface_preserves_query_words_unit_corrections_and_closed_sets() {
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
     let _daemon = start_daemon(&env);
     wait_status(&env, |s| s["store"]["messages"].as_u64() == Some(1));
-    let mut mcp = Mcp::start(&env);
-    for surface in ["cli", "socket", "mcp"] {
-        for text in ["brief yesterday", "status", "statsu"] {
-            let value = answer(&env, &mut mcp, surface, text).unwrap();
-            if surface == "cli" && text == "status" {
-                assert!(value["store"].is_object());
-            }
-        }
-        for (text, expected) in [
-            ("messges cargo", "messages where cargo"),
-            ("sesions where repo:morrow", "sessions where repo:morrow"),
-        ] {
-            let failure = answer(&env, &mut mcp, surface, text).unwrap_err();
-            assert_eq!(failure.kind, command_surface::FailureKind::NotAQuery);
-            assert_eq!(failure.position.as_ref().unwrap().offset, 0);
-            let Some(command_surface::Suggestion::Query(corrected)) = failure.suggestion() else {
-                panic!("missing typed correction: {failure:?}");
-            };
-            same_query(corrected, expected);
-            let found = surface_answer(&env, &mut mcp, surface, corrected);
-            assert_eq!(found.exit_code(), 1, "{surface} {corrected}: {found:?}");
-            assert_eq!(listing(found.value().unwrap().clone())["count"], 0);
-        }
-        let catalog = polylogue_query::catalog::catalog(&[]);
-        for (text, unit, field, rejected) in [
-            (
-                "sessions where outcome:error",
-                "sessions",
-                "outcome",
-                "error",
-            ),
-            (
-                "tool_calls where outcome:solved",
-                "tool_calls",
-                "outcome",
-                "solved",
-            ),
-            (
-                "messages where role:asistant",
-                "messages",
-                "role",
-                "asistant",
-            ),
-            ("kind:continuation", "sessions", "kind", "continuation"),
-            ("kind:mian", "sessions", "kind", "mian"),
-        ] {
-            let failure = answer(&env, &mut mcp, surface, text).unwrap_err();
-            assert_eq!(failure.kind, command_surface::FailureKind::BadValue);
-            assert_eq!(
-                failure.position.as_ref().unwrap().offset,
-                text.rfind(':').unwrap() + 1
-            );
-            let values = &catalog.field(unit, field).unwrap().values;
-            let mut expected = format!("`{field}` on `{unit}` is one of: {}", values.join(", "));
-            let elsewhere = catalog.units_accepting(rejected);
-            if !elsewhere.is_empty() {
-                expected.push_str(&format!(
-                    "; `{rejected}` is a value of {}",
-                    elsewhere.join(", ")
-                ));
-            }
-            assert!(
-                failure.message.starts_with(&expected),
-                "{surface}: {text}: {failure:?}"
-            );
-        }
-        for text in [
-            "\"brief\" yesterday",
-            "\"status\"",
-            "sessions where messages > 0",
-            "sessions | group by origin | count",
-            "date parsing",
-            "bug fix",
-            "test \"output\"",
-            "walrus",
-            "tool_calls where outcome:unknown",
-            "messages where role:assistant",
-            "kind:subagent",
-            "kind:*",
-        ] {
-            if let Err(failure) = answer(&env, &mut mcp, surface, text) {
-                panic!("{surface}: {text} refused: {failure:?}");
-            }
-        }
-        // A field name is never a search word; quoted, it is one.
-        let failure = answer(&env, &mut mcp, surface, "test output").unwrap_err();
-        assert_eq!(failure.kind, command_surface::FailureKind::InvalidQuery);
-        assert_eq!(failure.position.as_ref().unwrap().offset, 5);
-    }
+    let status = value(cli_answer(&env, "status")).unwrap();
+    assert!(status["store"].is_object(), "{status}");
+    value(cli_answer(&env, "statsu")).unwrap();
+    let quoted = value(cli_answer(&env, "\"status\"")).unwrap();
+    assert_eq!(quoted["kind"], "listing", "{quoted}");
+    let refused = cli_answer(&env, "messges cargo");
+    assert_eq!(refused.exit_code(), 2, "{refused:?}");
+    let failure = value(refused).unwrap_err();
+    assert_eq!(failure.kind, command_surface::FailureKind::NotAQuery);
+    let Some(command_surface::Suggestion::Query(corrected)) = failure.suggestion() else {
+        panic!("missing typed correction: {failure:?}");
+    };
+    same_query(corrected, "messages where cargo");
 }
 
 /// An answer assembled with a missing part is degraded on every surface,

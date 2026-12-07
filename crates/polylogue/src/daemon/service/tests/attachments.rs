@@ -54,3 +54,49 @@ fn attachment_pages_bound_each_transfer_and_keep_every_requested_byte_reachable(
     }
     assert_eq!(actual, bytes);
 }
+
+/// One handler answers every transport: a line's attachment read pages the
+/// original bytes (credential-shaped text, NUL and 0xff included) under its
+/// token budget, keeps the descriptor's stored name, and its cursor continues
+/// at the next byte until the whole file is read.
+#[test]
+fn attachment_line_pages_reconstruct_credential_shaped_bytes_and_keep_the_label() {
+    use base64::Engine as _;
+    let daemon = test_daemon::start("synthetic transport fixture");
+    let message = test_daemon::assets::seed(&daemon);
+    let mut bytes = Vec::new();
+    let mut cursor = None::<String>;
+    loop {
+        let mut step = serde_json::json!({"verb": "read", "budget": 3});
+        if let Some(cursor) = &cursor {
+            step["cursor"] = serde_json::json!(cursor);
+        }
+        let answer = test_daemon::Call::new(
+            "rows",
+            serde_json::json!({"selection": format!("attachment:{message}#0"), "steps": [step]}),
+        )
+        .answer(&daemon.daemon);
+        let page = crate::protocol::line::attachment_page(answer.value().expect("a page"));
+        assert_eq!(page.offset, bytes.len() as u64);
+        if bytes.is_empty() {
+            let descriptor = serde_json::to_value(&page.descriptor).unwrap();
+            assert_eq!(descriptor["state"], "available");
+            assert_eq!(
+                descriptor["matches"][0]["names"],
+                serde_json::json!([
+                    "-----BEGIN PRIVATE KEY-----synthetic-private-label-----END PRIVATE KEY-----"
+                ])
+            );
+        }
+        let part = base64::engine::general_purpose::STANDARD
+            .decode(&page.content_base64)
+            .unwrap();
+        assert!(part.len() <= 9, "a budget of 3 tokens holds 9 bytes");
+        bytes.extend(part);
+        cursor = page.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(bytes, test_daemon::assets::PAYLOAD);
+}
