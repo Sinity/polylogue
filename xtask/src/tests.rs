@@ -43,10 +43,6 @@ fn workspace() -> selection::Workspace {
             ],
         ),
         (
-            "polylogue-sinex",
-            &["polylogue-store", "polylogue-model", "polylogue-engine"],
-        ),
-        (
             "polylogue",
             &[
                 "polylogue-model",
@@ -132,17 +128,21 @@ fn a_package_selection_builds_that_package_with_the_test_features_it_reaches() {
         ])
     );
     assert_eq!(
-        arguments(&["-p", "polylogue-s*", "--exclude", "polylogue-sinex", "rows"])
-            .unwrap()
-            .unwrap(),
+        arguments(&[
+            "-p",
+            "polylogue-s*",
+            "--exclude",
+            "polylogue-sources",
+            "rows"
+        ])
+        .unwrap()
+        .unwrap(),
         owned(&[
             "--locked",
             "-p",
-            "polylogue-sources",
-            "-p",
             "polylogue-store",
             "--features",
-            "polylogue-model/fixture,polylogue-query/fixture,polylogue-sources/fixture,polylogue-store/faults,polylogue-store/fixture",
+            STORE_FEATURES,
             "--tests",
             "rows"
         ])
