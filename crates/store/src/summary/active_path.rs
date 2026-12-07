@@ -13,7 +13,7 @@ use rusqlite::Connection;
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "active_path",
-    version: Version::Rules(5),
+    version: Version::Rules(6),
     kind: Kind::Marks {
         compute: |conn, pk, out| {
             out.active_path = compute(conn, pk)?;
@@ -56,7 +56,7 @@ fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Option<i64>)>
                          WHERE p.input_pk = e.input_pk AND p.chain = e.source_chain) DESC,
                         e.position DESC, e.id
                     ) AS newest
-             FROM event e LEFT JOIN message m ON m.id = e.after_message_id
+             FROM event e LEFT JOIN message m ON m.id = e.after_message_id AND m.session_pk = ?1
              JOIN input_key r ON r.pk = e.input_pk
              WHERE e.session_pk = ?1
                AND e.kind IN ('active_leaf','active_path_empty','active_path_unknown')
@@ -69,7 +69,7 @@ fn compute(conn: &Connection, session_pk: i64) -> Result<Vec<(i64, Option<i64>)>
              SELECT id FROM marker WHERE kind = 'active_leaf' AND id IS NOT NULL
              UNION
              SELECT m.parent_id FROM message m JOIN path ON m.id = path.id
-             WHERE m.parent_id IS NOT NULL),
+             WHERE m.session_pk = ?1 AND m.parent_id IS NOT NULL),
            marked(pk, was, v) AS (
              SELECT pk, on_active_path,
                     CASE WHEN EXISTS (SELECT 1 FROM marker WHERE kind <> 'active_path_unknown') THEN

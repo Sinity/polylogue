@@ -76,6 +76,11 @@ pub const IGNORED: &[Ignored] = &[
         reason: "the state holds the inputs.db commit numbers and observation IDs of the run, and a shape's positions count the parts its chain was parsed in; each shape's kind, path, counts and types are compared",
     },
     Ignored {
+        table: "field_shape_parse",
+        column: "rows with active = 0",
+        reason: "the shapes an earlier parse of the chain counted, by another parser version or before a parse that failed at its start: a record of what was parsed before, which one build of the final parses does not have",
+    },
+    Ignored {
         table: "import_member",
         column: "observation",
         reason: "an observation ID holds its inputs.db commit number and a random part",
@@ -235,6 +240,7 @@ fn table_query(conn: &Connection, table: &str) -> Result<String> {
         .collect();
     let rows = match table {
         "session_field_count" => " WHERE t.count > 0",
+        "field_shape_parse" => " WHERE t.active = 1",
         _ => "",
     };
     Ok(format!(
@@ -277,7 +283,7 @@ impl Opened {
     }
 
     /// Calls `each` with every row of `table`, a table of the index or one
-    /// of the names [`OTHER_COMPARISONS`] gives the full-text entries.
+    /// of the names [`FULL_TEXT_AND_TOTALS`] gives the full-text entries.
     fn rows(&self, table: &str, mut each: impl FnMut(&str)) -> Result<()> {
         if table == "transcript totals" {
             return self.transcript_totals(each);
@@ -285,7 +291,7 @@ impl Opened {
         if let Some(index) = table.strip_suffix(" terms") {
             return self.terms(index, each);
         }
-        if OTHER_COMPARISONS.contains(&table) {
+        if FULL_TEXT_AND_TOTALS.contains(&table) {
             return self.search_rows(table, each);
         }
         let mut statement = self.conn.prepare(&table_query(&self.conn, table)?)?;
@@ -420,14 +426,14 @@ impl Opened {
         self.tables
             .iter()
             .cloned()
-            .chain(OTHER_COMPARISONS.iter().map(|name| (*name).to_owned()))
+            .chain(FULL_TEXT_AND_TOTALS.iter().map(|name| (*name).to_owned()))
             .collect()
     }
 }
 
 /// What is compared beside the tables' rows, under names no table of the
 /// index has: the full-text entries and terms, and the transcripts' totals.
-const OTHER_COMPARISONS: &[&str] = &[
+const FULL_TEXT_AND_TOTALS: &[&str] = &[
     "search text_fts",
     "search output_fts",
     "search totals",

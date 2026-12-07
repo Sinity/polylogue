@@ -105,15 +105,5 @@ impl PreparedFragments {
     }
 }
 
-/// Replacing a parse retracts its membership, not captured bytes or a
-/// different input's stated fragment. Unreferenced values belong to the derived cache.
-pub(crate) fn retract(conn: &Connection, input: i64, chain: i64) -> Result<()> {
-    conn.execute(
-        "DELETE FROM text_fragment_source WHERE input_pk=?1 AND chain=?2",
-        params![input, chain],
-    )?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests;

@@ -58,7 +58,7 @@ mod record;
 pub(crate) mod rows;
 mod search;
 pub(crate) mod session_rows;
-mod statements;
+pub(crate) mod statements;
 pub use chain::Replacement;
 pub use message_rows::MessageRows;
 pub(crate) use recompute::queue_recompute;
@@ -979,6 +979,11 @@ type Owed = Box<dyn FnOnce(Option<&StoreError>) + Send>;
 /// transaction that takes parsed groups, summary writes and search settles,
 /// each as a unit of its own inside it ([`crate::unit::Unit`]).
 struct OpenBatch {
+    /// Sessions its units named for whole composition, composed once
+    /// before it commits ([`rows::compose_whole`]), and the commit number
+    /// of the last unit that named one.
+    whole: std::collections::BTreeSet<String>,
+    whole_at: i64,
     /// Only the first parse in the group that opened this transaction can undo it whole.
     first_parse: bool,
     /// Inputs whose parse positions become visible at the outer commit.
@@ -1029,6 +1034,8 @@ impl IndexWriterThread {
         if self.batch.is_none() {
             crate::unit::begin_on_main(&self.index)?;
             self.batch = Some(OpenBatch {
+                whole: std::collections::BTreeSet::new(),
+                whole_at: 0,
                 first_parse: true,
                 parsed: Vec::new(),
                 foreground_before: self.foreground_summaries.clone(),
@@ -1049,11 +1056,18 @@ impl IndexWriterThread {
     /// Commits the open batch, tells those who wait for it, and starts the
     /// index log over when it has grown.
     fn commit_batch(&mut self, ended: record::Ended) {
-        let Some(batch) = self.batch.take() else {
+        let Some(mut batch) = self.batch.take() else {
             return;
         };
         let started = std::time::Instant::now();
+        let whole = std::mem::take(&mut batch.whole);
+        let whole_at = batch.whole_at;
         let committed = self.files.census.commit_parsing(&batch.parsed, || {
+            if !whole.is_empty() {
+                let unit = crate::unit::Unit::begin(&self.index)?;
+                rows::compose_whole(&unit, whole, whole_at)?;
+                unit.commit()?;
+            }
             crate::fault::check("write.batch_commit", "")?;
             crate::timing::time(crate::timing::PassStage::Commit, || {
                 Ok(self.index.execute_batch("COMMIT")?)
@@ -2270,7 +2284,16 @@ impl IndexWriterThread {
         };
         write(&tx, archive, &changes, &mut touched)?;
         meter.parse_rows_written();
-        let (stated, messages) = rows::finish(&tx, touched, &changes, counter)?;
+        let (stated, messages) = rows::finish(
+            &tx,
+            touched,
+            &changes,
+            counter,
+            self.batch.as_mut().map(|batch| {
+                batch.whole_at = counter;
+                &mut batch.whole
+            }),
+        )?;
         let foreground = crate::summary::settle(
             &tx,
             &settling.settled,

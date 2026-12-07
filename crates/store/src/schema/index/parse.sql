@@ -25,7 +25,7 @@ CREATE TABLE parse_state (
   -- The newest message time the deliveries of an export state: the
   -- activity time of its input in the catch-up order once it is parsed,
   -- which is its file's time until then.
-  stated_activity   INTEGER,
+  stated_activity_at   INTEGER,
   PRIMARY KEY (input_pk, chain),
   CHECK ((failure_kind IS NULL) = (failure_detail IS NULL))
 ) STRICT, WITHOUT ROWID;
@@ -347,14 +347,30 @@ CREATE INDEX text_group_member ON text(group_id);
 -- Facts parses of repository lookups and of exports state: a recompute of
 -- the parse group refills them as the chains are read again.
 
--- One repository directory a session worked in, from polylogue-repo-lookup inputs.
+-- One chain's statement of which repository a directory is, from
+-- polylogue-repo-lookup inputs.
 CREATE TABLE repository (
-  path              TEXT PRIMARY KEY,        -- the directory holding .git
+  input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
+  chain             INTEGER NOT NULL,
+  path              TEXT NOT NULL,           -- the directory holding .git
   remote            TEXT,
   root_commits      TEXT NOT NULL,           -- JSON array, sorted
-  input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
-  chain             INTEGER NOT NULL
+  PRIMARY KEY (input_pk, chain, path)
 ) STRICT, WITHOUT ROWID;
+
+-- The statement of each directory that stands: an input's is the one its
+-- most recent chain that states the directory makes, and between inputs
+-- the one whose ID sorts first stands.
+CREATE VIEW repository_shown AS
+SELECT path, remote, root_commits FROM (
+  SELECT r.path, r.remote, r.root_commits,
+         row_number() OVER (
+           PARTITION BY r.path ORDER BY k.id,
+             coalesce((SELECT p.latest_revision FROM parse_state p
+                       WHERE p.input_pk = r.input_pk AND p.chain = r.chain), r.chain) DESC
+         ) AS place
+  FROM repository r JOIN input_key k ON k.pk = r.input_pk)
+WHERE place = 1;
 
 -- One import's latest change: an index commit number that moves whenever its
 -- members, asset metadata or sidecars change.

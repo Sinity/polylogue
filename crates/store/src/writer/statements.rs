@@ -1,215 +1,325 @@
 //! What a chain can state, by the table that holds its statements, and what
-//! is composed again when the statements of an input or of a chain change.
+//! is composed again when the statements of an input or of a chain change
+//! other than by an append.
 //!
-//! Every table that holds rows of a chain (an input and a chain number) is
-//! declared here once ([`TABLES`]), with what its rows are. The callers
-//! that act on "everything this input states" or "everything this chain
-//! stated" go through [`mark`], which matches every kind of statement, so
-//! a new kind cannot be left out of one of them. A test reads the schema
-//! and fails for a table of chain rows that is not declared.
+//! Every table that holds rows of a chain is declared here once
+//! ([`TABLES`]): what its rows are, which columns name the input, the
+//! chain and the sessions a row is about, and whether a replaced parse's
+//! rows are removed. A change that is not an append to the end of a chain
+//! (its parse replaced by one that states something else, or which of an
+//! input's chains is the most recent changed) goes through [`Named`]:
+//! every session its statements name is composed whole, and what its
+//! statements state outside sessions is named for composition by kind. A
+//! replacement that states what the parse before it stated changes
+//! nothing ([`stated_outside_rows`]). The readers that ask which sessions an input
+//! states read the same declaration ([`sessions_of_selected_inputs`]). A
+//! test reads the schema and fails for a table that refers to an input or
+//! to a declared table and is not declared.
 
 use super::parses::{ChangedNames, touch_copy};
 use crate::Result;
 use crate::change_summary::ChangeSummary;
+use rusqlite::types::Value;
 use rusqlite::{Connection, params};
+use std::collections::BTreeSet;
 
 /// What the rows of one table of chain rows are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum States {
+pub(crate) enum StatementKind {
     /// A session's own facts.
     SessionFacts,
-    /// A session's record of a copy as its alias.
+    /// A session's record of a copy as its alias; the item is the copy.
     SessionAlias,
-    /// A message, on the row it is shown from or beside it. Both tables are
-    /// read through the view named.
-    Message { through: &'static str },
-    /// An event, on its row or beside it, through the view named.
-    Event { through: &'static str },
-    /// A relation between two sessions.
+    /// A message, on the row it is shown from or beside it.
+    Message,
+    /// An event, on its row or beside it; the item is its stated ID. One
+    /// that names no session is about its input.
+    Event,
+    /// A relation between two sessions; the item is the statement.
     Link,
-    /// A document.
+    /// A document; the item is its ID.
     Document,
     /// The outcome of a call that ran in the background.
     CallOutcome,
-    /// That one session begins with a copy of another's messages.
+    /// That one session begins with a copy of another's messages; the item
+    /// is the child.
     CopiedPrefix,
+    /// Which repository a directory is; the item is the directory.
+    RepositoryLookup,
+    /// Counts of what a parse did not use, which capture diagnostics read.
+    UnusedCounts,
     /// Part of another statement, read where that statement is read.
-    PartOf(&'static str),
-    /// Stated by a chain and read as stated: no shown row is composed from
-    /// it.
-    ReadAsStated(&'static str),
+    PartOf,
+    /// Stated by a chain and read as stated: nothing shown is composed
+    /// from it.
+    ReadAsStated,
     /// Not a statement: a row computed from statements, or the writer's
     /// own record of the chain.
-    Computed(&'static str),
-}
-
-/// How a session composed whole composes what one kind of statement
-/// states under its names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum InAWholeSession {
-    /// The session's row is settled from its facts and its summaries
-    /// start again.
-    Facts,
-    /// Every message stated under its names, and every message row it
-    /// shows, is composed.
-    Messages,
-    /// Every event stated under its names, and every event row it shows.
-    Events,
-    /// Every relation that names it.
-    Links,
-    /// Composed with the message that makes the call: a composed
-    /// message's calls are paired again.
-    WithItsMessages,
-    /// Not stated of a session, or read as stated.
-    Nothing,
-}
-
-impl States {
-    /// What a session composed whole does with statements of this kind.
-    /// Which session a copy's name names changes what every kind of
-    /// statement made under that name shows, so each kind says here how
-    /// it follows.
-    pub(crate) fn in_a_whole_session(self) -> InAWholeSession {
-        match self {
-            Self::SessionFacts | Self::SessionAlias => InAWholeSession::Facts,
-            Self::Message { .. } => InAWholeSession::Messages,
-            Self::Event { .. } => InAWholeSession::Events,
-            // A copied prefix is read through the relation it belongs to.
-            Self::Link | Self::CopiedPrefix => InAWholeSession::Links,
-            Self::CallOutcome => InAWholeSession::WithItsMessages,
-            Self::Document | Self::PartOf(_) | Self::ReadAsStated(_) | Self::Computed(_) => {
-                InAWholeSession::Nothing
-            }
-        }
-    }
+    Computed,
 }
 
 /// One table whose rows belong to chains.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ChainTable {
     pub table: &'static str,
+    /// The column that holds the input: its row in `input_key`, or its ID
+    /// where `input_by_id`.
+    pub input: &'static str,
+    pub input_by_id: bool,
     /// The column that holds the chain.
     pub chain: &'static str,
-    pub states: States,
+    pub kind: StatementKind,
+    /// The sessions a row names, as stated: expressions over the table as
+    /// `t`.
+    pub sessions: &'static [&'static str],
+    /// What a row states, by the name composition knows it under, for the
+    /// kinds that say they have one: an expression over the table as `t`.
+    pub item: Option<&'static str>,
     /// Its rows of a chain are removed when the chain's replacement
     /// starts, and written again by the new parse. Messages and events
     /// stay: the new parse's statements are compared with them.
     pub replaced_whole: bool,
 }
 
-const fn table(table: &'static str, states: States, replaced_whole: bool) -> ChainTable {
+/// A table of statements, keyed by `input_pk` and `chain`.
+const fn statements(
+    table: &'static str,
+    kind: StatementKind,
+    sessions: &'static [&'static str],
+    item: Option<&'static str>,
+    replaced_whole: bool,
+) -> ChainTable {
     ChainTable {
         table,
+        input: "input_pk",
+        input_by_id: false,
         chain: "chain",
-        states,
+        kind,
+        sessions,
+        item,
         replaced_whole,
     }
 }
 
-const fn row(table: &'static str, states: States) -> ChainTable {
+/// A table of shown rows, each carrying the statement it is shown from:
+/// its chain is `source_chain`.
+const fn shown_rows(
+    table: &'static str,
+    kind: StatementKind,
+    sessions: &'static [&'static str],
+    item: Option<&'static str>,
+) -> ChainTable {
     ChainTable {
         table,
+        input: "input_pk",
+        input_by_id: false,
         chain: "source_chain",
-        states,
+        kind,
+        sessions,
+        item,
         replaced_whole: false,
     }
 }
 
-const MESSAGE: States = States::Message {
-    through: "message_parse",
-};
-const EVENT: States = States::Event {
-    through: "event_parse",
-};
+/// The session a shown row's own statement names: the one it states where
+/// that differs from the session the row is shown in.
+const ON_ROW: &str =
+    "coalesce(t.stated_session, (SELECT s.id FROM session s WHERE s.pk = t.session_pk))";
+
+use StatementKind::{Computed, PartOf, ReadAsStated};
 
 /// Every table of chain rows.
 pub(crate) const TABLES: &[ChainTable] = &[
-    table("session_parse", States::SessionFacts, true),
-    table("session_alias", States::SessionAlias, true),
-    row("message", MESSAGE),
-    table("message_other_parse", MESSAGE, false),
-    row("event", EVENT),
-    table("event_other_parse", EVENT, false),
-    table("link_parse", States::Link, true),
-    table("document_parse", States::Document, true),
-    table("background_outcome", States::CallOutcome, true),
-    table("shared_prefix", States::CopiedPrefix, true),
-    table(
-        "shared_prefix_message",
-        States::PartOf("the copied prefix whose members it lists"),
+    statements(
+        "session_parse",
+        StatementKind::SessionFacts,
+        &["t.session_id"],
+        None,
         true,
     ),
-    table(
-        "message_hook_field",
-        States::PartOf("the message that states the field"),
+    statements(
+        "session_alias",
+        StatementKind::SessionAlias,
+        &["t.session_id", "t.alias"],
+        Some("t.alias"),
+        true,
+    ),
+    shown_rows("message", StatementKind::Message, &[ON_ROW], None),
+    statements(
+        "message_other_parse",
+        StatementKind::Message,
+        &["t.session_id"],
+        None,
         false,
     ),
-    table(
-        "message_alias",
-        States::ReadAsStated("names its own chain's later records resolve"),
+    shown_rows(
+        "event",
+        StatementKind::Event,
+        &[ON_ROW],
+        Some("coalesce(t.stated_id, t.id)"),
+    ),
+    statements(
+        "event_other_parse",
+        StatementKind::Event,
+        &["t.session_id"],
+        Some("t.event_id"),
+        false,
+    ),
+    statements(
+        "link_parse",
+        StatementKind::Link,
+        &["t.parent_id", "t.child_id"],
+        Some("t.statement"),
         true,
     ),
-    table(
-        "complete_export",
-        States::ReadAsStated("the newest message time a complete export holds"),
+    statements(
+        "document_parse",
+        StatementKind::Document,
+        &[],
+        Some("t.document_id"),
         true,
     ),
-    table(
+    statements(
+        "background_outcome",
+        StatementKind::CallOutcome,
+        &["t.session_id"],
+        None,
+        true,
+    ),
+    statements(
+        "shared_prefix",
+        StatementKind::CopiedPrefix,
+        &["t.parent_id", "t.child_id"],
+        Some("t.child_id"),
+        true,
+    ),
+    statements(
         "repository",
-        States::ReadAsStated("repository directories, which the repository summary reads"),
+        StatementKind::RepositoryLookup,
+        &[],
+        Some("t.path"),
         true,
     ),
-    table(
-        "parse_unused",
-        States::ReadAsStated("counts of what a parse did not use"),
+    statements("parse_unused", StatementKind::UnusedCounts, &[], None, true),
+    statements(
+        "shared_prefix_message",
+        // The copied prefix whose members it lists.
+        PartOf,
+        &[],
+        None,
         true,
     ),
-    table(
-        "text_fragment_source",
-        States::ReadAsStated("where a text fragment was read; kept by the fragment writer"),
+    statements(
+        "message_hook_field",
+        // The message that states the field.
+        PartOf,
+        &[],
+        None,
         false,
     ),
-    table(
-        "field_shape_parse",
-        States::ReadAsStated("the wire shapes a chain's records had"),
-        false,
-    ),
-    table(
-        "field_shape_occurrence",
-        States::ReadAsStated("one parsed part's wire shapes"),
-        false,
-    ),
-    table(
-        "markup_annotation",
-        States::ReadAsStated("markup annotations; no parser states them yet"),
-        false,
-    ),
-    table(
+    statements(
         "markup_annotation_link",
-        States::PartOf("the markup annotation that makes the reference"),
+        // The markup annotation that makes the reference.
+        PartOf,
+        &[],
+        None,
         false,
     ),
-    table(
-        "chain_session_end",
-        States::Computed("where a chain's messages of a session end"),
+    statements(
+        "message_alias",
+        // Names its own chain's later records resolve.
+        ReadAsStated,
+        &[],
+        None,
         true,
     ),
-    table(
-        "message_route",
-        States::Computed("which statement a shown message takes a field group from"),
+    statements(
+        "complete_export",
+        // The newest message time a complete export holds.
+        ReadAsStated,
+        &[],
+        None,
+        true,
+    ),
+    statements(
+        "text_fragment_source",
+        // Where a text fragment was read.
+        ReadAsStated,
+        &[],
+        None,
+        true,
+    ),
+    statements(
+        "field_shape_parse",
+        // The wire shapes a chain's records had, kept by parser version.
+        ReadAsStated,
+        &[],
+        None,
         false,
     ),
-    row(
+    statements(
+        "field_shape_occurrence",
+        // One parsed part's wire shapes.
+        ReadAsStated,
+        &[],
+        None,
+        false,
+    ),
+    statements(
+        "markup_annotation",
+        // Markup annotations; no parser states them yet.
+        ReadAsStated,
+        &[],
+        None,
+        false,
+    ),
+    ChainTable {
+        table: "attachment_binding",
+        input: "input",
+        input_by_id: true,
+        chain: "chain",
+        // Attachment bindings; nothing writes them yet.
+        kind: ReadAsStated,
+        sessions: &[],
+        item: None,
+        replaced_whole: true,
+    },
+    statements(
+        "chain_session_end",
+        // Where a chain's messages of a session end.
+        Computed,
+        &[],
+        None,
+        true,
+    ),
+    statements(
+        "message_route",
+        // Which statement a shown message takes a field group from.
+        Computed,
+        &[],
+        None,
+        false,
+    ),
+    shown_rows(
         "session_link",
-        States::Computed("the relation composed from link statements"),
+        // The relation composed from link statements.
+        Computed,
+        &[],
+        None,
     ),
-    row(
+    shown_rows(
         "document",
-        States::Computed("the document composed from its statements"),
+        // The document composed from its statements.
+        Computed,
+        &[],
+        None,
     ),
-    table(
+    statements(
         "parse_state",
-        States::Computed("how far the chain is parsed"),
+        // How far the chain is parsed.
+        Computed,
+        &[],
+        None,
         false,
     ),
 ];
@@ -217,153 +327,297 @@ pub(crate) const TABLES: &[ChainTable] = &[
 /// The statements whose change is being followed.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Scope {
-    /// Everything an input's chains state is composed again: which of its
-    /// chains is the most recent has changed.
+    /// Which of the input's chains is the most recent has changed.
     Input(i64),
-    /// A chain's parse is being replaced. What it stated in the tables
-    /// replaced whole is composed again; its messages and events are
+    /// The chain's parse is being replaced. Its messages and events are
     /// compared with the new parse's as they arrive, and those not stated
     /// again are withdrawn when the transaction's rows are finished.
     ReplacedChain(i64, i64),
 }
 
-/// Names for composition everything the statements in `scope` state.
-pub(crate) fn mark(
-    tx: &Connection,
-    changes: &ChangeSummary,
-    scope: Scope,
-    touched: &mut ChangedNames,
-) -> Result<()> {
-    let mut read = std::collections::BTreeSet::new();
-    for declared in TABLES {
-        let (from, chain_column) = match declared.states {
-            States::Message { through } | States::Event { through } => (through, "chain"),
-            _ => (declared.table, declared.chain),
-        };
-        // A view over two tables is read once.
-        if !read.insert(from) {
-            continue;
+impl Scope {
+    /// The input's row, and the chain or none for every chain of it.
+    fn key(self) -> (i64, Option<i64>) {
+        match self {
+            Self::Input(input_pk) => (input_pk, None),
+            Self::ReplacedChain(input_pk, chain) => (input_pk, Some(chain)),
         }
-        let (found_by, input_pk, chain) = match scope {
-            Scope::Input(input_pk) => ("input_pk=?1 AND ?2 IS NULL".to_owned(), input_pk, None),
-            Scope::ReplacedChain(input_pk, chain) => (
-                format!("input_pk=?1 AND {chain_column}=?2"),
-                input_pk,
-                Some(chain),
-            ),
+    }
+}
+
+impl ChainTable {
+    /// The condition, over the table as `t`, that finds its rows in a
+    /// scope: `?1` is the input's row and `?2` the chain, or null for
+    /// every chain of the input.
+    fn in_scope(&self) -> String {
+        let input = if self.input_by_id {
+            format!(
+                "t.{} = (SELECT id FROM input_key WHERE pk = ?1)",
+                self.input
+            )
+        } else {
+            format!("t.{} = ?1", self.input)
         };
-        let rows = |columns: &str| -> Result<Vec<(Option<String>, Option<String>)>> {
-            Ok(tx
-                .prepare_cached(&format!(
-                    "SELECT DISTINCT {columns} FROM {from} WHERE {found_by}"
-                ))?
-                .query_map(params![input_pk, chain], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })?
-                .collect::<rusqlite::Result<_>>()?)
-        };
-        let whole = matches!(scope, Scope::Input(_));
-        match declared.states {
-            States::SessionFacts => {
-                for (session, _) in rows("session_id, NULL")? {
-                    let session = session.expect("a session statement names its session");
-                    touched.facts_stated.insert(session.clone());
-                    if whole {
-                        touched.whole.insert(session);
-                    } else {
-                        touched.sessions.insert(session);
+        format!("{input} AND (?2 IS NULL OR t.{} = ?2)", self.chain)
+    }
+
+    fn read(&self, tx: &Connection, scope: Scope, columns: &str) -> Result<Vec<(Value, Value)>> {
+        let (input_pk, chain) = scope.key();
+        Ok(tx
+            .prepare_cached(&format!(
+                "SELECT DISTINCT {columns} FROM {} t WHERE {}",
+                self.table,
+                self.in_scope()
+            ))?
+            .query_map(params![input_pk, chain], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Removes the table's rows of a chain.
+    pub(crate) fn remove(&self, tx: &Connection, input_pk: i64, chain: i64) -> Result<()> {
+        tx.prepare_cached(&format!(
+            "DELETE FROM {} AS t WHERE {}",
+            self.table,
+            self.in_scope()
+        ))?
+        .execute(params![input_pk, chain])?;
+        Ok(())
+    }
+}
+
+fn text(value: Value) -> Option<String> {
+    match value {
+        Value::Text(text) => Some(text),
+        _ => None,
+    }
+}
+
+/// What the statements in a scope name: the sessions to compose whole and
+/// what they state outside sessions, read before the statements change.
+#[derive(Debug, Default)]
+pub(crate) struct Named {
+    /// Sessions, as stated.
+    sessions: BTreeSet<String>,
+    /// Copies a session records as its alias.
+    copies: BTreeSet<String>,
+    /// Events about their input, by stated ID.
+    input_events: BTreeSet<String>,
+    links: BTreeSet<Vec<u8>>,
+    documents: BTreeSet<String>,
+    /// Texts the document statements list.
+    document_texts: BTreeSet<i64>,
+    /// Directories a repository lookup names.
+    directories: BTreeSet<String>,
+    /// Counts that capture diagnostics read.
+    capture_counts: bool,
+}
+
+impl Named {
+    /// Reads what the statements in `scope` name. The relations of the
+    /// sessions a copied prefix names as children are recorded in
+    /// `changes` as they stand, before the statements change.
+    pub(crate) fn read(tx: &Connection, changes: &ChangeSummary, scope: Scope) -> Result<Self> {
+        let mut named = Self::default();
+        let (input_pk, chain) = scope.key();
+        for declared in TABLES {
+            for session in declared.sessions {
+                for (session, _) in declared.read(tx, scope, &format!("{session}, NULL"))? {
+                    named.sessions.extend(text(session));
+                }
+            }
+            let items = |tx: &Connection| -> Result<Vec<(Value, Value)>> {
+                let item = declared.item.expect("the kind's tables name their item");
+                let session = declared.sessions.first().copied().unwrap_or("NULL");
+                declared.read(tx, scope, &format!("{item}, {session}"))
+            };
+            match declared.kind {
+                StatementKind::SessionFacts
+                | StatementKind::Message
+                | StatementKind::CallOutcome => {}
+                StatementKind::SessionAlias => {
+                    for (alias, _) in items(tx)? {
+                        named.copies.extend(text(alias));
                     }
                 }
-            }
-            States::SessionAlias => {
-                for (alias, _) in rows("alias, NULL")? {
-                    touch_copy(
-                        tx,
-                        &alias.expect("an alias statement names the copy"),
-                        touched,
-                    )?;
-                }
-            }
-            States::Message { .. } => {
-                if whole {
-                    for (session, _) in rows("session_id, NULL")? {
-                        touched
-                            .whole
-                            .insert(session.expect("a message statement names its session"));
-                    }
-                }
-            }
-            States::Event { .. } => {
-                if whole {
-                    for (session, event) in rows("session_id, event_id")? {
-                        match session {
-                            Some(session) => {
-                                touched.whole.insert(session);
-                            }
-                            // An event about its input belongs to no session.
-                            None => {
-                                touched
-                                    .events
-                                    .entry(event.expect("an event statement has an ID"))
-                                    .or_default();
-                            }
+                StatementKind::Event => {
+                    // An event about its input belongs to no session.
+                    for (event, session) in items(tx)? {
+                        if session == Value::Null {
+                            named.input_events.extend(text(event));
                         }
                     }
                 }
-            }
-            States::Link => {
-                for statement in tx
-                    .prepare_cached(&format!(
-                        "SELECT statement FROM link_parse WHERE {found_by}"
-                    ))?
-                    .query_map(params![input_pk, chain], |row| row.get::<_, Vec<u8>>(0))?
-                {
-                    touched.links.insert(statement?);
-                }
-                if whole {
-                    for (parent, child) in rows("parent_id, child_id")? {
-                        touched.whole.extend(parent);
-                        touched.whole.extend(child);
+                StatementKind::Link => {
+                    for (statement, _) in items(tx)? {
+                        if let Value::Blob(statement) = statement {
+                            named.links.insert(statement);
+                        }
                     }
                 }
-            }
-            States::Document => {
-                for (document, _) in rows("document_id, NULL")? {
-                    touched
-                        .documents
-                        .insert(document.expect("a document statement names its document"));
-                }
-            }
-            States::CallOutcome => {
-                for (session, call) in rows("session_id, call_id")? {
-                    touched.calls.insert((
-                        session.expect("an outcome names its session"),
-                        call.expect("an outcome names its call"),
-                    ));
-                }
-            }
-            States::CopiedPrefix => {
-                // A copied prefix names both sessions; either may read
-                // differently.
-                for (parent, child) in rows("parent_id, child_id")? {
-                    let (parent, child) = (
-                        parent.expect("a copied prefix names its parent"),
-                        child.expect("a copied prefix names its child"),
-                    );
-                    changes.link_child(tx, &child)?;
-                    if whole {
-                        touched.whole.insert(parent);
-                        touched.whole.insert(child);
-                    } else {
-                        touched.sessions.insert(parent);
-                        touched.sessions.insert(child);
+                StatementKind::Document => {
+                    for (document, _) in items(tx)? {
+                        named.documents.extend(text(document));
+                    }
+                    for id in tx
+                        .prepare_cached(&format!(
+                            "SELECT k.value FROM {} t CROSS JOIN json_each(t.text_keys) k WHERE {}",
+                            declared.table,
+                            declared.in_scope()
+                        ))?
+                        .query_map(params![input_pk, chain], |row| row.get::<_, i64>(0))?
+                    {
+                        named.document_texts.insert(id?);
                     }
                 }
+                StatementKind::CopiedPrefix => {
+                    for (child, _) in items(tx)? {
+                        changes.link_child(tx, &text(child).expect("a child is a session ID"))?;
+                    }
+                }
+                StatementKind::RepositoryLookup => {
+                    for (path, _) in items(tx)? {
+                        named.directories.extend(text(path));
+                    }
+                }
+                StatementKind::UnusedCounts => {
+                    named.capture_counts |= tx
+                        .prepare_cached(&format!(
+                            concat!(
+                                "SELECT EXISTS(SELECT 1 FROM {} t WHERE {} AND ",
+                                crate::read::capture_count_item!(),
+                                ")"
+                            ),
+                            declared.table,
+                            declared.in_scope()
+                        ))?
+                        .query_row(params![input_pk, chain], |row| row.get::<_, bool>(0))?;
+                }
+                PartOf | ReadAsStated | Computed => {}
             }
-            States::PartOf(_) | States::ReadAsStated(_) | States::Computed(_) => {}
+        }
+        Ok(named)
+    }
+
+    /// Follows a change to the statements that named these, one that is
+    /// not an append: every session is composed whole, with every summary
+    /// of it computed again from its first row, and what was stated
+    /// outside sessions is composed by name.
+    pub(crate) fn changed(self, tx: &Connection, touched: &mut ChangedNames) -> Result<()> {
+        for session in &self.sessions {
+            touched.compose_whole(tx, session)?;
+        }
+        for copy in &self.copies {
+            touch_copy(tx, copy, touched)?;
+        }
+        for event in self.input_events {
+            touched.events.entry(event).or_default();
+        }
+        touched.links.extend(self.links);
+        touched.documents.extend(self.documents);
+        // The texts the statements listed are held by them no longer when
+        // they were removed.
+        touched.released_texts.extend(self.document_texts);
+        for directory in &self.directories {
+            crate::repo_lookup::mark_sessions_under(tx, directory)?;
+        }
+        touched.capture_counts_changed |= self.capture_counts;
+        Ok(())
+    }
+}
+
+/// Whether the chain states anything: a row in any table of statements.
+pub(crate) fn states_anything(tx: &Connection, input_pk: i64, chain: i64) -> Result<bool> {
+    for declared in TABLES {
+        if matches!(declared.kind, Computed) {
+            continue;
+        }
+        if tx
+            .prepare_cached(&format!(
+                "SELECT EXISTS(SELECT 1 FROM {} t WHERE {})",
+                declared.table,
+                declared.in_scope()
+            ))?
+            .query_row(params![input_pk, Some(chain)], |row| row.get(0))?
+        {
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
+}
+
+/// What a chain states now in the tables its replacement removes and
+/// writes again, and in the parts of its messages: a digest of the rows,
+/// in key order, without the commit they were read at. A replacement that
+/// leaves it as it was stated nothing else in them.
+pub(crate) fn stated_outside_rows(tx: &Connection, input_pk: i64, chain: i64) -> Result<[u8; 32]> {
+    let mut digest = blake3::Hasher::new();
+    for declared in TABLES {
+        let compared = match declared.kind {
+            // Compared statement by statement as the new parse arrives.
+            StatementKind::Message | StatementKind::Event => false,
+            // Kept by the writer or composed, or read by nothing shown.
+            Computed | ReadAsStated => false,
+            StatementKind::SessionFacts
+            | StatementKind::SessionAlias
+            | StatementKind::Link
+            | StatementKind::Document
+            | StatementKind::CallOutcome
+            | StatementKind::CopiedPrefix
+            | StatementKind::RepositoryLookup
+            | StatementKind::UnusedCounts
+            | PartOf => true,
+        };
+        if !compared {
+            continue;
+        }
+        let columns: Vec<String> = tx
+            .prepare_cached("SELECT name FROM pragma_table_info(?1) WHERE name <> 'commit_number'")?
+            .query_map([declared.table], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let quoted: Vec<String> = columns
+            .iter()
+            .map(|column| format!("quote(t.\"{column}\")"))
+            .collect();
+        digest.update(declared.table.as_bytes());
+        let mut statement = tx.prepare_cached(&format!(
+            "SELECT {} FROM {} t WHERE {} ORDER BY 1",
+            quoted.join(" || ',' || "),
+            declared.table,
+            declared.in_scope()
+        ))?;
+        let mut rows = statement.query(params![input_pk, Some(chain)])?;
+        while let Some(row) = rows.next()? {
+            let text: String = row.get(0)?;
+            digest.update(&(text.len() as u64).to_le_bytes());
+            digest.update(text.as_bytes());
+        }
+    }
+    Ok(*digest.finalize().as_bytes())
+}
+
+/// The sessions the inputs in `selected(pk, id)` state, as `(input ID,
+/// stated session ID)` rows: one arm for each column of a declared table
+/// that names a session, each found by the input's key.
+pub(crate) fn sessions_of_selected_inputs() -> String {
+    TABLES
+        .iter()
+        .flat_map(|declared| {
+            let on = if declared.input_by_id {
+                format!("t.{} = i.id", declared.input)
+            } else {
+                format!("t.{} = i.pk", declared.input)
+            };
+            declared.sessions.iter().map(move |session| {
+                format!(
+                    "SELECT i.id, {session} FROM selected i CROSS JOIN {} t ON {on}",
+                    declared.table
+                )
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("\nUNION\n")
 }
 
 #[cfg(test)]
@@ -371,11 +625,56 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    /// Every table of the index that has an input and a chain column is
-    /// declared, with the column that holds its chain; a table added
-    /// without saying what its rows state fails here.
+    /// Tables that refer to an input, or to a row of a declared table, and
+    /// hold no statement of a chain themselves.
+    const NOT_CHAIN_ROWS: &[(&str, &str)] = &[
+        (
+            "block",
+            "a shown message's blocks: written and removed with its row",
+        ),
+        ("document_block", "a shown document's blocks"),
+        (
+            "tool_database",
+            "a tool's database, which belongs to an input and not to a chain of it",
+        ),
+        ("tool_database_row", "a row of a tool's database"),
+        (
+            "side_file",
+            "a file beside an origin's sessions, by the input observed at its path",
+        ),
+        (
+            "catch_up_order",
+            "an input's place in the catch-up order, taken from inputs.db",
+        ),
+        (
+            "import_member",
+            "a member of an import, named by the import",
+        ),
+        (
+            "import_asset_metadata",
+            "an import's asset metadata, named by the import",
+        ),
+        (
+            "import_asset_sidecar",
+            "an import's sidecar, named by the import",
+        ),
+    ];
+
+    fn column<T: rusqlite::types::FromSql>(conn: &Connection, sql: &str, table: &str) -> Vec<T> {
+        conn.prepare(sql)
+            .unwrap()
+            .query_map([table], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// A table of the index holds chain rows when it has a foreign key to
+    /// `input_key` or to a table that does, or a column named for an input
+    /// or a chain. Every such table is declared, with the columns that
+    /// hold its input and chain, or listed above with why it is not one.
     #[test]
-    fn every_table_of_chain_rows_is_declared() {
+    fn every_table_that_refers_to_an_input_or_a_chain_is_declared() {
         let conn = Connection::open_in_memory().unwrap();
         crate::schema::create_index(&conn).unwrap();
         let tables: Vec<String> = conn
@@ -385,30 +684,81 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        let mut stored = BTreeMap::new();
-        for name in tables {
-            let columns: Vec<String> = conn
-                .prepare("SELECT name FROM pragma_table_info(?1)")
-                .unwrap()
-                .query_map([&name], |row| row.get(0))
-                .unwrap()
-                .collect::<rusqlite::Result<_>>()
-                .unwrap();
-            let chain = ["chain", "source_chain"]
-                .into_iter()
-                .find(|column| columns.iter().any(|c| c == column));
-            if let Some(chain) = chain
-                && columns.iter().any(|c| c == "input_pk")
-            {
-                // A copied message names two chains; its own is `chain`.
-                stored.insert(name, chain);
+        let declared: BTreeMap<&str, &ChainTable> =
+            TABLES.iter().map(|table| (table.table, table)).collect();
+        assert_eq!(declared.len(), TABLES.len(), "a table is declared twice");
+        let exempt: BTreeSet<&str> = NOT_CHAIN_ROWS.iter().map(|(table, _)| *table).collect();
+        let mut refers = BTreeMap::<String, Vec<String>>::new();
+        for name in &tables {
+            let columns: Vec<String> =
+                column(&conn, "SELECT name FROM pragma_table_info(?1)", name);
+            let references: Vec<String> = column(
+                &conn,
+                "SELECT DISTINCT \"table\" FROM pragma_foreign_key_list(?1)",
+                name,
+            );
+            let mut why = Vec::new();
+            for column in &columns {
+                if column.contains("chain") || column == "input" || column.contains("input_") {
+                    why.push(format!("its column {column}"));
+                }
+            }
+            for referred in &references {
+                if referred == "input_key" || declared.contains_key(referred.as_str()) {
+                    why.push(format!("its foreign key to {referred}"));
+                }
+            }
+            if !why.is_empty() && name != "input_key" {
+                refers.insert(name.clone(), why);
+            }
+            if let Some(table) = declared.get(name.as_str()) {
+                for held in [table.input, table.chain] {
+                    assert!(columns.iter().any(|c| c == held), "{name} has no {held}");
+                }
+                assert_eq!(
+                    table.input_by_id,
+                    !references.iter().any(|referred| referred == "input_key")
+                        && table.input != "input_pk",
+                    "{name} names its input by ID or by a key of input_key"
+                );
             }
         }
-        let declared: BTreeMap<String, &str> = TABLES
+        let undeclared: Vec<_> = refers
             .iter()
-            .map(|declared| (declared.table.to_owned(), declared.chain))
+            .filter(|(name, _)| {
+                !declared.contains_key(name.as_str()) && !exempt.contains(name.as_str())
+            })
             .collect();
-        assert_eq!(stored, declared);
-        assert_eq!(declared.len(), TABLES.len(), "a table is declared twice");
+        assert!(undeclared.is_empty(), "not declared: {undeclared:?}");
+        for name in declared.keys().chain(&exempt) {
+            assert!(
+                refers.contains_key(*name),
+                "{name} is listed and refers to no input or chain"
+            );
+        }
+        for name in &exempt {
+            assert!(!declared.contains_key(name), "{name} is listed twice");
+        }
+    }
+
+    /// The declared columns are those of the tables: every scope's reads
+    /// prepare.
+    #[test]
+    fn the_declared_columns_and_expressions_are_read_from_their_tables() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::schema::create_index(&conn).unwrap();
+        for declared in TABLES {
+            for expression in declared.sessions.iter().chain(&declared.item) {
+                declared
+                    .read(&conn, Scope::Input(1), &format!("{expression}, NULL"))
+                    .unwrap();
+            }
+            declared.remove(&conn, 1, 1).unwrap();
+        }
+        conn.prepare(&format!(
+            "WITH selected(pk, id) AS (SELECT 1, 'a') {}",
+            sessions_of_selected_inputs()
+        ))
+        .unwrap();
     }
 }

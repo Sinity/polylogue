@@ -584,12 +584,14 @@ fn whole(piece: ContentPiece) -> crate::content::ContentRange {
     }
 }
 
-/// Names an event for composition after a statement of it changed: alone
-/// when only its stated ID can name it, with its whole session when a copy
-/// may state it under another ID.
+/// Names an event for composition after a statement of it changed: by
+/// itself when the statement is its chain's appended one, no other chain
+/// states the event (`others`) and only its stated ID can name it; with
+/// its whole session otherwise.
 fn touch(
     ids: &mut Identities<'_>,
     statement: &EventStatement,
+    others: bool,
     touched: &mut ChangedNames,
 ) -> Result<()> {
     touched.events.entry(statement.id.clone()).or_default();
@@ -600,8 +602,9 @@ fn touch(
                 Some(after) => ids.named_in(&shown, after)? != *after,
                 None => false,
             };
-        if renamed || !ids.copies(&shown)?.is_empty() {
+        if others || renamed || !ids.copies(&shown)?.is_empty() {
             touched.whole.insert(shown);
+            touched.whole.insert(session.clone());
         }
         touched.sessions.insert(session.clone());
     }
@@ -765,6 +768,11 @@ pub(in crate::writer) fn write(
             }
             Ok(event)
         };
+        if !own.is_some_and(|own| own.says_the_same(&statement))
+            && let Some(replaced) = touched.replaced.get_mut(&(chain.input_pk, chain.chain))
+        {
+            replaced.changed = true;
+        }
         match own {
             Some(own) if own.says_the_same(&statement) => {}
             Some(own) => {
@@ -775,8 +783,12 @@ pub(in crate::writer) fn write(
                     Some(row) => rows.show(Some(row.pk), &row.id, &statement, &time)?,
                     None => put_beside(tx, &statement)?,
                 }
-                touch(rows.ids, own, touched)?;
-                touch(rows.ids, &statement, touched)?;
+                let others = found
+                    .statements
+                    .iter()
+                    .any(|other| !other.of(chain.input_pk, chain.chain));
+                touch(rows.ids, own, others, touched)?;
+                touch(rows.ids, &statement, others, touched)?;
             }
             None => {
                 let shown = rows.shown_id(&statement, with_data)?;
@@ -787,7 +799,7 @@ pub(in crate::writer) fn write(
                 };
                 if taken || !found.statements.is_empty() {
                     put_beside(tx, &statement)?;
-                    touch(rows.ids, &statement, touched)?;
+                    touch(rows.ids, &statement, true, touched)?;
                 } else {
                     rows.show(None, &shown, &statement, &time)?;
                     touched.sessions.extend(statement.session.clone());
@@ -808,14 +820,16 @@ pub(in crate::writer) fn withdraw_unrestated(
     chain: i64,
     restated: &Restated,
     touched: &mut ChangedNames,
-) -> Result<()> {
+) -> Result<bool> {
     let mut ids = Identities::new(tx);
+    let mut withdrew = false;
     for statement in of_chain(tx, input_pk, chain)? {
         if restated.events.contains(&statement.id) {
             continue;
         }
+        withdrew = true;
         touched.released_groups.insert(statement.piece.group);
-        touch(&mut ids, &statement, touched)?;
+        touch(&mut ids, &statement, true, touched)?;
         if statement.row.is_some() {
             touched
                 .events
@@ -827,7 +841,7 @@ pub(in crate::writer) fn withdraw_unrestated(
             take_from_beside(tx, &statement)?;
         }
     }
-    Ok(())
+    Ok(withdrew)
 }
 
 impl<'c> CompositionWork<'_, 'c> {

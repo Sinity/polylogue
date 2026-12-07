@@ -536,17 +536,40 @@ pub(crate) struct ChangedMessage {
     pub withdrawn: Vec<(i64, i64)>,
 }
 
-/// The messages and events a chain being replaced has stated again since
-/// its replacement began, and what its sessions were before it.
+/// A chain whose parse is being replaced: what the parse before it named
+/// and stated, and what the new one has stated since.
 #[derive(Debug, Default)]
 pub(crate) struct Restated {
+    /// What the statements of the parse before named.
+    pub named: crate::writer::statements::Named,
+    /// What it stated outside its messages and events
+    /// ([`crate::writer::statements::stated_outside_rows`]).
+    pub stated: [u8; 32],
+    /// The messages and events stated again.
     pub messages: std::collections::HashSet<String>,
     pub events: std::collections::HashSet<String>,
-    /// The kind each session had in the replaced parse, as stored.
-    pub kinds: HashMap<String, Option<String>>,
+    /// The new parse made a statement of a message or an event that the
+    /// one before did not make, or made it otherwise.
+    pub changed: bool,
 }
 
-/// Names a message for composition after a statement of it changed.
+/// Whether another statement stands with `held`'s for its message: one
+/// beside the row it is on, or the row's own when it stands beside one.
+fn stands_with_others(tx: &Connection, held: &MessageStatement) -> Result<bool> {
+    Ok(match &held.kept {
+        Kept::OnRow(row) => tx.exists(
+            "SELECT EXISTS(SELECT 1 FROM message_other_parse WHERE message_pk=?1)",
+            [row.pk],
+        )?,
+        Kept::Beside(_) => true,
+        Kept::Nowhere => false,
+    })
+}
+
+/// Names a message for composition after a statement of it changed: by
+/// itself, which is right for a chain's appended statement of a message no
+/// other chain states. A caller that changes a message other statements
+/// name, or withdraws a statement, names its session whole too.
 pub(super) fn touch(held: &MessageStatement, touched: &mut ChangedNames) {
     let place = (held.stored.group, held.stored.start);
     let change = touched.messages.entry(held.id.clone()).or_default();
@@ -568,6 +591,7 @@ pub(super) fn withdraw(
             .extend(serde_json::from_str::<BTreeMap<usize, i64>>(keys)?.into_values());
     }
     touch(held, touched);
+    touched.compose_whole(tx, &held.session)?;
     match &held.kept {
         Kept::OnRow(_) => touched
             .messages
@@ -585,20 +609,22 @@ pub(super) fn withdraw(
 }
 
 /// Withdraws the message statements a chain made before its replacement
-/// began and has not made again.
+/// began and has not made again; says whether there were any.
 pub(in crate::writer) fn withdraw_unrestated(
     tx: &Connection,
     input_pk: i64,
     chain: i64,
     restated: &Restated,
     touched: &mut ChangedNames,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut withdrew = false;
     for held in of_chain(tx, input_pk, chain)? {
         if !restated.messages.contains(&held.id) {
             withdraw(tx, &held, touched)?;
+            withdrew = true;
         }
     }
-    Ok(())
+    Ok(withdrew)
 }
 
 /// Where a chain's messages of one session end.
@@ -1037,6 +1063,9 @@ pub(in crate::writer) fn read(
                 Some(held) if held.order_time != time => {
                     set_order_time(tx, held, time)?;
                     touch(held, touched);
+                    if stands_with_others(tx, held)? {
+                        touched.compose_whole(tx, &held.session)?;
+                    }
                     // What was read under the step's IDs before this loop
                     // is written from below: it takes the time too.
                     if let Some(found) = stored.get_mut(&held.id) {
@@ -1175,6 +1204,20 @@ pub(in crate::writer) fn write(
             stated(tx, id)?
         };
         let own = found.of(chain.input_pk, chain.chain);
+        // The message is more than this chain's appended statement of it:
+        // another chain states it, a row under its ID carries another
+        // message's statement, or its session's names are a copy's.
+        let more_than_an_append = found
+            .statements
+            .iter()
+            .any(|other| !other.of(chain.input_pk, chain.chain))
+            || found.shown.as_ref().is_some_and(|row| {
+                !found
+                    .statements
+                    .iter()
+                    .any(|held| held.row().is_some_and(|on| on.pk == row.pk))
+            })
+            || !plain.names_only(&row.message)?;
         // Statements of one version that each select some of its blocks
         // are one statement holding every block any of them selected.
         let merged = match own {
@@ -1312,6 +1355,13 @@ pub(in crate::writer) fn write(
             ),
         };
         parses::write_hook_fields(tx, chain, step, i, id, own.is_some())?;
+        if replacing && !own.is_some_and(|own| own.says_the_same(&held)) {
+            touched
+                .replaced
+                .get_mut(&(chain.input_pk, chain.chain))
+                .expect("a replacement")
+                .changed = true;
+        }
         match own {
             Some(own) if own.says_the_same(&held) => continue,
             Some(own) => {
@@ -1347,18 +1397,22 @@ pub(in crate::writer) fn write(
                 )?;
                 touch(own, touched);
                 touch(&held, touched);
+                if more_than_an_append {
+                    touched.compose_whole(tx, &held.session)?;
+                }
             }
             None => {
-                let alone = found.statements.is_empty()
-                    && found.shown.is_none()
+                let alone = !more_than_an_append
                     && held.layout.is_complete()
                     && message_rows.messages[i].is_some()
-                    && plain.names_only(&row.message)?
                     && !(held.content_named
                         && facts.newer_complete(tx, chain.input_pk, chain.chain)?);
                 if !alone {
                     put_beside(tx, &held, held.text_keys.as_deref().unwrap_or("{}"), None)?;
                     touch(&held, touched);
+                    if more_than_an_append {
+                        touched.compose_whole(tx, &held.session)?;
+                    }
                     continue;
                 }
                 let shown = message_rows.messages[i].as_ref().expect("checked above");
@@ -1508,7 +1562,7 @@ impl<'c> CompositionWork<'_, 'c> {
     pub(super) fn compose_message(
         &mut self,
         shown: &str,
-        withdrawn: &BTreeSet<(String, i64, i64)>,
+        withdrawn: &mut BTreeSet<(String, i64, i64)>,
     ) -> Result<Vec<String>> {
         let tx = self.context.tx;
         // The statements that stand, and the rows that carry one of the
@@ -1517,19 +1571,26 @@ impl<'c> CompositionWork<'_, 'c> {
         let mut carrying = BTreeSet::<i64>::new();
         let mut standing = Vec::new();
         for stated_id in self.ids.stated_messages(shown)? {
-            if self.ids.message(&stated_id)? != shown {
-                continue;
-            }
             let found = stated(tx, &stated_id)?;
-            if let Some(row) = found.shown {
+            if stated_id == shown
+                && let Some(row) = found.shown
+            {
                 rows.insert(row.pk, row);
             }
             for held in found.statements {
+                // A stated ID names this message from the sessions that
+                // show it under this ID, and another from the rest.
+                if self.shown_message(&held)? != shown {
+                    continue;
+                }
                 match held.row() {
                     Some(row) => {
                         rows.insert(row.pk, row.clone());
                         carrying.insert(row.pk);
-                        if !withdrawn.contains(&held.key()) {
+                        // A withdrawn statement is seen on its row once:
+                        // what the row carries after this composition is
+                        // a statement that stands.
+                        if !withdrawn.remove(&held.key()) {
                             standing.push(held);
                         }
                     }
@@ -1541,12 +1602,30 @@ impl<'c> CompositionWork<'_, 'c> {
         // message: the statement comes off it and its own message is
         // composed with it.
         for row in rows.values() {
+            // A withdrawn statement leaves with the row instead.
             if !carrying.contains(&row.pk)
                 && let Some(other) = on_row_of(tx, &row.id)?
+                && !withdrawn.contains(&other.key())
             {
                 put_beside(tx, &other, &other.texts(tx)?, None)?;
-                let message = self.ids.message(&other.id)?;
+                let message = self.shown_message(&other)?;
                 self.displaced.push(message);
+            }
+        }
+        // A statement that stood beside the row of another message (the
+        // one its stated ID named before a copy's name changed hands):
+        // that message is composed without it, and its session summarized
+        // again from its first row.
+        for held in &standing {
+            if let Kept::Beside(Some(beside)) = &held.kept
+                && !rows.contains_key(beside)
+                && let Some((other, session_pk)) = tx
+                    .prepare_cached("SELECT id, session_pk FROM message WHERE pk=?1")?
+                    .query_row([beside], |row| <(String, i64)>::try_from(row))
+                    .optional()?
+            {
+                self.displaced.push(other);
+                self.context.changes.whole_session(session_pk);
             }
         }
         if standing.is_empty() && rows.is_empty() {
@@ -1817,20 +1896,6 @@ impl<'c> CompositionWork<'_, 'c> {
                     self.move_blocks(pk, &value.pieces)?;
                     if before[CONTENT_COLUMNS..] != new_row[CONTENT_COLUMNS..] {
                         self.update_message(pk, &new_row)?;
-                    }
-                    if before[ORDER_COLUMN] != new_row[ORDER_COLUMN] {
-                        // A moved result can change which block answers a
-                        // call: the summaries read what it answered before.
-                        let calls: Vec<String> = tx
-                            .prepare_cached(
-                                "SELECT DISTINCT call_id FROM block
-                                 WHERE message_pk = ?1 AND kind = 'tool_result' AND call_id IS NOT NULL",
-                            )?
-                            .query_map([pk], |row| row.get(0))?
-                            .collect::<rusqlite::Result<_>>()?;
-                        for call in calls {
-                            self.context.changes.call_result(tx, session_pk, &call)?;
-                        }
                     }
                     (pk, true)
                 } else {

@@ -85,14 +85,14 @@ fn for_keys<T>(
 /// under their own IDs, each shown from its own statement: what their
 /// sessions hold for their calls and parents is read once for all of them,
 /// calls are paired among them, and the events that were waiting for one of
-/// them are named in `follows`. Otherwise every call is left to
+/// them are named in `dependents`. Otherwise every call is left to
 /// composition's pairing, and the caller sees to the events.
 pub(in crate::writer) fn write_messages(
     tx: &Connection,
     changes: &ChangeSummary,
     messages: &[NewMessage],
     alone: bool,
-    follows: Dependents<'_>,
+    dependents: Dependents<'_>,
 ) -> Result<Vec<i64>> {
     if messages.is_empty() {
         return Ok(Vec::new());
@@ -270,7 +270,7 @@ pub(in crate::writer) fn write_messages(
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
         )? {
             changes.event(tx, pk)?;
-            follows.events.insert(event);
+            dependents.events.insert(event);
         }
     }
     let mut call_rows = Vec::new();
@@ -313,12 +313,12 @@ pub(in crate::writer) fn write_messages(
     // stored call, or is not that call's first result.
     for &(session_pk, call) in results.keys() {
         if deferred(session_pk, call) {
-            follows.calls.insert((session_pk, call.to_owned()));
+            dependents.calls.insert((session_pk, call.to_owned()));
         }
     }
     for ((session_pk, call), written) in calls {
         let pairing = if deferred(session_pk, call) {
-            follows.calls.insert((session_pk, call.to_owned()));
+            dependents.calls.insert((session_pk, call.to_owned()));
             Pairing::unpaired()
         } else {
             let first = results.get(&(session_pk, call)).and_then(|found| {

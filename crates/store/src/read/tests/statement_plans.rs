@@ -61,13 +61,13 @@ fn the_events_that_state_a_session_are_found_by_the_session() {
 
 #[test]
 fn the_sessions_an_input_states_are_found_by_the_inputs_key() {
-    let plan = plan(&super::super::import_counts::PENDING_IMPORT_SUMMARIES.replace("?1", "'[]'"));
+    let plan = plan(&super::super::import_counts::pending_import_summaries().replace("?1", "'[]'"));
     assert_eq!(scans(&plan), Vec::<String>::new(), "{plan:#?}");
     for search in [
-        "SEARCH e USING INDEX event_input (input_pk=?)",
-        "SEARCH e USING PRIMARY KEY (input_pk=?)",
-        "SEARCH m USING INDEX message_source (input_pk=?)",
-        "SEARCH m USING INDEX message_other_parse_source (input_pk=?)",
+        "SEARCH t USING INDEX event_input (input_pk=?)",
+        "SEARCH t USING PRIMARY KEY (input_pk=?)",
+        "SEARCH t USING INDEX message_source (input_pk=?)",
+        "SEARCH t USING INDEX message_other_parse_source (input_pk=?)",
     ] {
         assert!(plan.iter().any(|step| step.contains(search)), "{plan:#?}");
     }

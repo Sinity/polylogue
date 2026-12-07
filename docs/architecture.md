@@ -423,9 +423,39 @@ store's module documentation, not of this page.
   extended, replaced or removed, the rows of the sessions it states are
   computed again from the parses then present, in the same transaction.
   Nothing is corrected by the difference a step made, so there is no case in
-  which the rows depend on the order of the steps. Recomputing may be
-  confined to the part of a session a step can have changed, on the
-  condition that the result is that of recomputing all of it.
+  which the rows depend on the order of the steps.
+- **An append is composed by itself; every other change composes its
+  sessions whole.** A step that appends to the end of a chain composes the
+  messages and events it states, each with what is computed from it (the
+  events that follow a message, the pairing of its calls), and its sessions
+  are summarized again from the earliest place the step reached. Every
+  other change composes every message, event and link of the sessions it
+  names from the statements present, and starts their summaries again from
+  the first row: a parse replaced by one that states anything else, also by
+  one that fails; a file rewritten or saved back to earlier contents; a
+  second chain stating a message or an event another chain states; a
+  statement withdrawn; a copy's name gaining or losing the session that
+  records it; a chain stating a session after messages of it, or as another
+  kind than before. (A chain's first statement of a session it has stated
+  no message of composes nothing: only the marks of repeated messages are
+  computed again.) A parse replaced by one that states the same (a
+  parser version that reads the chain as the version before it did) changes
+  nothing: the statements are compared one by one, and the rows the
+  replacement removes and writes again by a digest of what they held.
+- **A session is composed whole once for a batch.** The units of one writer
+  batch (each a group of parsed chains) only name the sessions to compose
+  whole; a unit composes what its own statements changed, and the named
+  sessions are composed once before the batch commits and their summaries
+  folded once after it, however many of a session's chains the batch
+  replaced.
+- **What a chain can state is declared once**
+  (`crates/store/src/writer/statements.rs`): each table of chain rows with
+  what its rows are and the columns that name its input, its chain and the
+  sessions a row is about. The changes that are not appends, and the readers
+  that ask which sessions an input states, read that declaration. A test
+  over the schema fails for a table that refers to an input, a chain or a
+  declared table and is neither declared nor listed with the reason it
+  holds no chain's rows.
 - **The rows are the same however many parses state a message** and in
   whatever order they arrived: with every message composed from its
   statements, the same inputs give the same index, row for row

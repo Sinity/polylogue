@@ -326,6 +326,15 @@ fn apply_inner(
         .as_ref()
         .is_some_and(|failure| failure.kind != polylogue_model::ChainFailureKind::Refused)
     {
+        if step.reset {
+            // It starts the chain over: the shapes the parse before it
+            // counted are those of an earlier parse, as after a parse by
+            // another parser version.
+            tx.prepare_cached(
+                "UPDATE field_shape_parse SET active=0 WHERE input_pk=?1 AND chain=?2 AND active=1",
+            )?
+            .execute(params![source.input_pk, source.chain])?;
+        }
         return Ok(());
     }
     if step.parsed_upto < step.start || step.parsed_upto > source.length {

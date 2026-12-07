@@ -63,8 +63,9 @@ struct ChangedMessages {
     /// Sessions pending from their first row: a change the writer does not
     /// describe row by row.
     whole: BTreeSet<i64>,
-    /// Sessions whose facts other chains state than before.
-    facts_stated: BTreeSet<i64>,
+    /// Sessions that another chain began to state: the marks of repeated
+    /// messages are made only in a session a capture states.
+    newly_stated: BTreeSet<i64>,
     /// Messages inserted with their place known: (session, row key).
     inserted: Vec<(i64, Key)>,
     /// Row keys a change reached besides the changed rows' own: (session,
@@ -194,7 +195,8 @@ impl ChangeSummary {
         Ok(())
     }
 
-    /// Records a session whose rows changed in a way not described here.
+    /// Records a session composed whole: every summary of it is computed
+    /// again from its first row, whatever its rows show of the change.
     pub(crate) fn whole_session(&self, pk: i64) {
         self.changed.borrow_mut().whole.insert(pk);
     }
@@ -204,11 +206,12 @@ impl ChangeSummary {
         self.changed.borrow_mut().sessions.insert(pk);
     }
 
-    /// Records that which chains state the session's facts changed: the
-    /// marks of repeated messages are made only in a session a capture
-    /// states, so they are computed again.
-    pub(crate) fn facts_stated(&self, pk: i64) {
-        self.changed.borrow_mut().facts_stated.insert(pk);
+    /// Records that a chain began to state the session's facts, having
+    /// stated none of its messages: nothing shown changes, and the marks
+    /// of repeated messages, which are made only in a session a capture
+    /// states, are computed again.
+    pub(crate) fn newly_stated(&self, pk: i64) {
+        self.changed.borrow_mut().newly_stated.insert(pk);
     }
 
     /// The session joined or left the transcript population. This affects
@@ -275,7 +278,7 @@ impl ChangeSummary {
         for &session in changed.sessions.iter().chain(&changed.whole) {
             lower(session, Key::past_every_row());
         }
-        for &session in &changed.facts_stated {
+        for &session in &changed.newly_stated {
             duplicates.insert(session);
             lower(session, Key::past_every_row());
         }

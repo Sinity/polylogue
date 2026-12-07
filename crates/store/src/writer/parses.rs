@@ -18,11 +18,14 @@ pub(crate) struct ChangedNames {
     pub counter: i64,
     /// Sessions whose parses changed, as stated.
     pub sessions: BTreeSet<String>,
-    /// Sessions to compose whole: which session a copy's name names may
-    /// have changed.
+    /// Sessions to compose whole, by the names statements give them and by
+    /// the sessions those names were shown as when each was named
+    /// ([`ChangedNames::compose_whole`]): every change that is not an
+    /// append to the end of a chain names the sessions it reaches here.
     pub whole: BTreeSet<String>,
-    /// Sessions whose facts a chain began or stopped stating, as stated.
-    pub facts_stated: BTreeSet<String>,
+    /// Sessions a chain began to state before any message of theirs, as
+    /// stated.
+    pub newly_stated: BTreeSet<String>,
     /// Messages whose statements changed, by stated message ID.
     pub messages: BTreeMap<String, super::session_rows::ChangedMessage>,
     /// Events whose statements changed, by stated event ID.
@@ -51,6 +54,22 @@ pub(crate) struct ChangedNames {
     pub inserted: u64,
     /// A stored row read by capture diagnostics was inserted, changed or removed.
     pub capture_counts_changed: bool,
+}
+
+impl ChangedNames {
+    /// Names for whole composition the session statements call `stated`:
+    /// every message, event and link stated under its names is composed
+    /// again from the statements present, and its summaries are computed
+    /// again from its first row. The session the name is shown as now is
+    /// named with it, so the rows it shows are composed whichever session
+    /// the name is shown as when the transaction ends.
+    pub(crate) fn compose_whole(&mut self, tx: &Connection, stated: &str) -> Result<()> {
+        if self.whole.insert(stated.to_owned()) {
+            let shown = super::identity::Identities::new(tx).session(stated)?;
+            self.whole.insert(shown);
+        }
+        Ok(())
+    }
 }
 
 /// The chain a step's rows belong to and what they are written with.
@@ -121,15 +140,14 @@ pub(super) fn position(value: u64) -> Result<i64> {
         .map_err(|_| StoreError::Invalid("a source position exceeds SQLite's integer range".into()))
 }
 
-/// Starts the replacement of a chain's parse: removes its rows in the
-/// tables that are replaced whole ([`super::statements::TABLES`]) and
-/// names what they stated, so the session rows are computed again
-/// ([`super::statements::mark`]). Its message and event statements stay
-/// where they are: the steps that follow compare what they state with
-/// them, and those not stated again are withdrawn when the transaction's
-/// rows are finished ([`ChangedNames::replaced`]). Each thing the chain
-/// stated is composed again by itself, so replacing a chain costs what the
-/// chain holds, whatever else its sessions hold.
+/// Starts the replacement of a chain's parse: what it states is read
+/// ([`super::statements::Named`]), and its rows in the tables that are
+/// replaced whole are removed ([`super::statements::TABLES`]). Its message
+/// and event statements stay where they are: the steps that follow compare
+/// what they state with them, and those not stated again are withdrawn
+/// when the transaction's rows are finished. A replacement that then
+/// states anything else than the parse before it composes every session
+/// either names whole ([`finish_replacement`]).
 pub(crate) fn start_replacement(
     tx: &Connection,
     changes: &crate::change_summary::ChangeSummary,
@@ -137,57 +155,54 @@ pub(crate) fn start_replacement(
     chain: i64,
     touched: &mut ChangedNames,
 ) -> Result<()> {
-    let key = params![input_pk, chain];
-    // What each session's kind was, for the new parse's statements of it.
-    let mut replaced = super::session_rows::Restated::default();
-    for row in tx
-        .prepare_cached(
-            "SELECT session_id,json_extract(session_json,'$.kind') FROM session_parse
-             WHERE input_pk=?1 AND chain=?2",
-        )?
-        .query_map(key, |row| <(String, Option<String>)>::try_from(row))?
+    let scope = super::statements::Scope::ReplacedChain(input_pk, chain);
+    if let std::collections::btree_map::Entry::Vacant(first) =
+        touched.replaced.entry((input_pk, chain))
     {
-        let (session, kind) = row?;
-        replaced.kinds.insert(session, kind);
-    }
-    touched.replaced.insert((input_pk, chain), replaced);
-    super::statements::mark(
-        tx,
-        changes,
-        super::statements::Scope::ReplacedChain(input_pk, chain),
-        touched,
-    )?;
-    // The texts its document statements list are held by them no longer.
-    for id in tx
-        .prepare_cached(
-            "SELECT k.value FROM document_parse p CROSS JOIN json_each(p.text_keys) k
-             WHERE p.input_pk=?1 AND p.chain=?2",
-        )?
-        .query_map(key, |row| row.get::<_, i64>(0))?
-    {
-        touched.released_texts.insert(id?);
-    }
-    crate::writer::fragment::retract(tx, input_pk, chain)?;
-    if !touched.capture_counts_changed {
-        // Skipped counts and other kinds outside capture diagnostics are
-        // still deleted below, but do not change the report's evidence.
-        touched.capture_counts_changed = tx
-            .prepare_cached(concat!(
-                "SELECT EXISTS(SELECT 1 FROM parse_unused WHERE input_pk=?1 AND chain=?2 AND ",
-                crate::read::capture_count_item!(),
-                ")"
-            ))?
-            .query_row(key, |row| row.get(0))?;
+        // A chain that has stated nothing has no parse to replace: what
+        // its first parse states is appended.
+        if !super::statements::states_anything(tx, input_pk, chain)? {
+            return Ok(());
+        }
+        first.insert(super::session_rows::Restated {
+            named: super::statements::Named::read(tx, changes, scope)?,
+            stated: super::statements::stated_outside_rows(tx, input_pk, chain)?,
+            ..Default::default()
+        });
     }
     for declared in super::statements::TABLES
         .iter()
         .filter(|declared| declared.replaced_whole)
     {
-        tx.prepare_cached(&format!(
-            "DELETE FROM {} WHERE input_pk=?1 AND {}=?2",
-            declared.table, declared.chain
-        ))?
-        .execute(key)?;
+        declared.remove(tx, input_pk, chain)?;
+    }
+    Ok(())
+}
+
+/// Ends the replacement of a chain's parse, once the statements it did not
+/// make again are withdrawn (`withdrew` says whether any were): when the
+/// new parse states anything else than the one before it, every session
+/// either names is composed whole and what either states outside sessions
+/// is composed by name. A parse that states the same changes nothing.
+pub(crate) fn finish_replacement(
+    tx: &Connection,
+    changes: &crate::change_summary::ChangeSummary,
+    (input_pk, chain): (i64, i64),
+    restated: super::session_rows::Restated,
+    withdrew: bool,
+    touched: &mut ChangedNames,
+) -> Result<()> {
+    if restated.changed
+        || withdrew
+        || super::statements::stated_outside_rows(tx, input_pk, chain)? != restated.stated
+    {
+        restated.named.changed(tx, touched)?;
+        super::statements::Named::read(
+            tx,
+            changes,
+            super::statements::Scope::ReplacedChain(input_pk, chain),
+        )?
+        .changed(tx, touched)?;
     }
     Ok(())
 }
@@ -195,12 +210,13 @@ pub(crate) fn start_replacement(
 /// A copy's name gained or lost a recording session: the copy and every
 /// session recording the name may now read differently.
 pub(super) fn touch_copy(tx: &Connection, alias: &str, touched: &mut ChangedNames) -> Result<()> {
-    touched.whole.insert(alias.to_owned());
-    for session in tx
+    touched.compose_whole(tx, alias)?;
+    let recording: Vec<String> = tx
         .prepare_cached("SELECT DISTINCT session_id FROM session_alias WHERE alias=?1")?
-        .query_map([alias], |row| row.get::<_, String>(0))?
-    {
-        touched.whole.insert(session?);
+        .query_map([alias], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for session in recording {
+        touched.compose_whole(tx, &session)?;
     }
     Ok(())
 }
@@ -296,18 +312,21 @@ pub(crate) fn write(
         // messages that it no longer holds are gone (`current_message_parse`).
         // Chain numbers do not order chains by recency, so every other chain
         // of the input is composed again.
-        for id in tx
+        let held: Vec<(String, String)> = tx
             .prepare_cached(
-                "SELECT coalesce(stated_id,id) FROM message
-                 WHERE input_pk=?1 AND source_chain<>?2 AND id_kind='content'
-                 UNION ALL SELECT message_id FROM message_other_parse
+                "SELECT coalesce(m.stated_id,m.id), coalesce(m.stated_session,s.id)
+                 FROM message m JOIN session s ON s.pk=m.session_pk
+                 WHERE m.input_pk=?1 AND m.source_chain<>?2 AND m.id_kind='content'
+                 UNION ALL SELECT message_id, session_id FROM message_other_parse
                  WHERE input_pk=?1 AND chain<>?2 AND id_kind='content'",
             )?
             .query_map(params![chain.input_pk, chain.chain], |row| {
-                row.get::<_, String>(0)
+                <(String, String)>::try_from(row)
             })?
-        {
-            touched.messages.entry(id?).or_default();
+            .collect::<rusqlite::Result<_>>()?;
+        for (id, session) in held {
+            touched.messages.entry(id).or_default();
+            touched.compose_whole(tx, &session)?;
         }
     }
     Ok(())
@@ -382,6 +401,9 @@ fn write_sessions(
     step: &ParsePart,
     touched: &mut ChangedNames,
 ) -> Result<()> {
+    let replacing = touched
+        .replaced
+        .contains_key(&(chain.input_pk, chain.chain));
     for session in &step.output.sessions {
         let id = session.id.to_string();
         let stored: Option<String> = tx.scalar_optional(
@@ -415,51 +437,46 @@ fn write_sessions(
                 )?
                 .execute(params![chain.input_pk, chain.chain, id, alias])?;
             }
-            for alias in before.symmetric_difference(&after) {
-                touch_copy(tx, alias, touched)?;
+            // A parse being replaced is compared whole when it ends
+            // ([`finish_replacement`]).
+            if !replacing {
+                for alias in before.symmetric_difference(&after) {
+                    touch_copy(tx, alias, touched)?;
+                }
             }
         }
         // Whether the chain states the session, and with which kind,
         // decides whether its messages' statements come from a main session
-        // and whether the session was explicitly recorded. The chain's
-        // messages of a session it states for the first time, or with
-        // another kind than its stored statement or the parse being
-        // replaced had, are composed again.
-        let key = (chain.input_pk, chain.chain);
-        let replaced = touched
-            .replaced
-            .get_mut(&key)
-            .and_then(|replaced| replaced.kinds.remove(&id));
-        if stored.is_none() {
-            touched.facts_stated.insert(id.clone());
-        }
-        let before = match &stored {
-            Some(stored) => Some(super::session_rows::name(&stored.kind)),
-            None => replaced.flatten(),
-        };
-        if before.as_deref() != Some(super::session_rows::name(&merged.kind).as_str()) {
-            if touched.replaced.contains_key(&key) {
-                // The replaced parse's statements stay until they are
-                // stated again or withdrawn.
-                for held in super::session_rows::message_statements_of_chain(
-                    tx,
-                    chain.input_pk,
-                    chain.chain,
-                )? {
-                    if held.session == id {
-                        touched.messages.entry(held.id).or_default();
-                    }
-                }
-            } else if tx.exists(
-                "SELECT EXISTS(SELECT 1 FROM chain_session_end
-                 WHERE input_pk=?1 AND chain=?2 AND session_id=?3)",
-                params![chain.input_pk, chain.chain, id],
-            )? {
-                for held in super::session_rows::message_statements_of_session(tx, &id)? {
-                    if held.of(chain.input_pk, chain.chain) {
-                        touched.messages.entry(held.id).or_default();
-                    }
-                }
+        // and whether the session was explicitly recorded. A session the
+        // index knows already, stated by the chain for the first time or
+        // with another kind, is composed whole; a session new with this
+        // step has only what the step appends, and a parse being replaced
+        // is compared whole when it ends ([`finish_replacement`]).
+        let kind_before = stored
+            .as_ref()
+            .map(|stored| super::session_rows::name(&stored.kind));
+        if !replacing
+            && kind_before.as_deref() != Some(super::session_rows::name(&merged.kind).as_str())
+            && tx.exists(
+                "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1)",
+                [super::identity::Identities::new(tx).session(&id)?],
+            )?
+        {
+            // The usual first statement comes before any message of the
+            // session: no shown message is composed from this chain yet,
+            // and only the marks of repeated messages follow from who
+            // states the session. Composing the session whole here would
+            // cost a build its length for every chain that states it.
+            if stored.is_none()
+                && !tx.exists(
+                    "SELECT EXISTS(SELECT 1 FROM chain_session_end
+                     WHERE input_pk=?1 AND chain=?2 AND session_id=?3)",
+                    params![chain.input_pk, chain.chain, id],
+                )?
+            {
+                touched.newly_stated.insert(id.clone());
+            } else {
+                touched.compose_whole(tx, &id)?;
             }
         }
         touched.sessions.insert(id);

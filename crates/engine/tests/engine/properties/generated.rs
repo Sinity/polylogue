@@ -245,40 +245,70 @@ fn settle(e: &polylogue_engine::Engine) {
     assert!(report.errors.is_empty(), "{:?}", report.errors);
 }
 
-/// What differs between the index `w` built as its files arrived and one
-/// built by a single pass over the same home, as text; empty when nothing
-/// does. The comparison is the store's own: every table by natural keys,
-/// the full-text terms and the transcript totals. Both archives hold the
-/// same bytes of the same files, so it applies when no file was rewritten
-/// on the way: a rewritten file's earlier contents are a chain only the
-/// first archive holds.
-fn differences_from_one_pass(w: &ClaudeHome, export: Option<&std::path::Path>) -> String {
-    let root = w.dir.path().join("in-one-pass");
-    {
-        let (archive, _lock) = Archive::open_or_create(&root).unwrap();
-        let mut e = polylogue_engine::Engine::new(w.config(64 << 20), archive).unwrap();
-        assert!(e.run_pass().unwrap().errors.is_empty());
-        if let Some(export) = export {
-            let report = e.import(&[export.to_owned()]).unwrap();
-            assert!(report.pass.errors.is_empty());
-            assert!(e.run_pass().unwrap().errors.is_empty());
+/// A second archive over the same home as `w`, which reads it in as few
+/// passes as hold the same bytes: one at the end, and one at each save of
+/// a file that is rewritten on the way, since a rewritten file's earlier
+/// contents are a chain only an archive that read them holds.
+struct InFewPasses {
+    root: std::path::PathBuf,
+    engine: polylogue_engine::Engine,
+    _lock: polylogue_store::ArchiveLock,
+}
+
+impl InFewPasses {
+    fn over(w: &ClaudeHome) -> Self {
+        let root = w.dir.path().join("in-few-passes");
+        let (archive, lock) = Archive::open_or_create(&root).unwrap();
+        Self {
+            engine: polylogue_engine::Engine::new(w.config(64 << 20), archive).unwrap(),
+            root,
+            _lock: lock,
         }
-        settle(&e);
     }
-    let in_one_pass = root.join("index/index.db");
-    for index in [&w.index_db(), &in_one_pass] {
-        assert_eq!(
-            polylogue_store::index_rows::pending(index).unwrap(),
-            (0, 0),
-            "summaries and search are done"
-        );
+
+    fn pass(&mut self) {
+        assert!(self.engine.run_pass().unwrap().errors.is_empty());
     }
-    polylogue_store::index_rows::compare(&in_one_pass, &w.index_db(), 5)
-        .unwrap()
-        .differences
-        .iter()
-        .map(ToString::to_string)
-        .collect()
+
+    /// What differs between the index `w` built as its files arrived and
+    /// this one after its last pass, as text; empty when nothing does. The
+    /// comparison is the store's own: every table by natural keys, the
+    /// full-text terms and the transcript totals.
+    fn differences(mut self, w: &ClaudeHome, export: Option<&std::path::Path>) -> String {
+        self.pass();
+        if let Some(export) = export {
+            let report = self.engine.import(&[export.to_owned()]).unwrap();
+            assert!(report.pass.errors.is_empty());
+            self.pass();
+        }
+        settle(&self.engine);
+        let Self {
+            root,
+            engine,
+            _lock,
+        } = self;
+        drop(engine);
+        let in_few_passes = root.join("index/index.db");
+        for index in [&w.index_db(), &in_few_passes] {
+            assert_eq!(
+                polylogue_store::index_rows::pending(index).unwrap(),
+                (0, 0),
+                "summaries and search are done"
+            );
+        }
+        polylogue_store::index_rows::compare(&in_few_passes, &w.index_db(), 5)
+            .unwrap()
+            .differences
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+}
+
+/// What differs between the index `w` built as its files arrived and one
+/// built by a single pass over the same home.
+fn differences_from_one_pass(w: &ClaudeHome, export: Option<&std::path::Path>) -> String {
+    InFewPasses::over(w).differences(w, export)
 }
 
 /// A ChatGPT export of one conversation in `w`'s directory.
@@ -536,6 +566,7 @@ proptest! {
         idx.sort_by_key(|i| (order[i % order.len()], *i));
         let w = ClaudeHome::new();
         let mut engine = Some(w.engine(64 << 20));
+        let mut in_few_passes = InFewPasses::over(&w);
         for (arrival, i) in idx.iter().enumerate() {
             if let Some((at, group)) = moved
                 && at % idx.len() == arrival
@@ -562,6 +593,7 @@ proptest! {
                 }
                 _ => vec![lines],
             };
+            let saves = contents.len();
             for (n, lines) in contents.into_iter().enumerate() {
                 if n == 0 {
                     w.append(name, &lines.concat());
@@ -569,6 +601,11 @@ proptest! {
                     fs::write(w.file(name), lines.concat()).unwrap();
                 }
                 prop_assert!(e.run_pass().unwrap().errors.is_empty());
+                if saves > 1 {
+                    // The other archive reads these contents too, with
+                    // every file that has arrived so far.
+                    in_few_passes.pass();
+                }
             }
         }
         if let Some((e, _)) = &engine {
@@ -576,9 +613,7 @@ proptest! {
         }
         drop(engine);
         prop_assert_eq!(&view(&w), &whole);
-        if rewritten.is_none() {
-            let export = imported.map(|_| w.dir.path().join("account"));
-            prop_assert_eq!(differences_from_one_pass(&w, export.as_deref()), "");
-        }
+        let export = imported.map(|_| w.dir.path().join("account"));
+        prop_assert_eq!(in_few_passes.differences(&w, export.as_deref()), "");
     }
 }

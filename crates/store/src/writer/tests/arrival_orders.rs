@@ -15,7 +15,7 @@
 //! Each world is stored through the writer under generated schedules and
 //! compared row by row ([`crate::index_rows`]) with one build of its final
 //! parses in the inputs' own order.
-mod reported;
+mod sequences;
 
 use super::*;
 use polylogue_model::bundle::ShownBlocks;
@@ -51,10 +51,14 @@ struct Turn {
     stop: bool,
     model: Option<u8>,
     output_tokens: Option<u64>,
-    /// The message before it is its parent; `true` names it in the copy.
+    /// The message before it is its parent; `true` names it in the other
+    /// session ([`elsewhere`]).
     parent: Option<bool>,
-    /// A result names its call in the copy.
-    call_in_copy: bool,
+    /// A result names its call in the other session.
+    call_elsewhere: bool,
+    /// Its own ID is one of the other session's, while its statement puts
+    /// it in this one.
+    id_elsewhere: bool,
     /// Its call has the ID the tool gave it, not one named after its
     /// message.
     native_call: bool,
@@ -68,9 +72,12 @@ struct Turn {
 #[derive(Debug, Clone)]
 struct StatedEvent {
     after: Option<String>,
-    after_in_copy: bool,
+    /// The message it follows is named in the other session.
+    after_elsewhere: bool,
     ranged: bool,
     at: Option<i64>,
+    /// One of two kinds without meaning, or (2) the mark of where the
+    /// active path ends.
     kind: u8,
     of_input: bool,
 }
@@ -81,6 +88,8 @@ struct Header {
     title: Option<u8>,
     /// The session records the copy as its alias.
     records_copy: bool,
+    /// The session ran in the directory a repository lookup can state.
+    in_directory: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +115,12 @@ struct Part {
     outcomes: Vec<Outcome>,
     /// Facts of another session the part states beside its own.
     other_session: Option<(&'static str, Header)>,
+    /// So many more messages, each a second after the one before from
+    /// 1.001 s on: enough of them put a stored summary state between a
+    /// message at one second and one at two.
+    filler: u16,
+    /// States which repository the directory is, by this remote.
+    repository: Option<u8>,
 }
 
 /// The outcome of the call a message of this name makes.
@@ -114,6 +129,8 @@ struct Outcome {
     name: String,
     native_call: bool,
     failed: bool,
+    /// When the outcome says the call's result came.
+    result_at: Option<i64>,
 }
 
 /// One input's chain.
@@ -131,12 +148,20 @@ struct Input {
     older: Option<Vec<Part>>,
     /// The chain is parsed again into the same parts.
     reparsed: bool,
+    /// Its one part arrives as an export's deliveries: a header, then the
+    /// part as one item.
+    delivered: bool,
+    /// The parse that stands at the end fails at the chain's start: the
+    /// one that replaces the others, or the only one.
+    fails: bool,
 }
 
 /// A file saved several times: its distinct contents, and which of them
 /// each revision holds.
 #[derive(Debug, Clone)]
 struct Rewritten {
+    /// The session it states its rows under: `s` or the copy `c`.
+    session: &'static str,
     contents: Vec<Part>,
     revisions: Vec<usize>,
 }
@@ -181,6 +206,19 @@ impl Schedule {
     }
 }
 
+impl Input {
+    /// Its chain's parse is replaced after its parts arrived.
+    fn replaced(&self) -> bool {
+        self.older.is_some() || self.reparsed
+    }
+}
+
+/// The other of a session and its copy: `s` for the copy `c`, and `c` for
+/// any other session.
+fn elsewhere(session: &str) -> &'static str {
+    if session == "c" { "s" } else { "c" }
+}
+
 impl World {
     /// The world as one build of its final parses states it.
     fn settled(&self) -> Self {
@@ -197,7 +235,7 @@ impl World {
         let mut found = Vec::new();
         for (n, input) in self.inputs.iter().enumerate() {
             found.extend((0..input.parts.len()).map(|part| Op::Part { input: n, part }));
-            if !input.parts.is_empty() && (input.older.is_some() || input.reparsed) {
+            if !input.parts.is_empty() && input.replaced() {
                 found.push(Op::Replace { input: n });
             }
         }
@@ -328,7 +366,10 @@ fn message(session: &str, names: &[&str], turn: &Turn) -> (Message, Option<Shown
         "",
         turn.stop.then_some("end_turn"),
     );
-    let in_copy = |copy: bool| if copy { "c" } else { session };
+    let in_copy = |other: bool| if other { elsewhere(session) } else { session };
+    if turn.id_elsewhere {
+        message.id = message_id(elsewhere(session), &turn.name);
+    }
     message.blocks = match &turn.body {
         Body::Text(text) => vec![Block::Text {
             text: format!("{} as source text {text}", turn.name),
@@ -347,7 +388,7 @@ fn message(session: &str, names: &[&str], turn: &Turn) -> (Message, Option<Shown
         Body::Result => vec![Block::ToolResult {
             reported_duration_ms: None,
             call_id: Some(call_id(
-                in_copy(turn.call_in_copy),
+                in_copy(turn.call_elsewhere),
                 before.unwrap_or(&turn.name),
                 turn.native_call,
             )),
@@ -370,26 +411,39 @@ fn message(session: &str, names: &[&str], turn: &Turn) -> (Message, Option<Shown
     (message, None)
 }
 
-fn event(session: &str, n: usize, follows: &StatedEvent) -> Event {
+fn event(session: &str, n: usize, stated: &StatedEvent) -> Event {
     let range = (10 * n as u64, 10 * n as u64 + 5);
     Event {
-        session: (!follows.of_input).then(|| session_id(session)),
-        kind: format!("kind-{}", follows.kind),
-        at: follows.at.and_then(Timestamp::from_unix_ms),
-        at_quality: if follows.at.is_some() {
+        session: (!stated.of_input).then(|| session_id(session)),
+        kind: if stated.kind == 2 {
+            "active_leaf".to_owned()
+        } else {
+            format!("kind-{}", stated.kind)
+        },
+        at: stated.at.and_then(Timestamp::from_unix_ms),
+        at_quality: if stated.at.is_some() {
             polylogue_model::TimeQuality::Intrinsic
         } else {
             polylogue_model::TimeQuality::Unknown
         },
-        at_precision: follows.at.map(|_| polylogue_model::Precision::Instant),
+        at_precision: stated.at.map(|_| polylogue_model::Precision::Instant),
         at_until: None,
-        after: follows
+        after: stated
             .after
             .as_ref()
-            .filter(|_| !follows.of_input)
-            .map(|name| message_id(if follows.after_in_copy { "c" } else { session }, name)),
-        range: (follows.ranged || follows.of_input).then_some(range),
-        data: json!({"kind": follows.kind}),
+            .filter(|_| !stated.of_input)
+            .map(|name| {
+                message_id(
+                    if stated.after_elsewhere {
+                        elsewhere(session)
+                    } else {
+                        session
+                    },
+                    name,
+                )
+            }),
+        range: (stated.ranged || stated.of_input).then_some(range),
+        data: json!({"kind": stated.kind}),
     }
 }
 
@@ -427,9 +481,19 @@ fn reading(
     let names = names_of(input);
     let mut selections = BTreeMap::new();
     let mut order = BTreeMap::new();
+    let filler: Vec<Turn> = (0..part.filler)
+        .map(|n| {
+            turn(
+                &format!("f{n:03}"),
+                Some(1_001 + i64::from(n)),
+                Body::Text(0),
+            )
+        })
+        .collect();
     let rows = part
         .turns
         .iter()
+        .chain(&filler)
         .enumerate()
         .map(|(n, turn)| {
             let (message, selection) = message(session, names, turn);
@@ -474,6 +538,9 @@ fn reading(
         if header.records_copy && session != "c" {
             facts.aliases.push(session_id("c"));
         }
+        if header.in_directory {
+            facts.cwd.push("/work/project".into());
+        }
         output.sessions.push(facts);
     }
     if let Some((other, header)) = &part.other_session
@@ -490,7 +557,7 @@ fn reading(
         .events
         .iter()
         .enumerate()
-        .map(|(n, follows)| event(session, n, follows))
+        .map(|(n, stated)| event(session, n, stated))
         .collect();
     output.documents = part
         .documents
@@ -522,7 +589,7 @@ fn reading(
         .iter()
         .enumerate()
         .map(|(n, outcome)| polylogue_model::batch::BackgroundUpdate {
-            result_at: None,
+            result_at: outcome.result_at.and_then(Timestamp::from_unix_ms),
             result_at_evidence: Default::default(),
             reported_duration_ms: None,
             session: session_id(session),
@@ -536,8 +603,43 @@ fn reading(
             output_file: None,
         })
         .collect();
-    step.counts = counts((part.turns.len() + part.documents.len()) as u64);
+    output.repo_lookups = part
+        .repository
+        .iter()
+        .map(|remote| polylogue_model::batch::RepoLookup {
+            path: "/work/project".into(),
+            remote: Some(format!("https://example.invalid/remote-{remote}")),
+            root_commits: vec![format!("{remote:040}")],
+        })
+        .collect();
+    step.counts = counts((part.turns.len() + filler.len() + part.documents.len()) as u64);
     read
+}
+
+/// A part as an export's callbacks deliver it: the container's header, then
+/// the part as one item of it.
+fn delivered(mut item: ParsePart) -> Vec<ParsePart> {
+    use polylogue_model::batch::{ExportDelivery, ExportDeliverySource};
+    let mut header = ParsePart::new(Output::default(), RecordCounts::default(), 0..0, false);
+    header.parse_version = item.parse_version.clone();
+    header.reset = true;
+    header
+        .seal_export(
+            0,
+            ExportDeliverySource::ContainerHeader,
+            ExportDelivery::seed(),
+        )
+        .unwrap();
+    // An item moves no byte cursor: the container's end does.
+    item.reset = false;
+    (item.start, item.parsed_upto, item.at_end) = (0, 0, false);
+    item.seal_export(
+        1,
+        ExportDeliverySource::Item { start: 0, end: 100 },
+        header.delivery.as_ref().unwrap().prefix_hash,
+    )
+    .unwrap();
+    vec![header, item]
 }
 
 /// The bytes of one step of an input: an imported input is named by them.
@@ -605,23 +707,73 @@ impl Build<'_> {
         )
     }
 
+    /// The parse that fails at the start of the input's chain.
+    fn failure(&self, input: usize) -> Batch {
+        let mut read = self.part(input, 0, false);
+        read.parse = vec![ParsePart::failed(
+            0..100,
+            polylogue_model::ChainFailure::malformed("an invalid record"),
+        )];
+        read
+    }
+
     fn arrive(&mut self, op: Op) {
         match op {
             Op::Part { input, part } => {
-                let read = self.part(input, part, true);
-                let name = self.world.inputs[input].name;
+                let of = &self.world.inputs[input];
+                let mut read = if of.fails && !of.replaced() {
+                    self.failure(input)
+                } else {
+                    self.part(input, part, true)
+                };
+                if of.delivered && read.parse[0].failure.is_none() {
+                    // An export's deliveries cannot change under one
+                    // parser version: the parse it is replaced by is
+                    // another version's.
+                    if of.older.is_some() {
+                        read.parse[0].parse_version = "synthetic=0".into();
+                    }
+                    read.parse = delivered(read.parse.remove(0));
+                }
+                let name = of.name;
                 self.w
                     .store_reading(read.clone(), Some(&bytes(name, 100 * part as u64)))
                     .unwrap();
                 self.parsed.entry(input).or_default().push(read);
             }
             Op::Replace { input } => {
-                let mut parts: Vec<Batch> = (0..self.world.inputs[input].parts.len())
+                let of = &self.world.inputs[input];
+                if of.fails || of.delivered {
+                    // The chain is read again from its start, as catch-up
+                    // does: the parser fails there, or the export's
+                    // deliveries arrive again.
+                    let mut again = if of.fails {
+                        self.failure(input)
+                    } else {
+                        let mut read = self.part(input, 0, false);
+                        read.parse = delivered(read.parse.remove(0));
+                        read
+                    };
+                    again.change = Change::Reparse { chain: 1 };
+                    again.observation = None;
+                    let results = self
+                        .w
+                        .writer
+                        .store_group(vec![crate::staging::PreparedBatch {
+                            batch: again.clone(),
+                            files: Vec::new(),
+                        }])
+                        .unwrap();
+                    assert!(results.iter().all(Result::is_ok), "{results:?}");
+                    self.parsed.insert(input, vec![again]);
+                    return;
+                }
+                let mut parts: Vec<Batch> = (0..of.parts.len())
                     .map(|part| self.part(input, part, false))
                     .collect();
                 let mut parse = Replacement::new().unwrap();
-                for part in &mut parts {
-                    parse.push(&mut part.parse[0]).unwrap();
+                for step in parts.iter_mut().flat_map(|part| &mut part.parse) {
+                    parse.push(step).unwrap();
                 }
                 self.w
                     .writer
@@ -642,8 +794,14 @@ impl Build<'_> {
                     back.change = Change::Rewritten;
                     self.w.commit_source(back, &stored).unwrap();
                 } else {
-                    let mut read =
-                        reading("r", Route::Live, "s", false, 0, &file.contents[contents]);
+                    let mut read = reading(
+                        "r",
+                        Route::Live,
+                        file.session,
+                        false,
+                        0,
+                        &file.contents[contents],
+                    );
                     if n > 0 {
                         read.change = Change::Rewritten;
                     }
@@ -674,7 +832,7 @@ impl Build<'_> {
             }
             for parts in self.parsed.values() {
                 let mut whole = parts[0].clone();
-                whole.parse = parts.iter().map(|part| part.parse[0].clone()).collect();
+                whole.parse = parts.iter().flat_map(|part| part.parse.clone()).collect();
                 whole.length = 100 * parts.len() as u64;
                 whole.change = Change::Reparse { chain: 1 };
                 whole.observation = None;
@@ -697,7 +855,7 @@ impl Build<'_> {
 
 /// Stores the world through the writer: `ops` in order with what `around`
 /// puts between them.
-fn stored(world: &World, ops: &[Op], around: &Schedule) -> TestArchive {
+fn stored(world: &World, ops: &[Op], schedule: &Schedule) -> TestArchive {
     let mut build = Build {
         world,
         w: test_archive(),
@@ -705,16 +863,16 @@ fn stored(world: &World, ops: &[Op], around: &Schedule) -> TestArchive {
         contents: BTreeMap::new(),
     };
     for (n, op) in ops.iter().enumerate() {
-        if let Some((at, group)) = around.recompute
+        if let Some((at, group)) = schedule.recompute
             && at % ops.len() == n
         {
             build = build.recompute(group);
         }
         build.arrive(*op);
-        if around.flush[n % around.flush.len()] {
+        if schedule.flush[n % schedule.flush.len()] {
             flushed(&build.w);
             assert_custody(&build.w, &format!("after {op:?} of {ops:?}"));
-            if around.derive[n % around.derive.len()] {
+            if schedule.derive[n % schedule.derive.len()] {
                 build.w.writer.derive().unwrap();
             }
         }
@@ -777,7 +935,8 @@ fn turn(name: &str, at: Option<i64>, body: Body) -> Turn {
         model: None,
         output_tokens: None,
         parent: None,
-        call_in_copy: false,
+        call_elsewhere: false,
+        id_elsewhere: false,
         native_call: false,
         order: 0,
     }
@@ -788,6 +947,7 @@ fn header() -> Option<Header> {
         subagent: false,
         title: None,
         records_copy: false,
+        in_directory: false,
     })
 }
 
@@ -808,13 +968,15 @@ fn input(name: &'static str, route: Route, parts: Vec<Part>) -> Input {
         parts,
         older: None,
         reparsed: false,
+        delivered: false,
+        fails: false,
     }
 }
 
 fn event_after(after: Option<&str>, ranged: bool, at: Option<i64>, kind: u8) -> StatedEvent {
     StatedEvent {
         after: after.map(str::to_owned),
-        after_in_copy: false,
+        after_elsewhere: false,
         ranged,
         at,
         kind,
@@ -1027,6 +1189,7 @@ fn a_message_the_rewrite_dropped_is_not_shown_when_the_older_contents_are_parsed
                 kept(&[("user-01-0", 2_000), ("t0", 3_000)]),
             ],
             revisions: vec![0, 1],
+            session: "s",
         }),
     };
     let (first, rewrite, events) = (Op::Contents(0), Op::Contents(1), part(0, 0));
@@ -1078,6 +1241,7 @@ fn a_copys_message_is_shown_in_the_session_that_names_the_copy_in_either_order()
                         subagent: false,
                         title: None,
                         records_copy: true,
+                        in_directory: false,
                     }),
                     ..Part::default()
                 }],
@@ -1109,36 +1273,135 @@ const SHARED: &[&str] = &["t0", "t1", "t2", "t3"];
 /// content, and two the other inputs state too.
 const IN_THE_FILE: &[&str] = &["user-00-0", "user-01-0", "t0", "t1"];
 
-fn body() -> impl Strategy<Value = Body> {
+/// How often a generated world takes each of its rarer shapes. Every world
+/// comes from the one generator; a family of worlds turns some of these up,
+/// so shapes that need several rare things together are generated often.
+#[derive(Debug, Clone, Copy)]
+struct Odds {
+    /// Of ten bodies and twice this many, how many are a call, and how
+    /// many a result.
+    calls: u32,
+    timed: f64,
+    /// A timed turn has the time its place among the names gives it.
+    in_order: f64,
+    parent: f64,
+    /// A name (a parent, a followed message, a call, a message's own ID)
+    /// is in the other session.
+    elsewhere: f64,
+    /// An event marks where the active path ends.
+    path_marker: f64,
+    records_copy: f64,
+    /// An input states its rows under the copy.
+    in_copy: f64,
+    /// The rewritten file states its rows under the copy.
+    file_in_copy: f64,
+    /// A part reports outcomes of background calls.
+    outcomes: f64,
+    /// One input holds several hundred more messages.
+    long: f64,
+    /// A second session records the copy.
+    claimed: f64,
+    /// A part's turns are a call and its result by turns, as their places
+    /// among the names give them.
+    paired: f64,
+    /// An event follows one of the messages every input can state.
+    follows_stated: f64,
+    /// A part states at least this many events.
+    events: usize,
+    /// The live file's times are a second later than the other inputs'
+    /// times for the same messages.
+    live_later: f64,
+}
+
+const GENERAL: Odds = Odds {
+    calls: 1,
+    timed: 0.5,
+    in_order: 0.3,
+    parent: 0.3,
+    elsewhere: 0.17,
+    path_marker: 0.2,
+    records_copy: 0.17,
+    in_copy: 0.3,
+    file_in_copy: 0.2,
+    outcomes: 0.2,
+    long: 0.03,
+    claimed: 0.17,
+    paired: 0.0,
+    follows_stated: 0.3,
+    events: 0,
+    live_later: 0.1,
+};
+/// A file rewritten and saved back under a copy the session records, with
+/// marks of the active path.
+const A_COPYS_FILE: Odds = Odds {
+    timed: 0.9,
+    path_marker: 0.8,
+    records_copy: 0.8,
+    in_copy: 0.1,
+    file_in_copy: 0.9,
+    claimed: 0.03,
+    follows_stated: 0.9,
+    events: 1,
+    ..GENERAL
+};
+/// Calls, their results, the outcomes reported for them, and enough
+/// messages between a call and its result for a stored summary state.
+const BACKGROUND_CALLS: Odds = Odds {
+    calls: 3,
+    timed: 0.95,
+    in_order: 0.9,
+    in_copy: 0.05,
+    outcomes: 0.8,
+    long: 0.7,
+    claimed: 0.03,
+    paired: 0.7,
+    live_later: 0.8,
+    ..GENERAL
+};
+/// Sessions whose rows name each other's messages.
+const ACROSS_SESSIONS: Odds = Odds {
+    parent: 0.8,
+    elsewhere: 0.5,
+    path_marker: 0.6,
+    in_copy: 0.5,
+    claimed: 0.4,
+    ..GENERAL
+};
+
+fn body(odds: Odds) -> impl Strategy<Value = Body> {
     prop_oneof![
         4 => Just(Body::Text(0)),
         3 => Just(Body::Text(1)),
         1 => Just(Body::Nothing),
-        1 => Just(Body::Call),
-        1 => Just(Body::Result),
+        odds.calls => Just(Body::Call),
+        odds.calls => Just(Body::Result),
         2 => prop::sample::subsequence(vec![0u64, 1, 2, 3], 1..=4).prop_map(Body::Blocks),
     ]
 }
 
 fn rarely() -> impl Strategy<Value = bool> {
-    prop_oneof![5 => Just(false), 1 => Just(true)]
+    prop::bool::weighted(1.0 / 6.0)
 }
 
-fn times() -> impl Strategy<Value = Option<i64>> {
-    prop::option::of(prop::sample::select(vec![1_000i64, 2_000, 3_000]))
-}
-
-fn turns(names: &'static [&'static str]) -> impl Strategy<Value = Vec<Turn>> {
+fn turns(names: &'static [&'static str], odds: Odds) -> impl Strategy<Value = Vec<Turn>> {
     prop::collection::vec(
         (
             any::<bool>(),
-            times(),
-            body(),
+            (
+                prop::bool::weighted(odds.timed),
+                prop::bool::weighted(odds.in_order),
+                prop::sample::select(vec![1_000i64, 2_000, 3_000]),
+            ),
+            (body(odds), prop::bool::weighted(odds.paired)),
             any::<bool>(),
             prop::option::weighted(0.3, 0u8..2),
             prop::option::weighted(0.3, 1u64..3),
-            prop::option::weighted(0.3, rarely()),
-            (rarely(), rarely()),
+            prop::option::weighted(odds.parent, prop::bool::weighted(odds.elsewhere)),
+            (
+                prop::bool::weighted(odds.elsewhere),
+                rarely(),
+                prop::bool::weighted(odds.elsewhere / 2.0),
+            ),
             0u64..8,
         ),
         names.len(),
@@ -1147,32 +1410,47 @@ fn turns(names: &'static [&'static str]) -> impl Strategy<Value = Vec<Turn>> {
         names
             .iter()
             .zip(stated)
-            .filter(|(_, (held, ..))| *held)
+            .enumerate()
+            .filter(|(_, (_, (held, ..)))| *held)
             .map(
                 |(
-                    name,
+                    place,
                     (
-                        _,
-                        at,
-                        body,
-                        stop,
-                        model,
-                        output_tokens,
-                        parent,
-                        (call_in_copy, native_call),
-                        order,
+                        name,
+                        (
+                            _,
+                            (timed, in_order, time),
+                            (body, paired),
+                            stop,
+                            model,
+                            output_tokens,
+                            parent,
+                            (call_elsewhere, native_call, id_elsewhere),
+                            order,
+                        ),
                     ),
                 )| {
                     Turn {
                         name: (*name).to_owned(),
                         content_named: name.starts_with("user-"),
-                        at,
-                        body,
+                        at: timed.then(|| {
+                            if in_order {
+                                1_000 * (place as i64 + 1).min(3)
+                            } else {
+                                time
+                            }
+                        }),
+                        body: match (paired, place % 2) {
+                            (false, _) => body,
+                            (true, 0) => Body::Call,
+                            (true, _) => Body::Result,
+                        },
                         stop,
                         model,
                         output_tokens,
                         parent,
-                        call_in_copy,
+                        call_elsewhere,
+                        id_elsewhere,
                         native_call,
                         order,
                     }
@@ -1182,34 +1460,50 @@ fn turns(names: &'static [&'static str]) -> impl Strategy<Value = Vec<Turn>> {
     })
 }
 
-fn events(names: &'static [&'static str]) -> impl Strategy<Value = Vec<StatedEvent>> {
+fn events(names: &'static [&'static str], odds: Odds) -> impl Strategy<Value = Vec<StatedEvent>> {
     let followed: Vec<Option<String>> = names
         .iter()
         .chain(&["stated-by-nothing"])
         .map(|name| Some((*name).to_owned()))
         .chain([None])
         .collect();
+    let stated: Vec<Option<String>> = names
+        .iter()
+        .filter(|name| SHARED.contains(name))
+        .map(|name| Some((*name).to_owned()))
+        .collect();
     prop::collection::vec(
         (
-            prop::sample::select(followed),
-            rarely(),
+            (
+                prop::sample::select(followed),
+                prop::sample::select(stated),
+                prop::bool::weighted(odds.follows_stated),
+            ),
+            prop::bool::weighted(odds.elsewhere),
             any::<bool>(),
             prop::option::of(prop::sample::select(vec![1_500i64, 2_500])),
-            0u8..2,
+            (prop::bool::weighted(odds.path_marker), 0u8..2),
             rarely(),
         ),
-        0..3,
+        odds.events..3,
     )
     .prop_map(|events| {
         events
             .into_iter()
             .map(
-                |(after, after_in_copy, ranged, at, kind, of_input)| StatedEvent {
-                    after,
-                    after_in_copy,
+                |(
+                    (any, stated, follows_stated),
+                    after_elsewhere,
                     ranged,
                     at,
-                    kind,
+                    (path_marker, kind),
+                    of_input,
+                )| StatedEvent {
+                    after: if follows_stated { stated } else { any },
+                    after_elsewhere,
+                    ranged,
+                    at,
+                    kind: if path_marker { 2 } else { kind },
                     of_input,
                 },
             )
@@ -1217,14 +1511,19 @@ fn events(names: &'static [&'static str]) -> impl Strategy<Value = Vec<StatedEve
     })
 }
 
-fn stated_part(names: &'static [&'static str]) -> impl Strategy<Value = Part> {
+fn stated_part(names: &'static [&'static str], odds: Odds) -> impl Strategy<Value = Part> {
     (
-        turns(names),
+        turns(names, odds),
         prop::option::weighted(
             0.8,
-            (rarely(), prop::option::weighted(0.4, 0u8..2), rarely()),
+            (
+                rarely(),
+                prop::option::weighted(0.4, 0u8..2),
+                prop::bool::weighted(odds.records_copy),
+                any::<bool>(),
+            ),
         ),
-        events(names),
+        events(names, odds),
         prop::collection::vec(
             (
                 0u8..2,
@@ -1235,50 +1534,66 @@ fn stated_part(names: &'static [&'static str]) -> impl Strategy<Value = Part> {
         ),
         rarely(),
         rarely(),
-        prop_oneof![
-            4 => Just(Vec::new()),
-            1 => prop::collection::vec(
-                (prop::sample::select(SHARED.to_vec()), rarely(), any::<bool>()),
+        prop::option::weighted(
+            odds.outcomes,
+            prop::collection::vec(
+                (
+                    prop::sample::select(SHARED.to_vec()),
+                    rarely(),
+                    any::<bool>(),
+                    prop::option::of(prop::sample::select(vec![2_500i64, 3_500])),
+                ),
                 1..4,
             ),
-        ],
-        prop::option::weighted(0.1, prop::option::weighted(0.5, 0u8..2)),
+        ),
+        (
+            prop::option::weighted(0.1, prop::option::weighted(0.5, 0u8..2)),
+            prop::option::weighted(0.2, 0u8..2),
+        ),
     )
         .prop_map(
-            |(turns, header, events, documents, link, ordered, outcomes, other)| Part {
-                turns,
-                header: header.map(|(subagent, title, records_copy)| Header {
-                    subagent,
-                    title,
-                    records_copy,
-                }),
-                events,
-                documents: documents
-                    .into_iter()
-                    .map(|(id, text, time)| Doc { id, text, time })
-                    .collect(),
-                link,
-                ordered,
-                outcomes: outcomes
-                    .into_iter()
-                    .map(|(name, native_call, failed)| Outcome {
-                        name: name.to_owned(),
-                        native_call,
-                        failed,
-                    })
-                    .collect(),
-                // Facts of `s` stated beside the part's own session: its
-                // session is then one that `s` can record as a copy.
-                other_session: other.map(|title| {
-                    (
-                        "s",
-                        Header {
-                            subagent: false,
-                            title,
-                            records_copy: false,
-                        },
-                    )
-                }),
+            |(turns, header, events, documents, link, ordered, outcomes, (other, repository))| {
+                Part {
+                    turns,
+                    header: header.map(|(subagent, title, records_copy, in_directory)| Header {
+                        subagent,
+                        title,
+                        records_copy,
+                        in_directory,
+                    }),
+                    events,
+                    documents: documents
+                        .into_iter()
+                        .map(|(id, text, time)| Doc { id, text, time })
+                        .collect(),
+                    link,
+                    ordered,
+                    outcomes: outcomes
+                        .into_iter()
+                        .flatten()
+                        .map(|(name, native_call, failed, result_at)| Outcome {
+                            name: name.to_owned(),
+                            native_call,
+                            failed,
+                            result_at,
+                        })
+                        .collect(),
+                    // Facts of `s` stated beside the part's own session: its
+                    // session is then one that `s` can record as a copy.
+                    other_session: other.map(|title| {
+                        (
+                            "s",
+                            Header {
+                                subagent: false,
+                                title,
+                                records_copy: false,
+                                in_directory: false,
+                            },
+                        )
+                    }),
+                    filler: 0,
+                    repository,
+                }
             },
         )
 }
@@ -1287,45 +1602,75 @@ fn stated_input(
     name: &'static str,
     route: Route,
     parts: usize,
+    odds: Odds,
 ) -> impl Strategy<Value = Option<Input>> {
     prop::option::weighted(
         0.75,
         (
-            prop_oneof![5 => Just("s"), 2 => Just("c")],
+            prop::bool::weighted(odds.in_copy),
             rarely(),
-            prop::collection::vec(stated_part(SHARED), 1..=parts),
-            prop::collection::vec(stated_part(SHARED), parts),
+            prop::collection::vec(stated_part(SHARED, odds), 1..=parts),
+            prop::collection::vec(stated_part(SHARED, odds), parts),
             rarely(),
             rarely(),
+            rarely(),
+            prop::bool::weighted(odds.live_later),
         )
             .prop_map(
-                move |(session, repeats, parts, older, parsed_before, reparsed)| Input {
-                    name,
-                    route,
-                    session,
+                move |(
+                    in_copy,
                     repeats,
-                    older: parsed_before.then(|| older[..parts.len()].to_vec()),
-                    parts,
+                    mut parts,
+                    older,
+                    parsed_before,
                     reparsed,
+                    fails,
+                    later,
+                )| {
+                    if later && route == Route::Live {
+                        for turn in parts.iter_mut().flat_map(|part| &mut part.turns) {
+                            turn.at = turn.at.map(|at| at + 1_000);
+                        }
+                    }
+                    // An export arrives as deliveries, and a parse that
+                    // fails does so at the start of its chain: each is one
+                    // part.
+                    let delivered = route == Route::Export;
+                    if delivered || fails {
+                        parts.truncate(1);
+                    }
+                    Input {
+                        name,
+                        route,
+                        session: if in_copy { "c" } else { "s" },
+                        repeats,
+                        older: parsed_before.then(|| older[..parts.len()].to_vec()),
+                        parts,
+                        reparsed,
+                        delivered,
+                        fails,
+                    }
                 },
             ),
     )
 }
 
-fn world() -> impl Strategy<Value = World> {
+fn world(odds: Odds) -> impl Strategy<Value = World> {
     (
-        stated_input("a", Route::Live, 2),
-        stated_input("b", Route::Capture, 2),
-        stated_input("b2", Route::Capture, 1),
-        stated_input("b3", Route::Capture, 1),
-        stated_input("x", Route::Export, 1),
+        stated_input("a", Route::Live, 2, odds),
+        stated_input("b", Route::Capture, 2, odds),
+        stated_input("b2", Route::Capture, 1, odds),
+        stated_input("b3", Route::Capture, 1, odds),
+        stated_input("x", Route::Export, 1, odds),
         // A second session that records the copy: the copy then belongs to
-        // neither.
-        rarely(),
+        // neither when `s` records it too.
+        prop::bool::weighted(odds.claimed),
+        prop::bool::weighted(odds.long),
         prop::option::weighted(
             0.5,
             (
-                prop::collection::vec(stated_part(IN_THE_FILE), 3),
+                prop::bool::weighted(odds.file_in_copy),
+                prop::collection::vec(stated_part(IN_THE_FILE, odds), 3),
                 prop::sample::select(vec![
                     vec![0usize, 1],
                     vec![0, 1, 0],
@@ -1338,7 +1683,7 @@ fn world() -> impl Strategy<Value = World> {
             ),
         ),
     )
-        .prop_map(|(a, b, b2, b3, x, claimed_twice, rewritten)| {
+        .prop_map(|(a, b, b2, b3, x, claimed_twice, long, rewritten)| {
             let mut inputs: Vec<Input> = [a, b, b2, b3, x].into_iter().flatten().collect();
             if claimed_twice {
                 inputs.push(Input {
@@ -1351,20 +1696,110 @@ fn world() -> impl Strategy<Value = World> {
                                 subagent: false,
                                 title: None,
                                 records_copy: true,
+                                in_directory: false,
                             }),
                             ..Part::default()
                         }],
                     )
                 });
             }
+            if long {
+                inputs.push(input(
+                    "f",
+                    Route::Capture,
+                    vec![Part {
+                        filler: 520,
+                        ..Part::default()
+                    }],
+                ));
+            }
             World {
                 inputs,
-                rewritten: rewritten.map(|(contents, revisions)| Rewritten {
+                rewritten: rewritten.map(|(in_copy, contents, revisions)| Rewritten {
+                    session: if in_copy { "c" } else { "s" },
                     contents,
                     revisions,
                 }),
             }
         })
+}
+
+fn worlds() -> impl Strategy<Value = World> {
+    prop_oneof![
+        5 => world(GENERAL),
+        1 => world(A_COPYS_FILE),
+        1 => world(BACKGROUND_CALLS),
+        1 => world(ACROSS_SESSIONS),
+    ]
+}
+
+/// One generated case: a world, the order its arrivals take, and what
+/// happens around them.
+type Case = (
+    World,
+    Vec<u32>,
+    Vec<bool>,
+    Vec<bool>,
+    Option<(usize, &'static str)>,
+);
+
+fn case() -> impl Strategy<Value = Case> {
+    (
+        worlds(),
+        prop::collection::vec(any::<u32>(), 16),
+        prop::collection::vec(any::<bool>(), 8),
+        prop::collection::vec(any::<bool>(), 8),
+        prop::option::of((
+            0usize..16,
+            prop::sample::select(vec!["parse", "summary", "live", "capture_facts", "search"]),
+        )),
+    )
+}
+
+/// The world stored in the generated order, under the generated schedule
+/// and with the summaries derived after every arrival, and in the reverse
+/// of its inputs' order without a flush between, holds the rows of one
+/// build of its final parses.
+fn same_rows_in_any_order(
+    (world, priorities, flush, derive, recompute): Case,
+) -> std::result::Result<(), TestCaseError> {
+    prop_assume!(!world.ops().is_empty());
+    let reference = built_once(&world);
+    let order = world.ops_by(&priorities);
+    let reversed: Vec<u32> = (0..16).rev().collect();
+    for (order, schedule) in [
+        (
+            order.clone(),
+            Schedule {
+                flush,
+                derive,
+                recompute,
+            },
+        ),
+        // The same order with the summaries derived after every arrival:
+        // a summary computed before a later arrival is what goes stale.
+        (
+            order,
+            Schedule {
+                flush: vec![true],
+                derive: vec![true],
+                recompute: None,
+            },
+        ),
+        (
+            world.ops_by(&reversed),
+            Schedule {
+                flush: vec![false],
+                derive: vec![false],
+                recompute: None,
+            },
+        ),
+    ] {
+        let other = stored(&world, &order, &schedule);
+        let found = differences(&reference, &other);
+        prop_assert!(found.is_empty(), "{:?}, {:?}\n{}", order, schedule, found);
+    }
+    Ok(())
 }
 
 proptest! {
@@ -1373,30 +1808,59 @@ proptest! {
     /// A generated world stored under any schedule holds the rows of one
     /// build of its final parses.
     #[test]
-    fn any_arrival_order_and_division_gives_the_same_rows(
-        world in world(),
-        priorities in prop::collection::vec(any::<u32>(), 16),
-        flush in prop::collection::vec(any::<bool>(), 8),
-        derive in prop::collection::vec(any::<bool>(), 8),
-        recompute in prop::option::of((
-            0usize..16,
-            prop::sample::select(vec!["parse", "summary", "live", "capture_facts", "search"]),
-        )),
-    ) {
-        prop_assume!(!world.ops().is_empty());
-        let reference = built_once(&world);
-        let order = world.ops_by(&priorities);
-        let reversed: Vec<u32> = (0..16).rev().collect();
-        for (order, around) in [
-            (order, Schedule { flush, derive, recompute }),
-            (
-                world.ops_by(&reversed),
-                Schedule { flush: vec![false], derive: vec![false], recompute: None },
-            ),
-        ] {
-            let other = stored(&world, &order, &around);
-            let found = differences(&reference, &other);
-            prop_assert!(found.is_empty(), "{:?}, {:?}\n{}", order, around, found);
-        }
+    fn any_arrival_order_and_division_gives_the_same_rows(case in case()) {
+        same_rows_in_any_order(case)?;
     }
+}
+
+/// The same property over two thousand cases, on every core.
+fn two_thousand_generated_worlds_give_the_same_rows_in_any_order() {
+    // Each case holds archives open, with their files: many at once pass a
+    // process's usual limit on open files, which is raised to the most the
+    // process may have.
+    let mut files = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+    files.current = files.maximum;
+    rustix::process::setrlimit(rustix::process::Resource::Nofile, files).unwrap();
+    let threads = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    let cases = 2_000u32.div_ceil(threads as u32);
+    std::thread::scope(|scope| {
+        let runs: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(move || {
+                    let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+                        cases,
+                        failure_persistence: None,
+                        ..ProptestConfig::default()
+                    });
+                    runner
+                        .run(&case(), same_rows_in_any_order)
+                        .map_err(|error| error.to_string())
+                })
+            })
+            .collect();
+        let failed: Vec<String> = runs
+            .into_iter()
+            .filter_map(|run| run.join().expect("a run ends").err())
+            .collect();
+        assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+    });
+}
+
+/// The same property over twenty thousand cases, for a run that asks for
+/// it by name: ten tests of two thousand cases, each on every core, run
+/// one after another so that each is a process of its own and what a
+/// thousand archives leave open goes with it (`--run-ignored only
+/// --test-threads 1 -E 'test(twenty_thousand_generated_worlds)'`). The
+/// runner's time limit for these tests is raised in `.config/nextest.toml`.
+mod twenty_thousand_generated_worlds {
+    macro_rules! two_thousand_cases {
+        ($($part:ident)*) => {$(
+            #[test]
+            #[ignore = "two thousand cases take every core for some minutes"]
+            fn $part() {
+                super::two_thousand_generated_worlds_give_the_same_rows_in_any_order();
+            }
+        )*};
+    }
+    two_thousand_cases!(first second third fourth fifth sixth seventh eighth ninth tenth);
 }

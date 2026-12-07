@@ -254,7 +254,17 @@ pub(super) fn recomputed(w: TestArchive, group: &str) -> (TestArchive, Vec<Strin
     )
     .unwrap();
     drop(conn);
-    let (archive, lock) = Archive::open_or_create(&root).unwrap();
+    // In a test process that runs many archives at once, another thread
+    // may be starting a child process, which holds a copy of the lock's
+    // file until its program starts: the lock is free a moment later.
+    let (archive, lock) = loop {
+        match Archive::open_or_create(&root) {
+            Err(StoreError::Locked { .. }) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            opened => break opened.unwrap(),
+        }
+    };
     let writer = Writer::start(&archive).unwrap();
     let w = TestArchive {
         writer,

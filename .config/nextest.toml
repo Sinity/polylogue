@@ -6,3 +6,9 @@
 # terminate it after four periods.
 slow-timeout = { period = "30s", terminate-after = 4 }
 fail-fast = false
+
+# The arrival-order property over twenty thousand cases is run by name, as
+# ten tests one after another, each on every core for some minutes.
+[[profile.default.overrides]]
+filter = 'test(twenty_thousand_generated_worlds)'
+slow-timeout = { period = "5m", terminate-after = 6 }

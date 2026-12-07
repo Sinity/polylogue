@@ -127,21 +127,17 @@ impl IndexWriterThread {
 }
 
 /// Composes again, from the parses present, everything the inputs
-/// `input_pks` state ([`super::statements::mark`]), by the code that
-/// composes touched names. The sessions' summaries start again from their
-/// first rows.
+/// `input_pks` state ([`super::statements::Named`]): which of their chains
+/// is the most recent has changed. Every session they name is composed
+/// whole, and each input's place in the catch-up order is taken from its
+/// most recent chain.
 pub(crate) fn recompose_inputs(tx: &Connection, counter: i64, input_pks: &[i64]) -> Result<()> {
     let changes = crate::change_summary::ChangeSummary::start(tx)?;
     let mut touched = parses::ChangedNames::default();
     for pk in input_pks {
-        super::statements::mark(
-            tx,
-            &changes,
-            super::statements::Scope::Input(*pk),
-            &mut touched,
-        )?;
+        super::statements::Named::read(tx, &changes, super::statements::Scope::Input(*pk))?
+            .changed(tx, &mut touched)?;
     }
-    let names: Vec<String> = touched.whole.iter().cloned().collect();
     session_rows::compose(
         &session_rows::Context {
             tx,
@@ -149,15 +145,11 @@ pub(crate) fn recompose_inputs(tx: &Connection, counter: i64, input_pks: &[i64])
             changes: &changes,
         },
         touched,
+        &std::collections::BTreeSet::new(),
     )?;
-    for session in &names {
-        if let Some(pk) = tx
-            .prepare_cached("SELECT pk FROM session WHERE id = ?1")?
-            .query_row([session], |row| row.get::<_, i64>(0))
-            .optional()?
-        {
-            changes.whole_session(pk);
-        }
+    for pk in input_pks {
+        let input: String = tx.scalar("SELECT id FROM input_key WHERE pk = ?1", [pk])?;
+        capture::take_in_stated_activity(tx, &input)?;
     }
     rows::finish_summaries(tx, &changes, counter)
 }

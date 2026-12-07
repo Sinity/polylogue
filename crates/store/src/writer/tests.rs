@@ -63,6 +63,19 @@ fn write_test_rows(
     chain: i64,
     counter: i64,
 ) -> Result<u64> {
+    write_test_rows_as_a_unit(tx, batch, step, chain, counter, None)
+}
+
+/// Writes a step's rows as one unit: by itself, or inside a batch whose
+/// units name sessions for whole composition in `batch_whole`.
+fn write_test_rows_as_a_unit(
+    tx: &Connection,
+    batch: &Batch,
+    step: &ParsePart,
+    chain: i64,
+    counter: i64,
+    batch_whole: Option<&mut std::collections::BTreeSet<String>>,
+) -> Result<u64> {
     let mut batch = batch.clone();
     batch.parse = vec![step.clone()];
     batch.parse[0].prepare();
@@ -82,7 +95,7 @@ fn write_test_rows(
         },
         &mut touched,
     )?;
-    let (written, _) = rows::finish(tx, touched, &changes, counter)?;
+    let (written, _) = rows::finish(tx, touched, &changes, counter, batch_whole)?;
     Ok(written)
 }
 

@@ -134,25 +134,27 @@ pub(crate) fn write_append(
     )?;
     let latest_revision = crate::parse_state::latest_revision(w.inputs, &b.input.id, chain)?;
     crate::parse_state::write(tx, input_pk, chain, &next, latest_revision)?;
-    // An export's activity time is the newest message time it states, its
-    // file's time until then. The time is kept with the chain's parse, so
-    // the catch-up order can be computed again from the parses present.
-    if p.delivery.is_some() {
-        let latest = p
-            .output
+    // An export's activity time is the newest message time its deliveries
+    // state, its file's time until then. The time is kept with the chain's
+    // parse, so the catch-up order can be computed again from the parses
+    // present. A step that starts the chain's parse over starts the time
+    // over too, whatever it delivers.
+    let latest = p.delivery.and(
+        p.output
             .messages
             .iter()
             .filter_map(|row| row.message.at.map(Timestamp::unix_ms))
-            .max();
-        if p.reset || latest.is_some() {
-            tx.prepare_cached(
-                "UPDATE parse_state SET stated_activity =
-                     CASE WHEN ?4 THEN ?3 ELSE max(coalesce(stated_activity, ?3), ?3) END
-                 WHERE input_pk = ?1 AND chain = ?2",
-            )?
-            .execute(params![input_pk, chain, latest, p.reset])?;
-            super::capture::take_in_stated_activity(tx, &b.input.id)?;
-        }
+            .max(),
+    );
+    if p.reset || latest.is_some() {
+        tx.prepare_cached(
+            "UPDATE parse_state SET stated_activity_at =
+                 CASE WHEN ?4 THEN ?3 ELSE max(coalesce(stated_activity_at, ?3), ?3) END
+             WHERE input_pk = ?1 AND chain = ?2 AND stated_activity_at IS NOT
+                 CASE WHEN ?4 THEN ?3 ELSE max(coalesce(stated_activity_at, ?3), ?3) END",
+        )?
+        .execute(params![input_pk, chain, latest, p.reset])?;
+        super::capture::take_in_stated_activity(tx, &b.input.id)?;
     }
     let mut attachment_faults = std::collections::BTreeMap::new();
     for failure in p
@@ -209,48 +211,62 @@ pub(crate) fn write_append(
     Ok(next)
 }
 
-/// Ends a transaction that wrote parses: computes the session rows of what
-/// they state and marks the sessions it touched pending their summaries.
+/// Ends a unit that wrote parses: computes the session rows of what they
+/// state and marks the sessions it touched pending their summaries.
 /// Returns the messages stated and the message rows written.
+///
+/// The sessions the unit names for whole composition are composed here
+/// when it is a transaction of its own. Inside the writer's open batch
+/// they are added to `batch_whole` instead and composed once when the
+/// batch ends ([`compose_whole`]), however many units of the batch named
+/// them; the unit composes what its own statements changed, and leaves
+/// those sessions' own rows to the batch's end.
 pub(crate) fn finish(
     tx: &Connection,
     mut touched: ChangedNames,
     changes: &ChangeSummary,
     counter: i64,
+    batch_whole: Option<&mut std::collections::BTreeSet<String>>,
 ) -> Result<(u64, u64)> {
-    if touched.capture_counts_changed {
-        crate::meta_set(tx, crate::read::CAPTURE_COUNTS_POSITION, counter)?;
-    }
     // A chain replaced in this transaction has made its new statements:
     // what it stated before and not again leaves.
     for ((input_pk, chain), restated) in std::mem::take(&mut touched.replaced) {
-        // A session the replaced parse stated and the new one does not is
-        // no longer recorded by the chain: its messages there are composed
-        // again.
-        if !restated.kinds.is_empty() {
-            for held in super::session_rows::message_statements_of_chain(tx, input_pk, chain)? {
-                if restated.kinds.contains_key(&held.session) {
-                    touched.messages.entry(held.id).or_default();
-                }
-            }
-        }
-        super::session_rows::withdraw_unrestated_messages(
+        let messages = super::session_rows::withdraw_unrestated_messages(
             tx,
             input_pk,
             chain,
             &restated,
             &mut touched,
         )?;
-        super::session_rows::withdraw_unrestated_events(
+        let events = super::session_rows::withdraw_unrestated_events(
             tx,
             input_pk,
             chain,
             &restated,
+            &mut touched,
+        )?;
+        parses::finish_replacement(
+            tx,
+            changes,
+            (input_pk, chain),
+            restated,
+            messages || events,
             &mut touched,
         )?;
     }
+    if touched.capture_counts_changed {
+        crate::meta_set(tx, crate::read::CAPTURE_COUNTS_POSITION, counter)?;
+    }
     let inserted = touched.inserted;
     super::record::inserted(inserted);
+    let none = std::collections::BTreeSet::new();
+    let waiting = match batch_whole {
+        Some(waiting) => {
+            waiting.append(&mut touched.whole);
+            &*waiting
+        }
+        None => &none,
+    };
     let (composed, written) = super::session_rows::compose(
         &super::session_rows::Context {
             tx,
@@ -258,10 +274,37 @@ pub(crate) fn finish(
             changes,
         },
         touched,
+        waiting,
     )?;
     finish_summaries(tx, changes, counter)?;
     crate::meta_set(tx, "parsing_position", counter)?;
     Ok((inserted + composed, written))
+}
+
+/// Composes whole the sessions the units of a batch named
+/// ([`ChangedNames::compose_whole`]), once, before the batch commits.
+/// Returns the messages composed.
+pub(crate) fn compose_whole(
+    tx: &Connection,
+    whole: std::collections::BTreeSet<String>,
+    counter: i64,
+) -> Result<u64> {
+    let changes = ChangeSummary::start(tx)?;
+    let (composed, _) = super::session_rows::compose(
+        &super::session_rows::Context {
+            tx,
+            counter,
+            changes: &changes,
+        },
+        ChangedNames {
+            counter,
+            whole,
+            ..Default::default()
+        },
+        &std::collections::BTreeSet::new(),
+    )?;
+    finish_summaries(tx, &changes, counter)?;
+    Ok(composed)
 }
 
 /// Marks the sessions a transaction's session rows changed due for their
