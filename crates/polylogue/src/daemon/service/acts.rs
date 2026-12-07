@@ -1131,9 +1131,10 @@ fn claim(
 /// Messages and notices still pending for sessions that stopped running
 /// reach no hook: each is recorded `not_sent:session_<state>` (`ended`,
 /// `stale`, or `missing` when the session has no live state) and the flag
-/// lowered. Run by the live worker after each change, and at start for
-/// every session with pending items (a resumed run queued when the daemon
-/// stopped is among them).
+/// lowered, once the index has caught up with the archive; until then their
+/// flags are raised. Run by the live worker after each change, and at start
+/// for every session with pending items (a resumed run queued when the
+/// daemon stopped is among them).
 /// `everyone` reads every session with pending items (at start); otherwise
 /// only sessions whose flag is up are looked at. Items already handed out
 /// are left to their hook or run.
@@ -1148,20 +1149,28 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
             return;
         }
     };
+    // While the index has not caught up with the archive (every start, and
+    // all through a rebuild), a session it does not know yet, or knows only
+    // from older inputs, may still be running: nothing is taken to have
+    // ended. Pending sessions keep their flags raised, so the sweep after
+    // the catch-up decides them.
+    let index_current = !d.status_snapshot.catching_up();
     // A hosted session that ended needs no connection or record.
-    for session in d.acts.hosted_sessions() {
-        let ended = match reader.live_state(&session.to_string(), now) {
-            Ok(state) => {
-                state.is_some_and(|s| s.view.state == polylogue_model::live::LiveState::Ended)
+    if index_current {
+        for session in d.acts.hosted_sessions() {
+            let ended = match reader.live_state(&session.to_string(), now) {
+                Ok(state) => {
+                    state.is_some_and(|s| s.view.state == polylogue_model::live::LiveState::Ended)
+                }
+                Err(error) => {
+                    d.acts
+                        .mailbox_failed(&format!("read live state for {session}"), error);
+                    continue;
+                }
+            };
+            if ended {
+                d.acts.release_host(&session);
             }
-            Err(error) => {
-                d.acts
-                    .mailbox_failed(&format!("read live state for {session}"), error);
-                continue;
-            }
-        };
-        if ended {
-            d.acts.release_host(&session);
         }
     }
     let sessions: Vec<String> = if everyone {
@@ -1213,16 +1222,15 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
             .filter(|item| !d.acts.handed_out(item.id()))
             .map(|item| (item.id().to_owned(), ()))
             .collect();
-        match state {
-            Some(state) if state.running() => {
-                if !pending.is_empty()
-                    && let Err(error) = crate::mailbox::raise(d.acts.mail(), &id)
-                {
-                    d.acts
-                        .mailbox_failed(&format!("raise the flag for {id}"), error);
-                }
+        if state.is_some_and(|state| state.running()) || !index_current {
+            if !pending.is_empty()
+                && let Err(error) = crate::mailbox::raise(d.acts.mail(), &id)
+            {
+                d.acts
+                    .mailbox_failed(&format!("raise the flag for {id}"), error);
             }
-            _ => stopped.push((id, state, pending)),
+        } else {
+            stopped.push((id, state, pending));
         }
     }
     drop(reader);

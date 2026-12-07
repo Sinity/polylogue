@@ -354,8 +354,9 @@ pub(crate) fn start_with_prepared_index(
     // app-server, kept them running; connect to each again.
     steps.next("reattaching hosted sessions");
     acts::recover_host_submissions(&daemon);
-    // Messages and notices left pending raise their running sessions' mailbox
-    // flags; those to sessions no longer running are closed.
+    // Messages and notices left pending raise their sessions' mailbox flags;
+    // the index has not caught up yet, so none is closed before the live
+    // worker's sweep after the catch-up.
     acts::finish_ended(&daemon, daemon.config.requests.now().unix_ms(), true);
     let mut runtime = Runtime {
         daemon,
