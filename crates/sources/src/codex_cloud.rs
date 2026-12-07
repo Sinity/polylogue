@@ -11,9 +11,10 @@ use polylogue_model::{
 };
 use std::path::Path;
 
-pub const VERSION: u32 = 1;
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex-cloud", 1);
 
-parser_modules! {}
 pub const ORIGIN: &str = "codex-cloud";
 
 /// Read whole, a task (one object, or an array's first) has its `id` and

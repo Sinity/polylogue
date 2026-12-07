@@ -1,15 +1,14 @@
 //! Export records and conversation scan state, with a Serde reader that splits
 //! JSON arrays into records.
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("export-reader", 1);
 
-parser_modules! {
-    mod objects;
-    mod state;
-    mod path;
-    mod keyed;
-    mod nested;
-}
+mod keyed;
+mod nested;
+mod objects;
+mod path;
+mod state;
 
 use crate::document::{BYTE_ORDER_MARK, after_byte_order_mark};
 use polylogue_model::Json;

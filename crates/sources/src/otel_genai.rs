@@ -8,13 +8,12 @@
 //! Spans that are not GenAI spans are counted and set aside.
 
 use polylogue_model::JsonExt;
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("otel-genai", 1);
 
-parser_modules! {
-    mod spans;
-    mod stream;
-}
+mod spans;
+mod stream;
 
 use crate::document::first_byte;
 use crate::document::{Sink, first_key, message_id, session_id};

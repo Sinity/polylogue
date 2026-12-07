@@ -1,8 +1,8 @@
 //! Hermes' optional conversation files and `/save` exports.
 
-pub const VERSION: u32 = 1;
-
-parser_modules! {}
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hermes-snapshot", 1);
 
 use crate::document::{Sink, message_id, time_of};
 use crate::export::{self, ExportParser, ExportState, Input, ItemSink, ScanError, ScanStats};

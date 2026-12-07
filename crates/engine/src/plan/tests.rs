@@ -247,12 +247,11 @@ fn declared_registry_keeps_absent_raw_only_origins_valid_and_real_row_dump_versi
             Some(ParserContract::RawOnly { .. })
         ));
     }
-    let shared =
-        "parse=1,lines=1,records=1,fields=1,document=1,time=1,command=1,crate::row_dump::VERSION=1";
+    let shared = "record-readers=1,commands=1,row-dump=1";
     let llm = polylogue_sources::origin::by_name("llm")
         .unwrap()
         .parse_version();
-    assert!(llm.contains("crate::datasette_llm::VERSION="));
+    assert!(llm.contains(",datasette-llm="));
     for (name, expected) in [("tool-database", shared), ("llm", llm.as_str())] {
         assert!(matches!(
             contracts.iter().find(|contract| contract.origin() == name),

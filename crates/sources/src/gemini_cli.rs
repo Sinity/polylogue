@@ -7,12 +7,11 @@
 //! result sit together in the assistant message.
 
 use polylogue_model::JsonExt;
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("gemini-cli", 1);
 
-parser_modules! {
-    mod tool_output;
-}
+mod tool_output;
 
 use crate::document::first_byte;
 use crate::document::{Sink, first_key, message_id, session_id, time_of};

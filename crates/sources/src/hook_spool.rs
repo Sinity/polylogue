@@ -28,10 +28,9 @@
 //! accounts for that line as unreadable without inventing a session event.
 
 use polylogue_model::JsonExt;
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 2;
-
-parser_modules! {}
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hook-spool", 2);
 
 use crate::document::{first_key, session_id};
 use crate::fields::ExpectedType as T;

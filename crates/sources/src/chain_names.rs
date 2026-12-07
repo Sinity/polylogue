@@ -24,10 +24,8 @@
 //! [`EarlierRows`]: the store's rows of the chain, or [`ChainNames`], the rows
 //! settled earlier in the same run.
 
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
-
-parser_modules! {}
+/// This module is versioned with [`crate::content_ids::PART`].
+pub const PART: crate::origin::ParserPart = crate::content_ids::PART;
 
 use crate::content_ids;
 use polylogue_model::{Alias, Json, MessageId, MessageRow, Output, SessionId};

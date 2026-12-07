@@ -13,9 +13,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 
-pub const VERSION: u32 = 2;
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("antigravity-cli", 2);
 
-parser_modules! {}
 pub const LOCATION: &str =
     ".gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl";
 const TYPES: &[&str] = &[

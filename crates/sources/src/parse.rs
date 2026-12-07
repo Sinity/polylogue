@@ -5,10 +5,9 @@
 //! of that record and on nothing else: names that belong to the chain are
 //! settled afterwards from its rows ([`crate::chain_names`]).
 
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
-
-parser_modules! {}
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("record-readers", 1);
 
 use crate::Records;
 use crate::lines::{self, Record};

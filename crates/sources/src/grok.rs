@@ -4,12 +4,11 @@
 //! derived identity hashing.
 
 use polylogue_model::JsonExt;
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("grok", 1);
 
-parser_modules! {
-    mod identity;
-}
+mod identity;
 
 use crate::document::{Sink, message_id, session_id};
 use crate::export::{ExportParser, ExportState, ItemSink, ScanError, ScanStats};

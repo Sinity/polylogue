@@ -16,16 +16,15 @@
 //! and their parent session, and the rest is accounted as copied.
 
 use polylogue_model::JsonExt;
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 3;
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 3);
 
-parser_modules! {
-    mod fields;
-    mod index;
-    mod items;
-    mod usage;
-    mod header;
-}
+mod fields;
+mod header;
+mod index;
+mod items;
+mod usage;
 
 pub mod database;
 

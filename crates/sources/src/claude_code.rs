@@ -15,14 +15,13 @@
 //! once. Copying is recorded independently of explicit provider links.
 
 use polylogue_model::JsonExt;
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 1);
 pub const ORIGIN: &str = "claude-code";
 
-parser_modules! {
-    mod blocks;
-    mod fields;
-}
+mod blocks;
+mod fields;
 
 pub mod side;
 

@@ -10,9 +10,9 @@ use crate::{Record, RecordOutcome, Records};
 use polylogue_model::Json;
 use polylogue_model::JsonExt;
 
-pub const VERSION: u32 = 1;
-
-parser_modules! {}
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("row-dump", 1);
 
 pub fn open() -> Parse {
     Parse::Lines(Box::new(RowDump))

@@ -1,8 +1,4 @@
 //! A rollout's recorded identity, independent of its location or encoding.
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
-
-parser_modules! {}
 
 use crate::origin::RecordedId;
 use polylogue_model::Json;

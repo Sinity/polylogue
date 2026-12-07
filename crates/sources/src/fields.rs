@@ -1,9 +1,7 @@
 //! Each leaf is read at its path, kept in row attributes, or reported unused.
 
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
-
-parser_modules! {}
+/// This module is versioned with [`crate::parse::PART`].
+pub const PART: crate::origin::ParserPart = crate::parse::PART;
 
 use polylogue_model::Json;
 use std::borrow::Cow;

@@ -10,13 +10,12 @@
 //! own. Responses are HTML in the export and are kept as text. The browser
 //! extension's capture of a conversation is read by [`capture`].
 
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("gemini-app", 1);
 
-parser_modules! {
-    pub(crate) mod capture;
-    mod stream;
-}
+pub(crate) mod capture;
+mod stream;
 
 use crate::RecordOutcome;
 use crate::document::{Sink, session_id};

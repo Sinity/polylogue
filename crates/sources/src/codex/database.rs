@@ -9,10 +9,9 @@
 //! rows of the `queue_*` databases.
 
 use polylogue_model::JsonExt;
-/// Version of the rows this module produces.
-pub const VERSION: u32 = 1;
-
-parser_modules! {}
+/// The part of the parsers this module versions: raise its number when a
+/// change here changes the rows a parser yields.
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex-database", 1);
 
 use super::session_id;
 use crate::fields::{ExpectedType as T, Fields, Rule};
