@@ -1418,10 +1418,17 @@ pub(crate) fn answer(
                     Some(cancellation),
                     None,
                 ),
-                Err(reason) => (
+                Err(SendFailure::NotSent(reason)) => (
                     ActOutcome::NotSent,
                     DeliveryOutcome::NotSent,
                     format!("failed({reason})"),
+                    None,
+                    Some(reason),
+                ),
+                Err(SendFailure::Unknown(reason)) => (
+                    ActOutcome::Unknown,
+                    DeliveryOutcome::Unknown,
+                    format!("the answer could not be confirmed: {reason}"),
                     None,
                     Some(reason),
                 ),
@@ -1646,13 +1653,18 @@ pub(crate) fn interrupt(
                 "interrupted over the hosted connection".to_owned(),
                 reply(ActOutcome::Delivered, None),
             ),
-            Err(reason) => (
+            Err(SendFailure::NotSent(reason)) => (
                 DeliveryOutcome::NotSent,
                 format!("failed({reason})"),
                 error(
                     polylogue_model::Code::Refused,
                     format!("not_sent: failed({reason})"),
                 ),
+            ),
+            Err(SendFailure::Unknown(reason)) => (
+                DeliveryOutcome::Unknown,
+                format!("the interrupt could not be confirmed: {reason}"),
+                reply(ActOutcome::Unknown, Some(reason)),
             ),
         },
         Err(refusal) => (

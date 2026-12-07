@@ -5,7 +5,7 @@
 //! `daemon::service::acts`.
 
 use crate::hosting::SendFailure;
-use crate::live_events::{CodexConnection, CodexRefusal};
+use crate::live_events::{CodexConnection, CodexRefusal, CodexUnsure};
 use polylogue_model::JsonExt as _;
 use polylogue_model::LockExt as _;
 use polylogue_model::SessionId;
@@ -44,6 +44,9 @@ pub(crate) fn headless_resume(session: &SessionId, text: &str) -> Option<Vec<Str
 /// tracked from its notifications.
 pub(crate) struct HostedCodex {
     connection: CodexConnection,
+    /// The control socket it was reached through, to connect again after
+    /// this side dropped the connection.
+    socket: PathBuf,
     thread: String,
     turn: Option<String>,
     /// Requests awaiting an answer, oldest first: (request ID, method,
@@ -64,6 +67,7 @@ impl HostedCodex {
             .to_owned();
         Ok(Self {
             connection,
+            socket: socket.to_owned(),
             thread,
             turn: None,
             requests: VecDeque::new(),
@@ -84,6 +88,7 @@ impl HostedCodex {
             .map(str::to_owned);
         Ok(Self {
             connection,
+            socket: socket.to_owned(),
             thread: thread.to_owned(),
             turn,
             requests: VecDeque::new(),
@@ -92,6 +97,16 @@ impl HostedCodex {
 
     pub(crate) fn thread(&self) -> &str {
         &self.thread
+    }
+
+    /// Connects to the thread again when this side dropped the connection
+    /// after a message did not go out whole. Requests pending on the old
+    /// connection are not carried over: one may have been answered.
+    fn connect_again(&mut self) -> std::io::Result<()> {
+        if self.connection.abandoned() {
+            *self = Self::reattach(&self.socket, &self.thread)?;
+        }
+        Ok(())
     }
 
     /// Ends a thread that never got its first turn: the app-server archives
@@ -139,23 +154,14 @@ impl HostedCodex {
         }
     }
 
-    /// Steers the running turn, or starts a turn when none runs. A refusal
-    /// the app-server answered is `NotSent`; a connection that failed after
-    /// writing began is `Unknown`.
+    /// Steers the running turn, or starts a turn when none runs: `Unknown`
+    /// when the request may have reached the app-server, else `NotSent`.
     pub(crate) fn send(&mut self, text: &str) -> Result<(), SendFailure> {
-        self.submit(text).map_err(|error| {
-            if error
-                .get_ref()
-                .is_some_and(|cause| cause.is::<CodexRefusal>())
-            {
-                SendFailure::NotSent(error.to_string())
-            } else {
-                SendFailure::Unknown(error.to_string())
-            }
-        })
+        self.submit(text).map_err(act_failure)
     }
 
     fn submit(&mut self, text: &str) -> std::io::Result<()> {
+        self.connect_again()?;
         self.absorb();
         let input = json!([{"type": "text", "text": text}]);
         match self.turn.clone() {
@@ -173,9 +179,12 @@ impl HostedCodex {
 
     /// Answers the oldest pending approval request.
     pub(crate) fn answer(&mut self, approve: bool, text: Option<&str>) -> std::io::Result<()> {
+        self.connect_again()?;
         self.absorb();
         // The request stays pending until the app-server has been sent the
-        // answer, so a failed answer can be given again.
+        // answer, so an answer refused before it was written can be given
+        // again; one that may have gone out drops the connection, and the
+        // request with it.
         let (id, method, params) = self
             .requests
             .front()
@@ -187,6 +196,7 @@ impl HostedCodex {
     }
 
     pub(crate) fn interrupt(&mut self) -> std::io::Result<()> {
+        self.connect_again()?;
         self.absorb();
         let turn = self
             .turn
@@ -258,18 +268,20 @@ impl HostedSession {
         &mut self,
         approve: bool,
         text: Option<&str>,
-    ) -> std::io::Result<Option<crate::protocol::acts::AnswerCancellation>> {
+    ) -> Result<Option<crate::protocol::acts::AnswerCancellation>, SendFailure> {
         match self {
             Self::Codex(h) => h.answer(approve, text).map(|()| None),
             Self::Stdio(h) => h.answer(approve, text),
         }
+        .map_err(act_failure)
     }
 
-    fn interrupt(&mut self) -> std::io::Result<()> {
+    fn interrupt(&mut self) -> Result<(), SendFailure> {
         match self {
             Self::Codex(h) => h.interrupt(),
             Self::Stdio(h) => h.interrupt(),
         }
+        .map_err(act_failure)
     }
 
     /// Ends a session that never got its first turn.
@@ -284,7 +296,9 @@ impl HostedSession {
     /// exited closed it.
     fn open(&mut self) -> bool {
         match self {
-            Self::Codex(h) => h.connection.is_running(),
+            // A connection this side dropped is connected again by the
+            // next act.
+            Self::Codex(h) => h.connection.is_running() || h.connection.abandoned(),
             Self::Stdio(h) => h.open(),
         }
     }
@@ -297,6 +311,20 @@ impl HostedSession {
             }
             Self::Stdio(h) => h.request(),
         }
+    }
+}
+
+/// What a failed act on a hosted connection did: `Unknown` when it may
+/// have reached the harness ([`CodexUnsure`]), else `NotSent`, which
+/// includes a refusal the app-server answered ([`CodexRefusal`]).
+fn act_failure(error: std::io::Error) -> SendFailure {
+    if error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<CodexUnsure>())
+    {
+        SendFailure::Unknown(error.to_string())
+    } else {
+        SendFailure::NotSent(error.to_string())
     }
 }
 
@@ -759,13 +787,13 @@ impl LiveActs {
     fn with_hosted<T>(
         &self,
         session: &SessionId,
-        act: impl FnOnce(&mut HostedSession) -> std::io::Result<T>,
-    ) -> Result<T, String> {
+        act: impl FnOnce(&mut HostedSession) -> Result<T, SendFailure>,
+    ) -> Result<T, SendFailure> {
         let handle = self
             .handle(session)
-            .ok_or_else(|| "the session is not hosted".to_owned())?;
+            .ok_or_else(|| SendFailure::NotSent("the session is not hosted".into()))?;
         let mut connection = handle.locked();
-        act(&mut connection).map_err(|e| e.to_string())
+        act(&mut connection)
     }
 
     /// Sends a message to a hosted session: `true` when written now,
@@ -796,11 +824,11 @@ impl LiveActs {
         session: &SessionId,
         approve: bool,
         text: Option<&str>,
-    ) -> Result<Option<crate::protocol::acts::AnswerCancellation>, String> {
+    ) -> Result<Option<crate::protocol::acts::AnswerCancellation>, SendFailure> {
         self.with_hosted(session, |h| h.answer(approve, text))
     }
 
-    pub(crate) fn host_interrupt(&self, session: &SessionId) -> Result<(), String> {
+    pub(crate) fn host_interrupt(&self, session: &SessionId) -> Result<(), SendFailure> {
         self.with_hosted(session, HostedSession::interrupt)
     }
 

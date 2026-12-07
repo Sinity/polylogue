@@ -597,6 +597,12 @@ pub(crate) struct CodexRefusal {
     error: Value,
 }
 
+/// An act that may have reached Codex's app-server: a frame that did not go
+/// out whole, or a request sent whose answer did not come.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct CodexUnsure(String);
+
 /// A JSON-RPC connection to Codex's shared app-server over its control
 /// socket. The socket speaks WebSocket (Codex 0.174's `app-server --listen
 /// unix://`): each JSON-RPC message is one text frame. One reader thread
@@ -607,6 +613,8 @@ pub(crate) struct CodexConnection {
         std::sync::Arc<std::sync::Mutex<tungstenite::WebSocket<std::os::unix::net::UnixStream>>>,
     lines: crossbeam_channel::Receiver<Value>,
     open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// A frame did not go out whole, so the connection was dropped.
+    abandoned: bool,
     next_id: u64,
     /// Notifications and server requests that arrived while an answer was
     /// awaited, in arrival order.
@@ -647,8 +655,14 @@ impl CodexConnection {
         let stream = crate::socket::connect(socket)?;
         stream.set_read_timeout(Some(CODEX_ANSWER))?;
         stream.set_write_timeout(Some(CODEX_ANSWER))?;
-        let (websocket, _) = tungstenite::client("ws://localhost/", stream)
-            .map_err(|error| refused(format!("handshake: {error}")))?;
+        // A thread's answer (`thread/resume` returns every turn) is as large
+        // as the thread: no size limit on what is read.
+        let unlimited = tungstenite::protocol::WebSocketConfig::default()
+            .max_message_size(None)
+            .max_frame_size(None);
+        let (websocket, _) =
+            tungstenite::client::client_with_config("ws://localhost/", stream, Some(unlimited))
+                .map_err(|error| refused(format!("handshake: {error}")))?;
         websocket
             .get_ref()
             .set_read_timeout(Some(CODEX_READ_SLICE))?;
@@ -690,6 +704,7 @@ impl CodexConnection {
             socket: socket_handle,
             lines,
             open,
+            abandoned: false,
             next_id: 0,
             pending: Vec::new(),
             user_agent: String::new(),
@@ -705,11 +720,45 @@ impl CodexConnection {
         Ok(connection)
     }
 
+    /// Sends one message. One that does not go out whole drops the
+    /// connection: its rest stays in the WebSocket library's write buffer,
+    /// and anything later written on the connection (another act, the reply
+    /// to a ping, the close) would send it after it was reported failed.
+    /// Such a message may have reached the app-server ([`CodexUnsure`]); one
+    /// refused before anything was written did not.
     fn send(&mut self, message: &Value) -> std::io::Result<()> {
+        use std::sync::atomic::Ordering;
         let text = serde_json::to_string(message)?;
-        polylogue_model::unpoisoned(self.socket.lock())
-            .send(tungstenite::Message::text(text))
-            .map_err(std::io::Error::other)
+        let mut socket = polylogue_model::unpoisoned(self.socket.lock());
+        if !self.open.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "the connection to Codex's app-server is closed",
+            ));
+        }
+        let Err(error) = socket.send(tungstenite::Message::text(text)) else {
+            return Ok(());
+        };
+        // Shut down under the lock, so the reader thread writes nothing in
+        // between.
+        self.open.store(false, Ordering::Release);
+        self.abandoned = true;
+        let _ = socket.get_ref().shutdown(std::net::Shutdown::Both);
+        Err(match error {
+            tungstenite::Error::Io(cause) => std::io::Error::new(
+                cause.kind(),
+                CodexUnsure(format!(
+                    "a message to Codex's app-server did not go out whole: {cause}"
+                )),
+            ),
+            refused => std::io::Error::other(refused),
+        })
+    }
+
+    /// Whether this side dropped the connection after a message did not go
+    /// out whole; the app-server may still hold what it was serving.
+    pub(crate) fn abandoned(&self) -> bool {
+        self.abandoned
     }
 
     pub(crate) fn notify(&mut self, method: &str, params: Value) -> std::io::Result<()> {
@@ -729,10 +778,12 @@ impl CodexConnection {
         let deadline = Instant::now() + CODEX_ANSWER;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
+            // The request went out: without an answer it may have been
+            // acted on.
             let message = self.lines.recv_timeout(left).map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    format!("codex app-server did not answer {method}"),
+                    CodexUnsure(format!("codex app-server did not answer {method}")),
                 )
             })?;
             if message.u64("id") == Some(id) && message.get("method").is_none() {
@@ -789,10 +840,13 @@ impl CodexConnection {
 
 impl Drop for CodexConnection {
     fn drop(&mut self) {
-        self.open.store(false, std::sync::atomic::Ordering::Release);
         let mut socket = polylogue_model::unpoisoned(self.socket.lock());
-        let _ = socket.close(None);
-        let _ = socket.flush();
+        // A connection already closed, or dropped after a failed send,
+        // writes nothing more.
+        if self.open.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            let _ = socket.close(None);
+            let _ = socket.flush();
+        }
     }
 }
 

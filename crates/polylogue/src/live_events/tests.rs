@@ -796,3 +796,35 @@ fn a_failed_codex_connection_waits_longer_each_time_up_to_a_minute() {
     }
     assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
 }
+
+/// A message that does not go out whole, because the app-server stopped
+/// reading, is never sent later: the next act and the close write nothing
+/// more on that connection, so the app-server never receives the message
+/// whose send was reported failed. The failure says the message may have
+/// reached it, and the connection reports itself dropped by this side.
+#[test]
+fn a_message_that_did_not_go_out_whole_is_never_sent_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("codex.sock");
+    let server = super::fake_codex::StallingServer::start(&socket);
+    let mut connection = CodexConnection::open(&socket).unwrap();
+    assert_eq!(server.received.recv().unwrap(), "initialized");
+    // Larger than the socket's buffers, so the write waits and times out.
+    let first = connection.notify("first", json!({"text": "x".repeat(8 << 20)}));
+    let first = first.unwrap_err();
+    assert!(
+        first
+            .get_ref()
+            .is_some_and(|cause| cause.is::<super::CodexUnsure>()),
+        "{first}"
+    );
+    assert!(connection.abandoned());
+    server.resume();
+    let second = connection.notify("second", Value::Null).unwrap_err();
+    assert_eq!(second.kind(), std::io::ErrorKind::NotConnected);
+    drop(connection);
+    assert_eq!(
+        server.received.iter().collect::<Vec<_>>(),
+        Vec::<String>::new()
+    );
+}

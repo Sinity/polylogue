@@ -128,3 +128,51 @@ pub(crate) fn json_lines_server(socket: &Path) {
         }
     });
 }
+
+/// An app-server that answers `initialize`, then stops reading once the
+/// client says `initialized`, until [`StallingServer::resume`]; from then on
+/// it reads to the end of the connection. `received` gives the method of
+/// every whole message it read, and ends with the connection.
+pub(crate) struct StallingServer {
+    resume: std::sync::mpsc::Sender<()>,
+    pub(crate) received: std::sync::mpsc::Receiver<String>,
+}
+
+impl StallingServer {
+    pub(crate) fn start(socket: &Path) -> Self {
+        let listener = UnixListener::bind(socket).expect("bind the fixture socket");
+        let (resume, resumed) = std::sync::mpsc::channel();
+        let (seen, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let Ok(mut websocket) = tungstenite::accept(stream) else {
+                return;
+            };
+            while let Ok(message) = websocket.read() {
+                let tungstenite::Message::Text(text) = message else {
+                    continue;
+                };
+                let Ok(request) = serde_json::from_str::<Value>(text.as_str()) else {
+                    continue;
+                };
+                let method = request["method"].as_str().unwrap_or_default().to_owned();
+                if method == "initialize" {
+                    let answer = json!({"jsonrpc": "2.0", "id": request["id"], "result": {}});
+                    let _ = websocket.send(tungstenite::Message::text(answer.to_string()));
+                    continue;
+                }
+                let _ = seen.send(method.clone());
+                if method == "initialized" && resumed.recv().is_err() {
+                    return;
+                }
+            }
+        });
+        Self { resume, received }
+    }
+
+    pub(crate) fn resume(&self) {
+        let _ = self.resume.send(());
+    }
+}
