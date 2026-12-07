@@ -43,6 +43,47 @@ pub(crate) enum States {
     Computed(&'static str),
 }
 
+/// How a session composed whole composes what one kind of statement
+/// states under its names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum InAWholeSession {
+    /// The session's row is settled from its facts and its summaries
+    /// start again.
+    Facts,
+    /// Every message stated under its names, and every message row it
+    /// shows, is composed.
+    Messages,
+    /// Every event stated under its names, and every event row it shows.
+    Events,
+    /// Every relation that names it.
+    Links,
+    /// Composed with the message that makes the call: a composed
+    /// message's calls are paired again.
+    WithItsMessages,
+    /// Not stated of a session, or read as stated.
+    Nothing,
+}
+
+impl States {
+    /// What a session composed whole does with statements of this kind.
+    /// Which session a copy's name names changes what every kind of
+    /// statement made under that name shows, so each kind says here how
+    /// it follows.
+    pub(crate) fn in_a_whole_session(self) -> InAWholeSession {
+        match self {
+            Self::SessionFacts | Self::SessionAlias => InAWholeSession::Facts,
+            Self::Message { .. } => InAWholeSession::Messages,
+            Self::Event { .. } => InAWholeSession::Events,
+            // A copied prefix is read through the relation it belongs to.
+            Self::Link | Self::CopiedPrefix => InAWholeSession::Links,
+            Self::CallOutcome => InAWholeSession::WithItsMessages,
+            Self::Document | Self::PartOf(_) | Self::ReadAsStated(_) | Self::Computed(_) => {
+                InAWholeSession::Nothing
+            }
+        }
+    }
+}
+
 /// One table whose rows belong to chains.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ChainTable {

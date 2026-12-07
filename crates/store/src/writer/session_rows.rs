@@ -14,6 +14,7 @@
 use super::compose;
 use super::identity::Identities;
 use super::parses::{self, ChangedNames};
+use super::statements::InAWholeSession;
 use super::*;
 use crate::change_summary::ChangeSummary;
 use crate::row::Columns as _;
@@ -439,6 +440,24 @@ impl<'c> CompositionWork<'_, 'c> {
                 work.record(place);
             }
         }
+        // What a whole session composes is what the kinds of statement
+        // say of it, each kind once.
+        let whole_work: BTreeSet<InAWholeSession> = super::statements::TABLES
+            .iter()
+            .map(|declared| declared.states.in_a_whole_session())
+            .collect();
+        let (mut whole_events, mut whole_links) = (false, false);
+        for work in &whole_work {
+            match work {
+                // The messages are collected below; their calls are paired
+                // as each is composed.
+                InAWholeSession::Messages | InAWholeSession::WithItsMessages => {}
+                InAWholeSession::Events => whole_events = true,
+                InAWholeSession::Links => whole_links = true,
+                // Every session named is settled at the end.
+                InAWholeSession::Facts | InAWholeSession::Nothing => {}
+            }
+        }
         let mut whole_sessions = Vec::new();
         for session in &shown_whole {
             for stated in self.ids.stated(session)? {
@@ -482,8 +501,12 @@ impl<'c> CompositionWork<'_, 'c> {
         for event in std::mem::take(&mut self.events) {
             event_work.entry(event).or_default();
         }
-        self.compose_events(event_work, &whole_sessions)?;
-        self.compose_links(links, &whole_sessions)?;
+        let none = Vec::new();
+        self.compose_events(
+            event_work,
+            if whole_events { &whole_sessions } else { &none },
+        )?;
+        self.compose_links(links, if whole_links { &whole_sessions } else { &none })?;
         for document in documents {
             self.compose_document(&document)?;
         }
