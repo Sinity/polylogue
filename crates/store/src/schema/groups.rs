@@ -10,7 +10,6 @@
 //! holds the statement it is shown from, so the rows cannot be made again
 //! from other tables, only by parsing the chains again.
 use super::{FORMAT_ID, declared_rows, schema_rows, statement};
-use crate::ConnExt as _;
 use crate::Result;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
