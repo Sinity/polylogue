@@ -426,3 +426,52 @@ fn the_query_field_shows_the_selection_as_sent_and_only_a_session_has_places() {
         .render(&maud::html! { "strip words" });
     assert!(!output.contains("read-jumps"), "{output}");
 }
+
+/// A reading of a query's rows is headed by the question as it was asked;
+/// the query's reference is the page's handle beside the footer line, and
+/// the view belongs to Search.
+#[test]
+fn a_reading_of_a_query_is_headed_by_the_question_as_asked() {
+    let reference = format!("query:{}", "a".repeat(64));
+    let mut page = page();
+    page.document.header.target = reference.clone();
+    page.document.header.title = ValueState::NotApplicable;
+    let request = RunnableRequest::new(
+        "read",
+        json!({"selection": "messages where \"rate limit\"", "view": "transcript"}),
+        "synthetic",
+    );
+    let output = read(&page, &read_table(), &request, |_| Ok("/rows".into()))
+        .unwrap()
+        .render(&maud::html! {});
+    assert!(
+        output.contains("<h1><code>messages where &quot;rate limit&quot;</code></h1>"),
+        "{output}"
+    );
+    assert!(
+        output.contains("<title>messages where &quot;rate limit&quot; · Polylogue</title>"),
+        "{output}"
+    );
+    assert!(!output.contains(&format!("<h1>{reference}")), "{output}");
+    assert!(
+        output.contains(&format!("<p>Result: <code>{reference}</code></p>")),
+        "{output}"
+    );
+    assert!(
+        output.contains("<a href=\"/search\" data-go=\"s\" aria-current=\"page\">Search</a>"),
+        "{output}"
+    );
+    // Asked by its reference, the reading has no other words for it.
+    let request = RunnableRequest::new(
+        "read",
+        json!({"selection": reference, "view": "transcript"}),
+        "synthetic",
+    );
+    let output = read(&page, &read_table(), &request, |_| Ok("/rows".into()))
+        .unwrap()
+        .render(&maud::html! {});
+    assert!(
+        output.contains(&format!("<h1>{reference}</h1>")),
+        "{output}"
+    );
+}

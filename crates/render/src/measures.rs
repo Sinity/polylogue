@@ -184,6 +184,117 @@ fn recorded_usage(usage: &Value, indent: &str) -> String {
     text
 }
 
+/// A known amount as a card's figure, and what the text view says after it.
+fn money_card(m: &Value) -> (String, String) {
+    let words = money(m);
+    match amount(&m["known"]) {
+        Some(usd) => {
+            let rest = words
+                .strip_prefix(usd.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            (usd, rest)
+        }
+        None => (
+            "unknown".into(),
+            words
+                .strip_prefix("unknown")
+                .unwrap_or("")
+                .trim()
+                .to_owned(),
+        ),
+    }
+}
+
+/// `usage` for the web's Cost view: the figures of the text view as cards
+/// and a table by model, in the same words.
+pub fn usage_html(u: &Value) -> maud::Markup {
+    use maud::html;
+    let card = |label: &str, (figure, detail): (String, String)| {
+        html! { div class="card" { div class="label" { (label) } div class="figure" { (figure) } div class="detail" { (detail) } } }
+    };
+    let count = |value: &Value| {
+        value
+            .as_u64()
+            .map_or_else(|| "unknown".to_owned(), |n| n.to_string())
+    };
+    let tokens = &u["tokens"];
+    html! {
+        section class="cards" aria-label="Usage" {
+            (card("API-equivalent cost", money_card(&u["api_cost"])))
+            (card("Tool-reported cost", money_card(&u["reported_cost"])))
+            (card("Responses", (count(&u["messages"]), format!("in {} sessions", u["sessions"]))))
+            (card("Price table", (
+                u["price_catalog"].as_str().unwrap_or("unknown").to_owned(),
+                unpriced_models(&u["unpriced_models"]).map(|models| format!("cost unknown: {models} responses")).unwrap_or_default(),
+            )))
+        }
+        p class="meta" {
+            "Tokens: input " (token_count(&tokens["input"])) " · cached " (token_count(&tokens["cached_input"]))
+            " · cache write " (token_count(&tokens["cache_write"])) " · output " (token_count(&tokens["output"]))
+            " · reasoning " (token_count(&tokens["reasoning"]))
+            @if let Some(hidden) = u["hidden_sessions"].as_u64().filter(|&hidden| hidden > 0) { " · includes " (hidden) " hidden session(s)" }
+        }
+        p class="meta" {
+            (count(&u["known_response_messages"])) " known response records; "
+            (count(&u["unknown_boundary_items"])) " model items excluded because response boundaries are unknown. "
+            "API-equivalent figures use the price table's list prices; tool-reported figures stay separate."
+        }
+        @for line in recorded_usage(&u["recorded_usage"], "").lines() { p class="meta" { (line) } }
+        @if let Some(models) = u["by_model"].as_array().filter(|models| !models.is_empty()) {
+            h2 { "By model" }
+            div class="table-scroll" { table class="results" {
+                thead { tr { th { "model" } th { "responses" } th { "input" } th { "cached" } th { "cache write" } th { "output" } th { "cost" } } }
+                tbody { @for m in models { tr {
+                    td { code { (m["model"].as_str().unwrap_or("(no model)")) } }
+                    td { (count(&m["messages"])) }
+                    td { (token_count(&m["tokens"]["input"])) }
+                    td { (token_count(&m["tokens"]["cached_input"])) }
+                    td { (token_count(&m["tokens"]["cache_write"])) }
+                    td { (token_count(&m["tokens"]["output"])) }
+                    td { (money(&m["api_cost"])) }
+                } } }
+            } }
+        }
+    }
+}
+
+/// `daily` for the web's Cost view: each day's known amount with a bar to
+/// the scale of the largest day. The measure covers recorded known values,
+/// so a day's figure is what is known of it, never its whole cost.
+pub fn daily_html(d: &Value) -> maud::Markup {
+    use maud::html;
+    let days: Vec<(&str, i64)> = d["days"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|day| Some((day[0].as_str()?, day[1].as_i64()?)))
+        .collect();
+    let largest = days
+        .iter()
+        .map(|(_, amount)| *amount)
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    html! {
+        div class="table-scroll" { table class="results days" {
+            thead { tr { th { "day" } th { "known cost" } th { span class="visually-hidden" { "share of the largest day" } } } }
+            tbody { @for (day, amount) in &days { tr {
+                td class="time" { a href=(format!("/day/{day}")) { (day) } }
+                td { (usd_display(*amount)) }
+                td class="bar" { svg viewBox="0 0 100 4" preserveAspectRatio="none" role="presentation" { rect width=(format!("{:.2}", *amount as f64 * 100.0 / largest as f64)) height="4" {} } }
+            } } }
+        } }
+        p class="meta" {
+            "Known values only"
+            @if d["incomplete"] == true { "; some responses have no known cost" }
+            @if d["unknown_spend_time"] == true { "; some recorded usage has no known spend time and is in no day" }
+            "."
+        }
+    }
+}
+
 pub fn quota(o: &Value) -> String {
     crate::terminal::escape(&quota_text(o))
 }

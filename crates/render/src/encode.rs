@@ -934,6 +934,20 @@ pub(crate) fn message_time(
     format!("{} ({})", shown(at), quality_text(time.evidence, &shown))
 }
 
+/// A message header's local `HH:MM` (`--:--` without a time) and, apart
+/// from it, the recorded quality of that time: the web reader shows the
+/// clock and keeps the quality as its title.
+pub(crate) fn message_clock(
+    time: &TimeValue,
+    zone: &jiff::tz::TimeZone,
+) -> (String, Option<String>) {
+    let shown = |at| polylogue_model::local_clock(at, zone);
+    match time.at {
+        Some(at) => (shown(at), Some(quality_text(time.evidence, &shown))),
+        None => ("--:--".into(), None),
+    }
+}
+
 fn quality_text(
     accuracy: polylogue_model::TimeAccuracy,
     shown: &dyn Fn(polylogue_model::Timestamp) -> String,

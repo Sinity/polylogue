@@ -211,9 +211,8 @@ fn a_message_header_offers_its_page_its_neighbours_and_copies() {
         sections[0],
         concat!(
             "<h2><time>--:--</time> <span class=\"value-state\" data-state=\"known\">model</span></h2>",
-            "<code>message:test:session:message</code>",
             "<nav class=\"message-controls\" aria-label=\"Message\">",
-            "<a href=\"/m/test%3Asession%3Amessage\">Permalink</a> ",
+            "<a href=\"/m/test%3Asession%3Amessage\" title=\"message:test:session:message\">Permalink</a> ",
             "<a href=\"/m/test%3Asession%3Amessage?around=3\">In conversation</a> ",
             "<shell-copy data-copy=\"{&quot;label&quot;:&quot;Message&quot;,&quot;forms&quot;:[",
             "{&quot;label&quot;:&quot;text&quot;,&quot;text&quot;:&quot;first\\n\\nsecond&quot;},",

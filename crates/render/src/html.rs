@@ -47,15 +47,51 @@ pub(crate) fn value<T: Display>(state: &ValueState<T>) -> Markup {
 }
 
 pub(crate) fn header(header: &ReadHeader) -> Markup {
-    visible_controls(header_markup(header))
+    visible_controls(header_markup(header, None))
 }
-fn header_markup(header: &ReadHeader) -> Markup {
-    html! { header class="read-header" { h1 { @if let Some(title) = header.title.value() { (title) } @else { (&header.target) } } p class="meta" { code { (&header.target) } " · " (header.view) } @if let Some(line) = crate::encode::logical_line(&header.kind) { p class="meta" { (line) } } @if let Some(line) = crate::encode::saved_query_header_line(&header.kind) { p { (line) } } (figures(&header.figures)) }
+/// `query` is given by the web reader for a reading of a query's rows: the
+/// query as it was written heads the page, and its reference is the page's
+/// handle beside the footer line (`web::read`). An export names the
+/// reference here.
+fn header_markup(header: &ReadHeader, query: Option<&str>) -> Markup {
+    html! { header class="read-header" { h1 { @if let Some(title) = header.title.value() { (title) } @else if let Some(query) = query { code { (query) } } @else { (&header.target) } } p class="meta" { @if query.is_none() { code { (&header.target) } " · " } (header.view) } @if let Some(line) = crate::encode::logical_line(&header.kind) { p class="meta" { (line) } } @if let Some(line) = crate::encode::saved_query_header_line(&header.kind) { p { (line) } } (figures(&header.figures)) }
     }
 }
 /// Named figures as a definition list, each value with its state.
 fn figures(figures: &[Figure]) -> Markup {
-    html! { dl { @for figure in figures { dt { (&figure.name) } dd { (value(&figure.value)) @if let Some(unit) = &figure.unit { " " (unit) } } } } }
+    html! { dl { @for figure in figures { dt { (figure.name.replace('_', " ")) } dd { (figure_value(figure)) } } } }
+}
+/// A figure's value as a page reads it: text as written, a list's items
+/// joined, a time to the minute with the whole value as its title, a span
+/// of milliseconds as a duration, an amount in dollars. A value that is
+/// not simply known keeps its state.
+fn figure_value(figure: &Figure) -> Markup {
+    use serde_json::Value;
+    let unit = figure.unit.as_deref();
+    let plain = |value: &Value| match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    match (figure.value.value(), unit) {
+        (Some(Value::Number(ms)), Some("ms")) if ms.is_u64() => {
+            html! { (crate::encode::duration_text(ms.as_u64().unwrap_or_default())) }
+        }
+        (Some(Value::Number(usd)), Some("USD")) => {
+            match polylogue_model::money::nusd_from_usd(&usd.to_string()) {
+                Some(nusd) => html! { (polylogue_model::money::usd_display(nusd)) },
+                None => html! { (usd) " USD" },
+            }
+        }
+        (Some(Value::String(text)), None) if crate::results::minute(text) != text.as_str() => {
+            html! { time title=(text) { (crate::results::minute(text).replace('T', " ")) } }
+        }
+        (Some(Value::Array(items)), _) if items.is_empty() => html! { "none" },
+        (Some(Value::Array(items)), _) => {
+            html! { (items.iter().map(plain).collect::<Vec<_>>().join(", ")) }
+        }
+        (Some(known), _) => html! { (plain(known)) @if let Some(unit) = unit { " " (unit) } },
+        (None, _) => html! { (value(&figure.value)) @if let Some(unit) = unit { " " (unit) } },
+    }
 }
 /// Archived Markdown is parsed with raw HTML disabled and link destinations
 /// checked. Images become links so an export never fetches archive text URLs.
@@ -342,7 +378,7 @@ fn message_controls(item: &ReadItem, text: &str) -> Markup {
         forms,
     };
     html! { nav class="message-controls" aria-label="Message" {
-        a href=(format!("/m/{}", encode_url_component(&message.to_string()))) { "Permalink" }
+        a href=(format!("/m/{}", encode_url_component(&message.to_string()))) title=(reference) { "Permalink" }
         " " a href=(message_url(&message, "around=3")) { "In conversation" }
         " " (copy.render(html! {}))
     } }
@@ -364,7 +400,10 @@ fn item_markup(
     };
     Ok(
         html! { section class="read-item" data-row="" tabindex="-1" data-reference=(&item.source.reference) data-block=[item.source.block] { @match &item.kind {
-            ItemKind::MessageHeader { header } => { h2 { time { (crate::encode::message_time(&header.time, zone, false)) } " " (value(&header.author)) @if let Some(model)=header.model.value() { " · " (model) } @if header.inherited { " · inherited" } @if let Some(context) = &header.context { " · " span class="context" { (crate::encode::context_note(context)) } } @if let Some(note) = crate::encode::branch_note(&header.branch) { " · " (note) } @if let Some(alternate)=&header.alternate { " · ≈ " (&alternate.key) @if alternate.stale { " (stale)" } @if let Some(call)=&alternate.show_original { " " (ready(call, commands)?) } } } code { (&item.source.reference) } @if let Some(controls) = controls { (controls) } @for mark in &header.annotations { (annotation(mark, rendering)) } },
+            // The web reader's header reads as time, who, model: the time's
+            // recorded quality is its title, and the message's reference is
+            // in its controls, where an export prints both.
+            ItemKind::MessageHeader { header } => { h2 { @if rendering.reader { @let (clock, quality) = crate::encode::message_clock(&header.time, zone); time title=[quality] { (clock) } } @else { time { (crate::encode::message_time(&header.time, zone, false)) } } " " (value(&header.author)) @if let Some(model)=header.model.value() { " · " (model) } @if header.inherited { " · inherited" } @if let Some(context) = &header.context { " · " span class="context" { (crate::encode::context_note(context)) } } @if let Some(note) = crate::encode::branch_note(&header.branch) { " · " (note) } @if let Some(alternate)=&header.alternate { " · ≈ " (&alternate.key) @if alternate.stale { " (stale)" } @if let Some(call)=&alternate.show_original { " " (ready(call, commands)?) } } } @if !rendering.reader { code { (&item.source.reference) } } @if let Some(controls) = controls { (controls) } @for mark in &header.annotations { (annotation(mark, rendering)) } },
             ItemKind::Text { text } => { div class="archived-text" { (markdown(text)) } },
             ItemKind::Thinking { words,content } => { @match content {
                 ThinkingContent::Text { text } => { details class="thinking" { summary { "thinking (" (value(words)) " words)" } pre { (text) } } },
@@ -456,16 +495,61 @@ pub fn reader_items(
         })
         .collect()
 }
-/// A page of the web reader.
+/// A page of the web reader. `query` is the text of the query whose rows
+/// the page reads, when it reads a query; `places` is what the page puts
+/// under its header, before the reading (the ways around it).
 pub(crate) fn document(
     document: &ReadDocument,
     commands: Option<&OperationDeclarations>,
+    query: Option<&str>,
+    places: Markup,
 ) -> Result<Markup, Failure> {
     let zone = crate::encode::header_zone(&document.header);
     let mut days = crate::encode::Days::default();
     let sections = reader_items(document, commands)?;
+    // A message is one card: its header and the items of that message
+    // after it. A day line, and an item of no message, stand between cards.
+    let mut pieces: Vec<Markup> = Vec::new();
+    let mut card: Option<(
+        Option<polylogue_model::MessageId>,
+        Option<String>,
+        Vec<Markup>,
+    )> = None;
+    let close = |card: &mut Option<(_, Option<String>, Vec<Markup>)>, pieces: &mut Vec<Markup>| {
+        if let Some((_, author, sections)) = card.take() {
+            pieces.push(html! { article class="message" data-author=[author] { @for section in sections { (section) } } });
+        }
+    };
+    for (item, section) in document.items.iter().zip(sections) {
+        if let Some(day) = days.announce(item, &zone) {
+            close(&mut card, &mut pieces);
+            pieces.push(html! { p class="day" { (day) } });
+        }
+        match &item.kind {
+            ItemKind::MessageHeader { header } => {
+                close(&mut card, &mut pieces);
+                card = Some((
+                    header_message(item),
+                    header.author.value().cloned(),
+                    vec![section],
+                ));
+            }
+            _ => match &mut card {
+                Some((message, _, sections))
+                    if message.is_some() && item.source.message == *message =>
+                {
+                    sections.push(section);
+                }
+                _ => {
+                    close(&mut card, &mut pieces);
+                    pieces.push(section);
+                }
+            },
+        }
+    }
+    close(&mut card, &mut pieces);
     Ok(
-        html! { article class="read-document" { (header(&document.header)) @for (item, section) in document.items.iter().zip(sections) { @if let Some(day) = days.announce(item, &zone) { p class="day" { (day) } } (section) } (footer(&document.footer, commands)?) } },
+        html! { article class="read-document" { (visible_controls(header_markup(&document.header, query))) (places) @for piece in pieces { (piece) } (footer(&document.footer, commands)?) } },
     )
 }
 /// Shared design tokens are embedded directly in the export. This is the same

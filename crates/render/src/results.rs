@@ -10,22 +10,46 @@ use std::io::{self, Write};
 /// The numbered terminal table. The caller decides `color` (a terminal and
 /// no `NO_COLOR`); with it, snippet matches are wrapped in bold ANSI.
 pub fn terminal_with_color(data: &Value, color: bool, out: &mut dyn Write) -> io::Result<()> {
-    render_table(data, Format::Terminal, out, None, color)
+    render_table(data, Format::Terminal, out, false, color)
 }
 
-type LinkTarget<'a> = dyn Fn(&Value, &Value) -> Option<String> + 'a;
-
-/// HTML links are chosen per column descriptor and cell, then escaped here.
-pub fn linked_html(data: &Value, out: &mut dyn Write, target: &LinkTarget<'_>) -> io::Result<()> {
-    render_table(data, Format::Html, out, Some(target), false)
+/// The rows as HTML, then the count, the notes and the `--why` breakdown.
+/// Rows found by their text are a list of hits, each with its passage; any
+/// other rows are a table. A cell of a column that holds references links
+/// to the web reader's page for it. `counted` leaves the count line out,
+/// for a page whose heading gives [`summary`].
+pub fn linked_html(data: &Value, out: &mut dyn Write, counted: bool) -> io::Result<()> {
+    render_table(data, Format::Html, out, counted, false)
 }
 
-/// `format` is `Terminal` or `Html`; `target` is given with `Html`.
+/// What a listing shows of what matched, in its unit's name: `4 sessions`,
+/// `50 of 120 messages`, `no sessions`.
+pub fn summary(data: &Value) -> String {
+    count_line(data, data["unit"].as_str().unwrap_or("rows"))
+}
+
+/// The web reader's page for a cell of a column that holds references.
+fn cell_url(reference: &str, value: &Value) -> Option<String> {
+    use web_shell::encode_url_component as encoded;
+    let id = value.as_str()?;
+    let url = match reference {
+        "session" => format!("/s/{}", encoded(id)),
+        "document" => format!("/d/{}", encoded(id)),
+        "message" => format!("/m/{}", encoded(id)),
+        // A hit opens at its message, with the messages around it.
+        "hit" => format!("/m/{}?around=3", encoded(id)),
+        "annotation" => format!("/a/{}", encoded(id)),
+        kind => crate::html::reference_url(&format!("{kind}:{id}"))?,
+    };
+    crate::html::safe_url(&url).then_some(url)
+}
+
+/// `format` is `Terminal` or `Html`; `counted` leaves out the count line.
 fn render_table(
     data: &Value,
     format: Format,
     out: &mut dyn Write,
-    target: Option<&LinkTarget<'_>>,
+    counted: bool,
     color: bool,
 ) -> io::Result<()> {
     let described: Vec<(String, &str)> = data["columns"]
@@ -64,11 +88,12 @@ fn render_table(
                 .collect()
         })
         .collect();
-    match target {
-        Some(target) => html(data, &columns, &cells, &rows, out, target)?,
-        None => terminal(&columns, &cells, &rows, out, color)?,
+    if format == Format::Html {
+        html(data, &columns, &cells, &rows, out)?;
+    } else {
+        terminal(&columns, &cells, &rows, out, color)?;
     }
-    footer(data, format, out)
+    footer(data, format, out, counted)
 }
 
 /// The unit a duration column's numbers are in, by its kind.
@@ -228,7 +253,6 @@ fn html(
     cells: &[Vec<String>],
     rows: &[&Value],
     out: &mut dyn Write,
-    target: &LinkTarget<'_>,
 ) -> io::Result<()> {
     let descriptors: Vec<_> = data["columns"]
         .as_array()
@@ -236,14 +260,13 @@ fn html(
         .flatten()
         .filter(|column| column["name"].is_string())
         .collect();
-    writeln!(out, "<table class=\"results\">")?;
-    let with_snippet = has_snippets(rows);
-    write!(out, "<thead><tr>")?;
-    for c in columns {
-        write!(out, "<th>{}</th>", escape(c))?;
+    if has_snippets(rows) {
+        return hits(columns, &descriptors, cells, rows, out);
     }
-    if with_snippet {
-        write!(out, "<th>snippet</th>")?;
+    writeln!(out, "<div class=\"table-scroll\"><table class=\"results\">")?;
+    write!(out, "<thead><tr>")?;
+    for (column, descriptor) in columns.iter().zip(&descriptors) {
+        write!(out, "<th{}>{}</th>", figure(descriptor), escape(column))?;
     }
     writeln!(out, "</tr></thead><tbody>")?;
     for (r, row) in cells.iter().zip(rows) {
@@ -251,46 +274,163 @@ fn html(
         for (i, v) in r.iter().enumerate() {
             let column = descriptors[i];
             let value = &row[columns[i].as_str()];
-            match target(column, value).filter(|href| crate::html::safe_url(href)) {
-                Some(href) => write!(
+            write!(out, "<td{}>", figure(column))?;
+            match column["reference"]
+                .as_str()
+                .and_then(|reference| cell_url(reference, value))
+            {
+                Some(href) => write!(out, "<a href=\"{}\">{}</a>", escape(&href), escape(v))?,
+                // A time reads to the minute; its title keeps the value.
+                None if column["kind"] == "time" && !value.is_null() => write!(
                     out,
-                    "<td><a href=\"{}\">{}</a></td>",
-                    escape(&href),
-                    escape(v)
+                    "<time title=\"{}\">{}</time>",
+                    escape(v),
+                    escape(&minute(v).replace('T', " "))
                 )?,
                 None => match value.as_array().filter(|items| !items.is_empty()) {
-                    Some(items) => write!(out, "<td>{}</td>", nested_rows(v, items))?,
-                    None => write!(out, "<td>{}</td>", escape(v))?,
+                    Some(items) => write!(out, "{}", nested_rows(v, items))?,
+                    None => write!(out, "{}", escape(v))?,
                 },
             }
+            write!(out, "</td>")?;
         }
-        if with_snippet {
-            let snippet = &row["snippet"];
-            let s = marked(snippet, "<mark>", "</mark>", escape).unwrap_or_default();
-            // The hit opens at its message. A hit in another session than
-            // the row's (a subagent or continuation the row folds in) says
-            // which, so the match is found where the row's own session
-            // does not hold it.
-            let link = |reference: &str, value: &Value| {
-                target(&serde_json::json!({ "reference": reference }), value)
-                    .filter(|href| crate::html::safe_url(href))
+        writeln!(out, "</tr>")?;
+    }
+    writeln!(out, "</tbody></table></div>")
+}
+
+/// The mark of a column of times: its cells stay on one line.
+fn figure(column: &Value) -> &'static str {
+    match column["kind"].as_str() {
+        Some("time") => " class=\"time\"",
+        _ => "",
+    }
+}
+
+/// A time cell without its seconds and offset, which the cell's title
+/// keeps: the reply gives times in the zone of the logical day.
+pub(crate) fn minute(time: &str) -> &str {
+    let stamp = time.as_bytes();
+    let dated = stamp.len() >= 16
+        && stamp[4] == b'-'
+        && stamp[7] == b'-'
+        && stamp[10] == b'T'
+        && stamp[13] == b':';
+    if dated { &time[..16] } else { time }
+}
+
+/// Rows found by their text, each as a hit: its title linked to its page
+/// (where the row has one), its other columns as one line of facts, and the
+/// matched passage, which opens at its message.
+fn hits(
+    columns: &[String],
+    descriptors: &[&Value],
+    cells: &[Vec<String>],
+    rows: &[&Value],
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    let named = |name: &str| columns.iter().position(|column| column == name);
+    // The row's own reference is the first column that holds one.
+    let own = descriptors
+        .iter()
+        .position(|column| column["reference"].is_string());
+    let url = |at: usize, row: &Value| {
+        descriptors[at]["reference"]
+            .as_str()
+            .and_then(|reference| cell_url(reference, &row[columns[at].as_str()]))
+    };
+    let title = named("title").filter(|_| own.is_some());
+    writeln!(out, "<ol class=\"hits\">")?;
+    for (r, row) in cells.iter().zip(rows) {
+        write!(
+            out,
+            "<li class=\"hit\" tabindex=\"-1\"><div class=\"hit-head\">"
+        )?;
+        if let (Some(title), Some(own)) = (title, own) {
+            // A row without a title is named by its reference.
+            let text = if row[columns[title].as_str()].is_null() {
+                &r[own]
+            } else {
+                &r[title]
             };
-            write!(out, "<td>")?;
-            match link("hit", &snippet["message"]) {
-                Some(href) => write!(out, "<a href=\"{}\">{s}</a>", escape(&href))?,
-                None => write!(out, "{s}")?,
+            match url(own, row) {
+                Some(href) => write!(
+                    out,
+                    "<a class=\"hit-title\" href=\"{}\">{}</a> ",
+                    escape(&href),
+                    escape(text)
+                )?,
+                None => write!(out, "<span class=\"hit-title\">{}</span> ", escape(text))?,
             }
-            let own = descriptors
+        }
+        write!(out, "<span class=\"hit-facts\">")?;
+        // One time first, then the row's reference, then the rest. The
+        // title is the heading and the order of the list is the rank; a
+        // row's origin is the start of its reference, and its page gives
+        // when it was last active and that it is a main session.
+        let time = descriptors
+            .iter()
+            .position(|column| column["kind"] == "time");
+        let shown = |at: &usize| {
+            let (name, value) = (columns[*at].as_str(), &row[columns[*at].as_str()]);
+            !(value.is_null()
+                || Some(*at) == title
+                || matches!(name, "rank" | "origin" | "last_active")
+                || (name == "kind" && value == "main")
+                || (descriptors[*at]["kind"] == "time" && Some(*at) != time))
+        };
+        let order = time
+            .into_iter()
+            .chain(own)
+            .chain((0..r.len()).filter(|at| Some(*at) != time && Some(*at) != own));
+        let mut first = true;
+        for at in order.filter(shown) {
+            let text = &r[at];
+            if !first {
+                write!(out, " · ")?;
+            }
+            first = false;
+            let name = escape(&columns[at]);
+            // The title already links the row's own page.
+            let link = url(at, row).filter(|_| Some(at) != own || title.is_none());
+            match (descriptors[at]["kind"].as_str(), link) {
+                (_, Some(href)) => write!(
+                    out,
+                    "<a title=\"{name}\" href=\"{}\">{}</a>",
+                    escape(&href),
+                    escape(text)
+                )?,
+                (Some("time"), None) => write!(
+                    out,
+                    "<time title=\"{name} {}\" datetime=\"{}\">{}</time>",
+                    escape(text),
+                    escape(text),
+                    escape(&minute(text).replace('T', " "))
+                )?,
+                (_, None) => write!(out, "<span title=\"{name}\">{}</span>", escape(text))?,
+            }
+        }
+        write!(out, "</span></div>")?;
+        let snippet = &row["snippet"];
+        if let Some(passage) = marked(snippet, "<mark>", "</mark>", escape) {
+            write!(out, "<p class=\"passage\">")?;
+            match cell_url("hit", &snippet["message"]) {
+                Some(href) => write!(out, "<a href=\"{}\">{passage}</a>", escape(&href))?,
+                None => write!(out, "{passage}")?,
+            }
+            // A hit in another session than the row's (a subagent or a
+            // continuation the row folds in) says which, so the match is
+            // found where the row's own session does not hold it.
+            let session = descriptors
                 .iter()
-                .find(|column| column["reference"] == "session")
-                .and_then(|column| row[column["name"].as_str()?].as_str());
-            if let Some(session) = snippet["session"]
+                .position(|column| column["reference"] == "session")
+                .and_then(|at| row[columns[at].as_str()].as_str());
+            if let Some(other) = snippet["session"]
                 .as_str()
-                .filter(|session| Some(*session) != own)
-                && own.is_some()
+                .filter(|other| session.is_some() && Some(*other) != session)
             {
-                let name = escape(&format!("session:{session}"));
-                match link("session", &snippet["session"]) {
+                let name = escape(&format!("session:{other}"));
+                match cell_url("session", &snippet["session"]) {
                     Some(href) => write!(
                         out,
                         " <span class=\"hit-session\">↳ in <a href=\"{}\">{name}</a></span>",
@@ -299,11 +439,11 @@ fn html(
                     None => write!(out, " <span class=\"hit-session\">↳ in {name}</span>")?,
                 }
             }
-            write!(out, "</td>")?;
+            write!(out, "</p>")?;
         }
-        writeln!(out, "</tr>")?;
+        writeln!(out, "</li>")?;
     }
-    writeln!(out, "</tbody></table>")
+    writeln!(out, "</ol>")
 }
 
 /// The rows a cell holds, under the count the cell shows: a table when
@@ -360,23 +500,47 @@ fn next_page(data: &Value) -> Option<String> {
     data["next"].as_str().map(continuation)
 }
 
-fn footer(data: &Value, format: Format, out: &mut dyn Write) -> io::Result<()> {
+/// What the listing shows of what matched, counted in `things`.
+fn count_line(data: &Value, things: &str) -> String {
     let count = data["count"].as_u64();
     let shown = data["rows"].as_array().map_or(0, Vec::len);
-    let mut lines = vec![];
     let incomplete = data["incomplete"]
         .as_array()
         .is_some_and(|parts| !parts.is_empty());
-    lines.push(match count {
-        Some(0) if !incomplete => "no rows".to_owned(),
-        Some(count) if shown as u64 == count => {
-            format!("{count} row{}", if count == 1 { "" } else { "s" })
-        }
-        Some(count) => format!("{shown} of {count} rows"),
-        None => format!("{shown} rows shown; count deferred"),
-    });
-    if let Some(next) = next_page(data) {
-        lines.push(next);
+    // Units are named in the plural.
+    let named = |count: u64| match count {
+        1 => things.strip_suffix('s').unwrap_or(things),
+        _ => things,
+    };
+    // A page past the first says which rows it holds.
+    let first = data["offset"].as_u64().unwrap_or(0) + 1;
+    let last = first - 1 + shown as u64;
+    match count {
+        Some(count) if first > 1 => format!("{things} {first}–{last} of {count}"),
+        None if first > 1 => format!("{things} {first}–{last}; count deferred"),
+        Some(0) if !incomplete => format!("no {things}"),
+        Some(count) if shown as u64 == count => format!("{count} {}", named(count)),
+        Some(count) => format!("{shown} of {count} {things}"),
+        None => format!("{shown} {things} shown; count deferred"),
+    }
+}
+
+/// The line that reads the page before this one.
+fn previous_page(data: &Value) -> Option<String> {
+    data["previous"]
+        .as_str()
+        .map(|previous| format!("back: --cursor {previous}"))
+}
+
+fn footer(data: &Value, format: Format, out: &mut dyn Write, counted: bool) -> io::Result<()> {
+    let mut lines = vec![];
+    if !counted {
+        lines.push(count_line(data, "rows"));
+    }
+    // A page of the web reader continues, and goes back, by its own links.
+    if format != Format::Html {
+        lines.extend(next_page(data));
+        lines.extend(previous_page(data));
     }
     for n in data["incomplete"]
         .as_array()
@@ -404,7 +568,7 @@ fn footer(data: &Value, format: Format, out: &mut dyn Write) -> io::Result<()> {
     }
     for l in lines {
         match format {
-            Format::Html => writeln!(out, "<p>{}</p>", escape(&l))?,
+            Format::Html => writeln!(out, "<p class=\"meta\">{}</p>", escape(&l))?,
             Format::Terminal => crate::terminal::line(out, format_args!("{l}"))?,
             _ => writeln!(out, "{l}")?,
         }

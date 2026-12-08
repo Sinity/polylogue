@@ -24,8 +24,14 @@ fn percent_decoded(text: &str) -> String {
     String::from_utf8(bytes).unwrap()
 }
 
+/// The rows of a listing: a table's, or the hits of rows found by their text.
 fn rows(html: &str) -> Vec<&str> {
-    html_elements(html, "<tr class=\"hit\"", "</tr>")
+    let hits = html_elements(html, "<li class=\"hit\"", "</li>");
+    if hits.is_empty() {
+        html_elements(html, "<tr class=\"hit\"", "</tr>")
+    } else {
+        hits
+    }
 }
 
 fn range(html: &str) -> &str {
@@ -81,10 +87,11 @@ fn results_page_both_ways_and_say_which_rows_they_show() {
             link(&second, "First").as_deref(),
             Some("/search?q=messages")
         );
-        assert_eq!(
-            link(&second, "Previous").as_deref(),
-            Some("/search?q=messages")
-        );
+        // Back from the second page is the first page's rows and range.
+        let start = page(&r, &link(&second, "Previous").unwrap()).await;
+        assert_eq!(rows(&start), rows(&first));
+        assert_eq!(range(&start), range(&first));
+        assert_eq!(link(&start, "Previous"), None);
 
         let third = page(&r, &link(&second, "Next").unwrap()).await;
         assert_eq!(
@@ -97,8 +104,8 @@ fn results_page_both_ways_and_say_which_rows_they_show() {
         assert_eq!(rows(&back), rows(&second));
         assert_eq!(range(&back), range(&second));
         assert_eq!(
-            link(&back, "Previous").as_deref(),
-            Some("/search?q=messages")
+            rows(&page(&r, &link(&back, "Previous").unwrap()).await),
+            rows(&first)
         );
         assert_eq!(
             rows(&page(&r, &link(&back, "Next").unwrap()).await),
@@ -119,7 +126,7 @@ fn a_section_of_home_continues_in_search_with_the_options_it_was_listed_with() {
         assert_eq!(rows(&home).len(), 30, "{home}");
         let next = link(&home, "Next").expect("Home continues");
         assert!(
-            next.starts_with("/search?q=sessions&why=false&page_size=30&cursor="),
+            next.starts_with("/search?q=query%3Arecent&page_size=30&cursor="),
             "{next}"
         );
         let more = page(&r, &next).await;

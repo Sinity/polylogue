@@ -515,9 +515,19 @@ fn search_renders_the_cli_answer_with_session_links() {
             html_elements(&page, "<mark>", "</mark>"),
             ["<mark>parser</mark>"]
         );
-        // The search page asks for match reasons, and the command repeats
-        // its request.
-        assert_copy_command(&page, "polylogue --why -- parser");
+        // The search page asks what every client asks, and its command
+        // repeats the request; the reasons for the rows are one link away.
+        assert_copy_command(&page, "polylogue -- parser");
+        assert!(
+            page.contains("<a href=\"/search?q=parser&amp;why=true\">Explain these rows</a>"),
+            "{page}"
+        );
+        let req = authed(get("/search?q=parser&why=true"))
+            .body(Body::empty())
+            .unwrap();
+        let (_, _, explained) = send(&r, req).await;
+        assert_copy_command(&explained, "polylogue --why -- parser");
+        assert!(!explained.contains("Explain these rows"), "{explained}");
         // A query error shows its message with the failure status.
         let req = authed(get("/search?q=repo%3A%28"))
             .body(Body::empty())
@@ -896,7 +906,9 @@ fn cost_uses_public_accounting_and_session_scope() {
         let (status, _, _) = send(&r, get("/cost").body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         for (path, scope) in [
-            ("/cost", "sessions"),
+            // With no scope the view measures the last thirty days.
+            ("/cost", "sessions where since:30d"),
+            ("/cost?q=sessions", "sessions"),
             ("/cost?q=id%3Aclaude-code%3As1", "id:claude-code:s1"),
         ] {
             let (status, headers, html) =

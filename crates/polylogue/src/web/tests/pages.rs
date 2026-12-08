@@ -247,8 +247,8 @@ fn every_relationship_is_reachable_and_search_pages_keep_the_query() {
         assert!(!body.contains("more: --cursor"));
         let (status, _, body) = send(&r, authed(get(&next)).body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        // The page's line is the request it ran: reasons asked, from the cursor.
-        assert!(body.contains("polylogue --why --cursor "), "{body}");
+        // The page's line is the request it ran, from the cursor.
+        assert!(body.contains("polylogue --cursor "), "{body}");
         assert!(body.contains(" -- messages"), "{body}");
     });
 }

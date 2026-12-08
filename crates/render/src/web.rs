@@ -28,6 +28,9 @@ pub struct Page {
     pub command: String,
     /// The MCP tool call that reproduces the view.
     pub tool_call: Option<String>,
+    /// The query the view's rows come from (`query:<hash>`), shown beside
+    /// the footer line.
+    pub handle: Option<String>,
     pub section: Option<Section>,
     pub body: Markup,
     pub left: Option<Markup>,
@@ -41,11 +44,17 @@ impl Page {
             query: query.to_owned(),
             command: command.to_owned(),
             tool_call: None,
+            handle: None,
             section: None,
             body,
             left: None,
             inspector: None,
         }
+    }
+
+    pub fn with_tool_call(mut self, tool_call: Option<String>) -> Self {
+        self.tool_call = tool_call;
+        self
     }
 
     pub fn in_section(mut self, section: Section) -> Self {
@@ -63,6 +72,7 @@ impl Page {
         );
         frame.query = &self.query;
         frame.tool_call = self.tool_call.as_deref().map(Into::into);
+        frame.result_handle = self.handle.as_deref();
         let navigation = navigation(self.section);
         frame.navigation = &navigation;
         frame.status = status.clone();
@@ -88,35 +98,69 @@ pub fn read(
         .title
         .value()
         .map_or(page.document.header.target.as_str(), String::as_str);
-    let command = table.cli_command(request)?;
     let selection = request
         .arguments
         .str("selection")
         .unwrap_or(&page.snapshot.query);
+    // A reading of a query's rows is headed by the question as it was
+    // asked: the reply's header names the query by its reference alone.
+    let target = &page.document.header.target;
+    let query = matches!(
+        polylogue_model::Reference::parse(target),
+        Ok(polylogue_model::Reference::Query { .. })
+    )
+    .then_some(selection)
+    .filter(|asked| polylogue_model::Reference::parse(asked).is_err());
+    let title = query.unwrap_or(title);
+    let command = table.cli_command(request)?;
+    let views = views_for(&page.document.header);
+    let position = html! { details class="panel read-position" { summary { "Recorded read position" } dl {
+        dt { "Generation" } dd { (&page.snapshot.read_position.index_instance) }
+        dt { "Index" } dd { (page.snapshot.read_position.index) }
+        dt { "Inputs" } dd { (page.snapshot.read_position.inputs) }
+        dt { "Authored" } dd { (page.snapshot.read_position.authored) }
+        dt { "Queries" } dd { (page.snapshot.read_position.queries) }
+        dt { "Ran at" } dd { (page.snapshot.ran_at) }
+        dt { "Up to date" } dd { (!polylogue_model::missing::degrades(&page.snapshot.missing)) }
+    } } };
+    // A target with several views has a rail: its views, and where the page
+    // was read. One with a single view (a query's rows, a note) reads at
+    // the full width, with the read position under its content.
+    let railed = views.len() > 1;
     let body = html! {
         (missing_notice(&page.snapshot.missing, &command))
-        @let views = views_for(&page.document.header);
-        @if views.len() > 1 { nav class="read-views" aria-label="Read view" { @for view in views { a href=(view_url(view)?) aria-current=[(view==page.document.header.view).then_some("page")] { (view) } } } }
-        (jumps(&page.document.header))
+        (crate::html::document(&page.document, Some(table), query, html! {
+            (jumps(&page.document.header))
+            (paging(page, table)?)
+        })?)
         (paging(page, table)?)
-        (crate::html::document(&page.document, Some(table))?)
-        (paging(page, table)?)
-        details class="read-position" { summary { "Recorded read position" } dl {
-            dt { "Generation" } dd { (&page.snapshot.read_position.index_instance) }
-            dt { "Index" } dd { (page.snapshot.read_position.index) }
-            dt { "Inputs" } dd { (page.snapshot.read_position.inputs) }
-            dt { "Authored" } dd { (page.snapshot.read_position.authored) }
-            dt { "Queries" } dd { (page.snapshot.read_position.queries) }
-            dt { "Ran at" } dd { (page.snapshot.ran_at) }
-            dt { "Up to date" } dd { (!polylogue_model::missing::degrades(&page.snapshot.missing)) }
-        } }
+        @if !railed { (position) }
+    };
+    let inspector = if railed {
+        Some(html! {
+            section class="panel" { h2 { "Views" } nav class="read-views" aria-label="Read view" { @for view in views { a href=(view_url(view)?) aria-current=[(view==page.document.header.view).then_some("page")] { (view) } } } }
+            (position)
+        })
+    } else {
+        None
     };
     let mut page = Page::new(title, &field_text(selection), &command, body);
-    page.tool_call = table
+    page.tool_call = tool_call(table, request);
+    page.inspector = inspector;
+    if query.is_some() {
+        page.handle = Some(target.to_owned());
+        page.section = Some(Section::Search);
+    }
+    Ok(page)
+}
+
+/// The MCP call of `request` as a view's footer shows it, for an operation
+/// with an MCP surface.
+pub fn tool_call(table: &OperationDeclarations, request: &RunnableRequest) -> Option<String> {
+    table
         .follow_up(command_surface::Via::Mcp, request)
         .ok()
-        .map(|call| field_text(&call));
-    Ok(page)
+        .map(|call| field_text(&call))
 }
 /// The views the page's target can be read in, as docs/reading.md gives
 /// what each view reads, with the page's own view always among them: the

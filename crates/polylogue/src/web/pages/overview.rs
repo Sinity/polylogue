@@ -1,50 +1,166 @@
 use super::*;
 /// The sessions Home lists, and the page size its continuation keeps.
 pub const RECENT_SESSIONS: u64 = 30;
+/// The built-in saved queries Home shows, as bare `polylogue` does.
+pub const WAITING: &str = "query:waiting";
+pub const RUNNING: &str = "query:running";
+pub const RECENT: &str = "query:recent";
 
-/// `/`: the overview bare `polylogue` shows, and the latest sessions.
-pub fn home(status: &Value, sessions: &Value) -> Page {
-    let mut body = String::from("<h1>Overview</h1><dl class=\"status\">");
-    if let Some(store) = status["store"].as_object() {
-        for (k, v) in store {
-            let shown = match v {
-                Value::Null => "unknown".to_owned(),
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            };
-            let _ = write!(
-                body,
-                "<div><dt>{}</dt><dd>{}</dd></div>",
-                esc(&k.replace('_', " ")),
-                esc(&shown)
-            );
-        }
-    } else {
-        let message = if let Some(error) = status["totals_error"].as_str() {
-            format!("Totals could not be read: {error}")
-        } else if let Some(words) = serde_json::from_value::<crate::protocol::status::FiguresFrom>(
-            status["figures_from"].clone(),
-        )
-        .ok()
-        .and_then(|from| from.words())
-        {
-            // The status reply's own wording, as the CLI view and --line show it.
-            let mut message = words.to_owned();
-            message[..1].make_ascii_uppercase();
-            format!("{message}.")
-        } else {
-            "Archive totals are unavailable.".to_owned()
-        };
+/// One section's listing: what its request answered and the command line
+/// that repeats it.
+pub struct Listed<'a> {
+    pub answer: &'a command_surface::Answer<Value>,
+    pub command: &'a str,
+}
+
+/// A status figure as a card shows it: an unknown value says so, and zero
+/// is zero.
+fn figure(value: &Value) -> String {
+    match value {
+        Value::Null => "unknown".to_owned(),
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn card(label: &str, figure: &str, detail: &str) -> String {
+    format!(
+        "<div class=\"card\"><div class=\"label\">{}</div><div class=\"figure\">{}</div><div class=\"detail\">{}</div></div>",
+        esc(label),
+        esc(figure),
+        esc(detail)
+    )
+}
+
+/// A section of Home: its heading, what its answer says beside the rows
+/// (a failure stays in its own section), its rows and its command line.
+/// `always` shows the section when it has no rows.
+fn section(title: &str, query: &str, listed: &Listed<'_>, always: bool) -> String {
+    let reply = listed.answer.value().map(|value| &value["reply"]);
+    let rows = reply.and_then(|reply| reply["rows"].as_array());
+    if !always && rows.is_some_and(Vec::is_empty) {
+        return String::new();
+    }
+    let mut body = format!(
+        "<section class=\"home-section\"><h2>{}</h2>{}",
+        esc(title),
+        answer_content(&[(listed.answer, listed.command)])
+    );
+    if let Some(reply) = reply {
+        body.push_str(&rows_or_none(reply));
+        body.push_str(&next_results(query, Some(RECENT_SESSIONS), reply));
+    }
+    let _ = write!(
+        body,
+        "<p class=\"meta\"><code>{}</code></p></section>",
+        esc(listed.command)
+    );
+    body
+}
+
+/// `/`: what bare `polylogue` shows. The archive's figures from the status
+/// reply, then the sessions waiting on the operator and the running ones
+/// when there are any, the recent sessions, and each origin's sessions.
+pub fn home(
+    status: &Value,
+    waiting: &Listed<'_>,
+    running: &Listed<'_>,
+    recent: &Listed<'_>,
+) -> Page {
+    let mut body = String::from("<h1 class=\"visually-hidden\">Home</h1>");
+    // Times read in the zone of the logical day, which the listing names.
+    let zone = recent
+        .answer
+        .value()
+        .and_then(|value| value["reply"]["resolved"]["context"]["clock"]["day"]["zone"].as_str())
+        .and_then(|name| jiff::tz::TimeZone::get(name).ok())
+        .unwrap_or(jiff::tz::TimeZone::UTC);
+    // The status line is the reply's headline; the view adds only when the
+    // sources were last checked. The status answer's own details, above
+    // the view, list everything that needs attention.
+    let headline = &status["headline"];
+    if let (Some(words), Some(state)) = (headline["words"].as_str(), headline["state"].as_str()) {
+        let checked =
+            serde_json::from_value::<polylogue_model::Timestamp>(status["last_report_at"].clone())
+                .ok()
+                .map(|at| format!(" · checked {}", polylogue_model::local_clock(at, &zone)))
+                .unwrap_or_default();
         let _ = write!(
             body,
-            "<div><dt>Archive totals</dt><dd>{}</dd></div>",
-            esc(&message)
+            "<p class=\"status-line\" data-headline=\"{}\">{}{}</p>",
+            esc(state),
+            esc(words),
+            esc(&checked)
         );
     }
-    body.push_str(
-        "</dl><p><a href=\"/search?q=documents\">Browse Documents</a></p><h2>Latest sessions</h2>",
-    );
-    body.push_str(&rows_or_none(sessions));
-    body.push_str(&next_results("sessions", Some(RECENT_SESSIONS), sessions));
-    layout("Overview", "", "polylogue", &body).in_section(Section::Home)
+    let store = &status["store"];
+    if store.is_object() {
+        body.push_str("<section class=\"cards\" aria-label=\"Archive\">");
+        body.push_str(&card(
+            "Sessions",
+            &figure(&store["sessions"]),
+            &format!(
+                "{} counting subagents and resumes on their own",
+                figure(&store["sessions_physical"])
+            ),
+        ));
+        body.push_str(&card(
+            "Messages",
+            &figure(&store["messages"]),
+            &format!("{} tool calls", figure(&store["tool_calls"])),
+        ));
+        body.push_str(&card(
+            "Documents",
+            &figure(&store["documents"]),
+            &format!("{} stored files", figure(&store["inputs"])),
+        ));
+        let live = &status["running"];
+        body.push_str(&match live["sessions"].as_array() {
+            Some(sessions) => card(
+                "Waiting on you · running",
+                &format!("{} · {}", figure(&live["waiting"]), sessions.len()),
+                "live sessions",
+            ),
+            None => card(
+                "Waiting on you · running",
+                "unknown",
+                "live sessions not read",
+            ),
+        });
+        body.push_str("</section>");
+    } else if let Some(error) = status["totals_error"].as_str() {
+        // Why there are no figures is the headline's to say; an unreadable
+        // total says its own reason.
+        let _ = write!(
+            body,
+            "<p class=\"view-state\">Totals could not be read: {}</p>",
+            esc(error)
+        );
+    }
+    body.push_str(&section("Waiting on you", WAITING, waiting, false));
+    body.push_str(&section("Running", RUNNING, running, false));
+    body.push_str(&section("Recent sessions", RECENT, recent, true));
+    if let Some(origins) = status["origins"].as_array().filter(|rows| !rows.is_empty()) {
+        body.push_str("<section class=\"home-section\"><h2>Sources</h2><div class=\"table-scroll\"><table class=\"results\"><thead><tr><th>origin</th><th>sessions</th><th>latest activity</th></tr></thead><tbody>");
+        for origin in origins {
+            let name = origin["origin"].as_str().unwrap_or_default();
+            let latest = serde_json::from_value::<polylogue_model::Timestamp>(
+                origin["newest_active"].clone(),
+            )
+            .map_or_else(
+                |_| "unknown".to_owned(),
+                |at| polylogue_model::local_minute(at, &zone),
+            );
+            let _ = write!(
+                body,
+                "<tr><td><a href=\"/search?q={}\">{}</a></td><td>{}</td><td class=\"time\">{}</td></tr>",
+                encode_id(&format!("origin:{name}")),
+                esc(name),
+                figure(&origin["sessions"]),
+                esc(&latest)
+            );
+        }
+        body.push_str("</tbody></table></div><p class=\"meta\"><a href=\"/search?q=documents\">Browse documents</a></p></section>");
+    }
+    layout("Home", "", "polylogue", &body).in_section(Section::Home)
 }

@@ -8,11 +8,29 @@
 .follow{font-weight:500}
 .auth{max-width:65ch}
 
-/* Listings */
+/* Listings: the summary, then hits or a table. */
 h1 code{font-size:.8em;font-weight:400}
+h1.summary{font-size:var(--text-xl)}
+h1.summary .for{color:var(--muted-ink);font-weight:400}
+h1.summary+.meta{font-size:var(--text-md);margin-bottom:var(--space-4)}
+.hits{list-style:none;margin:0 0 var(--space-3);padding:0;border:1px solid var(--line);background:var(--surface)}
+.hits>.hit{padding:var(--space-3) var(--space-4);border-bottom:1px solid var(--line)}
+.hits>.hit:last-child{border-bottom:0}
+.hits>.hit:focus-within,.hits>.hit:focus{outline:none;box-shadow:inset 3px 0 var(--accent)}
+.hit-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 var(--space-3)}
+.hit-title{font-weight:600}
+.hit-facts{font-family:var(--font-data);font-size:var(--text-sm);color:var(--muted-ink)}
+.hit-facts a{color:inherit;text-decoration:none}
+.hit-facts a:hover{color:var(--accent);text-decoration:underline}
+.passage{margin:var(--space-1) 0 0;font-size:var(--text-md);max-width:none}
+.passage>a{color:inherit;text-decoration:none}
+.passage>a:hover{text-decoration:underline}
+td.time,td time{white-space:nowrap}
 .results a{text-decoration:none}
 .results a:hover{text-decoration:underline}
 .results td{font-size:var(--text-md)}
+/* A cell breaks between words and at an identifier's hyphens, never inside a word. */
+.results th,.results td{overflow-wrap:normal}
 .results tr.hit:focus-within{box-shadow:inset 3px 0 var(--accent)}
 .results td details table{margin-block:var(--space-2)}
 .hit-session{color:var(--muted-ink);white-space:nowrap}
@@ -30,29 +48,73 @@ dl.status dd{margin:0;font-family:var(--font-data);font-size:var(--text-md)}
 /* Reading */
 .read-header{margin-bottom:var(--space-4)}
 .read-header .meta{margin:0}
-.read-header dl,.read-position dl{display:grid;grid-template-columns:max-content 1fr;gap:var(--space-1) var(--space-4);margin:var(--space-2) 0 0;font-size:var(--text-md)}
-.read-header dt,.read-position dt{font-weight:400;color:var(--muted-ink)}
-.read-header dd,.read-position dd{margin:0}
+/* The session's figures, as the reply's header gives them, on one wrapping line. */
+.read-header dl{display:flex;flex-wrap:wrap;margin:var(--space-1) 0 0;font-size:var(--text-sm)}
+.read-header dl:empty{display:none}
+.read-header dt{font-weight:400;color:var(--muted-ink);margin-inline-end:.4em}
+.read-header dd{margin:0 var(--space-4) 0 0}
+.read-header dd .value-state{padding:0;background:none}
+.read-position dl{display:grid;grid-template-columns:max-content 1fr;gap:var(--space-1) var(--space-4);margin:var(--space-2) 0 0;font-size:var(--text-md)}
+.read-position dt{font-weight:400;color:var(--muted-ink)}
+.read-position dd{margin:0}
 .read-jumps{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2) var(--space-4);margin-block:var(--space-3);font-size:var(--text-md)}
 .read-jumps form{display:inline-flex;align-items:center;gap:var(--space-2)}
 .read-jumps input[type=search]{min-width:28ch}
 .day{margin:var(--space-6) 0 var(--space-2);font-size:var(--text-sm);color:var(--muted-ink)}
 .read-item{margin-block:var(--space-2)}
-.read-item h2{margin:var(--space-4) 0 var(--space-1);padding-top:var(--space-3);border-top:1px solid var(--line);font-size:var(--text-md)}
+/* One card per message; the operator's own on the sunk ground. */
+.message{margin:0 0 var(--space-3);padding:var(--space-3) var(--space-4);border:1px solid var(--line);background:var(--surface)}
+.message[data-author=you]{background:var(--surface-sunk)}
+.message>.read-item{margin-block:0 var(--space-2)}
+.message>.read-item:last-child{margin-bottom:0}
+.message>.read-item:has(>h2){margin-top:0;padding-top:0;border-top:0}
+/* A message with nothing under its header (a harness record) is one dim line. */
+.message:not(:has(>.read-item+.read-item)){padding-block:0;border:0;background:none}
+.message:not(:has(>.read-item+.read-item)) h2 .value-state{font-weight:400;color:var(--muted-ink)}
+/* A message's header: time, who, model on one line, its controls beside it. */
+.read-item:has(>h2){display:flex;flex-wrap:wrap;align-items:baseline;gap:0 var(--space-4);margin-top:var(--space-4);padding-top:var(--space-3);border-top:1px solid var(--line)}
+.read-item h2{margin:0;font-size:var(--text-md);font-weight:400;color:var(--muted-ink)}
+.read-item h2 time{font-variant-numeric:tabular-nums}
+.read-item h2 .value-state{font-weight:600;color:var(--ink)}
+.read-item:has(>h2)>.note{flex-basis:100%;margin-top:var(--space-1)}
 /* The focus mark sits beside the block: focusing never rewraps its text. */
 .read-item[data-row]:focus-within{box-shadow:-3px 0 0 var(--accent)}
 .read-item:focus{outline:none}
-.message-controls{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-3);font-size:var(--text-sm)}
+.message-controls{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-3);margin-inline-start:auto;font-size:var(--text-sm)}
+.message-controls a{color:var(--muted-ink);text-decoration:none}
+.message-controls a:hover{color:var(--accent)}
+/* With a pointer the controls show for the message under it or in focus. */
+@media(hover:hover){
+  .message-controls{opacity:0}
+  .read-item:hover .message-controls,.read-item:focus-within .message-controls,.read-item:focus .message-controls{opacity:1}
+}
 .message-controls shell-copy{display:inline-flex;align-items:center;gap:var(--space-2)}
 .message-controls button{min-height:1.5rem;font-size:var(--text-sm);padding:0 .4rem}
 .archived-text>:first-child{margin-top:0}
 .archived-text>:last-child{margin-bottom:0}
 .archived-text pre,.tool-call pre{padding:var(--space-3);background:var(--surface-sunk);border-radius:var(--radius)}
 .archived-text h1,.archived-text h2,.archived-text h3{font-size:var(--text);border:0;padding:0;margin:var(--space-4) 0 var(--space-2)}
-.tool-call,.thinking{font-family:var(--font-data);font-size:var(--text-sm);color:var(--muted-ink);margin:0 0 var(--space-1);max-width:none}
+/* A tool call is one line, outcome last: tool, target, outcome, exit, duration. */
+.thinking{font-size:var(--text-md);color:var(--muted-ink);margin:0;max-width:none}
+.tool-call{font-family:var(--font-data);font-size:var(--text-sm);margin:0;max-width:none}
+p.tool-call,.tool-call>summary{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 var(--space-3);padding:.35rem .6rem;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface-sunk);white-space:pre-wrap}
+.message[data-author=you] p.tool-call,.message[data-author=you] .tool-call>summary{background:var(--surface)}
+.tool-call code{flex:1 1 12rem;font-size:inherit;min-width:0}
+.tool-call a{font-family:var(--font-interface)}
 .tool-call>summary{cursor:pointer}
+details.tool-call>:not(summary){margin:var(--space-2) 0 0 var(--space-3);padding-inline-start:var(--space-3);border-inline-start:2px solid var(--line)}
+.tool-call .error{border:0;border-inline-start:2px solid var(--failure-ink);background:none;color:var(--failure-ink);padding-block:0}
+.read-document>.read-item>.read-card:first-child,.read-document>.read-item>.read-card{margin-bottom:var(--space-3)}
+.read-views{font-size:var(--text-md);margin:0}
+.rail .read-position{margin-top:0}
+.rail .read-position dl{grid-template-columns:1fr;gap:0}
+.rail .read-position dd{margin-bottom:var(--space-1);overflow-wrap:anywhere}
 .read-card,.read-position{background:var(--surface);border:1px solid var(--line);padding:var(--space-3) var(--space-4)}
 .read-card h3{margin-top:0}
+.read-card p{margin-bottom:var(--space-1)}
+.read-card dl{display:grid;grid-template-columns:max-content 1fr;gap:var(--space-1) var(--space-4);margin:var(--space-2) 0;font-size:var(--text-md)}
+.read-card dt{font-weight:400;color:var(--muted-ink)}
+.read-card dd{margin:0}
 .read-position{margin-top:var(--space-6);font-size:var(--text-sm);color:var(--muted-ink)}
 .indicator,.omission,.read-note,.read-incomplete{padding:var(--space-1) var(--space-3);border-inline-start:3px solid var(--line);color:var(--muted-ink);font-size:var(--text-md)}
 .read-incomplete,[data-state=unavailable]{color:var(--failure-ink);background:var(--failure-ground)}
@@ -65,6 +127,24 @@ dl.status dd{margin:0;font-family:var(--font-data);font-size:var(--text-md)}
 
 /* Narrow: a results table scrolls inside its own box, never the page. */
 @media(max-width:899px){
-  table.results{display:block;max-width:100%;overflow-x:auto}
+  .message-controls{opacity:1}
   .read-jumps input[type=search]{min-width:0}
 }
+
+/* Home and Cost: sections of rows, each with the line that gives them. */
+.home-section{margin:0 0 var(--space-6)}
+.home-section>h2{margin-top:0}
+.home-section>.meta{margin-top:var(--space-2)}
+.periods{display:flex;flex-wrap:wrap;gap:var(--space-1) var(--space-4);margin:var(--space-2) 0;font-size:var(--text-md)}
+.periods a{text-decoration:none}
+.periods a[aria-current=page]{color:var(--ink);font-weight:600}
+form.scope{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2);margin:0 0 var(--space-4);font-size:var(--text-md)}
+form.scope input{flex:1 1 16rem;min-width:0;font-family:var(--font-data)}
+.as-text{margin:var(--space-3) 0;font-size:var(--text-md);color:var(--muted-ink)}
+.as-text pre{margin-top:var(--space-2);padding:var(--space-3);border:1px solid var(--line);background:var(--surface);color:var(--ink)}
+table.days td.bar{width:60%;vertical-align:middle}
+table.days svg{display:block;width:100%;height:.5rem;background:var(--surface-sunk)}
+table.days rect{fill:var(--accent)}
+.status-line{margin:0 0 var(--space-3);font-size:var(--text-lg);font-weight:600;max-width:none}
+.status-line[data-headline=problem]{color:var(--partial-ink)}
+.status-line[data-headline=working],.status-line[data-headline=not_read_yet]{color:var(--muted-ink)}
