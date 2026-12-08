@@ -16,6 +16,10 @@ pub struct Caller {
     /// Whether it may wake or start a session ([`crate::wake`]).
     pub wake: polylogue_reading::operation::Wake,
     pub calling_session: Option<String>,
+    /// The session whose harness process runs the call, when it is not the
+    /// calling session: a subagent's parent, as the harness's hook record
+    /// of the call names it.
+    pub process_session: Option<String>,
     /// The caller's working directory, against which relative paths
     /// resolve; HTTP callers have none and name absolute paths.
     pub cwd: Option<PathBuf>,
@@ -45,14 +49,22 @@ impl Caller {
         stop: Cancellation,
     ) -> Self {
         // `self` names the session the call is the author of: a subagent's
-        // call is the subagent's, not the process's starting session.
+        // call that names its tool call (every MCP call) is the subagent's,
+        // not the process's starting session.
         let called = open_calls.author(evidence, via);
         let authorship: Authorship = called.authorship.into();
         let wake = crate::wake::decide(evidence, called.hook.as_ref(), &authorship, checks);
+        let calling_session = called.session.as_ref().map(ToString::to_string);
+        let process_session = called
+            .hook
+            .as_ref()
+            .map(|hook| hook.process_session.to_string())
+            .filter(|process| Some(process) != calling_session.as_ref());
         Self {
             authorship,
             wake,
-            calling_session: called.session.as_ref().map(ToString::to_string),
+            calling_session,
+            process_session,
             cwd: None,
             stop,
             outer_deadline: None,
@@ -75,6 +87,7 @@ impl Caller {
             .into(),
             wake: polylogue_reading::operation::Wake::default(),
             calling_session: None,
+            process_session: None,
             cwd: None,
             stop,
             outer_deadline: None,
@@ -107,6 +120,7 @@ impl Caller {
             .with_wake(self.wake.clone())
             .with_accepted_request(Some(Arc::new(request.clone())))
             .with_calling_session(self.calling_session.clone())
+            .with_process_session(self.process_session.clone())
             .with_working_directory(self.cwd.clone())
             .with_parent(Some(ParentLifetime::capture(
                 self.outer_deadline,

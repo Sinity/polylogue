@@ -107,11 +107,11 @@ impl OpenCalls {
 
     /// The author of a call from `caller` arriving `via`, with the open
     /// tool call of its harness applied, and the session `self` names for
-    /// it. A subagent's call is the subagent's; a call whose session no rule
-    /// decides is the agent of its harness with no session, never the
-    /// session its process started under (nor, for want of a harness, the
-    /// operator). The hook identity that decided it, if one did, comes with
-    /// it.
+    /// it. A subagent's call that names its tool call is the subagent's; a
+    /// call whose session no rule decides is the agent of its harness with
+    /// no session, never the session its process started under (nor, for
+    /// want of a harness, the operator). The hook identity that decided it,
+    /// if one did, comes with it.
     pub fn author(&self, caller: &CallerEvidence, via: Via) -> CallAuthor {
         let open = caller
             .harness_pid
@@ -137,6 +137,13 @@ impl OpenCalls {
                     hook: None,
                 };
             }
+            // No open call: the caller named no tool call, or its harness
+            // recorded none. Under Claude Code this is every command line:
+            // the harness exports no tool-call ID to the commands it runs,
+            // and several subagents' calls can be open in one process at
+            // once, so neither the process tree nor the time ties a command
+            // to its call. The environment's session, the process's (for a
+            // subagent, its parent), is the author.
             None => command_surface::author_of(caller, via, None),
         };
         let session = match &authorship.author {

@@ -278,6 +278,7 @@ pub fn sent(report: &protocol::acts::SendReport, _style: TextStyle) -> String {
                     use protocol::acts::ActOutcome::*;
                     let action = match one.outcome {
                         Delivered => "sent to",
+                        InConversation => "seen in the conversation of",
                         Started => "started a run for",
                         Prepared | Queued => "held message for",
                         NotSent => "could not send to",

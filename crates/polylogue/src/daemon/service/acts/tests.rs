@@ -590,13 +590,23 @@ fn retrying_a_role_send_repeats_the_instance_it_started() {
 /// records an answer.
 #[test]
 fn message_text_names_the_write_tool() {
-    let answer = "Answer with Polylogue's MCP `rows` operation (tool `polylogue_write`): `selection` and `replies_to` both name `annotation:p1@p1`; use a `note` step with `as: finding` and your answer as `text`. Reach the sender with a `send` step (tool `polylogue_act`).";
+    let reply = "Reach the sender with a `send` step (tool `polylogue_act`).";
+    let answer = format!(
+        "Answer with Polylogue's MCP `rows` operation (tool `polylogue_write`): `selection` and `replies_to` both name `annotation:p1@p1`; use a `note` step with `as: finding` and your answer as `text`. {reply}"
+    );
     assert_eq!(
-        message_text("d1", "p1", "operator", "rebase please", None),
+        message_text("d1", "p1", "operator", reply, "rebase please", None),
         format!("Message from operator (delivery:d1, annotation:p1):\nrebase please\n{answer}")
     );
     assert_eq!(
-        message_text("d1", "p1", "operator", "rebase please", Some("session:x")),
+        message_text(
+            "d1",
+            "p1",
+            "operator",
+            reply,
+            "rebase please",
+            Some("session:x")
+        ),
         format!(
             "Message from operator (delivery:d1, annotation:p1):\nrebase please\nAbout: session:x\n{answer}"
         )
@@ -606,10 +616,66 @@ fn message_text_names_the_write_tool() {
 /// A message that starts a new role instance tells it how to answer.
 #[test]
 fn new_instance_ping_text_says_how_to_reply() {
-    let text = new_instance_message_text("d1", "operator", "rebase please", Some("session:x"));
+    let text = new_instance_message_text(
+        "d1",
+        "operator",
+        "Reach the sender with a `send` step (tool `polylogue_act`).",
+        "rebase please",
+        Some("session:x"),
+    );
     assert_eq!(
         text,
-        "Message from operator:\nrebase please\nAbout: session:x\nAnswer with a note replying to `delivery:d1` (`replies_to`, tool `polylogue_write`), or reach the sender with a `send` step (tool `polylogue_act`)."
+        "Message from operator:\nrebase please\nAbout: session:x\nAnswer with a note replying to `delivery:d1` (`replies_to`, tool `polylogue_write`). Reach the sender with a `send` step (tool `polylogue_act`)."
+    );
+}
+
+/// A message names a party a reply can reach: the sender itself when it is
+/// a main session; for a subagent, which no channel addresses on its own,
+/// the parent session whose process runs it, or, with no parent known, the
+/// note (session-control.md, send, the record).
+#[test]
+fn a_message_names_who_a_reply_reaches() {
+    use polylogue_model::Author;
+    use polylogue_model::authorship::{Authorship, Channel as Via};
+    let d = test_daemon::start_with_clock("reply line", at("2026-03-02T10:00:00Z"));
+    let by = |author: &str, process: Option<&str>| {
+        let authorship = Authorship {
+            author: Author::Agent(Some(SessionId::parse(author).unwrap())),
+            via: Via::Mcp,
+        };
+        let invocation = d
+            .daemon
+            .invocation(&authorship)
+            .with_process_session(process.map(str::to_owned));
+        message_text(
+            "d1",
+            "p1",
+            author,
+            &super::reply_line(&invocation),
+            "rebase please",
+            None,
+        )
+    };
+    let main = by("claude-code:s1", None);
+    assert!(
+        main.ends_with("Reach the sender with a `send` step (tool `polylogue_act`)."),
+        "{main}"
+    );
+    let subagent = by("claude-code:agent-a7f3", Some("claude-code:s1"));
+    assert!(
+        subagent.starts_with("Message from claude-code:agent-a7f3 (delivery:d1"),
+        "{subagent}"
+    );
+    assert!(
+        subagent.ends_with(
+            "Sent by a subagent of claude-code:s1; reply to claude-code:s1 with a `send` step (tool `polylogue_act`)."
+        ),
+        "{subagent}"
+    );
+    let orphan = by("claude-code:agent-a7f3", None);
+    assert!(
+        orphan.ends_with("Sent by a subagent, which a send cannot reach; reply with the note."),
+        "{orphan}"
     );
 }
 
@@ -678,6 +744,42 @@ fn an_authored_finding_replies_to_the_message() {
         "{:?}",
         stored.fact.links
     );
+    drop(reader);
+    // The sender finds the reply by what links to its message
+    // (session-control.md, send, replies).
+    let replies = crate::test_answers::ok(crate::test_answers::listing(test_daemon::call(
+        &d.daemon,
+        "rows",
+        json!({"selection": format!("annotations where links_to:annotation:{message}")}),
+    )));
+    let ids: Vec<_> = replies["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids, [id.to_owned()], "{replies}");
+}
+
+/// A delivery reads as the request that created it, whatever outcome
+/// events were recorded on it later, each a request of its own
+/// (references.md, `delivery:`).
+#[test]
+fn a_delivery_reads_as_the_request_that_created_it() {
+    use polylogue_store::read::authored_read::AuthoredRead;
+    let d = test_daemon::start_with_clock("delivery read", at("2026-03-02T10:00:00Z"));
+    prepared(&d, "m1", "rebase please");
+    for outcome in [DeliveryOutcome::Unknown, DeliveryOutcome::InConversation] {
+        super::record_outcome(&d.daemon, &invocation(&d), "m1", outcome, "seen".into()).unwrap();
+    }
+    let reader = d.daemon.reads.reader().unwrap();
+    match reader
+        .authored_record(&polylogue_model::Reference::Delivery("m1".into()))
+        .unwrap()
+    {
+        Some(AuthoredRead::Local { record, .. }) => assert_eq!(record.reference, "request:m1"),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// A headless resume runs only in the session's recorded directory: with
@@ -1829,7 +1931,85 @@ fn inbox_fixture(
     )
     .unwrap();
     d.daemon.acts.set_inbox(registry, vec![sockets]);
+    // Sends here report the outcome at the write; the wait for the session's
+    // transcript has its own test.
+    d.daemon.acts.set_inbox_seen_wait(std::time::Duration::ZERO);
     (dir, received)
+}
+
+/// A send to an idle session's inbox waits a moment for the session's
+/// transcript to show the message: shown within the wait, the reply and
+/// the record say `in_conversation` and the command line exits 0; not
+/// shown by then, the reply stays `unknown` (exit 5) and says how long it
+/// waited (session-control.md, send).
+#[test]
+fn an_inbox_send_reports_what_the_session_showed_within_the_wait() {
+    let d = test_daemon::start_with_clock("inbox seen", at("2026-03-01T10:05:00Z"));
+    let (fixture, received) = inbox_fixture(&d);
+    let transcript = fixture.path().join("projects/-home-op-fresh/s1.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    d.daemon
+        .acts
+        .set_inbox_seen_wait(crate::live_acts::INBOX_SEEN_WAIT);
+    // The session shows the message a moment after the write, as an idle
+    // session does.
+    let shown = std::thread::spawn({
+        let transcript = transcript.clone();
+        move || {
+            let written = received
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::fs::write(&transcript, inbox_turn(&written)).unwrap();
+            received
+        }
+    });
+    let answer = super::send(
+        &d.daemon,
+        &invocation(&d),
+        "seen",
+        "claude-code:s1",
+        "pick up the release notes",
+        false,
+        None,
+    )
+    .unwrap();
+    let row = crate::test_answers::json(answer)["deliveries"][0].clone();
+    assert_eq!(row["channel"], "inbox", "{row}");
+    assert_eq!(row["outcome"], "in_conversation", "{row}");
+    assert_eq!(outcomes(&d, "seen-0"), ["unknown", "in_conversation"]);
+    let received = shown.join().unwrap();
+
+    d.daemon
+        .acts
+        .set_inbox_seen_wait(std::time::Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    let row = crate::test_answers::json(
+        super::send(
+            &d.daemon,
+            &invocation(&d),
+            "unseen",
+            "claude-code:s1",
+            "and the changelog",
+            false,
+            None,
+        )
+        .unwrap(),
+    )["deliveries"][0]
+        .clone();
+    received
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert!(started.elapsed() >= std::time::Duration::from_millis(200));
+    assert_eq!(row["outcome"], "unknown", "{row}");
+    assert!(
+        row["note"]
+            .as_str()
+            .unwrap()
+            .ends_with("; not shown within 0.2 s of the write"),
+        "{row}"
+    );
+    assert_eq!(outcomes(&d, "unseen-0"), ["unknown"]);
 }
 
 /// A message to an idle session without a hook goes to its inbox when the
