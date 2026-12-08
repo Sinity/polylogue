@@ -1097,6 +1097,146 @@ fn a_mid_sized_scope_costs_the_same_however_many_hits_lie_outside_it() {
     );
 }
 
+/// `count` prompts of one session, a second apart from one second on,
+/// every fourth one holding "needle".
+fn timed_prompts(count: usize) -> WriterArchive {
+    let mut fixture = WriterArchive::new();
+    let messages = (0..count)
+        .map(|n| {
+            said(
+                "test:timed",
+                &format!("test:timed-{n:05}"),
+                Role::User,
+                Some(1000 * (n as i64 + 1)),
+                if n % 4 == 0 { "needle" } else { "plain" },
+            )
+        })
+        .collect();
+    fixture.write_session(session_of("test:timed", SessionKind::Main), messages);
+    analyze(&fixture);
+    fixture
+}
+
+fn ids(rows: &[Value]) -> Vec<&str> {
+    rows.iter().map(|row| row["id"].as_str().unwrap()).collect()
+}
+
+/// Stages that only reorder or cut a selection's rows read the rows they
+/// keep, in every spelling: the work does not follow the selection's size.
+#[test]
+fn cuts_and_sorts_read_their_rows_and_not_the_selection_however_written() {
+    let mut options = options_for_search();
+    options.page_size = Some(20);
+    let oldest = ["test:timed-00000", "test:timed-00001", "test:timed-00002"];
+    let mut work: Vec<Vec<u64>> = Vec::new();
+    for count in [512, 4096] {
+        let fixture = timed_prompts(count);
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let newest = [
+            format!("test:timed-{:05}", count - 1),
+            format!("test:timed-{:05}", count - 2),
+        ];
+        let newest: Vec<&str> = newest.iter().map(String::as_str).collect();
+        let mut steps = Vec::new();
+        for (query, expected) in [
+            // The unit's own order, oldest first.
+            ("messages where role:user | limit 3", &oldest[..]),
+            ("messages where role:user | first 3", &oldest[..]),
+            ("messages where role:user | limit 9 | limit 3", &oldest[..]),
+            ("messages where role:user | offset 0 | limit 3", &oldest[..]),
+            (
+                "messages where role:user | sort by at | limit 3",
+                &oldest[..],
+            ),
+            ("messages | where role:user | limit 3", &oldest[..]),
+            (
+                "messages where role:user | limit 3 | fields id, at",
+                &oldest[..],
+            ),
+            (
+                "messages where role:user | fields id, at | limit 3",
+                &oldest[..],
+            ),
+            (
+                "messages where role:user | offset 1 | limit 2",
+                &oldest[1..],
+            ),
+            (
+                "messages where role:user | limit 3 | offset 1",
+                &oldest[1..],
+            ),
+            // The same index read backwards.
+            (
+                "messages where role:user | sort by at desc | limit 2",
+                &newest[..],
+            ),
+            (
+                "messages where role:user | sort by at desc | first 2",
+                &newest[..],
+            ),
+            (
+                "messages where role:user | sort by at desc | fields id | limit 2",
+                &newest[..],
+            ),
+        ] {
+            let program = crate::query::compile(query, &options).unwrap();
+            let mut more = None;
+            let (mut rows, took) = counted(&reader, || {
+                let page = reader.query_page(&program, None).unwrap();
+                more = Some(page.more);
+                page.rows
+            });
+            for row in &mut rows {
+                present(&program, row).unwrap();
+            }
+            assert_eq!(ids(&rows), expected, "{query}");
+            assert_eq!(more, Some(false), "{query}");
+            assert_eq!(
+                reader.query_count(&program).unwrap(),
+                Some((expected.len() as u64, 0)),
+                "{query}"
+            );
+            steps.push(took);
+        }
+        // Fewer rows than the limit: all of them, counted as they are.
+        let all = crate::query::compile(
+            "messages where role:user since:1970-01-01T00:00:00Z until:1970-01-01T00:00:02.5Z | limit 9",
+            &options,
+        )
+        .unwrap();
+        assert_eq!(
+            ids(&reader.query_page(&all, None).unwrap().rows),
+            ["test:timed-00000", "test:timed-00001"]
+        );
+        assert_eq!(reader.query_count(&all).unwrap(), Some((2, 0)));
+        work.push(steps);
+    }
+    for (small, large) in work[0].iter().zip(&work[1]) {
+        assert!(large * 2 < small * 3, "512 to 4096 messages: {work:?}");
+    }
+}
+
+#[test]
+fn a_limit_over_a_search_keeps_the_best_ranked_rows_across_pages() {
+    let fixture = timed_prompts(64);
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut options = options_for_search();
+    options.page_size = Some(2);
+    let whole = crate::query::compile("messages where needle", &options).unwrap();
+    let best = pages(&reader, &whole);
+    assert_eq!(best.len(), 16);
+    let limited = crate::query::compile("messages where needle | limit 5", &options).unwrap();
+    // Three pages of two, two and one row, then nothing.
+    let first = reader.query_page(&limited, None).unwrap();
+    assert!(first.more);
+    assert_eq!(ids(&first.rows), ids(&best[..2]));
+    assert_eq!(ids(&pages(&reader, &limited)), ids(&best[..5]));
+    assert_eq!(reader.query_count(&limited).unwrap(), Some((5, 0)));
+    assert_eq!(ids(&reader.query_rows(&limited).unwrap()), ids(&best[..5]));
+}
+
 #[test]
 fn ranked_pages_do_not_repeat_many_hit_sessions() {
     for output in [false, true] {

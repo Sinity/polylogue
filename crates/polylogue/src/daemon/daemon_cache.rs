@@ -502,6 +502,9 @@ impl DaemonCache {
         sessions_by_directory_loaded: bool,
     ) -> crate::protocol::status::CacheSummary {
         use crate::protocol::status::{CacheSummary, Vectors};
+        // The view is copied out, so its lock is not held while the set's
+        // own locks are taken.
+        let resident = self.resident.locked().clone();
         let vectors = self.vectors.lock().ok().and_then(|vectors| {
             vectors.sets.last().map(|loaded| Vectors {
                 key: loaded.key.clone(),
@@ -513,8 +516,9 @@ impl DaemonCache {
             vectors,
             vector_loads: self.counts.vector_loads.load(Ordering::Relaxed),
             query_vectors_reused: self.counts.query_vectors_reused.load(Ordering::Relaxed),
-            resident: self.resident.locked().summary().map(|summary| {
-                crate::protocol::status::Resident {
+            resident: resident
+                .summary()
+                .map(|summary| crate::protocol::status::Resident {
                     budget_bytes: summary.budget_bytes,
                     sessions: summary.sessions,
                     session_bytes: summary.session_bytes,
@@ -524,8 +528,7 @@ impl DaemonCache {
                     group_bytes: summary.group_bytes,
                     group_hits: summary.group_hits,
                     group_misses: summary.group_misses,
-                }
-            }),
+                }),
         }
     }
 

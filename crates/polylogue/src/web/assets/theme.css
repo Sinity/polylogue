@@ -1,1 +1,70 @@
-.read-item{margin-block:var(--space-4);padding-block:var(--space-2)}.read-item h2{font-size:1rem;border-top:1px solid var(--line);padding-top:var(--space-4)}.read-item[data-row]:focus-within{box-shadow:inset 3px 0 var(--accent);padding-inline-start:var(--space-3)}.read-views,.paging{display:flex;flex-wrap:wrap;gap:var(--space-4);margin-block:var(--space-4)}.read-card,.read-position{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:var(--space-4)}.indicator,.omission,.read-note,.read-incomplete{padding:var(--space-3);border-inline-start:3px solid var(--line);color:var(--muted-ink)}.read-incomplete,[data-state=unavailable]{color:var(--failure-ink);background:var(--failure-ground)}.tool-call>summary{cursor:pointer}.tool-call pre{padding:var(--space-3);background:var(--surface-sunk)}.read-header dl,.read-position dl{display:grid;grid-template-columns:max-content 1fr;gap:var(--space-2) var(--space-4)}.read-header dd,.read-position dd{margin:0}.ready-call{white-space:pre-wrap}.read-card h3{margin-top:0}.meta{color:var(--muted-ink)}.auth{max-width:65ch}.results tr.hit:focus-within{box-shadow:inset 3px 0 var(--accent)}.message-controls{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-3);font-size:.875rem}.message-controls shell-copy{display:inline-flex;align-items:center;gap:var(--space-2)}.note{padding:var(--space-2) var(--space-3);border-inline-start:3px solid var(--accent)}.note .archived-text>:first-child{margin-top:0}.note-links{padding-inline-start:var(--space-4)}.unlinked{text-decoration:underline dotted}.report{white-space:pre-wrap}.results td details table{margin-block:var(--space-2)}.read-jumps{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-3) var(--space-4);margin-block:var(--space-3);font-size:.875rem}.read-jumps form{display:inline-flex;align-items:center;gap:var(--space-2)}.read-jumps input[type=search]{min-width:28ch}.paging .range{color:var(--muted-ink)}.hit-session{color:var(--muted-ink);white-space:nowrap}
+/* Polylogue's views on the shared frame. Tokens and frame are web-shell's. */
+
+/* Answer details above a view */
+.answer-details:empty{display:none}
+.answer-details .note{margin:0 0 var(--space-3);padding:var(--space-2) var(--space-3);border-inline-start:3px solid var(--line);color:var(--muted-ink);font-size:var(--text-md);max-width:none}
+.error{padding:var(--space-3) var(--space-4);border:1px solid var(--line);border-inline-start:3px solid var(--failure-ink);background:var(--surface);margin:0 0 var(--space-4)}
+.error h1{font-size:var(--text-lg)}
+.follow{font-weight:500}
+.auth{max-width:65ch}
+
+/* Listings */
+h1 code{font-size:.8em;font-weight:400}
+.results a{text-decoration:none}
+.results a:hover{text-decoration:underline}
+.results td{font-size:var(--text-md)}
+.results tr.hit:focus-within{box-shadow:inset 3px 0 var(--accent)}
+.results td details table{margin-block:var(--space-2)}
+.hit-session{color:var(--muted-ink);white-space:nowrap}
+.report{white-space:pre-wrap;border:1px solid var(--line);background:var(--surface);padding:var(--space-4)}
+.paging,.read-views{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--space-2) var(--space-4);margin-block:var(--space-3);font-size:var(--text-md)}
+.paging:empty{display:none}
+.paging .range{color:var(--muted-ink)}
+.read-views a{text-decoration:none}
+.read-views a[aria-current=page]{color:var(--ink);font-weight:600}
+dl.status{display:grid;grid-template-columns:max-content 1fr;gap:var(--space-1) var(--space-4);margin:var(--space-3) 0}
+dl.status>div{display:contents}
+dl.status dt{font-weight:400;color:var(--muted-ink)}
+dl.status dd{margin:0;font-family:var(--font-data);font-size:var(--text-md)}
+
+/* Reading */
+.read-header{margin-bottom:var(--space-4)}
+.read-header .meta{margin:0}
+.read-header dl,.read-position dl{display:grid;grid-template-columns:max-content 1fr;gap:var(--space-1) var(--space-4);margin:var(--space-2) 0 0;font-size:var(--text-md)}
+.read-header dt,.read-position dt{font-weight:400;color:var(--muted-ink)}
+.read-header dd,.read-position dd{margin:0}
+.read-jumps{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2) var(--space-4);margin-block:var(--space-3);font-size:var(--text-md)}
+.read-jumps form{display:inline-flex;align-items:center;gap:var(--space-2)}
+.read-jumps input[type=search]{min-width:28ch}
+.day{margin:var(--space-6) 0 var(--space-2);font-size:var(--text-sm);color:var(--muted-ink)}
+.read-item{margin-block:var(--space-2)}
+.read-item h2{margin:var(--space-4) 0 var(--space-1);padding-top:var(--space-3);border-top:1px solid var(--line);font-size:var(--text-md)}
+/* The focus mark sits beside the block: focusing never rewraps its text. */
+.read-item[data-row]:focus-within{box-shadow:-3px 0 0 var(--accent)}
+.read-item:focus{outline:none}
+.message-controls{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-3);font-size:var(--text-sm)}
+.message-controls shell-copy{display:inline-flex;align-items:center;gap:var(--space-2)}
+.message-controls button{min-height:1.5rem;font-size:var(--text-sm);padding:0 .4rem}
+.archived-text>:first-child{margin-top:0}
+.archived-text>:last-child{margin-bottom:0}
+.archived-text pre,.tool-call pre{padding:var(--space-3);background:var(--surface-sunk);border-radius:var(--radius)}
+.archived-text h1,.archived-text h2,.archived-text h3{font-size:var(--text);border:0;padding:0;margin:var(--space-4) 0 var(--space-2)}
+.tool-call,.thinking{font-family:var(--font-data);font-size:var(--text-sm);color:var(--muted-ink);margin:0 0 var(--space-1);max-width:none}
+.tool-call>summary{cursor:pointer}
+.read-card,.read-position{background:var(--surface);border:1px solid var(--line);padding:var(--space-3) var(--space-4)}
+.read-card h3{margin-top:0}
+.read-position{margin-top:var(--space-6);font-size:var(--text-sm);color:var(--muted-ink)}
+.indicator,.omission,.read-note,.read-incomplete{padding:var(--space-1) var(--space-3);border-inline-start:3px solid var(--line);color:var(--muted-ink);font-size:var(--text-md)}
+.read-incomplete,[data-state=unavailable]{color:var(--failure-ink);background:var(--failure-ground)}
+.ready-call{white-space:pre-wrap}
+.note{padding:var(--space-2) var(--space-3);border-inline-start:3px solid var(--note);background:var(--note-bg)}
+.note .meta{color:var(--note)}
+.note .archived-text>:first-child{margin-top:0}
+.note-links{padding-inline-start:var(--space-4)}
+.unlinked{text-decoration:underline dotted}
+
+/* Narrow: a results table scrolls inside its own box, never the page. */
+@media(max-width:899px){
+  table.results{display:block;max-width:100%;overflow-x:auto}
+  .read-jumps input[type=search]{min-width:0}
+}

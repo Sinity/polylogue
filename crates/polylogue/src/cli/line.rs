@@ -24,6 +24,7 @@ pub(crate) fn first_word_rule(first: &FirstWord) -> (u8, String) {
         FirstWord::Stdin => (2, "references from standard input".into()),
         FirstWord::Command => (3, "a command".into()),
         FirstWord::Verb => (4, "a verb over its usual rows".into()),
+        // The daemon reads a saved name; this parser never classifies one.
         FirstWord::SavedQuery { name } => (5, format!("saved query {name}")),
         FirstWord::Unit => (6, "a unit name".into()),
         FirstWord::Reference => (7, "a reference".into()),
@@ -133,34 +134,23 @@ impl Refusal {
         self
     }
 }
-/// The saved query names a first word can be: the authored ones the daemon
-/// confirmed for this line, then the shipped ones.
-#[derive(Default)]
-pub(crate) struct SavedNames {
-    pub authored: Vec<String>,
-}
+/// The words the command line itself takes from a first word: commands,
+/// verbs, units, row numbers, reference shapes and query text. A saved name
+/// is the daemon's to read, on every surface, so none is known here.
+struct FirstWords;
 pub(crate) fn shell_line(words: &[String]) -> String {
     std::iter::once("polylogue".to_owned())
         .chain(words.iter().map(|word| polylogue_render::shell_quote(word)))
         .collect::<Vec<_>>()
         .join(" ")
 }
-impl SelectionRules for SavedNames {
+impl SelectionRules for FirstWords {
     type Additional = std::convert::Infallible;
     fn is_command(&self, word: &str) -> bool {
         matches!(word, "--help" | "-h") || crate::commands::is_cli_command(word)
     }
-    fn saved_name(&self, word: &str) -> Option<String> {
-        self.authored
-            .iter()
-            .map(String::as_str)
-            .chain(
-                polylogue_model::saved_queries::SHIPPED_QUERIES
-                    .iter()
-                    .map(|query| query.name),
-            )
-            .any(|name| name == word)
-            .then(|| word.into())
+    fn saved_name(&self, _: &str) -> Option<String> {
+        None
     }
     fn is_unit(&self, word: &str) -> bool {
         polylogue_query::ast::Unit::all().any(|unit| unit.name() == word)
@@ -518,30 +508,25 @@ pub(crate) fn names_command(args: &[String]) -> bool {
     }
     command_surface::line::classify_first(
         args.get(index).map(String::as_str),
-        &SavedNames::default(),
+        &FirstWords,
         &crate::daemon::verbs::declarations(),
     ) == FirstWord::Command
 }
 impl ParsedLine {
-    /// A first word read as a search word that is shaped like a saved query
-    /// name: only the daemon knows whether one is saved under it.
-    pub(crate) fn possible_saved_name(&self) -> Option<&str> {
-        match (&self.first, &self.selection) {
+    /// Whether the first word is a single word shaped like a saved query
+    /// name. The daemon reads it as that saved query when one has the name
+    /// and as a search otherwise, so this parser cannot say which.
+    pub(crate) fn saved_name_shaped(&self) -> bool {
+        matches!(
+            (&self.first, &self.selection),
             (FirstWord::SearchWord, Some(SelectionWord::Text(word)))
-                if polylogue_model::annotation::policy::valid_saved_name(word) =>
-            {
-                Some(word)
-            }
-            _ => None,
-        }
+                if polylogue_model::annotation::policy::valid_saved_name(word)
+        )
     }
 }
 /// Parses without reading stdin or contacting the daemon.
-pub(crate) fn parse(
-    args: &[String],
-    saved: &SavedNames,
-    terminal: bool,
-) -> Result<ParsedLine, Refusal> {
+pub(crate) fn parse(args: &[String], terminal: bool) -> Result<ParsedLine, Refusal> {
+    let rules = &FirstWords;
     let declarations = crate::daemon::verbs::declarations();
     let mut parsed = ParsedLine {
         first: FirstWord::Nothing,
@@ -553,7 +538,7 @@ pub(crate) fn parse(
     let mut index = 0;
     leading_options(args, &mut index, &mut parsed.line, &mut parsed.listing)?;
     if args.get(index).is_some_and(|word| {
-        word.starts_with('-') && word != "-" && word != "--" && !saved.is_command(word)
+        word.starts_with('-') && word != "-" && word != "--" && !rules.is_command(word)
     }) {
         return Err(unknown_leading_option(args, index, &declarations));
     }
@@ -570,7 +555,7 @@ pub(crate) fn parse(
     } else {
         command_surface::line::classify_first(
             args.get(index).map(String::as_str),
-            saved,
+            rules,
             &declarations,
         )
     };
@@ -592,10 +577,6 @@ pub(crate) fn parse(
         FirstWord::Nothing | FirstWord::Verb => {}
         FirstWord::Stdin => {
             parsed.selection = Some(SelectionWord::Stdin);
-            index += 1;
-        }
-        FirstWord::SavedQuery { name } => {
-            parsed.selection = Some(SelectionWord::Text(format!("query:{name}")));
             index += 1;
         }
         _ => {

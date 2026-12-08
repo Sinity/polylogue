@@ -232,29 +232,51 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), QueryError> {
         for stage in stages {
             match &stage.kind {
-                TransformKind::Sort { .. } => {
-                    let field =
-                        super::search::recent_sort(parts.scope.unit, std::slice::from_ref(stage))
-                            .expect("a sort supported by key-first selection");
-                    let spec = units::spec(parts.scope.unit);
-                    let last_event = field == polylogue_query::fields::FieldId::SessionsLastEventAt;
-                    let time = if last_event {
-                        parts.scope.a.expand("{s}.live_last_at")
-                    } else {
-                        parts.scope.a.expand(spec.time)
+                // The selection's keys in the order the sort asks for:
+                // unknowns last in either direction, row identity as the
+                // final tie-break (docs/query.md).
+                TransformKind::Sort { keys } => {
+                    let scope = RowContext {
+                        unit: parts.scope.unit,
+                        a: parts.scope.a.clone(),
                     };
-                    let mut order = vec![format!("{time} IS NULL"), format!("{time} DESC")];
-                    if spec.session_order {
-                        order.push(format!("{}.session_order DESC", parts.scope.a.m));
+                    let mut order = vec![];
+                    for key in keys {
+                        let (sql, kind) = self.sql_expression_with(
+                            &key.expression,
+                            stage.span.start,
+                            &mut |compiler, name, at| compiler.expr(name, &scope, at),
+                        )?;
+                        scalar(kind, &key.expression.column(), stage.span.start)?;
+                        order.push(format!("({sql}) IS NULL"));
+                        order.push(format!(
+                            "({sql}){}",
+                            if key.descending { " DESC" } else { "" }
+                        ));
                     }
-                    // Last-event sorts keep the relation's ascending identity
-                    // tie-break. The other time sorts reverse the unit order.
-                    let direction = if last_event { "" } else { " DESC" };
-                    order.extend(
-                        spec.identity
-                            .iter()
-                            .map(|term| format!("{}{direction}", parts.scope.a.expand(term))),
-                    );
+                    let spec = units::spec(scope.unit);
+                    // A sort by the unit's own order key goes on in the
+                    // unit's order, forwards or backwards, which is the
+                    // order its index holds; any other sort is tied by
+                    // identity.
+                    let unit_order = match keys.as_slice() {
+                        [key]
+                            if spec.order.is_none()
+                                && order[1].trim_end_matches(" DESC")
+                                    == format!("({})", scope.a.expand(spec.time)) =>
+                        {
+                            Some(if key.descending { " DESC" } else { "" })
+                        }
+                        _ => None,
+                    };
+                    if let Some(direction) = unit_order
+                        && spec.session_order
+                    {
+                        order.push(format!("{}.session_order{direction}", scope.a.m));
+                    }
+                    order.extend(spec.identity.iter().map(|term| {
+                        format!("{}{}", scope.a.expand(term), unit_order.unwrap_or(""))
+                    }));
                     parts.explicit_order = Some(order);
                 }
                 TransformKind::Extension { name, arguments }
@@ -825,6 +847,7 @@ impl<'a> Compiler<'a> {
             why_of,
             why_defaults,
             page_size,
+            window: None,
             counts_near,
             near: self.similar_text,
             definitions: self.definitions,

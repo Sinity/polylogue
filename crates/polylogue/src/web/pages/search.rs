@@ -188,7 +188,7 @@ impl Paging {
 
 /// `report` is the reply as the command line prints it, shown when the
 /// reply is not rows: a measure's report reads here as it does there.
-pub fn search(query: &str, data: &Value, paging: &Paging, report: &str) -> String {
+pub fn search(query: &str, data: &Value, paging: &Paging, report: &str) -> Page {
     let cli = query_command(query, paging.why, paging.cursor.as_deref());
     let mut body = format!("<h1>Results for <code>{}</code></h1>", esc(query));
     match results_table(data) {
@@ -198,5 +198,5 @@ pub fn search(query: &str, data: &Value, paging: &Paging, report: &str) -> Strin
         }
     }
     body.push_str(&paging.navigation(query, data));
-    layout(&format!("Search: {query}"), query, &cli, &body)
+    layout(&format!("Search: {query}"), query, &cli, &body).in_section(Section::Search)
 }

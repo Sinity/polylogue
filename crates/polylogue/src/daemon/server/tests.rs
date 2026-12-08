@@ -131,7 +131,11 @@ fn application_shutdown_joins_socket_clients_while_all_reader_slots_remain_held(
         stream,
         "{}",
         serde_json::to_string(&crate::protocol::wire::OutgoingRequest {
-            request: &crate::client::request("status", serde_json::json!({}), "status".into()),
+            request: &command_surface::RunnableRequest::new(
+                "status",
+                serde_json::json!({}),
+                "status"
+            ),
             caller: Default::default(),
             parent_deadline_ms: None,
         })
@@ -165,7 +169,11 @@ fn listener_stop_is_visible_before_clients_join() {
         stream,
         "{}",
         serde_json::to_string(&crate::protocol::wire::OutgoingRequest {
-            request: &crate::client::request("status", serde_json::json!({}), "status".into()),
+            request: &command_surface::RunnableRequest::new(
+                "status",
+                serde_json::json!({}),
+                "status"
+            ),
             caller: Default::default(),
             parent_deadline_ms: None,
         })

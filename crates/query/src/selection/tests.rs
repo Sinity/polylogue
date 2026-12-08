@@ -109,18 +109,32 @@ fn where_stages_that_change_meaning_stay_stages() {
     }
 }
 
-/// The source's own top-level conditions bind its defaults; a later where
-/// stage only narrows.
+/// The selection's top-level conditions bind its defaults wherever they are
+/// written: in the source, or in a where stage that is part of it. A where
+/// stage after another stage filters that stage's rows and binds none.
 #[test]
-fn defaults_come_from_the_source_alone() {
+fn defaults_follow_every_condition_of_the_selection() {
     let all = defaults::declared(Unit::Sessions).to_vec();
+    let shown_hidden = vec![DefaultId::LogicalSessions, DefaultId::NotStub];
     assert_eq!(selection("sessions").defaults.plain, all);
     assert_eq!(
         selection("sessions where hidden:true").defaults.plain,
-        vec![DefaultId::LogicalSessions, DefaultId::NotStub]
+        shown_hidden
     );
     assert_eq!(
         selection("sessions where repo:morrow | where hidden:true")
+            .defaults
+            .plain,
+        shown_hidden
+    );
+    assert_eq!(
+        selection("sessions | where repo:morrow | where hidden:true")
+            .defaults
+            .plain,
+        shown_hidden
+    );
+    assert_eq!(
+        selection("sessions where repo:morrow | limit 5 | where hidden:true")
             .defaults
             .plain,
         all

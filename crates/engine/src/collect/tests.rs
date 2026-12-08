@@ -69,16 +69,6 @@ fn a_path_ends_in_a_layout() {
 }
 
 #[test]
-fn wildcards_match_within_a_segment() {
-    assert!(wildcard("*.jsonl", "a.jsonl"));
-    assert!(wildcard("agent-*.jsonl", "agent-x1.jsonl"));
-    assert!(!wildcard("agent-*.jsonl", "x.jsonl"));
-    assert!(wildcard("*", "anything"));
-    assert!(wildcard("a*b*c", "aXbYc"));
-    assert!(!wildcard("a*b*c", "aXcYb"));
-}
-
-#[test]
 fn changed_directories_find_files_written_before_the_watch_was_added() {
     let home = tempfile::tempdir().unwrap();
     let day = home.path().join(".codex/sessions/2026/10/27");

@@ -317,6 +317,19 @@ impl Reader<'_> {
                 "selection order position has the wrong arity",
             )));
         }
+        // A cut answer never yields more than its window holds. Its keys
+        // select only the window's rows; the search plans read the uncut
+        // selection, so they serve a window only from the selection's start.
+        let count = program.window.and_then(|window| window.count);
+        // A visit that asked for no limit may stop at any row.
+        let open_ended = limit < 0;
+        let limit = match count {
+            Some(count) if limit < 0 || limit > count => count,
+            _ => limit,
+        };
+        let plans = program
+            .window
+            .is_none_or(|window| window.offset == 0 && after.is_none() && !reverse);
         let mut params = values(&program.params);
         if let Some(after) = after {
             params.extend(after.iter().map(sql_value));
@@ -343,7 +356,7 @@ impl Reader<'_> {
         let result = match program.statements.hydrate(program.params.len()) {
             Some(hydrate) => {
                 let search = match &program.statements {
-                    super::compile::Statements::Keyed(rows) => rows.search.as_ref(),
+                    super::compile::Statements::Keyed(rows) if plans => rows.search.as_ref(),
                     _ => None,
                 };
                 let driver = if limit != 0
@@ -402,11 +415,16 @@ impl Reader<'_> {
                     })
                 } else {
                     let mut keys = Vec::new();
+                    // An open-ended visit reads its first rows in batches
+                    // growing from one, so a visitor that stops early reads
+                    // no row past the ones it saw.
+                    let mut batch = if open_ended { 1 } else { HYDRATE_BATCH };
                     self.query_each(&page, &params, |key| {
                         keys.push(key);
-                        if keys.len() < HYDRATE_BATCH {
+                        if keys.len() < batch {
                             return Ok(());
                         }
+                        batch = (batch * 2).min(HYDRATE_BATCH);
                         self.visit_hydrated(
                             program,
                             &hydrate,

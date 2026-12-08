@@ -1,8 +1,8 @@
 //! Search operations use the same answers on the socket, HTTP and MCP.
 //! Blocking surfaces run outside the runtime used for HTTP exchanges.
 use super::*;
-use polylogue_render::html::encode_path_segment as enc;
 use serde_json::{Value, json};
+use web_shell::encode_url_component as enc;
 
 /// The rows of a query that matches something.
 fn data(r: &Reader, text: &str, cursor: Option<String>) -> Value {
@@ -206,10 +206,10 @@ fn filtered_search_has_the_same_rows_on_every_surface() {
         "messages where origin:claude-code similar:\"parser\"",
         "messages where origin:claude-code parser similar:\"parser\"",
     ] {
-        let request = crate::client::request(
+        let request = command_surface::RunnableRequest::new(
             "rows",
             serde_json::json!({"selection": text, "page_size": 50, "why": true}),
-            "socket-query".into(),
+            "socket-query",
         );
         let socket = crate::client::call(&r.web.daemon.address().socket, &request).unwrap();
         let response = http
@@ -264,4 +264,40 @@ fn filtered_search_has_the_same_rows_on_every_surface() {
             }
         }
     }
+}
+
+#[test]
+fn the_query_field_and_the_api_read_a_saved_name_as_its_saved_query() {
+    let r = reader();
+    rt().block_on(async {
+        // As a search, `recent` matches no word of the one session's prompt.
+        let (status, _, page) = send(
+            &r,
+            authed(get("/search?q=recent")).body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(session_hrefs(&page), ["/s/claude-code%3As1"]);
+        let (status, _, raw) = send(
+            &r,
+            authed(get("/api/v1/rows?selection=recent"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        let listing: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(listing["rows"][0]["id"], "claude-code:s1", "{raw}");
+        assert_eq!(listing["ranked"], false);
+        // `waiting` is also a field, which the query language refuses bare.
+        let (status, _, page) = send(
+            &r,
+            authed(get("/search?q=waiting"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page.matches("role=\"alert\"").count(), 0, "{page}");
+    });
 }

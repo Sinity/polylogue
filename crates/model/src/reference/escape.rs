@@ -71,22 +71,9 @@ pub(super) fn write(f: &mut impl Write, text: &str, part: Part) -> fmt::Result {
 /// A part as written, with its escapes read. Fails only when they do not
 /// decode to UTF-8 text.
 pub(super) fn read(text: &str) -> Result<Cow<'_, str>, NotUtf8> {
-    if !text.contains('%') {
-        return Ok(Cow::Borrowed(text));
-    }
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
-        if starts_escape(&bytes[at..]) {
-            out.push(hex(bytes[at + 1]) << 4 | hex(bytes[at + 2]));
-            at += 3;
-        } else {
-            out.push(bytes[at]);
-            at += 1;
-        }
-    }
-    String::from_utf8(out).map(Cow::Owned).map_err(|_| NotUtf8)
+    percent_encoding::percent_decode_str(text)
+        .decode_utf8()
+        .map_err(|_| NotUtf8)
 }
 
 fn starts_escape(bytes: &[u8]) -> bool {
@@ -94,12 +81,6 @@ fn starts_escape(bytes: &[u8]) -> bool {
         && bytes[0] == b'%'
         && bytes[1].is_ascii_hexdigit()
         && bytes[2].is_ascii_hexdigit()
-}
-
-fn hex(digit: u8) -> u8 {
-    (digit as char)
-        .to_digit(16)
-        .expect("checked to be a hex digit") as u8
 }
 
 /// Escapes in a reference that do not decode to UTF-8 text.

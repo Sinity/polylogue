@@ -107,8 +107,8 @@ impl IndexWriterThread {
             "live" => (true, replay_live(&tx)?),
             "capture_facts" => retake_capture_facts(&tx, cursor.as_deref(), budget)?,
             "search" => (true, crate::search::files::refill(&tx)?),
-            // `parse` recomputes by itself: with `parse_state` empty every
-            // chain is pending, and catch-up parses it again.
+            // `parse` is never recreated in place: a changed `parse` group
+            // starts an empty index, which catch-up fills.
             _ => (true, 0),
         };
         if finished {

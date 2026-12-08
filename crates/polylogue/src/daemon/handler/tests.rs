@@ -13,7 +13,7 @@ fn request(
     arguments: Value,
     request_id: &str,
 ) -> command_surface::RunnableRequest {
-    let mut request = crate::client::request(operation, arguments, request_id.into());
+    let mut request = command_surface::RunnableRequest::new(operation, arguments, request_id);
     request.deadline = command_surface::Deadline::None;
     request
 }
@@ -570,9 +570,7 @@ fn named_context_budget_and_identity_survive_the_socket() {
         }
         words.extend(["brief", "--cwd", "/synthetic"]);
         let words = words.into_iter().map(str::to_owned).collect::<Vec<_>>();
-        let parsed =
-            crate::cli::line::parse(&words, &crate::cli::line::SavedNames::default(), true)
-                .unwrap();
+        let parsed = crate::cli::line::parse(&words, true).unwrap();
         let actual = crate::cli::run_line::request(&parsed).unwrap();
         // Hook source is accepted over the typed protocol, not exposed as a CLI option.
         selected.arguments["steps"][0]

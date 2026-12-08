@@ -27,6 +27,7 @@ flate2 = "1"
 tar = "0.4"
 rustix.workspace = true
 unicode-normalization.workspace = true
+query-language.workspace = true
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
 
 [features]
@@ -35,7 +36,6 @@ faults = ["polylogue-store/faults"]
 
 [dev-dependencies]
 uuid.workspace = true
-query-language.workspace = true
 jiff.workspace = true
 mimalloc.workspace = true
 polylogue-store = { workspace = true, features = ["fixture"] }

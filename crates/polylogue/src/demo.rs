@@ -145,7 +145,7 @@ fn run(directory: &Path, startup: &crate::config::Startup) -> Result<Tour, Strin
             runtime.daemon.archive.stop().child(),
         );
         caller.cwd = Some(directory.clone());
-        let request = crate::client::request(
+        let request = command_surface::RunnableRequest::new(
             declaration.name,
             arguments,
             polylogue_store::user_writes::new_request_id(),

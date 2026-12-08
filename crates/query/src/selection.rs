@@ -17,7 +17,8 @@ use crate::{
 #[derive(Debug, Clone, PartialEq)]
 pub struct Selection {
     pub unit: Unit,
-    /// The defaults the source's own top-level conditions leave in place.
+    /// The defaults the selection's top-level conditions leave in place:
+    /// the source's and those of the `| where` stages that are part of it.
     pub defaults: Defaults,
     /// The conditions as written, joined by AND: the source's condition
     /// without its `similar:` term, then each `| where` stage that directly
@@ -175,7 +176,6 @@ impl Selection {
             Some(condition) => lift_similar(condition, unit, origins)?,
             None => (None, None),
         };
-        let top = condition.as_ref().map(top_level_refs).unwrap_or_default();
         let stage_start = stages_from(query);
         let relations_from = if condition.as_ref().is_some_and(contains_order) {
             Some(0)
@@ -189,7 +189,6 @@ impl Selection {
             [stage_start..relations_from.unwrap_or(query.transforms.len())]
             .iter()
             .any(crate::transform_spans::measures);
-        let defaults = Defaults::bind(unit, &top, origins);
         let mut written: Vec<Condition> = condition.into_iter().collect();
         written.extend(query.transforms[..stage_start].iter().filter_map(
             |stage| match &stage.kind {
@@ -198,6 +197,10 @@ impl Selection {
             },
         ));
         let top: Vec<&Condition> = written.iter().flat_map(top_level_refs).collect();
+        // The defaults follow every condition of the selection, the `where`
+        // stages that are part of it included: `A | where B` selects as
+        // `A B` does.
+        let defaults = Defaults::bind(unit, &top, origins);
         let (filter, clauses) = if written.iter().any(contains_order) {
             // An order condition's matching row is read by the relation
             // holding it; the conditions beside it still count alone.

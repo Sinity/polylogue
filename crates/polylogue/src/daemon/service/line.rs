@@ -70,7 +70,8 @@ impl Operation for Line {
         })
     }
     fn run(rows: Rows, call: &Call<'_>) -> Result<Answer<LineAnswer>, Failure> {
-        if let Some(text) = query_selection(&rows) {
+        let saved = saved_word(&rows, call)?;
+        if let Some(text) = query_selection(&rows, saved.as_deref()) {
             call.runs_query(text);
             // A non-waiting listing prefetches after it resolves its subject
             // to the query it will run.
@@ -89,7 +90,7 @@ impl Operation for Line {
                 None => answer,
             });
         }
-        let given = match given(&rows)? {
+        let given = match given(&rows, saved.as_deref())? {
             LineSubject::Reference(reference) => {
                 LineSubject::Reference(whole_session(reference, call)?)
             }
@@ -102,7 +103,7 @@ impl Operation for Line {
             other => other,
         };
         if rows.explain {
-            return explain(&rows, given, call);
+            return explain(&rows, given, saved, call);
         }
         check(&rows, &given)?;
         if rows.steps.is_empty() {
@@ -177,9 +178,32 @@ pub(crate) fn streams(rows: &Rows) -> bool {
         })
 }
 
-/// The selection, when it is a query rather than a reference.
-fn query_selection(rows: &Rows) -> Option<&str> {
+/// The saved query a selection of one plain word names, as `query:WORD`:
+/// the fifth rule of the first word, read here so that the command line,
+/// MCP and the web run the same query for the same word. A current saved
+/// query of the archive comes before a shipped one of the same name, which
+/// `query:WORD` itself decides. No saved name is a unit, a reserved word or
+/// a reference shape, so no other reading of the word competes with this.
+fn saved_word(rows: &Rows, call: &Call<'_>) -> Result<Option<String>, Failure> {
+    let (Some(text), true) = (&rows.selection, rows.references.is_empty()) else {
+        return Ok(None);
+    };
+    let word = text.trim();
+    if !polylogue_model::annotation::policy::valid_saved_name(word) {
+        return Ok(None);
+    }
+    let saved = polylogue_model::saved_queries::SHIPPED_QUERIES
+        .iter()
+        .any(|query| query.name == word)
+        || call.reader()?.saved_query_named(word)?;
+    Ok(saved.then(|| format!("query:{word}")))
+}
+
+/// The selection, when it is a query rather than a reference: `saved` when
+/// its one word names a saved query.
+fn query_selection<'a>(rows: &'a Rows, saved: Option<&'a str>) -> Option<&'a str> {
     match (&rows.selection, rows.references.is_empty()) {
+        (Some(_), true) if saved.is_some() => saved,
         (Some(text), true) if named(text).is_none() => Some(text),
         _ => None,
     }
@@ -254,8 +278,8 @@ fn whole_session(reference: Reference, call: &Call<'_>) -> Result<Reference, Fai
     }
 }
 
-/// What the line names.
-fn given(rows: &Rows) -> Result<LineSubject, Failure> {
+/// What the line names; `saved` is the saved query its one word names.
+fn given(rows: &Rows, saved: Option<&str>) -> Result<LineSubject, Failure> {
     for text in rows.selection.iter().chain(&rows.references) {
         let text = text.trim();
         if text.is_empty() {
@@ -282,9 +306,10 @@ fn given(rows: &Rows) -> Result<LineSubject, Failure> {
             .map(|text| parse_selection_reference(text).map_err(Failure::bad_value))
             .collect::<Result<_, _>>()
             .map(LineSubject::References),
-        (Some(text), []) => Ok(match named(text) {
-            Some(reference) => LineSubject::Reference(reference),
-            None => LineSubject::Query(text.clone()),
+        (Some(text), []) => Ok(match (saved, named(text)) {
+            (Some(saved), _) => LineSubject::Query(saved.to_owned()),
+            (None, Some(reference)) => LineSubject::Reference(reference),
+            (None, None) => LineSubject::Query(text.clone()),
         }),
     }
 }
@@ -1048,6 +1073,7 @@ fn listing(rows: Rows, given: LineSubject, call: &Call<'_>) -> Result<Answer<Lin
 fn explain(
     rows: &Rows,
     given: LineSubject,
+    saved: Option<String>,
     call: &Call<'_>,
 ) -> Result<Answer<LineAnswer>, Failure> {
     let form = match &given {
@@ -1101,6 +1127,7 @@ fn explain(
         .collect();
     Ok(Answer::ok(LineAnswer::Explained(LineExplanation {
         form,
+        saved_query: saved.map(|query| query["query:".len()..].to_owned()),
         plan,
         steps,
     })))

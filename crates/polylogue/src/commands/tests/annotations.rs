@@ -62,12 +62,7 @@ fn authored_line_steps_keep_their_values_on_the_cli() {
         "--request-id",
         "same-id",
     ];
-    let parsed = crate::cli::line::parse(
-        &words.map(str::to_owned),
-        &crate::cli::line::SavedNames::default(),
-        false,
-    )
-    .unwrap();
+    let parsed = crate::cli::line::parse(&words.map(str::to_owned), false).unwrap();
     let request = crate::cli::run_line::request(&parsed).unwrap();
     assert_eq!(request.request_id, "same-id");
     assert_eq!(request.arguments["selection"], "session:claude-code:s1");
@@ -89,10 +84,10 @@ fn rows_declares_closed_authored_steps_and_uses_the_write_tool() {
         .unwrap_err();
     assert_eq!(refusal.kind, command_surface::FailureKind::BadRequest);
     assert_eq!(refusal.message, "edit: unknown argument bases");
-    let request = crate::client::request(
+    let request = command_surface::RunnableRequest::new(
         "rows",
         json!({"selection":"session:claude-code:s1","steps":[{"verb":"note","text":"hello"}]}),
-        "authored".into(),
+        "authored",
     );
     let call = crate::mcp::tests::tool_call("rows", request.arguments.clone(), &request.request_id);
     assert_eq!(call["name"], "polylogue_write");

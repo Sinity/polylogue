@@ -176,9 +176,7 @@ fn assert_read_command(html: &str, selection: &str) {
         .map(|word| String::from_utf8(word.to_vec()).unwrap())
         .collect::<Vec<_>>();
     assert_eq!(words[0], "polylogue");
-    let parsed =
-        crate::cli::line::parse(&words[1..], &crate::cli::line::SavedNames::default(), false)
-            .unwrap();
+    let parsed = crate::cli::line::parse(&words[1..], false).unwrap();
     let request = crate::cli::run_line::request(&parsed).unwrap();
     assert_eq!(request.operation, "rows");
     let rows: crate::protocol::line::Rows = serde_json::from_value(request.arguments).unwrap();
@@ -853,7 +851,7 @@ fn day_page_equals_month_day_query() {
         .await;
         assert_eq!(status, StatusCode::OK, "{html}");
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
-        let link = format!("/s/{}", polylogue_render::html::encode_path_segment(&id));
+        let link = format!("/s/{}", web_shell::encode_url_component(&id));
         let queries = crate::web::pages::day_queries(date.parse().unwrap());
         for query in [&queries[0], &queries[3]] {
             let listed = rows(query.clone());
@@ -1127,6 +1125,7 @@ fn priced_usage_and_drilldown_keep_selected_sessions() {
 }
 
 mod documents;
+mod frame;
 
 mod pages;
 
@@ -1139,7 +1138,7 @@ mod stops;
 mod tls;
 
 fn read_url(target: &str, extra: &[(&str, &str)]) -> String {
-    let encode = polylogue_render::html::encode_path_segment;
+    let encode = web_shell::encode_url_component;
     let mut path = format!("/api/v1/rows?steps=read&selection={}", encode(target));
     for (key, value) in extra {
         path.push('&');

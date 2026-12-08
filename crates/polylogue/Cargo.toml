@@ -30,6 +30,7 @@ polylogue-engine.workspace = true
 polylogue-query.workspace = true
 query-language.workspace = true
 hashed-blobs.workspace = true
+percent-encoding.workspace = true
 git-identity.workspace = true
 shared-signals.workspace = true
 signal-delivery.workspace = true
