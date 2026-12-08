@@ -446,8 +446,8 @@ fn a_moved_group_rule_recomputes_only_that_group() {
             "INSERT INTO input_key(pk, id) VALUES (1, 'synthetic');
              INSERT INTO repository(path, root_commits, input_pk, chain)
                VALUES ('/synthetic/repo', '[]', 1, 0);
-             INSERT INTO file_walk(machine, observed_at, payload_json)
-               VALUES ('synthetic', 1, '{}');
+             INSERT INTO catch_up_order(input, format, chain, observed_at)
+               VALUES ('synthetic', 'synthetic-format', 0, 1);
              INSERT INTO meta VALUES ('index-marker', 'present');",
         )
         .unwrap();
@@ -462,7 +462,7 @@ fn a_moved_group_rule_recomputes_only_that_group() {
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
     let index = open_read(&archive.index_db()).unwrap();
     let count = |sql: &str| index.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
-    assert_eq!(count("SELECT count(*) FROM file_walk"), 0);
+    assert_eq!(count("SELECT count(*) FROM catch_up_order"), 0);
     assert_eq!(count("SELECT count(*) FROM repository"), 1);
     assert_eq!(count("SELECT count(*) FROM input_key"), 1);
     assert_eq!(

@@ -23,9 +23,6 @@ const SKIPPED_TABLES: &[&str] = &[
     "meta",
     // Durations of the run.
     "stage_run",
-    // Snapshots of the file walk stamped with the time of the run.
-    "file_walk",
-    "file_census",
     // Saved fold states sit where each summary run ended; the summaries they
     // produce are compared.
     "summary_resume",

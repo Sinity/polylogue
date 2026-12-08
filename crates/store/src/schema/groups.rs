@@ -31,7 +31,7 @@ pub const ACTIVE_PATH_VERSION: u32 = 1;
 /// `summary/live.rs`: what live events make of running sessions.
 pub const LIVE_VERSION: u32 = 1;
 /// `writer/capture.rs`: what catch-up takes from inputs.db rows and paths.
-pub const CAPTURE_FACTS_VERSION: u32 = 1;
+pub const CAPTURE_FACTS_VERSION: u32 = 2;
 /// `search/files.rs`, `text_rows`: search membership and the full-text files.
 pub const SEARCH_VERSION: u32 = 1;
 

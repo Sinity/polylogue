@@ -973,9 +973,9 @@ pub(crate) fn take_in_revisions(tx: &Connection, after: u64, through: u64) -> Re
 }
 
 impl WriterSender {
-    /// Replaces the stored file census with `counts`, measured now: replies
-    /// use it, marked as from the previous run, after a start until the
-    /// first new census is in. Sent without waiting; a failure is logged.
+    /// Replaces the stored file census with `counts` ([`crate::run_state`]):
+    /// replies use it, marked as from the previous run, after a start until
+    /// the first new census is in. Sent without waiting; a failure is logged.
     pub fn record_file_census(&self, counts: crate::read::FileCounts) {
         if self.index.send(IndexWriterMessage::Census(counts)).is_err() {
             crate::log!(warning, "writer: file census: the writer has stopped");
@@ -996,25 +996,6 @@ impl WriterSender {
             crate::log!(warning, "writer: stage runs: the writer has stopped");
         }
     }
-}
-
-/// Writes a census in one index transaction, replacing the last one.
-pub(super) fn write_census(tx: &Connection, counts: &crate::read::FileCounts) -> Result<()> {
-    let measured_at = Timestamp::from(jiff::Timestamp::now()).unix_ms();
-    tx.execute("DELETE FROM file_census", [])?;
-    let mut insert = tx.prepare_cached(
-        "INSERT INTO file_census(origin, kind, state, count, measured_at) VALUES (?1, '', ?2, ?3, ?4)
-         ON CONFLICT(origin, kind, state) DO UPDATE SET count = count + excluded.count",
-    )?;
-    for count in &counts.counts {
-        insert.execute(params![
-            count.origin,
-            polylogue_model::StoredName::as_str(count.state),
-            i64::try_from(count.count).unwrap_or(i64::MAX),
-            measured_at
-        ])?;
-    }
-    Ok(())
 }
 
 /// Stores stage runs, keeping the latest 20 of each stage.

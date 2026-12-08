@@ -334,9 +334,9 @@ pub struct ReadPool {
     /// parsing position they were read at.
     capture_counts: snapshot_cache::SnapshotCache<(i64, Arc<CaptureCounts>)>,
     side_files: snapshot_cache::SnapshotCache<(i64, Vec<SideFiles>)>,
-    input_totals: snapshot_cache::SnapshotCache<input_totals::CachedTotals>,
+    input_totals: snapshot_cache::SnapshotCache<input_totals::InputTotalsAt>,
     session_counts: snapshot_cache::SnapshotCache<session_counts::Count>,
-    activity_counts: snapshot_cache::SnapshotCache<status_totals::CachedTotals>,
+    activity_counts: snapshot_cache::SnapshotCache<status_totals::SessionTotalsAt>,
     /// Wakes waiting checkouts when the access scope changes.
     _scope_wake: Arc<scope::ResetWake>,
     /// The writer's file set, or none for reads that follow publication.
@@ -1792,7 +1792,7 @@ impl Reader<'_> {
             search_pending,
             search_pending_is_minimum,
             summaries_pending: count("SELECT count(*) FROM main.summary_pending")?,
-            file_walks: self.all_file_walks()?,
+            file_walks: crate::run_state::walks(&self.archive().paths.run_state())?,
             index_start: crate::index::file::IndexStart::recorded(c)?,
         })
     }

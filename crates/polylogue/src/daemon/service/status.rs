@@ -188,7 +188,7 @@ impl Default for StatusSnapshot {
 impl StatusSnapshot {
     /// Reads a new snapshot from `reader`, opened after the writer had made
     /// `commits_read` commits, and publishes it. The lock is held only for
-    /// the swap. The file counts go to the index (`file_census`) when they
+    /// the swap. The file counts go to the run state beside the index when they
     /// changed, so the next start can show them before its own count; the
     /// finished stages go to `stage_run`, and the stored runs come back for
     /// estimates.
