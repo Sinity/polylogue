@@ -1,0 +1,377 @@
+//! The space several keys form, the compact search form and its file, and
+//! the record of what was sent to a provider.
+use super::*;
+
+fn clock() -> polylogue_model::WallClock {
+    polylogue_model::WallClock::fixed(jiff::Timestamp::UNIX_EPOCH)
+}
+
+fn vector(hash: u8, values: &[f32]) -> Vector {
+    Vector {
+        text_hash: vec![hash; 32],
+        chunk: 0,
+        values: unit(values),
+    }
+}
+
+fn store(dir: &std::path::Path) -> (Archive, crate::ArchiveLock, Vectors) {
+    let (archive, lock) = Archive::open_or_create(dir).unwrap();
+    let vectors = Vectors::writer(&archive, 256).unwrap();
+    (archive, lock, vectors)
+}
+
+const SERIES: &str = "voyage/voyage-4*/{dims}/document/unit";
+
+fn series() -> Vec<String> {
+    ["voyage-4-large", "voyage-4", "voyage-4-lite"]
+        .map(|model| format!("voyage/{model}/"))
+        .to_vec()
+}
+
+#[test]
+fn the_keys_of_one_space_rank_together_and_a_new_key_joins_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_archive, _lock, mut v) = store(dir.path());
+    assert_eq!(v.space(SERIES, &series()).unwrap(), None);
+    v.put(
+        "voyage/voyage-4/2/document/unit",
+        &[vector(1, &[1., 0.])],
+        &clock(),
+    )
+    .unwrap();
+    v.put(
+        "voyage/voyage-4-lite/2/document/unit",
+        &[vector(2, &[0., 1.])],
+        &clock(),
+    )
+    .unwrap();
+    // Neither another model's vectors nor a refusal recorded before any
+    // dimension was known belongs to the space.
+    v.put(
+        "local/other/2/document/unit",
+        &[vector(3, &[1., 0.])],
+        &clock(),
+    )
+    .unwrap();
+    v.fail(
+        "voyage/voyage-4-large/0/document/unit",
+        &[4; 32],
+        "refused",
+        &clock(),
+    )
+    .unwrap();
+    let space = v.space(SERIES, &series()).unwrap().unwrap();
+    assert_eq!(
+        space,
+        Space {
+            name: "voyage/voyage-4*/2/document/unit".into(),
+            keys: vec![
+                "voyage/voyage-4-lite/2/document/unit".into(),
+                "voyage/voyage-4/2/document/unit".into(),
+            ],
+        }
+    );
+    let loaded = Arc::new(v.load(&space).unwrap());
+    assert_eq!((loaded.vectors(), loaded.revision), (2, 2));
+    let near = loaded.similarity(&[1., 0.]).unwrap();
+    assert_eq!(
+        [near.of(&[1; 32]), near.of(&[2; 32]), near.of(&[3; 32])],
+        [Some(1.), Some(0.), None]
+    );
+    // The configured model's first vector adds its key: only its row is read.
+    v.put(
+        "voyage/voyage-4-large/2/document/unit",
+        &[vector(5, &[0.6, 0.8])],
+        &clock(),
+    )
+    .unwrap();
+    let grown = v.space(SERIES, &series()).unwrap().unwrap();
+    assert_eq!(grown.keys.len(), 3);
+    let extended = Arc::new(v.bring(&loaded.in_space(&grown)).unwrap());
+    assert_eq!(
+        (extended.vectors(), extended.rows_read, extended.revision),
+        (3, 1, 3)
+    );
+    let score = extended
+        .similarity(&[1., 0.])
+        .unwrap()
+        .of(&[5; 32])
+        .unwrap();
+    assert!((score - 0.6).abs() < 0.01, "{score}");
+    // Keys of another dimension are a space of their own; the dimension
+    // with more writes is the one ranked.
+    v.put(
+        "voyage/voyage-4/3/document/unit",
+        &[vector(6, &[1., 0., 0.])],
+        &clock(),
+    )
+    .unwrap();
+    assert_eq!(
+        v.space(SERIES, &series()).unwrap().unwrap().name,
+        "voyage/voyage-4*/2/document/unit"
+    );
+}
+
+#[test]
+fn a_snapshot_older_than_a_set_sees_its_first_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _lock, mut v) = store(dir.path());
+    let key = "local/test/2/document/unit";
+    v.put(key, &[vector(1, &[1., 0.])], &clock()).unwrap();
+    let older = Vectors::snapshot(&archive, 256).unwrap();
+    assert_eq!(older.revision(key).unwrap(), 1);
+    v.put(key, &[vector(2, &[0., 1.]), vector(3, &[1., 0.])], &clock())
+        .unwrap();
+    let newest = v.load(key).unwrap();
+    assert_eq!(newest.vectors(), 3);
+    let part = Arc::new(older.bring(&newest).unwrap());
+    assert_eq!((part.vectors(), part.revision, part.rows_read), (1, 1, 0));
+    let near = part.similarity(&[1., 0.]).unwrap();
+    assert_eq!([near.of(&[1; 32]), near.of(&[3; 32])], [Some(1.), None]);
+    // A part is never extended in place: the newer snapshot reads its own.
+    let again = v.bring(&part).unwrap();
+    assert_eq!((again.vectors(), again.rows_read), (3, 3));
+}
+
+#[test]
+fn only_the_first_values_are_scanned_and_the_rescore_reads_them_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    texts(&archive, &[&[1; 32], &[2; 32]]);
+    let pool = crate::ReadPool::open(&archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let dims = SEARCH_DIMS + 2;
+    let key = format!("local/test/{dims}/document/unit");
+    // Two vectors alike in their first values; the last two tell them apart.
+    let with_tail = |tail: [f32; 2]| {
+        let mut values = vec![0.02; SEARCH_DIMS];
+        values.extend(tail);
+        unit(&values)
+    };
+    let (one, two) = (with_tail([0.5, 0.0]), with_tail([0.0, 0.5]));
+    reader
+        .vectors_writer()
+        .unwrap()
+        .put(
+            &key,
+            &[
+                Vector {
+                    text_hash: vec![1; 32],
+                    chunk: 0,
+                    values: one.clone(),
+                },
+                Vector {
+                    text_hash: vec![2; 32],
+                    chunk: 0,
+                    values: two.clone(),
+                },
+            ],
+            &clock(),
+        )
+        .unwrap();
+    let store = reader.vectors().unwrap();
+    let loaded = Arc::new(store.load(&key).unwrap());
+    assert_eq!((loaded.dims, loaded.search_dims()), (dims, SEARCH_DIMS));
+    let near = loaded.similarity(&two).unwrap();
+    let (first, second) = (near.of(&[1; 32]).unwrap(), near.of(&[2; 32]).unwrap());
+    assert!((first - second).abs() < 1e-3, "{first} and {second} tie");
+    assert!((second - 1.0).abs() < 0.02, "{second}");
+    near.rescore(&store).unwrap();
+    let exact: f32 = one.iter().zip(&two).map(|(a, b)| a * b).sum();
+    assert!((near.of(&[1; 32]).unwrap() - exact).abs() < 1e-5);
+    assert!((near.of(&[2; 32]).unwrap() - 1.0).abs() < 1e-5);
+    assert!(exact < 0.9);
+}
+
+#[test]
+fn the_search_file_follows_the_store_and_a_torn_or_foreign_one_reads_as_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _lock, mut v) = store(dir.path());
+    let key = "local/test/3/document/unit";
+    let space = Space::from(key);
+    let id = v.archive_id().unwrap();
+    let mut file = SearchFile::of(&archive, &id, &space);
+    assert!(file.read(&space).unwrap().is_none());
+    v.put(
+        key,
+        &[
+            vector(1, &[1., 0., 0.]),
+            vector(2, &[0., 1., 0.]),
+            Vector {
+                text_hash: vec![2; 32],
+                chunk: 1,
+                values: unit(&[0.9, 0.1, 0.0]),
+            },
+        ],
+        &clock(),
+    )
+    .unwrap();
+    let loaded = v.load(&space).unwrap();
+    file.save(&loaded).unwrap();
+    let path = archive.paths.index_dir().join("vectors");
+    let name = std::fs::read_dir(&path)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let length = || std::fs::metadata(&name).unwrap().len();
+    let first = length();
+
+    // Another handle reads what the store held, without reading the store.
+    let scores = |set: LoadedVectors| {
+        let near = Arc::new(set).similarity(&unit(&[1.0, 0.05, 0.0])).unwrap();
+        [1u8, 2, 3].map(|hash| near.of(&[hash; 32]))
+    };
+    let mut reopened = SearchFile::of(&archive, &id, &space);
+    let read = reopened.read(&space).unwrap().unwrap();
+    assert_eq!(
+        (read.vectors(), read.revision, read.dims, read.rows_read),
+        (3, 3, 3, 0)
+    );
+    assert_eq!(scores(read.clone()), scores(loaded));
+
+    // Rows stored since are read from the store and appended to the file.
+    v.put(key, &[vector(3, &[0., 0., 1.])], &clock()).unwrap();
+    let extended = v.bring(&read).unwrap();
+    assert_eq!((extended.vectors(), extended.rows_read), (4, 1));
+    reopened.save(&extended).unwrap();
+    assert_eq!(length(), first + (first - 104) / 3);
+    let mut third = SearchFile::of(&archive, &id, &space);
+    let read = third.read(&space).unwrap().unwrap();
+    assert_eq!((read.vectors(), read.revision), (4, 4));
+    assert_eq!(scores(read.clone()), scores(extended));
+
+    // A replaced vector makes the store's set a different one: the file is
+    // written whole again and holds the new value.
+    v.restore(&[StoredVector {
+        text_hash: vec![1; 32],
+        model: key.into(),
+        chunk: 0,
+        dims: 3,
+        vector: [0f32, 0., 1.]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect(),
+        embedded_at: 10,
+    }])
+    .unwrap();
+    let replaced = v.bring(&read).unwrap();
+    assert_eq!((replaced.vectors(), replaced.rows_read), (4, 4));
+    third.save(&replaced).unwrap();
+    let read = SearchFile::of(&archive, &id, &space)
+        .read(&space)
+        .unwrap()
+        .unwrap();
+    let near = Arc::new(read).similarity(&[0., 0., 1.]).unwrap();
+    assert_eq!(near.of(&[1; 32]), Some(1.));
+
+    // A file of another archive, and one cut short, are no file.
+    assert!(
+        SearchFile::of(&archive, "another archive", &space)
+            .read(&space)
+            .unwrap()
+            .is_none()
+    );
+    let whole = std::fs::read(&name).unwrap();
+    std::fs::write(&name, &whole[..whole.len() - 1]).unwrap();
+    assert!(
+        SearchFile::of(&archive, &id, &space)
+            .read(&space)
+            .unwrap()
+            .is_none()
+    );
+    // The next save writes it whole.
+    let mut rewritten = SearchFile::of(&archive, &id, &space);
+    assert!(rewritten.read(&space).unwrap().is_none());
+    rewritten.save(&replaced).unwrap();
+    assert_eq!(std::fs::read(&name).unwrap(), whole);
+}
+
+#[test]
+fn a_provider_call_counts_its_free_tokens_once_and_costs_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_archive, _lock, mut v) = store(dir.path());
+    let day = |day: i8| {
+        polylogue_model::WallClock::fixed(
+            jiff::civil::date(2026, 3, day)
+                .to_zoned(jiff::tz::TimeZone::UTC)
+                .unwrap()
+                .timestamp(),
+        )
+    };
+    let march = day(1).now_ms();
+    let call = |model: &str, tokens: u64, reported: bool| ProviderCall {
+        provider: "voyage".into(),
+        model: model.into(),
+        query: false,
+        inputs: 1,
+        tokens,
+        reported,
+        // 100 free tokens, then $0.02 a million tokens.
+        free_allowance: 100,
+        pico_usd_per_token: 20_000,
+    };
+    // A request is stored with what it bought, in one transaction.
+    v.put_bought(
+        "voyage/lite/2/document/unit",
+        &[vector(1, &[1., 0.])],
+        Some(&call("lite", 60, true)),
+        &day(2),
+    )
+    .unwrap();
+    v.record_call(&call("lite", 60, false), &day(3)).unwrap();
+    v.put_bought_query_vector(
+        "voyage/large/2/query/unit",
+        "river",
+        &[1., 0.],
+        Some(&call("large", 7, true)),
+        &day(4),
+    )
+    .unwrap();
+    assert_eq!(
+        v.sent(march).unwrap(),
+        [
+            ModelSent {
+                provider: "voyage".into(),
+                model: "large".into(),
+                tokens: 7,
+                free_tokens: 7,
+                month_calls: 1,
+                month_tokens: 7,
+                month_cost_nusd: 0,
+            },
+            // 60 free, then 40 free and 20 at 20 nano-dollars each.
+            ModelSent {
+                provider: "voyage".into(),
+                model: "lite".into(),
+                tokens: 120,
+                free_tokens: 100,
+                month_calls: 2,
+                month_tokens: 120,
+                month_cost_nusd: 400,
+            },
+        ]
+    );
+    // The next month counts nothing of this one, and the tokens sent stay.
+    let april = march + 31 * 86_400_000;
+    let later = v.sent(april).unwrap();
+    assert_eq!(
+        later
+            .iter()
+            .map(|sent| (sent.tokens, sent.month_calls, sent.month_cost_nusd))
+            .collect::<Vec<_>>(),
+        [(7, 0, 0), (120, 0, 0)]
+    );
+    // A put that conflicts with a stored vector stores neither it nor its call.
+    assert!(
+        v.put_bought(
+            "voyage/lite/2/document/unit",
+            &[vector(1, &[0., 1.])],
+            Some(&call("lite", 5, true)),
+            &day(5),
+        )
+        .is_err()
+    );
+    assert_eq!(v.sent(march).unwrap()[1].tokens, 120);
+}

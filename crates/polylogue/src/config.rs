@@ -300,6 +300,9 @@ pub struct Config {
     pub prices_error: Option<String>,
     pub notification_bus_address: Option<String>,
     pub embedding_credentials: crate::embeddings::Credentials,
+    /// Whether the daemon runs the background embedding fill. A fixture
+    /// daemon takes its turns from the test instead.
+    pub embeds_in_background: bool,
     standalone_day: Option<DaySetting>,
 }
 impl Config {
@@ -715,6 +718,7 @@ impl Startup {
                     .text("VOYAGE_API_KEY")?
                     .map(str::to_string),
             ),
+            embeds_in_background: true,
             standalone_day: standalone
                 .then(|| client.day.clone().map_err(Error::Invalid))
                 .transpose()?,
@@ -787,6 +791,7 @@ impl Config {
             prices_error: None,
             notification_bus_address: None,
             embedding_credentials: crate::embeddings::Credentials::new(None),
+            embeds_in_background: false,
             standalone_day: Some(
                 DaySetting::new(
                     jiff::tz::TimeZone::UTC,

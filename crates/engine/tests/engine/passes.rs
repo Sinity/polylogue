@@ -991,11 +991,12 @@ fn copied_tool_history_keeps_items_after_restart() {
     let sessions: Vec<_> = [PARENT, FIRST, SECOND]
         .map(|id| format!("codex:{id}"))
         .into();
-    let mut texts: Vec<_> = reader
-        .prose_texts(0, 100, Some(&sessions))
-        .unwrap()
-        .into_iter()
-        .map(|p| p.text)
+    let (prose, _) = reader
+        .prose_after(&Default::default(), 100, Some(&sessions))
+        .unwrap();
+    let mut texts: Vec<_> = prose
+        .iter()
+        .map(|text| reader.prose_text(text.id).unwrap())
         .collect();
     texts.sort();
     assert_eq!(

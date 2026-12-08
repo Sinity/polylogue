@@ -1,0 +1,409 @@
+//! The background fill: with model calls on, prose without a vector gets
+//! one, newest first, between requests and within what spending admits.
+//!
+//! The order is: texts that arrived since the last look, highest text ID
+//! first; then the first chunk of every earlier text, newest message first;
+//! then the further chunks of long texts, newest message first. Where the
+//! walk stands is kept in memory only: a daemon start walks again, reading
+//! which texts already have vectors and sending nothing for them.
+
+use super::rest::{Rest, Woken};
+use super::service::Daemon;
+use crate::embeddings::fill::{Chunks, Found, PAGE_MESSAGES, Pending, Sender, Sent, pending};
+use crate::embeddings::spending::Account;
+use crate::embeddings::{EmbedError, Provider};
+use polylogue_store::read::limit::ReadLimit;
+use polylogue_store::vectors::{ProseCursor, ProseText, Vectors};
+use std::time::{Duration, Instant};
+
+/// Texts read per page of arrivals.
+const PAGE_TEXTS: u64 = 2_000;
+/// How long one turn keeps walking pages that need nothing.
+const TURN: Duration = Duration::from_millis(150);
+/// The longest a turn waits for ordinary work to pause and reads its page.
+const READ_LIMIT: Duration = Duration::from_secs(300);
+/// The longest wait for a commit once every text has its vectors.
+const IDLE_WAIT: Duration = Duration::from_secs(60);
+/// The longest wait for a setting while calls are off or the limits admit
+/// nothing; the month can change meanwhile.
+const PAUSED_WAIT: Duration = Duration::from_secs(600);
+/// The first wait after a failed request; it doubles up to `PAUSED_WAIT`.
+const FIRST_RETRY: Duration = Duration::from_secs(15);
+/// Pages of the vector file's cache.
+const CACHE_KIB: i64 = 1_024;
+
+/// What the fill is doing, for `status`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Status {
+    pub provider: String,
+    pub model: String,
+    /// `off`, `embedding`, `current`, `paused` or `failed`.
+    pub state: String,
+    /// Why it is off, paused or failed.
+    pub reason: Option<String>,
+    /// The free allowances and the month's spending; absent for a provider
+    /// that costs nothing.
+    pub spending: Option<Account>,
+    /// Since the daemon started.
+    pub vectors_stored: u64,
+    pub texts_refused: u64,
+    pub tokens_sent: u64,
+    pub requests: u64,
+}
+
+/// How one turn ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Turn {
+    /// Embeddings or model calls are off, or the settings do not read.
+    Off(String),
+    /// More remains.
+    Worked,
+    /// Every prose text has its vectors or a recorded refusal.
+    Current,
+    /// The limits admit no further request.
+    Paused(String),
+    /// A read or a request failed; it is tried again.
+    Failed(String),
+}
+
+/// The texts that arrived after the walk began: IDs above `after`, down
+/// from `below`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Arrivals {
+    through: i64,
+    below: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Backlog {
+    First(ProseCursor),
+    Rest(ProseCursor),
+    Done,
+}
+
+/// Where the fill stands in one index.
+struct Walk {
+    index_instance: String,
+    /// Every text up to this ID is in the backlog or has been looked at.
+    last_text: i64,
+    arrivals: Option<Arrivals>,
+    backlog: Backlog,
+}
+
+/// The fill's state between turns.
+#[derive(Default)]
+pub(crate) struct Stage {
+    walk: Option<Walk>,
+    sent: Sent,
+}
+
+/// The next page to look at, and how to move past it.
+enum Page {
+    Arrived {
+        texts: Vec<ProseText>,
+        next: Option<Arrivals>,
+        through: i64,
+    },
+    Walked {
+        texts: Vec<ProseText>,
+        chunks: Chunks,
+        next: Backlog,
+    },
+    Nothing,
+}
+
+impl Stage {
+    fn page(&mut self, reader: &polylogue_store::Reader<'_>) -> polylogue_store::Result<Page> {
+        let index_instance = reader.read_position()?.index_instance;
+        let last = reader.last_text()?;
+        // Another index numbers its texts anew: the walk starts over.
+        if self
+            .walk
+            .as_ref()
+            .is_none_or(|walk| walk.index_instance != index_instance || last < walk.last_text)
+        {
+            self.walk = Some(Walk {
+                index_instance,
+                last_text: last,
+                arrivals: None,
+                backlog: Backlog::First(ProseCursor::default()),
+            });
+        }
+        let walk = self.walk.as_mut().expect("a walk");
+        if walk.arrivals.is_none() && last > walk.last_text {
+            walk.arrivals = Some(Arrivals {
+                through: last,
+                below: last + 1,
+            });
+        }
+        if let Some(arrivals) = &walk.arrivals {
+            let texts = reader.prose_between(walk.last_text, arrivals.below - 1, PAGE_TEXTS)?;
+            let next = texts
+                .last()
+                .filter(|_| texts.len() as u64 == PAGE_TEXTS)
+                .map(|lowest| Arrivals {
+                    through: arrivals.through,
+                    below: lowest.id,
+                });
+            return Ok(Page::Arrived {
+                texts,
+                next,
+                through: arrivals.through,
+            });
+        }
+        let (cursor, chunks) = match &walk.backlog {
+            Backlog::First(cursor) => (cursor, Chunks::First),
+            Backlog::Rest(cursor) => (cursor, Chunks::Rest),
+            Backlog::Done => return Ok(Page::Nothing),
+        };
+        let (texts, after) = reader.prose_after(cursor, PAGE_MESSAGES, None)?;
+        let next = match (after, chunks) {
+            (Some(after), Chunks::First) => Backlog::First(after),
+            (Some(after), _) => Backlog::Rest(after),
+            (None, Chunks::First) => Backlog::Rest(ProseCursor::default()),
+            (None, _) => Backlog::Done,
+        };
+        Ok(Page::Walked {
+            texts,
+            chunks,
+            next,
+        })
+    }
+
+    /// Moves past a page whose chunks all have vectors or refusals now.
+    fn advance(&mut self, page: &Page) {
+        let Some(walk) = self.walk.as_mut() else {
+            return;
+        };
+        match page {
+            Page::Arrived { next, through, .. } => {
+                if next.is_none() {
+                    walk.last_text = *through;
+                }
+                walk.arrivals = next.clone();
+            }
+            Page::Walked { next, .. } => walk.backlog = next.clone(),
+            Page::Nothing => {}
+        }
+    }
+
+    /// One turn: pages are walked until one needs vectors or the turn's
+    /// time is up, and that page's vectors are bought. `wait` is how the
+    /// sender pauses between requests.
+    pub(crate) fn turn(
+        &mut self,
+        daemon: &Daemon,
+        provider: &Provider,
+        wait: &dyn Fn(Duration) -> bool,
+    ) -> Turn {
+        let started = Instant::now();
+        loop {
+            let found = ReadLimit::new(READ_LIMIT, daemon.archive.stop().clone())
+                .scope(|| self.find(daemon, provider));
+            let (page, pending) = match found {
+                Ok(found) => found,
+                // Ordinary work kept the turn waiting: the next one continues.
+                Err(EmbedError::Store(
+                    polylogue_store::StoreError::ReadDeadlineExceeded
+                    | polylogue_store::StoreError::ReadCancelled,
+                )) => return Turn::Worked,
+                Err(error) => return Turn::Failed(error.to_string()),
+            };
+            if matches!(page, Page::Nothing) {
+                return Turn::Current;
+            }
+            if !pending.is_empty() {
+                let mut store = match Vectors::writer(&daemon.archive, CACHE_KIB) {
+                    Ok(store) => store,
+                    Err(error) => return Turn::Failed(error.to_string()),
+                };
+                let mut sender = Sender {
+                    provider,
+                    spending: daemon.warm.spending(),
+                    clock: &daemon.clock,
+                    store: &mut store,
+                    wait,
+                    sent: Sent::default(),
+                };
+                // A stop ends a request in flight; nothing else cuts it short.
+                let result = ReadLimit::without_deadline(daemon.archive.stop().clone())
+                    .scope(|| sender.send(pending));
+                self.sent.vectors += sender.sent.vectors;
+                self.sent.failed += sender.sent.failed;
+                self.sent.tokens += sender.sent.tokens;
+                self.sent.requests += sender.sent.requests;
+                match result {
+                    Ok(()) => {}
+                    Err(EmbedError::Paused(reason)) => return Turn::Paused(reason),
+                    Err(error) => return Turn::Failed(error.to_string()),
+                }
+            }
+            self.advance(&page);
+            if started.elapsed() >= TURN || daemon.archive.stop().is_cancelled() {
+                return Turn::Worked;
+            }
+        }
+    }
+
+    /// The next page and its chunks without a vector, read at idle
+    /// priority; the reader is released before anything is sent.
+    fn find(
+        &mut self,
+        daemon: &Daemon,
+        provider: &Provider,
+    ) -> Result<(Page, Vec<Pending>), EmbedError> {
+        let _turn = daemon.idle_gate.background()?;
+        let reader = daemon.reads.reader()?;
+        let page = self.page(&reader)?;
+        let (texts, chunks) = match &page {
+            Page::Arrived { texts, .. } => (texts, Chunks::All),
+            Page::Walked { texts, chunks, .. } => (texts, *chunks),
+            Page::Nothing => return Ok((page, Vec::new())),
+        };
+        let store = reader.vectors()?;
+        let pending = pending(
+            &reader,
+            &store,
+            provider,
+            texts,
+            chunks,
+            &mut Found::default(),
+        )?;
+        drop(store);
+        Ok((page, pending))
+    }
+
+    fn status(&self, daemon: &Daemon, provider: Option<&Provider>, turn: &Turn) -> Option<Status> {
+        let provider = provider?;
+        let spending = provider.is_paid().then(|| {
+            Vectors::snapshot(&daemon.archive, CACHE_KIB).and_then(|store| {
+                daemon
+                    .warm
+                    .spending()
+                    .account(&store, provider, &daemon.clock)
+            })
+        });
+        let (state, reason) = match turn {
+            Turn::Off(reason) => ("off", Some(reason.clone())),
+            Turn::Worked => ("embedding", None),
+            Turn::Current => ("current", None),
+            Turn::Paused(reason) => ("paused", Some(reason.clone())),
+            Turn::Failed(reason) => ("failed", Some(reason.clone())),
+        };
+        let unread = spending
+            .as_ref()
+            .and_then(|spending| spending.as_ref().err())
+            .map(|error| format!("the spending record cannot be read: {error}"));
+        Some(Status {
+            provider: provider.name().into(),
+            model: provider.model.clone(),
+            state: state.into(),
+            reason: reason.or(unread),
+            spending: spending.and_then(Result::ok),
+            vectors_stored: self.sent.vectors,
+            texts_refused: self.sent.failed,
+            tokens_sent: self.sent.tokens,
+            requests: self.sent.requests,
+        })
+    }
+
+    /// The provider the settings name now, one turn with it when model
+    /// calls are on, and what `status` shows afterwards.
+    pub(crate) fn step(&mut self, daemon: &Daemon, wait: &dyn Fn(Duration) -> bool) -> Turn {
+        let provider = daemon
+            .reads
+            .reader()
+            .and_then(|reader| reader.settings_snapshot(daemon.config.requests.machine()))
+            .map_err(|error| error.to_string())
+            .and_then(|settings| {
+                Provider::from_settings(&settings, &daemon.config.embedding_credentials)
+            });
+        let turn = match &provider {
+            Err(problem) => Turn::Off(problem.clone()),
+            Ok(None) => Turn::Off("embeddings are off".into()),
+            Ok(Some(provider)) if !provider.calls => Turn::Off("model calls are off".into()),
+            Ok(Some(provider)) => {
+                let stored = self.sent.vectors;
+                let turn = self.turn(daemon, provider, wait);
+                // The vectors in memory and their file follow each turn, so
+                // no query has more than a turn's rows to read.
+                if self.sent.vectors > stored
+                    && let Ok(reader) = daemon.reads.reader()
+                {
+                    let _ = daemon.warm.vectors(&reader, provider);
+                }
+                turn
+            }
+        };
+        let status = self.status(
+            daemon,
+            provider.as_ref().ok().and_then(Option::as_ref),
+            &turn,
+        );
+        // A waiting `status` looks again.
+        if daemon.warm.set_embedding(status) {
+            daemon.status.changed();
+        }
+        turn
+    }
+}
+
+/// Runs turns until the daemon stops.
+pub(crate) fn run(daemon: &Daemon) {
+    let stop = daemon.archive.stop();
+    // New text arrives with content commits; a setting is an authored one.
+    let rest = Rest::new(
+        daemon,
+        polylogue_store::completion::CommittedParts {
+            query_records: false,
+            ..polylogue_store::completion::CommittedParts::EVERY
+        },
+    );
+    // Waits for a stop (true), a setting, new content when `content`, or
+    // `longest`.
+    let rest_for = |longest: Duration, content: bool| -> bool {
+        let until = Instant::now() + longest;
+        loop {
+            match rest.wait(until.saturating_duration_since(Instant::now())) {
+                Woken::Stopped => return true,
+                Woken::TimedOut => return false,
+                Woken::Committed(parts) if parts.authored || (content && parts.content) => {
+                    return false;
+                }
+                Woken::Committed(_) => {}
+            }
+        }
+    };
+    let wait = |wait: Duration| rest.stopped_within(wait) || stop.is_cancelled();
+    let mut stage = Stage::default();
+    let mut retry = FIRST_RETRY;
+    while !stop.is_cancelled() {
+        let turn = stage.step(daemon, &wait);
+        if !matches!(turn, Turn::Failed(_)) {
+            retry = FIRST_RETRY;
+        }
+        let ended = match turn {
+            Turn::Worked => false,
+            Turn::Current => rest_for(IDLE_WAIT, true),
+            // Only a setting or the next month lets more through.
+            Turn::Off(_) | Turn::Paused(_) => rest_for(PAUSED_WAIT, false),
+            Turn::Failed(reason) => {
+                polylogue_store::log!(
+                    warning,
+                    "embedding: {reason}; trying again in {} s",
+                    retry.as_secs()
+                );
+                let ended = rest_for(retry, false);
+                retry = (retry * 2).min(PAUSED_WAIT);
+                ended
+            }
+        };
+        if ended {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

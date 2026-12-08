@@ -724,6 +724,7 @@ impl Operation for Embed {
                 settings: &settings,
                 credentials: &d.config.embedding_credentials,
                 operation: &context,
+                spending: d.warm.spending(),
             },
         ))
     }

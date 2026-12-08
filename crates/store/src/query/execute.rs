@@ -48,6 +48,7 @@ impl Program {
                 | polylogue_model::Reason::EmbeddingConfiguration { .. }
                 | polylogue_model::Reason::NoVectors { .. }
                 | polylogue_model::Reason::EmbeddingProvider { .. }
+                | polylogue_model::Reason::EmbeddingLimit { .. }
                 | polylogue_model::Reason::EmbeddingCallsOff {}),
             )) => {
                 if matches!(reason, polylogue_model::Reason::EmbeddingsOff {})

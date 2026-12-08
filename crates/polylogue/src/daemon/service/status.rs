@@ -548,6 +548,7 @@ fn compose(
         quota_error: None,
         vectors,
         vectors_error,
+        embedding: d.warm.embedding(),
         verification: None,
         pending_writes: pending_writes(d),
         session_starts_without_context: None,

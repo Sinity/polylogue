@@ -134,6 +134,11 @@ pub struct Answer {
     /// Why requested vector counts could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vectors_error: Option<String>,
+    /// The background embedding fill: its provider, what it is doing, the
+    /// free allowances and the month's spending. Absent while embeddings
+    /// are off or the fill has not yet looked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<crate::daemon::embedding::Status>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<polylogue_store::verify::Verification>,
     pub pending_writes: PendingWrites,

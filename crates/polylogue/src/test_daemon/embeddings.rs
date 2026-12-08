@@ -5,9 +5,18 @@ use std::io::{Read, Write};
 /// Reads one request from `peer`, answers it with `status` and `body`, and
 /// returns the request's JSON body: the exact inputs submitted.
 pub(crate) fn serve_request(
-    mut peer: std::net::TcpStream,
+    peer: std::net::TcpStream,
     status: u16,
     body: &str,
+) -> serde_json::Value {
+    serve_answer(peer, |_| (status, body.to_owned()))
+}
+
+/// Reads one request from `peer`, answers it with the status and body
+/// `answer` gives for its JSON body, and returns that body.
+pub(crate) fn serve_answer(
+    mut peer: std::net::TcpStream,
+    answer: impl FnOnce(&serde_json::Value) -> (u16, String),
 ) -> serde_json::Value {
     peer.set_read_timeout(Some(std::time::Duration::from_secs(10)))
         .unwrap();
@@ -31,12 +40,106 @@ pub(crate) fn serve_request(
             }
         }
     };
+    let request: serde_json::Value = serde_json::from_slice(&bytes[body_start..]).unwrap();
+    let (status, body) = answer(&request);
     let reply = format!(
         "HTTP/1.1 {status} Synthetic\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     peer.write_all(reply.as_bytes()).unwrap();
-    serde_json::from_slice(&bytes[body_start..]).unwrap()
+    request
+}
+
+/// A synthetic embedding provider: it answers every request until dropped
+/// and keeps each request's JSON body. A text's vector has four values:
+/// whether it holds `river`, whether it holds `garden`, whether it starts
+/// with `y`, and a small value that differs with its length. It reports
+/// one token for every four bytes of an input, and one more.
+pub(crate) struct SyntheticProvider {
+    pub origin: String,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    server: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SyntheticProvider {
+    pub(crate) fn start() -> Self {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (kept, stopped) = (requests.clone(), stop.clone());
+        let server = std::thread::spawn(move || {
+            while !stopped.load(std::sync::atomic::Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((peer, _)) => {
+                        peer.set_nonblocking(false).unwrap();
+                        let request = serve_answer(peer, |request| {
+                            let inputs = request["input"].as_array().unwrap();
+                            let data: Vec<_> = inputs
+                                .iter()
+                                .enumerate()
+                                .map(|(index, input)| {
+                                    serde_json::json!({
+                                        "index": index,
+                                        "embedding": Self::vector(input.as_str().unwrap()),
+                                    })
+                                })
+                                .collect();
+                            let tokens: u64 = inputs
+                                .iter()
+                                .map(|input| Self::tokens(input.as_str().unwrap()))
+                                .sum();
+                            (
+                                200,
+                                serde_json::json!({"data": data, "usage": {"total_tokens": tokens}})
+                                    .to_string(),
+                            )
+                        });
+                        kept.lock().unwrap().push(request);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(1))
+                    }
+                    Err(error) => panic!("the synthetic provider cannot accept: {error}"),
+                }
+            }
+        });
+        Self {
+            origin,
+            requests,
+            stop,
+            server: Some(server),
+        }
+    }
+
+    pub(crate) fn vector(text: &str) -> [f64; 4] {
+        [
+            f64::from(u8::from(text.contains("river"))),
+            f64::from(u8::from(text.contains("garden"))),
+            f64::from(u8::from(text.starts_with('y'))),
+            0.1 + (text.len() % 7) as f64 * 0.05,
+        ]
+    }
+
+    pub(crate) fn tokens(text: &str) -> u64 {
+        text.len() as u64 / 4 + 1
+    }
+
+    /// Every request received so far, in order.
+    pub(crate) fn requests(&self) -> Vec<serde_json::Value> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl Drop for SyntheticProvider {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
+        }
+    }
 }
 
 impl TestDaemon {
