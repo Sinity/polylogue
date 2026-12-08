@@ -694,10 +694,13 @@ starts over after a later batch. A reader still on an earlier state of the
 log keeps the copy from reaching its end: the copy takes what no reader
 holds and returns without waiting, since the writer and every worker behind
 it wait for the copy, and the log starts over after a later copy. Once the
-log holds 1 GiB the copy waits for those readers, so the log stops growing
-until they have moved on. Each full-text file's thread copies its own log
-the same way, waiting up to two seconds for such readers, which holds back
-only its own work.
+log holds 1 GiB each copy waits up to two seconds for those readers, which
+spaces the writer's batches by up to that wait; a reader that lasts longer
+(a query run with no deadline) leaves the log growing by every commit until
+it ends, and the log is copied and started over after the next commit once
+it has. Polylogue does not end such a reader. Each full-text file's thread
+copies its own log on its own thread, starting it over (a RESTART copy)
+with the same two-second wait, which holds back only its own work.
 
 **The archive files inside a batch.** The writer's connection has
 `inputs.db` and `authored.db` attached, and a transaction that reads an

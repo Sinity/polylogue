@@ -148,6 +148,33 @@ pub(crate) struct StatusSnapshot {
     read_end: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
+/// Whether `missing` names stored files still being read
+/// ([`StatusSnapshot::catching_up`]).
+fn shows_catch_up(missing: &[Missing]) -> bool {
+    use polylogue_model::missing::MissingKind;
+    missing.iter().any(|item| {
+        matches!(
+            item.kind,
+            MissingKind::FilesNotRead
+                | MissingKind::FilesReadAgain
+                | MissingKind::IndexBuilding
+                | MissingKind::SessionsRebuilt
+        )
+    })
+}
+
+/// Whether stored files are still being read, as `reader`'s own snapshot
+/// shows it rather than the cached status snapshot: what a decision that
+/// acts on it reads (closing deliveries, resuming, starting another
+/// instance). The census it reads advances from the last one by the inputs
+/// captured or parsed since, so it costs about what those changes cost. A
+/// census that cannot be read counts as catching up, which defers the act.
+pub(crate) fn catching_up_in(reader: &polylogue_store::Reader<'_>) -> bool {
+    reader
+        .missing(&polylogue_engine::parser_contracts())
+        .map_or(true, |missing| shows_catch_up(&missing))
+}
+
 impl Default for StatusSnapshot {
     fn default() -> Self {
         Self {
@@ -229,21 +256,15 @@ impl StatusSnapshot {
     /// Whether stored files are still being read: never read, read again by
     /// an updated reader, an index being filled, or sessions put together
     /// again. Assumed until a snapshot says otherwise. A live file's new
-    /// lines are not this.
+    /// lines are not this. The snapshot can be [`REFRESH_GAP`] and a read
+    /// old: this is for display and for planning; a decision that acts on
+    /// it reads [`catching_up_in`] instead.
     pub(crate) fn catching_up(&self) -> bool {
-        use polylogue_model::missing::MissingKind;
         match self.latest() {
-            LatestSnapshot::Read(snapshot) => snapshot.missing.as_ref().map_or(true, |missing| {
-                missing.iter().any(|item| {
-                    matches!(
-                        item.kind,
-                        MissingKind::FilesNotRead
-                            | MissingKind::FilesReadAgain
-                            | MissingKind::IndexBuilding
-                            | MissingKind::SessionsRebuilt
-                    )
-                })
-            }),
+            LatestSnapshot::Read(snapshot) => snapshot
+                .missing
+                .as_ref()
+                .map_or(true, |missing| shows_catch_up(missing)),
             LatestSnapshot::NotRead(_) => true,
         }
     }

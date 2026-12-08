@@ -377,7 +377,7 @@ pub(crate) fn role_instance(
         // index caught up, never ran.
         let state = reader.live_state(&started.session, now)?;
         if !matches!(
-            running(d, &id, state.as_ref()),
+            running(d, &reader, &id, state.as_ref()),
             Running::Stopped | Running::Absent
         ) {
             return Ok(Some(id));
@@ -470,10 +470,11 @@ pub(crate) enum Running {
 
 pub(crate) fn running(
     d: &Daemon,
+    reader: &polylogue_store::Reader<'_>,
     session: &SessionId,
     state: Option<&polylogue_store::LiveSession>,
 ) -> Running {
-    match running_apart_from_hosting(d, session, state) {
+    match running_apart_from_hosting(d, reader, session, state) {
         Running::LiveRecord(inbox) => Running::LiveRecord(inbox),
         _ if d.acts.is_hosted(session) => Running::Hosted,
         other => other,
@@ -485,6 +486,7 @@ pub(crate) fn running(
 /// it hosted.
 fn running_apart_from_hosting(
     d: &Daemon,
+    reader: &polylogue_store::Reader<'_>,
     session: &SessionId,
     state: Option<&polylogue_store::LiveSession>,
 ) -> Running {
@@ -494,10 +496,12 @@ fn running_apart_from_hosting(
         return Running::LiveRecord(inbox);
     }
     match state {
-        Some(state) if !live_settled(d, state) => Running::Unsettled,
+        Some(state) if !live_settled(reader, state) => Running::Unsettled,
         Some(state) if state.view.state.running() => Running::Archive,
         Some(_) => Running::Stopped,
-        None if d.status_snapshot.catching_up() => Running::Unsettled,
+        // Read in `reader`'s snapshot, not from the cached status snapshot,
+        // which can say caught up while a file just stored waits to be parsed.
+        None if super::status::catching_up_in(reader) => Running::Unsettled,
         None => Running::Absent,
     }
 }
@@ -507,8 +511,13 @@ fn running_apart_from_hosting(
 /// facts are computed from all its rows. While the index catches up, a
 /// session with no recorded live events may be a hook session whose hook
 /// events are not read yet rather than one of a harness without hooks.
-fn live_settled(d: &Daemon, state: &polylogue_store::LiveSession) -> bool {
-    !state.summary_pending && !d.status_snapshot.catching_up()
+/// Whether the index has caught up is read in `reader`'s snapshot
+/// ([`super::status::catching_up_in`]), not from the cached status snapshot.
+fn live_settled(
+    reader: &polylogue_store::Reader<'_>,
+    state: &polylogue_store::LiveSession,
+) -> bool {
+    !state.summary_pending && !super::status::catching_up_in(reader)
 }
 
 impl Reach {
@@ -556,7 +565,7 @@ pub(crate) fn session_state(
     match reader.live_state(&session.to_string(), now)? {
         Some(s) => Ok(Some(Reach {
             state: s.view.state,
-            settled: live_settled(d, &s),
+            settled: live_settled(&reader, &s),
             facts: s.facts,
             cwd: s.cwd,
             subagent,
@@ -571,8 +580,9 @@ pub(crate) fn session_state(
 /// not settled may be running, and is refused `session_unsettled`
 /// (`polylogue_model::live::channel::resumable`).
 pub(crate) fn refuse_running_resume(d: &Daemon, session: &SessionId) -> Result<(), Failure> {
-    let state = d.reads.reader()?.live_state(&session.to_string(), now(d))?;
-    let how = match running(d, session, state.as_ref()) {
+    let reader = d.reads.reader()?;
+    let state = reader.live_state(&session.to_string(), now(d))?;
+    let how = match running(d, &reader, session, state.as_ref()) {
         Running::Stopped | Running::Absent => return Ok(()),
         Running::Unsettled => {
             return Err(Failure::refused(
@@ -1366,8 +1376,9 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
     // all through a rebuild), a session it does not know yet, or knows only
     // from older inputs, may still be running: nothing is taken to have
     // ended. Pending sessions keep their flags raised, so the sweep after
-    // the catch-up decides them.
-    let index_current = !d.status_snapshot.catching_up();
+    // the catch-up decides them. Read in this reader's snapshot, not from
+    // the cached status snapshot, which can be seconds old.
+    let index_current = !super::status::catching_up_in(&reader);
     // Even then a session has ended only when it does not run ([`running`]:
     // no live harness record, not hosted, settled live state not running)
     // and, beyond that, by its recorded live facts (`LiveSession::stopped`):
@@ -1383,7 +1394,7 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
                     state.as_ref().is_some_and(|s| {
                         s.stopped() && s.view.state == polylogue_model::live::LiveState::Ended
                     }) && matches!(
-                        running_apart_from_hosting(d, &session, state.as_ref()),
+                        running_apart_from_hosting(d, &reader, &session, state.as_ref()),
                         Running::Stopped
                     )
                 }
@@ -1450,7 +1461,7 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
         // A session the caught-up index does not know is missing; one it
         // knows ends only by `stopped`; neither while it runs by its live
         // harness record or its hosted connection.
-        let ended = match (&state, running(d, &id, state.as_ref())) {
+        let ended = match (&state, running(d, &reader, &id, state.as_ref())) {
             (None, Running::Absent) => Some(None),
             (Some(state), Running::Stopped) if state.stopped() => Some(Some(state.view.state)),
             _ => None,
@@ -1552,14 +1563,13 @@ fn settle_handed_over(d: &Daemon, invocation: &Invocation, now: i64) {
     seen.retain(|session, _| sessions.iter().any(|s| s.to_string() == *session));
     for session in sessions {
         let key = session.to_string();
-        let stopped = || {
-            let state = d
-                .reads
-                .reader()
-                .ok()
-                .and_then(|reader| reader.live_state(&key, now).ok())
-                .flatten();
-            running(d, &session, state.as_ref())
+        let stopped = || match d.reads.reader() {
+            Ok(reader) => {
+                let state = reader.live_state(&key, now).ok().flatten();
+                running(d, &reader, &session, state.as_ref())
+            }
+            // An unreadable index decides nothing.
+            Err(_) => Running::Unsettled,
         };
         // Stopped by its settled live state: its record goes once read in
         // full. No live state at all with the index caught up (a session
@@ -2252,11 +2262,12 @@ const SETTLE_LOOK: std::time::Duration = std::time::Duration::from_secs(2);
 /// keep its message waiting for good.
 fn queued_run(
     d: &Daemon,
+    reader: &polylogue_store::Reader<'_>,
     session: &SessionId,
     state: Option<&polylogue_store::LiveSession>,
     ended_at: i64,
 ) -> QueuedRun {
-    match running(d, session, state) {
+    match running(d, reader, session, state) {
         Running::Stopped => QueuedRun::Resume,
         Running::Unsettled | Running::Absent => QueuedRun::Wait,
         Running::LiveRecord(inbox) if crate::hook::ran_in(&d.acts.spool, &inbox.process) => {
@@ -2293,16 +2304,17 @@ fn settled(daemon: &Daemon, session: &SessionId, ended_at: i64) -> Option<Queued
             return None;
         }
         let seen = daemon.status.changes();
-        // An unreadable live state is no live state: it decides nothing.
-        let state = daemon.reads.reader().ok().and_then(|reader| {
-            reader
+        // An unreadable index decides nothing; an unreadable live state is
+        // no live state.
+        if let Ok(reader) = daemon.reads.reader() {
+            let state = reader
                 .live_state(&session.to_string(), daemon.clock.now_ms())
                 .ok()
-                .flatten()
-        });
-        match queued_run(daemon, session, state.as_ref(), ended_at) {
-            QueuedRun::Wait => {}
-            decided => return Some(decided),
+                .flatten();
+            match queued_run(daemon, &reader, session, state.as_ref(), ended_at) {
+                QueuedRun::Wait => {}
+                decided => return Some(decided),
+            }
         }
         daemon
             .status

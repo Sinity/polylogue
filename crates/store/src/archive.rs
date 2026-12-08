@@ -568,8 +568,14 @@ pub(crate) const LOG_RESTART_WAIT: std::time::Duration = std::time::Duration::fr
 /// on an earlier state of the log ([`LOG_RESTART_WAIT`] each). Below it a
 /// copy takes what no reader holds and returns at once: the writer holds its
 /// work back for the copy, so a copy that waited for readers would stop
-/// every worker for as long as another thread's read lasts. Past it the log
-/// stops growing until the readers have moved on.
+/// every worker for as long as another thread's read lasts. Past it each
+/// copy waits at most [`LOG_RESTART_WAIT`] and the writer then goes on, so
+/// its batches are spaced by up to that wait; a reader that outlasts it (a
+/// query run with no deadline) leaves the log growing by every commit until
+/// it ends. The log is then copied and started over after the next commit,
+/// and cut back to [`WAL_FILE_LIMIT`] when the writer is idle. A large log
+/// costs its disk space, its shared-memory index (32 KiB per 4,096 pages),
+/// and, after a crash, a read of the whole log when the index next opens.
 pub(crate) const LOG_LIMIT_BYTES: u64 = 1 << 30;
 
 /// How long an archive writer waits with nothing to do before it truncates

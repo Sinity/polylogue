@@ -9,7 +9,9 @@
 //! the same: the log then starts over after a later batch. A reader still on
 //! an earlier state of the log keeps the copy from reaching its end; the
 //! copy then takes what it can and returns, and waits for such readers only
-//! once the log holds [`crate::archive::LOG_LIMIT_BYTES`].
+//! once the log holds [`crate::archive::LOG_LIMIT_BYTES`], and then at most
+//! [`crate::archive::LOG_RESTART_WAIT`] per copy: a reader that lasts longer
+//! leaves the log growing until it ends.
 
 use super::{IndexWriterMessage, WriterQueue};
 use crate::Result;
@@ -85,32 +87,62 @@ impl Drop for Done<'_> {
 
 fn run(conn: &Connection, started: &Receiver<bool>, queue: &WriterQueue) {
     while let Ok(wait_for_readers) = started.recv() {
-        // A copy that does not wait takes what no reader or writer holds:
-        // with no busy handler, SQLite copies as far as it can and returns.
         let wait = if wait_for_readers {
             crate::archive::LOG_RESTART_WAIT
         } else {
             Duration::ZERO
         };
-        if let Err(error) = conn.busy_timeout(wait) {
-            crate::log!(warning, "copying the index log: {error}");
-        }
         let _doing = crate::activity::doing("copying the index log into the index");
         let mut done = Done {
             queue,
             frames: 0,
             started: Instant::now(),
         };
-        match conn.query_row("PRAGMA main.wal_checkpoint(FULL)", [], |row| {
-            row.get::<_, i64>(2)
-        }) {
-            Ok(frames) => done.frames = u64::try_from(frames).unwrap_or(0),
+        match copy(conn, wait) {
+            Ok(copied) => done.frames = copied.frames,
             // A failed copy loses nothing: the log stays for the next one.
             Err(error) => crate::log!(warning, "copying the index log: {error}"),
         }
     }
 }
 
+/// What one copy did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Copied {
+    /// A reader on an earlier state of the log was still there when the
+    /// wait ended: the log was copied only up to what that reader sees, and
+    /// it cannot start over until the reader has moved on.
+    pub busy: bool,
+    /// Frames in the log.
+    pub log: u64,
+    /// Frames in the log now copied into the index.
+    pub frames: u64,
+}
+
+/// Copies the log of `conn`'s main database into the database, waiting at
+/// most `wait` for readers still on an earlier state of the log (with no
+/// wait, SQLite copies as far as no reader or writer holds and returns).
+/// The copy never makes the writer wait: a reader that outlasts the wait
+/// leaves the log to grow by every later commit until it ends.
+pub(super) fn copy(conn: &Connection, wait: Duration) -> Result<Copied> {
+    conn.busy_timeout(wait)?;
+    let (busy, log, frames) = conn.query_row("PRAGMA main.wal_checkpoint(FULL)", [], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+    Ok(Copied {
+        busy: busy != 0,
+        log: u64::try_from(log).unwrap_or(0),
+        frames: u64::try_from(frames).unwrap_or(0),
+    })
+}
+
 /// How long the writer waits to hear of a copy before it stops holding
 /// work back: a copy that takes longer has met a failing disk.
 pub(super) const COPY_LIMIT: Duration = Duration::from_secs(600);
+
+#[cfg(test)]
+mod tests;
