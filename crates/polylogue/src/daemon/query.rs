@@ -1087,7 +1087,22 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         let why_program = (ask.why
             && matches!(answer.value, crate::protocol::query::Answer::Rows(_)))
         .then(|| program.clone());
+        // An answer cut to a number of rows is counted by the page that
+        // holds them all: its count statement would read the cut again.
+        let counted = match &mut answer.value {
+            crate::protocol::query::Answer::Rows(rows)
+                if program.window.is_some_and(|window| window.count.is_some())
+                    && !program.counts_near
+                    && ask.cursor.is_none()
+                    && rows.next.is_none() =>
+            {
+                rows.count = Some(rows.rows.len() as u64);
+                true
+            }
+            _ => false,
+        };
         let count_program = if (call.is_some() && ask.cursor.is_some())
+            || counted
             || matches!(answer.value, crate::protocol::query::Answer::Measure(_))
         {
             None

@@ -34,7 +34,7 @@ The compiler emits the non-text conditions as a filter plan plus a **search leg*
 
 - **scope drives** when the non-text scope has at most 256 text blocks, or at most 4,096 and 8 times its block count is below the word's block occurrences. A larger scope never drives: its plan reads every one of its blocks, while the index stops at a full page;
 - **the index drives** otherwise: rank inside the index, filter by scope in rank order, and fetch rank batches of doubling size until the page is full, reading ties through;
-- **recency drives** for a recency order with a frequent word: walk the newest sessions' blocks newest first, checking each text.
+- **recency drives** for a search under a sort with a frequent word: walk the candidate rows in the sort's order (newest first is the common one), checking each text.
 
 All three return the same rows in the same order. Rows are joined to blocks, messages and sessions only for the page and what fills it. The index prefix is combined into each parent row's best score before the cursor applies, so weaker later hits cannot reintroduce an earlier row. Prefix aggregation uses bounded temporary storage; cursors carry only order values.
 
@@ -44,7 +44,7 @@ When scope drives a batch of snippets, eligible block identities are computed an
 
 Time bounds on the whole search scope use the same indexed ranges as the answer. Predicates inside `OR` and `NOT` keep their three-valued semantics.
 
-For a frequent word in a direct newest-first session or message sort, candidate parent rows stream in the requested time order. Bounded current batches use the same scoped best-source selection. Reading continues until the page fills or the candidates end; a batch size never limits the reply. Shared descendants cannot return a parent row outside the current batch or repeat one from an earlier batch. Only the returned order values enter the continuation.
+For a frequent word under a sort of sessions or messages, candidate parent rows stream in the requested order. Bounded current batches use the same scoped best-source selection. Reading continues until the page fills or the candidates end; a batch size never limits the reply. Shared descendants cannot return a parent row outside the current batch or repeat one from an earlier batch. Only the returned order values enter the continuation.
 
 ## Counts
 
