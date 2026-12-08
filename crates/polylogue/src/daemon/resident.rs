@@ -3,6 +3,7 @@
 //! woken by content and authored commits. While stored files are still being
 //! read the set holds only live sessions, within a quarter of its budget,
 //! and it grows back once that work has been done for a minute.
+use super::rest::{Rest, Woken};
 use super::service::Daemon;
 use polylogue_store::read::limit::ReadLimit;
 use polylogue_store::{Prepared, ResidentOrder};
@@ -78,19 +79,12 @@ pub(crate) fn prepare(
 /// Runs turns until the daemon stops.
 pub(crate) fn run(daemon: &Daemon) {
     let stop = daemon.archive.stop();
-    let (stopping, stopped) = crossbeam_channel::bounded(1);
-    let _stop_wake = stop.on_cancel(move || {
-        let _ = stopping.try_send(());
-    });
-    let (commit, committed) = crossbeam_channel::bounded(1);
     // Query runs are not followed: the order reads them when it is read again.
-    let _commits = daemon.writer().completion_commits_with_wake(
+    let rest = Rest::new(
+        daemon,
         polylogue_store::completion::CommittedParts {
             query_records: false,
             ..polylogue_store::completion::CommittedParts::EVERY
-        },
-        move || {
-            let _ = commit.try_send(());
         },
     );
     let mut caught_up_since: Option<Instant> = None;
@@ -123,30 +117,26 @@ pub(crate) fn run(daemon: &Daemon) {
                 } else {
                     IDLE_WAIT
                 };
-                crossbeam_channel::select! {
-                    recv(stopped) -> _ => break,
-                    recv(committed) -> _ => {}
-                    default(wait) => {}
+                if rest.wait(wait) == Woken::Stopped {
+                    break;
                 }
                 plan = None;
-                if stopped.recv_timeout(BETWEEN_COMMITS).is_ok() {
+                if rest.stopped_within(BETWEEN_COMMITS) {
                     break;
                 }
             }
             // A foreground request or the turn's limit: the next turn
             // continues after it.
             Some(Ok(Prepared::Stopped)) => {
-                if stopped.recv_timeout(Duration::from_millis(50)).is_ok() {
+                if rest.stopped_within(Duration::from_millis(50)) {
                     break;
                 }
             }
             // A read that failed is tried again on the next commit.
             Some(Err(_)) | None => {
                 plan = None;
-                crossbeam_channel::select! {
-                    recv(stopped) -> _ => break,
-                    recv(committed) -> _ => {}
-                    default(IDLE_WAIT) => {}
+                if rest.wait(IDLE_WAIT) == Woken::Stopped {
+                    break;
                 }
             }
         }
