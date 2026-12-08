@@ -561,3 +561,13 @@ fn help_for_a_command_and_for_views_answers_without_the_daemon() {
         );
     }
 }
+
+#[test]
+fn a_command_refuses_a_deadline_written_as_a_duration_with_its_milliseconds() {
+    assert_eq!(
+        crate::cli::parse(&["polylogue", "status", "--deadline", "40s"]).err(),
+        Some("--deadline takes milliseconds or none; 40s is --deadline 40000".to_owned())
+    );
+    assert!(crate::cli::parse(&["polylogue", "status", "--deadline", "40000"]).is_ok());
+    assert!(crate::cli::parse(&["polylogue", "status", "--deadline", "none"]).is_ok());
+}
