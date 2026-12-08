@@ -500,6 +500,10 @@ pub(crate) struct LiveActs {
     pub(crate) delivery_write_failures: AtomicU64,
     pub(crate) mailbox_failures: AtomicU64,
     pub(crate) host_reattachment_failures: AtomicU64,
+    /// What the daemon's settle pass last saw of each session's
+    /// handed-over record ([`crate::daemon::service::acts::HandedOverSeen`]).
+    pub(crate) handed_over_seen:
+        Mutex<BTreeMap<String, crate::daemon::service::acts::HandedOverSeen>>,
 }
 
 impl LiveActs {
@@ -529,6 +533,7 @@ impl LiveActs {
             delivery_write_failures: AtomicU64::new(0),
             mailbox_failures: AtomicU64::new(0),
             host_reattachment_failures: AtomicU64::new(0),
+            handed_over_seen: Mutex::new(BTreeMap::new()),
         }
     }
 

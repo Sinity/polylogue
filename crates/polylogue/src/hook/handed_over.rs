@@ -175,8 +175,19 @@ pub(crate) fn settle(
 ) -> Settled {
     let mut kept = Vec::new();
     let mut complete = true;
+    // Each transcript is looked for once per pass, and a note follows its
+    // transcript to where it was found, so the next pass finds it with one
+    // `stat`.
+    let mut found = std::collections::BTreeMap::<PathBuf, PathBuf>::new();
     for mut entry in entries {
-        let Ok((lines, read_to)) = read(&located(&entry.transcript), entry.offset) else {
+        let path = found
+            .entry(entry.transcript.clone())
+            .or_insert_with(|| located(&entry.transcript))
+            .clone();
+        if path.exists() {
+            entry.transcript = path;
+        }
+        let Ok((lines, read_to)) = read(&entry.transcript, entry.offset) else {
             complete = false;
             kept.push(entry);
             continue;

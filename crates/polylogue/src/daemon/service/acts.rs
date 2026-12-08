@@ -1472,15 +1472,53 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
     settle_handed_over(d, &invocation, now);
 }
 
+/// What the settle pass last saw of a session's handed-over record: the
+/// pass settles a record again only when this changes, or when
+/// [`RESCAN_HANDED_OVER_MS`] has passed since it last did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HandedOverSeen {
+    /// The record file, each recorded transcript's size (`None` while it
+    /// does not exist), and whether the session has stopped or has no live
+    /// state ([`running`]).
+    record: Option<polylogue_store::FileFacts>,
+    transcripts: Vec<Option<u64>>,
+    stopped: bool,
+    /// When the pass last settled it.
+    settled_at: i64,
+    /// When the pass first saw the session stopped with the record still
+    /// undecided.
+    stopped_since: Option<i64>,
+}
+
+/// How often a record nothing observable changed for is settled again: a
+/// transcript the harness wrote under a project directory other than the
+/// one noted is found only by looking under all of them, which a pass does
+/// at most once per record, and this often.
+pub(crate) const RESCAN_HANDED_OVER_MS: i64 = 5 * 60 * 1000;
+
+/// How long a record stays undecided after its session stopped: then its
+/// deliveries are recorded `unknown` (seen is not claimed, nothing is sent
+/// again) and the record goes. A stopped session's process appends nothing
+/// more; the wait covers a transcript flushed, captured or indexed late and
+/// several rescans for one under another project directory, all of which
+/// take seconds to minutes, and bounds the records kept to sessions that
+/// stopped within it.
+pub(crate) const CLOSE_HANDED_OVER_MS: i64 = 60 * 60 * 1000;
+
 /// Records `in_conversation` for each handed-over delivery its addressee's
 /// transcript now shows, for every session with a handed-over record
 /// ([`crate::hook::handed_over::settle`]): a session without a hook (whose
-/// messages only its inbox took) has no hook to do it. A session that no
-/// longer runs, by its harness's own record and its settled live state, can
-/// show nothing more, and its record goes once every transcript in it was
-/// read and every delivery shown recorded, so records last no longer than
-/// their sessions. A session whose live state is unknown (not in the index,
-/// not settled, or unreadable) keeps its record for a later sweep.
+/// messages only its inbox took) has no hook to do it. A record is settled
+/// again only when its file, a recorded transcript's size or whether its
+/// session runs changed, or every [`RESCAN_HANDED_OVER_MS`]; an unchanged
+/// record costs a few `stat`s and no write. A session that stopped
+/// ([`running`]: no live harness record, not hosted, settled live state not
+/// running) can show nothing more: its record goes once every transcript in
+/// it was read and every delivery shown recorded. A record still undecided
+/// [`CLOSE_HANDED_OVER_MS`] after the pass first saw its session stopped,
+/// or with no live state at all while the index is caught up, is closed
+/// with its deliveries recorded `unknown`. A session that may be running
+/// keeps its record.
 fn settle_handed_over(d: &Daemon, invocation: &Invocation, now: i64) {
     let sessions = match crate::mailbox::with_handed_over(d.acts.mail()) {
         Ok(sessions) => sessions,
@@ -1489,9 +1527,65 @@ fn settle_handed_over(d: &Daemon, invocation: &Invocation, now: i64) {
             return;
         }
     };
+    let mut seen = polylogue_model::LockExt::locked(&d.acts.handed_over_seen);
+    seen.retain(|session, _| sessions.iter().any(|s| s.to_string() == *session));
     for session in sessions {
-        let settled =
-            crate::mailbox::update_handed_over(d.acts.mail(), &session, false, |entries| {
+        let key = session.to_string();
+        let stopped = || {
+            let state = d
+                .reads
+                .reader()
+                .ok()
+                .and_then(|reader| reader.live_state(&key, now).ok())
+                .flatten();
+            running(d, &session, state.as_ref())
+        };
+        // Stopped by its settled live state: its record goes once read in
+        // full. No live state at all with the index caught up (a session
+        // never captured) decides nothing at once, but such a record is
+        // closed after the wait like one of a stopped session.
+        let gone = |running: &Running| matches!(running, Running::Stopped | Running::Absent);
+        let observed = |stopped: bool| -> Option<(Option<polylogue_store::FileFacts>, Vec<Option<u64>>, bool)> {
+            let path = crate::mailbox::handed_over_path(d.acts.mail(), &session);
+            let record = std::fs::metadata(&path)
+                .ok()
+                .map(|meta| polylogue_store::FileFacts::of(&meta));
+            let entries = crate::mailbox::handed_over(d.acts.mail(), &session).ok()?;
+            let transcripts = entries
+                .iter()
+                .map(|entry| std::fs::metadata(&entry.transcript).ok().map(|m| m.len()))
+                .collect();
+            Some((record, transcripts, stopped))
+        };
+        let Some((record, transcripts, now_stopped)) = observed(gone(&stopped())) else {
+            d.acts.mailbox_failed(
+                &format!("read the handed-over record of {session}"),
+                "unreadable",
+            );
+            continue;
+        };
+        let previous = seen.get(&key).cloned();
+        let unchanged = previous.as_ref().is_some_and(|p| {
+            p.record == record
+                && p.transcripts == transcripts
+                && p.stopped == now_stopped
+                && now - p.settled_at < RESCAN_HANDED_OVER_MS
+        });
+        let stopped_since = now_stopped.then(|| {
+            previous
+                .as_ref()
+                .and_then(|p| p.stopped_since)
+                .unwrap_or(now)
+        });
+        let closing = stopped_since.is_some_and(|since| now - since >= CLOSE_HANDED_OVER_MS);
+        if unchanged && !closing {
+            continue;
+        }
+        let settled = crate::mailbox::update_handed_over(
+            d.acts.mail(),
+            &session,
+            false,
+            |entries| {
                 let settled = crate::hook::handed_over::settle(
                     entries,
                     crate::hook::handed_over::transcript_after,
@@ -1508,24 +1602,54 @@ fn settle_handed_over(d: &Daemon, invocation: &Invocation, now: i64) {
                 );
                 // Decided under the record's lock, so an inbox hand-over
                 // noted meanwhile is either read above or left alone.
-                let ended = settled.complete
-                    && crate::inbox::find(
-                        &d.acts.claude_sessions(),
-                        &session,
-                        &d.acts.inbox_host(),
-                    )
-                    .is_none()
-                    && d.reads
-                        .reader()
-                        .ok()
-                        .and_then(|reader| reader.live_state(&session.to_string(), now).ok())
-                        .flatten()
-                        .is_some_and(|state| live_settled(d, &state) && state.resumable());
-                (if ended { Vec::new() } else { settled.kept }, ())
-            });
+                let running = stopped();
+                if matches!(running, Running::Stopped) && settled.complete {
+                    return (Vec::new(), ());
+                }
+                if gone(&running) && closing {
+                    let kept: Vec<_> = settled
+                        .kept
+                        .into_iter()
+                        .filter_map(|mut entry| {
+                            entry.deliveries.retain(|id| {
+                                outcome_event(
+                                    d,
+                                    invocation,
+                                    id,
+                                    DeliveryOutcome::Unknown,
+                                    "its session stopped and its transcript never showed it; whether it was seen is not known".into(),
+                                )
+                                .is_err()
+                            });
+                            (!entry.deliveries.is_empty()).then_some(entry)
+                        })
+                        .collect();
+                    return (kept, ());
+                }
+                (settled.kept, ())
+            },
+        );
         if let Err(error) = settled {
             d.acts
                 .mailbox_failed(&format!("settle handed-over messages of {session}"), error);
+            continue;
+        }
+        match observed(now_stopped) {
+            Some((record, transcripts, stopped)) if record.is_some() => {
+                seen.insert(
+                    key,
+                    HandedOverSeen {
+                        record,
+                        transcripts,
+                        stopped,
+                        settled_at: now,
+                        stopped_since,
+                    },
+                );
+            }
+            _ => {
+                seen.remove(&key);
+            }
         }
     }
 }

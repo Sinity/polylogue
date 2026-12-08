@@ -2180,3 +2180,82 @@ fn a_live_record_keeps_a_session_from_being_resumed_or_replaced() {
         QueuedRun::Hook
     );
 }
+
+/// Sends to `s1` through the inbox `inbox_fixture` set up; returns the
+/// delivery and the line written.
+fn send_to_inbox(
+    d: &test_daemon::TestDaemon,
+    received: &std::sync::mpsc::Receiver<String>,
+) -> (String, String) {
+    let row = crate::test_answers::json(
+        super::send(
+            &d.daemon,
+            &invocation(d),
+            &polylogue_store::user_writes::new_request_id(),
+            "claude-code:s1",
+            "pick up the release notes",
+            false,
+            None,
+        )
+        .unwrap(),
+    )["deliveries"][0]
+        .clone();
+    let written = received
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    (row["delivery"].as_str().unwrap().to_owned(), written)
+}
+
+/// A handed-over record nothing observable changed for costs the settle
+/// pass no write and no look under the project directories: a transcript
+/// that appears under a project directory other than the one noted is
+/// found only at the slow rescan.
+#[test]
+fn an_unchanged_record_is_neither_rewritten_nor_looked_for() {
+    let d = test_daemon::start_with_clock("unchanged", at("2026-03-01T10:20:00Z"));
+    let now = d.daemon.clock.now_ms();
+    d.wait_for(|_| !d.daemon.status_snapshot.catching_up());
+    let (fixture, received) = inbox_fixture(&d);
+    let (delivery, written) = send_to_inbox(&d, &received);
+    let record = crate::mailbox::handed_over_path(d.daemon.acts.mail(), &s1());
+    let facts = || polylogue_store::FileFacts::of(&std::fs::metadata(&record).unwrap());
+    let before = facts();
+    super::finish_ended(&d.daemon, now, false);
+    assert_eq!(facts(), before, "nothing changed, nothing written");
+    let elsewhere = fixture
+        .path()
+        .join("projects/-home-op-fresh-1a2b3c/s1.jsonl");
+    std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+    std::fs::write(&elsewhere, inbox_turn(&written)).unwrap();
+    super::finish_ended(&d.daemon, now + 1_000, false);
+    assert_eq!(facts(), before);
+    d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
+    assert_eq!(outcomes(&d, &delivery), ["unknown"], "not looked for");
+    super::finish_ended(&d.daemon, now + super::RESCAN_HANDED_OVER_MS, false);
+    d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
+    assert_eq!(outcomes(&d, &delivery), ["unknown", "in_conversation"]);
+    assert!(!record.exists());
+}
+
+/// A record whose session stopped and whose transcript never appeared ends
+/// [`super::CLOSE_HANDED_OVER_MS`] after the pass first saw it stopped: its
+/// delivery is recorded `unknown` again, with why, and the record goes.
+#[test]
+fn an_undecidable_record_is_closed_as_unknown() {
+    let d = test_daemon::start_with_clock("undecidable", at("2026-03-01T10:20:00Z"));
+    let now = d.daemon.clock.now_ms();
+    d.wait_for(|_| !d.daemon.status_snapshot.catching_up());
+    let (fixture, received) = inbox_fixture(&d);
+    let (delivery, _) = send_to_inbox(&d, &received);
+    let record = crate::mailbox::handed_over_path(d.daemon.acts.mail(), &s1());
+    for entry in std::fs::read_dir(fixture.path().join("sessions")).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    super::finish_ended(&d.daemon, now, false);
+    super::finish_ended(&d.daemon, now + super::CLOSE_HANDED_OVER_MS - 1, false);
+    assert!(record.exists(), "still within the wait");
+    super::finish_ended(&d.daemon, now + super::CLOSE_HANDED_OVER_MS, false);
+    assert!(!record.exists());
+    d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
+    assert_eq!(outcomes(&d, &delivery), ["unknown", "unknown"]);
+}
