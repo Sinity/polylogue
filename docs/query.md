@@ -203,7 +203,7 @@ A transform is a step after `|` inside a query. Transforms apply in the order wr
 
 - Every request carries a deadline from its latency class ([operations.md](operations.md#latency-classes)). Deadlines are defaults for interactive display, not limits on what may be asked.
 - **Any caller can lift the deadline,** agents included: `--deadline MS` or `--deadline none` on the command line, `deadline: null` over MCP and HTTP. No valid query is refused for time.
-- A read past its deadline ends `timeout`, never `ok` with a partial page. The reply names the running transform and rows scanned, a narrower query when one exists ([operations.md](operations.md#writes-and-deadlines)), and the same query with the deadline lifted.
+- A read past its deadline ends `timeout`, never `ok` with a partial page. The reply names the running transform and rows scanned, a narrower query when one exists ([operations.md](operations.md#writes-and-deadlines)), and the same query with the deadline lifted. The command line prints that as a line to type: the options that were given and `--deadline none`, with no flag written at `false`, and a request ID only when the caller chose one (each invocation makes its own).
 - A read stops within 100 ms when its deadline passes or its caller cancels or disconnects (MCP cancellation, a closed HTTP connection or socket, Ctrl-C); no abandoned read goes on running in the daemon.
 - Waiting for vectors is part of the request's read, bounded by its deadline and cancellation ([the daemon's cache](operations.md#the-daemons-cache)).
 - A read's deadline covers the whole read, from waiting for a read connection and opening it through the last statement. A deadline that passes before any statement runs ends the read the same way, past its deadline.

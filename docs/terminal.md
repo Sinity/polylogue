@@ -170,7 +170,7 @@ With `--json` the reply has `outcome: "error"` and an `error` object on standard
 
 ## Help
 
-`polylogue help` prints the cheatsheet: one terminal screen (at most 24 lines at 100 columns), generated from the operation table and each row's examples; local, in the local class, with no daemon.
+`polylogue help` prints the cheatsheet: one terminal screen (at most 24 lines at 100 columns), generated from the operation table and each row's examples; local, in the local class, with no daemon. A verb is shown as it is typed, with the words it takes (`note TEXT`, `edit [TEXT]`); its options are in `help VERB`.
 
 ```text
 polylogue 'QUERY' [VERB …]   the quotes hold which rows; the words after say what to do

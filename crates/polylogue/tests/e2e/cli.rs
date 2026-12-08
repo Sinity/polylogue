@@ -2011,7 +2011,7 @@ fn streamed_read_deadline_prints_its_hint_and_next_command() {
         .unwrap();
     assert_eq!(
         next,
-        "polylogue --why=false --all=false --dry-run=false --explain=false --request-id follow-deadline --deadline none -- session:claude-code:s1 read --follow"
+        "polylogue --request-id follow-deadline --deadline none -- session:claude-code:s1 read --follow"
     );
 }
 

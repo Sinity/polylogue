@@ -502,15 +502,22 @@ fn help_without_a_topic_answers_without_the_daemon() {
             .any(|line| line.starts_with("commands") && line.contains("status")),
         "{text}"
     );
-    assert!(
-        text.lines()
-            .any(|line| line.starts_with("annotate") && line.contains("tag")),
-        "{text}"
-    );
-    assert!(
-        text.lines()
-            .any(|line| line.starts_with("look") && line.contains("pick")),
-        "{text}"
+    // Verbs as they are typed, not as their MCP signatures.
+    let verbs: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            ["look", "annotate", "act"]
+                .iter()
+                .any(|group| line.starts_with(group))
+        })
+        .collect();
+    assert_eq!(
+        verbs,
+        [
+            "look      read   pick   brief",
+            "annotate  note TEXT   tag NAME   edit [TEXT]   withdraw   judge VERDICT   save [NAME]",
+            "act       send TEXT   answer VALUE   interrupt   resume",
+        ]
     );
     let verb = crate::explain::help(&serde_json::json!({"topic": "tag"}), None).unwrap();
     assert!(
@@ -553,4 +560,14 @@ fn help_for_a_command_and_for_views_answers_without_the_daemon() {
             refused.error.message
         );
     }
+}
+
+#[test]
+fn a_command_refuses_a_deadline_written_as_a_duration_with_its_milliseconds() {
+    assert_eq!(
+        crate::cli::parse(&["polylogue", "status", "--deadline", "40s"]).err(),
+        Some("--deadline takes milliseconds or none; 40s is --deadline 40000".to_owned())
+    );
+    assert!(crate::cli::parse(&["polylogue", "status", "--deadline", "40000"]).is_ok());
+    assert!(crate::cli::parse(&["polylogue", "status", "--deadline", "none"]).is_ok());
 }
