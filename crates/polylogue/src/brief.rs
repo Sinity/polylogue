@@ -1842,8 +1842,11 @@ struct Hit {
 /// A search brief's query: messages with every word in prose, every word in
 /// tool output and, with `similarity`, every message ranked by similarity
 /// to the whole text, ranked together by reciprocal rank fusion; with
-/// `directory`, sessions there rank in one more list. Also the name of
-/// each list, in `found_in`'s numbering.
+/// `directory`, the word hits in sessions there rank once more, each word
+/// list in a list of its own. A directory list holds hits only: ranking
+/// every message of the directory would read the directory's whole history
+/// to place a handful of rows. Also the name of each list, in `found_in`'s
+/// numbering.
 fn search_query(
     words: &[String],
     text: &str,
@@ -1858,9 +1861,13 @@ fn search_query(
             .join(" ")
     };
     let mut lists: Vec<(&'static str, String)> = Vec::new();
+    let mut word_terms = Vec::new();
     if !words.is_empty() {
-        lists.push(("prose", format!("messages where {}", quoted(""))));
-        lists.push(("output", format!("messages where {}", quoted("output:"))));
+        for (name, prefix) in [("prose", ""), ("output", "output:")] {
+            let terms = quoted(prefix);
+            lists.push((name, format!("messages where {terms}")));
+            word_terms.push(terms);
+        }
     }
     if similarity {
         lists.push((
@@ -1874,10 +1881,12 @@ fn search_query(
         query.push_str(&format!(" | union ({other})"));
     }
     if let Some(dir) = directory {
-        query.push_str(&format!(
-            " | fuse (messages where cwd:{})",
-            annotations::quoted(dir)
-        ));
+        for terms in &word_terms {
+            query.push_str(&format!(
+                " | fuse (messages where cwd:{} {terms})",
+                annotations::quoted(dir)
+            ));
+        }
     }
     Some((query, lists.iter().map(|(name, _)| *name).collect()))
 }
@@ -2093,8 +2102,8 @@ fn search_brief(
                 })
                 .collect::<Vec<_>>()
                 .join(", "),
-            if directory.is_some() {
-                ", with this directory's sessions ranked in one more list"
+            if directory.is_some() && !search_summary.words.is_empty() {
+                ", with the hits in this directory's sessions ranked once more"
             } else {
                 ""
             },

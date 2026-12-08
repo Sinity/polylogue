@@ -116,12 +116,12 @@ Example: {"arguments":{"selection":"tool_calls where outcome:error since:1d","st
 
 ```
 Everything polylogue_read does, plus annotations: notes, tags, judgments and saved queries, recorded with you as author. Steps add:
-  note(text, as?, key?, evidence?, replies_to?, supports?, challenges?, qualifies?, corrects?, derived_from?, blocks?, scope?, valid_until?) write text about each row, of a kind.
+  note(text, as?, key?, evidence?, replies_to?, supports?, challenges?, qualifies?, corrects?, derived_from?, blocks?, scope?, valid_until?, section?, level?, layout?, brief?) write text about each row, of a kind.
   tag(name) label each row.
   edit(text?, key?) write a new revision of each annotation.
   withdraw(reason?) take each annotation back; nothing is deleted.
   judge(verdict, reason?) accept or reject an annotation an agent wrote.
-  save(name?, watch?, hold?, notify?, denominator?) name the question as query:NAME and keep this line's rows as result:ID; watch tells you when rows start matching.
+  save(name?, watch?, hold?, notify?, denominator?, section?, as?, live?, fixed?, x?, y?, w?, h?) name the question as query:NAME and keep this line's rows as result:ID; watch tells you when rows start matching; page:NAME places each row on that page as a slot.
 Operations: import(paths?, provider?, origin?, since?, cancel?, wait?, dry_run?) | set(key?, value?, machine?)
 A query matching several rows needs all: true. Each write that changes the archive returns the call that undoes it.
 Example: {"arguments":{"selection":"self","steps":[{"verb":"note","text":"Catalog stays SQLite","as":"decision"}]}}

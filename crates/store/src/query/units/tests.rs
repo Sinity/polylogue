@@ -23,6 +23,9 @@ fn sessionless_units_keep_explicit_association_or_independence() {
                     | Unit::Results
                     | Unit::ImportJobs
                     | Unit::ChatActions
+                    | Unit::Pages
+                    | Unit::Slots
+                    | Unit::Links
             )
     }) {
         assert!(spec(unit).session_scope.is_some(), "{unit:?}");

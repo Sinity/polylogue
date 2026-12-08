@@ -396,6 +396,13 @@ fn check(rows: &Rows, given: &LineSubject) -> Result<(), Failure> {
     if rows.wait.is_some() && !rows.steps.is_empty() {
         return Err(Failure::bad_request("--wait needs a listing without verbs"));
     }
+    if matches!(given, LineSubject::Reference(Reference::Page(_))) && streams(rows) {
+        return Err(crate::protocol::not_built(
+            "a streamed or followed read of a page (it reads whole: redirect standard output)",
+            "pages.md#reading",
+        )
+        .into());
+    }
     if *given == LineSubject::None {
         match rows.steps.as_slice() {
             [] => return Err(Failure::bad_request("a listing needs a selection")),
@@ -445,10 +452,15 @@ fn prepare(rows: &Rows, given: LineSubject, call: &Call<'_>) -> Result<Selection
         Some(_) => return Err(Failure::internal("accepted line has another request kind")),
         None => resolve(given, &rows.steps, rows.return_selection, call)?,
     };
+    let acts_on_rows = !rows
+        .steps
+        .iter()
+        .all(|step| matches!(step, Step::Save(save) if save.places() && save.live));
     if let (LineSubject::Query(query), Some(resolved)) = (&selection.given, &selection.resolved)
         && resolved.len() > 1
         && !rows.all
         && rows.access() > ToolAccess::Read
+        && acts_on_rows
     {
         // The refusal carries this same line with `all` set, ready to run.
         let mut retry = repeated(rows, call)?;
@@ -558,7 +570,12 @@ fn resolve(
     };
     let result_rows = matches!(&given, LineSubject::Reference(Reference::Result { .. }))
         && (steps.len() > 1 || steps.iter().any(|step| step.access() > ToolAccess::Read));
-    if return_selection || result_rows || steps.iter().any(|step| matches!(step, Step::Save(_))) {
+    // Keeping rows as a saved result retains them; placing them on a page
+    // takes their references only.
+    let keeps_rows = steps
+        .iter()
+        .any(|step| matches!(step, Step::Save(save) if !save.places()));
+    if return_selection || result_rows || keeps_rows {
         let text = match &given {
             LineSubject::Query(text) => Some(text.clone()),
             LineSubject::Reference(reference) => Some(reference.to_string()),
@@ -607,10 +624,13 @@ fn resolve(
             });
         }
     }
+    // A live query slot holds the question, whatever rows it has now.
     let needed = steps.len() > 1
-        || steps
-            .iter()
-            .any(|step| step.access() > ToolAccess::Read || step.rows() == RowRule::One);
+        || steps.iter().any(|step| {
+            (step.access() > ToolAccess::Read
+                && !matches!(step, Step::Save(save) if save.places() && save.live))
+                || step.rows() == RowRule::One
+        });
     let resolved = match &given {
         LineSubject::None => None,
         LineSubject::Reference(reference) => Some(vec![reference.clone()]),

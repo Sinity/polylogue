@@ -211,20 +211,7 @@ fn embed_form(written: &str) -> Result<Option<String>, TextError> {
     if form.is_empty() {
         return Ok(None);
     }
-    if matches!(
-        form,
-        "card"
-            | "excerpt"
-            | "text"
-            | "full"
-            | "table"
-            | "list"
-            | "count"
-            | "value"
-            | "chart"
-            | "compare"
-            | "live value"
-    ) {
+    if crate::annotation::values::SlotForm::from_name(form).is_some() || form == "live value" {
         Ok(Some(form.into()))
     } else {
         Err(TextError::Form {

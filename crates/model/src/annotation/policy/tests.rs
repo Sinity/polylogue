@@ -184,6 +184,29 @@ fn authored_target_shapes_preserve_judgments_and_page_membership() {
         Ok(())
     );
     assert_eq!(
+        check(AnnotationKind::Slot, None, &[]),
+        Err(InvalidAnnotation::SlotPage)
+    );
+    assert_eq!(
+        check(
+            AnnotationKind::Slot,
+            None,
+            &[(LinkRole::SlotOf, "page:p"), (LinkRole::SlotOf, "page:q")]
+        ),
+        Err(InvalidAnnotation::SlotPage)
+    );
+    assert_eq!(
+        check(
+            AnnotationKind::Note,
+            None,
+            &[
+                (LinkRole::About, "session:codex:s"),
+                (LinkRole::SlotOf, "page:p")
+            ]
+        ),
+        Err(InvalidAnnotation::SlotOfRole)
+    );
+    assert_eq!(
         check(
             AnnotationKind::Comparison,
             Some("clarity"),

@@ -316,7 +316,7 @@ pub(super) fn answer(
         details,
         changes,
     };
-    match d.status_snapshot.latest() {
+    let mut answer = match d.status_snapshot.latest() {
         LatestSnapshot::Read(snapshot) => compose(
             d,
             FiguresFrom::Snapshot {
@@ -328,7 +328,9 @@ pub(super) fn answer(
         LatestSnapshot::NotRead(since) => {
             compose(d, FiguresFrom::NotReadYet { since }, None, parts)
         }
-    }
+    };
+    headline::set(&mut answer, d.clock.now_ms());
+    answer
 }
 
 /// What a status request asked for beside the daemon's state.
@@ -519,6 +521,7 @@ fn compose(
         problems.push(format!("web reader: {problem}"));
     }
     let mut status = crate::protocol::status::Answer {
+        headline: headline::unset(),
         archive: Some(d.archive.root.clone()),
         socket: Some(d.address().socket),
         web: d.web.locked().clone(),
@@ -741,16 +744,15 @@ fn finish(
     answer
 }
 
-/// The status headline while the daemon has work running, `None` when it is
-/// up to date: what the service manager's `STATUS=Serving;` line carries
-/// (docs/operations.md, Stages).
+/// The status headline while the daemon has work running or a problem
+/// stands, `None` when it is up to date: what the service manager's
+/// `STATUS=Serving;` line carries (docs/operations.md, Stages).
 pub(crate) fn headline(d: &Daemon) -> Option<String> {
+    use crate::protocol::status::HeadlineState;
     let answer = answer(d, None, false, false);
-    let problems = match &answer.outcome {
-        command_surface::Outcome::Degraded { missing, .. } => missing.clone(),
-        _ => Vec::new(),
-    };
-    crate::cli::status_view::headline(answer.value()?, &problems, d.clock.now_ms())
+    let headline = &answer.value()?.headline;
+    (headline.state != HeadlineState::UpToDate)
+        .then(|| polylogue_render::terminal::escape(&headline.in_a_line()))
 }
 
 /// Answers with `answer` once the status it composes has caught up after
@@ -886,8 +888,10 @@ fn pending_writes(d: &Daemon) -> crate::protocol::status::PendingWrites {
     }
 }
 
-/// Keep runtime incompleteness and verification problems in one status answer.
+/// Keep runtime incompleteness and verification problems in one status
+/// answer, whose headline then counts what verification found.
 pub(super) fn with_verification(
+    d: &Daemon,
     mut status: command_surface::Answer<crate::protocol::status::Answer>,
     checked: command_surface::Answer<polylogue_store::verify::Verification>,
 ) -> command_surface::Answer<crate::protocol::status::Answer> {
@@ -920,8 +924,13 @@ pub(super) fn with_verification(
     } else {
         Outcome::Degraded { value, missing }
     };
+    headline::set(&mut status, d.clock.now_ms());
     status
 }
+
+mod headline;
+#[cfg(test)]
+pub(crate) use headline::of as headline_of;
 
 #[cfg(test)]
 #[path = "status/tests.rs"]

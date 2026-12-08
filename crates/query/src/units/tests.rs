@@ -27,6 +27,9 @@ fn every_unit_is_declared_once_under_its_own_name() {
         Unit::Processes,
         Unit::ImportJobs,
         Unit::ChatActions,
+        Unit::Pages,
+        Unit::Slots,
+        Unit::Links,
     ];
     for unit in listed {
         match unit {
@@ -49,7 +52,10 @@ fn every_unit_is_declared_once_under_its_own_name() {
             | Unit::LiveIntervals
             | Unit::Processes
             | Unit::ImportJobs
-            | Unit::ChatActions => {}
+            | Unit::ChatActions
+            | Unit::Pages
+            | Unit::Slots
+            | Unit::Links => {}
         }
         assert_eq!(
             UNITS.iter().filter(|s| s.unit == unit).count(),
