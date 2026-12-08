@@ -76,8 +76,12 @@ pub fn execute(options: Development) -> Result<(), String> {
     };
     let cli = sandbox.root().join("polylogue");
     write_cli(&cli, &sandbox, &binary)?;
-    let mut daemon = start(&sandbox, &binary)?;
-    println!("archive: {}", archive.display());
+    let (mut daemon, served) = start(&sandbox, &binary)?;
+    let deployment = sandbox.deployment();
+    let configured = std::fs::read_to_string(&deployment).unwrap_or_default();
+    for line in archive_lines(&archive, &served, &deployment, &configured) {
+        println!("{line}");
+    }
     println!(
         "home: {} (the daemon finds sessions written here)",
         sandbox.home().display()
@@ -117,7 +121,7 @@ pub fn execute(options: Development) -> Result<(), String> {
                 daemon.stop()?;
                 binary = artifact.path;
                 write_cli(&cli, &sandbox, &binary)?;
-                daemon = start(&sandbox, &binary)?;
+                daemon = start(&sandbox, &binary)?.0;
             }
             Ok(_) => {}
             Err(error) => {
@@ -196,9 +200,64 @@ fn artifact(status: ExitStatus, output: &[u8]) -> Result<Artifact, String> {
         .ok_or_else(|| "cargo build named no polylogue executable".to_owned())
 }
 
-/// Starts the daemon in the sandbox and returns once it serves its socket
-/// and has started or declined its web reader, which it reports next.
-fn start(sandbox: &Sandbox, binary: &Path) -> Result<Process, String> {
+/// The archive the daemon says it serves, from its line
+/// `serving ARCHIVE on SOCKET`. The socket is under the sandbox's runtime
+/// directory, which ends the archive's path even when that path holds " on ".
+fn served_archive(line: &str, runtime: &Path) -> Option<PathBuf> {
+    let (_, rest) = line.split_once("polylogue: serving ")?;
+    let archive = match rest.split_once(&format!(" on {}", runtime.display())) {
+        Some((archive, _)) => archive,
+        None => rest.rsplit_once(" on ")?.0,
+    };
+    Some(PathBuf::from(archive))
+}
+
+/// The value a deployment file gives its top-level `archive` key, as it is
+/// written there. Top-level keys come before the first table.
+fn named_archive(configured: &str) -> Option<&str> {
+    configured
+        .lines()
+        .map(str::trim)
+        .take_while(|line| !line.starts_with('['))
+        .find_map(|line| {
+            let value = line
+                .strip_prefix("archive")?
+                .trim_start()
+                .strip_prefix('=')?;
+            Some(value.trim())
+        })
+}
+
+/// What the banner says about the archive: the one the daemon serves. When
+/// that is not the root's own archive, why, and how to serve the root's. A
+/// deployment file already in the root is kept as it was written, so an
+/// edited one can send the daemon elsewhere.
+fn archive_lines(
+    intended: &Path,
+    served: &Path,
+    deployment: &Path,
+    configured: &str,
+) -> Vec<String> {
+    let mut lines = vec![format!("archive: {}", served.display())];
+    if served != intended {
+        let names = match named_archive(configured) {
+            Some(named) => format!("names {named} as its archive"),
+            None => "names no archive, so the daemon uses its default location".to_owned(),
+        };
+        lines.push(format!(
+            "note: this is not the root's own archive, {}. {} was already there, is kept as written, and {names}. To serve the root's archive, set `archive = \"{}\"` in that file.",
+            intended.display(),
+            deployment.display(),
+            intended.display()
+        ));
+    }
+    lines
+}
+
+/// Starts the daemon in the sandbox and returns it with the archive it
+/// serves, once it serves its socket and has started or declined its web
+/// reader, which it reports next.
+fn start(sandbox: &Sandbox, binary: &Path) -> Result<(Process, PathBuf), String> {
     let (reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
     let mut command = Command::new(binary);
     sandbox
@@ -212,12 +271,17 @@ fn start(sandbox: &Sandbox, binary: &Path) -> Result<Process, String> {
     // The daemon holds the only write end; its exit ends the lines below.
     drop(command);
     let mut lines = BufReader::new(reader).lines();
-    let mut serving = false;
+    let mut serving = None;
     for line in lines.by_ref() {
         let line = line.map_err(|e| format!("daemon output: {e}"))?;
         eprintln!("{line}");
-        serving |= line.contains("polylogue: serving ");
-        if serving && line.contains("polylogue: web reader ") {
+        if serving.is_none() {
+            serving = served_archive(&line, &sandbox.runtime());
+        }
+        if let Some(archive) = &serving
+            && line.contains("polylogue: web reader ")
+        {
+            let archive = archive.clone();
             println!("daemon: {}", daemon.id());
             if line.contains("polylogue: web reader on ") {
                 println!("web reader: http://{}/", sandbox.listen());
@@ -227,7 +291,7 @@ fn start(sandbox: &Sandbox, binary: &Path) -> Result<Process, String> {
                     eprintln!("{line}");
                 }
             });
-            return Ok(daemon);
+            return Ok((daemon, archive));
         }
     }
     Err(format!(
@@ -279,3 +343,6 @@ fn quoted(text: &[u8]) -> Vec<u8> {
     word.push(b'\'');
     word
 }
+
+#[cfg(test)]
+mod tests;
