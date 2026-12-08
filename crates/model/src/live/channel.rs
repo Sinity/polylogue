@@ -232,8 +232,9 @@ pub struct Probe {
     /// The session runs inside another session (a subagent): no channel
     /// addresses it on its own.
     pub subagent: bool,
-    /// Its live state is settled: computed from all its rows, its summary
-    /// not waiting to be computed again ([`resumable`]).
+    /// Its live state is settled: the index has caught up with the
+    /// archive and its summary does not wait to be computed again, so its
+    /// facts are computed from all its rows ([`resumable`]).
     pub settled: bool,
 }
 
@@ -244,7 +245,9 @@ pub struct Probe {
 /// since its facts are computed from all its rows; its state comes from its
 /// transcript's growth, which ends once the live window passes. A session
 /// whose facts a recompute of the live tables emptied is never settled until
-/// they are computed again, so it never reads as stopped by growth alone.
+/// they are computed again, and no session is settled while the index
+/// catches up (its hook events may not be read yet), so neither reads as
+/// stopped by growth alone.
 pub fn resumable(state: LiveState, settled: bool) -> bool {
     settled && !state.running()
 }
@@ -292,7 +295,7 @@ pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Chann
     let unsettled = || {
         refuse(
             "session_unsettled",
-            "its live state is being computed again and it may be running; act again once it is computed".into(),
+            "its live state is not settled yet and it may be running; act again once it is".into(),
         )
     };
     match act {

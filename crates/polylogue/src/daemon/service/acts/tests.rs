@@ -1593,3 +1593,124 @@ fn a_session_without_live_events_is_resumed_only_on_settled_state() {
     );
     pause.release();
 }
+
+/// A role's instance running by its hook events stays its running instance
+/// while a recompute of the live tables has emptied its live facts and its
+/// summary waits to be computed again: a role address reaches it rather
+/// than starting a second instance (session-control.md, roles).
+#[test]
+fn a_live_recompute_starts_no_second_instance_of_a_running_role() {
+    use polylogue_model::annotation::{AnnotationKind, NewAnnotation};
+    use polylogue_model::live::LiveState;
+    let d = test_daemon::start_with_clock("role running by hooks", at("2026-03-01T10:30:00Z"));
+    let now = d.daemon.config.requests.now().unix_ms();
+    // The instance's transcript last grew at 10:00, past the live window; a
+    // hook event at 10:25 says it runs.
+    let rollouts = d.home.join(".codex/sessions/2026/03/01");
+    std::fs::create_dir_all(&rollouts).unwrap();
+    std::fs::write(
+        rollouts.join("rollout-2026-03-01T10-00-00-t1.jsonl"),
+        [
+            json!({"timestamp": "2026-03-01T10:00:00Z", "type": "session_meta",
+                "payload": {"id": "t1", "cwd": "/home/op/project"}}),
+            json!({"timestamp": "2026-03-01T10:00:00Z", "type": "response_item",
+                "payload": {"type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": "review work"}]}}),
+        ]
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect::<String>(),
+    )
+    .unwrap();
+    hook_events(
+        &d.config,
+        &[("codex", "t1", "UserPromptSubmit", "2026-03-01T10:25:00Z")],
+    );
+    let state = || {
+        d.daemon
+            .reads
+            .reader()
+            .unwrap()
+            .live_state("codex:t1", now)
+            .unwrap()
+    };
+    d.wait_for(|_| state().is_some_and(|s| s.view.state == LiveState::Working));
+    author(
+        &d.daemon,
+        &invocation(&d),
+        polylogue_store::user_writes::new_request_id(),
+        UserWrite::Assert {
+            annotations: vec![NewAnnotation {
+                kind: AnnotationKind::Role,
+                key: Some("reviewer".into()),
+                value: Some(json!({"instructions": "Review diffs.", "harness": "codex"})),
+                valid_until: None,
+                links: vec![],
+            }],
+        },
+    )
+    .unwrap();
+    // The fixture app-server's first thread is `t1`.
+    let _fixture = hosted_codex(&d);
+    let work = tempfile::tempdir().unwrap();
+    crate::test_answers::ok(
+        crate::test_daemon::Call::new(
+            "start",
+            serde_json::json!({"role": Some("reviewer"), "cwd": work.path(), "text": "warm up"}),
+        )
+        .authorship(invocation(&d).authorship)
+        .answer(&d.daemon),
+    );
+    let t1 = SessionId::parse("codex:t1").unwrap();
+    d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
+    // Not hosted any more: only its live state says it runs.
+    d.daemon.acts.release_host(&t1);
+    assert_eq!(
+        super::role_instance(&d.daemon, "reviewer", now).unwrap(),
+        Some(t1.clone())
+    );
+
+    let pause = recompute_live(&d);
+    let wiped = state().unwrap();
+    assert_eq!(
+        (wiped.view.state, wiped.summary_pending),
+        (LiveState::Ended, true),
+        "the recompute leaves only the transcript's growth"
+    );
+    assert_eq!(
+        super::role_instance(&d.daemon, "reviewer", now).unwrap(),
+        Some(t1)
+    );
+    pause.release();
+}
+
+/// While the index catches up with the archive, a session whose summary is
+/// settled and that has no recorded live events may be a hook session whose
+/// hook events are not read yet (its transcript stored and summarised
+/// first), not a session of a harness without hooks: its live state is not
+/// settled, so a send resumes nothing and `resume` refuses it
+/// `session_unsettled` (session-control.md, send and resume).
+#[test]
+fn a_session_without_live_events_is_unsettled_while_the_index_catches_up() {
+    use polylogue_model::live::LiveState;
+    let d = test_daemon::start_with_clock("catching up", at("2026-03-01T10:20:00Z"));
+    let now = d.daemon.clock.now_ms();
+    d.wait_for(|_| !d.daemon.status_snapshot.catching_up());
+    let reach = || {
+        super::session_state(&d.daemon, &s1(), now)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!((reach().state, reach().settled), (LiveState::Ended, true));
+    // As at a start over a new index: until a snapshot says otherwise, the
+    // index is catching up.
+    d.daemon.status_snapshot.clear(&d.daemon);
+    assert!(d.daemon.status_snapshot.catching_up());
+    assert_eq!((reach().state, reach().settled), (LiveState::Ended, false));
+    let refused = super::refuse_running_resume(&d.daemon, &s1()).unwrap_err();
+    assert!(
+        refused.error.message.starts_with("session_unsettled: "),
+        "{}",
+        refused.error.message
+    );
+}
