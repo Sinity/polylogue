@@ -89,7 +89,18 @@ impl Operation for Line {
                 None => answer,
             });
         }
-        let given = given(&rows)?;
+        let given = match given(&rows)? {
+            LineSubject::Reference(reference) => {
+                LineSubject::Reference(whole_session(reference, call)?)
+            }
+            LineSubject::References(references) => LineSubject::References(
+                references
+                    .into_iter()
+                    .map(|reference| whole_session(reference, call))
+                    .collect::<Result<_, _>>()?,
+            ),
+            other => other,
+        };
         if rows.explain {
             return explain(&rows, given, call);
         }
@@ -205,6 +216,42 @@ fn named(text: &str) -> Option<Reference> {
                     | Reference::Attachment { .. }
             )
     })
+}
+
+/// A session reference as written, or the session it is the short form of
+/// (`codex:019d0f2a`, docs/references.md): when no stored session has the
+/// ID, the one session whose ID starts with it. Several are refused as
+/// ambiguous with the candidates; none leaves the reference as written, for
+/// whatever reads it to report (a web chat the archive does not hold yet is
+/// still a session to send to). Read here, so a short reference a reply
+/// printed resolves the same way on every surface.
+fn whole_session(reference: Reference, call: &Call<'_>) -> Result<Reference, Failure> {
+    let Reference::Session(id) = &reference else {
+        return Ok(reference);
+    };
+    // A sixth candidate only says that there are more than five.
+    let candidates = call.reader()?.session_ids_starting(&id.to_string(), 6)?;
+    match candidates.as_slice() {
+        [] => Ok(reference),
+        [first, ..] if first == id => Ok(reference),
+        [only] => Ok(Reference::Session(only.clone())),
+        several => Err(crate::protocol::failure(
+            Code::Ambiguous,
+            format!(
+                "{}{} sessions have an ID starting with {id}; write more of it",
+                if several.len() > 5 { "more than " } else { "" },
+                several.len().min(5)
+            ),
+        )
+        .with_candidates(
+            several
+                .iter()
+                .take(5)
+                .map(|session| Reference::Session(session.clone()).to_string())
+                .collect(),
+        )
+        .into()),
+    }
 }
 
 /// What the line names.
