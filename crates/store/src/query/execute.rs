@@ -48,6 +48,7 @@ impl Program {
                 | polylogue_model::Reason::EmbeddingConfiguration { .. }
                 | polylogue_model::Reason::NoVectors { .. }
                 | polylogue_model::Reason::EmbeddingProvider { .. }
+                | polylogue_model::Reason::EmbeddingLimit { .. }
                 | polylogue_model::Reason::EmbeddingCallsOff {}),
             )) => {
                 if matches!(reason, polylogue_model::Reason::EmbeddingsOff {})
@@ -156,6 +157,42 @@ impl Reader<'_> {
             Ok(QueryPage { rows, more })
         })
     }
+    /// The page that ends just before the row whose order values are
+    /// `before`: the rows a listing showed ahead of that row, in the
+    /// listing's order. `more` says rows remain before the page.
+    pub fn query_page_before(
+        &self,
+        program: &Program,
+        before: &[Value],
+    ) -> Result<QueryPage, SelectionError> {
+        self.validate_selection(program)?;
+        if program.page_size == 0 {
+            return Err(SelectionError::invalid(
+                polylogue_model::Code::BadRequest,
+                "page size must be positive",
+            ));
+        }
+        self.with_clock(&program.clock, || {
+            crate::read::limit::ReadLimit::set_stage("page");
+            let mut rows = Vec::new();
+            self.visit_page(
+                program,
+                Some(before),
+                true,
+                i64::try_from(program.page_size.saturating_add(1)).unwrap_or(i64::MAX),
+                |row| {
+                    rows.push(row);
+                    Ok::<_, SelectionError>(std::ops::ControlFlow::Continue(()))
+                },
+            )?;
+            let more = rows.len() as u64 > program.page_size;
+            rows.truncate(usize::try_from(program.page_size).unwrap_or(usize::MAX));
+            // Read nearest first; a page lists its rows in the listing's order.
+            rows.reverse();
+            Ok(QueryPage { rows, more })
+        })
+    }
+
     /// Reuse the exact count for the same query and source revisions.
     /// Called after all page presentation, under the request's original bound.
     pub fn query_count(&self, program: &Program) -> Result<Option<(u64, u64)>, SelectionError> {
@@ -257,6 +294,19 @@ impl Reader<'_> {
                 "selection order position has the wrong arity",
             )));
         }
+        // A cut answer never yields more than its window holds. Its keys
+        // select only the window's rows; the search plans read the uncut
+        // selection, so they serve a window only from the selection's start.
+        let count = program.window.and_then(|window| window.count);
+        // A visit that asked for no limit may stop at any row.
+        let open_ended = limit < 0;
+        let limit = match count {
+            Some(count) if limit < 0 || limit > count => count,
+            _ => limit,
+        };
+        let plans = program
+            .window
+            .is_none_or(|window| window.offset == 0 && after.is_none() && !reverse);
         let mut params = values(&program.params);
         if let Some(after) = after {
             params.extend(after.iter().map(sql_value));
@@ -283,7 +333,7 @@ impl Reader<'_> {
         let result = match program.statements.hydrate(program.params.len()) {
             Some(hydrate) => {
                 let search = match &program.statements {
-                    super::compile::Statements::Keyed(rows) => rows.search.as_ref(),
+                    super::compile::Statements::Keyed(rows) if plans => rows.search.as_ref(),
                     _ => None,
                 };
                 let driver = if limit != 0
@@ -342,11 +392,16 @@ impl Reader<'_> {
                     })
                 } else {
                     let mut keys = Vec::new();
+                    // An open-ended visit reads its first rows in batches
+                    // growing from one, so a visitor that stops early reads
+                    // no row past the ones it saw.
+                    let mut batch = if open_ended { 1 } else { HYDRATE_BATCH };
                     self.query_each(&page, &params, |key| {
                         keys.push(key);
-                        if keys.len() < HYDRATE_BATCH {
+                        if keys.len() < batch {
                             return Ok(());
                         }
+                        batch = (batch * 2).min(HYDRATE_BATCH);
                         self.visit_hydrated(
                             program,
                             &hydrate,

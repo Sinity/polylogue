@@ -48,30 +48,14 @@ impl HistoryFilePlace {
             .parent()
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
-            .map(percent_decode);
+            // `%2Fworkspace%2Fproject` is `/workspace/project`.
+            .map(|name| {
+                percent_encoding::percent_decode_str(name)
+                    .decode_utf8_lossy()
+                    .into_owned()
+            });
         Some(Self { session, cwd })
     }
-}
-
-/// `%2Fworkspace%2Fproject` → `/workspace/project`.
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && let Some(hex) = bytes.get(i + 1..i + 3)
-            && hex.iter().all(u8::is_ascii_hexdigit)
-            && let Ok(b) = u8::from_str_radix(std::str::from_utf8(hex).unwrap_or(""), 16)
-        {
-            out.push(b);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {

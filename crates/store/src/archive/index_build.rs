@@ -489,7 +489,7 @@ fn install_empty(
     let selection = prepare_selector(paths, &candidate)?;
     step("installing the empty index");
     // The archive is unchanged when only its index schema changes.
-    let reset_scope = !matches!(start, IndexStart::BaseChanged);
+    let reset_scope = !matches!(start, IndexStart::TablesChanged);
     select(archive, &selection, reset_scope, None, || {})?;
     // On a sync failure the selector still names this directory.
     let _ = generation.keep();

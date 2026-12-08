@@ -316,7 +316,7 @@ pub(super) fn answer(
         details,
         changes,
     };
-    match d.status_snapshot.latest() {
+    let mut answer = match d.status_snapshot.latest() {
         LatestSnapshot::Read(snapshot) => compose(
             d,
             FiguresFrom::Snapshot {
@@ -328,7 +328,9 @@ pub(super) fn answer(
         LatestSnapshot::NotRead(since) => {
             compose(d, FiguresFrom::NotReadYet { since }, None, parts)
         }
-    }
+    };
+    headline::set(&mut answer, d.clock.now_ms());
+    answer
 }
 
 /// What a status request asked for beside the daemon's state.
@@ -510,18 +512,37 @@ fn compose(
     if let Some(error) = &vectors_error {
         problems.push(format!("vector counts: {error}"));
     }
-    if let Some(problem) = d
+    if let Some(embedding) = d.warm.embedding()
+        && embedding.state == "stopped"
+    {
+        problems.push(format!(
+            "embedding stopped: {}",
+            embedding.reason.unwrap_or_default()
+        ));
+    }
+    let certificate_problem = d
         .web
         .locked()
         .as_ref()
-        .and_then(|web| web.certificate_problem.clone())
-    {
+        .and_then(|web| web.certificate_problem.clone());
+    if let Some(problem) = certificate_problem {
         problems.push(format!("web reader: {problem}"));
     }
+    if let Some(reason) = d.web_waiting.locked().clone() {
+        problems.push(format!("web reader: {reason}"));
+    }
+    // Each of the daemon's locks is held for its own read only: a guard
+    // taken inside the reply's literal would be held while every later
+    // field is composed, and whatever one of those waited on would then
+    // hold up everything else that takes the lock, a stop included.
+    let web = d.web.locked().clone();
+    let pending_writes = pending_writes(d);
+    let cache = d.warm.summary(d.scope.is_loaded());
     let mut status = crate::protocol::status::Answer {
+        headline: headline::unset(),
         archive: Some(d.archive.root.clone()),
         socket: Some(d.address().socket),
-        web: d.web.locked().clone(),
+        web,
         pid: std::process::id(),
         uptime_seconds: d.started.elapsed().as_secs(),
         version: {
@@ -548,14 +569,15 @@ fn compose(
         quota_error: None,
         vectors,
         vectors_error,
+        embedding: d.warm.embedding(),
         verification: None,
-        pending_writes: pending_writes(d),
+        pending_writes,
         session_starts_without_context: None,
         loop_status,
         notice_rules,
         notices: None,
         running: None,
-        cache: d.warm.summary(d.scope.is_loaded()),
+        cache,
         recent_log: recent_log(whole_log, details),
         threads: Vec::new(),
         slow_statements: Vec::new(),
@@ -741,16 +763,15 @@ fn finish(
     answer
 }
 
-/// The status headline while the daemon has work running, `None` when it is
-/// up to date: what the service manager's `STATUS=Serving;` line carries
-/// (docs/operations.md, Stages).
+/// The status headline while the daemon has work running or a problem
+/// stands, `None` when it is up to date: what the service manager's
+/// `STATUS=Serving;` line carries (docs/operations.md, Stages).
 pub(crate) fn headline(d: &Daemon) -> Option<String> {
+    use crate::protocol::status::HeadlineState;
     let answer = answer(d, None, false, false);
-    let problems = match &answer.outcome {
-        command_surface::Outcome::Degraded { missing, .. } => missing.clone(),
-        _ => Vec::new(),
-    };
-    crate::cli::status_view::headline(answer.value()?, &problems, d.clock.now_ms())
+    let headline = &answer.value()?.headline;
+    (headline.state != HeadlineState::UpToDate)
+        .then(|| polylogue_render::terminal::escape(&headline.in_a_line()))
 }
 
 /// Answers with `answer` once the status it composes has caught up after
@@ -886,8 +907,10 @@ fn pending_writes(d: &Daemon) -> crate::protocol::status::PendingWrites {
     }
 }
 
-/// Keep runtime incompleteness and verification problems in one status answer.
+/// Keep runtime incompleteness and verification problems in one status
+/// answer, whose headline then counts what verification found.
 pub(super) fn with_verification(
+    d: &Daemon,
     mut status: command_surface::Answer<crate::protocol::status::Answer>,
     checked: command_surface::Answer<polylogue_store::verify::Verification>,
 ) -> command_surface::Answer<crate::protocol::status::Answer> {
@@ -920,8 +943,13 @@ pub(super) fn with_verification(
     } else {
         Outcome::Degraded { value, missing }
     };
+    headline::set(&mut status, d.clock.now_ms());
     status
 }
+
+mod headline;
+#[cfg(test)]
+pub(crate) use headline::of as headline_of;
 
 #[cfg(test)]
 #[path = "status/tests.rs"]

@@ -250,12 +250,15 @@ impl Reader<'_> {
 
     fn last_answer_of(&self, pk: i64) -> Result<Option<String>> {
         let conn = self.conn()?;
-        let mut candidates = conn.prepare_cached(
+        // The answer the session's conversation ends with: on its active
+        // path, as its last prompt is, not one on an abandoned branch.
+        let mut candidates = conn.prepare_cached(&format!(
             "SELECT m.pk FROM message m INDEXED BY message_session
-              WHERE m.session_pk = ?1 AND m.written_by = 'model' AND m.duplicate_of IS NULL
+              WHERE m.session_pk = ?1 AND m.written_by = 'model' AND {}
                 AND EXISTS (SELECT 1 FROM block b WHERE b.message_pk = m.pk AND b.kind = 'text')
               ORDER BY m.session_order DESC, m.id DESC",
-        )?;
+            crate::session_sql::own_messages("m", None)
+        ))?;
         let mut rows = candidates.query([pk])?;
         while let Some(row) = rows.next()? {
             let text = message_text_parts(conn, row.get(0)?, || self.check())?.join("\n");
@@ -336,9 +339,10 @@ impl Reader<'_> {
             return Ok(None);
         }
         let conn = self.conn()?;
-        let selected = conn.prepare_cached(
-            "SELECT m.pk,m.id,m.at,m.written_by FROM session s JOIN message m INDEXED BY message_session ON m.session_pk=s.pk WHERE s.id=?1 AND m.duplicate_of IS NULL AND COALESCE(m.on_active_path,1)=1 AND (m.written_by='human' OR (m.role='user' AND m.written_by='unknown')) AND COALESCE(m.prompt_kind,'prose')='prose' ORDER BY m.session_order DESC,m.id DESC LIMIT 1"
-        )?.query_row([session], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.optional_time_ms(2)?,row.get::<_,String>(3)?))).optional()?;
+        let selected = conn.prepare_cached(&format!(
+            "SELECT m.pk,m.id,m.at,m.written_by FROM session s JOIN message m INDEXED BY message_session ON m.session_pk=s.pk WHERE s.id=?1 AND {} AND (m.written_by='human' OR (m.role='user' AND m.written_by='unknown')) AND COALESCE(m.prompt_kind,'prose')='prose' ORDER BY m.session_order DESC,m.id DESC LIMIT 1",
+            crate::session_sql::own_messages("m", None)
+        ))?.query_row([session], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.optional_time_ms(2)?,row.get::<_,String>(3)?))).optional()?;
         let Some((pk, message_id, at, written_by)) = selected else {
             return Ok(None);
         };

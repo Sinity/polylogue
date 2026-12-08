@@ -133,8 +133,16 @@ fn appending_bytes_gives_the_same_messages() {
 
 #[test]
 fn the_working_directory_is_decoded_from_the_path() {
-    assert_eq!(percent_decode("%2Fhome%2Fop"), "/home/op");
-    assert_eq!(percent_decode("plain%zz"), "plain%zz");
+    let cwd = |directory: &str| {
+        HistoryFilePlace::from_path(Path::new(&format!(
+            "/h/.grok/sessions/{directory}/01a0/chat_history.jsonl"
+        )))
+        .unwrap()
+        .cwd
+    };
+    assert_eq!(cwd("%2Fhome%2Fop").as_deref(), Some("/home/op"));
+    assert_eq!(cwd("plain%zz").as_deref(), Some("plain%zz"));
+    assert_eq!(cwd("%2fx%FF").as_deref(), Some("/x\u{fffd}"));
 }
 
 #[test]

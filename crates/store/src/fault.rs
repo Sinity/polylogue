@@ -47,6 +47,8 @@ pub const DECLARED_POINTS: &[&str] = &[
     "segment.after_sync",
     "source.walk",
     "tool_database.comparison_commit",
+    "vectors.call",
+    "vectors.put",
     "vectors.read",
     "watch.roots",
     "write.archive_commit",

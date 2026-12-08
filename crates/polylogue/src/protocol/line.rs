@@ -182,6 +182,9 @@ pub(crate) fn attachment_page(answer: &Value) -> crate::daemon::attachment::Byte
 #[serde(deny_unknown_fields)]
 pub struct LineExplanation {
     pub form: SelectionForm,
+    /// The saved query a selection of one plain word names, which the line runs as `query:NAME`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_query: Option<String>,
     /// The selection query's plan
     pub plan: Option<Value>,
     pub steps: Vec<StepExplanation>,

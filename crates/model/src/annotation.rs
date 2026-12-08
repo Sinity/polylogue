@@ -192,6 +192,24 @@ impl LinkRole {
     }
 }
 
+stored_names! {
+    /// How a link's target stands when it is read; computed, never stored.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum TargetState {
+        /// The target is stored and its text is the text the link saw.
+        Current => "current",
+        /// The target's text differs from the text the link saw.
+        Changed => "changed",
+        /// Well formed and not stored yet; it attaches when the target arrives.
+        Waiting => "waiting",
+        Missing => "missing",
+        /// The target is a withdrawn annotation or page.
+        Withdrawn => "withdrawn",
+        /// Outside the archive, so never checked.
+        Outside => "outside",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AnnotationLink {

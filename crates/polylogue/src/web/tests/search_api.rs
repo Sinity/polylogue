@@ -1,8 +1,8 @@
 //! Search operations use the same answers on the socket, HTTP and MCP.
 //! Blocking surfaces run outside the runtime used for HTTP exchanges.
 use super::*;
-use polylogue_render::html::encode_path_segment as enc;
 use serde_json::{Value, json};
+use web_shell::encode_url_component as enc;
 
 /// The rows of a query that matches something.
 fn data(r: &Reader, text: &str, cursor: Option<String>) -> Value {
@@ -50,6 +50,43 @@ fn facet_counts_cover_the_population_beyond_the_visible_page() {
         }
     }
     assert_eq!(ids.len(), 121);
+}
+
+#[test]
+fn the_rows_api_pages_back_with_the_previous_cursor_of_its_reply() {
+    let r = reader();
+    for n in 2..=3 {
+        std::fs::write(
+            r.w.home.join(format!(".claude/projects/-p/s{n}.jsonl")),
+            polylogue_testkit::claude_user(&format!("u{n}"), &format!("s{n}"), "another prompt"),
+        )
+        .unwrap();
+    }
+    r.w.wait_for(|s| s["store"]["sessions_physical"] == 3);
+    let page = |cursor: Option<String>| {
+        let mut path = format!(
+            "/api/v1/rows?selection={}&fields=id&page_size=2",
+            enc("sessions | sort by id")
+        );
+        if let Some(cursor) = cursor {
+            path.push_str(&format!("&cursor={}", enc(&cursor)));
+        }
+        let (status, _, raw) =
+            rt().block_on(send(&r, authed(get(&path)).body(Body::empty()).unwrap()));
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        serde_json::from_str::<Value>(&raw).unwrap()
+    };
+    let cursor = |page: &Value, name: &str| page[name].as_str().map(str::to_owned);
+    let first = page(None);
+    assert_eq!(first["offset"], 0);
+    assert!(first["previous"].is_null(), "{first}");
+    let second = page(cursor(&first, "next"));
+    assert_eq!(second["rows"], json!([{"id":"claude-code:s3"}]));
+    assert_eq!(second["offset"], 2);
+    let back = page(cursor(&second, "previous"));
+    assert_eq!(back["rows"], first["rows"]);
+    assert_eq!(back["offset"], 0);
+    assert!(back["previous"].is_null(), "{back}");
 }
 
 #[test]
@@ -169,10 +206,10 @@ fn filtered_search_has_the_same_rows_on_every_surface() {
         "messages where origin:claude-code similar:\"parser\"",
         "messages where origin:claude-code parser similar:\"parser\"",
     ] {
-        let request = crate::client::request(
+        let request = command_surface::RunnableRequest::new(
             "rows",
             serde_json::json!({"selection": text, "page_size": 50, "why": true}),
-            "socket-query".into(),
+            "socket-query",
         );
         let socket = crate::client::call(&r.web.daemon.address().socket, &request).unwrap();
         let response = http
@@ -227,4 +264,40 @@ fn filtered_search_has_the_same_rows_on_every_surface() {
             }
         }
     }
+}
+
+#[test]
+fn the_query_field_and_the_api_read_a_saved_name_as_its_saved_query() {
+    let r = reader();
+    rt().block_on(async {
+        // As a search, `recent` matches no word of the one session's prompt.
+        let (status, _, page) = send(
+            &r,
+            authed(get("/search?q=recent")).body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(session_hrefs(&page), ["/s/claude-code%3As1"]);
+        let (status, _, raw) = send(
+            &r,
+            authed(get("/api/v1/rows?selection=recent"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        let listing: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(listing["rows"][0]["id"], "claude-code:s1", "{raw}");
+        assert_eq!(listing["ranked"], false);
+        // `waiting` is also a field, which the query language refuses bare.
+        let (status, _, page) = send(
+            &r,
+            authed(get("/search?q=waiting"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page.matches("role=\"alert\"").count(), 0, "{page}");
+    });
 }

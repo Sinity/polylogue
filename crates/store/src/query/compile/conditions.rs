@@ -134,7 +134,10 @@ impl<'a> Compiler<'a> {
     }
 
     /// Conditions joined by AND. Search words among them must occur in the
-    /// same message; `since:` and `until:` on one stored time read it once.
+    /// same message, and so must several `output:` or several `thinking:`
+    /// terms: each index is searched once for all of its terms, so a common
+    /// word never brings its own list of every text holding it. `since:`
+    /// and `until:` on one stored time read it once.
     fn lower_all(
         &mut self,
         all: &[Filter],
@@ -149,23 +152,22 @@ impl<'a> Compiler<'a> {
         } else {
             None
         };
-        let mut conjuncts = vec![];
-        if time_bounds.is_some() {
-            fn flatten<'b>(all: &'b [Filter], output: &mut Vec<&'b Filter>) {
-                query_language::depth::deeper(|| {
-                    for filter in all {
-                        if let Filter::All(inner) = filter {
-                            flatten(inner, output);
-                        } else {
-                            output.push(filter);
-                        }
+        // AND is associative: a parenthesised group of conditions is the
+        // same conjunction, so its search terms and time bounds meet the
+        // ones written beside it.
+        fn flatten<'b>(all: &'b [Filter], output: &mut Vec<&'b Filter>) {
+            query_language::depth::deeper(|| {
+                for filter in all {
+                    if let Filter::All(inner) = filter {
+                        flatten(inner, output);
+                    } else {
+                        output.push(filter);
                     }
-                })
-            }
-            flatten(all, &mut conjuncts);
-        } else {
-            conjuncts.extend(all);
+                }
+            })
         }
+        let mut conjuncts = vec![];
+        flatten(all, &mut conjuncts);
         // `latest` beside other session conditions is the newest session that
         // also meets them.
         if scope.unit == Unit::Sessions
@@ -204,6 +206,8 @@ impl<'a> Compiler<'a> {
         let mut until = None;
         let mut parts = vec![];
         let mut words = vec![];
+        let mut output = vec![];
+        let mut thinking = vec![];
         for x in conjuncts {
             if combine_bounds {
                 if let Some(at) = bound(x, "since") {
@@ -221,6 +225,17 @@ impl<'a> Compiler<'a> {
                 Filter::Word(word) if polylogue_query::units::spec(scope.unit).words.plain() => {
                     words.push((word.text.clone(), word.phrase, word.span));
                 }
+                Filter::Field(FieldTest {
+                    field,
+                    test: Test::Special(SpecialCondition::One { text, quoted }),
+                    span,
+                }) if words_index(*field).is_some() => {
+                    let terms = match words_index(*field) {
+                        Some(Index::Output) => &mut output,
+                        _ => &mut thinking,
+                    };
+                    terms.push((text.clone(), *quoted, *span));
+                }
                 _ => parts.push(self.lower(x, scope, cx)?),
             }
         }
@@ -231,8 +246,16 @@ impl<'a> Compiler<'a> {
                 cx.requires_match(),
             ));
         }
-        if !words.is_empty() {
-            parts.push(self.text(&words, scope, Index::Prose, cx)?);
+        for (mut terms, index) in [
+            (words, Index::Prose),
+            (output, Index::Output),
+            (thinking, Index::Thinking),
+        ] {
+            if !terms.is_empty() {
+                // One search whatever order the terms were written in.
+                terms.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+                parts.push(self.text(&terms, scope, index, cx)?);
+            }
         }
         Ok(format!("({})", parts.join(" AND ")))
     }
@@ -1093,3 +1116,15 @@ impl<'a> Compiler<'a> {
 }
 
 pub(super) use polylogue_query::filter::unknown_field;
+
+/// The full-text index an `output:` or `thinking:` field searches.
+fn words_index(field: polylogue_query::fields::FieldId) -> Option<Index> {
+    use polylogue_query::fields::FieldId;
+    match field {
+        FieldId::SessionsOutput | FieldId::MessagesOutput | FieldId::ToolCallsOutput => {
+            Some(Index::Output)
+        }
+        FieldId::SessionsThinking | FieldId::MessagesThinking => Some(Index::Thinking),
+        _ => None,
+    }
+}

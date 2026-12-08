@@ -8,9 +8,11 @@ fn unknown_paths_have_a_reader_page() {
             send(&r, authed(get("/nosuch")).body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
-        assert!(body.contains(
-            "<p>/nosuch is not a page. Use Home, Search or Cost and usage in the navigation.</p>"
-        ));
+        assert!(
+            body.contains(
+                "<p>/nosuch is not a page. Use Home, Search or Cost in the navigation.</p>"
+            )
+        );
         assert!(body.contains("href=\"/cost\""));
         assert!(body.contains("href=\"/search\""));
     });
@@ -106,7 +108,7 @@ fn partial_pages_show_all_missing_reasons_notes_and_next_calls() {
             "next",
         ),
     );
-    let response = answer_page(&[(&answer, "polylogue sessions")], || {
+    let response = answer_page(&maud::html! {}, &[(&answer, "polylogue sessions")], || {
         crate::web::pages::search(
             "sessions",
             &answer.value().unwrap()["reply"],
@@ -231,11 +233,12 @@ fn failure_pages_show_the_suggested_shorter_period() {
     let answer = Answer::<Value>::error(failure);
     let status = Answer::ok(Value::Null);
     let response = answer_page(
+        &maud::html! {},
         &[
             (&status, "polylogue status"),
             (&answer, "polylogue -- sessions"),
         ],
-        String::new,
+        no_view,
     );
     rt().block_on(async {
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);

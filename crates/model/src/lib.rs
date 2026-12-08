@@ -123,3 +123,4 @@ string_schema!(
 );
 
 pub mod notice;
+pub mod page;

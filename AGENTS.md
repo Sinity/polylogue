@@ -198,7 +198,9 @@ current-state note on the Bead with evidence pointers, and leave unmet
 criteria open, naming the observation or blocker that decides them.
 
 **Git and pull requests.** Work on a branch from `origin/master`; every pull
-request targets `master`, and stacked pull requests are not used. Commit with
+request targets `master`, and stacked pull requests are not used. Worktrees of
+one repository share one stash stack, so do not use `git stash`: to set a
+change aside, save it with `git diff -- PATH > FILE` and apply it back. Commit with
 plain messages whose body says why. Stage explicit paths. Land a feature as a
 sequence of pull requests, each of which compiles, passes its tests and
 leaves master coherent: complete for what it covers, with no stub to replace

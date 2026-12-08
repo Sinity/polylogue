@@ -214,7 +214,7 @@ step 1:     would tag each matched session needs-tests; needs --all if more than
 - For the two optional words it says which reading the line got: `polylogue page:flaky-ci edit read --explain` prints `step 1: edit with no text: opens page:flaky-ci in your editor` and `step 2: read`, and `polylogue annotation:01JB7Q2M edit 'read.' --explain` prints `step 1: edit with the text "read."`.
 - On a command it says what the command would do with its arguments: `polylogue import chatgpt --explain` prints `would ask the browser extension to fetch chatgpt conversations the archive lacks`.
 - A line that does not parse is explained up to where it fails, with the refusal's `try:` line.
-- The grammar part needs no daemon; reading the selection back in words asks the daemon's compiler without running the query.
+- The grammar part needs no daemon; reading the selection back in words asks the daemon's compiler without running the query. For a single plain word the grammar part says it is searched unless a saved query has that name, and the daemon's part adds `read as: saved query NAME, rule 5` when one has; with `--json` the explanation carries the name as `saved_query`.
 - `--dry-run` instead resolves the selection and reports counts and per-step effects ([interfaces.md](interfaces.md#steps)).
 - Over MCP it is `explain: true` on any call, and the reply carries the parsed query with spans, which the web uses for facet editing.
 

@@ -77,7 +77,11 @@ fn image(
     match url.and_then(data_url) {
         Some((media_type, data)) => {
             attachment.media_type = Some(media_type.to_owned());
-            crate::inline_bytes::attach(&mut attachment, data, blobs);
+            crate::inline_bytes::attach(
+                &mut attachment,
+                crate::inline_bytes::decode_bytes(data),
+                blobs,
+            );
         }
         None => attachment.url = url.map(str::to_owned),
     }

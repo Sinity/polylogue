@@ -111,7 +111,8 @@ fn an_async_caller_that_cancels_hangs_up_its_connection() {
         let mut rest = Vec::new();
         (&stream).read_to_end(&mut rest).unwrap();
     });
-    let request = request("status", serde_json::json!({}), "cancelled-call".into());
+    let request =
+        command_surface::RunnableRequest::new("status", serde_json::json!({}), "cancelled-call");
     let cancelled = tokio_util::sync::CancellationToken::new();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

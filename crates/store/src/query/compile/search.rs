@@ -4,35 +4,7 @@
 //! predicate of the bound filter and its original defaults.
 use super::*;
 use crate::query::fields::STRUCTURAL_KINDS;
-use polylogue_query::{fields::FieldId, filter::Filter};
-
-/// A direct sort on a stored time keeps key-first selection. Other relation sorts
-/// keep their existing expression and field-selection rules.
-pub(super) fn recent_sort(unit: Unit, transforms: &[Transform]) -> Option<FieldId> {
-    let [
-        Transform {
-            kind: TransformKind::Sort { keys },
-            ..
-        },
-    ] = transforms
-    else {
-        return None;
-    };
-    let [key] = keys.as_slice() else { return None };
-    let Expression::Field { name } = &key.expression else {
-        return None;
-    };
-    let field = fields::lookup(unit, &name.to_ascii_lowercase())?;
-    (key.descending
-        && matches!(
-            (unit, field),
-            (
-                Unit::Sessions,
-                FieldId::SessionsLastActive | FieldId::SessionsLastEventAt
-            ) | (Unit::Messages, FieldId::MessagesAt)
-        ))
-    .then_some(field)
-}
+use polylogue_query::filter::Filter;
 
 /// The filter with the word and field terms at `spans` removed, keeping
 /// every other predicate; `None` when no predicate remains.

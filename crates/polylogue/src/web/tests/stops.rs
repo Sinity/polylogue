@@ -12,10 +12,10 @@ const ENDLESS: &str = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FRO
 fn sql(id: &str, deadline: command_surface::Deadline) -> command_surface::RunnableRequest {
     command_surface::Request {
         deadline,
-        ..crate::client::request(
+        ..command_surface::RunnableRequest::new(
             "dev sql",
             serde_json::json!({ "statement": ENDLESS }),
-            id.into(),
+            id,
         )
     }
 }
@@ -84,7 +84,7 @@ fn http_get(server: &crate::web::Server, path: &str) -> std::net::TcpStream {
 fn sql_path(deadline: &str) -> String {
     format!(
         "/api/v1/dev/sql?statement={}&deadline={deadline}",
-        polylogue_render::html::encode_path_segment(ENDLESS)
+        web_shell::encode_url_component(ENDLESS)
     )
 }
 
@@ -121,10 +121,10 @@ fn a_hang_up_stops_a_read_on_http() {
 #[test]
 fn a_stream_cut_by_the_daemon_stopping_ends_with_shutting_down() {
     let mut daemon = test_daemon::start("stream cut by a stop");
-    let request = crate::client::request(
+    let request = command_surface::RunnableRequest::new(
         "rows",
         serde_json::json!({"selection":"session:claude-code:s1","steps":[{"verb":"read","follow":true}]}),
-        "cut-by-stop".into(),
+        "cut-by-stop",
     );
     let archive = daemon.daemon.address();
     let (first, began) = std::sync::mpsc::channel();
@@ -148,4 +148,28 @@ fn a_stream_cut_by_the_daemon_stopping_ends_with_shutting_down() {
         Some("shutting_down"),
         "{answer:?}"
     );
+}
+
+/// A stop does not wait for the listener's record, which `status` reads: a
+/// request that ignored cancellation while holding it is left behind, and
+/// the HTTP drain ends.
+#[test]
+fn http_drain_ends_while_a_request_holds_the_listeners_record() {
+    let daemon = test_daemon::start("Web shutdown");
+    let mut server = start_on(Arc::clone(&daemon.daemon), 0).unwrap();
+    let held = daemon.daemon.web.lock().unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    let stopping = std::thread::spawn(move || {
+        let stopped = server.shutdown().is_ok();
+        let _ = done.send(stopped);
+        server
+    });
+    let stopped = finished.recv_timeout(Duration::from_secs(20));
+    drop(held);
+    assert_eq!(
+        stopped,
+        Ok(true),
+        "the HTTP drain waited for the listener's record"
+    );
+    drop(stopping.join().unwrap());
 }

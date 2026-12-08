@@ -89,28 +89,36 @@ pub(crate) struct ResidentSet {
 }
 
 impl ResidentSet {
-    fn session_bytes(&self) -> u64 {
-        let sessions = self.sessions.read().unwrap_or_else(|e| e.into_inner());
-        sessions.values().map(|held| held.bytes).sum::<u64>()
-            + self
-                .loading
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .map_or(0, |loading| loading.bytes)
+    /// How many sessions are held and the bytes of their lines, with the
+    /// lines being read. The sessions are read under one hold of their
+    /// lock, released before the next lock is taken: a thread that asked
+    /// for the read lock again while holding it would wait behind a fill
+    /// waiting to write, which waits for that first hold, and neither ends.
+    fn sessions_held(&self) -> (u64, u64) {
+        let (sessions, bytes) = {
+            let sessions = self.sessions.read().unwrap_or_else(|e| e.into_inner());
+            (
+                sessions.len() as u64,
+                sessions.values().map(|held| held.bytes).sum::<u64>(),
+            )
+        };
+        let loading = self
+            .loading
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |loading| loading.bytes);
+        (sessions, bytes + loading)
     }
 
     fn summary(&self) -> ResidentSummary {
         let (groups, group_bytes) = self.groups.size();
         let (group_hits, group_misses) = self.groups.counts();
+        let (sessions, session_bytes) = self.sessions_held();
         ResidentSummary {
             budget_bytes: self.budget.load(Relaxed),
-            sessions: self
-                .sessions
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .len() as u64,
-            session_bytes: self.session_bytes(),
+            sessions,
+            session_bytes,
             session_hits: self.session_hits.load(Relaxed),
             session_misses: self.session_misses.load(Relaxed),
             groups,

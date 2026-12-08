@@ -3,8 +3,10 @@
 //! apart or escapes an ID itself (docs/references.md#escapes):
 //!
 //! - `pl_reference(kind, id[, revision])`: the printed reference of a
-//!   `message` ID, or of an `annotation` or `alternate` root and optional
-//!   revision;
+//!   `message` ID, or of an `annotation`, `alternate` or `page` root and
+//!   optional revision;
+//! - `pl_reference_page(reference)`: the root or name a `page:` reference
+//!   without a revision holds; NULL otherwise;
 //! - `pl_reference_message(reference)`: the message a reference names or
 //!   holds the block, attachment or span it names; NULL otherwise;
 //! - `pl_reference_session(reference)`: the session a reference names or
@@ -27,6 +29,7 @@ pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
         let reference = match kind.as_str() {
             "message" => return Ok(Some(polylogue_model::message_reference(&id))),
             "annotation" => Reference::Annotation(RevisionReference { root: id, revision }),
+            "page" => Reference::Page(RevisionReference { root: id, revision }),
             "alternate" => Reference::Alternate {
                 revision: RevisionReference { root: id, revision },
                 part: None,
@@ -41,6 +44,15 @@ pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
     })?;
     conn.create_scalar_function("pl_reference_message", 1, FLAGS, |ctx| {
         Ok(parsed(ctx)?.and_then(|reference| reference.message().map(ToString::to_string)))
+    })?;
+    conn.create_scalar_function("pl_reference_page", 1, FLAGS, |ctx| {
+        Ok(parsed(ctx)?.and_then(|reference| match reference {
+            Reference::Page(RevisionReference {
+                root,
+                revision: None,
+            }) => Some(root),
+            _ => None,
+        }))
     })?;
     conn.create_scalar_function("pl_reference_session", 1, FLAGS, |ctx| {
         Ok(parsed(ctx)?.and_then(|reference| reference.session().map(ToString::to_string)))

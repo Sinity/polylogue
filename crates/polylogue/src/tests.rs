@@ -145,6 +145,18 @@ fn every_catalog_key_changes_an_output() {
             provider_output,
         ),
         (
+            "embed.monthly_limit_usd",
+            "0.5",
+            &[("embed.provider", "voyage")],
+            provider_output,
+        ),
+        (
+            "embed.free_tokens.voyage-4-large",
+            "1000",
+            &[("embed.provider", "voyage")],
+            provider_output,
+        ),
+        (
             "plan.claude-code",
             r#"{"name":"max-20x","origin":"claude-code","cycle_anchor_day":1,"price_nusd":200000000000,"budget":null}"#,
             &[],

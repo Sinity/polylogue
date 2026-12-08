@@ -58,7 +58,19 @@ impl Server {
                 .join()
                 .map_err(|_| std::io::Error::other("HTTP worker panicked"))?
         });
-        *self.listening.locked() = None;
+        // The record is what `status` shows; a stop does not wait for it. A
+        // request that ignored cancellation while holding it is left to the
+        // process's end, and the stop goes on.
+        match self.listening.try_lock() {
+            Ok(mut listening) => *listening = None,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => *poisoned.into_inner() = None,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                polylogue_store::log!(
+                    warning,
+                    "HTTP drain left the listener's record with a request that holds it"
+                );
+            }
+        }
         if std::fs::read_to_string(self.directory.join("token"))
             .ok()
             .as_deref()
@@ -81,17 +93,122 @@ impl Drop for Server {
     }
 }
 
-/// Binds the port and returns the holder of the HTTP worker. Socket serving
-/// can continue independently if HTTP startup fails.
-pub fn start(daemon: Arc<Daemon>) -> std::io::Result<Server> {
-    let port = daemon.config.http.listen.port();
-    start_on(daemon, port)
+/// The longest wait between two attempts to bind an address that is taken.
+const BIND_RETRY_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// The web reader: serving, or waiting for its address to come free.
+/// Dropping it stops the wait or the server.
+pub struct Reader {
+    serving: Arc<std::sync::Mutex<Option<Server>>>,
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    waiting: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Reader {
+    pub fn shutdown(&mut self) -> std::io::Result<()> {
+        drop(self.stop.take());
+        if let Some(thread) = self.waiting.take() {
+            thread
+                .join()
+                .map_err(|_| std::io::Error::other("web reader bind thread panicked"))?;
+        }
+        let server = self.serving.locked().take();
+        server.map_or(Ok(()), |mut server| server.shutdown())
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        if let Err(error) = self.shutdown() {
+            polylogue_store::log!(error, "HTTP shutdown: {error}");
+        }
+    }
+}
+
+/// Starts the web reader on the configured address, and says so in the log.
+/// While another program holds the address, or it is not yet on this host,
+/// the reader waits for it, retrying with a backoff up to
+/// [`BIND_RETRY_LIMIT`], and `status` says why. Returns `None` when the
+/// reader is turned off or cannot start; the socket serves either way.
+pub fn start(daemon: Arc<Daemon>) -> Option<Reader> {
+    let Some(address) = daemon.config.http.listen else {
+        polylogue_store::log!(info, "web reader off");
+        return None;
+    };
+    let error = match start_on(Arc::clone(&daemon), address.port()) {
+        Ok(server) => {
+            polylogue_store::log!(info, "web reader on {}/", server.origin);
+            return Some(Reader {
+                serving: Arc::new(std::sync::Mutex::new(Some(server))),
+                stop: None,
+                waiting: None,
+            });
+        }
+        Err(error) if address_unavailable(&error) => error,
+        Err(error) => {
+            polylogue_store::log!(warning, "web reader not started: {error}");
+            return None;
+        }
+    };
+    let reason = format!("waiting for {address} to come free ({error})");
+    polylogue_store::log!(warning, "web reader {reason}");
+    *daemon.web_waiting.locked() = Some(reason);
+    let serving = Arc::new(std::sync::Mutex::new(None));
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let slot = Arc::clone(&serving);
+    let waiting = polylogue_model::spawn_named("polylogue-http-bind", move || {
+        let mut delay = std::time::Duration::from_millis(250);
+        // A send or a dropped sender is the request to stop.
+        while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(delay) {
+            match start_on(Arc::clone(&daemon), address.port()) {
+                Ok(server) => {
+                    polylogue_store::log!(info, "web reader on {}/", server.origin);
+                    *daemon.web_waiting.locked() = None;
+                    *slot.locked() = Some(server);
+                    return;
+                }
+                Err(error) if address_unavailable(&error) => {
+                    delay = (delay * 2).min(BIND_RETRY_LIMIT);
+                }
+                Err(error) => {
+                    polylogue_store::log!(warning, "web reader not started: {error}");
+                    *daemon.web_waiting.locked() = None;
+                    return;
+                }
+            }
+        }
+    });
+    match waiting {
+        Ok(waiting) => Some(Reader {
+            serving,
+            stop: Some(stop),
+            waiting: Some(waiting),
+        }),
+        Err(error) => {
+            polylogue_store::log!(warning, "web reader not started: {error}");
+            None
+        }
+    }
+}
+
+/// A bind that can succeed later: another program holds the address, or
+/// the interface that carries it is not up yet.
+fn address_unavailable(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::AddrInUse | std::io::ErrorKind::AddrNotAvailable
+    )
 }
 
 fn start_on(daemon: Arc<Daemon>, port: u16) -> std::io::Result<Server> {
     use std::future::IntoFuture;
     let key = crate::runtime_dir::archive_path_hash(&daemon.archive.root);
-    let bind = daemon.config.http.listen.ip();
+    let bind = daemon
+        .config
+        .http
+        .listen
+        .ok_or_else(|| std::io::Error::other("the web reader is turned off"))?
+        .ip();
     let listener = std::net::TcpListener::bind(std::net::SocketAddr::new(bind, port))?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
@@ -355,7 +472,12 @@ async fn guarded(web: Arc<Web>, req: HttpRequest, next: Next) -> HttpResponse {
     let path = req.uri().path().to_owned();
     let api = path.starts_with("/api/");
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
-    let listen = std::net::SocketAddr::new(web.daemon.config.http.listen.ip(), web.port);
+    // The reader serves only on a configured address.
+    let bind = web.daemon.config.http.listen.map_or(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        |listen| listen.ip(),
+    );
+    let listen = std::net::SocketAddr::new(bind, web.port);
     if !access::host_allowed(host, listen) {
         return http_refusal(
             &web,
@@ -373,7 +495,7 @@ async fn guarded(web: Arc<Web>, req: HttpRequest, next: Next) -> HttpResponse {
             // to: a request the browser makes beside it (the favicon, an
             // image) must not replace it.
             if opens_a_page(headers) {
-                let next = polylogue_render::html::encode_path_segment(
+                let next = web_shell::encode_url_component(
                     req.uri().path_and_query().map_or("/", |uri| uri.as_str()),
                 );
                 let cookie = format!(
@@ -591,19 +713,33 @@ fn browser_response<T: serde::Serialize + serde::de::DeserializeOwned>(
     serde_json::from_value(value).expect("scrubbed answer deserializes")
 }
 
+/// The status strip of every view: the words of `status --line`, as a
+/// status bar on the command line shows them.
+pub(crate) async fn status_strip(web: &Arc<Web>, lifetime: &Lifetime) -> maud::Markup {
+    let status =
+        view::<crate::daemon::service::handlers::Status>(web, lifetime, Default::default(), None)
+            .await;
+    pages::status_strip(&status)
+}
+
 /// All answer details appear together before the view's content.
-fn answer_page<T>(answers: &[(&Answer<T>, &str)], render: impl FnOnce() -> String) -> HttpResponse {
-    answer_page_keeping(answers, "", "", render)
+fn answer_page<T>(
+    strip: &maud::Markup,
+    answers: &[(&Answer<T>, &str)],
+    render: impl FnOnce() -> pages::Page,
+) -> HttpResponse {
+    answer_page_keeping(strip, answers, "", "", render)
 }
 
 /// [`answer_page`] for a view the user asked with a query: a failure page
 /// keeps that query in the search field and the view's own controls
 /// (`recovery`), so the user can narrow the request and try again.
 fn answer_page_keeping<T>(
+    strip: &maud::Markup,
     answers: &[(&Answer<T>, &str)],
     query: &str,
     recovery: &str,
-    render: impl FnOnce() -> String,
+    render: impl FnOnce() -> pages::Page,
 ) -> HttpResponse {
     let failure = answers
         .iter()
@@ -620,36 +756,34 @@ fn answer_page_keeping<T>(
             StatusCode::OK
         });
     let content = pages::answer_content(answers);
-    let html = if let Some((_, cli)) = failure {
+    let page = if let Some((_, cli)) = failure {
         pages::layout("Read failed", query, cli, &format!("{content}{recovery}"))
     } else {
-        // Both product templates and typed read pages use the shared frame.
-        render().replacen(
-            "<main id=\"main\" tabindex=\"-1\">",
-            &format!("<main id=\"main\" tabindex=\"-1\">{content}"),
-            1,
-        )
+        let mut page = render();
+        page.body = maud::html! { (maud::PreEscaped(content)) (page.body) };
+        page
     };
-    (status, Html(html)).into_response()
+    (status, Html(page.render(strip))).into_response()
 }
 
-async fn unknown_page(request: HttpRequest) -> HttpResponse {
+async fn unknown_page(
+    State(web): State<Arc<Web>>,
+    Extension(lifetime): Extension<Lifetime>,
+    request: HttpRequest,
+) -> HttpResponse {
     failed(
+        &status_strip(&web, &lifetime).await,
         StatusCode::NOT_FOUND,
         "Page not found",
         &format!(
-            "{} is not a page. Use Home, Search or Cost and usage in the navigation.",
+            "{} is not a page. Use Home, Search or Cost in the navigation.",
             request.uri().path()
         ),
     )
 }
 
-fn page(html: String) -> HttpResponse {
-    Html(html).into_response()
-}
-
-fn failed(status: StatusCode, kind: &str, message: &str) -> HttpResponse {
-    (status, Html(pages::error_page(kind, message))).into_response()
+fn failed(strip: &maud::Markup, status: StatusCode, kind: &str, message: &str) -> HttpResponse {
+    (status, Html(pages::error_page(kind, message).render(strip))).into_response()
 }
 
 /// The line of a view: a selection, with the reasons for its rows when asked.
@@ -679,6 +813,7 @@ async fn home(
     )
     .await;
     answer_page(
+        &pages::status_strip(&status),
         &[
             (&status, "polylogue status"),
             (&sessions, "polylogue --page-size 30 -- sessions"),
@@ -707,15 +842,17 @@ async fn search(
         return Redirect::to("/").into_response();
     }
     let paging = pages::Paging::from_pairs(&pairs);
-    let answer = view::<Line>(
-        &web,
-        &lifetime,
-        line(query.to_owned(), paging.page_size, paging.why),
-        paging.cursor.clone(),
-    )
-    .await;
+    let (strip, answer) = tokio::join!(
+        status_strip(&web, &lifetime),
+        view::<Line>(
+            &web,
+            &lifetime,
+            line(query.to_owned(), paging.page_size, paging.why),
+            paging.cursor.clone(),
+        )
+    );
     let cli = pages::query_command(query, paging.why, paging.cursor.as_deref());
-    answer_page_keeping(&[(&answer, &cli)], query, "", || {
+    answer_page_keeping(&strip, &[(&answer, &cli)], query, "", || {
         let report = crate::commands::declarations()
             .render_text("rows", &answer, command_surface::TextStyle::Plain)
             .unwrap_or_default();
@@ -736,10 +873,17 @@ async fn cost(
     };
     let text = pages::cost_query(scope);
     let cli = pages::query_command(&text, false, None);
-    let answer = view::<Line>(&web, &lifetime, line(text, None, false), None).await;
-    answer_page_keeping(&[(&answer, &cli)], "", &pages::cost_form(scope), || {
-        pages::cost(scope, &answer.value().unwrap()["reply"]["data"])
-    })
+    let (strip, answer) = tokio::join!(
+        status_strip(&web, &lifetime),
+        view::<Line>(&web, &lifetime, line(text, None, false), None)
+    );
+    answer_page_keeping(
+        &strip,
+        &[(&answer, &cli)],
+        "",
+        &pages::cost_form(scope),
+        || pages::cost(scope, &answer.value().unwrap()["reply"]["data"]),
+    )
 }
 
 /// One logical day as queries: its sessions, their usage during the day,
@@ -749,8 +893,10 @@ async fn day(
     Extension(lifetime): Extension<Lifetime>,
     UrlPath(date): UrlPath<String>,
 ) -> HttpResponse {
+    let strip = status_strip(&web, &lifetime).await;
     let Ok(date) = date.parse::<jiff::civil::Date>() else {
         return failed(
+            &strip,
             StatusCode::BAD_REQUEST,
             "bad_request",
             "a day is written YYYY-MM-DD",
@@ -766,14 +912,16 @@ async fn day(
         .iter()
         .map(|(answer, cli)| (answer, cli.as_str()))
         .collect::<Vec<_>>();
-    answer_page(&details, || {
+    answer_page(&strip, &details, || {
         let replies = std::array::from_fn(|i| answers[i].0.value().unwrap()["reply"].clone());
         pages::day(date, &replies)
     })
 }
 
+/// Sign-in is answered before any credential: its frame says nothing of
+/// the daemon.
 async fn auth_page() -> HttpResponse {
-    page(pages::auth())
+    Html(pages::auth().render(&maud::html! {})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -873,9 +1021,14 @@ async fn live_js() -> HttpResponse {
 
 /// An HTML failure page with the failure's shared HTTP status. The message
 /// was already scrubbed of archive paths by `view`.
-fn failed_with(failure: &command_surface::Failure) -> HttpResponse {
+fn failed_with(strip: &maud::Markup, failure: &command_surface::Failure) -> HttpResponse {
     let answer = Answer::<Value>::error(failure.clone());
-    answer_page(&[(&answer, "")], String::new)
+    answer_page(strip, &[(&answer, "")], no_view)
+}
+
+/// The view of an answer that failed: its page is the failure alone.
+fn no_view() -> pages::Page {
+    unreachable!("a failed answer renders no view")
 }
 
 /// The data as the socket gives it, or a typed error with its HTTP status.

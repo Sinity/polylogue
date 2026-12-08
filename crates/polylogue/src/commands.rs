@@ -831,6 +831,17 @@ pub fn deadlines() -> command_surface::Deadlines {
     deadlines
 }
 
+/// The time a latency class gives the first page of a paged answer, end to
+/// end: the budget an optional part of the reply must not take it past.
+pub fn first_page_budget(class: command_surface::LatencyClass) -> Option<std::time::Duration> {
+    let milliseconds = match class {
+        command_surface::LatencyClass::Read => 100,
+        command_surface::LatencyClass::Search => 250,
+        _ => return None,
+    };
+    Some(std::time::Duration::from_millis(milliseconds))
+}
+
 /// One row as the shared declarations describe it, its arguments read
 /// from its request type `A` and its calling-process options.
 pub(crate) fn specification<A: command_surface::JsonSchema>(

@@ -167,7 +167,7 @@ holds three directories and the lock:
 | Path | Holds | Can be rebuilt from |
 |---|---|---|
 | `archive/` | everything that cannot be recomputed: `archive.json` (the archive's identity, mode and the format of each file), `inputs.db`, `authored.db`, `queries.db`, `vectors.db`, and `segments/` | nothing: it is the source |
-| `index/` | `index.db` and the generation it selects, containing the catalog, content and full-text files | the archive |
+| `index/` | `index.db` and the generation it selects, containing the catalog, content and full-text files; `vectors/`, the compact search form of the stored vectors | the archive |
 | `scratch/` | work files: prepared encodings before they are stored (`staging/`), an export's scan while it is parsed | nothing needed; emptied at open |
 | `lock` | the daemon's pid, under an exclusive file lock | — |
 
@@ -187,7 +187,7 @@ The archive files, each written by exactly one writer
 | `inputs.db` | the capture record: segments and blobs, inputs, revisions, chains, extents, observations, container members, machines | the segment writer (blob rows) and the capture writer |
 | `authored.db` | everything people and agents wrote: requests, annotations and their links, alternates, saved results, deliveries, notices, chat actions and import jobs | the authored writer |
 | `queries.db` | query objects, their dependencies, and every query run | the query writer |
-| `vectors.db` | paid embedding vectors and the texts a provider refused | the vector writer |
+| `vectors.db` | paid embedding vectors, the texts a provider refused and the requests sent to paid providers | the vector writer |
 
 Each archive file has its own commit counter (meta `commit_number`), raised
 once by each committed transaction; every row records the number of the
@@ -742,12 +742,17 @@ What a change costs:
 | a parser fix (one origin's parser version) | that origin's chains are parsed again, newest first | the earlier parses serve until each chain's new parse replaces it |
 | a session summary rule | that summary is computed again for every session, newest first | sessions show without that value until computed; replies say so |
 | a group's tables or what its rows mean (its SQL or its rule version) | the group and the groups that depend on it are emptied and recomputed, newest first; a stored group is never converted in place | the other groups serve; replies name what is missing |
-| the `base` group | rebuilding the index: catch-up from empty | sessions appear newest first as their rows commit |
+| the `base` or the `parse` group | rebuilding the index: catch-up from empty, in a new index file | sessions appear newest first as their rows commit |
 | a table added to an archive file | added in place at open; stored rows are untouched | down for the restart |
 | anything else in an archive file | not done: archive files only gain tables, indexes and nullable columns | — |
 
-A group recompute runs at idle priority after live inputs. A stop during it
-leaves the group partly filled, and the next start continues it. The session
+Every group but `base` and `capture_facts` depends on `parse`, so a changed
+`parse` group would leave only rows computed again from inputs.db, at the
+price of dropping most of the index: SQLite frees a dropped table's pages one
+by one, minutes for an index of a few GB. A new index file costs nothing and
+fills the same way. A group recompute runs at idle priority after live
+inputs. A stop during it leaves the group partly filled, and the next start
+continues it. The session
 rows are in the `parse` group because each holds what a chain states of it:
 they are made again by parsing the chains again, and from nothing else. An
 emptied `search` group starts with a new, empty set of full-text files; its

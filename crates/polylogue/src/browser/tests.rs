@@ -574,7 +574,7 @@ fn grok_file_blobs(
     until(
         || match crate::client::call(
             &host.socket,
-            &crate::client::request(
+            &command_surface::RunnableRequest::new(
                 "rows",
                 serde_json::json!({"selection": format!("session:{session}"), "steps":[{"verb":"read", "format":"markdown"}]}),
                 uuid::Uuid::now_v7().to_string(),

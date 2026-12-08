@@ -560,9 +560,13 @@ impl OrderedSummaryDriver<'_> {
         // names yet: where the run after a result's arrival resumes from.
         let mut open: Option<ResumeState> = None;
         while let Some(row) = reader.next(self.conn)? {
-            // Only a run that may store states settles before its end.
-            if sparse
-                && self.end_states.is_some()
+            // The state kept here is a settled copy, and the run goes on
+            // from its own: a run from the first row settles nothing
+            // early, yet keeps this state, so the runs after a result's
+            // arrival resume from it rather than from a stored state a
+            // later row reaches back before (which would start them over
+            // from the first row each time).
+            if self.end_states.is_some()
                 && open.is_none()
                 && let Some(before) = &last
                 && matches!(&row, SessionRow::Message(message)
@@ -571,7 +575,7 @@ impl OrderedSummaryDriver<'_> {
                 open = Some(ResumeState {
                     after: Key::clone(before),
                     rows,
-                    state: rest(&mut states)?,
+                    state: settled_copy(&states)?,
                 });
             }
             let mut restart = None;
@@ -667,6 +671,12 @@ fn rest(states: &mut States) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(states)?)
 }
 
+/// The states as [`rest`] would leave them, leaving `states` as they are.
+fn settled_copy(states: &States) -> Result<Vec<u8>> {
+    let mut copy: States = serde_json::from_slice(&serde_json::to_vec(states)?)?;
+    rest(&mut copy)
+}
+
 /// Stores a run's states: those after its start are replaced by the ones
 /// it kept; of the rest, the latest few, those at every [`EVERY`]th row
 /// within the last [`DENSE_ROWS`], and those at [`EVERY`] times a power of
@@ -757,12 +767,13 @@ impl<'c> Rows<'c> {
                     "SELECT m.pk, m.id, m.session_order, m.role, m.written_by, m.prompt_kind, m.model,
                             m.at, m.words, m.stop_reason, m.duplicate_of IS NOT NULL,
                             {},
-                            coalesce(json_extract(m.attrs_json, '$.production.response_boundary_unknown'), 0) <> 0,
+                            {},
                             m.at_until, m.at_precision
                      FROM message m INDEXED BY message_session
                      WHERE m.session_pk = ?1 AND (m.session_order, m.id) > (?2, ?3)
                      ORDER BY m.session_order, m.id LIMIT ?4",
-                    crate::session_sql::own_messages("m", None)
+                    crate::session_sql::own_messages("m", None),
+                    crate::session_sql::response_boundary_unknown("m")
                 ))?
                 .query_map(
                     params![self.session_pk, self.messages.from.0, self.messages.from.1, PAGE],

@@ -672,7 +672,7 @@ fn a_silent_daemon_cannot_hold_a_hook_past_its_deadline() {
     });
     let Err(error) = crate::client::call_with_budget(
         &socket,
-        &crate::client::request("status", serde_json::json!({}), "status".into()),
+        &command_surface::RunnableRequest::new("status", serde_json::json!({}), "status"),
         Duration::from_millis(20),
     ) else {
         panic!("a silent daemon cannot answer");
@@ -1258,7 +1258,7 @@ fn three_pasted_sessions_give_one_index() {
 fn a_hook_that_cannot_reach_the_daemon_names_the_cause() {
     use std::os::unix::net::UnixListener;
     let dir = tempfile::tempdir().unwrap();
-    let request = crate::client::request("status", json!({}), "status".into());
+    let request = command_surface::RunnableRequest::new("status", json!({}), "status");
     let budget = Duration::from_millis(50);
     // Refused: no daemon listens on the socket.
     let missing = dir.path().join("missing.sock");

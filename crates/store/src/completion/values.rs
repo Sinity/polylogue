@@ -184,6 +184,31 @@ impl Reader<'_> {
         Ok(kept)
     }
 
+    /// The IDs of the sessions whose ID starts with `prefix`, in order and
+    /// at most `limit`: one range of the index on session IDs. The session
+    /// whose ID is `prefix` itself, when there is one, comes first.
+    pub fn session_ids_starting(
+        &self,
+        prefix: &str,
+        limit: u32,
+    ) -> Result<Vec<polylogue_model::SessionId>> {
+        let ids: Vec<String> = self
+            .conn()?
+            .prepare_cached(
+                "SELECT id FROM session WHERE id >= ?1 AND (?2 IS NULL OR id < ?2)
+                 ORDER BY id LIMIT ?3",
+            )?
+            .query_map(params![prefix, prefix_end(prefix), limit], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        self.check()?;
+        ids.iter()
+            .map(|id| {
+                polylogue_model::SessionId::parse(id)
+                    .map_err(|error| crate::StoreError::stored_data(error.to_string()))
+            })
+            .collect()
+    }
+
     /// The names of current saved queries that start with `prefix`, in order.
     pub fn completion_saved_names(&self, prefix: &str) -> Result<Vec<String>> {
         let current = crate::annotations::sql::current_annotation("n");

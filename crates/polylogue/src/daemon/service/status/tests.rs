@@ -295,6 +295,68 @@ fn cancelling_a_sleeping_status_wait_wakes_it() {
     });
 }
 
+/// A status reply takes each of the daemon's locks for its own read. While
+/// it waits for one, here the live spool's, it holds no other: a stop that
+/// clears the listener's record, and every other status request, go on.
+#[test]
+fn a_status_waiting_on_one_lock_holds_no_other() {
+    let daemon = crate::test_daemon::start("synthetic source");
+    let spool = daemon.daemon.live_spool.lock().unwrap();
+    std::thread::scope(|scope| {
+        let asking = scope.spawn(|| {
+            crate::test_daemon::Call::new("status", serde_json::json!({})).answer(&daemon.daemon)
+        });
+        // Long enough for the request to reach the lock it waits on.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let listener_free = daemon.daemon.web.try_lock().is_ok();
+        drop(spool);
+        let answer = asking.join().unwrap();
+        assert!(
+            listener_free,
+            "status held the listener's record while it waited for the live spool"
+        );
+        // Held up past its deadline, it answers that, as any late read does.
+        assert_eq!(
+            crate::test_answers::refusal(answer).code.as_deref(),
+            Some("deadline_exceeded")
+        );
+    });
+}
+
+/// One caught-up daemon asked over the socket and over MCP: each reply
+/// holds the same headline. Nothing is missing and nothing is degraded, so
+/// what needs attention is exactly the reply's notes (this home has no
+/// Drive authorization), and the one-line form is the first of them.
+#[test]
+fn every_client_gets_the_headline_the_daemon_composed() {
+    use crate::protocol::status::{Headline, HeadlineState};
+    let daemon = crate::test_daemon::start("synthetic source");
+    daemon.wait_for(|status| status["caught_up"] == true);
+    let answer =
+        crate::test_daemon::Call::new("status", serde_json::json!({})).answer(&daemon.daemon);
+    let notes = answer.envelope.notes.clone();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let expected = serde_json::to_value(Headline {
+        state: HeadlineState::Problem,
+        words: notes[0].clone(),
+        problems: notes.clone(),
+        line: notes[0].clone(),
+    })
+    .unwrap();
+    let socket = crate::test_answers::ok(answer);
+    assert_eq!(socket["headline"], expected, "{socket}");
+    let archive = polylogue_store::Archive::at(&daemon.daemon.archive.root);
+    let mcp = crate::mcp::tests::structured_call_as(
+        &archive,
+        "status",
+        serde_json::Map::new(),
+        "status-headline",
+    );
+    assert_eq!(mcp.value().unwrap()["headline"], expected, "{mcp:?}");
+    // The service manager's line carries the same words.
+    assert_eq!(headline(&daemon.daemon).as_deref(), Some(notes[0].as_str()));
+}
+
 #[test]
 fn verification_retains_runtime_pending_and_named_problem_outcomes() {
     let daemon = crate::test_daemon::start("synthetic source");
@@ -312,10 +374,25 @@ fn verification_retains_runtime_pending_and_named_problem_outcomes() {
     let expected_verification = found.clone();
     let checked =
         command_surface::Answer::degraded(found, vec!["synthetic storage problem".into()]);
-    let combined = with_verification(status, checked);
+    let combined = with_verification(&daemon.daemon, status, checked);
     let command_surface::Outcome::Degraded { value, missing } = combined.outcome else {
         panic!("{combined:?}");
     };
+    // The headline counts what was added to the reply after it was
+    // composed: its reasons, then its notes.
+    assert_eq!(
+        value.headline,
+        crate::protocol::status::Headline {
+            state: crate::protocol::status::HeadlineState::Problem,
+            words: "awaiting source confirmation".into(),
+            problems: vec![
+                "awaiting source confirmation".into(),
+                "synthetic storage problem".into(),
+                "synthetic runtime note".into(),
+            ],
+            line: "awaiting source confirmation (+2 more)".into(),
+        }
+    );
     assert_eq!(
         missing,
         ["awaiting source confirmation", "synthetic storage problem"]
@@ -421,7 +498,7 @@ fn status_answers_within_its_default_deadline_while_a_pass_ingests_a_large_corpu
     let total = 1 + (SESSIONS * TURNS * 2) as u64;
     let socket = daemon.daemon.address().socket;
     let status = || {
-        let request = crate::client::request(
+        let request = command_surface::RunnableRequest::new(
             "status",
             serde_json::json!({}),
             polylogue_store::user_writes::new_request_id(),
@@ -536,7 +613,7 @@ fn status_answers_while_every_reader_is_held() {
         held.recv_timeout(std::time::Duration::from_secs(10))
             .expect("every reader is held");
     }
-    let request = crate::client::request(
+    let request = command_surface::RunnableRequest::new(
         "status",
         serde_json::json!({}),
         polylogue_store::user_writes::new_request_id(),

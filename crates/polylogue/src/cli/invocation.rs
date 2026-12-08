@@ -92,7 +92,7 @@ pub(crate) const GLOBAL_OPTIONS: [GlobalOption; 12] = [
     GlobalOption {
         name: "listen",
         value: Some("ADDRESS"),
-        help: "HTTP listen address",
+        help: "HTTP listen address, or off for no web reader",
         owner: Owner::Deployment(Deployment::Listen),
     },
     GlobalOption {

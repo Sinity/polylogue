@@ -1,0 +1,187 @@
+use super::*;
+use polylogue_model::Json;
+
+fn fact(
+    root: &str,
+    id: &str,
+    kind: AnnotationKind,
+    key: Option<&str>,
+    value: Option<Json>,
+    links: &[(LinkRole, &str)],
+) -> AnnotationFact {
+    AnnotationFact {
+        id: id.into(),
+        root: root.into(),
+        kind,
+        key: key.map(str::to_owned),
+        value,
+        author: Author::Operator,
+        via: Channel::Cli,
+        machine: "synthetic".into(),
+        created_at: Some(Timestamp::parse_rfc3339("2026-01-02T03:04:05Z").unwrap()),
+        valid_until: None,
+        links: links
+            .iter()
+            .map(|(role, reference)| AnnotationLink {
+                role: *role,
+                reference: Reference::parse(reference).unwrap(),
+                seen_hash: None,
+                quote: None,
+            })
+            .collect(),
+    }
+}
+
+fn page(
+    root: &str,
+    id: &str,
+    name: &str,
+    title: &str,
+    bases: &[(LinkRole, &str)],
+) -> AnnotationFact {
+    fact(
+        root,
+        id,
+        AnnotationKind::Page,
+        Some(name),
+        Some(serde_json::json!({"title": title, "layout": "linear", "brief": "contents"})),
+        bases,
+    )
+}
+
+fn slot(id: &str, page: &str, position: &str) -> AnnotationFact {
+    fact(
+        id,
+        id,
+        AnnotationKind::Slot,
+        None,
+        Some(serde_json::json!({"position": position, "mode": "current"})),
+        &[
+            (LinkRole::SlotOf, page),
+            (LinkRole::About, "session:codex:subject"),
+        ],
+    )
+}
+
+fn withdrawal(id: &str, target: &str) -> AnnotationFact {
+    fact(
+        id,
+        id,
+        AnnotationKind::Withdrawal,
+        None,
+        None,
+        &[(LinkRole::Withdraws, target)],
+    )
+}
+
+fn named(conn: &Connection, text: &str) -> Result<Option<StoredPage>> {
+    let Reference::Page(reference) = Reference::parse(text).unwrap() else {
+        panic!("{text} is not a page reference")
+    };
+    lookup(conn, &reference)
+}
+
+fn archive(facts: &[AnnotationFact]) -> Connection {
+    let conn = crate::authored_records::test_db::archive();
+    apply(&conn, facts, 1).unwrap();
+    conn
+}
+
+#[test]
+fn a_page_resolves_by_root_by_name_and_by_the_name_it_carried_before_a_rename() {
+    let conn = archive(&[
+        page("p1", "p1", "flaky-ci", "Flaky CI", &[]),
+        page(
+            "p1",
+            "p2",
+            "friday-ci",
+            "Friday CI",
+            &[(LinkRole::Revises, "annotation:p1@p1")],
+        ),
+    ]);
+    let current = named(&conn, "page:friday-ci").unwrap().unwrap();
+    assert_eq!(current.root, "p1");
+    assert_eq!(current.record.fact.id, "p2");
+    assert_eq!(current.name(), "friday-ci");
+    assert_eq!(current.earlier_name, None);
+    // The stored form: a reference by root resolves whatever the name is.
+    assert_eq!(named(&conn, "page:p1").unwrap().unwrap(), current);
+    let earlier = named(&conn, "page:flaky-ci").unwrap().unwrap();
+    assert_eq!(earlier.root, "p1");
+    assert_eq!(earlier.record.fact.id, "p2");
+    assert_eq!(earlier.earlier_name.as_deref(), Some("flaky-ci"));
+    // One revision of the record itself.
+    let first = named(&conn, "page:p1@p1").unwrap().unwrap();
+    assert_eq!(first.record.fact.key.as_deref(), Some("flaky-ci"));
+    assert_eq!(first.current.unwrap().fact.id, "p2");
+    assert!(matches!(
+        named(&conn, "page:p1@nowhere"),
+        Err(StoreError::NotFound(reference)) if reference == "page:p1@nowhere"
+    ));
+    assert_eq!(named(&conn, "page:not-yet").unwrap(), None);
+}
+
+#[test]
+fn a_current_page_wins_a_name_another_page_carried_earlier() {
+    let conn = archive(&[
+        page("p1", "p1", "flaky-ci", "Flaky CI", &[]),
+        page(
+            "p1",
+            "p2",
+            "friday-ci",
+            "Friday CI",
+            &[(LinkRole::Revises, "annotation:p1@p1")],
+        ),
+        page("q1", "q1", "flaky-ci", "A second page", &[]),
+    ]);
+    let found = named(&conn, "page:flaky-ci").unwrap().unwrap();
+    assert_eq!(found.root, "q1");
+    assert_eq!(found.earlier_name, None);
+}
+
+#[test]
+fn a_withdrawn_page_still_resolves_and_two_pages_of_one_name_are_ambiguous() {
+    let conn = archive(&[
+        page("p1", "p1", "flaky-ci", "Flaky CI", &[]),
+        withdrawal("w1", "annotation:p1"),
+    ]);
+    let withdrawn = named(&conn, "page:flaky-ci").unwrap().unwrap();
+    assert_eq!(withdrawn.root, "p1");
+    assert_eq!(withdrawn.current, None);
+    assert_eq!(withdrawn.record.fact.id, "p1");
+    assert_eq!(withdrawn.name(), "flaky-ci");
+
+    // Two hosts each made the first page of a name: neither is chosen.
+    let conn = archive(&[
+        page("p1", "p1", "flaky-ci", "Here", &[]),
+        page("q1", "q1", "flaky-ci", "There", &[]),
+    ]);
+    assert!(matches!(
+        named(&conn, "page:flaky-ci"),
+        Err(StoreError::Ambiguous { reference, candidates })
+            if reference == "page:flaky-ci" && candidates == ["page:p1", "page:q1"]
+    ));
+    assert_eq!(named(&conn, "page:q1").unwrap().unwrap().root, "q1");
+}
+
+#[test]
+fn a_page_places_its_current_slots_and_a_withdrawn_slot_leaves_it() {
+    let conn = archive(&[
+        page("p1", "p1", "flaky-ci", "Flaky CI", &[]),
+        page("q1", "q1", "other", "Other", &[]),
+        slot("s1", "page:p1", "V"),
+        slot("s2", "page:p1", "k"),
+        slot("s3", "page:q1", "V"),
+        withdrawal("w1", "annotation:s2"),
+    ]);
+    let ids = |root: &str| -> Vec<String> {
+        slots(&conn, root)
+            .unwrap()
+            .into_iter()
+            .map(|slot| slot.fact.id)
+            .collect()
+    };
+    assert_eq!(ids("p1"), ["s1"]);
+    assert_eq!(ids("q1"), ["s3"]);
+    assert_eq!(ids("nowhere"), Vec::<String>::new());
+}

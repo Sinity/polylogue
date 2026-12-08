@@ -44,8 +44,7 @@ fn parse_line(argv: &[&str]) -> Result<(&'static Command, command_surface::Parse
         .skip(1)
         .map(|word| (*word).to_owned())
         .collect::<Vec<_>>();
-    let parsed = crate::cli::line::parse(&words, &crate::cli::line::SavedNames::default(), false)
-        .map_err(|error| error.message)?;
+    let parsed = crate::cli::line::parse(&words, false).map_err(|error| error.message)?;
     if parsed.first == crate::cli::line::FirstWord::Command {
         return crate::cli::parse(argv);
     }
@@ -80,7 +79,8 @@ fn cli_answer(w: &test_daemon::TestDaemon, argv: &[&str], request_id: &str) -> (
         Ok(parsed) => parsed,
         Err(e) => return (Err(format!("bad_request: {e}")), None),
     };
-    let request = crate::client::request(c.name, values.request.arguments, request_id.into());
+    let request =
+        command_surface::RunnableRequest::new(c.name, values.request.arguments, request_id);
     let answer = crate::client::call_ready(&w.daemon.address(), &request).unwrap();
     let exit = answer.exit_code();
     let shown = crate::protocol::into_value(answer).map_err(|error| {

@@ -184,7 +184,7 @@ fn an_index_of_another_archive_is_replaced_by_an_empty_one() {
 /// An index file this layout did not make is replaced, and the new one
 /// says its base changed; a table no group declares keeps the index.
 #[test]
-fn an_index_of_another_layout_is_replaced_and_says_its_base_changed() {
+fn an_index_of_another_layout_is_replaced_and_says_its_tables_changed() {
     for (change, replaced) in [
         ("PRAGMA user_version=999", true),
         ("PRAGMA application_id=0", true),
@@ -208,7 +208,7 @@ fn an_index_of_another_layout_is_replaced_and_says_its_base_changed() {
         .unwrap();
         assert_eq!(marker.is_none(), replaced, "{change}");
         let expected = if replaced {
-            IndexStart::BaseChanged
+            IndexStart::TablesChanged
         } else {
             IndexStart::NoIndex
         };

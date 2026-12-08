@@ -163,6 +163,11 @@ pub struct Program {
     /// without that one default, so an answer names what its defaults hid.
     pub why_defaults: Vec<WhyClause>,
     pub page_size: u64,
+    /// The part of the selection's ordered rows the answer holds, when
+    /// `limit`, `first` or `offset` stages cut it: the keys and count
+    /// statements select only those rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<RowWindow>,
     /// `similar:`: the text to embed and rank by.
     pub near: Option<SemanticMatch>,
     /// The answer rows have their own semantic similarities to count.
@@ -180,6 +185,14 @@ pub struct Program {
     /// continues after the last row's values of these columns. Empty for a
     /// summary, which is one row.
     pub order: Vec<OrderKey>,
+}
+
+/// A cut of ordered rows: `count` rows (all when `None`) after the first
+/// `offset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct RowWindow {
+    pub offset: i64,
+    pub count: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

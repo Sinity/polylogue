@@ -424,8 +424,8 @@ fn index_opens(snapshot: &Snapshot) -> std::result::Result<(), String> {
     };
     let check = check_groups(&conn).map_err(|error| error.to_string())?;
     match check {
-        GroupCheck::BaseChanged if base_moved => return Ok(()),
-        GroupCheck::BaseChanged => return Err(named(GROUPS[0].name)),
+        GroupCheck::StartEmpty if base_moved || moved.contains("parse") => return Ok(()),
+        GroupCheck::StartEmpty => return Err(named(GROUPS[0].name)),
         GroupCheck::Current => {
             if let Some(group) = moved.first() {
                 return Err(format!(
