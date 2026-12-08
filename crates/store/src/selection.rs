@@ -1138,7 +1138,8 @@ fn identity_target(unit: Unit, values: &[Value]) -> Option<ReadTarget> {
         Unit::Messages => MessageId::parse(text(0)?).ok().map(ReadTarget::Message),
         Unit::Documents => DocumentId::parse(text(0)?).ok().map(ReadTarget::Document),
         Unit::Events => Some(ReadTarget::Event(text(0)?.to_owned())),
-        Unit::Annotations => Some(ReadTarget::Annotation {
+        // A slot is an annotation, so its row is read and withdrawn as one.
+        Unit::Annotations | Unit::Slots => Some(ReadTarget::Annotation {
             root: text(1)?.to_owned(),
             revision: text(0)?.to_owned(),
         }),

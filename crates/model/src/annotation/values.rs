@@ -77,8 +77,30 @@ record!(Condition {
 });
 record!(Method {inputs:Vec<String>,conditions:Vec<Condition>,steps:Vec<String>,expected:String,stop:Vec<String>});
 record!(SavedQuery {text:String,hash:BlobHash,denominator:Option<String>});
-record!(Page {title:String,layout:Layout,template:Option<String>});
-record!(Slot {section:String,position:serde_json::Number,mode:SlotMode,heading:Option<String>,query:Option<String>,caption:Option<String>,x:Option<serde_json::Number>,y:Option<serde_json::Number>,w:Option<serde_json::Number>,h:Option<serde_json::Number>});
+record!(Page {title:String,layout:Layout,template:Option<String>,params:Option<BTreeMap<String,String>>,brief:Brief});
+record!(Heading {
+    text: String,
+    level: u8
+});
+/// One placed item of a page. `parent` names the heading slot it sits under
+/// (`annotation:<root>`); `position` orders it among that heading's slots.
+/// What it holds is its `about` link, its `heading` or its `query`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Slot {
+    pub parent: Option<Reference>,
+    #[schemars(with = "String")]
+    pub position: authored::OrderKey,
+    pub mode: SlotMode,
+    pub form: Option<SlotForm>,
+    pub heading: Option<Heading>,
+    pub query: Option<String>,
+    pub caption: Option<String>,
+    pub x: Option<serde_json::Number>,
+    pub y: Option<serde_json::Number>,
+    pub w: Option<serde_json::Number>,
+    pub h: Option<serde_json::Number>,
+}
 record!(Role {
     instructions: String,
     harness: Origin
@@ -104,16 +126,90 @@ crate::stored_names! {
     pub enum Layout {
         Linear => "linear",
         Board => "board",
-        Wiki => "wiki",
         Table => "table",
+    }
+}
+crate::stored_names! {
+    /// How a page enters the briefs of its scope.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Brief {
+        Off => "off",
+        Contents => "contents",
+        Full => "full",
     }
 }
 crate::stored_names! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum SlotMode {
-        Follow => "follow",
+        /// The current revision of what the slot holds.
+        Current => "current",
+        /// Exactly the revision the slot names.
         Fixed => "fixed",
     }
+}
+crate::stored_names! {
+    /// How a slot shows what it holds (docs/pages.md, Forms).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SlotForm {
+        Text => "text",
+        Excerpt => "excerpt",
+        Card => "card",
+        Full => "full",
+        Table => "table",
+        List => "list",
+        Count => "count",
+        Value => "value",
+        Chart => "chart",
+        Compare => "compare",
+    }
+}
+impl SlotForm {
+    /// The default form of a slot that shows `target`, then the other forms
+    /// that kind of target takes.
+    pub fn of(target: &Reference) -> (Self, &'static [Self]) {
+        match target {
+            Reference::Annotation(_) => (Self::Text, &[Self::Card]),
+            Reference::Span { .. } | Reference::Block { .. } => (Self::Excerpt, &[Self::Card]),
+            Reference::Message(_) => (Self::Excerpt, &[Self::Card, Self::Full]),
+            Reference::MessageRange { .. } => (Self::Full, &[Self::Card]),
+            Reference::Session(_) => (Self::Card, &[Self::Full, Self::Excerpt]),
+            Reference::ToolCall(..) => (Self::Card, &[Self::Full]),
+            Reference::Attachment { .. } => (Self::Full, &[Self::Card]),
+            Reference::Result { .. } => (
+                Self::Table,
+                &[
+                    Self::List,
+                    Self::Count,
+                    Self::Chart,
+                    Self::Compare,
+                    Self::Value,
+                ],
+            ),
+            Reference::Query { .. } => (
+                Self::Table,
+                &[Self::List, Self::Count, Self::Value, Self::Chart],
+            ),
+            Reference::Page(_) => (Self::Card, &[Self::Text]),
+            Reference::File { .. } => (Self::Excerpt, &[Self::Card]),
+            Reference::Sinex(_) => (Self::Card, &[Self::Excerpt]),
+            _ => (Self::Card, &[]),
+        }
+    }
+}
+
+/// A page name: lowercase words of letters and digits joined by `-`, grouped
+/// by `/` (`morrow/architecture`).
+pub fn valid_page_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.split('/').all(|group| {
+            !group.is_empty()
+                && group.split('-').all(|word| {
+                    !word.is_empty()
+                        && word
+                            .bytes()
+                            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+                })
+        })
 }
 crate::stored_names! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -630,8 +726,47 @@ pub fn decode(
                 }
                 Value::Signal(Box::new(rule))
             }
-            ValueShape::Page => Value::Page(Box::new(parse(required()?)?)),
-            ValueShape::Slot => Value::Slot(Box::new(parse(required()?)?)),
+            ValueShape::Page => {
+                let page: Page = parse(required()?)?;
+                if page.title.is_empty() {
+                    return Err("a page needs a title".into());
+                }
+                if page.template.as_ref().is_some_and(|template| {
+                    !matches!(
+                        Reference::parse(template),
+                        Ok(Reference::Page(crate::RevisionReference {
+                            revision: Some(_),
+                            ..
+                        }))
+                    )
+                }) {
+                    return Err("a page's template must name an exact page revision".into());
+                }
+                Value::Page(Box::new(page))
+            }
+            ValueShape::Slot => {
+                let slot: Slot = parse(required()?)?;
+                if slot.heading.is_some() && slot.query.is_some() {
+                    return Err("a slot is a heading or a query, not both".into());
+                }
+                if let Some(heading) = &slot.heading
+                    && (heading.text.is_empty() || !(1..=6).contains(&heading.level))
+                {
+                    return Err("a heading needs a title and a level from 1 through 6".into());
+                }
+                if slot.query.as_ref().is_some_and(String::is_empty) {
+                    return Err("a query slot needs its query".into());
+                }
+                if slot.parent.as_ref().is_some_and(|parent| {
+                    !matches!(
+                        parent,
+                        Reference::Annotation(crate::RevisionReference { revision: None, .. })
+                    )
+                }) {
+                    return Err("a slot's parent names a heading slot as annotation:<root>".into());
+                }
+                Value::Slot(Box::new(slot))
+            }
             ValueShape::Member => match value {
                 None | Some(Json::Null) => Value::Absent,
                 Some(value) => {

@@ -742,7 +742,12 @@ impl Binder<'_> {
                             .into(),
                     ));
                 }
-                "page" => return Err(not_built("page: references (pages do not exist yet)")),
+                // Slots and links have a field of this name.
+                "page" if fields::lookup(unit, &lower).is_none() => {
+                    return Err(not_built(
+                        "a page: reference as a condition (read the page with `page:NAME read`, or list it with `pages where name:NAME`)",
+                    ));
+                }
                 "file" => {
                     return Err(not_built(
                         "file:<path>@<commit> references (commits are not a unit yet)",

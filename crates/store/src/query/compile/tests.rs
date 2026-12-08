@@ -429,7 +429,7 @@ fn not_built_what(text: &str) -> String {
 #[test]
 fn a_bare_unbuilt_unit_name_is_refused_and_a_quoted_one_searched() {
     for (text, unit) in [
-        ("pages", "pages"),
+        ("pastes", "pastes"),
         ("  prices", "prices"),
         ("commits since:1d", "commits"),
         ("attachments | count", "attachments"),
@@ -439,14 +439,17 @@ fn a_bare_unbuilt_unit_name_is_refused_and_a_quoted_one_searched() {
             other => panic!("{text}: expected the unbuilt unit, got {other:?}"),
         }
     }
-    let error = compile("pages", &opts(&[])).unwrap_err();
+    let error = compile("pastes", &opts(&[])).unwrap_err();
     assert_eq!(error.kind(), polylogue_model::Code::NotBuilt);
-    assert!(error.to_string().contains("quote it: \"pages\""), "{error}");
+    assert!(
+        error.to_string().contains("quote it: \"pastes\""),
+        "{error}"
+    );
     for text in [
-        "\"pages\"",
-        "sessions where \"pages\"",
-        "pagination",
-        "since:1d pages",
+        "\"pastes\"",
+        "sessions where \"pastes\"",
+        "pasteboard",
+        "since:1d pastes",
     ] {
         compile(text, &opts(&[])).unwrap_or_else(|error| panic!("{text}: {error}"));
     }
