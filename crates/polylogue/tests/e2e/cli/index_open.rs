@@ -29,10 +29,7 @@ fn the_daemon_reopens_the_archive_after_sigterm_and_sigkill() {
             let mut daemon = start_daemon(&env);
             wait_status(&env, |status| status["store"]["messages"] == messages);
 
-            let rows = query_rows(&cli(
-                &env,
-                &["--json", "sessions | sort by id", "--fields", "id"],
-            ));
+            let rows = query_rows(&env, &["--json", "sessions | sort by id", "--fields", "id"]);
             assert_eq!(rows["rows"], expected_rows, "{signal:?}: {rows}");
 
             let out = cli(&env, &["--json", "session:claude-code:first", "read"]);

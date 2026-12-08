@@ -211,9 +211,8 @@ fn readme_examples_run_against_morrow() {
 
     // The note lands on row 1 as the operator's decision.
     terminal.run(&env, &examples[6]);
-    let notes = super::cli::cli(&env, &["--json", "annotations"]);
     // Beside the decision the tour recorded on session #2.
-    let mut written: Vec<_> = super::cli::query_rows(&notes)["rows"]
+    let mut written: Vec<_> = super::cli::query_rows(&env, &["--json", "annotations"])["rows"]
         .as_array()
         .unwrap()
         .iter()

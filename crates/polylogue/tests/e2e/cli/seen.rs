@@ -6,8 +6,9 @@ pub(super) fn count(env: &crate::Fixture) -> u64 {
     // Any write: the writer answers it after the marks queued before it.
     let barrier = cli(env, &["set", "drive.client_id", "synthetic-client"]);
     assert!(barrier.status.success(), "{barrier:?}");
-    let output = cli(env, &["--json", "annotations where kind:seen"]);
-    query_rows(&output)["count"].as_u64().unwrap()
+    query_rows(env, &["--json", "annotations where kind:seen"])["count"]
+        .as_u64()
+        .unwrap()
 }
 
 #[test]

@@ -202,11 +202,10 @@ fn hermes_observer_keeps_events_and_rebuilds_without_conversations() {
                 .unwrap()
                 .contains("synthetic-later-value")
         );
-        let missing = cli(&env, &["--json", "events where text:no-such-text"]);
-        assert_eq!(query_rows(&missing)["count"], 0, "{missing:?}");
+        let missing = query_rows(&env, &["--json", "events where text:no-such-text"]);
+        assert_eq!(missing["count"], 0, "{missing}");
         for unit in ["sessions", "messages"] {
-            let out = cli(&env, &["--json", unit]);
-            assert_eq!(query_rows(&out)["count"], 0);
+            assert_eq!(query_rows(&env, &["--json", unit])["count"], 0);
         }
         assert_eq!(std::fs::read_to_string(&source).unwrap(), raw);
         let pool =
@@ -240,8 +239,7 @@ fn hermes_observer_keeps_events_and_rebuilds_without_conversations() {
 }
 
 fn hermes_event_rows(env: &crate::Fixture) -> serde_json::Value {
-    let out = cli(env, &["--json", "events where source:hermes | sort by id"]);
-    query_rows(&out)
+    query_rows(env, &["--json", "events where source:hermes | sort by id"])
 }
 fn count_kind(rows: &serde_json::Value, kind: &str) -> usize {
     rows["rows"]
@@ -337,8 +335,7 @@ fn hermes_verification_restart_and_rebuild_agree() {
         assert!(observations.contains(&1) && observations.contains(&3));
         assert!(!observations.contains(&2));
         for unit in ["sessions", "messages"] {
-            let out = cli(&env, &["--json", unit]);
-            assert_eq!(query_rows(&out)["count"], 0);
+            assert_eq!(query_rows(&env, &["--json", unit])["count"], 0);
         }
         final_rows
     };
@@ -439,8 +436,7 @@ fn hermes_atif_documents_preserve_roles_unknown_media_and_ordered_parts() {
         );
     }
     for unit in ["sessions", "messages", "tool_calls"] {
-        let out = cli(&env, &["--json", unit]);
-        assert_eq!(query_rows(&out)["count"], 0);
+        assert_eq!(query_rows(&env, &["--json", unit])["count"], 0);
     }
     assert_eq!(std::fs::read(&source).unwrap(), raw);
     let pool = polylogue_store::ReadPool::open(&polylogue_store::Archive::at(&archive)).unwrap();

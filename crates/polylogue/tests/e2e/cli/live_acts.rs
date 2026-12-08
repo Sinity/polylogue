@@ -109,7 +109,7 @@ fn hosted_start_reports_the_harness_exit_and_records_why_it_ended() {
     );
 
     let ended = || {
-        query_rows(&cli(
+        query_rows(
             &env,
             &[
                 "--json",
@@ -117,7 +117,7 @@ fn hosted_start_reports_the_harness_exit_and_records_why_it_ended() {
                 "session,kind,data",
                 "events where kind:registry_hosted_ended",
             ],
-        ))
+        )
     };
     wait_status(&env, |_| ended()["count"] == 1);
     let events = ended();
@@ -539,24 +539,8 @@ fn delivery_outcome(env: &crate::Fixture, delivery: &str) -> Value {
         if status["pending_writes"]["delivery_outcomes"] != 0 {
             return false;
         }
-        let out = cli(
-            env,
-            &[
-                "--json",
-                &format!("deliveries where id:{delivery}"),
-                "--fields",
-                "id,outcome",
-            ],
-        );
-        // The receipt also appends a hook event. The listing can see it
-        // pending after the status snapshot reported the archive caught up.
-        let answer: command_surface::Answer<Value> = serde_json::from_slice(&out.stdout)
-            .unwrap_or_else(|error| panic!("invalid delivery listing: {error}: {out:?}"));
-        if matches!(&answer.outcome, command_surface::Outcome::Degraded { .. }) {
-            assert_eq!(out.status.code(), Some(i32::from(answer.exit_code())));
-            return false;
-        }
-        rows = Some(query_rows(&out)["rows"].clone());
+        let query = format!("deliveries where id:{delivery}");
+        rows = Some(query_rows(env, &["--json", &query, "--fields", "id,outcome"])["rows"].clone());
         true
     });
     rows.unwrap()
@@ -692,7 +676,7 @@ fn a_start_retried_after_a_crash_before_its_answer_submits_no_second_turn() {
     );
     std::fs::write(root.path().join("release-first-turn"), "").unwrap();
     assert_eq!(first_turns(root.path()), 1);
-    let started = cli(
+    let rows = query_rows(
         &env,
         &[
             "--json",
@@ -700,8 +684,8 @@ fn a_start_retried_after_a_crash_before_its_answer_submits_no_second_turn() {
             "--fields",
             "id,recipient",
         ],
-    );
-    let rows = query_rows(&started)["rows"].clone();
+    )["rows"]
+        .clone();
     assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
     assert_eq!(rows[0]["recipient"], reply["session"], "{rows}");
 }
