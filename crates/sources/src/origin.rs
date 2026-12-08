@@ -1367,6 +1367,17 @@ pub fn conversation_session(url: &str) -> Option<polylogue_model::SessionId> {
         .flatten()
 }
 
+/// The provider page that shows a session's conversation, for an origin
+/// that declares one: the inverse of [`conversation_session`], and only an
+/// address that reads back as the same session.
+pub fn conversation_url(session: &polylogue_model::SessionId) -> Option<String> {
+    let text = session.to_string();
+    let (origin, id) = text.split_once(':')?;
+    let web = by_name(origin)?.web.as_ref()?;
+    let url = format!("https://{}/{}/{id}", web.hosts.first()?, web.path);
+    (conversation_session(&url).as_ref() == Some(session)).then_some(url)
+}
+
 /// `url` with its host in lower case, when its authority is a bare host
 /// name: no user information before the host (`https://u@chatgpt.com/…`
 /// shows one host and may go to another), no port, no trailing dot, and no

@@ -459,7 +459,8 @@ pub(super) fn page(
             (Walk::resume(reader, starts, place)?, opened.direction)
         }
     };
-    let header = super::session::header(reader, seed, target, options, operation)?;
+    let mut header = super::session::header(reader, seed, target, options, operation)?;
+    header.figures = super::session::figures(reader, seed, options, operation)?;
     let mut used = serde_json::to_vec(&header).map_or(0, |bytes| bytes.len());
     let mut tokens = 0;
     // The steps of the page in walk order, and the places it starts and ends.
@@ -569,6 +570,7 @@ pub(super) fn stream(
     let mut walk = Walk::start(reader, starts(reader, seed)?);
     let mut header =
         super::session::header(reader, seed, &request.target, &request.options, operation)?;
+    header.figures = super::session::figures(reader, seed, &request.options, operation)?;
     header.snapshot = Some(Box::new(snapshot));
     header.options = Some(Box::new(request.options.clone()));
     let token = reader.scope_token();
