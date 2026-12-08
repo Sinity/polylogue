@@ -183,3 +183,43 @@ fn html_opens_the_rows_a_cell_holds() {
         "{table}"
     );
 }
+
+#[test]
+fn html_links_a_hit_to_its_message_and_names_the_session_it_is_in() {
+    let data = json!({
+        "columns": [{"name": "id", "kind": "text", "reference": "session"}],
+        "rows": [
+            {"id": "claude-code:parent",
+             "snippet": {"text": "use chrono", "marks": [[4, 10]], "session": "claude-code:parent", "message": "claude-code:m1"}},
+            {"id": "claude-code:parent",
+             "snippet": {"text": "survey crates", "marks": [], "session": "claude-code:child", "message": "claude-code:m2"}},
+        ],
+        "count": 2,
+    });
+    let mut out = vec![];
+    linked_html(&data, &mut out, &|column, value| {
+        let id = value.as_str()?;
+        let id = id.replace(':', "%3A");
+        match column["reference"].as_str()? {
+            "session" => Some(format!("/s/{id}")),
+            "hit" => Some(format!("/m/{id}?around=3")),
+            _ => None,
+        }
+    })
+    .unwrap();
+    let table = String::from_utf8(out).unwrap();
+    assert!(
+        table.contains(
+            "<td><a href=\"/m/claude-code%3Am1?around=3\">use <mark>chrono</mark></a></td>"
+        ),
+        "{table}"
+    );
+    // A hit in a session the row folds in says where it is.
+    assert!(
+        table.contains(concat!(
+            "<td><a href=\"/m/claude-code%3Am2?around=3\">survey crates</a> ",
+            "<span class=\"hit-session\">↳ in <a href=\"/s/claude-code%3Achild\">session:claude-code:child</a></span></td>"
+        )),
+        "{table}"
+    );
+}

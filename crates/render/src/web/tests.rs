@@ -3,7 +3,7 @@ use command_surface::{FailureKind, JsonSchema, OperationDeclarations, OperationS
 use polylogue_model::missing::MissingKind;
 use polylogue_model::{ReadPosition, Timestamp, read::*};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
 #[derive(Serialize, Deserialize, JsonSchema)]
 struct Arguments {
@@ -364,4 +364,28 @@ fn the_view_switcher_offers_only_views_the_target_can_be_read_in() {
         offered_views("annotation:n1@n1", record(), View::Overview),
         ["transcript", "overview"]
     );
+}
+
+#[test]
+fn the_query_field_shows_the_selection_as_sent_and_only_a_session_has_places() {
+    let request = RunnableRequest::new(
+        "read",
+        json!({"selection": "messages where \"rate limit\"", "view": "transcript"}),
+        "synthetic",
+    );
+    let output = read(&page(), &read_table(), &request, |_| Ok("/rows".into())).unwrap();
+    assert!(
+        output.contains("value=\"messages where &quot;rate limit&quot;\""),
+        "{output}"
+    );
+    // The synthetic page is a session reading.
+    assert!(output.contains("<nav class=\"read-jumps\""), "{output}");
+    assert!(
+        output.contains("<a href=\"/s/test%3Asession?view=transcript&amp;last=20\">Latest</a>"),
+        "{output}"
+    );
+    let mut message = page();
+    message.document.header.target = "message:test:session:message".into();
+    let output = read(&message, &read_table(), &request, |_| Ok("/rows".into())).unwrap();
+    assert!(!output.contains("read-jumps"), "{output}");
 }

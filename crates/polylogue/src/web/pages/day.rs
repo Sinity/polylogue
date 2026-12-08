@@ -43,8 +43,9 @@ pub fn day(date: jiff::civil::Date, replies: &[Value; 4]) -> String {
     );
     let _ = write!(
         body,
-        "<h2>Sessions</h2>{}{}",
+        "<h2>Sessions</h2>{}{}{}",
         rows_or_none(sessions),
+        next_results(&queries[0], None, sessions),
         line(&queries[0])
     );
     let _ = write!(
@@ -62,8 +63,9 @@ pub fn day(date: jiff::civil::Date, replies: &[Value; 4]) -> String {
     );
     let _ = write!(
         body,
-        "<h2>This day in other years</h2>{}{}",
+        "<h2>This day in other years</h2>{}{}{}",
         rows_or_none(other_years),
+        next_results(&queries[3], None, other_years),
         line(&queries[3])
     );
     layout(

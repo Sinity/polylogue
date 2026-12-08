@@ -1,4 +1,6 @@
 use super::*;
+/// The sessions Home lists, and the page size its continuation keeps.
+pub const RECENT_SESSIONS: u64 = 30;
 
 /// `/`: the overview bare `polylogue` shows, and the latest sessions.
 pub fn home(status: &Value, sessions: &Value) -> String {
@@ -43,6 +45,6 @@ pub fn home(status: &Value, sessions: &Value) -> String {
         "</dl><p><a href=\"/search?q=documents\">Browse Documents</a></p><h2>Latest sessions</h2>",
     );
     body.push_str(&rows_or_none(sessions));
-    body.push_str(&next_results("sessions", sessions));
+    body.push_str(&next_results("sessions", Some(RECENT_SESSIONS), sessions));
     layout("Overview", "", "polylogue", &body)
 }

@@ -101,7 +101,8 @@ fn filled() -> TestArchive {
 }
 
 pub(super) fn settled(w: &TestArchive) {
-    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let report = w.writer.flush().unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
     w.writer.derive().unwrap();
     w.writer.finish_search().unwrap();
 }
