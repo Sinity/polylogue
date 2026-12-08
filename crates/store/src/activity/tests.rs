@@ -1,4 +1,5 @@
 use super::*;
+use rusqlite::StatementStatus;
 use std::cell::{Cell, RefCell};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -195,24 +196,38 @@ fn slow_profiles_count_the_work_of_each_cached_execution() {
         statement.get_status(StatementStatus::VmStep) as u32
     };
 
-    conn.trace_v2(
-        TraceEventCodes::SQLITE_TRACE_STMT | TraceEventCodes::SQLITE_TRACE_PROFILE,
-        Some(|event| {
-            // Keep the native event sequence and supply exact elapsed inputs
-            // to cover the time threshold without sleeping in the test.
-            let event = match event {
-                TraceEvent::Profile(statement, _) => {
-                    TraceEvent::Profile(statement, DURATION.with(Cell::get))
-                }
-                event => event,
-            };
-            trace_statement::<0>(event, |connection, sql, elapsed, counters| {
-                report_slow_statement(connection, sql, elapsed, counters);
-                REPORTS
-                    .with_borrow_mut(|reports| reports.push((sql.to_owned(), elapsed, counters)));
-            });
-        }),
-    );
+    // The store's own hook, with exact elapsed inputs to cover the time
+    // threshold without sleeping in the test.
+    install_hook(&conn, profiled_with_set_duration);
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn profiled_with_set_duration(
+        event: std::ffi::c_uint,
+        state: *mut std::ffi::c_void,
+        stmt: *mut std::ffi::c_void,
+        _: *mut std::ffi::c_void,
+    ) -> std::ffi::c_int {
+        // SAFETY: as in `traced`.
+        let state = unsafe { &mut *state.cast::<ConnectionTrace>() };
+        let stmt = stmt.cast::<ffi::sqlite3_stmt>();
+        match event {
+            ffi::SQLITE_TRACE_STMT => statement_started(state, stmt),
+            ffi::SQLITE_TRACE_PROFILE => {
+                statement_ended(
+                    state,
+                    stmt,
+                    DURATION.with(Cell::get),
+                    |connection, sql, elapsed, counters| {
+                        report_slow_statement(connection, sql, elapsed, counters);
+                        REPORTS.with_borrow_mut(|reports| {
+                            reports.push((sql.to_owned(), elapsed, counters))
+                        });
+                    },
+                );
+            }
+            _ => {}
+        }
+        0
+    }
 
     for (run, duration) in [(1, 1_000), (2, 999), (3, 1_250)] {
         DURATION.set(Duration::from_millis(duration));
@@ -286,4 +301,88 @@ fn statement_counters_crossing_unsigned_wrap_still_report_the_delta() {
             vm_steps: 10,
         }
     );
+}
+
+type Hook = unsafe extern "C" fn(
+    std::ffi::c_uint,
+    *mut std::ffi::c_void,
+    *mut std::ffi::c_void,
+    *mut std::ffi::c_void,
+) -> std::ffi::c_int;
+
+/// Puts `hook` in place of the store's on a connection traced as a writer.
+#[allow(unsafe_code)]
+fn install_hook(conn: &rusqlite::Connection, hook: Hook) {
+    trace_statements(conn, Connection::Writer);
+    // SAFETY: the state is the connection's client data, as for `traced`.
+    unsafe {
+        let db = conn.handle();
+        let state = ffi::sqlite3_get_clientdata(db, TRACE_STATE.as_ptr());
+        ffi::sqlite3_trace_v2(
+            db,
+            (ffi::SQLITE_TRACE_STMT | ffi::SQLITE_TRACE_PROFILE) as std::ffi::c_uint,
+            Some(hook),
+            state,
+        );
+    }
+}
+
+/// How many times the hook read a statement's text on `conn`.
+#[allow(unsafe_code)]
+fn texts_read(conn: &rusqlite::Connection) -> u64 {
+    // SAFETY: the state is the connection's client data, as for `traced`.
+    unsafe {
+        let state = ffi::sqlite3_get_clientdata(conn.handle(), TRACE_STATE.as_ptr());
+        (*state.cast::<ConnectionTrace>()).texts_read
+    }
+}
+
+/// A prepared statement's text is read from SQLite once, at its first
+/// execution, and every execution is still recorded under it; a statement
+/// prepared later, at a handle another statement had, is recorded under its
+/// own text.
+#[test]
+fn a_statement_text_is_read_once_per_prepared_statement() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    // The text the running thread's record holds for the running statement.
+    conn.create_scalar_function(
+        "running_sql",
+        0,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+        |_| {
+            Ok(RECORD.with(|record| {
+                let state = record.state.locked();
+                state
+                    .statements
+                    .last()
+                    .map(|running| running.sql.to_string())
+            }))
+        },
+    )
+    .unwrap();
+    trace_statements(&conn, Connection::Writer);
+    let read_before = texts_read(&conn);
+    let finished_before = writer_statements().statements;
+    const CACHED: &str = "SELECT running_sql(), 'cached'";
+    for _ in 0..5 {
+        let text: String = conn
+            .prepare_cached(CACHED)
+            .unwrap()
+            .query_row([], |row| row.get(0))
+            .unwrap();
+        assert_eq!(text, CACHED);
+    }
+    assert_eq!(
+        (
+            texts_read(&conn) - read_before,
+            writer_statements().statements - finished_before
+        ),
+        (1, 5)
+    );
+    for n in 0..20 {
+        let sql = format!("SELECT running_sql(), {n}");
+        let text: String = conn.query_row(&sql, [], |row| row.get(0)).unwrap();
+        assert_eq!(text, sql);
+    }
+    assert_eq!(texts_read(&conn) - read_before, 21);
 }
