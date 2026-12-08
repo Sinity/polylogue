@@ -1309,3 +1309,46 @@ fn recency_sort_keeps_a_source_order_condition() {
         );
     }
 }
+
+/// A read stopped while the index reads a row for ranking is a stopped
+/// read, at whichever step it stops: the interrupt reaches the statement
+/// the index runs for itself as well as the search's own.
+#[test]
+fn a_search_stopped_inside_the_index_is_a_stopped_read() {
+    use crate::{cancellation::Cancellation, read::limit::ReadLimit};
+    let fixture = many_hits(512, false);
+    let pool = fixture.reads().unwrap();
+    let program = crate::query::compile("messages where needle", &options_for_search()).unwrap();
+    for stop_at in (200..6000u64).step_by(7) {
+        let cancellation = Cancellation::default();
+        let limit = ReadLimit::without_deadline(cancellation.clone());
+        let outcome = limit.scope(|| {
+            let reader = pool.reader().unwrap();
+            let steps = Arc::new(AtomicU64::new(0));
+            let (counter, stop) = (Arc::clone(&steps), cancellation.clone());
+            let conn = reader.conn().unwrap();
+            conn.progress_handler(
+                1,
+                Some(move || {
+                    let reached = counter.fetch_add(1, Ordering::Relaxed) + 1 == stop_at;
+                    if reached {
+                        stop.cancel();
+                    }
+                    reached
+                }),
+            )
+            .unwrap();
+            let outcome = reader
+                .query_page(&program, None)
+                .map(|page| page.rows.len());
+            conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+            (outcome, steps.load(Ordering::Relaxed))
+        });
+        match outcome {
+            (Err(SelectionError::Store(crate::StoreError::ReadCancelled)), _) => {}
+            // The page was complete before the step was reached.
+            (Ok(_), steps) if steps < stop_at => {}
+            other => panic!("stopped at step {stop_at}: {other:?}"),
+        }
+    }
+}
