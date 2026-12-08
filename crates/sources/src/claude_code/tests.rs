@@ -1383,3 +1383,143 @@ fn prompt_writers_follow_what_the_harness_records() {
         ]
     );
 }
+
+/// Text an agent or the harness composed is theirs when it arrives as a
+/// user turn, also where the record calls the turn typed: a side agent's
+/// note, another session's or a teammate's message, the plan a session
+/// starts from, a shell escape's output, the summary an older version wrote
+/// without its flag. Pasted material inside a person's own message stays
+/// the person's.
+#[test]
+fn user_turns_an_agent_or_the_harness_composed_carry_that_writer() {
+    use polylogue_model::WrittenBy;
+    let prompt = |uuid: &str, text: &str, extra: Json| {
+        let mut record = json!({"type":"user","uuid":uuid,"sessionId":"s1","parentUuid":null,
+                                "entrypoint":"cli","message":{"role":"user","content":text}});
+        for (key, value) in extra.as_object().unwrap() {
+            record[key] = value.clone();
+        }
+        record
+    };
+    let typed = json!({"promptSource":"typed","origin":{"kind":"human"}});
+    let records = [
+        prompt(
+            "side-note",
+            "Here is a note offered by a side agent:\n\n> Heads up: the check is still red.",
+            typed.clone(),
+        ),
+        prompt(
+            "peer",
+            "Another Claude session sent a message:\n<teammate-message teammate_id=\"fixer\">Done.</teammate-message>",
+            json!({}),
+        ),
+        prompt(
+            "teammate",
+            "<teammate-message teammate_id=\"fixer\" color=\"blue\">Task 3 is complete.</teammate-message>",
+            json!({}),
+        ),
+        prompt(
+            "team-notice",
+            "<teammate-message teammate_id=\"system\">\n{\"type\":\"teammate_terminated\"}\n</teammate-message>",
+            json!({}),
+        ),
+        prompt(
+            "plan",
+            "Implement the following plan:\n\n# Faster index\n\nBuild it in one pass.",
+            json!({"planContent":"# Faster index\n\nBuild it in one pass."}),
+        ),
+        prompt(
+            "shell-output",
+            "<bash-stdout>On branch main</bash-stdout><bash-stderr></bash-stderr>",
+            json!({}),
+        ),
+        prompt("placeholder", "(no content)", json!({})),
+        prompt(
+            "old-summary",
+            "This session is being continued from a previous conversation that ran out of context. The conversation is summarized below:\nAnalysis: the tests pass.",
+            json!({}),
+        ),
+        prompt(
+            "pasted",
+            "what does this mean?\n\nHere is a note offered by a side agent:\n\n> Heads up",
+            typed.clone(),
+        ),
+        prompt(
+            "typed-plan",
+            "Implement the following plan:\n\n# Faster index",
+            typed,
+        ),
+    ];
+    let step = run(
+        &main_file("s1"),
+        &mut ParserState::default(),
+        &jsonl(&records),
+        0,
+    )
+    .unwrap();
+    let writers: Vec<_> = final_messages(&[step])
+        .iter()
+        .map(|m| {
+            (
+                m.id.native().as_str().to_owned(),
+                WrittenBy::of(m),
+                m.prompt_kind,
+            )
+        })
+        .collect();
+    let expected = [
+        ("side-note", WrittenBy::Model, PromptKind::Model),
+        ("peer", WrittenBy::Model, PromptKind::Model),
+        ("teammate", WrittenBy::Model, PromptKind::Model),
+        ("team-notice", WrittenBy::Harness, PromptKind::Harness),
+        ("plan", WrittenBy::Model, PromptKind::Model),
+        ("shell-output", WrittenBy::Harness, PromptKind::Harness),
+        ("placeholder", WrittenBy::Harness, PromptKind::Harness),
+        (
+            "old-summary",
+            WrittenBy::Harness,
+            PromptKind::CompactionSummary,
+        ),
+        ("pasted", WrittenBy::Human, PromptKind::Prose),
+        ("typed-plan", WrittenBy::Human, PromptKind::Prose),
+    ]
+    .map(|(id, writer, kind)| (id.to_owned(), writer, Some(kind)));
+    assert_eq!(writers, expected);
+}
+
+/// A run without a terminal took its prompts from the program that started
+/// it, so their writer is unknown. Versions that record no prompt source
+/// show such a run by the SDK entry point, and before that by the first
+/// prompt queued at the head of the file. A terminal session that happens
+/// to open with a queued prompt keeps its person.
+#[test]
+fn prompts_of_a_run_without_a_terminal_have_an_unknown_writer() {
+    use polylogue_model::WrittenBy;
+    let enqueue = json!({"type":"queue-operation","operation":"enqueue","sessionId":"s1",
+                         "timestamp":"2026-01-01T00:00:00Z","content":"Classify this title."});
+    let prompt = |entry: Option<&str>| {
+        let mut record = json!({"type":"user","uuid":"p1","sessionId":"s1","parentUuid":null,
+                                "message":{"role":"user","content":"Classify this title."}});
+        if let Some(entry) = entry {
+            record["entrypoint"] = json!(entry);
+        }
+        record
+    };
+    let writer = |records: &[Json]| {
+        let step = run(
+            &main_file("s1"),
+            &mut ParserState::default(),
+            &jsonl(records),
+            0,
+        )
+        .unwrap();
+        let messages = final_messages(&[step]);
+        (WrittenBy::of(&messages[0]), messages[0].prompt_kind)
+    };
+    let unknown = (WrittenBy::Unknown, None);
+    let person = (WrittenBy::Human, Some(PromptKind::Prose));
+    assert_eq!(writer(&[prompt(Some("sdk-py"))]), unknown);
+    assert_eq!(writer(&[enqueue.clone(), prompt(None)]), unknown);
+    assert_eq!(writer(&[enqueue, prompt(Some("cli"))]), person);
+    assert_eq!(writer(&[prompt(None)]), person);
+}
