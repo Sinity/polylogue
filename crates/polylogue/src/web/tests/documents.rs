@@ -229,3 +229,28 @@ fn document_previous_pages_restore_unicode_body_fragments() {
         assert_reader_navigation(&html, &restored);
     });
 }
+
+/// A short session reference in the API's selection and in a reader route
+/// reads the session it is the start of, as it does over the socket.
+#[test]
+fn a_short_session_reference_reads_its_session_over_http() {
+    let r = reader();
+    rt().block_on(async {
+        let (status, _, raw) = send(
+            &r,
+            authed(get("/api/v1/rows?selection=claude-code%3As&steps=read"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        let answer: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            answer["document"]["header"]["target"], "session:claude-code:s1",
+            "{raw}"
+        );
+        let (status, _, html) = send_html(&r, "/s/claude-code%3As").await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(html.contains("session:claude-code:s1"), "{html}");
+    });
+}
