@@ -67,16 +67,12 @@ fn fixture(root: &Path, harness: &str, script: &str) -> (crate::Fixture, super::
     let program = bin.join(harness);
     std::fs::write(&program, script).unwrap();
     std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let path = std::env::join_paths(
-        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-    )
-    .unwrap();
     // A runtime directory too long for a socket address, shared by the
     // daemon and its clients.
     let env = crate::Fixture::new(&root.join("archive"), &home, &root.join("config"))
         .with_runtime(root.join("runtime").join("r".repeat(108)));
     let mut command = env.command();
-    command.env("PATH", path);
+    command.env("PATH", env.path_with(&bin));
     let daemon = start_daemon_with(&env, command);
     wait_status(&env, |status| status["store"]["messages"] == 1);
     (env, daemon)
@@ -171,6 +167,16 @@ printf '%s\n' '{"type":"result"}'
     assert_eq!(started.status.code(), Some(0), "{started:?}");
     let started = json(&started);
     let hosted = started["session"].as_str().unwrap();
+    // While anything the daemon stored is not read yet, a session with no
+    // live events is unsettled, not ended: it may be a session whose events
+    // are among what is unread, and a send reports it `session_unsettled`
+    // instead of skipping it. The start stored the new session's events, so
+    // the send waits until the daemon has read them and caught up.
+    wait_status(&env, |status| {
+        status["running"]["sessions"]
+            .as_array()
+            .is_some_and(|sessions| sessions.iter().any(|session| session["session"] == hosted))
+    });
     let out = printed_cli(
         &env,
         &format!(
@@ -188,7 +194,8 @@ printf '%s\n' '{"type":"result"}'
             "session": "claude-code:s1",
             "reason": {"kind": "session_not_running", "state": "ended"},
             "line": "polylogue claude-code:s1 send continue"
-        }])
+        }]),
+        "{report}"
     );
     assert_eq!(report["reached"].as_array().unwrap().len(), 1);
     assert_eq!(report["reached"][0]["deliveries"][0]["session"], hosted);
@@ -942,4 +949,30 @@ fn a_script_starts_no_session() {
     );
     // The agent's start gets as far as the harness, which exits.
     assert_eq!(cli(&env, &args).status.code(), Some(4));
+}
+
+/// A fixture's processes find by name only the tools it lists and the
+/// harnesses it stands in for. Starting a harness with no stand-in fails as
+/// not found: it can never reach a harness installed on the host, with its
+/// real sessions and quota. A change that lets the host's `PATH` in makes
+/// this start succeed, or fail some other way, on a host that has `codex`.
+#[test]
+fn a_harness_the_fixture_does_not_stand_in_for_is_not_found() {
+    let root = tempfile::tempdir().unwrap();
+    // The stand-in is for `claude`; `codex` has none.
+    let (env, _daemon) = fixture(root.path(), "claude", "#!/bin/sh\nexit 0\n");
+    for tool in ["claude", "codex", "gemini"] {
+        assert!(
+            !env.tools().join(tool).exists(),
+            "{tool} is among the fixture's tools"
+        );
+    }
+    let out = cli(&env, &["--json", "start", "Begin", "--in", "codex"]);
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
+    let error = &json(&out)["error"];
+    assert_eq!(error["kind"], "io", "{out:?}");
+    assert_eq!(
+        error["message"],
+        "codex_app_server: No such file or directory (os error 2)"
+    );
 }

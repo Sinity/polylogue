@@ -898,11 +898,7 @@ fn terminal_resume_without_recorded_directory_is_refused_with_exit_3() {
     )
     .unwrap();
     std::fs::set_permissions(claude, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let path = std::env::join_paths(
-        std::iter::once(bin.clone())
-            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-    )
-    .unwrap();
+    let path = env.path_with(&bin);
     let mut daemon = env.command();
     daemon.env("PATH", &path);
     let _daemon = start_daemon_with(&env, daemon);

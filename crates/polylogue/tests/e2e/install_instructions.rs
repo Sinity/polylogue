@@ -15,11 +15,14 @@ fn run(root: &Path, harness: &str, extra: &[&str]) -> std::process::Output {
         fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let mut path = std::ffi::OsString::from(&stubs);
-    path.push(":");
-    path.push(std::env::var_os("PATH").unwrap_or_default());
-    crate::command(root)
-        .env("PATH", path)
+    let fixture = crate::Fixture::new(
+        &root.join("archive"),
+        &root.join("home"),
+        &root.join("config"),
+    );
+    fixture
+        .command()
+        .env("PATH", fixture.path_with(&stubs))
         .env("CLAUDE_CONFIG_DIR", root.join("custom claude"))
         .env("CODEX_HOME", root.join("custom codex"))
         .args(["install", harness, "--instructions"])
