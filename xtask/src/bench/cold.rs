@@ -280,7 +280,6 @@ const UNREAD: &[&str] = &[
     "files_read_again",
     "new_lines_not_read",
     "index_building",
-    "sessions_rebuilt",
 ];
 
 /// Whether status shows the watched folders being checked.

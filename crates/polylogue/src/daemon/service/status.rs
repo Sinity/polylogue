@@ -155,10 +155,7 @@ fn shows_catch_up(missing: &[Missing]) -> bool {
     missing.iter().any(|item| {
         matches!(
             item.kind,
-            MissingKind::FilesNotRead
-                | MissingKind::FilesReadAgain
-                | MissingKind::IndexBuilding
-                | MissingKind::SessionsRebuilt
+            MissingKind::FilesNotRead | MissingKind::FilesReadAgain | MissingKind::IndexBuilding
         )
     })
 }
@@ -367,9 +364,7 @@ pub(crate) fn with_time_left(
             MissingKind::IndexBuilding => left.left_seconds,
             MissingKind::SessionDetails => left.of_kind(WorkKind::SessionDetails),
             MissingKind::SearchText => left.of_kind(WorkKind::Search),
-            MissingKind::SessionsRebuilt | MissingKind::LiveStates => {
-                left.of_kind(WorkKind::Recompute)
-            }
+            MissingKind::LiveStates => left.of_kind(WorkKind::Recompute),
             _ => None,
         };
         if let Some(found) = estimate {
