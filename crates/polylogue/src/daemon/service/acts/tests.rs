@@ -1369,7 +1369,10 @@ fn a_live_recompute_resumes_no_queued_message_to_a_running_session() {
         (LiveState::Ended, true),
         "the recompute leaves only the transcript's growth"
     );
-    assert_eq!(super::queued_run(Some(&wiped), ended_at), QueuedRun::Wait);
+    assert_eq!(
+        super::queued_run(&d.daemon, &s1(), Some(&wiped), ended_at),
+        QueuedRun::Wait
+    );
     // The first run ends at the clock's 10:20; the session is resumed by
     // hand a minute later.
     std::fs::write(work.path().join("go"), "").unwrap();
@@ -1391,7 +1394,7 @@ fn a_live_recompute_resumes_no_queued_message_to_a_running_session() {
         .as_millisecond();
     d.wait_for(|_| state().is_some_and(|s| s.facts.last_at == Some(resumed_by_hand)));
     assert_eq!(
-        super::queued_run(state().as_ref(), ended_at),
+        super::queued_run(&d.daemon, &s1(), state().as_ref(), ended_at),
         QueuedRun::Hook
     );
     until(&d, || {
@@ -1437,7 +1440,10 @@ fn a_queued_message_waits_for_the_previous_runs_end_then_resumes() {
         (growing.view.state, growing.facts_recorded),
         (LiveState::Unknown, false)
     );
-    assert_eq!(super::queued_run(Some(&growing), ended_at), QueuedRun::Wait);
+    assert_eq!(
+        super::queued_run(&d.daemon, &s1(), Some(&growing), ended_at),
+        QueuedRun::Wait
+    );
     assert!(!crate::mailbox::raised(d.daemon.acts.mail(), &s1()));
     // The run's own end arrives.
     hook_events(
@@ -1446,7 +1452,7 @@ fn a_queued_message_waits_for_the_previous_runs_end_then_resumes() {
     );
     d.wait_for(|_| state().is_some_and(|s| s.view.state == LiveState::Ended));
     assert_eq!(
-        super::queued_run(state().as_ref(), ended_at),
+        super::queued_run(&d.daemon, &s1(), state().as_ref(), ended_at),
         QueuedRun::Resume
     );
     until(&d, || {
@@ -2091,4 +2097,86 @@ fn settling_keeps_a_record_it_cannot_decide() {
     let read = note(&s1(), &readable);
     super::finish_ended(&d.daemon, now, false);
     assert!(!read.exists(), "an ended session whose transcript was read");
+}
+
+/// A session its harness's own live record names runs, whatever its
+/// settled live state says: a message queued behind a resumed run is not
+/// resumed on top of it (its hook takes it when its process has run
+/// Polylogue's hook, and otherwise it waits), and a role whose instance
+/// has a live record gets no second instance (session-control.md, send
+/// and roles).
+#[test]
+fn a_live_record_keeps_a_session_from_being_resumed_or_replaced() {
+    let d = test_daemon::start_with_clock("live record", at("2026-03-01T10:20:00Z"));
+    let now = d.daemon.clock.now_ms();
+    d.wait_for(|_| !d.daemon.status_snapshot.catching_up());
+    let state = || {
+        d.daemon
+            .reads
+            .reader()
+            .unwrap()
+            .live_state("claude-code:s1", now)
+            .unwrap()
+    };
+    // `s1` ended long ago by settled live state.
+    assert_eq!(
+        super::queued_run(&d.daemon, &s1(), state().as_ref(), now),
+        QueuedRun::Resume
+    );
+    let first_turn = polylogue_store::user_writes::new_request_id();
+    author(
+        &d.daemon,
+        &invocation(&d),
+        first_turn.clone(),
+        UserWrite::Deliver(Delivery {
+            recipient_kind: "session".into(),
+            recipient_id: Some("claude-code:s1".into()),
+            sender: DeliverySender::Act,
+            event: DeliveryEvent::FirstTurn,
+            cwd: None,
+            text: "Review diffs.".into(),
+            refs: vec!["role:reviewer".into()],
+            left_out: vec![],
+            read_position: None,
+        }),
+    )
+    .unwrap();
+    super::outcome_event(
+        &d.daemon,
+        &invocation(&d),
+        &first_turn,
+        DeliveryOutcome::Delivered,
+        "started".into(),
+    )
+    .unwrap();
+    d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
+    assert_eq!(
+        super::role_instance(&d.daemon, "reviewer", now).unwrap(),
+        None
+    );
+
+    // The operator resumes `s1` by hand: its harness records it running.
+    let (_fixture, _received) = inbox_fixture(&d);
+    assert_eq!(
+        super::role_instance(&d.daemon, "reviewer", now).unwrap(),
+        Some(s1())
+    );
+    assert_eq!(
+        super::queued_run(&d.daemon, &s1(), state().as_ref(), now),
+        QueuedRun::Wait
+    );
+    let me = crate::live_events::live_identity(std::process::id()).unwrap();
+    std::fs::create_dir_all(&d.daemon.acts.spool).unwrap();
+    std::fs::write(
+        d.daemon
+            .acts
+            .spool
+            .join(format!("{}-{}-{}.ndjson", me.boot, me.pid, me.start)),
+        "{}\n",
+    )
+    .unwrap();
+    assert_eq!(
+        super::queued_run(&d.daemon, &s1(), state().as_ref(), now),
+        QueuedRun::Hook
+    );
 }

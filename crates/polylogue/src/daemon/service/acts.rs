@@ -372,17 +372,14 @@ pub(crate) fn role_instance(
         if !instructed {
             continue;
         }
-        // A session just started has no live events yet; its open
-        // connection says it runs. Live state that is not settled may hide
-        // a running instance, so it counts as running, and so does one the
-        // index has not taken in while it catches up: a second instance
-        // starts only once the first has stopped by settled live state.
-        let running = d.acts.is_hosted(&id)
-            || match reader.live_state(&started.session, now)? {
-                Some(s) => !live_settled(d, &s) || s.view.state.running(),
-                None => d.status_snapshot.catching_up(),
-            };
-        if running {
+        // A second instance starts only once the first is known to have
+        // stopped; an instance the index has not taken in yet, with the
+        // index caught up, never ran.
+        let state = reader.live_state(&started.session, now)?;
+        if !matches!(
+            running(d, &id, state.as_ref()),
+            Running::Stopped | Running::Absent
+        ) {
             return Ok(Some(id));
         }
     }
@@ -448,6 +445,49 @@ pub(crate) struct Reach {
     pub subagent: bool,
     /// Its live state is settled ([`live_settled`]).
     pub settled: bool,
+}
+
+/// Whether a session runs, as every act that would resume it or start
+/// another instance in its place asks: by its harness's own live record
+/// when there is one (a live record is found only for a running process,
+/// whatever the archive's lagging state says), by its open hosted
+/// connection, and otherwise by its live state once settled.
+#[derive(Debug)]
+pub(crate) enum Running {
+    /// The harness's own live record names it ([`crate::inbox::find`]).
+    LiveRecord(crate::inbox::Inbox),
+    /// Polylogue hosts it.
+    Hosted,
+    /// Its settled live state says it runs.
+    Archive,
+    /// Its settled live state says it stopped.
+    Stopped,
+    /// Its live state is not settled: it may be running.
+    Unsettled,
+    /// No live state, with the index caught up.
+    Absent,
+}
+
+pub(crate) fn running(
+    d: &Daemon,
+    session: &SessionId,
+    state: Option<&polylogue_store::LiveSession>,
+) -> Running {
+    if let Some(inbox) =
+        crate::inbox::find(&d.acts.claude_sessions(), session, &d.acts.inbox_host())
+    {
+        return Running::LiveRecord(inbox);
+    }
+    if d.acts.is_hosted(session) {
+        return Running::Hosted;
+    }
+    match state {
+        Some(state) if !live_settled(d, state) => Running::Unsettled,
+        Some(state) if state.view.state.running() => Running::Archive,
+        Some(_) => Running::Stopped,
+        None if d.status_snapshot.catching_up() => Running::Unsettled,
+        None => Running::Absent,
+    }
 }
 
 /// Whether a session's live state is settled: its summary does not wait to
@@ -519,29 +559,21 @@ pub(crate) fn session_state(
 /// not settled may be running, and is refused `session_unsettled`
 /// (`polylogue_model::live::channel::resumable`).
 pub(crate) fn refuse_running_resume(d: &Daemon, session: &SessionId) -> Result<(), Failure> {
-    let Some(reach) = session_state(d, session, now(d))? else {
-        return Ok(());
+    let state = d.reads.reader()?.live_state(&session.to_string(), now(d))?;
+    let how = match running(d, session, state.as_ref()) {
+        Running::Stopped | Running::Absent => return Ok(()),
+        Running::Unsettled => {
+            return Err(Failure::refused(
+                "session_unsettled: its live state is not settled yet and it may be running; resume it once it is",
+            ));
+        }
+        Running::LiveRecord(_) => "running by its harness's own record",
+        Running::Hosted => "hosted here",
+        Running::Archive => state.as_ref().map_or("running", |s| s.view.state.as_str()),
     };
-    // The harness's own live record says it runs, whatever the archive's
-    // lagging state reads.
-    let live =
-        crate::inbox::find(&d.acts.claude_sessions(), session, &d.acts.inbox_host()).is_some();
-    if reach.state.running() || live {
-        return Err(Failure::refused(format!(
-            "session_running: the session is {}; read it with `polylogue {session} read --follow` or send to it with `polylogue {session} send 'TEXT'`",
-            if live {
-                "running by its harness's own record"
-            } else {
-                reach.state.as_str()
-            }
-        )));
-    }
-    if !polylogue_model::live::channel::resumable(reach.state, reach.settled) {
-        return Err(Failure::refused(
-            "session_unsettled: its live state is not settled yet and it may be running; resume it once it is",
-        ));
-    }
-    Ok(())
+    Err(Failure::refused(format!(
+        "session_running: the session is {how}; read it with `polylogue {session} read --follow` or send to it with `polylogue {session} send 'TEXT'`"
+    )))
 }
 
 /// Submits a new hosted message and records the result before confirming
@@ -2060,33 +2092,47 @@ enum QueuedRun {
 /// view by transcript growth ends when its window passes, with no commit.
 const SETTLE_LOOK: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Decides a queued run from its session's live state, read after the run
-/// before it ended at `ended_at` (Unix ms). Live state that is absent or
-/// whose summary waits to be computed again (a recompute of the live tables
-/// empties the facts) says nothing either way, and neither does any live
-/// state while the index catches up (the caller passes none then). A session running with no
-/// activity after `ended_at` runs only by the finished run's own recent
-/// growth or events, whose end the index has not taken in yet. Recorded live
-/// facts are not required: a harness without hooks has only its
-/// transcript's growth, and its view turns `ended` once the growth window
-/// passes, so requiring facts would keep its message waiting for good.
-fn queued_run(state: Option<&polylogue_store::LiveSession>, ended_at: i64) -> QueuedRun {
-    let Some(state) = state.filter(|state| !state.summary_pending) else {
-        return QueuedRun::Wait;
-    };
-    if state.resumable() {
-        return QueuedRun::Resume;
-    }
-    let active_since = state
-        .facts
-        .last_at
-        .into_iter()
-        .chain(state.last_active_at)
-        .any(|at| at > ended_at);
-    if active_since {
-        QueuedRun::Hook
-    } else {
-        QueuedRun::Wait
+/// Decides a queued run of `session` from whether it runs ([`running`]),
+/// with its live state `state` read after the run before it ended at
+/// `ended_at` (Unix ms). A session that stopped is resumed. One its
+/// harness's own live record names runs, resumed by hand: its hook takes
+/// the message when its process has run Polylogue's hook, and otherwise the
+/// message waits until the process ends, so it is never resumed on top of
+/// it. Live state that is absent or not settled says nothing either way. A
+/// session running by its live state with no activity after `ended_at`
+/// runs only by the finished run's own recent growth or events, whose end
+/// the index has not taken in yet. Recorded live facts are not required: a
+/// harness without hooks has only its transcript's growth, and its view
+/// turns `ended` once the growth window passes, so requiring facts would
+/// keep its message waiting for good.
+fn queued_run(
+    d: &Daemon,
+    session: &SessionId,
+    state: Option<&polylogue_store::LiveSession>,
+    ended_at: i64,
+) -> QueuedRun {
+    match running(d, session, state) {
+        Running::Stopped => QueuedRun::Resume,
+        Running::Unsettled | Running::Absent => QueuedRun::Wait,
+        Running::LiveRecord(inbox) if crate::hook::ran_in(&d.acts.spool, &inbox.process) => {
+            QueuedRun::Hook
+        }
+        Running::LiveRecord(_) => QueuedRun::Wait,
+        Running::Hosted | Running::Archive => {
+            let active_since = state.is_some_and(|state| {
+                state
+                    .facts
+                    .last_at
+                    .into_iter()
+                    .chain(state.last_active_at)
+                    .any(|at| at > ended_at)
+            });
+            if active_since {
+                QueuedRun::Hook
+            } else {
+                QueuedRun::Wait
+            }
+        }
     }
 }
 
@@ -2097,24 +2143,19 @@ fn queued_run(state: Option<&polylogue_store::LiveSession>, ended_at: i64) -> Qu
 /// bound: expiring would have to pick resume or hook without the evidence.
 fn settled(daemon: &Daemon, session: &SessionId, ended_at: i64) -> Option<QueuedRun> {
     let stop = daemon.archive.stop();
-    let session = session.to_string();
     loop {
         if stop.is_cancelled() {
             return None;
         }
         let seen = daemon.status.changes();
-        let state = daemon
-            .reads
-            .reader()
-            .ok()
-            .filter(|_| !daemon.status_snapshot.catching_up())
-            .and_then(|reader| {
-                reader
-                    .live_state(&session, daemon.clock.now_ms())
-                    .ok()
-                    .flatten()
-            });
-        match queued_run(state.as_ref(), ended_at) {
+        // An unreadable live state is no live state: it decides nothing.
+        let state = daemon.reads.reader().ok().and_then(|reader| {
+            reader
+                .live_state(&session.to_string(), daemon.clock.now_ms())
+                .ok()
+                .flatten()
+        });
+        match queued_run(daemon, session, state.as_ref(), ended_at) {
             QueuedRun::Wait => {}
             decided => return Some(decided),
         }
