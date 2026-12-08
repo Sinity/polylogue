@@ -415,6 +415,14 @@ pub(crate) fn named_revision(
 
 impl crate::Reader<'_> {
     /// The current authored saved-query family, without running its question.
+    /// Whether a current saved query has this name; conflicting current
+    /// definitions of one name count, and reading the name refuses them.
+    pub fn saved_query_named(&self, name: &str) -> Result<bool> {
+        let named = !named_current(self.conn()?, AnnotationKind::SavedQuery, name)?.is_empty();
+        self.check()?;
+        Ok(named)
+    }
+
     pub fn saved_query_target(&self, name: &str) -> Result<Option<Reference>> {
         let target =
             single_named_current(self.conn()?, AnnotationKind::SavedQuery, name)?.map(|row| {
