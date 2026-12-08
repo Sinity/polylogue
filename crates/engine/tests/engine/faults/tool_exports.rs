@@ -23,7 +23,7 @@ fn interrupted_database_read_keeps_committed_batches_and_retries_without_duplica
         fault::arm("database.after_row", "kept_rows", action, 9, 1);
         {
             let (mut engine, _lock) = w.engine();
-            let first = engine.run_pass().unwrap();
+            let first = engine.run_until_idle().unwrap();
             assert!(
                 first
                     .errors
@@ -34,7 +34,7 @@ fn interrupted_database_read_keeps_committed_batches_and_retries_without_duplica
             );
         }
         fault::clear();
-        w.run_pass();
+        w.run_until_idle();
         let rows = row_lines(&w, &db);
         let keys: Vec<_> = rows
             .iter()
@@ -74,7 +74,7 @@ fn a_failed_comparison_commit_recovers_stored_database_rows_on_retry() {
     );
     {
         let (mut engine, _lock) = w.engine();
-        let result = engine.run_pass().unwrap();
+        let result = engine.run_until_idle().unwrap();
         assert!(
             result.errors.iter().any(|e| e
                 .to_string()
@@ -84,7 +84,7 @@ fn a_failed_comparison_commit_recovers_stored_database_rows_on_retry() {
         );
     }
     fault::clear();
-    w.run_pass();
+    w.run_until_idle();
     let rows = row_lines(&w, &db);
     assert_eq!(rows.iter().filter(|r| r["t"] == "kept_rows").count(), 12);
 }
@@ -95,7 +95,7 @@ fn database_progress_does_not_reload_unrelated_sources() {
     let w = Morrow::lay_out(MorrowSet::Main);
     let db = database(&w);
     let (mut engine, _lock) = w.engine();
-    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
     rusqlite::Connection::open(&db)
         .unwrap()
         .execute("UPDATE kept_rows SET body='changed' WHERE id=1", [])
@@ -107,7 +107,7 @@ fn database_progress_does_not_reload_unrelated_sources() {
         0,
         100,
     );
-    let results = [engine.run_pass(), engine.run_pass()];
+    let results = [engine.run_until_idle(), engine.run_until_idle()];
     fault::clear();
     for result in results {
         let pass = result.unwrap();

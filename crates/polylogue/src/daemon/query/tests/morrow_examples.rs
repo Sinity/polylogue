@@ -482,7 +482,7 @@ fn a_query_on_an_absent_id_answers_empty() {
     let mut config = archive.config();
     // This fixture supplies a complete durable record. Watching its home
     // would introduce a separate discovery phase with unknown coverage.
-    config.reads_sources = false;
+    config.captures = false;
     let mut runtime = crate::test_daemon::start_runtime(&archive.root, config).unwrap();
     let mut server =
         crate::daemon::server::Server::start(std::sync::Arc::clone(&runtime.daemon)).unwrap();

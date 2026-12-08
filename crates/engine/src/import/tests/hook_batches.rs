@@ -75,7 +75,7 @@ fn hook_carrier_batches_keep_bytes_duplicate_paths_members_and_repeat() {
     let first = engine
         .import_with_options(std::slice::from_ref(&path), &options)
         .unwrap();
-    assert!(first.pass.errors.is_empty(), "{:?}", first.pass.errors);
+    assert!(first.work.errors.is_empty(), "{:?}", first.work.errors);
     assert_eq!(membership(&home), expected);
     assert_eq!(
         home.count("SELECT count(*) AS n FROM event WHERE kind='hook_pre_tool_use'"),
@@ -102,7 +102,7 @@ fn hook_carrier_batches_keep_bytes_duplicate_paths_members_and_repeat() {
     let repeat = engine
         .import_with_options(std::slice::from_ref(&path), &options)
         .unwrap();
-    assert!(repeat.pass.errors.is_empty(), "{:?}", repeat.pass.errors);
+    assert!(repeat.work.errors.is_empty(), "{:?}", repeat.work.errors);
     assert_eq!(membership(&home), expected);
     assert_eq!(
         home.count("SELECT count(*) AS n FROM event WHERE kind='hook_pre_tool_use'"),
@@ -115,7 +115,7 @@ fn hook_carrier_batches_keep_bytes_duplicate_paths_members_and_repeat() {
 }
 
 #[test]
-fn individually_named_hook_files_share_a_commit_and_keep_path_receipts() {
+fn individually_named_hook_files_share_a_commit_and_keep_their_paths() {
     let home = polylogue_testkit::ClaudeHome::new();
     let mut paths = Vec::new();
     let mut hashes = Vec::new();
@@ -145,8 +145,8 @@ fn individually_named_hook_files_share_a_commit_and_keep_path_receipts() {
     assert_eq!(first.imported, expected_paths);
     assert_eq!(first.refused.len(), 1);
     assert_eq!(first.refused[0].path, missing);
-    assert!(first.pass.errors.is_empty(), "{:?}", first.pass.errors);
-    assert_eq!(first.pass.segment_syncs, 1);
+    assert!(first.work.errors.is_empty(), "{:?}", first.work.errors);
+    assert_eq!(first.work.segment_syncs, 1);
     assert_eq!(first.packages.len(), expected_paths.len());
     for ((package, path), hash) in first.packages.iter().zip(&expected_paths).zip(&hashes) {
         assert_eq!(package.path, *path);
@@ -154,7 +154,7 @@ fn individually_named_hook_files_share_a_commit_and_keep_path_receipts() {
     }
     let repeat = engine.import_with_options(&paths, &options).unwrap();
     assert_eq!(repeat.already_stored, expected_paths);
-    assert_eq!(repeat.pass.segment_syncs, 0);
+    assert_eq!(repeat.work.segment_syncs, 0);
     assert_eq!(
         home.count("SELECT count(*) AS n FROM event WHERE kind='hook_pre_tool_use'"),
         128
@@ -207,7 +207,7 @@ fn hook_spool_and_browser_captures_import_when_named() {
         .unwrap();
     assert_eq!(hooks.imported.len(), 2, "{hooks:?}");
     assert!(hooks.refused.is_empty(), "{hooks:?}");
-    assert!(hooks.pass.errors.is_empty(), "{:?}", hooks.pass.errors);
+    assert!(hooks.work.errors.is_empty(), "{:?}", hooks.work.errors);
     let captures = engine
         .import_with_options(&[old.join("browser-capture")], &options("browser-capture"))
         .unwrap();
@@ -229,7 +229,7 @@ fn hook_spool_and_browser_captures_import_when_named() {
     let again = engine
         .import_with_options(&[old.join("hooks")], &options("hook-spool"))
         .unwrap();
-    assert!(again.pass.errors.is_empty(), "{:?}", again.pass.errors);
+    assert!(again.work.errors.is_empty(), "{:?}", again.work.errors);
     assert!(again.imported.is_empty(), "{again:?}");
     assert_eq!(again.already_stored.len(), 2, "{again:?}");
 }

@@ -50,7 +50,7 @@ fn resume_uses_launch_directory_not_last_used() {
     let session = SessionId::parse("claude-code:s1").unwrap();
     let directory = |home: &polylogue_testkit::ClaudeHome| {
         let (mut engine, _lock) = home.engine(64 << 20);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");
         let reads = home.reads();
         let reader = reads.reader().unwrap();

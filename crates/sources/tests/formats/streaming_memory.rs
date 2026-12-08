@@ -138,3 +138,54 @@ fn an_openrouter_room_scan_holds_one_message_at_a_time() {
     // current part and the scanner's copy) fits many times over.
     assert!(growth < 64 * 1024, "scan held {growth} bytes at its peak");
 }
+
+/// The rows a chain's names keep (`ChainNames`, what a parse set aside
+/// keeps unless it lets go of them) are counted at least as large as what
+/// they hold on the heap, and not more than twice as large: the workers'
+/// bound on what tasks set aside keep is of what they hold.
+#[test]
+fn the_rows_a_chain_s_names_keep_are_counted_as_what_they_hold() {
+    use polylogue_sources::chain_names::{ChainNames, NoEarlierRows};
+    let mut chain = String::new();
+    for n in 0..600 {
+        let session = "counted";
+        chain += &serde_json::json!({"type":"user","uuid":format!("u{n}"),"sessionId":session,
+            "message":{"role":"user","content":format!("a question {n} {}", "q".repeat(300))}})
+        .to_string();
+        chain.push('\n');
+        // A response written as three records: text, a tool call, more text.
+        let key = format!("response-{n}");
+        for (part, content) in [
+            serde_json::json!([{"type":"text","text":format!("an answer {n} {}", "a".repeat(800))}]),
+            serde_json::json!([{"type":"tool_use","id":format!("call-{n}"),"name":"Bash",
+                "input":{"command":format!("ls {}", "c".repeat(200)),"description":"list"}}]),
+            serde_json::json!([{"type":"text","text":"b".repeat(400)}]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            chain += &serde_json::json!({"type":"assistant","uuid":format!("a{n}-{part}"),"sessionId":session,
+                "message":{"id":key,"role":"assistant","model":"model","content":content}})
+            .to_string();
+            chain.push('\n');
+        }
+    }
+    let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
+    let parser =
+        (origin.open)(std::path::Path::new("/home/op/.claude/projects/-p/s.jsonl")).unwrap();
+    let (steps, _) = parser.steps(None, chain.as_bytes(), 0, false).unwrap();
+    let mut outputs: Vec<_> = steps.into_iter().map(|step| step.output).collect();
+    let mut names = ChainNames::new(NoEarlierRows);
+    for output in &mut outputs {
+        names.settle(output).unwrap();
+    }
+    let counted = names.held_bytes();
+    // What dropping the names gives back is what they held.
+    let with_names = LIVE.with(Cell::get);
+    drop(names);
+    let held = (with_names - LIVE.with(Cell::get)) as u64;
+    assert!(
+        counted >= held && counted <= 2 * held,
+        "{counted} bytes counted for {held} held"
+    );
+}

@@ -26,7 +26,7 @@ fn file_rewrites_record_the_longest_shared_prefix() {
     let (mut engine, _lock) = home.engine(1 << 20);
     for bytes in [&original, &rewritten, &original, &different] {
         fs::write(&path, bytes).unwrap();
-        assert_eq!(engine.run_pass().unwrap().errors, []);
+        assert_eq!(engine.run_until_idle().unwrap().errors, []);
     }
 
     let input = home

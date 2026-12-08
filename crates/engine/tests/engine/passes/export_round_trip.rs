@@ -252,7 +252,7 @@ fn an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_
         &(user("u1", "s1", "hello") + &assistant("a1", "s1", "hi") + &user("u2", "s1", "more")),
     );
     let (mut e, _lock) = w.installed_engine(64 << 20);
-    assert!(e.run_pass().unwrap().errors.is_empty());
+    assert!(e.run_until_idle().unwrap().errors.is_empty());
     let writes = e.writer();
     let agent = Author::Agent(Some(SessionId::parse("claude-code:s1").unwrap()));
     let n = std::cell::Cell::new(0);
@@ -405,7 +405,7 @@ fn an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_
     polylogue_testkit::install_empty_index(&mut e2);
     let report = e2.import(std::slice::from_ref(&file)).unwrap();
     assert_eq!(report.imported, std::slice::from_ref(&file), "{report:?}");
-    assert!(report.pass.errors.is_empty(), "{report:?}");
+    assert!(report.work.errors.is_empty(), "{report:?}");
     let back = fresh.export("claude-code:s1");
     assert_eq!(back, original);
     assert_eq!(user_state(&fresh), source_state);
@@ -441,7 +441,7 @@ fn conflicting_forks_survive_bundle_export_and_import() {
         original.append("child.jsonl", &format!("{record}\n"));
     }
     let (mut source, _lock) = original.installed_engine(64 << 20);
-    let pass = source.run_pass().unwrap();
+    let pass = source.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     let child = SessionId::parse("claude-code:child").unwrap();
     let expected = original.reads().reader().unwrap().links(&child).unwrap();
@@ -455,7 +455,7 @@ fn conflicting_forks_survive_bundle_export_and_import() {
     let (mut target, _target_lock) = receiving.installed_engine(64 << 20);
     let report = target.import(&[path]).unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
-    assert!(report.pass.errors.is_empty(), "{report:?}");
+    assert!(report.work.errors.is_empty(), "{report:?}");
     let actual = receiving.reads().reader().unwrap().links(&child).unwrap();
     assert_eq!(actual, expected);
 }
@@ -514,7 +514,7 @@ fn copied_subset_survives_whole_parent_bundle_and_later_parent_import() {
     let (mut source, _source_lock) = original.installed_engine(64 << 20);
     let report = source.import(&[path]).unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
-    assert!(report.pass.errors.is_empty(), "{report:?}");
+    assert!(report.work.errors.is_empty(), "{report:?}");
     assert_eq!(inherited(&original), ["first", "third", "own child"]);
     let whole = export_file(&original, &["chatgpt:parent", "chatgpt:child"]);
     let later = export_file(&original, &["chatgpt:parent"]);
@@ -523,7 +523,7 @@ fn copied_subset_survives_whole_parent_bundle_and_later_parent_import() {
     for file in [whole, later] {
         let report = target.import(&[file]).unwrap();
         assert!(report.refused.is_empty(), "{report:?}");
-        assert!(report.pass.errors.is_empty(), "{report:?}");
+        assert!(report.work.errors.is_empty(), "{report:?}");
         assert_eq!(inherited(&receiving), ["first", "third", "own child"]);
     }
     assert_eq!(
@@ -557,7 +557,7 @@ fn copied_file_subset_survives_export_with_parent() {
         &(user("first", "parent", "copied first") + &user("own", "child", "own child")),
     );
     let (mut source, _source_lock) = original.installed_engine(64 << 20);
-    let pass = source.run_pass().unwrap();
+    let pass = source.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     let child = SessionId::parse("claude-code:child").unwrap();
     let bodies = |home: &ClaudeHome| {
@@ -580,7 +580,7 @@ fn copied_file_subset_survives_export_with_parent() {
     let (mut engine, _target_lock) = target.installed_engine(64 << 20);
     let report = engine.import(&[file]).unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
-    assert!(report.pass.errors.is_empty(), "{report:?}");
+    assert!(report.work.errors.is_empty(), "{report:?}");
     assert_eq!(bodies(&target), ["copied first", "own child"]);
 }
 
@@ -610,7 +610,7 @@ fn later_copy_annotations_preserve_declared_parent_without_expanding_earlier_bun
         original.append("other.jsonl", &user("other-own", "other", "other own"));
         original.append("child.jsonl", &user("own", "child", "own"));
         let (mut source, _source_lock) = original.installed_engine(64 << 20);
-        assert!(source.run_pass().unwrap().errors.is_empty());
+        assert!(source.run_until_idle().unwrap().errors.is_empty());
         let sessions = [
             "claude-code:parent",
             "claude-code:other",
@@ -655,11 +655,11 @@ fn later_copy_annotations_preserve_declared_parent_without_expanding_earlier_bun
         let (mut target, _target_lock) = receiving.installed_engine(64 << 20);
         let report = target.import(&[base]).unwrap();
         assert!(report.refused.is_empty(), "{report:?}");
-        assert!(report.pass.errors.is_empty(), "{report:?}");
+        assert!(report.work.errors.is_empty(), "{report:?}");
         assert_eq!(view(&receiving).1, ["own"]);
         let report = target.import(&[annotated]).unwrap();
         assert!(report.refused.is_empty(), "{report:?}");
-        assert!(report.pass.errors.is_empty(), "{report:?}");
+        assert!(report.work.errors.is_empty(), "{report:?}");
         let expected = view(&receiving);
         if declared == "parent" {
             assert!(expected.0.complete(), "{:?}", expected.0);
@@ -686,7 +686,7 @@ fn later_copy_annotations_preserve_declared_parent_without_expanding_earlier_bun
         let (mut final_engine, _final_lock) = final_home.installed_engine(64 << 20);
         let report = final_engine.import(&[portable]).unwrap();
         assert!(report.refused.is_empty(), "{report:?}");
-        assert!(report.pass.errors.is_empty(), "{report:?}");
+        assert!(report.work.errors.is_empty(), "{report:?}");
         assert_eq!(view(&final_home), expected);
         assert_eq!(
             final_home
@@ -719,14 +719,14 @@ fn rebuilding_an_import_keeps_a_record_without_a_final_newline() {
                 },
             )
             .unwrap();
-        assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+        assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
     }
     let messages = || w.count("SELECT count(*) AS n FROM message WHERE id='claude-code:at-eof'");
     assert_eq!(messages(), 1);
     polylogue_testkit::delete_index(&w.root);
     {
         let (mut engine, _lock) = w.engine(64 << 20);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     }
     assert_eq!(messages(), 1);

@@ -21,12 +21,12 @@ fn failed_write_child() {
     let (mut engine, _lock) = w.engine(64 << 20);
     if std::env::var("POLYLOGUE_WRITE_ACTION").unwrap() == "stop" {
         fault::arm(&point, "", Action::StopProcess, 0, 1);
-        engine.run_pass().unwrap();
+        engine.run_until_idle().unwrap();
         panic!("the configured crash point was not reached: {point}");
     }
     // Every attempt fails, including the writer's attempts to split a group.
     fault::arm(&point, "", Action::Fail, 0, u32::MAX);
-    let failed = engine.run_pass().unwrap();
+    let failed = engine.run_until_idle().unwrap();
     assert_eq!(
         fault::recorded(&point)
             .into_iter()
@@ -137,9 +137,9 @@ fn check_reopened_archive(fail: bool) {
         w.append("first.jsonl", &first);
         {
             let (mut engine, _lock) = w.engine(64 << 20);
-            assert_eq!(engine.run_pass().unwrap().errors, []);
+            assert_eq!(engine.run_until_idle().unwrap().errors, []);
             w.append("second.jsonl", &second);
-            assert_eq!(engine.run_pass().unwrap().errors, []);
+            assert_eq!(engine.run_until_idle().unwrap().errors, []);
         }
         w.append("pending.jsonl", &pending);
         let all_inputs = vec![
@@ -156,7 +156,7 @@ fn check_reopened_archive(fail: bool) {
         uninterrupted.home = w.home.clone();
         {
             let (mut engine, _lock) = uninterrupted.engine(64 << 20);
-            assert_eq!(engine.run_pass().unwrap().errors, []);
+            assert_eq!(engine.run_until_idle().unwrap().errors, []);
         }
         let sessions = [
             "claude-code:first",
@@ -168,7 +168,7 @@ fn check_reopened_archive(fail: bool) {
         let (mut engine, _lock) = w.engine(64 << 20);
         // Opening starts no update. Read the archive before the source is read again.
         assert_eq!(stored_inputs(&w), at_reopen, "{point}: archive at reopen");
-        assert_eq!(engine.run_pass().unwrap().errors, []);
+        assert_eq!(engine.run_until_idle().unwrap().errors, []);
         assert_eq!(
             stored_inputs(&w),
             all_inputs,
@@ -193,7 +193,7 @@ fn status_is_correct_after_a_writer_killed_mid_transaction() {
     w.append("first.jsonl", &claude_user("one", "first", "first body"));
     {
         let (mut engine, _lock) = w.engine(64 << 20);
-        assert_eq!(engine.run_pass().unwrap().errors, []);
+        assert_eq!(engine.run_until_idle().unwrap().errors, []);
     }
 
     let status = || w.read(|reader| reader.status(&polylogue_engine::parser_contracts()));
@@ -218,7 +218,7 @@ fn status_is_correct_after_a_writer_killed_mid_transaction() {
     assert_eq!(reopened.parse_states.remove("parsing"), Some(1));
     assert_eq!(reopened.parse_states, before.parse_states);
 
-    assert_eq!(engine.run_pass().unwrap().errors, []);
+    assert_eq!(engine.run_until_idle().unwrap().errors, []);
     let after = status();
     assert_eq!(figures(&after), (2, 2, 2, 0, 0));
     assert_eq!(after.parse_states.get("done"), Some(&2));
@@ -253,7 +253,7 @@ fn kill_scenario(w: &ClaudeHome) -> std::path::PathBuf {
 
 /// Runs the scenario: a pass, then the import.
 fn run_kill_scenario(engine: &mut polylogue_engine::Engine, export: &std::path::Path) {
-    engine.run_pass().unwrap();
+    engine.run_until_idle().unwrap();
     engine.import(&[export.to_path_buf()]).unwrap();
 }
 

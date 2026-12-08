@@ -8,7 +8,7 @@ use polylogue_model::{
 
 impl WriterSender {
     /// Replaces one chain's parsed rows in one index transaction and waits
-    /// for its commit, as a replacement's `ParseSink::end` does.
+    /// for its commit, as a replacement's `end` does.
     pub(crate) fn replace_chain(
         &self,
         input: InputKey,

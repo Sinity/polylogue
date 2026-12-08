@@ -11,7 +11,7 @@ fn missing_roots_advance_without_watching_unrelated_subtrees_or_reads() {
     config.home = home.path().to_path_buf();
     config.tool_dirs.clear();
     let (tx, rx) = crossbeam_channel::unbounded();
-    let mut roots = Roots::new(&config, tx).unwrap();
+    let mut roots = Roots::new(&config, tx, &Default::default()).unwrap();
     fs::write(unrelated.join("ignored"), "unrelated").unwrap();
     assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
 
@@ -19,7 +19,7 @@ fn missing_roots_advance_without_watching_unrelated_subtrees_or_reads() {
     fs::create_dir_all(&spool).unwrap();
     rx.recv_timeout(Duration::from_secs(10)).expect("a wake-up");
     roots.take();
-    roots.refresh(&config).unwrap();
+    roots.refresh(&config, &Default::default()).unwrap();
     let provider = spool.join("synthetic");
     fs::create_dir_all(&provider).unwrap();
     fs::write(provider.join("capture.json"), "{}").unwrap();
@@ -64,10 +64,10 @@ fn removing_a_watched_root_marks_it_for_rewatch_but_a_change_below_it_does_not()
     config.tool_dirs.clear();
     fs::create_dir_all(config.spool_dir(polylogue_sources::browser_capture::ORIGIN)).unwrap();
     let (tx, _rx) = crossbeam_channel::unbounded();
-    let mut roots = Roots::new(&config, tx).unwrap();
+    let mut roots = Roots::new(&config, tx, &Default::default()).unwrap();
     let root = roots.active.keys().next().cloned().expect("a watched root");
     roots.take();
-    roots.refresh(&config).unwrap();
+    roots.refresh(&config, &Default::default()).unwrap();
     assert!(!roots.retry);
     let unrelated = notify::Event::new(notify::EventKind::Remove(notify::event::RemoveKind::File))
         .add_path(root.join("child"));
@@ -82,13 +82,13 @@ fn removing_a_watched_root_marks_it_for_rewatch_but_a_change_below_it_does_not()
 }
 
 #[test]
-fn live_admission_leaves_paths_and_overflow_for_reconciliation() {
+fn a_take_returns_the_paths_and_the_overflow_seen_since_the_last() {
     let home = tempfile::tempdir().unwrap();
     let mut config = crate::test_config();
     config.home = home.path().to_path_buf();
     config.tool_dirs.clear();
     let (send, _) = crossbeam_channel::unbounded();
-    let mut roots = Roots::new(&config, send).unwrap();
+    let mut roots = Roots::new(&config, send, &Default::default()).unwrap();
     let path = home.path().join("cold.jsonl");
     roots
         .changes
@@ -100,13 +100,65 @@ fn live_admission_leaves_paths_and_overflow_for_reconciliation() {
     roots.changes.locked().record(Ok(
         notify::Event::new(notify::EventKind::Other).set_flag(notify::event::Flag::Rescan)
     ));
-    assert_eq!(
-        roots.take_live(&config),
-        [path.clone()].into_iter().collect()
-    );
-    assert!(roots.take_live(&config).is_empty());
+    assert!(roots.has_changes());
     let pending = roots.take();
     assert_eq!(pending.paths, [path].into_iter().collect());
     assert!(pending.full);
     assert!(!roots.has_changes());
+    assert!(roots.take().paths.is_empty());
+}
+
+/// Rule: nothing on the loop's thread loops without a bound and a look at
+/// the stop request. A directory on the way to a source that is there at
+/// one look and gone at the next, every time, does not keep `refresh`
+/// looking: it gives up after its few looks and says the directories did
+/// not settle, and it does not look at all once a stop is requested.
+#[test]
+fn refresh_ends_while_a_source_directory_keeps_coming_and_going() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let home = tempfile::tempdir().unwrap();
+    let mut config = crate::test_config();
+    config.home = home.path().to_path_buf();
+    config.tool_dirs.clear();
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let stop = polylogue_store::cancellation::Cancellation::default();
+    let mut roots = Roots::new(&config, tx, &stop).unwrap();
+    let spool = config.spool_dir(polylogue_sources::browser_capture::ORIGIN);
+    fs::create_dir_all(spool.parent().unwrap()).unwrap();
+    // Each time the watches are made, the directory changes under them.
+    let looks = Arc::new(AtomicUsize::new(0));
+    roots.watched = Some({
+        let (looks, spool) = (Arc::clone(&looks), spool.clone());
+        Box::new(move || {
+            assert!(
+                looks.fetch_add(1, Ordering::Relaxed) < 64,
+                "refresh is still looking"
+            );
+            if spool.exists() {
+                fs::remove_dir(&spool).unwrap();
+            } else {
+                fs::create_dir(&spool).unwrap();
+            }
+        })
+    });
+    let settled = roots.refresh(&config, &stop).unwrap();
+    assert!(!settled, "the directories never settled");
+    assert_eq!(looks.load(Ordering::Relaxed), LOOKS);
+    // The next refresh watches afresh, and settles once the directory
+    // stays.
+    roots.watched = None;
+    assert!(roots.refresh(&config, &stop).unwrap());
+    // After a stop it does not look.
+    fs::remove_dir_all(spool.parent().unwrap()).unwrap();
+    stop.cancel();
+    let looks_made = Arc::new(AtomicUsize::new(0));
+    roots.watched = Some({
+        let looks = Arc::clone(&looks_made);
+        Box::new(move || {
+            looks.fetch_add(1, Ordering::Relaxed);
+        })
+    });
+    assert!(!roots.refresh(&config, &stop).unwrap());
+    assert_eq!(looks_made.load(Ordering::Relaxed), 0);
 }

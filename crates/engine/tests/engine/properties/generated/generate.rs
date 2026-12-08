@@ -10,13 +10,14 @@
 //! zero is the simplest case, so shrinking a failure gives a smaller
 //! activity.
 
+use super::schedule::{Interruption, Schedule, ScheduleStep, is_export, is_rollout};
 use polylogue_testkit::File;
 use polylogue_testkit::activity::{
     Activity, ActivityPart, Body, Change, ChangeHow, Copy, HarnessEntry, ResponseRecord,
     ToolResult, Transcript,
 };
-use polylogue_testkit::schedule::{Schedule, ScheduleStep};
 use proptest::prelude::*;
+use serde_json::json;
 
 /// Words of generated text, some of them outside ASCII and some with
 /// characters of three and four bytes.
@@ -55,17 +56,151 @@ pub fn delivered_activity() -> impl Strategy<Value = (Activity, Vec<File>, Sched
     })
 }
 
-/// A schedule for `files`: each file whole or cut at up to two bytes
-/// anywhere (half of them inside a multi-byte character, where the file has
-/// one), the pieces of all files written in any order that keeps each
-/// file's pieces in order, a store after every write, and after a store
-/// sometimes a restart or a rebuild. The chunk is either larger than any
-/// file or small enough that most files take several.
+/// An activity's Claude Code files beside Codex rollouts and sometimes a
+/// ChatGPT export, with a schedule for them all.
+pub fn delivered_files() -> impl Strategy<Value = (Vec<File>, Schedule)> {
+    (
+        activity(),
+        prop::collection::vec(any::<u8>(), 0..96),
+        prop_oneof![Just(0usize), 2usize..24],
+    )
+        .prop_flat_map(|(activity, choices, conversations)| {
+            let mut files = activity.claude_code_files();
+            files.extend(rollouts(&mut Choices::new(choices)));
+            if conversations > 0 {
+                files.push(super::schedule::chatgpt_export(
+                    "conversations.json",
+                    conversations,
+                ));
+            }
+            if conversations % 2 == 1 {
+                files.push(super::schedule::gemini_document("document"));
+            }
+            let schedule = schedule(&files);
+            (Just(files), schedule)
+        })
+}
+
+/// One to three Codex rollouts of one to four turns: a prompt, sometimes
+/// reasoning, up to two tool calls whose outputs come at once or after the
+/// next call, an answer and a token count.
+fn rollouts(choices: &mut Choices) -> Vec<File> {
+    let count = 1 + choices.below(3);
+    (0..count)
+        .map(|n| {
+            let thread = format!("019a0000-0000-7000-8000-{:012}", n + 1);
+            let mut records = vec![
+                (
+                    "session_meta",
+                    json!({"id": thread, "source": "cli", "cli_version": "0.160.0",
+                        "cwd": choices.pick(DIRECTORIES)}),
+                ),
+                ("turn_context", json!({"model": "gpt-6.1-sol"})),
+            ];
+            let mut item = 0;
+            let mut id = |kind: &str| {
+                item += 1;
+                format!("{kind}-{n}-{item}")
+            };
+            for _ in 0..1 + choices.below(4) {
+                records.push((
+                    "response_item",
+                    json!({"type": "message", "id": id("u"), "role": "user",
+                        "content": [{"type": "input_text", "text": choices.text()}]}),
+                ));
+                if choices.one_in(2) {
+                    records.push((
+                        "response_item",
+                        json!({"type": "reasoning", "id": id("r"),
+                            "summary": [{"type": "summary_text", "text": choices.text()}]}),
+                    ));
+                }
+                let mut delayed = Vec::new();
+                for _ in 0..choices.below(3) {
+                    let call = id("call");
+                    records.push((
+                        "response_item",
+                        json!({"type": "function_call", "id": id("f"), "call_id": call,
+                            "name": "shell", "arguments": json!({"command": choices.pick(COMMANDS)}).to_string()}),
+                    ));
+                    let output = (
+                        "response_item",
+                        json!({"type": "function_call_output", "id": id("o"), "call_id": call,
+                            "output": choices.text()}),
+                    );
+                    if choices.one_in(3) {
+                        delayed.push(output);
+                    } else {
+                        records.push(output);
+                    }
+                }
+                records.extend(delayed);
+                records.push((
+                    "response_item",
+                    json!({"type": "message", "id": id("a"), "role": "assistant",
+                        "content": [{"type": "output_text", "text": choices.text()}]}),
+                ));
+                records.push((
+                    "event_msg",
+                    json!({"type": "token_count", "rate_limits": null, "info": {
+                        "total_token_usage": {"input_tokens": 10 * records.len(), "cached_input_tokens": 0,
+                            "output_tokens": records.len(), "reasoning_output_tokens": 0,
+                            "total_tokens": 11 * records.len()},
+                        "last_token_usage": {"input_tokens": 10, "cached_input_tokens": 0,
+                            "output_tokens": 1, "reasoning_output_tokens": 0, "total_tokens": 11}}}),
+                ));
+            }
+            let bytes: String = records
+                .into_iter()
+                .enumerate()
+                .map(|(i, (kind, payload))| {
+                    let at = jiff::Timestamp::from_millisecond(START + (n * 100 + i) as i64 * 1_000)
+                        .expect("a time");
+                    format!(
+                        "{}\n",
+                        json!({"timestamp": at.to_string(), "ordinal": i + 1, "type": kind, "payload": payload})
+                    )
+                })
+                .collect();
+            File {
+                path: format!(
+                    ".codex/sessions/2026/03/0{}/rollout-2026-03-0{}T10-00-00-{thread}.jsonl",
+                    n + 1,
+                    n + 1
+                )
+                .into(),
+                bytes: bytes.into_bytes(),
+            }
+        })
+        .collect()
+}
+
+/// A schedule for `files`. Each watched file is written whole or cut at up
+/// to two bytes anywhere (half of them inside a multi-byte character, where
+/// the file has one), the pieces of all files in any order that keeps each
+/// file's pieces in order. A piece is written and stored; or written and
+/// left for the next step; or half of it is written and the rest arrives
+/// while the file's parse is under way; or its store is interrupted at a
+/// commit; or its first parse fails once. After a piece comes sometimes a
+/// restart, a rebuild, an older parser version, a new index built while the
+/// piece is captured, the file cut back and written again, the file
+/// written again as a new one, and, once it is complete, the file gone or
+/// (a Codex rollout) replaced by its compressed form. An export is
+/// imported at any point, sometimes with its parse interrupted after its
+/// first delivery. The chunk is either larger than any file or small
+/// enough that most files take several parts.
 pub fn schedule(files: &[File]) -> impl Strategy<Value = Schedule> + use<> {
     let lens: Vec<usize> = files.iter().map(|f| f.bytes.len()).collect();
+    let watched: Vec<bool> = files.iter().map(|f| !is_export(f)).collect();
+    let rollout: Vec<bool> = files.iter().map(is_rollout).collect();
+    let document: Vec<bool> = files.iter().map(super::schedule::is_document).collect();
     let cuts = files
         .iter()
         .map(|file| {
+            // A document is written whole: part of one is not its bytes.
+            if is_export(file) || super::schedule::is_document(file) {
+                return Just(Vec::new()).boxed();
+            }
             // The bytes that continue a character: a cut there splits it.
             let inside: Vec<usize> = (0..file.bytes.len())
                 .filter(|&i| file.bytes[i] & 0xC0 == 0x80)
@@ -76,16 +211,26 @@ pub fn schedule(files: &[File]) -> impl Strategy<Value = Schedule> + use<> {
             } else {
                 prop_oneof![anywhere, prop::sample::select(inside)].boxed()
             };
-            prop::collection::vec(cut, 0..=2)
+            prop::collection::vec(cut, 0..=2).boxed()
         })
         .collect::<Vec<_>>();
+    let exports = watched.iter().filter(|watched| !**watched).count();
     (
         cuts,
-        prop_oneof![Just(polylogue_testkit::schedule::WHOLE_FILES), 128u64..2048],
+        prop_oneof![Just(super::schedule::WHOLE_FILES), 128u64..2048],
+        prop::collection::vec((any::<prop::sample::Index>(), any::<bool>()), exports),
+        // Writes to a tool database, where the files include a rollout.
+        prop::collection::vec(
+            (any::<prop::sample::Index>(), 1u8..4),
+            if rollout.contains(&true) { 0..3 } else { 0..1 },
+        ),
     )
-        .prop_flat_map(move |(cuts, chunk)| {
+        .prop_flat_map(move |(cuts, chunk, imports, databases)| {
             let mut pieces = Vec::new();
             for (file, mut ends) in cuts.into_iter().enumerate() {
+                if !watched[file] {
+                    continue;
+                }
                 ends.push(lens[file]);
                 ends.sort_unstable();
                 ends.dedup();
@@ -94,38 +239,149 @@ pub fn schedule(files: &[File]) -> impl Strategy<Value = Schedule> + use<> {
             let n = pieces.len();
             (
                 Just(pieces).prop_shuffle(),
-                prop::collection::vec(0u8..6, n),
+                prop::collection::vec((0u8..20, 0u8..19), n),
                 Just(chunk),
+                Just((imports, databases)),
+                Just((
+                    lens.clone(),
+                    watched.clone(),
+                    rollout.clone(),
+                    document.clone(),
+                )),
             )
         })
-        .prop_map(|(shuffled, between, chunk)| {
-            // A shuffle may put a file's later piece before an earlier one;
-            // the k-th write of a file takes its k-th end.
-            let mut ends: Vec<Vec<usize>> = Vec::new();
-            for (file, end) in &shuffled {
-                if ends.len() <= *file {
-                    ends.resize(*file + 1, Vec::new());
+        .prop_map(
+            |(shuffled, hows, chunk, (imports, databases), (lens, watched, rollout, document))| {
+                // A shuffle may put a file's later piece before an earlier one;
+                // the k-th write of a file takes its k-th end.
+                let mut ends: Vec<Vec<usize>> = vec![Vec::new(); lens.len()];
+                for (file, end) in &shuffled {
+                    ends[*file].push(*end);
                 }
-                ends[*file].push(*end);
-            }
-            for list in &mut ends {
-                list.sort_unstable();
-            }
-            let mut taken = vec![0; ends.len()];
-            let mut steps = Vec::new();
-            for ((file, _), between) in shuffled.iter().zip(between) {
-                let end = ends[*file][taken[*file]];
-                taken[*file] += 1;
-                steps.push(ScheduleStep::Write { file: *file, end });
-                steps.push(ScheduleStep::Store);
-                match between {
-                    4 => steps.push(ScheduleStep::Restart),
-                    5 => steps.push(ScheduleStep::Rebuild),
-                    _ => {}
+                for list in &mut ends {
+                    list.sort_unstable();
                 }
-            }
-            Schedule { chunk, steps }
-        })
+                let mut taken = vec![0; ends.len()];
+                let mut steps = Vec::new();
+                for ((file, _), (how, after)) in shuffled.iter().zip(hows) {
+                    let file = *file;
+                    let end = ends[file][taken[file]];
+                    let from = taken[file].checked_sub(1).map_or(0, |k| ends[file][k]);
+                    taken[file] += 1;
+                    let complete = end == lens[file];
+                    // A document is only ever written whole and stored.
+                    let (how, after) = if document[file] {
+                        (0, if matches!(after, 13 | 14) { 0 } else { after })
+                    } else {
+                        (how, after)
+                    };
+                    let write = ScheduleStep::Write { file, end };
+                    let half = ScheduleStep::Write {
+                        file,
+                        end: from + (end - from) / 2,
+                    };
+                    match how {
+                        5 => steps.push(write),
+                        6 | 7 => steps.extend([
+                            ScheduleStep::Write {
+                                file,
+                                end: from + (end - from) / 2,
+                            },
+                            ScheduleStep::WriteDuringParse { file, end },
+                        ]),
+                        8..=10 => steps.extend([
+                            write,
+                            ScheduleStep::Interrupted {
+                                at: match how {
+                                    8 => Interruption::BeforeArchive,
+                                    9 => Interruption::AfterArchive,
+                                    _ => Interruption::Index,
+                                },
+                            },
+                        ]),
+                        11 => steps.extend([write, ScheduleStep::FailsOnce, ScheduleStep::Store]),
+                        12 => steps.extend([half, ScheduleStep::GivesWay { file, end }]),
+                        13 => steps.extend([
+                            half,
+                            ScheduleStep::TruncateDuringParse {
+                                file,
+                                end: from + (end - from) / 4,
+                            },
+                            write,
+                            ScheduleStep::Store,
+                        ]),
+                        14 => steps.extend([
+                            half,
+                            ScheduleStep::RecreateDuringParse { file },
+                            write,
+                            ScheduleStep::Store,
+                        ]),
+                        15 => steps.extend([
+                            half,
+                            ScheduleStep::Store,
+                            ScheduleStep::WriteDuringReparse { file, end },
+                        ]),
+                        16 => steps.extend([
+                            half,
+                            ScheduleStep::Store,
+                            ScheduleStep::WriteDuringNewIndex { file, end },
+                        ]),
+                        17 => steps.extend([
+                            half,
+                            ScheduleStep::StopsDuringParse { file, end },
+                            ScheduleStep::Store,
+                        ]),
+                        18 => steps.extend([write, ScheduleStep::Unreadable { file }]),
+                        19 => steps.extend([
+                            write,
+                            ScheduleStep::Store,
+                            ScheduleStep::NewIndexFailsOnce,
+                        ]),
+                        _ => steps.extend([write, ScheduleStep::Store]),
+                    }
+                    match after {
+                        17 => steps.push(ScheduleStep::FutureTime { file }),
+                        9 => steps.push(ScheduleStep::Restart),
+                        10 => steps.push(ScheduleStep::Rebuild),
+                        11 => steps.push(ScheduleStep::OlderParser),
+                        12 => {
+                            // The new index is built while the piece is
+                            // captured and parsed.
+                            if steps.last() == Some(&ScheduleStep::Store) {
+                                steps.pop();
+                            }
+                            steps.push(ScheduleStep::NewIndex);
+                        }
+                        13 if end > 0 => steps.extend([
+                            ScheduleStep::Truncate {
+                                file,
+                                end: from + (end - from) / 2,
+                            },
+                            ScheduleStep::Store,
+                            write,
+                            ScheduleStep::Store,
+                        ]),
+                        14 => steps.extend([ScheduleStep::Recreate { file }, ScheduleStep::Store]),
+                        15 if complete => steps.push(ScheduleStep::Remove { file }),
+                        16 if complete && rollout[file] => {
+                            steps.push(ScheduleStep::Compress { file })
+                        }
+                        _ => {}
+                    }
+                }
+                let exports = (0..lens.len()).filter(|file| !watched[*file]);
+                for (file, (at, interrupted)) in exports.zip(imports) {
+                    steps.insert(
+                        at.index(steps.len() + 1),
+                        ScheduleStep::Import { file, interrupted },
+                    );
+                }
+                for (at, rows) in databases {
+                    steps.insert(at.index(steps.len() + 1), ScheduleStep::Database { rows });
+                }
+                Schedule { chunk, steps }
+            },
+        )
 }
 
 /// Reads choices in order; past the end every choice is zero.

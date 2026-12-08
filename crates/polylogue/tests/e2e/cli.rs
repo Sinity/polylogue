@@ -453,24 +453,28 @@ fn idle_passes_do_not_reread_complete_or_waiting_input_contents() {
     .unwrap();
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
     let first = start_daemon(&env);
-    wait_status(&env, |s| s["last_pass"]["inputs_seen"].as_u64() == Some(2));
+    wait_status(&env, |s| {
+        s["last_report"]["inputs_seen"].as_u64() == Some(2)
+    });
     drop(first);
     let daemon = start_daemon(&env);
-    let mut status = wait_status(&env, |s| s["last_pass"]["inputs_seen"].as_u64() == Some(2));
+    let mut status = wait_status(&env, |s| {
+        s["last_report"]["inputs_seen"].as_u64() == Some(2)
+    });
     assert_eq!(status["store"]["messages"], 2);
     assert_eq!(status["store"]["parse_states"]["waiting"], 1);
-    assert_eq!(status["last_pass"]["bytes_read"], 0, "{status}");
+    assert_eq!(status["last_report"]["bytes_read"], 0, "{status}");
     for generation in 0..3 {
         // An irrelevant path under the watched tree wakes a real pass without
         // changing a source. The pass reply, not a sleep, delimits observation.
-        let previous = status["passes"].as_u64().unwrap();
+        let previous = status["times_idle"].as_u64().unwrap();
         #[cfg(target_os = "linux")]
         let before = io_counts(u64::from(daemon.0.id()));
         std::fs::write(project.join(".idle-wakeup"), generation.to_string()).unwrap();
-        status = wait_status(&env, |s| s["passes"].as_u64() > Some(previous));
-        assert_eq!(status["last_pass"]["bytes_read"], 0, "{status}");
-        assert_eq!(status["last_pass"]["bytes_stored"], 0, "{status}");
-        assert_eq!(status["last_pass"]["inputs_changed"], 0, "{status}");
+        status = wait_status(&env, |s| s["times_idle"].as_u64() > Some(previous));
+        assert_eq!(status["last_report"]["bytes_read"], 0, "{status}");
+        assert_eq!(status["last_report"]["bytes_stored"], 0, "{status}");
+        assert_eq!(status["last_report"]["inputs_changed"], 0, "{status}");
         #[cfg(target_os = "linux")]
         {
             let after = io_counts(u64::from(daemon.0.id()));
@@ -490,7 +494,7 @@ fn idle_passes_do_not_reread_complete_or_waiting_input_contents() {
     }
     status = wait_status(&env, |s| {
         s["store"]["messages"].as_u64() == Some(3)
-            && s["last_pass"]["bytes_stored"]
+            && s["last_report"]["bytes_stored"]
                 .as_u64()
                 .is_some_and(|n| n > 0)
     });

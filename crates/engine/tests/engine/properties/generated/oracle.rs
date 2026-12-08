@@ -7,10 +7,12 @@
 //! of the files whole.
 
 use polylogue_testkit::activity::{ActivityPart, ToolResult};
-use polylogue_testkit::schedule::{Schedule, ScheduleStep, WHOLE_FILES, store_pass};
 use polylogue_testkit::{Activity, ClaudeHome, Transcript, View, delete_index};
 
-use super::generate::{activity, delivered_activity};
+use super::generate::{activity, delivered_activity, delivered_files};
+use super::schedule::{
+    Schedule, ScheduleStep, WHOLE_FILES, deliver, deliver_beside, path_of, store_pass,
+};
 use super::{archive_row_counts, search_index};
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
@@ -63,7 +65,7 @@ fn a_copied_record_is_stored_once() {
     };
     let home = ClaudeHome::new();
     let files = activity.claude_code_files();
-    home.deliver(&files, &Schedule::whole(&files));
+    deliver(&home, &files, &Schedule::whole(&files));
     let view = View::stored(&home);
     assert_eq!(view, activity.expected());
     let stored: Vec<(&str, Vec<&str>)> = view
@@ -135,7 +137,7 @@ fn a_first_line_written_in_three_pieces_is_stored() {
         ],
     };
     let home = ClaudeHome::new();
-    drop(home.deliver(&files, &schedule));
+    drop(deliver(&home, &files, &schedule));
     assert_eq!(View::stored(&home), activity.expected());
 }
 
@@ -157,7 +159,7 @@ proptest! {
     fn the_stored_view_is_the_expected_view((activity, files, schedule) in delivered_activity()) {
         let expected = activity.expected();
         let home = ClaudeHome::new();
-        let (mut engine, _lock) = home.deliver(&files, &schedule);
+        let (mut engine, _lock) = deliver(&home, &files, &schedule);
         prop_assert_eq!(&View::stored(&home), &expected);
         let again = store_pass(&mut engine);
         prop_assert_eq!((again.inputs_changed, again.bytes_read), (0, 0));
@@ -165,9 +167,28 @@ proptest! {
         drop((engine, _lock));
 
         let whole = ClaudeHome::new();
-        drop(whole.deliver(&files, &Schedule::whole(&files)));
+        drop(deliver(&whole, &files, &Schedule::whole(&files)));
         prop_assert_eq!(&View::stored(&whole), &expected);
         prop_assert_eq!(search_index(&home), search_index(&whole));
+    }
+
+    /// Claude Code files, Codex rollouts and an export give the view of a
+    /// delivery of them whole on every schedule, beside a file whose parse
+    /// always fails.
+    #[test]
+    fn every_schedule_gives_the_view_of_a_whole_delivery(
+        (files, schedule) in delivered_files(),
+        broken in any::<bool>(),
+    ) {
+        let broken = broken.then_some("broken.jsonl");
+        let whole = ClaudeHome::new();
+        drop(deliver_beside(&whole, &files, &Schedule::whole(&files), broken));
+        let expected = View::stored(&whole);
+        prop_assert!(expected.sessions.iter().any(|session| session.id.starts_with("codex:")));
+        prop_assert!(!expected.sessions.iter().any(|session| session.id.ends_with(":broken")));
+        let home = ClaudeHome::new();
+        drop(deliver_beside(&home, &files, &schedule, broken));
+        prop_assert_eq!(&View::stored(&home), &expected);
     }
 
     /// Deleting the index and storing again gives the expected view, even
@@ -177,11 +198,11 @@ proptest! {
     fn a_rebuild_gives_the_expected_view_and_adds_nothing(activity in activity(), files_gone in any::<bool>()) {
         let files = activity.claude_code_files();
         let home = ClaudeHome::new();
-        drop(home.deliver(&files, &Schedule::whole(&files)));
+        drop(deliver(&home, &files, &Schedule::whole(&files)));
         let before = archive_row_counts(&home);
         if files_gone {
             for file in &files {
-                fs::remove_file(home.path_of(file)).unwrap();
+                fs::remove_file(path_of(&home, file)).unwrap();
             }
         }
         delete_index(&home.root);

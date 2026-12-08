@@ -375,6 +375,10 @@ pub fn run(
             return Err("the daemon did not converge on the sample before the replay".into());
         }
     };
+    // The load's dirty pages are written back before the counters are
+    // read: a page the load dirtied and the kernel writes during the replay
+    // would be counted as an append's I/O.
+    written_back();
     let before: Accounting = unit.accounting();
     let initial_marker = marker(&before_append);
     let stop = Arc::new(AtomicBool::new(false));
@@ -428,6 +432,8 @@ pub fn run(
     {
         thread::sleep(Duration::from_millis(args.poll_milliseconds));
     }
+    // What the replay dirtied is written back too, so it is counted here.
+    written_back();
     let during = unit.accounting().since(before);
     stop.store(true, Ordering::Relaxed);
     let _ = poller.join();
@@ -498,4 +504,12 @@ pub fn run(
         run.keep_archive(external_index);
     }
     Ok(path)
+}
+
+/// Waits until every dirty page on the machine is written to its device.
+#[allow(unsafe_code)]
+fn written_back() {
+    // SAFETY: `sync` takes no arguments and touches no memory of this
+    // process; on Linux it returns once the writeback has completed.
+    unsafe { libc::sync() };
 }

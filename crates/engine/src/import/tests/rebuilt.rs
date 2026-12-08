@@ -18,7 +18,7 @@ fn repeated_chatgpt_native_id_keeps_both_mapping_nodes_in_the_archive() {
     std::fs::write(&path, bytes).unwrap();
     let (mut engine, lock) = engine(&home, 1024);
     let report = engine.import(std::slice::from_ref(&path)).unwrap();
-    assert!(report.pass.errors.is_empty(), "{report:?}");
+    assert!(report.work.errors.is_empty(), "{report:?}");
     let session = SessionId::parse("chatgpt:native-occurrences").unwrap();
     let before = home.read(|reader| reader.messages(&session, false));
     let [user, assistant] = before.as_slice() else {
@@ -47,7 +47,7 @@ fn repeated_chatgpt_native_id_keeps_both_mapping_nodes_in_the_archive() {
     std::fs::remove_file(path).unwrap();
     delete_index(&home.root);
     let (mut engine, _lock) = super::engine(&home, 1024);
-    let report = engine.run_pass().unwrap();
+    let report = engine.run_until_idle().unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
     assert_eq!(home.read(|reader| reader.messages(&session, false)), before);
 }
@@ -66,14 +66,14 @@ fn first_claude_code_native_statement_survives_appending_and_rebuilding() {
         if append_separately {
             home.append("normalization.jsonl", &bytes[..split]);
             let (mut engine, _lock) = engine(&home, 1 << 20);
-            let report = engine.run_pass().unwrap();
+            let report = engine.run_until_idle().unwrap();
             assert!(report.errors.is_empty(), "{report:?}");
             home.append("normalization.jsonl", &bytes[split..]);
         } else {
             home.append("normalization.jsonl", bytes);
         }
         let (mut engine, lock) = engine(&home, 1 << 20);
-        let report = engine.run_pass().unwrap();
+        let report = engine.run_until_idle().unwrap();
         assert!(report.errors.is_empty(), "{report:?}");
         let before = home.read(|reader| reader.messages(&session, false));
         let first: Vec<_> = before
@@ -87,7 +87,7 @@ fn first_claude_code_native_statement_survives_appending_and_rebuilding() {
         std::fs::remove_file(home.file("normalization.jsonl")).unwrap();
         delete_index(&home.root);
         let (mut engine, _lock) = super::engine(&home, 1 << 20);
-        let report = engine.run_pass().unwrap();
+        let report = engine.run_until_idle().unwrap();
         assert!(report.errors.is_empty(), "{report:?}");
         assert_eq!(home.read(|reader| reader.messages(&session, false)), before);
     }
@@ -104,7 +104,7 @@ fn conflicting_claude_ai_native_statement_keeps_first_array_message_on_rebuild()
     std::fs::write(&path, bytes).unwrap();
     let (mut engine, lock) = engine(&home, 1024);
     let report = engine.import(std::slice::from_ref(&path)).unwrap();
-    assert!(report.pass.errors.is_empty(), "{report:?}");
+    assert!(report.work.errors.is_empty(), "{report:?}");
     let session = SessionId::parse("claude-ai:event-occurrences").unwrap();
     let before = home.read(|reader| reader.messages(&session, false));
     let messages: Vec<_> = before
@@ -121,7 +121,7 @@ fn conflicting_claude_ai_native_statement_keeps_first_array_message_on_rebuild()
     std::fs::remove_file(path).unwrap();
     delete_index(&home.root);
     let (mut engine, _lock) = super::engine(&home, 1024);
-    let report = engine.run_pass().unwrap();
+    let report = engine.run_until_idle().unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
     assert_eq!(home.read(|reader| reader.messages(&session, false)), before);
 }
@@ -145,7 +145,7 @@ fn immutable_imports_sharing_a_path_rebuild_every_source_and_never_become_watche
                 }
             )
             .unwrap()
-            .pass
+            .work
             .errors
             .is_empty()
         );
@@ -158,12 +158,12 @@ fn immutable_imports_sharing_a_path_rebuild_every_source_and_never_become_watche
     std::fs::remove_file(&path).unwrap();
     delete_index(&w.root);
     let (mut e, _lock) = engine(&w, 64);
-    let first = e.run_pass().unwrap();
+    let first = e.run_until_idle().unwrap();
     assert!(first.errors.is_empty(), "{first:?}");
     assert_eq!(message_parses(&w), before);
     assert_eq!(w.texts("s").len(), 2);
-    assert!(e.inputs.is_empty());
-    let quiet = e.run_pass().unwrap();
+    assert!(e.capture.locations.is_empty());
+    let quiet = e.run_until_idle().unwrap();
     assert!(quiet.errors.is_empty());
     assert_eq!(quiet.bytes_read, 0);
     assert_eq!(quiet.inputs_changed, 0);
@@ -201,11 +201,11 @@ fn an_import_observation_does_not_replace_mutable_source_discovery_state() {
     );
     let path = w.home.join(".claude/projects/-proj/live.jsonl");
     let (mut e, lock) = engine(&w, 64);
-    assert!(e.run_pass().unwrap().errors.is_empty());
+    assert!(e.run_until_idle().unwrap().errors.is_empty());
     assert!(
         e.import(std::slice::from_ref(&path))
             .unwrap()
-            .pass
+            .work
             .errors
             .is_empty()
     );
@@ -217,7 +217,7 @@ fn an_import_observation_does_not_replace_mutable_source_discovery_state() {
     )
     .unwrap();
     let (mut e, _lock) = engine(&w, 64);
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(w.texts("s"), ["changed native text with new bytes"]);
     let pool = ReadPool::open(&e.archive).unwrap();
@@ -255,7 +255,7 @@ fn refused_import_can_be_imported_under_its_declared_structure() {
     assert!(opaque.imported.is_empty());
     let prior = register(&w.root);
     let parsed = e.import(std::slice::from_ref(&standard)).unwrap();
-    assert!(parsed.pass.errors.is_empty(), "{:?}", parsed.pass.errors);
+    assert!(parsed.work.errors.is_empty(), "{:?}", parsed.work.errors);
     assert_eq!(parsed.imported.as_slice(), std::slice::from_ref(&standard));
     assert_eq!(
         w.count("SELECT count(*) AS n FROM session WHERE id='grok:recognized-later'"),
@@ -286,7 +286,7 @@ fn refused_import_can_be_imported_under_its_declared_structure() {
     std::fs::remove_file(standard).unwrap();
     delete_index(&w.root);
     let (mut e, _lock) = engine(&w, 1024);
-    let report = e.run_pass().unwrap();
+    let report = e.run_until_idle().unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(
         w.count("SELECT count(*) AS n FROM session WHERE id='grok:recognized-later'"),
@@ -325,7 +325,7 @@ fn a_conflicting_new_parsed_origin_is_refused_without_changing_stored_rows() {
     assert!(
         e.import(std::slice::from_ref(&path))
             .unwrap()
-            .pass
+            .work
             .errors
             .is_empty()
     );
@@ -348,7 +348,7 @@ fn a_conflicting_new_parsed_origin_is_refused_without_changing_stored_rows() {
         &mut report,
     )
     .unwrap();
-    assert!(report.pass.errors.iter().any(|error| {
+    assert!(report.work.errors.iter().any(|error| {
         error
             .to_string()
             .contains("already parsed as another origin")
@@ -414,7 +414,7 @@ fn ai_studio_chunks_read_and_rebuild_from_stored_inputs_without_empty_sessions()
     std::fs::write(&empty, br#"{"runSettings":{},"systemInstruction":{"text":"header"},"chunkedPrompt":{"chunks":[]}}"#).unwrap();
     let (mut e, lock) = engine(&w, 64);
     let imported = e.import(&[path.clone(), empty.clone()]).unwrap();
-    assert!(imported.pass.errors.is_empty(), "{imported:?}");
+    assert!(imported.work.errors.is_empty(), "{imported:?}");
     let before = read(&w);
     // An imported prompt is named by its first chunk, never by its file
     // name: BLAKE3 of "polylogue-ai-studio-first-chunk", a zero byte and
@@ -442,7 +442,7 @@ fn ai_studio_chunks_read_and_rebuild_from_stored_inputs_without_empty_sessions()
     std::fs::remove_file(empty).unwrap();
     delete_index(&w.root);
     let (mut e, _lock) = engine(&w, 64);
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(read(&w), before);
 }

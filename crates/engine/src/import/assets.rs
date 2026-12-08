@@ -9,9 +9,29 @@ fn stage(items: &mut ExportItems, row: &AssetRow) -> polylogue_store::Result<()>
 }
 
 impl Engine {
-    /// Installs into the index the export associations it does not hold yet.
-    pub(crate) fn refresh_import_assets(&mut self, pass: &mut Pass) -> Result<(), EngineError> {
-        let (members, through) = self.reads.reader()?.unindexed_import_members()?;
+    /// Installs into the serving index the export associations it does not
+    /// hold yet.
+    pub(crate) fn refresh_import_assets(&mut self, report: &mut Report) -> Result<(), EngineError> {
+        refresh(
+            &self.reads,
+            &self.catch_up.writer,
+            &self.blobs,
+            &mut report.errors,
+        )
+    }
+}
+
+/// Installs into `writer`'s index the export associations it does not hold
+/// yet. They come from stored observations and sidecars, so an index is
+/// given them before it parses a message that names an asset.
+pub(crate) fn refresh(
+    reads: &ReadPool,
+    writer: &polylogue_store::WriterSender,
+    blobs: &Arc<polylogue_store::blobs::Blobs>,
+    errors: &mut Vec<polylogue_model::Failure>,
+) -> Result<(), EngineError> {
+    {
+        let (members, through) = reads.reader()?.unindexed_import_members()?;
         let mut staged = ExportItems::new()?;
         for source in members {
             let member = &source.membership.member;
@@ -50,12 +70,12 @@ impl Engine {
         }
         if let Some(through) = through {
             stage(&mut staged, &AssetRow::Scan { through })?;
-            self.writer.import_assets(staged)?;
+            writer.import_assets(staged)?;
         }
 
-        let sidecars = self.reads.reader()?.pending_asset_sidecars()?;
+        let sidecars = reads.reader()?.pending_asset_sidecars()?;
         for (input, member, source) in sidecars {
-            let reader = self.reads.reader()?;
+            let reader = reads.reader()?;
             let chain = reader.stored_chain(&input, source.chain, source.length)?;
             let mut staged = ExportItems::new()?;
             stage(
@@ -73,7 +93,7 @@ impl Engine {
             };
             let result = (rules.metadata)(
                 &member,
-                &mut chain.reader(Arc::clone(&self.blobs)),
+                &mut chain.reader(Arc::clone(blobs)),
                 &mut |metadata| {
                     stage(
                         &mut staged,
@@ -107,7 +127,7 @@ impl Engine {
                         error.to_string(),
                     );
                     let error = failure.to_string();
-                    pass.errors.push(failure);
+                    errors.push(failure);
                     Some(error)
                 }
             };
@@ -121,7 +141,7 @@ impl Engine {
                     error,
                 },
             )?;
-            self.writer.import_assets(staged)?;
+            writer.import_assets(staged)?;
         }
         Ok(())
     }

@@ -94,7 +94,7 @@ fn file_import_reports_what_was_stored_and_logs_failures() {
         );
         assert_eq!(value.refused.len(), 1);
         assert_eq!(value.refused[0].path, unknown);
-        assert_eq!(value.pass.bytes_stored, 0);
+        assert_eq!(value.work.bytes_stored, 0);
         assert_eq!(value.readable, polylogue_engine::Readable::Now);
         assert_eq!(missing.as_slice(), std::slice::from_ref(&refusal));
     };
@@ -256,7 +256,7 @@ fn eof_with_unreadable_import_records_is_partial_after_restart() {
     assert_eq!(known["readable"], true);
 
     let repeat = import(&partial, 5);
-    assert_eq!(repeat["pass"]["bytes_stored"], 0);
+    assert_eq!(repeat["work"]["bytes_stored"], 0);
     assert_eq!(repeat["readable"]["when"], "incomplete");
     assert_eq!(
         repeat["record_outcomes"],
@@ -287,7 +287,6 @@ fn file_import_reports_a_mistyped_origin_once() {
     let text = String::from_utf8(out.stderr).unwrap();
     assert_eq!(text.lines().count(), 1, "{text}");
     assert!(text.contains("--origin"), "{text}");
-    assert!(text.contains("python-vectors"), "{text}");
     assert_eq!(text.matches("nosuch").count(), 1, "{text}");
 
     let out = cli(

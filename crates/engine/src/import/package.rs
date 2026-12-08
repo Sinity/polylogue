@@ -206,30 +206,6 @@ pub(super) fn walk(
     Ok(refused)
 }
 
-/// What a whole walk found, collected: the members, and the files of a
-/// directory refused on their own. For callers that need every member at
-/// once (the census); an import takes them as they come ([`walk`]).
-pub(super) struct Staged {
-    pub members: Vec<Member>,
-    pub refused: Vec<(PathBuf, std::io::Error)>,
-}
-
-/// Walks `path` and collects every member.
-pub(super) fn stage(
-    path: &Path,
-    archive: &Archive,
-    origin: Option<&str>,
-) -> std::io::Result<Staged> {
-    let mut members = Vec::new();
-    let refused = walk(path, archive, origin, &mut |walked| {
-        if let Walked::Member(member) = walked {
-            members.push(*member);
-        }
-        Ok(())
-    })?;
-    Ok(Staged { members, refused })
-}
-
 /// Hands on the files of one level, a bundle's members claimed together.
 fn hand_on_files(
     files: Vec<PendingMember>,

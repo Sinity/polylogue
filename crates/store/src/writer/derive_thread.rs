@@ -244,7 +244,7 @@ impl Worker {
             let every = waiting
                 .iter()
                 .any(|w| matches!(w, DeriveWaiter::Derive(_) | DeriveWaiter::Flush(..)));
-            let result = crate::timing::time(crate::timing::PassStage::Derive, || {
+            let result = crate::timing::time(crate::timing::TimedStage::Derive, || {
                 self.pass(&asked, every)
             });
             waiting_left = self

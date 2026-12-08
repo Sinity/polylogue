@@ -39,12 +39,12 @@ fn a_returning_file_continues_its_chain_while_its_stored_bytes_remain() {
         let w = ClaudeHome::new();
         w.append("back.jsonl", &first);
         let (mut engine, _lock) = w.engine(64 << 20);
-        assert!(engine.run_pass().unwrap().errors.is_empty());
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
         let path = w.file("back.jsonl");
         match case {
             "gone and back" | "gone and grown" => {
                 fs::remove_file(&path).unwrap();
-                assert!(engine.run_pass().unwrap().errors.is_empty());
+                assert!(engine.run_until_idle().unwrap().errors.is_empty());
                 let bytes = if case == "gone and back" {
                     first.clone()
                 } else {
@@ -61,7 +61,7 @@ fn a_returning_file_continues_its_chain_while_its_stored_bytes_remain() {
                 fs::write(&path, user("u1", "back", "first bodY")).unwrap();
             }
         }
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{case}: {:?}", pass.errors);
         let expected: Vec<(String, Option<i64>)> = match case {
             "gone and back" => vec![
@@ -85,7 +85,7 @@ fn a_returning_file_continues_its_chain_while_its_stored_bytes_remain() {
             _ => assert_eq!(texts, ["first body"], "{case}"),
         }
         // Nothing further happens while the file stays as it is.
-        let quiet = engine.run_pass().unwrap();
+        let quiet = engine.run_until_idle().unwrap();
         assert_eq!(quiet.bytes_stored, 0, "{case}");
         assert_eq!(observed(&w).len(), expected.len(), "{case}");
         assert_eq!(chains(&w), if case == "changed" { 2 } else { 1 });
@@ -105,7 +105,7 @@ fn a_new_spelling_of_a_watched_path_reuses_only_unchanged_file_facts() {
         w.append("alias.jsonl", &first);
         {
             let (mut engine, _lock) = w.engine(64 << 20);
-            assert!(engine.run_pass().unwrap().errors.is_empty());
+            assert!(engine.run_until_idle().unwrap().errors.is_empty());
         }
 
         if let Some(bytes) = replacement {
@@ -121,7 +121,7 @@ fn a_new_spelling_of_a_watched_path_reuses_only_unchanged_file_facts() {
             .insert("CLAUDE_CONFIG_DIR".into(), alias.clone());
         let (archive, lock) = Archive::open_or_create(&w.root).unwrap();
         let mut engine = Engine::new(config, archive).unwrap();
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
         assert_eq!(
             pass.file_capture.prefix_bytes,
@@ -154,7 +154,7 @@ fn a_new_spelling_of_a_watched_path_reuses_only_unchanged_file_facts() {
             drop(engine);
             drop(lock);
             let (mut engine, _lock) = w.engine(64 << 20);
-            let pass = engine.run_pass().unwrap();
+            let pass = engine.run_until_idle().unwrap();
             assert!(pass.errors.is_empty(), "{:?}", pass.errors);
             assert_eq!(pass.file_capture.prefix_bytes, 0);
             assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), 1);
@@ -202,7 +202,7 @@ fn a_growing_capture_log_appends_to_one_chain() {
         fs::write(&path, &log).unwrap();
         // A restart between captures reloads the input's state.
         let (mut engine, _lock) = w.engine(256);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{round}: {:?}", pass.errors);
     }
     let produced: Vec<String> = w
@@ -271,7 +271,7 @@ fn capture_log_with_mixed_captures_is_read_to_its_end() {
     fs::write(&path, &log).unwrap();
 
     let (mut engine, _lock) = w.engine(256);
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let state = w
         .reads()
@@ -304,7 +304,7 @@ fn a_rewrite_equal_to_an_earlier_chain_continues_it() {
         (&one, "the same body every time"),
     ] {
         fs::write(&path, bytes).unwrap();
-        assert!(engine.run_pass().unwrap().errors.is_empty());
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
         assert_eq!(w.texts("same"), [text]);
     }
     assert_eq!(chains(&w), 2);

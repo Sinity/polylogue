@@ -24,6 +24,7 @@ form_urlencoded = { version = "1" }
 futures-channel = { version = "0.3", default-features = false, features = ["sink", "std"] }
 futures-io = { version = "0.3" }
 futures-util = { version = "0.3", features = ["channel", "io", "sink"] }
+getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
 hashbrown = { version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
 httparse = { version = "1" }
 indexmap = { version = "2", features = ["serde"] }
@@ -37,6 +38,7 @@ pulldown-cmark = { version = "0.13", default-features = false, features = ["html
 query-language = { git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master", default-features = false, features = ["conformance"] }
 quote = { version = "1" }
 rand = { version = "0.10" }
+rand_core = { version = "0.6", default-features = false, features = ["std"] }
 rusqlite = { version = "0.40", features = ["backup", "blob", "bundled", "fallible_uint", "functions", "hooks", "trace"] }
 rustix = { version = "1", features = ["event", "net", "process", "pty"] }
 schemars = { version = "1", features = ["chrono04", "uuid1"] }
@@ -50,6 +52,7 @@ tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net",
 tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
 toml_datetime = { version = "1", features = ["serde"] }
 toml_parser = { version = "1" }
+tracing = { version = "0.1" }
 typenum = { version = "1", default-features = false, features = ["const-generics"] }
 uuid = { version = "1", features = ["serde", "v4", "v7"] }
 winnow = { version = "1" }
@@ -73,7 +76,7 @@ winnow = { version = "1" }
 [target.x86_64-unknown-linux-gnu.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["now", "serde"] }
 futures-channel = { version = "0.3" }
-getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
+getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 rustix = { version = "1", default-features = false, features = ["stdio", "termios"] }

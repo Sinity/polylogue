@@ -13,13 +13,13 @@ fn an_older_chain_parse_failure_waits_across_restart_until_the_parser_version_ch
         let before;
         {
             let (mut engine, _lock) = w.engine(64 << 20);
-            assert!(engine.run_pass().unwrap().errors.is_empty());
+            assert!(engine.run_until_idle().unwrap().errors.is_empty());
             fs::write(
                 w.file("history.jsonl"),
                 claude_user("new", "history", "current sibling"),
             )
             .unwrap();
-            assert!(engine.run_pass().unwrap().errors.is_empty());
+            assert!(engine.run_until_idle().unwrap().errors.is_empty());
             before = w.texts("history");
             let mut sorted = before.clone();
             sorted.sort();
@@ -31,7 +31,7 @@ fn an_older_chain_parse_failure_waits_across_restart_until_the_parser_version_ch
         // One worker reads the newest chain first, so the second parse,
         // the one that fails, is the older chain's.
         engine.config.workers = 1;
-        let first = engine.run_pass().unwrap();
+        let first = engine.run_until_idle().unwrap();
         assert_eq!(first.errors.len(), 1, "{:?}", first.errors);
         assert!(first.errors[0].to_string().contains("panicked"));
         assert_eq!(w.texts("history"), ["current sibling"]);
@@ -48,7 +48,7 @@ fn an_older_chain_parse_failure_waits_across_restart_until_the_parser_version_ch
         );
         // The fault was one-shot: retry would now succeed, but unchanged
         // failure still waits rather than silently retrying on every pass.
-        let unchanged = engine.run_pass().unwrap();
+        let unchanged = engine.run_until_idle().unwrap();
         assert!(unchanged.errors.is_empty(), "{:?}", unchanged.errors);
         assert_eq!(unchanged.bytes_read, 0);
         assert_eq!(w.texts("history"), ["current sibling"]);
@@ -56,12 +56,12 @@ fn an_older_chain_parse_failure_waits_across_restart_until_the_parser_version_ch
         drop(engine);
         drop(lock);
         let (mut restarted, _lock) = w.engine(64 << 20);
-        let unchanged = restarted.run_pass().unwrap();
+        let unchanged = restarted.run_until_idle().unwrap();
         assert!(unchanged.errors.is_empty(), "{unchanged:?}");
         assert_eq!(unchanged.bytes_read, 0, "{unchanged:?}");
         assert_eq!(w.texts("history"), ["current sibling"]);
         polylogue_store::fixture::older_parse(&restarted.archive, "claude-code").unwrap();
-        let after = restarted.run_pass().unwrap();
+        let after = restarted.run_until_idle().unwrap();
         assert!(after.errors.is_empty(), "{:?}", after.errors);
         assert_eq!(after.bytes_stored, 0, "{after:?}");
         assert_eq!(w.texts("history"), before);
@@ -82,7 +82,7 @@ fn a_failure_after_a_build_range_leaves_a_diagnosis_at_the_committed_cursor() {
     fs::write(&path, format!("{first}{second}")).unwrap();
     {
         let (mut engine, _lock) = w.engine(64 << 20);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     }
     assert_eq!(w.texts("scratch").len(), 2);
@@ -98,7 +98,7 @@ fn a_failure_after_a_build_range_leaves_a_diagnosis_at_the_committed_cursor() {
     // Commit one complete line before the next parser call fails.
     fault::arm("parse", "scratch-failure.jsonl", Action::Panic, 1, 1);
     let (mut engine, _lock) = w.engine(first.len() as u64);
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert_eq!(pass.errors.len(), 1, "{:?}", pass.errors);
     assert!(pass.errors[0].to_string().contains("panicked"));
     assert_eq!(w.count("SELECT count(*) AS n FROM message_parse"), 1);
@@ -115,7 +115,7 @@ fn a_failure_after_a_build_range_leaves_a_diagnosis_at_the_committed_cursor() {
     // The one-shot fault is gone, but this version's failed attempt is
     // already recorded. An idle pass should not try it again.
     fault::clear();
-    let idle = engine.run_pass().unwrap();
+    let idle = engine.run_until_idle().unwrap();
     assert!(idle.errors.is_empty(), "{:?}", idle.errors);
     assert_eq!(idle.bytes_read, 0);
 }

@@ -26,7 +26,7 @@ fn antigravity_cli_transcripts_append_repeat_and_rebuild_with_scoped_step_ids() 
     fs::write(&path, &first).unwrap();
     {
         let (mut engine, _lock) = w.engine(64 << 20);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     }
     let next = [
@@ -52,9 +52,9 @@ fn antigravity_cli_transcripts_append_repeat_and_rebuild_with_scoped_step_ids() 
     let before;
     {
         let (mut engine, _lock) = w.engine(64 << 20);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
-        let quiet = engine.run_pass().unwrap();
+        let quiet = engine.run_until_idle().unwrap();
         assert!(quiet.errors.is_empty());
         assert_eq!(quiet.bytes_read, 0);
         let pool = w.reads();
@@ -96,7 +96,7 @@ fn antigravity_cli_transcripts_append_repeat_and_rebuild_with_scoped_step_ids() 
     fs::remove_file(other).unwrap();
     delete_index(&w.root);
     let (mut engine, _lock) = w.engine(64 << 20);
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let pool = w.reads();
     let reader = pool.reader().unwrap();
@@ -128,7 +128,7 @@ fn antigravity_ide_transcripts_are_watched_with_model_identity() {
         .unwrap();
     }
     let (mut engine, _lock) = w.engine(64 << 20);
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let pool = w.reads();
     let reader = pool.reader().unwrap();
@@ -169,7 +169,7 @@ fn antigravity_transcript_and_summary_preserve_parent_evidence_in_both_orders() 
                 .unwrap();
             }
             let (mut engine, _lock) = w.engine(64 << 20);
-            let pass = engine.run_pass().unwrap();
+            let pass = engine.run_until_idle().unwrap();
             assert!(pass.errors.is_empty(), "{:?}", pass.errors);
         }
         let pool = w.reads();
@@ -217,8 +217,8 @@ fn antigravity_summary_database_updates_repeats_and_rebuilds_without_the_source(
     }
     {
         let (mut engine, _lock) = w.engine(64 << 20);
-        assert!(engine.run_pass().unwrap().errors.is_empty());
-        let quiet = engine.run_pass().unwrap();
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
+        let quiet = engine.run_until_idle().unwrap();
         assert!(quiet.errors.is_empty(), "{:?}", quiet.errors);
         assert_eq!(quiet.bytes_read, 0);
         let pool = w.reads();
@@ -241,7 +241,7 @@ fn antigravity_summary_database_updates_repeats_and_rebuilds_without_the_source(
     let before;
     {
         let (mut engine, _lock) = w.engine(64 << 20);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
         let pool = w.reads();
         let reader = pool.reader().unwrap();
@@ -276,7 +276,7 @@ fn antigravity_summary_database_updates_repeats_and_rebuilds_without_the_source(
     fs::remove_file(&path).unwrap();
     delete_index(&w.root);
     let (mut engine, _lock) = w.engine(64 << 20);
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let pool = w.reads();
     let reader = pool.reader().unwrap();
@@ -306,7 +306,7 @@ fn antigravity_exports_are_read_by_the_real_loop_and_rebuild() {
     fs::write(home_dir.join("export.json"), &home_only).unwrap();
     {
         let (mut engine, _lock) = w.engine(64 << 20);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
         let pool = w.reads();
         let reader = pool.reader().unwrap();
@@ -330,7 +330,7 @@ fn antigravity_exports_are_read_by_the_real_loop_and_rebuild() {
     fs::remove_file(dir.join("export.json")).unwrap();
     delete_index(&w.root);
     let (mut engine, _lock) = w.engine(64 << 20);
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let pool = w.reads();
     let reader = pool.reader().unwrap();
@@ -354,7 +354,7 @@ fn opaque_conversation_files_and_conversion_events_share_a_session_and_rebuild()
     fs::write(&path, b"synthetic opaque conversation file").unwrap();
     {
         let (mut engine, _lock) = w.engine(64 << 20);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
         let spool = engine.config.spool_dir("antigravity-exports");
         // Wait for this fixture's worker before shutdown asks it to stop.
@@ -370,9 +370,9 @@ fn opaque_conversation_files_and_conversion_events_share_a_session_and_rebuild()
     {
         let (mut engine, _lock) = w.engine(64 << 20);
         spool = engine.config.spool_dir("antigravity-exports");
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
-        let quiet = engine.run_pass().unwrap();
+        let quiet = engine.run_until_idle().unwrap();
         assert!(quiet.errors.is_empty(), "{:?}", quiet.errors);
         assert_eq!(quiet.bytes_read, 0);
     }
@@ -382,7 +382,7 @@ fn opaque_conversation_files_and_conversion_events_share_a_session_and_rebuild()
     }
     delete_index(&w.root);
     let (mut engine, _lock) = w.engine(64 << 20);
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let pool = w.reads();
     let reader = pool.reader().unwrap();

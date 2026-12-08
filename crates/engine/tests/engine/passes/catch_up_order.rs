@@ -59,7 +59,7 @@ fn catch_up_reads_the_newest_inputs_first_across_origins() {
     }
     {
         let (mut engine, _lock) = w.engine(64 << 20);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     }
     let all = sessions(&w);
@@ -71,13 +71,13 @@ fn catch_up_reads_the_newest_inputs_first_across_origins() {
         inputs.iter().take(3).map(|(_, id)| id.clone()).collect();
     let mut config = w.config(64 << 20);
     config.workers = 1;
-    config.reads_sources = false;
+    config.captures = false;
     let (archive, lock) = Archive::open_or_create(&w.root).unwrap();
     fault::clear();
     fault::arm("parse", "", Action::Hold, 3, 1);
     let mut engine = Engine::new(config, archive).unwrap();
     let pass = std::thread::spawn(move || {
-        let pass = engine.run_pass();
+        let pass = engine.run_until_idle();
         drop(lock);
         pass
     });

@@ -43,7 +43,7 @@ impl ClaudeHome {
             host: "test".into(),
             chunk,
             live_every: std::time::Duration::from_secs(2),
-            reads_sources: true,
+            captures: true,
         }
     }
 
@@ -125,10 +125,10 @@ impl ClaudeHome {
 /// build (docs/installing.md, replacing an index). Files in the home are
 /// left for the caller's own passes, which then meet an installed index.
 pub fn install_empty_index(engine: &mut Engine) {
-    let reads_sources = engine.config.reads_sources;
-    engine.config.reads_sources = false;
-    let pass = engine.run_pass().expect("the first pass");
-    engine.config.reads_sources = reads_sources;
+    let captures = engine.config.captures;
+    engine.config.captures = false;
+    let pass = engine.run_until_idle().expect("the first pass");
+    engine.config.captures = captures;
     assert!(pass.errors.is_empty(), "{pass:?}");
 }
 

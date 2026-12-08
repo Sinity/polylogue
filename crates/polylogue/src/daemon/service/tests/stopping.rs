@@ -1,12 +1,13 @@
-//! Stopping the daemon while its loop is in the middle of a pass.
+//! Stopping the daemon while its loop is working.
 
 use polylogue_model::SessionId;
 use polylogue_store::fault::{self, Action};
 use std::time::{Duration, Instant};
 
-/// Six sessions written together reach one pass, whose one parse worker
-/// takes them largest first. A stop before the second provider call discards
-/// its private reading, keeps its acquired bytes and starts no queued work.
+/// One session is parsed, then five more are written together and the
+/// parse of the first of them is held. A stop then discards the held
+/// parse's private reading, keeps its stored bytes and starts no queued
+/// work.
 #[test]
 fn stop_during_a_pass_keeps_committed_rows() {
     let mut daemon = crate::test_daemon::start_with_workers("before the pass", 1);
@@ -16,21 +17,46 @@ fn stop_during_a_pass_keeps_committed_rows() {
     fault::arm("parse", "stop-2", Action::Hold, 0, 1);
     for (i, name) in names.iter().enumerate() {
         // Each later session is older: new files are read newest first, so
-        // the one worker takes them in this order.
+        // the one worker takes them in this order. The times are in the
+        // past: a time in the future counts as the moment the file was
+        // read, which would order them by when each was seen.
         let text = format!("{name} ").repeat(60 - 5 * i);
         let records: String = (0..3)
             .map(|n| polylogue_testkit::claude_user(&format!("{name}-{n}"), name, &text))
             .collect();
-        let path = project.join(format!("{name}.jsonl"));
-        std::fs::write(&path, records).unwrap();
+        // Each file appears whole with its time, so it is captured once.
+        let written = daemon.dir.path().join(format!("{name}.jsonl"));
+        std::fs::write(&written, records).unwrap();
         std::fs::File::options()
             .write(true)
-            .open(&path)
+            .open(&written)
             .unwrap()
             .set_modified(
-                std::time::UNIX_EPOCH + std::time::Duration::from_secs(2_000_000_000 - i as u64),
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 - i as u64),
             )
             .unwrap();
+        std::fs::rename(&written, project.join(format!("{name}.jsonl"))).unwrap();
+        if i == 0 {
+            // The first session is parsed before the others are written:
+            // which of two files written together is parsed first is not
+            // promised, and the test needs one parse committed before the
+            // held one begins.
+            let session = SessionId::parse(&format!("claude-code:{name}")).unwrap();
+            let until = Instant::now() + Duration::from_secs(30);
+            while daemon
+                .daemon
+                .reads
+                .reader()
+                .unwrap()
+                .messages(&session, false)
+                .unwrap()
+                .len()
+                < 3
+            {
+                assert!(Instant::now() < until, "the first session was not parsed");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
     assert!(
         fault::wait_held_within(std::time::Duration::from_secs(30)),
@@ -139,7 +165,7 @@ fn missing_index_serves_committed_rows_during_replay_and_resumes_them() {
     let root = original.dir.path().join("archive");
     polylogue_testkit::delete_index(&root);
     let mut config = original.config.clone();
-    config.reads_sources = false;
+    config.captures = false;
 
     fault::clear();
     fault::arm("parse", "", Action::Hold, 1, 1);
@@ -217,8 +243,11 @@ fn missing_index_serves_committed_rows_during_replay_and_resumes_them() {
     resumed.shutdown().unwrap();
 }
 
+/// On a new archive, files are stored and parsed newest first, whatever
+/// tool wrote them (docs/capture.md, Discovery): while the parse of one
+/// file is held, every file newer than it can be read and no older one.
 #[test]
-fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
+fn a_new_archive_shows_files_newest_first_whatever_tool_wrote_them() {
     use polylogue_model::read::{
         Card, Format, ItemKind, ReadBudget, ReadDelivery, ReadOptions, View,
     };
@@ -292,7 +321,9 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
     let mut engine = crate::test_daemon::engine_config(home);
     engine.workers = 1;
     fault::clear();
-    fault::arm("parse", "claude-old.jsonl", Action::Hold, 0, 1);
+    // The file held is one of the two of time 2. The other, a Gemini
+    // session, may be parsed before or after it and is not looked at.
+    fault::arm("parse", "rollout-codex-next", Action::Hold, 0, 1);
     let mut runtime = crate::daemon::service::start(
         crate::config::Config::for_test(&engine, &root),
         engine,
@@ -308,10 +339,10 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
     let reader = runtime.daemon.reads.reader().unwrap();
     for (id, shown) in [
         ("claude-code:claude-new", 1),
-        ("claude-code:claude-old", 0),
-        ("gemini-cli:gemini-new", 1),
-        ("gemini-cli:gemini-old", 0),
+        ("claude-code:claude-old", 1),
         ("codex:codex-new", 1),
+        ("codex:codex-next", 0),
+        ("gemini-cli:gemini-old", 0),
         ("codex:codex-old", 0),
     ] {
         let id = SessionId::parse(id).unwrap();
@@ -368,9 +399,11 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
             json!({"selection": "sessions where needle since:2026-03-01"}),
         );
         if reply.value().is_some_and(|value| {
+            // The newest Claude Code session, and the Gemini session of
+            // the held file's time when it was parsed first.
             value["reply"]["rows"]
                 .as_array()
-                .is_some_and(|rows| rows.len() == 2)
+                .is_some_and(|rows| (1..=2).contains(&rows.len()))
         }) {
             assert_eq!(reply.exit_code(), 5, "{reply:?}");
             break;
@@ -380,7 +413,7 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
     }
 
     // Ask through the same step the startup hook sends. The brief covers
-    // the directory's committed rows while the older parser is still held.
+    // the directory's committed rows while an older file's parse is held.
     loop {
         let reply = crate::test_daemon::call(
             &runtime.daemon,
@@ -413,7 +446,7 @@ fn a_new_archive_shows_recent_files_and_exports_before_the_older_round() {
                     !refs
                         .as_array()
                         .unwrap()
-                        .contains(&json!("session:claude-code:claude-old"))
+                        .contains(&json!("session:codex:codex-old"))
                 );
                 break;
             }
@@ -609,7 +642,7 @@ fn a_stop_during_an_import_is_not_reported_done_and_importing_again_finishes_it(
 }
 
 #[test]
-fn status_reports_a_source_walk_and_the_finished_pass() {
+fn status_reports_a_source_walk_and_what_the_loop_then_did() {
     use crate::test_daemon;
     use serde_json::json;
 
@@ -675,9 +708,9 @@ fn status_reports_a_source_walk_and_the_finished_pass() {
             thread
                 .doing
                 .first()
-                .is_some_and(|work| work.what == "running a pass")
+                .is_some_and(|work| work.what == "capturing and catching up")
         })
-        .expect("the pass is still running");
+        .expect("the loop is still working");
     let work: Vec<_> = walking
         .doing
         .iter()
@@ -686,7 +719,7 @@ fn status_reports_a_source_walk_and_the_finished_pass() {
     assert_eq!(
         work,
         [
-            "running a pass",
+            "capturing and catching up",
             "finding source files",
             "walking source files"
         ]
@@ -705,8 +738,8 @@ fn status_reports_a_source_walk_and_the_finished_pass() {
         .unwrap();
     assert!(summary.work.errors.is_empty(), "{summary:?}");
     let finished = read_status();
-    let pass: polylogue_engine::Pass =
-        serde_json::from_value(finished["last_pass"].clone()).unwrap();
+    let pass: polylogue_engine::Report =
+        serde_json::from_value(finished["last_report"].clone()).unwrap();
     assert_eq!(pass.inputs_seen, 50, "{pass:?}");
     let reader = runtime.daemon.reads.reader().unwrap();
     for n in 0..50 {

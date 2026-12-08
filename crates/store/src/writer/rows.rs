@@ -135,16 +135,22 @@ pub(crate) fn write_append(
     let latest_revision = crate::parse_state::latest_revision(w.inputs, &b.input.id, chain)?;
     crate::parse_state::write(tx, input_pk, chain, &next, latest_revision)?;
     // An export's activity time is the newest message time its deliveries
-    // state, its file's time until then. The time is kept with the chain's
-    // parse, so the catch-up order can be computed again from the parses
-    // present. A step that starts the chain's parse over starts the time
-    // over too, whatever it delivers.
+    // state, its file's time until then; never later than when the export
+    // was read. The time is kept with the chain's parse, so the catch-up
+    // order can be computed again from the parses present. A step that
+    // starts the chain's parse over starts the time over too, whatever it
+    // delivers.
     let latest = p.delivery.and(
         p.output
             .messages
             .iter()
             .filter_map(|row| row.message.at.map(Timestamp::unix_ms))
-            .max(),
+            .max()
+            .map(|latest| {
+                source_commit
+                    .observed_at_ms
+                    .map_or(latest, |read| latest.min(read))
+            }),
     );
     if p.reset || latest.is_some() {
         tx.prepare_cached(

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// How long one repository may take to answer. A lookup is background
 /// enrichment, so the bound is generous; a repository that takes longer reads
-/// as unknown and is asked again on the next pass.
+/// as unknown and is asked again at the next refresh.
 const ANSWER_WITHIN: Duration = Duration::from_secs(60);
 
 /// What a repository directory says about itself.
@@ -165,7 +165,7 @@ fn read_with(
 /// Repository lookups taken on a thread of their own. A working directory
 /// on a slow filesystem (an automount waiting for an absent device answers
 /// its first look after a long timeout) or a slow repository never holds
-/// the loop: its files are collected by a pass after they are written.
+/// the loop: its files are captured after they are written.
 #[derive(Default)]
 pub struct Background {
     running: Option<std::thread::JoinHandle<(Cache, io::Result<usize>)>>,

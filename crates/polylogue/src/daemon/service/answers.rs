@@ -47,7 +47,7 @@ pub(crate) fn import_answer(
     dry_run: bool,
 ) -> Answer<polylogue_engine::ImportReport> {
     let mut missing = Vec::new();
-    if !dry_run && (!report.refused.is_empty() || !report.pass.errors.is_empty()) {
+    if !dry_run && (!report.refused.is_empty() || !report.work.errors.is_empty()) {
         missing.extend(report.refused.iter().map(|r| {
             let label = if r.code == Code::Refused {
                 "refused"
@@ -56,10 +56,10 @@ pub(crate) fn import_answer(
             };
             format!("{label} {}: {}", r.path.display(), r.reason)
         }));
-        missing.extend(report.pass.errors.iter().map(ToString::to_string));
+        missing.extend(report.work.errors.iter().map(ToString::to_string));
         if report.imported.is_empty() && report.already_stored.is_empty() {
             let problem = missing.join("\n");
-            if let Some(failure) = report.pass.errors.iter().find(|failure| {
+            if let Some(failure) = report.work.errors.iter().find(|failure| {
                 failure.code == Code::NotFound
                     || !matches!(failure.cause, Cause::Content | Cause::Request)
             }) {

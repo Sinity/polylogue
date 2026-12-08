@@ -98,7 +98,7 @@ fn run(directory: &Path, startup: &crate::config::Startup) -> Result<Tour, Strin
         host: startup.engine.host.clone(),
         chunk: 64 << 20,
         live_every: Duration::from_secs(2),
-        reads_sources: true,
+        captures: true,
     };
     let day = query_language::time::DaySetting::new(
         jiff::tz::TimeZone::UTC,
@@ -123,11 +123,11 @@ fn run(directory: &Path, startup: &crate::config::Startup) -> Result<Tour, Strin
     loop {
         let idle = runtime.daemon.status.wait_for(
             std::time::Instant::now() + Duration::from_secs(1),
-            |status| status.passes > 0 && !status.busy,
+            |status| status.times_idle > 0 && !status.busy,
         );
         if let Some(status) = idle {
-            if !status.last_pass.errors.is_empty() {
-                return Err(polylogue_model::Failure::joined(&status.last_pass.errors)
+            if !status.last_report.errors.is_empty() {
+                return Err(polylogue_model::Failure::joined(&status.last_report.errors)
                     .map(|failure| failure.message)
                     .unwrap_or_default());
             }

@@ -37,7 +37,12 @@ fn a_waiting_collector_runs_off_the_loop_thread_and_does_not_start_twice() {
     };
     assert!(
         collectors
-            .run("waiting", &WAITING, &paths, engine.collector_archive())
+            .run(
+                "waiting",
+                &WAITING,
+                &paths,
+                engine.capture.collector_archive()
+            )
             .is_empty()
     );
     // A blocking accept waits for the worker while the calling thread is free.
@@ -45,7 +50,12 @@ fn a_waiting_collector_runs_off_the_loop_thread_and_does_not_start_twice() {
     let (mut request, _) = listener.accept().unwrap();
     assert!(
         collectors
-            .run("waiting", &WAITING, &paths, engine.collector_archive())
+            .run(
+                "waiting",
+                &WAITING,
+                &paths,
+                engine.capture.collector_archive()
+            )
             .is_empty()
     );
     assert_eq!(collectors.tasks.len(), 1);
@@ -91,7 +101,7 @@ fn dropping_collectors_signals_stop_before_joining_the_workers() {
                     state: temp.path(),
                     spool: &socket,
                 },
-                engine.collector_archive(),
+                engine.capture.collector_archive(),
             )
             .is_empty()
     );
@@ -136,6 +146,7 @@ fn collector_acceptance_requires_the_complete_archived_body() {
     std::fs::write(paths.state.join("expected.json"), complete).unwrap();
     assert_eq!(
         engine
+            .capture
             .collector_archive()
             .advance("ai-studio", &ARCHIVE_ACCEPTANCE, &paths)
             .unwrap_err()
@@ -143,10 +154,11 @@ fn collector_acceptance_requires_the_complete_archived_body() {
         "revision is not archived"
     );
     std::fs::write(&path, small).unwrap();
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(
         engine
+            .capture
             .collector_archive()
             .advance("ai-studio", &ARCHIVE_ACCEPTANCE, &paths)
             .unwrap_err()
@@ -156,20 +168,23 @@ fn collector_acceptance_requires_the_complete_archived_body() {
     std::fs::write(&path, complete).unwrap();
     assert_eq!(
         engine
+            .capture
             .collector_archive()
             .advance("ai-studio", &ARCHIVE_ACCEPTANCE, &paths)
             .unwrap_err()
             .to_string(),
         "revision is not archived"
     );
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     engine
+        .capture
         .collector_archive()
         .advance("ai-studio", &ARCHIVE_ACCEPTANCE, &paths)
         .unwrap();
     assert_eq!(
         engine
+            .capture
             .collector_archive()
             .advance("codex", &ARCHIVE_ACCEPTANCE, &paths)
             .unwrap_err()
@@ -182,6 +197,7 @@ fn collector_acceptance_requires_the_complete_archived_body() {
     std::fs::write(paths.state.join("expected.json"), &wrong).unwrap();
     assert_eq!(
         engine
+            .capture
             .collector_archive()
             .advance("ai-studio", &ARCHIVE_ACCEPTANCE, &paths)
             .unwrap_err()
@@ -192,6 +208,7 @@ fn collector_acceptance_requires_the_complete_archived_body() {
     std::fs::remove_file(&path).unwrap();
     assert_eq!(
         engine
+            .capture
             .collector_archive()
             .advance("ai-studio", &ARCHIVE_ACCEPTANCE, &paths)
             .unwrap_err()

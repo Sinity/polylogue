@@ -506,9 +506,7 @@ fn plan(found: &crate::resume::Plan) -> String {
 pub fn import(answer: &protocol::import::Answer, style: TextStyle) -> String {
     match answer {
         protocol::import::Answer::Files(report) => {
-            if report.python_import.is_some()
-                || (report.imported.is_empty() && report.already_stored.is_empty())
-            {
+            if report.imported.is_empty() && report.already_stored.is_empty() {
                 return json(report, style);
             }
             let mut out = String::new();
@@ -625,9 +623,9 @@ mod tests;
 pub fn idle_summary(summary: &polylogue_engine::RunSummary) -> String {
     let work = &summary.work;
     let mut out = format!(
-        "idle after {} pass{} and {} import{} ({:.1} s in passes)\n",
-        summary.passes,
-        if summary.passes == 1 { "" } else { "es" },
+        "idle after working {} time{} and {} import{} ({:.1} s of loop work)\n",
+        summary.times_idle,
+        if summary.times_idle == 1 { "" } else { "s" },
         summary.imports,
         if summary.imports == 1 { "" } else { "s" },
         work.seconds,

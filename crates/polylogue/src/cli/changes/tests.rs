@@ -263,7 +263,7 @@ fn a_receiver_stages_the_replacement_references_until_complete_after_a_rebuild()
         );
     }
     let (mut engine, lock) = home.engine(64 << 20);
-    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
     let first = delivered(&prepared(&home, None), None).unwrap();
     assert_eq!(first[0]["replacement"], true);
     assert_eq!(sessions(&first), ["claude-code:a", "claude-code:b"]);
@@ -275,7 +275,7 @@ fn a_receiver_stages_the_replacement_references_until_complete_after_a_rebuild()
     drop(lock);
     polylogue_testkit::delete_index(&home.root);
     let (mut engine, _lock) = home.engine(64 << 20);
-    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
     let output = prepared(&home, Some(&checkpoint));
     let positions: Vec<_> = output
         .iter()

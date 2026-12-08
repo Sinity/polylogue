@@ -1,5 +1,6 @@
 //! Tool-database reads run independently of file discovery and parsing.
 //! Only the writer's bounded byte queue applies backpressure to a reader.
+use crate::capture::{Capture, Location};
 use crate::*;
 use polylogue_store::activity;
 use polylogue_store::staging::{PreparedBatch, StoredInput};
@@ -16,13 +17,16 @@ pub(super) struct DatabaseInput {
 #[derive(Default)]
 pub(super) struct DatabaseCaptureResult {
     pub finished: bool,
+    /// What failed, each about the database it failed for.
     pub errors: Vec<polylogue_model::Failure>,
+    /// The databases this read looked at.
+    looked_at: Vec<PathBuf>,
     pub changed: bool,
     pub inputs_seen: u64,
     pub bytes_stored: u64,
-    stored: Vec<DatabaseReceipt>,
+    stored: Vec<StoredDatabase>,
 }
-struct DatabaseReceipt {
+struct StoredDatabase {
     path: PathBuf,
     input: StoredInput,
     bytes: u64,
@@ -30,13 +34,14 @@ struct DatabaseReceipt {
 struct Worker {
     thread: JoinHandle<()>,
     result: Receiver<(DatabaseReader, DatabaseCaptureResult)>,
-    progress: Receiver<DatabaseReceipt>,
+    progress: Receiver<StoredDatabase>,
     stop: Arc<std::sync::atomic::AtomicBool>,
-    scope: polylogue_store::ReadScopeToken,
 }
+/// The reader keeps what it compared each database with in the serving
+/// index; a new serving index starts with a new one.
 #[derive(Default)]
 pub(super) struct Databases {
-    reader: Option<(DatabaseReader, polylogue_store::ReadScopeToken)>,
+    reader: Option<DatabaseReader>,
     worker: Option<Worker>,
 }
 impl Databases {
@@ -44,13 +49,9 @@ impl Databases {
         self.worker.is_some()
     }
     pub fn needs_check(&self, path: &Path) -> bool {
-        let Some((reader, scope)) = &self.reader else {
-            return true;
-        };
-        if scope.check().is_err() {
-            return true;
-        }
-        reader.needs_check(path)
+        self.reader
+            .as_ref()
+            .is_none_or(|reader| reader.needs_check(path))
     }
     pub fn start(
         &mut self,
@@ -62,13 +63,7 @@ impl Databases {
         if self.pending() || inputs.is_empty() {
             return Ok(());
         }
-        let scope = archive.scope_token()?;
-        let mut reader = self
-            .reader
-            .take()
-            .filter(|(_, scope)| scope.check().is_ok())
-            .map(|(reader, _)| reader)
-            .unwrap_or_default();
+        let mut reader = self.reader.take().unwrap_or_default();
         let (tx, result) = sync_channel(1);
         let (notify, progress) = channel();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -85,6 +80,7 @@ impl Databases {
                     "reading a tool database",
                     source.path.display().to_string(),
                 );
+                completed.looked_at.push(source.path.clone());
                 if let Err(error) =
                     reader.recall(&source.path, &archive, &source.input, &source.observation)
                 {
@@ -163,8 +159,8 @@ impl Databases {
                     source.path.display().to_string(),
                 );
                 match queue.finish() {
-                    Ok(Some(receipt)) => {
-                        if notify.send(receipt).is_ok()
+                    Ok(Some(stored)) => {
+                        if notify.send(stored).is_ok()
                             && let Some(wake) = &wake
                         {
                             let _ = wake.send(LoopMsg::Changed);
@@ -191,7 +187,6 @@ impl Databases {
             result,
             progress,
             stop,
-            scope,
         });
         Ok(())
     }
@@ -204,18 +199,16 @@ impl Databases {
         } else {
             worker.result.try_recv()
         };
-        // The last receipt is sent before the worker reports completion.
-        let mut stored: Vec<_> = worker.progress.try_iter().collect();
-        let bytes_stored = stored.iter().map(|receipt| receipt.bytes).sum();
+        // The last stored database is sent before the worker reports
+        // completion.
+        let stored: Vec<_> = worker.progress.try_iter().collect();
+        let bytes_stored = stored.iter().map(|database| database.bytes).sum();
         let changed = !stored.is_empty();
-        if worker.scope.check().is_err() {
-            stored.clear();
-        }
         let mut completed = match result {
             Ok((reader, completed)) => {
                 let worker = self.worker.take().expect("active worker");
                 let _ = worker.thread.join();
-                self.reader = Some((reader, worker.scope));
+                self.reader = Some(reader);
                 DatabaseCaptureResult {
                     finished: true,
                     changed: changed || completed.changed,
@@ -295,7 +288,7 @@ impl<'a> InputWriter<'a> {
             (None, Vec::new())
         } else {
             let (blob, file) =
-                polylogue_store::timing::time(polylogue_store::timing::PassStage::Store, || {
+                polylogue_store::timing::time(polylogue_store::timing::TimedStage::Store, || {
                     self.archive.prepare_blob(&bytes)
                 })?;
             (Some(blob), file.into_iter().collect())
@@ -318,7 +311,7 @@ impl<'a> InputWriter<'a> {
         } else {
             Change::Unchanged
         };
-        let mut batch = crate::plan::batch(self.source.input.clone(), change, self.length);
+        let mut batch = crate::capture::batch(self.source.input.clone(), change, self.length);
         batch.observation = Some(observation.clone());
         batch.continues = !self.staged.is_empty();
         batch.new_blob = new_blob;
@@ -376,7 +369,7 @@ impl<'a> InputWriter<'a> {
         )?);
         Ok(())
     }
-    fn finish(&mut self) -> Result<Option<DatabaseReceipt>, DatabaseError> {
+    fn finish(&mut self) -> Result<Option<StoredDatabase>, DatabaseError> {
         let Some(ack) = self.acknowledgment.take() else {
             return Ok(None);
         };
@@ -390,7 +383,7 @@ impl<'a> InputWriter<'a> {
         let input = input.ok_or_else(|| {
             polylogue_store::StoreError::internal("a database commit returned no input")
         })?;
-        Ok(Some(DatabaseReceipt {
+        Ok(Some(StoredDatabase {
             path: self.source.path.clone(),
             input,
             bytes: self.bytes,
@@ -398,117 +391,143 @@ impl<'a> InputWriter<'a> {
     }
 }
 
-impl Engine {
+impl Capture {
     /// The stored input ID of a database file, or its location ID before
     /// the first capture.
-    fn database_input_id(&self, path: &Path, origin: &OriginSpec) -> String {
-        self.inputs
+    pub(crate) fn database_input_id(&self, path: &Path, origin: &OriginSpec) -> String {
+        self.locations
             .get(path)
-            .filter(|state| state.origin.name == origin.name)
-            .map(|state| state.input_id.clone())
+            .filter(|known| known.origin.name == origin.name)
+            .map(|known| known.input_id.clone())
             .unwrap_or_else(|| self.location_id(path))
     }
 
-    pub(super) fn take_database_capture(
-        &mut self,
-        completed: DatabaseCaptureResult,
-        pass: &mut Pass,
-    ) -> bool {
+    /// Takes what the database worker committed: each database's location
+    /// takes the chain and length the archive now holds.
+    fn take_database_capture(&mut self, mut completed: DatabaseCaptureResult, report: &mut Report) {
         if completed.finished || completed.changed {
             activity::progressed();
         }
-        pass.inputs_seen += completed.inputs_seen;
-        pass.bytes_stored += completed.bytes_stored;
-        pass.errors.extend(completed.errors);
-        if completed.finished && self.capture_checked.is_some() {
-            self.capture_checked = Some(Instant::now());
+        report.inputs_seen += completed.inputs_seen;
+        report.bytes_stored += completed.bytes_stored;
+        // A database's failure is kept under its path, and ends when a
+        // read of it works or it is gone; the worker's own under its name.
+        if completed.finished {
+            self.works("tool databases");
         }
-        for DatabaseReceipt { path, input, .. } in completed.stored {
+        for path in std::mem::take(&mut completed.looked_at) {
+            self.works(path);
+        }
+        for error in completed.errors {
+            let about = if Path::new(&error.subject).is_absolute() {
+                crate::capture::About::File(PathBuf::from(&error.subject))
+            } else {
+                crate::capture::About::Step(error.subject.clone())
+            };
+            self.failed(about, error, report);
+        }
+        for StoredDatabase { path, input, .. } in completed.stored {
             let Some(&origin) = self.databases.get(&path) else {
                 continue;
             };
-            self.inputs
-                .entry(path)
-                .or_insert_with(|| InputState::new(input.input.clone(), origin))
-                .adopt_confirmed(&input.input, origin, None, Some(input.chain), input.length);
+            self.locations.insert(
+                path,
+                Location {
+                    chain: Some(input.chain),
+                    stored: input.length,
+                    ..Location::new(input.input, origin)
+                },
+            );
         }
-        // The archive's committed chains determine which bytes need parsing.
-        if completed.changed || completed.bytes_stored > 0 {
-            self.catch_up.sweep_again();
-        }
-        completed.changed
     }
 
+    /// Whether the index is behind the stored rows of the database at
+    /// `path`. A database is read again only after the parse of its last
+    /// read: the comparison a read starts from commits with that parse.
+    fn parse_pending(&self, path: &Path) -> Result<bool, EngineError> {
+        let Some(known) = self.locations.get(path) else {
+            return Ok(false);
+        };
+        if !has_parse(known.origin) || known.stored == 0 {
+            return Ok(false);
+        }
+        let Some(latest) = self.reads.reader()?.latest_chain(&known.input_id)? else {
+            return Ok(false);
+        };
+        let need = polylogue_model::chain::parse_need(
+            &latest.state,
+            &polylogue_model::chain::ChainFacts {
+                stored: latest.stored,
+                parser: Some(known.origin.parse_version()),
+                finished: latest.imported || known.origin.route.is_imported(),
+            },
+        );
+        Ok(!matches!(need, polylogue_model::chain::ParseNeed::No))
+    }
+
+    /// Takes what the tool-database reader committed, and the reader
+    /// itself once it has ended.
+    pub(super) fn take_database_results(&mut self, report: &mut Report) {
+        let completed = self.captures.completed(false);
+        self.take_database_capture(completed, report);
+    }
+
+    /// Notes the tool databases among `found`, takes what the worker
+    /// committed, and starts a read of the databases that changed: when
+    /// `force`d or a database is new, and otherwise every `live_every`.
     pub(super) fn capture_databases(
         &mut self,
         found: &[collect::FoundFile],
         force: bool,
-        pass: &mut Pass,
-    ) -> Result<(bool, bool), EngineError> {
+        report: &mut Report,
+    ) -> Result<(), EngineError> {
         let mut new_database = false;
         for f in found.iter().filter(|f| f.origin.is_row_dump(&f.path)) {
             new_database |= self.databases.insert(f.path.clone(), f.origin).is_none();
         }
-        let completed = self.captures.completed(false);
-        let changed = self.take_database_capture(completed, pass);
-        let capture_due = force
+        self.take_database_results(report);
+        let due = force
             || new_database
             || self
                 .capture_checked
                 .is_none_or(|at| at.elapsed() >= self.config.live_every);
-        let mut deferred_database = false;
-        if capture_due && !self.captures.pending() && !self.replacement_ready() {
-            // A database whose stored rows wait for their parse is read again
-            // only after that parse. DatabaseReader owns unchanged vs. settling
-            // vs. captured state (including WAL-only changes and retries).
-            let mut sources = Vec::new();
-            let databases: Vec<_> = self
-                .databases
-                .iter()
-                .map(|(p, o)| (p.clone(), *o))
-                .collect();
-            for (path, origin) in databases {
-                if !self.captures.needs_check(&path) {
-                    continue;
-                }
-                if self.watched_pending(&path)? {
-                    deferred_database = true;
-                } else {
-                    sources.push((path, origin));
-                }
+        if !due || self.captures.pending() || self.databases.is_empty() {
+            return Ok(());
+        }
+        self.capture_checked = Some(Instant::now());
+        self.deferred_database = false;
+        let mut sources = Vec::new();
+        for (path, origin) in &self.databases {
+            if !self.captures.needs_check(path) {
+                continue;
             }
-            let mut databases = Vec::with_capacity(sources.len());
-            // Each path is one consistent snapshot. File modification time
-            // cannot order database activity (especially in WAL mode).
-            for (path, origin) in collect::interleave_origins(sources, |(_, origin)| origin.name) {
-                let source_read = self.source_read_context(
-                    &path,
-                    origin.name,
-                    polylogue_store::source_read::ReadRoute::NativeCapture,
-                );
-                databases.push(databases::DatabaseInput {
-                    input: InputKey {
-                        id: self.database_input_id(&path, origin),
-                        format: origin.name.into(),
-                        route: polylogue_model::Route::Live,
-                    },
-                    observation: self.observation(&path, None),
-                    source_read,
-                    path,
-                });
-            }
-            let starting = !databases.is_empty();
-            self.captures.start(
-                databases,
-                self.archive.clone(),
-                self.writer.sender(),
-                self.wake.clone(),
-            )?;
-            if starting {
-                self.capture_checked = Some(Instant::now());
+            if self.parse_pending(path)? {
+                self.deferred_database = true;
+            } else {
+                sources.push((path.clone(), *origin));
             }
         }
-        Ok((deferred_database, changed))
+        // Each path is one consistent snapshot. File modification time
+        // cannot order database activity (especially in WAL mode).
+        let databases = collect::interleave_origins(sources, |(_, origin)| origin.name)
+            .into_iter()
+            .map(|(path, origin)| DatabaseInput {
+                input: InputKey {
+                    id: self.database_input_id(&path, origin),
+                    format: origin.name.into(),
+                    route: polylogue_model::Route::Live,
+                },
+                observation: self.observation(&path, None),
+                source_read: self.source_read_context(&path, origin.name),
+                path,
+            })
+            .collect();
+        self.captures.start(
+            databases,
+            self.archive.clone(),
+            self.writer.clone(),
+            self.wake.clone(),
+        )
     }
 }
 

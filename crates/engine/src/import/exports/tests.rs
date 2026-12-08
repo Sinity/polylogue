@@ -5,30 +5,17 @@ use serde_json::json;
 use std::fs;
 
 impl Engine {
-    /// Delivers a stored export through the real writer with a test parser.
+    /// Delivers a stored export through the parse driver and the real
+    /// writer, with a test parser in place of the origin's.
     pub(crate) fn execute_export(
         &self,
-        plan: &mut ParseWork,
+        chain: crate::parse::Pending,
         parser: &mut dyn ExportParser,
-        pass: &mut Pass,
-    ) -> Result<(), EngineError> {
-        self.load_stored(plan)?;
-        let read = deliver_export(
-            plan,
-            parser,
-            &self.archive,
-            &self.blobs,
-            &self.writer.sender(),
-            &std::sync::atomic::AtomicBool::new(false),
-        )?;
-        pass.bytes_read += read.bytes_read;
-        if read.complete {
-            plan.parse_pos = plan.size;
-        } else {
-            plan.failed = true;
-            plan.failure_recorded = true;
-        }
-        Ok(())
+        pass: &mut Report,
+    ) -> crate::parse::Parsed {
+        let parsed = self.parse_now(chain, Some(parser));
+        pass.bytes_read += parsed.bytes_read;
+        parsed
     }
 }
 
@@ -71,7 +58,7 @@ fn array_order_and_parent_sessions_survive_rebuild() {
         let (mut e, _lock) = engine(&w, 16);
         let report = e.import(std::slice::from_ref(&path)).unwrap();
         assert!(report.refused.is_empty(), "{report:?}");
-        assert!(report.pass.errors.is_empty(), "{report:?}");
+        assert!(report.work.errors.is_empty(), "{report:?}");
         assert_eq!(texts(&w, "chatgpt:parent"), ["First", "Second"]);
         assert_eq!(texts(&w, "chatgpt:child"), ["Third"]);
         assert_eq!(
@@ -108,7 +95,7 @@ fn array_order_and_parent_sessions_survive_rebuild() {
     fs::remove_file(&path).unwrap();
     polylogue_testkit::delete_index(&w.root);
     let (mut e, _lock) = engine(&w, 16);
-    assert!(e.run_pass().unwrap().errors.is_empty());
+    assert!(e.run_until_idle().unwrap().errors.is_empty());
     assert_eq!(texts(&w, "chatgpt:parent"), ["First", "Second"]);
     assert_eq!(texts(&w, "chatgpt:child"), ["Third"]);
     assert_eq!(
@@ -131,7 +118,7 @@ fn malformed_array_suffix_commits_one_refusal_and_no_prefix_conversations() {
         let (mut e, _lock) = engine(&w, 16);
         let report = e.import(&[path]).unwrap();
         assert!(report.refused.is_empty(), "{report:?}");
-        assert!(report.pass.errors.is_empty(), "{report:?}");
+        assert!(report.work.errors.is_empty(), "{report:?}");
         assert_eq!(w.count("SELECT COUNT(*) AS n FROM message"), 0);
         assert_eq!(
             w.count("SELECT SUM(used+skipped+unreadable) AS n FROM parse_state"),
@@ -169,7 +156,7 @@ fn claude_array_keeps_message_order_separate_from_one_conversation_span() {
         let (mut e, _lock) = engine(&w, 8);
         let report = e.import(std::slice::from_ref(&path)).unwrap();
         assert!(report.refused.is_empty(), "{report:?}");
-        assert!(report.pass.errors.is_empty(), "{report:?}");
+        assert!(report.work.errors.is_empty(), "{report:?}");
         let reads = w.reads();
         let r = reads.reader().unwrap();
         let locations = r
@@ -200,13 +187,13 @@ fn claude_array_keeps_message_order_separate_from_one_conversation_span() {
     fs::remove_file(path).unwrap();
     polylogue_testkit::delete_index(&w.root);
     let (mut e, _lock) = engine(&w, 8);
-    assert!(e.run_pass().unwrap().errors.is_empty());
+    assert!(e.run_until_idle().unwrap().errors.is_empty());
     assert_eq!(ids(), before);
 }
 
 #[cfg(feature = "faults")]
 #[test]
-fn stopped_array_delivery_replays_stored_bytes_when_the_parser_version_changes() {
+fn stopped_array_delivery_parses_stored_bytes_again_when_the_parser_version_changes() {
     let w = ClaudeHome::new();
     let path = w.dir.path().join("conversations.json");
     let bytes = serde_json::to_vec(&vec![
@@ -226,7 +213,7 @@ fn stopped_array_delivery_replays_stored_bytes_when_the_parser_version_changes()
         );
         let report = e.import(std::slice::from_ref(&path)).unwrap();
         assert!(report.refused.is_empty(), "{report:?}");
-        assert_eq!(report.pass.errors.len(), 1, "{report:?}");
+        assert_eq!(report.work.errors.len(), 1, "{report:?}");
         assert_eq!(w.count("SELECT parsed_length AS n FROM parse_state"), 0);
         assert_eq!(w.count("SELECT COUNT(*) AS n FROM message"), 1);
         assert_eq!(
@@ -236,7 +223,7 @@ fn stopped_array_delivery_replays_stored_bytes_when_the_parser_version_changes()
     }
     fs::remove_file(&path).unwrap();
     let (mut e, _lock) = engine(&w, 8);
-    let unchanged = e.run_pass().unwrap();
+    let unchanged = e.run_until_idle().unwrap();
     assert!(unchanged.errors.is_empty(), "{unchanged:?}");
     assert_eq!(unchanged.bytes_read, 0, "{unchanged:?}");
     assert_eq!(
@@ -245,7 +232,7 @@ fn stopped_array_delivery_replays_stored_bytes_when_the_parser_version_changes()
     );
     assert!(texts(&w, "chatgpt:new").is_empty());
     polylogue_store::fixture::older_parse(&e.archive, "chatgpt").unwrap();
-    let retry = e.run_pass().unwrap();
+    let retry = e.run_until_idle().unwrap();
     assert!(retry.errors.is_empty(), "{:?}", retry.errors);
     assert_eq!(retry.bytes_stored, 0, "{retry:?}");
     assert_eq!(texts(&w, "chatgpt:old"), ["old"]);
@@ -292,14 +279,18 @@ fn array_delivery_waits_for_the_previous_batchs_commit() {
                 StagedImport::stream(&e.archive, &mut fs::File::open(&path).unwrap()).unwrap();
             let origin = polylogue_sources::origin::by_name("chatgpt").unwrap();
             let mut report = ImportReport::default();
-            let mut plan = e
-                .import_plan(&path, origin, captured, None, &mut report)
+            let due = e
+                .import_pending(&path, origin, captured, None, &mut report)
                 .unwrap()
                 .unwrap();
             ready_tx.send(()).unwrap();
             go_rx.recv().unwrap();
-            e.execute_export(&mut plan, &mut Probe(item_tx), &mut Pass::default())
-                .unwrap();
+            let parsed = e.execute_export(due, &mut Probe(item_tx), &mut Report::default());
+            assert!(
+                matches!(parsed.end, crate::parse::End::Done),
+                "{:?}",
+                parsed.end
+            );
         });
         ready_rx.recv().unwrap();
         let db = rusqlite::Connection::open(w.index_db()).unwrap();
@@ -343,7 +334,7 @@ fn repeated_conversation_markers_follow_logical_order_and_repeated_facts_keep_th
         assert!(
             e.import(std::slice::from_ref(&path))
                 .unwrap()
-                .pass
+                .work
                 .errors
                 .is_empty()
         );
@@ -367,7 +358,7 @@ fn repeated_conversation_markers_follow_logical_order_and_repeated_facts_keep_th
     fs::remove_file(path).unwrap();
     polylogue_testkit::delete_index(&w.root);
     let (mut e, _lock) = engine(&w, 8);
-    assert!(e.run_pass().unwrap().errors.is_empty());
+    assert!(e.run_until_idle().unwrap().errors.is_empty());
     assert_eq!(texts(&w, "chatgpt:same"), ["A", "B"]);
     assert_eq!(
         w.count("SELECT COUNT(*) AS n FROM message WHERE id='chatgpt:a' AND on_active_path=1"),
@@ -394,16 +385,15 @@ fn pending_live_input_commits_before_bulk_array_delivery() {
         polylogue_testkit::claude_user("l", "live", "live"),
     )
     .unwrap();
-    let (mut e, _lock) = engine(&w, 8);
+    // One worker: the order the chains are handed over in is the order
+    // they are parsed in.
+    let (mut e, _lock) = crate::import::tests::engine_with_workers(&w, 8, 1);
     let mut report = ImportReport::default();
     let mut plans = Vec::new();
-    for (path, origin, priority) in [
-        (&path, "chatgpt", Priority::Bulk),
-        (&live_path, "claude-code", Priority::Live),
-    ] {
+    for (path, origin, walked) in [(&path, "chatgpt", true), (&live_path, "claude-code", false)] {
         let captured = StagedImport::stream(&e.archive, fs::File::open(path).unwrap()).unwrap();
         let mut plan = e
-            .import_plan(
+            .import_pending(
                 path,
                 polylogue_sources::origin::by_name(origin).unwrap(),
                 captured,
@@ -412,7 +402,7 @@ fn pending_live_input_commits_before_bulk_array_delivery() {
             )
             .unwrap()
             .unwrap();
-        plan.priority = priority;
+        plan.walked = walked;
         plans.push(plan);
     }
     let live_id = plans[1].input.id.clone();
@@ -424,8 +414,8 @@ fn pending_live_input_commits_before_bulk_array_delivery() {
         END;",
     )
     .unwrap();
-    let mut pass = Pass::default();
-    e.execute_plans(plans, &mut pass).unwrap();
+    let mut pass = Report::default();
+    e.execute(plans, &mut pass).unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let rows = e
         .reads
@@ -477,29 +467,33 @@ fn a_live_append_during_bulk_array_processing_is_served_by_the_next_pass() {
         let w = &w;
         scope.spawn(move || {
             let (mut e, _lock) = engine(w, 8);
-            e.run_pass().unwrap();
+            e.run_until_idle().unwrap();
             let captured =
                 StagedImport::stream(&e.archive, fs::File::open(&bulk).unwrap()).unwrap();
             let origin = polylogue_sources::origin::by_name("chatgpt").unwrap();
-            let mut plan = e
-                .import_plan(&bulk, origin, captured, None, &mut ImportReport::default())
+            let due = e
+                .import_pending(&bulk, origin, captured, None, &mut ImportReport::default())
                 .unwrap()
                 .unwrap();
             let Some(polylogue_sources::Parse::Export(parser)) = (origin.open)(&bulk) else {
                 panic!("array");
             };
-            e.execute_export(
-                &mut plan,
+            let parsed = e.execute_export(
+                due,
                 &mut Paused {
                     parser,
                     entered: entered_tx,
                     resume: resume_rx,
                 },
-                &mut Pass::default(),
-            )
-            .unwrap();
+                &mut Report::default(),
+            );
+            assert!(
+                matches!(parsed.end, crate::parse::End::Done),
+                "{:?}",
+                parsed.end
+            );
             assert_eq!(w.texts("live"), ["before"]);
-            let pass = e.run_pass().unwrap();
+            let pass = e.run_until_idle().unwrap();
             assert!(pass.errors.is_empty(), "{:?}", pass.errors);
             assert_eq!(w.texts("live"), ["before", "during bulk"]);
         });

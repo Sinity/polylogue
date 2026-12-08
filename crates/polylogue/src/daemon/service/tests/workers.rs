@@ -3,7 +3,7 @@ async fn a_signal_checkpoint_failure_survives_worker_join_and_releases_the_archi
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("archive");
     let mut engine = crate::test_daemon::engine_config(directory.path().join("home"));
-    engine.reads_sources = false;
+    engine.captures = false;
     let mut runtime = crate::test_daemon::start_runtime(&root, engine).unwrap();
     runtime.pause_notices().unwrap();
     let conn = rusqlite::Connection::open(runtime.daemon.archive.paths.authored_db()).unwrap();

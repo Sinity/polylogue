@@ -9,7 +9,7 @@ fn assert_document_import(response: command_surface::Answer<serde_json::Value>) 
     };
     let report: polylogue_engine::ImportReport = serde_json::from_value(data.clone()).unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
-    assert!(report.pass.errors.is_empty(), "{report:?}");
+    assert!(report.work.errors.is_empty(), "{report:?}");
     assert_eq!(report.members.len(), 1, "{report:?}");
     assert_eq!(report.members[0].origin.as_deref(), Some("claude-ai"));
     assert_eq!(report.members[0].class, "parsed");

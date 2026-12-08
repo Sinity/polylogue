@@ -116,7 +116,7 @@ pub mod import {
         pub paths: Vec<std::path::PathBuf>,
         /// The web chat whose history the browser extension imports: chatgpt, claude-ai, gemini or grok (on the command line, its name alone in place of the paths)
         pub provider: Option<String>,
-        /// Read the paths as this declared structure (an origin name), or python-vectors for one of Python Polylogue's vector stores
+        /// Read the paths as this declared structure (an origin name)
         #[serde(default)]
         pub origin: Option<String>,
         /// Fetch provider conversations changed since this time

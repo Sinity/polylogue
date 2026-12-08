@@ -77,7 +77,7 @@ fn conversations_recognized_by_shape_are_read_without_a_filename_extension() {
         std::fs::write(&path, bytes).unwrap();
         let (mut e, _lock) = engine(&w, 64);
         let report = e.import(std::slice::from_ref(&path)).unwrap();
-        assert!(report.pass.errors.is_empty(), "{report:?}");
+        assert!(report.work.errors.is_empty(), "{report:?}");
         assert_eq!(report.imported, [path]);
         assert_eq!(report.members[0].origin.as_deref(), Some(origin));
         assert_eq!(report.members[0].class, "parsed");
@@ -118,7 +118,7 @@ fn declared_export_signatures_reach_scanners_unshaped() {
         let (mut e, _lock) = engine(&w, 64);
         let report = e.import(std::slice::from_ref(&path)).unwrap();
         assert!(report.refused.is_empty(), "{report:?}");
-        assert!(report.pass.errors.is_empty(), "{report:?}");
+        assert!(report.work.errors.is_empty(), "{report:?}");
         assert_eq!(report.imported, [path]);
         assert_eq!(report.members.len(), 1);
         assert_eq!(report.members[0].origin.as_deref(), Some(origin));

@@ -8,13 +8,13 @@ fn an_old_change_cursor_after_a_rebuild_lists_the_index_side_again() {
     let home = ClaudeHome::new();
     home.append("s.jsonl", &claude_user("m1", "s", "stored exact text"));
     let (mut engine, lock) = home.engine(64 << 20);
-    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
     for n in 2..=6 {
         home.append(
             "s.jsonl",
             &claude_user(&format!("m{n}"), "s", &format!("later record {n}")),
         );
-        assert!(engine.run_pass().unwrap().errors.is_empty());
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
     }
     let initial = {
         let pool = home.reads();
@@ -56,7 +56,7 @@ fn an_old_change_cursor_after_a_rebuild_lists_the_index_side_again() {
     // The rebuild uses stored bytes, even after the provider file disappears.
     std::fs::remove_file(home.file("s.jsonl")).unwrap();
     let (mut engine, _lock) = home.engine(64 << 20);
-    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
     let texts = home.texts("s");
     assert_eq!(texts.len(), 6);
     assert_eq!(texts[0], "stored exact text");
@@ -100,7 +100,7 @@ fn fresh_change_cursors_keep_two_counters_and_include_late_notes() {
         &claude_user("k1", "kept", "keep this exact text"),
     );
     let (mut engine, _lock) = home.engine(64 << 20);
-    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
     let pool = home.reads();
     let pinned = pool.reader().unwrap();
     let initial = run(&pinned, ask("sessions", T0)).unwrap();
@@ -131,7 +131,7 @@ fn fresh_change_cursors_keep_two_counters_and_include_late_notes() {
     drop(pinned);
     drop(pool);
     home.append("kept.jsonl", &claude_user("k2", "kept", "a later message"));
-    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
     let pool = home.reads();
     let reader = pool.reader().unwrap();
     let changes = run(&reader, ask(&after, T0)).unwrap();

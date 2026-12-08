@@ -319,7 +319,7 @@ fn a_rebuild_reuses_identical_line_inputs_and_keeps_each_reading() {
         ] {
             fs::write(&path, bytes).unwrap();
             fs::write(&log, captured).unwrap();
-            assert!(engine.run_pass().unwrap().errors.is_empty());
+            assert!(engine.run_until_idle().unwrap().errors.is_empty());
         }
     }
     assert_eq!(
@@ -345,7 +345,7 @@ fn a_rebuild_reuses_identical_line_inputs_and_keeps_each_reading() {
         let (archive, lock) = polylogue_store::Archive::open_or_create(&w.root).unwrap();
         let mut config = w.config(64 << 20);
         config.workers = 1;
-        config.reads_sources = false;
+        config.captures = false;
         (
             polylogue_engine::Engine::new(config, archive).unwrap(),
             lock,
@@ -354,7 +354,7 @@ fn a_rebuild_reuses_identical_line_inputs_and_keeps_each_reading() {
     delete_index(&w.root);
     fault::clear();
     let (mut engine, lock) = rebuild();
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     drop(engine);
     drop(lock);
@@ -362,7 +362,7 @@ fn a_rebuild_reuses_identical_line_inputs_and_keeps_each_reading() {
     let independent = (captured_a.len() + captured_b.len()) as u64;
     assert_eq!(pass.bytes_read, saved + independent);
     // All the indexed appearances, including older-only messages and shape
-    // receipts, still belong to their original chains.
+    // records, still belong to their original chains.
     assert_eq!(history(), incremental);
     assert_eq!(
         w.count(
@@ -377,7 +377,7 @@ fn a_rebuild_reuses_identical_line_inputs_and_keeps_each_reading() {
     fault::arm("parse", "", Action::Fail, 1, 1);
     {
         let (mut engine, _lock) = rebuild();
-        let failed = engine.run_pass().unwrap();
+        let failed = engine.run_until_idle().unwrap();
         assert_eq!(failed.errors.len(), 1, "{failed:?}");
         assert!(
             failed.errors[0]
@@ -388,7 +388,7 @@ fn a_rebuild_reuses_identical_line_inputs_and_keeps_each_reading() {
     }
     fault::clear();
     let (mut engine, _lock) = rebuild();
-    let resumed = engine.run_pass().unwrap();
+    let resumed = engine.run_until_idle().unwrap();
     assert!(resumed.errors.is_empty(), "{:?}", resumed.errors);
     assert!(resumed.bytes_read < pass.bytes_read, "{resumed:?}");
     assert_eq!(history(), incremental);
@@ -412,21 +412,21 @@ fn a_reverted_input_appends_identically_after_a_rebuild() {
             let (mut engine, _lock) = home.engine(64 << 20);
             for version in [&first, &diverged, &restored] {
                 fs::write(home.file("revert.jsonl"), version).unwrap();
-                let pass = engine.run_pass().unwrap();
+                let pass = engine.run_until_idle().unwrap();
                 assert!(pass.errors.is_empty(), "{pass:?}");
             }
         }
         if rebuild {
             delete_index(&home.root);
             let (mut engine, _lock) = home.engine(64 << 20);
-            engine.config.reads_sources = false;
-            let pass = engine.run_pass().unwrap();
+            engine.config.captures = false;
+            let pass = engine.run_until_idle().unwrap();
             assert!(pass.errors.is_empty(), "{pass:?}");
         }
 
         home.append("revert.jsonl", &next);
         let (mut engine, _lock) = home.engine(64 << 20);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");
         assert_eq!(home.count("SELECT count(*) AS n FROM parse_state"), 3);
         assert_eq!(
@@ -488,7 +488,7 @@ fn transcript_lines_are_the_same_whatever_order_inputs_arrive_in() {
         }
         for (at, bytes) in writes {
             fs::write(at, bytes).unwrap();
-            assert!(engine.run_pass().unwrap().errors.is_empty());
+            assert!(engine.run_until_idle().unwrap().errors.is_empty());
         }
         drop(engine);
         let conn = rusqlite::Connection::open(w.index_db()).unwrap();

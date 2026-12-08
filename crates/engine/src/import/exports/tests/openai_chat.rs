@@ -31,7 +31,7 @@ fn openai_message_arrays_and_wrappers_rebuild_the_same_tool_dialogue_from_stored
             }
             let (mut e, _lock) = engine(&w, 8);
             if rebuild {
-                assert!(e.run_pass().unwrap().errors.is_empty());
+                assert!(e.run_until_idle().unwrap().errors.is_empty());
             } else {
                 let report = e
                     .import_with_options(
@@ -42,7 +42,7 @@ fn openai_message_arrays_and_wrappers_rebuild_the_same_tool_dialogue_from_stored
                         },
                     )
                     .unwrap();
-                assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+                assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
                 assert_eq!(report.imported.as_slice(), std::slice::from_ref(&path));
             }
             let r = e.reads.reader().unwrap();
@@ -151,7 +151,7 @@ fn different_chats_with_the_same_basename_stay_separate_in_both_import_orders() 
                     .import_with_options(std::slice::from_ref(path), &options)
                     .unwrap();
                 assert!(report.refused.is_empty(), "{report:?}");
-                assert!(report.pass.errors.is_empty(), "{report:?}");
+                assert!(report.work.errors.is_empty(), "{report:?}");
             }
             read()
         };
@@ -160,7 +160,7 @@ fn different_chats_with_the_same_basename_stay_separate_in_both_import_orders() 
         }
         polylogue_testkit::delete_index(&w.root);
         let (mut e, _lock) = engine(&w, 8);
-        assert!(e.run_pass().unwrap().errors.is_empty());
+        assert!(e.run_until_idle().unwrap().errors.is_empty());
         assert_eq!(read(), imported);
     }
 }
@@ -184,7 +184,7 @@ fn malformed_openai_wrapper_suffix_commits_no_prefix_messages() {
             },
         )
         .unwrap();
-    assert!(report.pass.errors.is_empty());
+    assert!(report.work.errors.is_empty());
     assert_eq!(w.count("SELECT COUNT(*) AS n FROM message"), 0);
     assert_eq!(
         w.count("SELECT SUM(used+skipped+unreadable) AS n FROM parse_state"),

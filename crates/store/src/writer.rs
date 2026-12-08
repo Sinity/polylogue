@@ -1064,12 +1064,13 @@ impl IndexWriterThread {
         let whole_at = batch.whole_at;
         let committed = self.files.census.commit_parsing(&batch.parsed, || {
             if !whole.is_empty() {
+                record::composed_whole(whole.len());
                 let unit = crate::unit::Unit::begin(&self.index)?;
                 rows::compose_whole(&unit, whole, whole_at)?;
                 unit.commit()?;
             }
             crate::fault::check("write.batch_commit", "")?;
-            crate::timing::time(crate::timing::PassStage::Commit, || {
+            crate::timing::time(crate::timing::TimedStage::Commit, || {
                 Ok(self.index.execute_batch("COMMIT")?)
             })
         });
@@ -1300,7 +1301,7 @@ impl IndexWriterThread {
                 }
             };
             idle_truncated = false;
-            let _busy = crate::timing::start_stage(crate::timing::PassStage::Writer);
+            let _busy = crate::timing::start_stage(crate::timing::TimedStage::Writer);
             let _doing = crate::activity::doing("writing");
             let mut stopping = false;
             // A caller waits for the archive to be followed.
@@ -1343,6 +1344,13 @@ impl IndexWriterThread {
                 }
                 IndexWriterMessage::LiveClock(sessions, reply) => {
                     live_clock.push((sessions, reply));
+                    false
+                }
+                // A chain's replacement waits for the copy of the log like
+                // the batches nobody waits for: written meanwhile, it would
+                // keep the log from starting over.
+                m @ IndexWriterMessage::ReplaceChain(..) if copying => {
+                    held_back.push_back(m);
                     false
                 }
                 IndexWriterMessage::ReplaceChain(input, chain, length, replacement, reply) => {
@@ -1468,7 +1476,7 @@ impl IndexWriterThread {
                 record::checkpointed(frames, time);
             }
             if !group.is_empty() {
-                crate::timing::time(crate::timing::PassStage::Rows, || self.write_group(group));
+                crate::timing::time(crate::timing::TimedStage::Rows, || self.write_group(group));
             }
             // A fold reads the first wave's marks on another connection.
             // Its acknowledgement, like a reader's, needs the outer commit.
@@ -1580,11 +1588,18 @@ impl IndexWriterThread {
                     ));
                 }
             }
+            let replaced = !replacements.is_empty();
             for (input, chain, length, replacement, reply) in replacements.drain(..) {
                 let _doing = crate::activity::doing("replacing a chain's parse");
-                let _ = reply.send(crate::timing::time(crate::timing::PassStage::Rows, || {
+                let _ = reply.send(crate::timing::time(crate::timing::TimedStage::Rows, || {
                     self.replace_chain(input, chain, length, replacement)
                 }));
+            }
+            if replaced {
+                // A parser version change is replacements alone, with no
+                // batch between them and a writer that is never idle: the
+                // log is copied after them as it is after a batch.
+                self.copy_index_log();
             }
             for (again, reply) in agains.drain(..) {
                 let _ = reply.send(self.again(&again));
@@ -2434,10 +2449,10 @@ fn activity_time(index: &Connection, inputs: &Connection, input: &str) -> Result
     }
     // Read outside the index transaction ([`rows::AppendWrite::inputs`]).
     Ok(inputs
-        .prepare_cached(
-            "SELECT max(coalesce(file_mtime_ns / 1000000, seen_at)) FROM inputs.observation
-             WHERE input = ?1",
-        )?
+        .prepare_cached(&format!(
+            "SELECT max({}) FROM inputs.observation WHERE input = ?1",
+            capture::ACTIVITY_AT
+        ))?
         .query_row([input], |row| row.get(0))?)
 }
 
@@ -2508,7 +2523,7 @@ fn prepare_batches(writer: &WriterQueue, batches: &mut [&mut Batch]) -> Result<(
     }
     // The rows of each part's messages as their own statements show them
     // are computed here, off the writer, which only inserts them.
-    crate::timing::time(crate::timing::PassStage::Compose, || {
+    crate::timing::time(crate::timing::TimedStage::Compose, || {
         for batch in batches.iter_mut() {
             if let Err(error) = message_rows::prepare(batch) {
                 crate::log!(

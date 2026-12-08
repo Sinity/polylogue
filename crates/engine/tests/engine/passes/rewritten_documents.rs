@@ -79,13 +79,13 @@ fn a_rewritten_document_stores_only_its_changed_chunks_and_reads_back_whole() {
 
     let (mut engine, _lock) = w.engine(64 << 20);
     fs::write(&path, &first).unwrap();
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let before = stored_blobs(&w);
     // A new file renamed over the old one, as editors save.
     fs::write(dir.join("export.json.new"), &second).unwrap();
     fs::rename(dir.join("export.json.new"), &path).unwrap();
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(pass.blobs_appended, changed.len() as u64);
     // The pass counts the bytes it added, not the whole document again.

@@ -417,6 +417,14 @@ fn capture_steps(
         )?);
     }
     if steps.is_empty() {
+        if finished && position == bytes.len() && position > 0 {
+            // A log that will not grow and holds its first line alone is
+            // read to its end: it holds no capture, and nothing follows.
+            let mut read = empty_steps()?;
+            read[0].start = base;
+            read[0].consumed = position as u64;
+            return Ok(read);
+        }
         return empty_steps();
     }
     Ok(steps)

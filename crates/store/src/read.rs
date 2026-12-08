@@ -47,7 +47,7 @@ pub use revisions::RevisionPoint;
 mod tool_outcomes;
 mod tool_pairs;
 pub use captured::{CapturedSession, StoredFile};
-pub use pending_chains::{ChainCensus, OrderKey, Page, PendingChain};
+pub use pending_chains::{ChainCensus, FailedChain, OrderKey, Page, PendingChain};
 pub(crate) use tool_pairs::tool_result_reference;
 mod order;
 mod record_seek;

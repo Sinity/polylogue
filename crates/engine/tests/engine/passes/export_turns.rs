@@ -7,7 +7,7 @@ use polylogue_store::fault::{self, Action};
 use std::sync::Arc;
 
 /// A ChatGPT export of `count` one-message conversations.
-fn chatgpt_export(count: usize) -> String {
+pub(super) fn chatgpt_export(count: usize) -> String {
     let conversations: Vec<_> = (0..count)
         .map(|n| {
             let id = format!("m{n}");

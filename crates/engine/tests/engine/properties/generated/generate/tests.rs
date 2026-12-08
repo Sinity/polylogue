@@ -1,9 +1,9 @@
 //! The generator reaches every case it is written from.
 
-use super::delivered_activity;
+use super::{delivered_activity, delivered_files};
+use crate::properties::generated::schedule::{Interruption, Schedule, ScheduleStep, is_rollout};
 use polylogue_testkit::File;
 use polylogue_testkit::activity::{Activity, ActivityPart, Body, ChangeHow};
-use polylogue_testkit::schedule::{Schedule, ScheduleStep};
 use proptest::strategy::{Strategy, ValueTree};
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 use std::collections::{BTreeMap, BTreeSet};
@@ -94,15 +94,52 @@ fn cases(activity: &Activity, files: &[File], schedule: &Schedule) -> BTreeSet<&
     if files.iter().any(|f| f.bytes.len() as u64 > schedule.chunk) {
         found.insert("a file above the chunk size");
     }
+    found.extend(schedule_cases(files, schedule));
+    found
+}
+
+/// The cases one schedule holds.
+fn schedule_cases(files: &[File], schedule: &Schedule) -> BTreeSet<&'static str> {
+    let mut found = BTreeSet::new();
+    let mut unstored = false;
     for step in &schedule.steps {
         match *step {
-            ScheduleStep::Write { file, end } => {
+            ScheduleStep::Write { file, end }
+            | ScheduleStep::WriteDuringParse { file, end }
+            | ScheduleStep::GivesWay { file, end }
+            | ScheduleStep::WriteDuringReparse { file, end }
+            | ScheduleStep::StopsDuringParse { file, end }
+            | ScheduleStep::WriteDuringNewIndex { file, end } => {
                 let bytes = &files[file].bytes;
                 if end > 0 && end < bytes.len() && bytes[end - 1] != b'\n' {
                     found.insert("a cut inside a line");
                     if bytes[end] & 0xC0 == 0x80 {
                         found.insert("a cut inside a multi-byte character");
                     }
+                }
+                match step {
+                    ScheduleStep::WriteDuringParse { .. } => {
+                        found.insert("an append while the file is parsed");
+                    }
+                    ScheduleStep::GivesWay { .. } => {
+                        found.insert("an append between two parts of a parse that gives way");
+                    }
+                    ScheduleStep::WriteDuringReparse { .. } => {
+                        found.insert("an append while the file is parsed again");
+                    }
+                    ScheduleStep::WriteDuringNewIndex { .. } => {
+                        found.insert("an append while a new index is built");
+                    }
+                    ScheduleStep::StopsDuringParse { .. } => {
+                        found.insert("a stop while a parse is set aside");
+                    }
+                    _ => {}
+                }
+                if is_rollout(&files[file]) {
+                    found.insert("a Codex rollout");
+                }
+                if crate::properties::generated::schedule::is_document(&files[file]) {
+                    found.insert("a document");
                 }
             }
             ScheduleStep::Restart => {
@@ -111,8 +148,66 @@ fn cases(activity: &Activity, files: &[File], schedule: &Schedule) -> BTreeSet<&
             ScheduleStep::Rebuild => {
                 found.insert("a rebuild between steps");
             }
+            ScheduleStep::Interrupted { at } => {
+                found.insert(match at {
+                    Interruption::BeforeArchive => "a capture interrupted before its commit",
+                    Interruption::AfterArchive => "a capture interrupted after its commit",
+                    Interruption::Index => "an index commit that fails",
+                });
+            }
+            ScheduleStep::FailsOnce => {
+                found.insert("a parse that fails once");
+            }
+            ScheduleStep::Unreadable { .. } => {
+                found.insert("a file that may not be read for a while");
+            }
+            ScheduleStep::FutureTime { .. } => {
+                found.insert("a file time in the future");
+            }
+            ScheduleStep::NewIndexFailsOnce => {
+                found.insert("a new index built while a parse fails once");
+            }
+            ScheduleStep::Truncate { .. } => {
+                found.insert("a file cut back and written again");
+            }
+            ScheduleStep::TruncateDuringParse { .. } => {
+                found.insert("a file cut back while it is parsed");
+            }
+            ScheduleStep::RecreateDuringParse { .. } => {
+                found.insert("a file written again while it is parsed");
+            }
+            ScheduleStep::Recreate { .. } => {
+                found.insert("a file written again as a new file");
+            }
+            ScheduleStep::Remove { .. } => {
+                found.insert("a file gone after its capture");
+            }
+            ScheduleStep::Compress { .. } => {
+                found.insert("a rollout replaced by its compressed form");
+            }
+            ScheduleStep::OlderParser => {
+                found.insert("a new parser version");
+            }
+            ScheduleStep::NewIndex => {
+                found.insert(if unstored {
+                    "a new index built while a file is captured"
+                } else {
+                    "a new index built"
+                });
+            }
+            ScheduleStep::Import { interrupted, .. } => {
+                found.insert(if interrupted {
+                    "an export whose parse stops after its first delivery"
+                } else {
+                    "an export imported whole"
+                });
+            }
+            ScheduleStep::Database { .. } => {
+                found.insert("a tool database written");
+            }
             ScheduleStep::Store => {}
         }
+        unstored = matches!(step, ScheduleStep::Write { .. });
     }
     found
 }
@@ -149,7 +244,150 @@ fn the_generator_reaches_every_listed_case() {
         "a cut inside a multi-byte character",
         "a restart between steps",
         "a rebuild between steps",
+        "an append while the file is parsed",
+        "an append between two parts of a parse that gives way",
+        "an append while the file is parsed again",
+        "an append while a new index is built",
+        "a stop while a parse is set aside",
+        "a file that may not be read for a while",
+        "a file time in the future",
+        "a new index built while a parse fails once",
+        "a file cut back while it is parsed",
+        "a file written again while it is parsed",
+        "a capture interrupted before its commit",
+        "a capture interrupted after its commit",
+        "an index commit that fails",
+        "a parse that fails once",
+        "a file cut back and written again",
+        "a file written again as a new file",
+        "a file gone after its capture",
+        "a new parser version",
+        "a new index built",
+        "a new index built while a file is captured",
     ]
     .into();
     assert_eq!(found, listed);
+}
+
+/// Sixty-four mixed deliveries from a fixed seed hold every case of a
+/// schedule, with those only a rollout or an export has.
+#[test]
+fn mixed_deliveries_reach_every_schedule_case() {
+    let mut runner = TestRunner::new_with_rng(
+        Config::default(),
+        TestRng::from_seed(RngAlgorithm::ChaCha, &[11; 32]),
+    );
+    let strategy = delivered_files();
+    let mut found = BTreeSet::new();
+    for _ in 0..64 {
+        let (files, schedule) = strategy.new_tree(&mut runner).expect("a case").current();
+        found.extend(schedule_cases(&files, &schedule));
+    }
+    let listed: BTreeSet<&str> = [
+        "a cut inside a line",
+        "a cut inside a multi-byte character",
+        "a restart between steps",
+        "a rebuild between steps",
+        "an append while the file is parsed",
+        "an append between two parts of a parse that gives way",
+        "an append while the file is parsed again",
+        "an append while a new index is built",
+        "a stop while a parse is set aside",
+        "a file that may not be read for a while",
+        "a file time in the future",
+        "a new index built while a parse fails once",
+        "a file cut back while it is parsed",
+        "a file written again while it is parsed",
+        "a capture interrupted before its commit",
+        "a capture interrupted after its commit",
+        "an index commit that fails",
+        "a parse that fails once",
+        "a file cut back and written again",
+        "a file written again as a new file",
+        "a file gone after its capture",
+        "a new parser version",
+        "a new index built",
+        "a new index built while a file is captured",
+        "a Codex rollout",
+        "a document",
+        "a rollout replaced by its compressed form",
+        "an export imported whole",
+        "an export whose parse stops after its first delivery",
+        "a tool database written",
+    ]
+    .into();
+    assert_eq!(found, listed);
+}
+
+/// The step made for it does make a parse give its worker up: with one
+/// worker, the file's capture and its parse take turns part by part while
+/// the file grows, and every line is read.
+#[test]
+fn the_gives_way_step_makes_a_parse_give_its_worker_up() {
+    use crate::properties::generated::schedule::{GAVE_WAY, deliver};
+    let home = polylogue_testkit::ClaudeHome::new();
+    let lines: String = (0..60)
+        .map(|n| {
+            polylogue_testkit::claude_user(
+                &format!("u{n}"),
+                "gives-way",
+                &format!("line {n} ").repeat(24),
+            )
+        })
+        .collect();
+    let files = [File {
+        path: ".claude/projects/-proj/gives-way.jsonl".into(),
+        bytes: lines.into_bytes(),
+    }];
+    let end = files[0].bytes.len();
+    let schedule = Schedule {
+        chunk: 512,
+        steps: vec![
+            ScheduleStep::Write {
+                file: 0,
+                end: end / 2,
+            },
+            ScheduleStep::GivesWay { file: 0, end },
+        ],
+    };
+    let _engine = deliver(&home, &files, &schedule);
+    assert!(
+        GAVE_WAY.load(std::sync::atomic::Ordering::Relaxed) > 0,
+        "no task gave its worker up"
+    );
+    assert_eq!(home.texts("gives-way").len(), 60);
+}
+
+/// A new index built while one parse fails as a busy database does comes
+/// to serve without waiting for the parse to be tried again, and the next
+/// store parses the chain.
+#[test]
+fn a_new_index_with_a_parse_that_fails_once_serves_at_once() {
+    use crate::properties::generated::schedule::deliver_beside;
+    let home = polylogue_testkit::ClaudeHome::new();
+    let mut files = vec![File {
+        path: ".claude/projects/-proj/fails-once.jsonl".into(),
+        bytes: polylogue_testkit::claude_user("u1", "fails-once", "a line").into_bytes(),
+    }];
+    files.extend(super::rollouts(&mut super::Choices::new(vec![
+        2, 1, 3, 1, 2,
+    ])));
+    let mut steps: Vec<ScheduleStep> = files
+        .iter()
+        .enumerate()
+        .map(|(file, f)| ScheduleStep::Write {
+            file,
+            end: f.bytes.len(),
+        })
+        .collect();
+    steps.extend([ScheduleStep::Store, ScheduleStep::NewIndexFailsOnce]);
+    let schedule = Schedule { chunk: 512, steps };
+    let began = std::time::Instant::now();
+    let _engine = deliver_beside(&home, &files, &schedule, Some("broken.jsonl"));
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(20),
+        "the delivery took {:?}",
+        began.elapsed()
+    );
+    assert_eq!(home.texts("fails-once").len(), 1);
 }

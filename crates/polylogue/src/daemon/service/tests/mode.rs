@@ -59,7 +59,7 @@ fn seeded() -> ClaudeHome {
     let w = ClaudeHome::new();
     w.append("s1.jsonl", &user("u1", "s1", "Stored question"));
     let (mut engine, _lock) = w.engine(64 << 20);
-    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
     drop(engine);
     drop(_lock);
     w
@@ -91,7 +91,7 @@ fn contents(root: &std::path::Path) -> std::collections::BTreeMap<std::path::Pat
 fn refused(home: &ClaudeHome, startup: &crate::config::Startup, problem: &str) {
     let before = contents(&home.root);
     let run = crate::daemon::server::DaemonRun {
-        reads_sources: false,
+        captures: false,
         prepared_index: None,
         lifetime: polylogue_engine::Lifetime::UntilIdle,
     };

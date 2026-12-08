@@ -38,7 +38,7 @@ pub(crate) struct View<'a> {
     pub zone: &'a jiff::tz::TimeZone,
     /// Print every log record whole instead of cutting them to the width.
     pub whole_log: bool,
-    /// `--details`: parser versions, every thread, the pass's stages.
+    /// `--details`: parser versions, every thread, the loop's phase times.
     pub details: bool,
 }
 
@@ -227,8 +227,8 @@ impl Headline {
             );
         }
         let looped = &status.loop_status;
-        let checked = looped.last_pass_at.map(|at| {
-            let nothing = if looped.last_pass.inputs_changed == 0 {
+        let checked = looped.last_report_at.map(|at| {
+            let nothing = if looped.last_report.inputs_changed == 0 {
                 ", nothing new"
             } else {
                 ""
@@ -956,10 +956,10 @@ fn sources(status: &Answer, view: &View<'_>) -> Vec<String> {
     };
     let mut lines = Vec::new();
     let looped = &status.loop_status;
-    if looped.passes > 0 {
-        let pass = &looped.last_pass;
+    if looped.times_idle > 0 {
+        let pass = &looped.last_report;
         let mut parts = Vec::new();
-        if let Some(at) = looped.last_pass_at {
+        if let Some(at) = looped.last_report_at {
             parts.push(format!("checked {}", view.time(at.unix_ms())));
         }
         parts.push(format!(

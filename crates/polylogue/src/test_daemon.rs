@@ -71,11 +71,11 @@ pub(crate) fn wait_until_idle(daemon: &Daemon) {
     loop {
         let seen = status.changes();
         let state = status.get();
-        if state.passes > 0 && !state.busy {
+        if state.times_idle > 0 && !state.busy {
             return;
         }
-        if state.passes > summarized_after {
-            summarized_after = state.passes;
+        if state.times_idle > summarized_after {
+            summarized_after = state.times_idle;
             daemon.writer().derive().unwrap();
             continue;
         }
@@ -236,7 +236,7 @@ impl TestDaemon {
         let mut summarized_after = None;
         loop {
             let seen = self.daemon.status.changes();
-            let passes = self.daemon.status.get().passes;
+            let passes = self.daemon.status.get().times_idle;
             if passes > 0 && summarized_after != Some(passes) {
                 summarized_after = Some(passes);
                 self.daemon.writer().derive().unwrap();

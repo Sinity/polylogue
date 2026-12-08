@@ -33,7 +33,7 @@ fn a_live_change_is_readable_before_catch_up_reads_the_older_inputs() {
     w.append("live.jsonl", &user("l0", "live", "before the rebuild"));
     {
         let (mut engine, _lock) = w.engine(64 << 20);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     }
     delete_index(&w.root);

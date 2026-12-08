@@ -10,7 +10,7 @@ pub(super) fn import_report(out: &Output) -> polylogue_engine::ImportReport {
     assert!(out.status.success(), "{out:?}");
     let report: polylogue_engine::ImportReport = serde_json::from_value(json(out)).unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
-    assert!(report.pass.errors.is_empty(), "{report:?}");
+    assert!(report.work.errors.is_empty(), "{report:?}");
     assert_eq!(
         report.readable,
         polylogue_engine::Readable::Now,

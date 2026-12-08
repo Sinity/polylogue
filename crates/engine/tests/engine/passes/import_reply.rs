@@ -16,7 +16,7 @@ fn an_import_answers_after_its_bytes_commit_and_catch_up_reads_the_rest() {
     let mut config = w.config(64 << 20);
     // No time to parse: the import answers as soon as its bytes commit.
     config.live_every = std::time::Duration::ZERO;
-    config.reads_sources = false;
+    config.captures = false;
     let (archive, _lock) = Archive::open_or_create(&w.root).unwrap();
     let mut engine = Engine::new(config, archive).unwrap();
     let report = engine
@@ -38,7 +38,7 @@ fn an_import_answers_after_its_bytes_commit_and_catch_up_reads_the_rest() {
         }
         readable => panic!("parsed before the reply: {readable:?}"),
     }
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(w.texts("imported"), ["imported text", "reply"]);
 }

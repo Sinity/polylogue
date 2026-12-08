@@ -42,7 +42,7 @@ fn a_hook_event_never_creates_a_session() {
     );
     fs::write(spool.join("4242.ndjson"), lines).unwrap();
     let (mut e, _lock) = w.engine(64 << 20);
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(
         w.count("SELECT count(*) AS n FROM session WHERE has_transcript = 1"),
@@ -62,7 +62,7 @@ fn a_hook_event_never_creates_a_session() {
         "h1.jsonl",
         &(user("u1", "h1", "hello") + &assistant("a1", "h1", "hi")),
     );
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(w.texts("h1"), ["hello", "hi"]);
     assert_eq!(
@@ -88,7 +88,7 @@ fn a_stored_hook_line_is_one_event_however_often_it_is_stored() {
     ) + &hook_line(1_790_856_000_000_000_001, "PreToolUse", "h2", payload);
     fs::write(spool.join("4242.ndjson"), &lines).unwrap();
     let (mut e, _lock) = w.engine(64 << 20);
-    e.run_pass().unwrap();
+    e.run_until_idle().unwrap();
     let events = "SELECT count(*) AS n FROM event WHERE kind = 'hook_pre_tool_use'";
     assert_eq!(w.count(events), 2, "two invocations are two events");
 
@@ -96,7 +96,7 @@ fn a_stored_hook_line_is_one_event_however_often_it_is_stored() {
     // rewritten with identical bytes.
     fs::write(spool.join("4243.ndjson"), &lines).unwrap();
     fs::write(spool.join("4242.ndjson"), &lines).unwrap();
-    let pass = e.run_pass().unwrap();
+    let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_eq!(w.count(events), 2, "storing the lines again added events");
 }
@@ -118,7 +118,7 @@ fn a_hook_file_rewritten_on_the_same_inode_keeps_both_original_chains() {
     fs::write(&path, &first).unwrap();
     let inode = fs::metadata(&path).unwrap().ino();
     let (mut engine, _lock) = w.engine(64 << 20);
-    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
     let reads = ReadPool::open(&engine.archive).unwrap();
     let known = || {
         reads
@@ -139,7 +139,7 @@ fn a_hook_file_rewritten_on_the_same_inode_keeps_both_original_chains() {
     let full = replaced.clone() + &appended;
     fs::write(&path, &full).unwrap();
     assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
-    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
     let new = known();
     assert_eq!(old.input_id, new.input_id);
     assert_ne!(
@@ -149,7 +149,7 @@ fn a_hook_file_rewritten_on_the_same_inode_keeps_both_original_chains() {
 
     fs::write(&path, &replaced).unwrap();
     assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
-    assert!(engine.run_pass().unwrap().errors.is_empty());
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
     assert_eq!(known().chain, new.chain, "a shorter prefix keeps its chain");
     for (input, bytes) in [(old, first), (new, full)] {
         let blobs = Arc::new(engine.archive.blobs().unwrap());

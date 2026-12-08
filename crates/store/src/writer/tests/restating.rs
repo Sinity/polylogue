@@ -488,7 +488,7 @@ fn a_replacement_dropped_without_its_end_changes_nothing() {
     };
     let (mut replacement, committed) = Replacement::of(&w.writer.sender(), input, 1, 300).unwrap();
     let mut b = restating("a", 0, &[("a", "A")]);
-    crate::parse::ParseSink::part(&mut replacement, b.parse.remove(0)).unwrap();
+    replacement.part(b.parse.remove(0)).unwrap();
     drop(replacement);
     assert!(committed.recv().is_err());
     w.writer.flush().unwrap();

@@ -39,9 +39,9 @@ fn export_folder_import_resolves_assets_after_rebuild() {
     assert!(imported.status.success(), "{imported:?}");
     let imported: polylogue_engine::ImportReport = serde_json::from_value(json(&imported)).unwrap();
     assert!(
-        imported.pass.errors.is_empty(),
+        imported.work.errors.is_empty(),
         "{:?}",
-        imported.pass.errors
+        imported.work.errors
     );
     assert!(
         imported

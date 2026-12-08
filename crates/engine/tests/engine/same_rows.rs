@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 fn build(root: &Path, config: Config, exports: &[PathBuf]) -> PathBuf {
     let (archive, lock) = Archive::open_or_create(root).expect("open the archive");
     let mut engine = Engine::new(config, archive).expect("start the engine");
-    let pass = engine.run_pass().expect("a pass");
+    let pass = engine.run_until_idle().expect("a pass");
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     if !exports.is_empty() {
         engine.import(exports).expect("import the exports");
@@ -189,7 +189,7 @@ fn generated_sessions_built_twice_hold_the_same_rows() {
         host: "test".into(),
         chunk,
         live_every: std::time::Duration::from_secs(2),
-        reads_sources: true,
+        captures: true,
     };
     let first = build(&dir.path().join("first"), config(3, 64 << 20), &[]);
     let second = build(&dir.path().join("second"), config(1, 4 << 10), &[]);

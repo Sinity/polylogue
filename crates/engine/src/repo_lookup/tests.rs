@@ -558,9 +558,9 @@ fn a_pass_does_not_wait_for_repository_lookups() {
     };
     home.append("inrepo.jsonl", &record("u1", "first"));
     let (mut engine, _lock) = crate::import::tests::engine(&home, 1 << 20);
-    let first = engine.run_pass().unwrap();
+    let first = engine.run_until_idle().unwrap();
     assert!(first.errors.is_empty(), "{first:?}");
-    while engine.lookups.running() {
+    while engine.capture.lookups.running() {
         std::thread::yield_now();
     }
     let spool = engine
@@ -568,10 +568,10 @@ fn a_pass_does_not_wait_for_repository_lookups() {
         .spool_dir(polylogue_sources::repo_lookup::ORIGIN);
     let lookup_files = || fs::read_dir(&spool).map_or(0, |files| files.count());
     assert_eq!(lookup_files(), 0, "no session named the repository yet");
-    engine.lookups_at = None;
+    engine.capture.lookups_at = None;
     fault::arm("repo_lookup.refresh", "", Action::Hold, 0, 1);
     home.append("inrepo.jsonl", &record("u2", "second"));
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert!(
         fault::wait_held_within(Duration::from_secs(60)),
@@ -580,14 +580,14 @@ fn a_pass_does_not_wait_for_repository_lookups() {
     assert_eq!(home.texts("inrepo"), ["first", "second"]);
     assert_eq!(lookup_files(), 0, "the pass returned before the lookup");
     fault::release();
-    while engine.lookups.running() {
+    while engine.capture.lookups.running() {
         std::thread::yield_now();
     }
     fault::clear();
     assert_eq!(lookup_files(), 1);
-    engine.lookups_at = None;
-    engine.collectors_at = None;
-    let collected = engine.run_pass().unwrap();
+    engine.capture.lookups_at = None;
+    engine.capture.collected_at = None;
+    let collected = engine.run_until_idle().unwrap();
     assert!(collected.errors.is_empty(), "{collected:?}");
     assert_eq!(home.count("SELECT count(*) AS n FROM repository"), 1);
 }

@@ -29,7 +29,7 @@ fn rejected_replacement_keeps_the_committed_reading() {
         let second = claude_user("later", "s", "second body");
         w.append("s.jsonl", &(first.clone() + &second));
         let (mut engine, lock) = w.engine(64 << 20);
-        assert!(engine.run_pass().unwrap().errors.is_empty());
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
         drop(engine);
         let archive = Archive::at(&w.root);
         assert_eq!(
@@ -54,7 +54,7 @@ fn rejected_replacement_keeps_the_committed_reading() {
         );
         let mut engine = Engine::new(w.config(first.len() as u64), archive).unwrap();
         fault::arm(point, "", Action::Fail, u32::from(point == "parse"), 1);
-        let failed = engine.run_pass().unwrap();
+        let failed = engine.run_until_idle().unwrap();
         assert_eq!(failed.errors.len(), 1, "{failed:?}");
         assert!(
             failed.errors[0]
@@ -84,7 +84,7 @@ fn rejected_replacement_keeps_the_committed_reading() {
                 .unwrap(),
             messages
         );
-        let retried = engine.run_pass().unwrap();
+        let retried = engine.run_until_idle().unwrap();
         assert!(retried.errors.is_empty(), "{retried:?}");
         assert!(retried.bytes_read > 0);
         assert_eq!(retried.bytes_stored, 0, "{retried:?}");

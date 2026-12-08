@@ -13,6 +13,25 @@ fn zip(path: &Path, files: &[(&str, &[u8])]) {
     zip.finish().unwrap();
 }
 
+/// What a whole walk found, collected: the members, and the files of a
+/// directory refused on their own.
+struct Staged {
+    members: Vec<Member>,
+    refused: Vec<(PathBuf, std::io::Error)>,
+}
+
+/// Walks `path` and collects every member.
+fn stage(path: &Path, archive: &Archive, origin: Option<&str>) -> std::io::Result<Staged> {
+    let mut members = Vec::new();
+    let refused = walk(path, archive, origin, &mut |walked| {
+        if let Walked::Member(member) = walked {
+            members.push(*member);
+        }
+        Ok(())
+    })?;
+    Ok(Staged { members, refused })
+}
+
 /// The members `stage` finds, refusing the whole import on any refusal.
 fn staged(path: &Path, archive: &Archive, origin: Option<&str>) -> std::io::Result<Vec<Member>> {
     let staged = stage(path, archive, origin)?;
@@ -90,7 +109,7 @@ fn import_every_structure_keeps_package_assets_and_refuses_unknown() {
 /// A container is recorded, not stored, so its import names no stored
 /// original; a file imported on its own is its own original.
 #[test]
-fn import_receipt_names_a_stored_original_only_for_a_file_imported_alone() {
+fn the_import_reply_names_a_stored_original_only_for_a_file_imported_alone() {
     let home = polylogue_testkit::ClaudeHome::new();
     let path = home.dir.path().join("export.zip");
     zip(&path, &[("conversations.json", CHAT.as_bytes())]);
@@ -110,7 +129,7 @@ fn import_receipt_names_a_stored_original_only_for_a_file_imported_alone() {
     assert_eq!(preview.packages[0].original, None);
 
     let first = engine.import(paths).unwrap();
-    assert!(first.pass.errors.is_empty(), "{first:?}");
+    assert!(first.work.errors.is_empty(), "{first:?}");
     assert_eq!(first.packages[0].original, None);
     let member = PathBuf::from(format!("{}!/conversations.json", path.display()));
     assert_eq!(first.imported, std::slice::from_ref(&member));
@@ -122,7 +141,7 @@ fn import_receipt_names_a_stored_original_only_for_a_file_imported_alone() {
     );
 
     let repeated = engine.import(paths).unwrap();
-    assert!(repeated.pass.errors.is_empty(), "{repeated:?}");
+    assert!(repeated.work.errors.is_empty(), "{repeated:?}");
     assert_eq!(repeated.already_stored, [member]);
     assert_eq!(repeated.packages[0].original, None);
 
@@ -725,7 +744,7 @@ fn a_zip_export_is_readable_member_by_member_with_bounded_scratch() {
         report
     });
     fault::clear();
-    assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+    assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
     assert_eq!(report.imported.len() as u64, ATTACHMENTS + 1);
     let whole = ATTACHMENTS * SIZE as u64;
     assert!(
@@ -794,7 +813,7 @@ fn a_damaged_zip_inside_a_container_is_kept_as_its_bytes() {
     );
     assert!(
         report
-            .pass
+            .work
             .errors
             .iter()
             .any(|error| error.to_string().contains("kept as a file, not expanded")),
@@ -846,7 +865,7 @@ fn descriptor_window_child() {
     // small import first leaves the engine with what it holds at rest.
     let warm = home.dir.path().join("conversations.json");
     std::fs::write(&warm, CHAT).unwrap();
-    assert!(engine.import(&[warm]).unwrap().pass.errors.is_empty());
+    assert!(engine.import(&[warm]).unwrap().work.errors.is_empty());
     // The package import may open at most this many descriptors beyond
     // that. The limit applies only to this child process.
     let at_rest = std::fs::read_dir("/proc/self/fd").unwrap().count() as u64;
@@ -858,7 +877,7 @@ fn descriptor_window_child() {
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
     let report = engine.import(&[source]).unwrap();
     assert!(report.refused.is_empty(), "{:?}", report.refused);
-    assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+    assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
     // The zip's conversations hold the warm-up's bytes: stored already.
     assert_eq!(report.imported.len(), 512);
     assert_eq!(report.already_stored.len(), 1);
@@ -923,7 +942,7 @@ fn ai_studio_folder_keeps_extensionless_zip_upload_with_its_original_locator() {
     let (mut engine, _lock) = crate::import::tests::engine(&home, 64);
     let report = engine.import(std::slice::from_ref(&path)).unwrap();
     assert!(report.refused.is_empty(), "{:?}", report.refused);
-    assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+    assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
     assert_eq!(report.packages[0].assets, 1);
     assert_eq!(report.members.len(), 3);
 

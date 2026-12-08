@@ -50,7 +50,7 @@ fn online_rebuild_keeps_reads_and_writes_live_and_reopens_the_new_index() {
     let installed = d.daemon.archive.index_db();
     let old_files = installed.canonicalize().unwrap();
     let suffix = d.daemon.archive.root.to_string_lossy();
-    fault::arm("index.replay.before_reading", &suffix, Action::Hold, 0, 1);
+    fault::arm("index.new.before_reading", &suffix, Action::Hold, 0, 1);
     let daemon = Arc::clone(&d.daemon);
     let rebuild = std::thread::spawn(move || {
         let mut request = test_daemon::Call::new("rebuild-index", serde_json::json!({}));

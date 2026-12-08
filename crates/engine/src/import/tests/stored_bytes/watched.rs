@@ -23,21 +23,21 @@ fn a_refused_watched_export_commits_no_extent() {
         let (mut engine, _lock) = engine(&home, 64);
         let conn = rusqlite::Connection::open(home.root.join("archive/inputs.db")).unwrap();
         conn.execute_batch("CREATE TRIGGER reject_capture BEFORE INSERT ON input BEGIN SELECT RAISE(ABORT,'synthetic watched capture refusal'); END;").unwrap();
-        assert!(!engine.run_pass().unwrap().errors.is_empty());
+        assert!(!engine.run_until_idle().unwrap().errors.is_empty());
         assert_catalogued(&engine, &hash, true);
         assert_eq!(home.count("SELECT count(*) AS n FROM inputs.extent"), 0);
         conn.execute_batch("DROP TRIGGER reject_capture").unwrap();
     }
     std::fs::write(&path, prompt("synthetic edited watched import")).unwrap();
     let (mut engine, _lock) = engine(&home, 64);
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert_catalogued(&engine, &hash, true);
     assert_eq!(home.count("SELECT count(*) AS n FROM inputs.revision"), 1);
 }
 
 #[test]
-fn an_interrupted_watched_export_replays_only_committed_original_bytes() {
+fn an_interrupted_watched_export_reads_again_only_committed_original_bytes() {
     for point in ["segment.after_sync", "capture.after_commit"] {
         fault::clear();
         let home = ClaudeHome::new();
@@ -51,7 +51,7 @@ fn an_interrupted_watched_export_replays_only_committed_original_bytes() {
         {
             let (mut engine, _lock) = engine(&home, 64);
             fault::arm(point, "", Action::Fail, 0, 1);
-            let pass = engine.run_pass().unwrap();
+            let pass = engine.run_until_idle().unwrap();
             assert!(!pass.errors.is_empty(), "{point}");
             assert_eq!(
                 home.count("SELECT count(*) AS n FROM inputs.extent"),
@@ -62,7 +62,7 @@ fn an_interrupted_watched_export_replays_only_committed_original_bytes() {
         }
         std::fs::remove_file(&path).unwrap();
         let (mut engine, _lock) = engine(&home, 64);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{point}: {:?}", pass.errors);
         assert_eq!(
             home.count("SELECT count(*) AS n FROM message"),

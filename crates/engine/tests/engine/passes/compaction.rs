@@ -26,7 +26,7 @@ fn codex_fork_keeps_its_first_compaction_branch_point_across_appends() {
         writeln!(file, "{header}").unwrap();
         let (mut engine, _lock) = home.engine(64 << 20);
         let pass = |engine: &mut Engine| {
-            let result = engine.run_pass().unwrap();
+            let result = engine.run_until_idle().unwrap();
             assert!(result.errors.is_empty(), "{result:?}");
         };
         if split {
@@ -111,7 +111,7 @@ fn compaction_kept_ids_and_ranges_reach_context() {
                 + &user("tail", "s", "tail")),
         );
         let (mut engine, _lock) = home.engine(64 << 20);
-        let pass = engine.run_pass().unwrap();
+        let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");
         let pool = home.reads();
         let reader = pool.reader().unwrap();
@@ -189,7 +189,7 @@ fn unknown_compaction_replays_keep_sessions_in_any_order() {
                 } else {
                     fs::write(&known_path, format!("{known}\n")).unwrap();
                 }
-                let pass = engine.run_pass().unwrap();
+                let pass = engine.run_until_idle().unwrap();
                 assert!(pass.errors.is_empty(), "{pass:?}");
             }
             let pool = home.reads();

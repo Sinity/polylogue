@@ -128,7 +128,7 @@ fn original_bytes_survive_the_source() {
         }
         let before = w.view();
         fs::remove_file(&file).unwrap();
-        let (pass, _) = w.run_pass();
+        let (pass, _) = w.run_until_idle();
         assert!(
             pass.errors.is_empty(),
             "deleting {}: {:?}",
@@ -172,11 +172,11 @@ fn message_ids_survive_unrelated_changes() {
     text.push_str(r#"{"type":"user","uuid":"u1-late","parentUuid":null,"sessionId":"7f3a2c10-0001-4000-8000-000000000001","timestamp":"2026-10-08T09:00:00Z","promptSource":"typed","message":{"role":"user","content":"one more thing"}}
 "#);
     fs::write(&one, text).unwrap();
-    w.run_pass();
+    w.run_until_idle();
     // #2's file moved to another name in the same project directory.
     let two = project.join("7f3a2c10-0002-4000-8000-000000000002.jsonl");
     fs::rename(&two, project.join("renamed.jsonl")).unwrap();
-    w.run_pass();
+    w.run_until_idle();
 
     let after = w.view();
     let messages = |doc: &serde_json::Value| -> Vec<serde_json::Value> {
@@ -291,7 +291,7 @@ fn a_subagent_has_one_parent() {
     let other = project.join("7f3a2c10-0001-4000-8000-000000000001/subagents");
     fs::create_dir_all(&other).unwrap();
     std::os::unix::fs::symlink(&sub, other.join("agent-a7f3a2c1000000003.jsonl")).unwrap();
-    w.run_pass();
+    w.run_until_idle();
     let twice = count(
         &w,
         "SELECT count(*) AS n FROM (SELECT child_id FROM session_link WHERE kind = 'spawn'
@@ -363,7 +363,7 @@ fn appended_steps_reassemble_exactly() {
             let upto = lines.len() * step / 3;
             fs::write(f, lines[..upto].concat()).unwrap();
         }
-        let (pass, _) = new_blobs.run_pass();
+        let (pass, _) = new_blobs.run_until_idle();
         assert!(pass.errors.is_empty(), "step {step}: {:?}", pass.errors);
     }
     for (f, bytes) in files.iter().zip(&full) {
@@ -385,7 +385,7 @@ fn a_rebuild_leaves_one_index() {
     let before = w.view();
     let index = Archive::at(&w.root).index_db();
     fs::remove_file(&index).unwrap();
-    w.run_pass();
+    w.run_until_idle();
     let counts = |w: &Morrow| -> Vec<i64> {
         [
             "session",
@@ -400,8 +400,8 @@ fn a_rebuild_leaves_one_index() {
         .collect()
     };
     let after_rebuild = counts(&w);
-    w.run_pass();
-    w.run_pass();
+    w.run_until_idle();
+    w.run_until_idle();
     assert_eq!(counts(&w), after_rebuild, "idle passes changed the index");
     assert_eq!(w.view(), before);
     let dbs: Vec<String> = fs::read_dir(w.root.join("index"))
@@ -425,7 +425,7 @@ fn a_host_rename_restores_nothing() {
         ..w.config()
     };
     let (mut engine, _lock) = w.engine_with(config);
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     assert!(pass.inputs_seen > 0, "{pass:?}");
     assert_eq!(pass.inputs_changed, 0, "{pass:?}");

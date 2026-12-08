@@ -107,6 +107,8 @@ impl From<crate::daemon::Failure> for HeldNoticeBody {
 }
 fn report(d: &Daemon, hold: &HeldNoticeBody) {
     *d.notice_rules.locked() = json!({"held":[hold]});
+    // `status` reports the rules: a caller waiting on it looks again.
+    d.status.changed();
 }
 
 struct LocalAttention {
@@ -260,6 +262,8 @@ fn tick(
         }
     }
     *d.notice_rules.locked() = json!({"rules":definitions,"unusable":unusable,"held":held_rules});
+    // `status` reports the rules: a caller waiting on it looks again.
+    d.status.changed();
     drop(reader);
     let bootstrap = prior.is_none();
     if bootstrap {

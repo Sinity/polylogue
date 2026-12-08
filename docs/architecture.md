@@ -129,13 +129,13 @@ primary mode.
 3. **Parse.** A per-origin parser reads each pending chain into a parse:
    the sessions, messages, blocks, tool calls and attachments its records
    state ([archive](archive.md#parsing)).
-   Acquisition commits an observed file without consulting parse progress. The
-   index reads committed chain prefixes, including for watched exports and
-   growing transcripts. A capture receipt can bring a chain forward in the
-   queue. A stopped worker leaves its remaining work discoverable from the
-   archive and index. Each index dispatches at most one operation per archived
-   input at a time. A file's last write uses the pool's reply thread, so
-   independent files can share an archive commit without holding workers.
+   Capture commits what it observed without reading parse state, and tells
+   catch-up nothing but that the archive committed. Catch-up reads only
+   stored bytes, so a file that is gone, moved or being rewritten is parsed
+   the same. What is pending is the difference between the archive's chains
+   and the index's chain states, read again whenever it is needed; nothing
+   else records it, so a stop at any point loses no work. One chain of an
+   input is parsed at a time in each index.
 4. **Compose and summarize.** A session's rows are composed from every parse
    that states it ([sessions](sessions.md)), and its session summary (counts,
    spans, titles, transcript lines) is computed from those rows
@@ -193,7 +193,7 @@ Each archive file has its own commit counter (meta `commit_number`), raised
 once by each committed transaction; every row records the number of the
 transaction that wrote it. No transaction writes two files. Where one action
 writes several files in turn (a bundle import, a saved query), each step is
-idempotent and a stop between steps leaves a state the next pass completes
+idempotent and a stop between steps leaves a state the next start completes
 ([durability](#durability)).
 
 The index (`index/index.db`) is one SQLite file, so that a chain's parse rows,
@@ -253,7 +253,7 @@ the normal start continues from each:
 | the archive ahead of the index: a chain stored further than its parse, or archive rows the index has not taken in | catch-up parses on from where each parse ends; a parse is a function of the bytes, so the rows are those an uninterrupted run would have written |
 | sessions waiting for their session summary, texts waiting for their search entries | the summary worker and the search writer continue, newest first |
 | a source cursor behind its committed bytes | re-reads and finds the bytes already stored |
-| one step of a multi-file action done, the next not (a bundle's records partly restored, a query object no request cites yet) | the next pass repeats the action; each step finds what it already wrote and writes nothing twice |
+| one step of a multi-file action done, the next not (a bundle's records partly restored, a query object no request cites yet) | the next start repeats the action; each step finds what it already wrote and writes nothing twice |
 | an export's parse between deliveries | the scan is repeated and deliveries continue after the last committed one |
 | a table group being recomputed | the recompute continues where its committed rows end, newest first |
 
@@ -290,7 +290,7 @@ meta holds the archive's identity and the commit numbers of `inputs.db` and
 | a group whose identity differs from this build's | recomputes that group and the groups that depend on it, while the others serve ([index groups](#the-indexs-table-groups)) |
 | current | serves it, and catch-up takes in what the archive committed after it |
 
-An empty replacement is created in its own directory under `index/`.
+A new index is created empty in its own directory under `index/`.
 The daemon syncs the catalog and its full-text set, then atomically replaces
 `index/index.db` with a relative link to the catalog. The content file, WAL
 and full-text files are beside that catalog. Healthy flat indexes remain in
@@ -370,7 +370,8 @@ store's module documentation, not of this page.
   parser version; or failed at a version, with the reason
   ([parser versions](archive.md#parser-versions)). A chain is pending when its
   stored length or its parser's version differs from what its state names,
-  and for no other cause. The state is one row; every reader judges it, with
+  or when it is finished and its state still waits at a suffix, and for no
+  other cause. The state is one row; every reader judges it, with
   what the archive says of the chain, through the same function. A part of a
   parse commits only where the stored state ends; one planned from an earlier
   state is refused and changes nothing, so no plan's memory of a position can
@@ -476,35 +477,102 @@ store's module documentation, not of this page.
 
 ### One path
 
-The index is brought to its archive one way: the index writer parsing
-pending chains into the index that serves reads. Every index is filled by the
-same parser and writer, whether it is the serving index or one prepared to
-replace it.
+An index is brought to its archive one way, catch-up: pending chains are
+parsed from stored bytes into it, by the same code whether a file just grew,
+the daemon started on an archive it has not read, a release raised a parser
+version, or the index is being built again. There is no second builder.
 
-- **Newest first.** Catch-up walks the archive's inputs in order of their
+- **Pending is computed, never recorded.** A chain is pending when its
+  state in the index differs from what the archive says of it
+  ([Parses](#parses)). Catch-up finds such chains two ways and judges each
+  with the one function: the inputs the archive committed after the commit
+  number it has looked through, and a walk of every input. A chain made
+  pending by a new parser version needs no signal: its state row names the
+  version it was parsed under, and the walk meets it.
+- **Capture and catch-up share only the archive.** Catch-up never reads a
+  source. A capture that commits is found by its commit; a lost wake-up loses
+  nothing. Capture reads the serving index in three places, each for its own
+  input. After a restart, the local files a rollout names are collected
+  again from where its parse stands. Repository lookups read the directories
+  the indexed sessions name. And a read of a tool database stores the rows
+  that differ from the row hashes the serving index holds, which the parse
+  of the read before it committed ([capture](capture.md#tool-databases)):
+  what the archive stores of a tool database therefore depends on the index.
+  A database is read again only once the rows last stored of it are parsed,
+  so a rebuilt index holds the hashes before the next read; but when the
+  parse of those rows fails, the rebuilt index holds none, and the next read
+  stores every row again where the index it replaced would have stored only
+  the new ones. The bytes stored of every other source do not depend on what
+  an index holds.
+- **Newest first.** The walk reads the archive's inputs in order of their
   activity time, newest first: a file's modification time, an export's newest
   message time once its scan has found it. That time is kept with the
-  export's parse, so the order is the same when it is computed again. Each page resumes at the last
-  input and seeks to earlier times. Inputs with the same time are read in
-  descending ID order, and inputs with no recorded time come last. An input's
-  older chains follow right after its current one. `status` says how far back
-  this walk reaches.
-- **An empty index starts across source formats.** Catch-up first takes up to
-  two inputs per supported format from the seven days ending at the archive's
-  latest recorded activity. Each format gets its first input before the second
-  turn. This uses the same writer and commit rules as the ordered walk that
-  follows. Earlier and undated inputs stay due until that walk reaches them.
-  Replies describe partial results while catch-up runs. A restart keeps the
-  completed parses and resumes the ordered walk when there are committed parses.
-  Each sweep admits chains that existed when the index took in its starting
-  archive commit. A page uses the current stored length, parser declaration
-  and parse state of those chains from the same read.
-- **Live files go first.** A file being written now is stored and parsed
-  ahead of every chain catch-up has queued; catch-up never holds the last
-  worker, so a live change waits at most for one task.
-- **Capture never waits for parsing.** Storing bytes, catch-up, exports and
-  session summaries run beside one another; none of them blocks the loop
-  that watches files and answers requests.
+  export's parse, so the order is the same when it is computed again. Inputs
+  with the same time are read
+  in descending ID order, and inputs with no recorded time come last. An
+  input's older chains follow right after its current one. `status` says how
+  far back the walk has reached.
+- **An empty index is filled by the same walk.** Replies describe partial
+  results while catch-up runs. A restart keeps the completed parses and walks
+  again from the newest input; a chain already parsed costs one read of its
+  state.
+- **One order at the workers.** A file that changed is stored before
+  anything else. Of the pending chains, one the archive committed while
+  catch-up runs (a file being written now, an import) is parsed before any
+  the walk found, and within each of the two the newest activity goes
+  first. Files never read are stored newest first, whatever tool wrote
+  them. An activity time is never later than when Polylogue read the bytes
+  or last looked at the file, so a file dated in the future counts as
+  written when it was seen. Of every nine parts begun while tasks wait,
+  one is the longest-waiting task's, whatever its rank: no task waits
+  without bound, and a chain begun is not always finished before another
+  is begun.
+- **Making room.** A parse that extends what the index holds of a chain,
+  and a long file stored range by range, work in parts and are set aside
+  between two when a task that goes before them waits; a file being
+  written now waits for at most the part in hand. A task set aside holds
+  no worker; a parse keeps its parser's state, and the rows it has settled,
+  which later records name, while they fit beside what the other tasks set
+  aside keep (below). Otherwise it lets go of them and reads them from the
+  chain's committed rows when it goes on. A re-parse under a new
+  parser version keeps the parts it has staged for its one transaction,
+  and an export's parse keeps its scan, so neither is set aside once
+  begun; nor is a task of one part (a document, a compressed rollout, an
+  export file being stored). With two workers or more one worker is
+  always free of such tasks, and takes a file written now at once. With
+  one worker that file waits for the task in hand to end.
+- **Memory at the workers.** Three sums are counted against the workers'
+  share of the memory budget (a sixteenth, at most 512 MiB), and each
+  stays within it or is one holder alone. One is the bytes of parts,
+  running or handed to a writer that has not taken them in, each byte
+  once: a part's bytes are the writer's from its hand-over. The second is
+  the stored length of each chain being parsed again and of each export
+  being parsed, from its first part until a writer has committed what it
+  made: what a re-parse stages, on the archive's disk, and an export's
+  scan wait that long. The third is the rows the parses set aside keep,
+  counted at about two and a half times the bytes they were read from,
+  which is at least what they hold. A task whose bytes do not fit waits
+  for room; a chain to be parsed again that waits holds no other task up,
+  so a file written now never waits for one. Not counted: the rows a
+  running parse has settled.
+- **A stop.** After a stop request no task is let in, none is given to a
+  worker, waiting ones are answered as stopped and running ones end after
+  their part; the loop then takes results and begins or publishes nothing.
+- **Storing and parsing take turns.** Storing files never read and parsing
+  what is stored share the workers turn by turn: neither waits for the other
+  to finish. On a first start the newest sessions can be read while older
+  files are still being stored, and files are stored while a long session is
+  parsed. A chain is parsed from whatever length is stored of it, so a file
+  that keeps changing is parsed while it changes. Nothing of this blocks the
+  loop that watches files and answers requests. Capture waits for parsing
+  in two cases. While a new index that was already finished once is being
+  selected, capture starts nothing (below). And a tool database is not read
+  again while the rows last stored of it are unparsed, because its next read
+  compares with what that parse commits
+  ([capture](capture.md#tool-databases)).
+- **An import is a capture.** It answers once its bytes are committed and
+  it has waited, within its own deadline, for the serving index to parse
+  them.
 - **Exports do not hold up other sources.** An export is stored like any file,
   then parsed on one worker, its conversations delivered newest first where
   the scan gives their times, each delivery committed like any other batch.
@@ -515,12 +583,44 @@ replace it.
 - **Rebuilding the index is catch-up from empty.** With no index, or with a
   table group emptied by a release, the same path fills it while reads are
   served from what is already committed. Replies say what they are missing
-  until it is done ([query](query.md#replies)).
+  until it is done ([query](query.md#replies)). `rebuild-index` on a running
+  daemon is a second catch-up, on a new index beside the serving one, with
+  its own writer and the same workers; the new index serves once it holds
+  every archive commit, and nothing parsed for one index can reach the other.
+  While it is built, the serving index parses what the archive commits and
+  leaves the chains its own walk found to the new index, which will hold
+  them. The new index comes to serve although the archive keeps committing:
+  once it has been finished and the archive had moved meanwhile, or a
+  capture was under way that may commit through the writer it took,
+  capture starts nothing until it serves, which takes the time to parse
+  what was committed since. The build belongs to the request that asked for it: when
+  that request is cancelled or its deadline passes, the build is given up
+  and its files are removed. A chain whose parse fails for a cause other
+  than its bytes does not keep the new index from serving: it stays pending
+  there and is tried again, as in any index. `status` shows it as failing
+  in the index being built. The new index then serves without that chain's
+  sessions, which the index it replaces may have shown, until the parse
+  succeeds.
+- **A part read from an earlier state changes nothing.** The writer commits
+  a part only where the chain's state ends ([Parses](#parses)). A part
+  refused for that is not a failure and is not reported: the chain is still
+  pending by its state and is judged again.
+- **What fails is said where it stands, and only while it does.** A chain
+  whose bytes its parser cannot read is failed in its state, with the
+  reason. Anything else that fails (a busy file, an I/O error, a collector)
+  is tried again, and `status` shows it only while it is failing: nothing
+  keeps a failure that something else must clear. A failure ends when its
+  cause is gone: a step's when the step next works, a file's when a capture
+  of it works or the file is no longer there (it is gone, or a directory or
+  a link is at its path), whatever its origin and whether or not anything
+  of it was ever stored. A read that failed for a cause that may pass (too
+  many open files, a full disk) is tried again after a minute; one that was
+  denied waits for the file to change.
 - **They give the same index.** For any set of inputs, bringing them in in any
   order, in any division into steps, newest first or not, gives the same
-  replies. This is the property the write path is tested by: one property
-  test over generated inputs, orders and divisions, comparing replies and
-  not tables ([testing](testing.md)).
+  replies. This is the property the write path is tested by: property tests
+  over generated inputs and schedules, comparing replies and not tables
+  ([testing](testing.md#properties)).
 
 A writer's transactions are sized by the bytes and rows they cover, not by
 input boundaries: a growing file is read and committed in steps, and each
@@ -568,29 +668,23 @@ after the one before it committed, a database capture its next batch), or
 when a group brought no rows and is answered once the index has followed the
 archive commit that stored it. Otherwise, during catch-up, when the parse
 pool has nothing more in flight, when no group has come for 250 ms, or when
-the batch covers 200,000 rows, 512 MB of input or 20 seconds. A live change
+the batch covers 200,000 rows, 512 MB of input or 20 seconds. A part that
+waits for room ends no batch: the writer makes that room by taking in what
+it holds. A live change
 arriving while a catch-up batch is open is written into it and commits it,
 so it is readable as fast as with no catch-up running.
 
-Stored parsing selects the parser from the archive's format and recorded
-path. It keeps live commit priority when that path is still watched for the
-current input. A rebuild from stored inputs groups those parses as catch-up.
-The capture relay validates groups that only replay stored ranges in one read
-of the durable inputs, then hands their parsed rows to the index writer.
-Groups that add bytes, including decoded attachments, use the capture writer.
-
-**What catch-up is told.** A group of catch-up rows is answered once its
-rows are in the open batch, not at the commit: the parse pool goes on to an
-input's next range at once, with the parser state and the chain's names it
-carries in memory from the range before, and reads the index again only
-after a flush, which commits the batch.
+The parser for stored bytes is selected from the archive's format and
+recorded path, never from what a source holds now.
 
 **The log.** A page that many groups of a batch write goes to the index's
 write-ahead log once, when the batch commits. After a commit that leaves the
-log at 64 MiB or more, a thread copies the whole log into the index file
-while the writer holds back the work nobody waits for; nothing is written to
-the log during the copy, so each page in it is copied once, and the next
-batch finds the log wholly copied and writes it again from its start. Work
+log at 64 MiB or more (of a batch, or of the replacements of chains parsed
+again, which come with no batch between them), a thread copies the whole log
+into the index file while the writer holds back the work nobody waits for,
+those replacements among it; nothing is written to the log during the copy,
+so each page in it is copied once, and the next batch or replacement finds
+the log wholly copied and writes it again from its start. Work
 somebody waits for is written during a copy all the same, and the log then
 starts over after a later batch. Each full-text file's thread does the same
 for its own log.
@@ -634,7 +728,7 @@ What a change costs:
 | a parser fix (one origin's parser version) | that origin's chains are parsed again, newest first | the earlier parses serve until each chain's new parse replaces it |
 | a session summary rule | that summary is computed again for every session, newest first | sessions show without that value until computed; replies say so |
 | a group's tables or what its rows mean (its SQL or its rule version) | the group and the groups that depend on it are emptied and recomputed, newest first; a stored group is never converted in place | the other groups serve; replies name what is missing |
-| the `base` group | rebuilding the index: catch-up from empty | recent sessions across source formats appear as their rows commit |
+| the `base` group | rebuilding the index: catch-up from empty | sessions appear newest first as their rows commit |
 | a table added to an archive file | added in place at open; stored rows are untouched | down for the restart |
 | anything else in an archive file | not done: archive files only gain tables, indexes and nullable columns | — |
 

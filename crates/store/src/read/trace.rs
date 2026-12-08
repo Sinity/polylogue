@@ -216,8 +216,6 @@ impl Reader<'_> {
                     &state,
                     &polylogue_model::chain::ChainFacts {
                         stored,
-                        repeated_by: None,
-                        own_from: 0,
                         parser: Some(parse_version.clone()),
                         finished: false,
                     },

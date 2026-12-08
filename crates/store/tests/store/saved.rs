@@ -82,7 +82,7 @@ fn a_saved_or_narrowed_by_a_condition_keeps_its_parentheses() {
     let home = ClaudeHome::new();
     home.append(&format!("{SESSION}.jsonl"), &four_calls());
     let (mut engine, _lock) = home.engine(64 << 20);
-    let pass = engine.run_pass().unwrap();
+    let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     save(
         &engine.writer(),

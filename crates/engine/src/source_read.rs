@@ -1,18 +1,18 @@
-//! The receipts of capture reads: what every capture read of one source is
+//! The records of capture reads: what every capture read of one source is
 //! recorded with ([`polylogue_store::capture_read::SourceRead`]), and the
-//! source state a plan decides from. Only the receiving I/O path creates
-//! receipts; parser payloads do not.
+//! source state capture compared. Only the path that reads the bytes makes
+//! these records; parser payloads do not.
 use crate::*;
 use polylogue_store::source_read::{RawRange, ReadRoute, SourceRead, SourceSelector};
 
-/// What every capture-read receipt of one source is built from: the source,
+/// What every capture-read record of one source is built from: the source,
 /// how it was acquired and when.
 #[derive(Debug, Clone)]
 pub(crate) struct SourceReadContext {
     pub source: SourceSelector,
     pub route: ReadRoute,
     pub clock: polylogue_model::WallClock,
-    /// The facts of the file version the plan chose. Growth during capture
+    /// The facts of the file version capture compared. Growth during capture
     /// needs a fresh proof of the archive prefix.
     pub facts: Option<FileFacts>,
 }
@@ -86,33 +86,24 @@ impl SourceReadContext {
     }
 }
 
-impl Engine {
-    /// The source state a plan decides from, read from committed state, so
-    /// the thread that hands out parse work never waits behind the writer's
-    /// queue for it; a path has one job at a time and its own writes commit
-    /// before its next job is planned, so that read already holds them.
-    pub(crate) fn source_snapshot(
-        &self,
-        source: SourceSelector,
-    ) -> Result<polylogue_store::source_read::SourceSnapshot, EngineError> {
-        Ok(self.reads.reader()?.source_snapshot(source)?)
-    }
-
-    pub(crate) fn source_read_context(
-        &self,
-        path: &Path,
-        origin: &str,
-        route: ReadRoute,
-    ) -> SourceReadContext {
-        SourceReadContext {
+impl SourceReadContext {
+    pub(crate) fn of(config: &Config, path: &Path, origin: &str, route: ReadRoute) -> Self {
+        Self {
             source: SourceSelector {
                 origin: origin.into(),
-                machine: self.config.machine.clone(),
+                machine: config.machine.clone(),
                 path_bytes: path.as_os_str().as_encoded_bytes().to_vec(),
             },
             route,
-            clock: self.config.clock.clone(),
+            clock: config.clock.clone(),
             facts: None,
         }
+    }
+}
+
+impl crate::capture::Capture {
+    /// The records of reads of the watched file at `path`.
+    pub(crate) fn source_read_context(&self, path: &Path, origin: &str) -> SourceReadContext {
+        SourceReadContext::of(&self.config, path, origin, ReadRoute::NativeCapture)
     }
 }

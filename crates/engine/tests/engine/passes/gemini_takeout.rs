@@ -44,7 +44,7 @@ fn takeout_cells_keep_interleaved_parents_and_events_after_a_rebuild() {
         let (mut e, _lock) = w.engine(64);
         polylogue_testkit::install_empty_index(&mut e);
         let report = e.import(std::slice::from_ref(&path)).unwrap();
-        assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+        assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
         for name in ["alpha", "bravo"] {
             let rows = messages_of(&w.root, &format!("gemini-app:{name}"));
             assert_eq!(
@@ -104,7 +104,7 @@ fn takeout_cells_keep_interleaved_parents_and_events_after_a_rebuild() {
     fs::remove_file(path).unwrap();
     delete_index(&w.root);
     let (mut e, _lock) = w.engine(64);
-    let rebuilt = e.run_pass().unwrap();
+    let rebuilt = e.run_until_idle().unwrap();
     assert!(rebuilt.errors.is_empty(), "{:?}", rebuilt.errors);
     assert_eq!(
         [w.export("gemini-app:alpha"), w.export("gemini-app:bravo")],
@@ -114,7 +114,7 @@ fn takeout_cells_keep_interleaved_parents_and_events_after_a_rebuild() {
         w.count("SELECT SUM(used+skipped+unreadable) AS n FROM parse_state"),
         6
     );
-    assert_eq!(e.run_pass().unwrap().bytes_read, 0);
+    assert_eq!(e.run_until_idle().unwrap().bytes_read, 0);
 }
 
 /// A page capture of the conversation: the extension's turns, its text
@@ -193,14 +193,14 @@ fn a_turn_in_a_takeout_and_a_page_capture_is_shown_once() {
         let (mut e, _lock) = w.installed_engine(64 << 20);
         if capture_first {
             fs::write(spool.join("chat1.json"), &capture).unwrap();
-            assert!(e.run_pass().unwrap().errors.is_empty());
+            assert!(e.run_until_idle().unwrap().errors.is_empty());
             let report = e.import(std::slice::from_ref(&export)).unwrap();
-            assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+            assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
         } else {
             let report = e.import(std::slice::from_ref(&export)).unwrap();
-            assert!(report.pass.errors.is_empty(), "{:?}", report.pass.errors);
+            assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
             fs::write(spool.join("chat1.json"), &capture).unwrap();
-            assert!(e.run_pass().unwrap().errors.is_empty());
+            assert!(e.run_until_idle().unwrap().errors.is_empty());
         }
         let (texts, stored) = shown(&w);
         // Both arrivals stay stored: six Takeout messages, ten captured.

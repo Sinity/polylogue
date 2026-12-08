@@ -12,7 +12,7 @@ fn each_runtime_joins_its_storage_watcher() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("archive");
     let mut config = test_daemon::engine_config(fixture.path().join("home"));
-    config.reads_sources = false;
+    config.captures = false;
     let mut ended = Vec::new();
     for _ in 0..3 {
         let mut runtime = test_daemon::start_runtime(&root, config.clone()).unwrap();

@@ -69,7 +69,7 @@ impl TestArchive {
         }
         let imported = cli(&env, &["--json", "import", source.to_str().unwrap()]);
         assert!(imported.status.success(), "{imported:?}");
-        assert_eq!(json(&imported)["pass"]["errors"], json!([]));
+        assert_eq!(json(&imported)["work"]["errors"], json!([]));
         // The import answers once its bytes are stored; reads need the parse.
         wait_status(&env, |status| status["store"]["messages"] == 1);
         if zip {
@@ -245,7 +245,7 @@ fn directory_and_zip_imports_describe_stored_attachment_bytes() {
             &["--json", "import", destination.to_str().unwrap()],
         );
         assert!(imported.status.success(), "{imported:?}");
-        assert_eq!(json(&imported)["pass"]["errors"], json!([]));
+        assert_eq!(json(&imported)["work"]["errors"], json!([]));
         wait_status(&receiver, |status| status["store"]["messages"] == 1);
         let target = fixture._dir.path().join("restored.bin");
         let restored = cli(
@@ -338,7 +338,7 @@ fn directory_and_zip_imports_describe_stored_attachment_bytes() {
                 let report = cli(&separate, &["--json", "import", path.to_str().unwrap()]);
                 assert!(report.status.success(), "{report:?}");
                 let report = json(&report);
-                assert_eq!(report["pass"]["errors"], json!([]), "{report}");
+                assert_eq!(report["work"]["errors"], json!([]), "{report}");
                 assert_eq!(report["refused"], json!([]), "{report}");
             }
             wait_status(&separate, |status| status["store"]["messages"] == 1);
@@ -441,7 +441,7 @@ fn changed_attachment_between_ranges_does_not_replace_existing_output() {
             &["--json", "import", conflicting.to_str().unwrap()],
         );
         assert!(imported.status.success(), "{imported:?}");
-        assert_eq!(json(&imported)["pass"]["errors"], json!([]));
+        assert_eq!(json(&imported)["work"]["errors"], json!([]));
         operator.join().unwrap()
     });
     assert!(!operator.status.success(), "{operator:?}");

@@ -22,9 +22,9 @@ fn whole_documents_cite_the_stored_bytes_and_preserve_reading_order_on_rebuild()
         }
         let (mut e, _lock) = engine(&w, 16);
         let errors = if rebuild {
-            e.run_pass().unwrap().errors
+            e.run_until_idle().unwrap().errors
         } else {
-            e.import(std::slice::from_ref(&path)).unwrap().pass.errors
+            e.import(std::slice::from_ref(&path)).unwrap().work.errors
         };
         assert!(errors.is_empty(), "{errors:?}");
         let r = e.reads.reader().unwrap();

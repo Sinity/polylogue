@@ -21,8 +21,11 @@ pub(crate) struct FoldWorkers {
 }
 
 thread_local! {
-    // A borrowed worker belongs to one engine and keeps its read cache between folds.
-    static READ: RefCell<Option<Connection>> = const { RefCell::new(None) };
+    // A borrowed worker keeps its read connection, with its cache, between
+    // folds of one index. The workers of one pool serve every index of the
+    // archive (the serving one and one being built), so the connection is
+    // kept with the index file it reads.
+    static READ: RefCell<Option<(PathBuf, Connection)>> = const { RefCell::new(None) };
 }
 
 type FoldResult = Result<Option<(SessionWrite, u64)>>;
@@ -61,15 +64,16 @@ impl FoldWorkers {
             let outcome = crate::writer::records_summary(|| {
                 READ.with(|slot| {
                     let mut slot = slot.borrow_mut();
-                    if slot.is_none() {
+                    if slot.as_ref().is_none_or(|(open, _)| *open != path) {
                         let conn = archive.open_index_connection(&path)?;
                         conn.pragma_update(None, "cache_size", -(cache_mib * 1024))?;
                         let stop = stop.clone();
                         conn.progress_handler(10_000, Some(move || stop.is_cancelled()))?;
-                        *slot = Some(conn);
+                        *slot = Some((path, conn));
                     }
                     stop.check()?;
-                    work.run(slot.as_ref().expect("opened"), states.as_deref())
+                    let (_, read) = slot.as_ref().expect("opened");
+                    work.run(read, states.as_deref())
                 })
             });
             let _ = done.send(outcome);
