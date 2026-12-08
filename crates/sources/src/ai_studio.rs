@@ -811,14 +811,11 @@ fn store_inline_bytes(a: &mut Attachment, inline: &Json, sink: &mut Sink<'_>) {
     if data.is_none() || data.and_then(Json::as_str) == Some("") {
         return;
     }
-    match crate::inline_bytes::decode_wrapped(data.and_then(Json::as_str)) {
-        Ok(bytes) => {
-            let (hash, size) = crate::inline_bytes::keep(bytes, &mut sink.out.blobs);
-            a.size = Some(size);
-            a.blob = Some(hash);
-        }
-        Err(failure) => a.failure = Some(failure),
-    }
+    crate::inline_bytes::attach(
+        a,
+        crate::inline_bytes::decode_wrapped(data.and_then(Json::as_str)),
+        &mut sink.out.blobs,
+    );
 }
 
 /// Files the operator attached are input; the model's are output.

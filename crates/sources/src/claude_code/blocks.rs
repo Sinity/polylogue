@@ -152,7 +152,11 @@ fn image(
         ..Attachment::default()
     };
     if source.str("type") == Some("base64") {
-        crate::inline_bytes::attach(&mut attachment, source.str("data"), blobs);
+        crate::inline_bytes::attach(
+            &mut attachment,
+            crate::inline_bytes::decode_bytes(source.str("data")),
+            blobs,
+        );
     }
     attachment
 }
