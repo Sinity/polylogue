@@ -131,8 +131,17 @@ impl<'a, W: Write> Encoder<'a, W> {
                 if let Some(line) = saved_query_header_line(&header.kind) {
                     encoder.line(&line)?;
                 }
-                for figure in &header.figures {
-                    encoder.line(&figure_line(figure))?;
+                match session_figure_lines(&header) {
+                    Some(lines) => {
+                        for line in lines {
+                            encoder.line(&terminal::escape(&line))?;
+                        }
+                    }
+                    None => {
+                        for figure in &header.figures {
+                            encoder.line(&figure_line(figure))?;
+                        }
+                    }
                 }
                 if let Some(zone) = header
                     .zone
@@ -1360,6 +1369,128 @@ fn figure_line(figure: &Figure) -> String {
             .map(|unit| format!(" {unit}"))
             .unwrap_or_default()
     )
+}
+
+/// A session header's figures as the lines a person reads: when and where,
+/// then model, counts and cost, then tags, then the provider page. `None`
+/// for a header that is not one physical session's or carries no figures.
+/// A figure the header does not hold, or holds as unknown, is said to be
+/// unknown or left out; none is shown as zero.
+pub(crate) fn session_figure_lines(header: &ReadHeader) -> Option<Vec<String>> {
+    let HeaderKind::Session { session } = &header.kind else {
+        return None;
+    };
+    if header.figures.is_empty() {
+        return None;
+    }
+    let known = |name: &str| {
+        header
+            .figures
+            .iter()
+            .find(|figure| figure.name == name)
+            .and_then(|figure| figure.value.value())
+    };
+    let zone = header_zone(header);
+    let time = |name: &str| {
+        known(name)
+            .and_then(serde_json::Value::as_str)
+            .and_then(polylogue_model::Timestamp::parse_rfc3339)
+    };
+    let duration = |name: &str| known(name).and_then(serde_json::Value::as_u64);
+    let count =
+        |name: &str, one: &str, many: &str| match known(name).and_then(serde_json::Value::as_u64) {
+            Some(1) => format!("1 {one}"),
+            Some(n) => format!("{n} {many}"),
+            None => format!("{many} unknown"),
+        };
+    let money = |name: &str| {
+        known(name)
+            .and_then(|value| polylogue_model::money::nusd_from_usd(&value.to_string()))
+            .map(polylogue_model::money::usd_display)
+    };
+
+    let origin = session.id.to_string();
+    let mut place = vec![origin.split(':').next().unwrap_or_default().to_owned()];
+    let day = |at| polylogue_model::local_day(at, &zone);
+    let clock = |at| polylogue_model::local_clock(at, &zone);
+    let mut when = match (time("started"), time("last_active")) {
+        (Some(from), Some(to)) if day(from) == day(to) => {
+            format!("{} {}–{}", day(from), clock(from), clock(to))
+        }
+        (Some(from), Some(to)) => {
+            format!("{} {} – {} {}", day(from), clock(from), day(to), clock(to))
+        }
+        (Some(from), None) => format!("{} {}", day(from), clock(from)),
+        (None, _) => "time unknown".into(),
+    };
+    let spans: Vec<String> = [("wall_span", "wall"), ("clustered_time", "clustered")]
+        .into_iter()
+        .filter_map(|(name, word)| Some(format!("{} {word}", duration_text(duration(name)?))))
+        .collect();
+    if !spans.is_empty() {
+        when.push_str(&format!(" ({})", spans.join(", ")));
+    }
+    place.push(when);
+    place.extend(session.cwd.last().cloned());
+    place.extend(
+        session
+            .git_branch
+            .as_ref()
+            .map(|branch| format!("branch {branch}")),
+    );
+
+    let mut counts = Vec::new();
+    counts.extend(
+        known("model")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+    );
+    counts.push(count("messages", "message", "messages"));
+    counts.push(count("human_prompts", "prompt", "prompts"));
+    let mut calls = count("tool_calls", "tool call", "tool calls");
+    if let Some(errors) = known("errors").and_then(serde_json::Value::as_u64)
+        && errors > 0
+    {
+        calls.push_str(&format!(" ({})", count("errors", "error", "errors")));
+    }
+    counts.push(calls);
+    let mut cost = match money("cost") {
+        Some(own) if known("cost_complete") == Some(&serde_json::Value::Bool(false)) => {
+            format!("at least {own}")
+        }
+        Some(own) => own,
+        None => "cost unknown".into(),
+    };
+    match (
+        known("subagent_cost").and_then(serde_json::Value::as_f64),
+        money("subagent_cost"),
+    ) {
+        (Some(amount), Some(below)) if amount > 0.0 => {
+            cost.push_str(&format!(" (+ {below} in subagents)"));
+        }
+        (None, _) if money("cost").is_some() => cost.push_str(" (subagent cost unknown)"),
+        _ => {}
+    }
+    counts.push(cost);
+    if let Some(live) = known("live").and_then(serde_json::Value::as_str)
+        && live != "ended"
+    {
+        counts.push(format!("live: {live}"));
+    }
+
+    let mut lines = vec![place.join(" · "), counts.join(" · ")];
+    if let Some(tags) = known("tags").and_then(serde_json::Value::as_array)
+        && !tags.is_empty()
+    {
+        let tags: Vec<&str> = tags.iter().filter_map(serde_json::Value::as_str).collect();
+        lines.push(format!("tags {}", tags.join(" ")));
+    }
+    lines.extend(
+        known("url")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+    );
+    Some(lines)
 }
 
 /// The mark an indicator line starts with.
