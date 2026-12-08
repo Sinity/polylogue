@@ -25,6 +25,8 @@ mod events;
 mod insert;
 mod links;
 mod messages;
+#[cfg(test)]
+pub(crate) use events::set_events_per_page;
 pub(crate) use events::{ChangedEvent, event_parses};
 pub(in crate::writer) use events::{
     withdraw_unrestated as withdraw_unrestated_events, write as write_events,

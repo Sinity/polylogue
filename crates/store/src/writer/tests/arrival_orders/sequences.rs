@@ -1502,3 +1502,18 @@ fn a_message_under_a_copys_id_joins_the_copys_statement_when_its_session_records
         ],
     );
 }
+
+/// Composition in pages of one and two event IDs gives the rows that
+/// composing every event at once gives: a row and each statement naming it,
+/// whatever ID it was stated under, are composed on one page.
+#[test]
+fn the_copy_sequences_give_the_same_rows_in_pages_of_one_and_two_events() {
+    for events in [1, 2] {
+        crate::writer::session_rows::set_events_per_page(events);
+        a_parent_and_a_call_in_the_copy_are_renamed_when_the_record_arrives_later();
+        a_copy_claimed_by_a_second_session_leaves_the_firsts_summaries();
+        a_copy_shown_in_a_session_returns_to_itself_when_a_second_session_claims_it();
+        one_step_stating_an_event_under_the_copy_and_the_session_writes_one_row();
+        an_outcome_reported_under_a_copy_pairs_when_the_record_arrives_last();
+    }
+}

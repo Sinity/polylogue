@@ -15,8 +15,84 @@ use super::*;
 use crate::content::ContentPiece;
 use crate::row_keys::Keyed;
 
-/// The shown event IDs one page of a composition reads the statements of.
-const EVENTS_PER_PAGE: usize = 1024;
+/// The shown event IDs one page of a composition reads the statements of,
+/// at least: the IDs a row and its statements name are never split.
+static EVENTS_PER_PAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1024);
+
+/// Pages of `events` IDs, so that tests cross page boundaries.
+#[cfg(test)]
+pub(crate) fn set_events_per_page(events: usize) {
+    EVENTS_PER_PAGE.store(events, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The IDs a statement ties together: the ID its event is shown under, its
+/// stated ID and the ID of the row that carries it. A page holds every ID
+/// of a group or none, so a row and every statement naming it are composed
+/// together.
+#[derive(Default)]
+struct IdGroups {
+    parent: HashMap<String, String>,
+}
+
+impl IdGroups {
+    fn root(&mut self, id: &str) -> String {
+        let mut at = id.to_owned();
+        while let Some(up) = self.parent.get(&at).filter(|up| **up != at) {
+            at = up.clone();
+        }
+        // Every ID on the way now points at the root.
+        let mut on = id.to_owned();
+        while on != at {
+            let up = self.parent.insert(on, at.clone()).expect("on the way");
+            on = up;
+        }
+        at
+    }
+
+    fn join(&mut self, ids: &[&str]) {
+        for id in ids {
+            self.parent
+                .entry((*id).to_owned())
+                .or_insert_with(|| (*id).to_owned());
+        }
+        let first = self.root(ids[0]);
+        for id in &ids[1..] {
+            let root = self.root(id);
+            if root != first {
+                let (low, high) = if root < first {
+                    (root, first.clone())
+                } else {
+                    (first.clone(), root)
+                };
+                self.parent.insert(high, low);
+            }
+        }
+    }
+
+    /// The groups' IDs in pages of at least `events` IDs each, a group
+    /// whole on one page.
+    fn pages(mut self, events: usize) -> Vec<Vec<String>> {
+        let ids: Vec<String> = self.parent.keys().cloned().collect();
+        let mut groups = BTreeMap::<String, Vec<String>>::new();
+        for id in ids {
+            let root = self.root(&id);
+            groups.entry(root).or_default().push(id);
+        }
+        let mut pages = Vec::new();
+        let mut page = Vec::new();
+        for (_, mut group) in groups {
+            group.sort();
+            page.append(&mut group);
+            if page.len() >= events.max(1) {
+                pages.push(std::mem::take(&mut page));
+            }
+        }
+        if !page.is_empty() {
+            pages.push(page);
+        }
+        pages
+    }
+}
 
 /// What an event's row shows besides its statement.
 #[derive(Debug, Clone, PartialEq)]
@@ -899,11 +975,10 @@ impl<'c> CompositionWork<'_, 'c> {
     /// under `changed`, and every event of the sessions composed whole.
     ///
     /// The statements are read twice. The first read keeps only the IDs
-    /// the events are shown under (and the stated IDs of a copy's events
-    /// that are shown under another); the second reads the statements of
-    /// [`EVENTS_PER_PAGE`] shown IDs at a time and composes them. So a
-    /// session composed whole holds its event IDs, never all its
-    /// statements.
+    /// each statement ties together (its shown ID, its stated ID and its
+    /// row's, [`IdGroups`]); the second composes pages of those groups,
+    /// reading the statements and rows of a page's IDs. So a session
+    /// composed whole holds its event IDs, never all its statements.
     pub(super) fn compose_events(
         &mut self,
         changed: BTreeMap<String, ChangedEvent>,
@@ -911,21 +986,16 @@ impl<'c> CompositionWork<'_, 'c> {
     ) -> Result<()> {
         let tx = self.context.tx;
         let mut withdrawn = BTreeSet::<(String, i64, i64)>::new();
-        let mut shown_ids = BTreeSet::<String>::new();
-        // Stated IDs shown under another ID, by the ID they are shown as.
-        let mut stated_as = BTreeMap::<String, BTreeSet<String>>::new();
+        let mut groups = IdGroups::default();
+        for id in changed.keys() {
+            groups.join(&[id]);
+        }
         let mut note = |work: &mut Self, statement: EventStatement| -> Result<()> {
             let id = work.shown_event_id(&statement)?;
-            if let Some(row) = &statement.row {
-                shown_ids.insert(row.id.clone());
+            match &statement.row {
+                Some(row) => groups.join(&[&id, &statement.id, &row.id]),
+                None => groups.join(&[&id, &statement.id]),
             }
-            if id != statement.id {
-                stated_as
-                    .entry(id.clone())
-                    .or_default()
-                    .insert(statement.id);
-            }
-            shown_ids.insert(id);
             Ok(())
         };
         for (id, change) in changed {
@@ -950,13 +1020,13 @@ impl<'c> CompositionWork<'_, 'c> {
                 )?;
             }
         }
-        let mut pending: Vec<String> = shown_ids.into_iter().collect();
-        while !pending.is_empty() {
+        let mut pages = groups.pages(EVENTS_PER_PAGE.load(std::sync::atomic::Ordering::Relaxed));
+        while !pages.is_empty() {
             let mut again = BTreeSet::new();
-            for page in pending.chunks(EVENTS_PER_PAGE) {
-                self.compose_event_page(page, &stated_as, &withdrawn, &mut again)?;
+            for page in &pages {
+                self.compose_event_page(page, &withdrawn, &mut again)?;
             }
-            pending = again.into_iter().collect();
+            pages = again.into_iter().map(|id| vec![id]).collect();
         }
         Ok(())
     }
@@ -985,20 +1055,26 @@ impl<'c> CompositionWork<'_, 'c> {
     fn compose_event_page(
         &mut self,
         page: &[String],
-        stated_as: &BTreeMap<String, BTreeSet<String>>,
         withdrawn: &BTreeSet<(String, i64, i64)>,
         again: &mut BTreeSet<String>,
     ) -> Result<()> {
         let tx = self.context.tx;
         let in_page: BTreeSet<&str> = page.iter().map(String::as_str).collect();
-        let mut stated_ids: Vec<String> = page.to_vec();
-        for id in page {
-            stated_ids.extend(stated_as.get(id).into_iter().flatten().cloned());
-        }
-        let mut candidates: Vec<EventStatement> = stated_each(tx, &stated_ids, true)?
+        let mut candidates: Vec<EventStatement> = stated_each(tx, page, true)?
             .into_values()
             .flat_map(|stated| stated.statements)
             .collect();
+        // The rows shown under the page's IDs, whatever ID their statements
+        // were stated under.
+        for id in page {
+            let found = crate::row_keys::written_rows(tx, Keyed::Event, id)?;
+            statements(
+                tx,
+                &format!("SELECT {ON_ROW} WHERE e.pk IN (SELECT value FROM json_each(?1))"),
+                [&found],
+                &mut candidates,
+            )?;
+        }
         // Each statement once, under the ID its event is shown with. A row
         // is composed under its own ID too: a statement that names another
         // event now comes off it, and the row goes to another statement or
@@ -1006,7 +1082,7 @@ impl<'c> CompositionWork<'_, 'c> {
         let mut seen = BTreeSet::new();
         let mut shown = BTreeMap::<String, Vec<EventStatement>>::new();
         let mut rows = BTreeMap::<String, ShownEvent>::new();
-        let mut looked = BTreeSet::new();
+        let mut looked: BTreeSet<String> = page.iter().cloned().collect();
         loop {
             for mut statement in std::mem::take(&mut candidates) {
                 let key = (statement.id.clone(), statement.input_pk, statement.chain);
