@@ -89,7 +89,8 @@ enum DaemonEnd {
     /// The archive or the embeddings are in a format this build refuses,
     /// or `sinex.toml` asks for a mode this build does not run.
     ArchiveRefused,
-    /// Another process holds the archive lock.
+    /// Another process holds the archive lock, or another archive's daemon
+    /// reads the sources of this state directory.
     Locked,
     /// The daemon could not start serving, for a reason the failure table
     /// classifies: an archive directory it cannot create or open is `io`.
@@ -127,6 +128,9 @@ impl DaemonEnd {
         }
         if inner.is_some_and(|inner| inner.is::<crate::daemon::service::ModeRefused>()) {
             return Self::ArchiveRefused;
+        }
+        if inner.is_some_and(|inner| inner.is::<crate::daemon::state_lock::StateInUse>()) {
+            return Self::Locked;
         }
         let store = inner.and_then(|inner| inner.downcast_ref::<polylogue_store::StoreError>());
         match store {

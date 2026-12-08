@@ -75,6 +75,16 @@ fn each_way_a_run_ends_has_its_exit_status() {
         ),
         (
             Err(ServeFailure::Start(std::io::Error::other(
+                crate::daemon::state_lock::StateInUse {
+                    state: "/home/op/.local/state/polylogue".into(),
+                    holder: Some("/home/op/live/polylogue".into()),
+                },
+            ))),
+            DaemonEnd::Locked,
+            1,
+        ),
+        (
+            Err(ServeFailure::Start(std::io::Error::other(
                 polylogue_store::StoreError::Io(std::io::Error::from_raw_os_error(20)),
             ))),
             DaemonEnd::StartFailed(command_surface::FailureKind::Io),
