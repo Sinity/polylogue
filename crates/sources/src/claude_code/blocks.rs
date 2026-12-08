@@ -390,10 +390,10 @@ pub fn prompt_kind(record: &Json, content: &Json) -> PromptKind {
         _ => "",
     };
     let t = text.trim_start();
-    if !persons_turn(record) {
-        if let Some(kind) = composed(record, t) {
-            return kind;
-        }
+    if !persons_turn(record)
+        && let Some(kind) = composed(record, t)
+    {
+        return kind;
     }
     let slash = t.strip_prefix('/').is_some_and(|rest| {
         !t.trim_end().contains('\n')
