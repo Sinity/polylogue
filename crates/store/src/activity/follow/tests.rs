@@ -24,6 +24,7 @@ fn repeated_failure_logs_once_and_recovery_once() {
             &stopped,
             now,
             || changed.send(()).unwrap(),
+            || None,
             || {
                 attempt += 1;
                 sent.send(attempt).unwrap();
@@ -85,6 +86,7 @@ fn a_failing_worker_waits_for_a_commit() {
             &stopped,
             now,
             || {},
+            || None,
             || {
                 sent.send(()).unwrap();
                 Err(StoreError::Failed(Failure::stated(
@@ -135,6 +137,7 @@ fn unrecoverable_worker_error_halts_and_shows_halted() {
                     &stopped,
                     now,
                     || changed.send(()).unwrap(),
+                    || None,
                     || {
                         sent.send(()).unwrap();
                         Err(StoreError::Failed(error.clone()))
@@ -176,6 +179,7 @@ fn failure_lines_carry_error_priority() {
             &AtomicBool::new(false),
             now,
             || {},
+            || None,
             || Err(StoreError::internal("synthetic failure")),
         );
         return;
@@ -216,6 +220,7 @@ fn a_changed_error_is_logged_once_more() {
         &stop,
         now,
         || {},
+        || None,
         || {
             events.committed(CommittedParts::default());
             if let Some(message) = messages.next() {
@@ -253,4 +258,65 @@ fn a_changed_error_is_logged_once_more() {
             ),
         ]
     );
+}
+
+/// A worker whose wake time has passed works again at once after a pass that
+/// succeeded, and waits for the next commit after a pass that failed or
+/// halted it: the wake time never turns a failure into a loop.
+#[test]
+fn a_wake_time_applies_only_after_work_that_succeeded() {
+    for cause in [Cause::Transient, Cause::StoredData] {
+        let events = CommitEvents::default();
+        let subscription = events.subscribe();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let wake = subscription.wake_handle();
+        let (sent, attempts) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let mut attempt = 0;
+            follow(
+                "wake time test",
+                Some(&subscription),
+                &stopped,
+                now,
+                || {},
+                || Some(std::time::Instant::now()),
+                || {
+                    attempt += 1;
+                    let _ = sent.send(attempt);
+                    // Two passes succeed, so the wake time is in use; the
+                    // third fails.
+                    if attempt <= 2 {
+                        Ok(())
+                    } else {
+                        Err(StoreError::Failed(Failure::stated(
+                            "",
+                            cause,
+                            polylogue_model::Code::Busy,
+                            "database busy",
+                        )))
+                    }
+                },
+            )
+        });
+        for attempt in 1..=3 {
+            assert_eq!(attempts.recv().unwrap(), attempt);
+        }
+        assert_eq!(
+            attempts.recv_timeout(Duration::from_millis(150)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "{cause:?}"
+        );
+        events.committed(CommittedParts::default());
+        if cause == Cause::Transient {
+            assert_eq!(attempts.recv().unwrap(), 4);
+            assert_eq!(
+                attempts.recv_timeout(Duration::from_millis(150)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+        }
+        stop.store(true, Ordering::Release);
+        let _ = wake.try_send(());
+        thread.join().unwrap();
+    }
 }

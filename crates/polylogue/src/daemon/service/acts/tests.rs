@@ -39,6 +39,16 @@ fn prepared(d: &test_daemon::TestDaemon, id: &str, text: &str) {
     .unwrap();
 }
 
+/// [`super::queued_run`] with a reader of its own, taken after `state` was read.
+fn queued(
+    d: &Daemon,
+    session: &SessionId,
+    state: Option<&polylogue_store::LiveSession>,
+    ended_at: i64,
+) -> QueuedRun {
+    super::queued_run(d, &d.reads.reader().unwrap(), session, state, ended_at)
+}
+
 fn claim_ids(d: &test_daemon::TestDaemon) -> Vec<String> {
     let answer =
         crate::test_daemon::Call::new("internal mail-claim", serde_json::json!({"session": s1()}))
@@ -1370,7 +1380,7 @@ fn a_live_recompute_resumes_no_queued_message_to_a_running_session() {
         "the recompute leaves only the transcript's growth"
     );
     assert_eq!(
-        super::queued_run(&d.daemon, &s1(), Some(&wiped), ended_at),
+        queued(&d.daemon, &s1(), Some(&wiped), ended_at),
         QueuedRun::Wait
     );
     // The first run ends at the clock's 10:20; the session is resumed by
@@ -1394,7 +1404,7 @@ fn a_live_recompute_resumes_no_queued_message_to_a_running_session() {
         .as_millisecond();
     d.wait_for(|_| state().is_some_and(|s| s.facts.last_at == Some(resumed_by_hand)));
     assert_eq!(
-        super::queued_run(&d.daemon, &s1(), state().as_ref(), ended_at),
+        queued(&d.daemon, &s1(), state().as_ref(), ended_at),
         QueuedRun::Hook
     );
     until(&d, || {
@@ -1441,7 +1451,7 @@ fn a_queued_message_waits_for_the_previous_runs_end_then_resumes() {
         (LiveState::Unknown, false)
     );
     assert_eq!(
-        super::queued_run(&d.daemon, &s1(), Some(&growing), ended_at),
+        queued(&d.daemon, &s1(), Some(&growing), ended_at),
         QueuedRun::Wait
     );
     assert!(!crate::mailbox::raised(d.daemon.acts.mail(), &s1()));
@@ -1452,7 +1462,7 @@ fn a_queued_message_waits_for_the_previous_runs_end_then_resumes() {
     );
     d.wait_for(|_| state().is_some_and(|s| s.view.state == LiveState::Ended));
     assert_eq!(
-        super::queued_run(&d.daemon, &s1(), state().as_ref(), ended_at),
+        queued(&d.daemon, &s1(), state().as_ref(), ended_at),
         QueuedRun::Resume
     );
     until(&d, || {
@@ -1703,10 +1713,16 @@ fn a_live_recompute_starts_no_second_instance_of_a_running_role() {
 /// hook events are not read yet (its transcript stored and summarised
 /// first), not a session of a harness without hooks: its live state is not
 /// settled, so a send resumes nothing and `resume` refuses it
-/// `session_unsettled` (session-control.md, send and resume).
+/// `session_unsettled` (session-control.md, send and resume). A session the
+/// index does not know yet may be running: no delivery to it is closed, no
+/// queued run of it resumes and no other instance starts in its place. Each
+/// of these reads whether the index is behind from the index itself, so the
+/// cached status snapshot, which still says caught up for a while after a
+/// file is stored, decides none of them.
 #[test]
-fn a_session_without_live_events_is_unsettled_while_the_index_catches_up() {
+fn acts_wait_while_the_index_is_behind_whatever_the_cached_status_says() {
     use polylogue_model::live::LiveState;
+    use polylogue_store::fault::{self, Action};
     let d = test_daemon::start_with_clock("catching up", at("2026-03-01T10:20:00Z"));
     let now = d.daemon.clock.now_ms();
     d.wait_for(|_| !d.daemon.status_snapshot.catching_up());
@@ -1716,17 +1732,56 @@ fn a_session_without_live_events_is_unsettled_while_the_index_catches_up() {
             .unwrap()
     };
     assert_eq!((reach().state, reach().settled), (LiveState::Ended, true));
-    // As at a start over a new index: until a snapshot says otherwise, the
-    // index is catching up.
-    d.daemon.status_snapshot.clear(&d.daemon);
-    assert!(d.daemon.status_snapshot.catching_up());
+    // The status snapshot is not read again (its worker halts at its next
+    // pass), and a new session's transcript is stored but its parse held.
+    fault::arm("scope_index.apply", "", Action::Fail, 0, u32::MAX);
+    fault::arm("parse", "s2.jsonl", Action::Hold, 0, u32::MAX);
+    std::fs::write(
+        d.home.join(".claude/projects/-p/s2.jsonl"),
+        polylogue_testkit::claude_user("u2", "s2", "not parsed yet"),
+    )
+    .unwrap();
+    fault::wait_held();
+    assert!(!d.daemon.status_snapshot.catching_up());
+
     assert_eq!((reach().state, reach().settled), (LiveState::Ended, false));
-    let refused = super::refuse_running_resume(&d.daemon, &s1()).unwrap_err();
+    let s2 = SessionId::parse("claude-code:s2").unwrap();
+    assert!(matches!(
+        super::running(&d.daemon, &d.daemon.reads.reader().unwrap(), &s2, None),
+        Running::Unsettled
+    ));
+    assert_eq!(queued(&d.daemon, &s2, None, 0), QueuedRun::Wait);
+    let refused = super::refuse_running_resume(&d.daemon, &s2).unwrap_err();
     assert!(
         refused.error.message.starts_with("session_unsettled: "),
         "{}",
         refused.error.message
     );
+    author(
+        &d.daemon,
+        &invocation(&d),
+        "message-to-s2".into(),
+        UserWrite::Deliver(Delivery {
+            recipient_kind: "session".into(),
+            recipient_id: Some(s2.to_string()),
+            sender: DeliverySender::Send,
+            event: DeliveryEvent::Message,
+            cwd: None,
+            text: "pending".into(),
+            refs: vec![],
+            left_out: vec![],
+            read_position: None,
+        }),
+    )
+    .unwrap();
+    crate::mailbox::raise(d.daemon.acts.mail(), &s2).unwrap();
+    super::finish_ended(&d.daemon, now, true);
+    let reader = d.daemon.reads.reader().unwrap();
+    let (row, _) = reader.delivery("message-to-s2").unwrap().unwrap();
+    assert_eq!(row.events, Vec::<String>::new());
+    drop(reader);
+    assert!(crate::mailbox::raised(d.daemon.acts.mail(), &s2));
+    fault::release();
 }
 
 /// The user turn Claude Code's inbox makes of a message written to it, as
@@ -2120,7 +2175,7 @@ fn a_live_record_keeps_a_session_from_being_resumed_or_replaced() {
     };
     // `s1` ended long ago by settled live state.
     assert_eq!(
-        super::queued_run(&d.daemon, &s1(), state().as_ref(), now),
+        queued(&d.daemon, &s1(), state().as_ref(), now),
         QueuedRun::Resume
     );
     let first_turn = polylogue_store::user_writes::new_request_id();
@@ -2162,7 +2217,7 @@ fn a_live_record_keeps_a_session_from_being_resumed_or_replaced() {
         Some(s1())
     );
     assert_eq!(
-        super::queued_run(&d.daemon, &s1(), state().as_ref(), now),
+        queued(&d.daemon, &s1(), state().as_ref(), now),
         QueuedRun::Wait
     );
     let me = crate::live_events::live_identity(std::process::id()).unwrap();
@@ -2176,7 +2231,7 @@ fn a_live_record_keeps_a_session_from_being_resumed_or_replaced() {
     )
     .unwrap();
     assert_eq!(
-        super::queued_run(&d.daemon, &s1(), state().as_ref(), now),
+        queued(&d.daemon, &s1(), state().as_ref(), now),
         QueuedRun::Hook
     );
 }

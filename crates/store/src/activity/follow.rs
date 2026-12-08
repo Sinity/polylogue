@@ -24,15 +24,20 @@ impl Worker {
     }
 }
 
-/// Runs once, then after each commit. A halted worker stays visible until
-/// stopped, without attempting its work again. Returns whether its end was requested
-/// or its finite snapshot finished.
+/// Runs once, then after each commit, and, after a pass whose work succeeded,
+/// at the time `wake_at` names when no commit comes first (work it put off).
+/// A pass that failed waits for the next commit whatever `wake_at` says, so
+/// a lasting failure neither spins nor takes a new read on every pass. A
+/// halted worker stays visible
+/// until stopped, without attempting its work again. Returns whether its end
+/// was requested or its finite snapshot finished.
 pub fn follow(
     name: &'static str,
     subscription: Option<&CommitSubscription>,
     stop: &AtomicBool,
     now: impl Fn() -> Timestamp,
     changed: impl Fn(),
+    wake_at: impl Fn() -> Option<std::time::Instant>,
     mut work: impl FnMut() -> Result<()>,
 ) -> bool {
     let mut state = Worker::Running;
@@ -41,9 +46,11 @@ pub fn follow(
         if stop.load(Ordering::Acquire) {
             return true;
         }
+        let mut succeeded = false;
         if !matches!(state, Worker::Halted { .. }) {
             match work() {
                 Ok(()) => {
+                    succeeded = true;
                     if matches!(state, Worker::Failing { .. }) {
                         crate::log!(info, "{name}: recovered");
                         state = Worker::Running;
@@ -84,7 +91,16 @@ pub fn follow(
         let Some(subscription) = subscription else {
             return matches!(state, Worker::Running);
         };
-        if subscription.recv().is_err() {
+        let woken = match succeeded.then(&wake_at).flatten() {
+            Some(at) => match subscription
+                .recv_timeout(at.saturating_duration_since(std::time::Instant::now()))
+            {
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
+                _ => Ok(()),
+            },
+            None => subscription.recv().map(drop).map_err(drop),
+        };
+        if woken.is_err() {
             return stop.load(Ordering::Acquire);
         }
     }

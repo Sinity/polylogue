@@ -235,6 +235,7 @@ fn a_current_status_does_not_inherit_a_replaced_scope_read() {
                 &stopped,
                 || polylogue_model::Timestamp::from_unix_ms(1_700_000_000_000).unwrap(),
                 || {},
+                || None,
                 || {
                     if std::mem::take(&mut first) {
                         old.check()
@@ -634,6 +635,7 @@ fn lasting_worker_failure_is_a_status_problem() {
                     &stopped,
                     || polylogue_model::Timestamp::from_unix_ms(1_700_000_000_000).unwrap(),
                     || sent.send(()).unwrap(),
+                    || None,
                     || {
                         Err(StoreError::Failed(Failure::stated(
                             "",
@@ -955,4 +957,30 @@ fn drive_revision_gaps_are_reported_without_degrading_caught_up_status() {
             .collect::<Vec<_>>(),
         ["Drive declined to serve 2 AI Studio prompt revisions"]
     );
+}
+
+/// The snapshot follows commits on a cadence, not after each one: commits
+/// that come right after a read wait until `REFRESH_GAP` after that read
+/// ended, however many there are, and none is owed while the snapshot shows
+/// every commit (docs/operations.md#status).
+#[test]
+fn commits_after_a_snapshot_read_wait_for_the_refresh_gap() {
+    let daemon = crate::test_daemon::start("synthetic source");
+    let d = &daemon.daemon;
+    let snapshot = StatusSnapshot::default();
+    let now = std::time::Instant::now();
+    assert!(
+        snapshot
+            .due_at(0)
+            .is_some_and(|at| at <= std::time::Instant::now())
+    );
+
+    let commits = d.writer().commits_made();
+    snapshot.refresh(d, &d.reads.reader().unwrap(), commits);
+    let ended = std::time::Instant::now();
+    assert_eq!(snapshot.due_at(commits), None);
+    for burst in 1..=50 {
+        let due = snapshot.due_at(commits + burst).unwrap();
+        assert!(due >= now + REFRESH_GAP && due <= ended + REFRESH_GAP);
+    }
 }

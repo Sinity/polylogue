@@ -8,6 +8,16 @@ use polylogue_store::activity::Stage;
 /// cover the rest.
 const FAILED_CHAINS_SHOWN: usize = 5;
 
+/// After commits, the snapshot is read again once this long has passed
+/// since its last read ended. Reading it after every commit kept a reader
+/// on an earlier state of the index log nearly all the time during a
+/// re-parse, and the writer's copy of the log waited for it.
+pub(crate) const REFRESH_GAP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The responses of unknown cost are read again at most this often: on a
+/// large archive the read takes minutes.
+const UNPRICED_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// What the scope worker reads from the index after content or authored
 /// changes. A status request reads only memory and never waits for a reader,
 /// the writer's lock or a query whose cost grows with the archive.
@@ -25,6 +35,8 @@ struct Snapshot {
     quota: Result<Vec<polylogue_store::measure::quota::CurrentWindow>, String>,
     /// Models of the last seven days the price catalog does not know.
     unpriced_models: Result<Vec<polylogue_store::measure::UnpricedModel>, String>,
+    /// When `unpriced_models` was read.
+    unpriced_read: std::time::Instant,
     /// What the index has not caught up on.
     missing: polylogue_store::Result<Vec<Missing>>,
     /// Every stored file's state by origin.
@@ -42,38 +54,73 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    /// Each part is read in a read of its own (the reader restarts between
+    /// them), so no read is held for longer than one part takes. Each part
+    /// shows at least the `commits_read` commits.
     fn read(d: &Daemon, reader: &polylogue_store::Reader<'_>, commits_read: u64) -> Self {
         let read_at = d.clock.now();
         let now = read_at.as_millisecond();
         let contracts = polylogue_engine::parser_contracts();
+        let text = |error: polylogue_store::StoreError| error.to_string();
+        let scope = reader.scope_token();
         // Measures the census once; the file counts reuse it.
         let missing = reader.missing(&contracts);
-        let text = |error: polylogue_store::StoreError| error.to_string();
+        let files = reader.file_counts(&contracts).map_err(text);
+        let _ = reader.restart();
+        let missing_context = crate::hook::missing_context(reader).ok();
+        let _ = reader.restart();
+        let store = reader.status(&contracts).map_err(text);
+        let _ = reader.restart();
+        let notices = serde_json::from_value(crate::notices::recent(reader, now))
+            .map_err(|problem| problem.to_string());
+        let running = reader.running_candidates(now).map_err(text);
+        let quota = polylogue_store::measure::quota::current_cached(
+            reader,
+            now,
+            &crate::daemon::measure::quota_limits(),
+            &mut d.status_snapshot.quota.locked(),
+        )
+        .map_err(text);
+        let _ = reader.restart();
+        let previous = match d.status_snapshot.latest() {
+            LatestSnapshot::Read(previous)
+                if previous.unpriced_models.is_ok()
+                    && previous.unpriced_read.elapsed() < UNPRICED_EVERY =>
+            {
+                Some(previous)
+            }
+            _ => None,
+        };
+        let (unpriced_models, unpriced_read) = match previous {
+            Some(previous) => (previous.unpriced_models.clone(), previous.unpriced_read),
+            None => {
+                let models = polylogue_store::measure::unpriced_models_since(
+                    reader,
+                    now - crate::protocol::status::UNPRICED_WINDOW_MS,
+                )
+                .map_err(text);
+                let _ = reader.restart();
+                (models, std::time::Instant::now())
+            }
+        };
+        let failed = reader.failed_chains(FAILED_CHAINS_SHOWN).map_err(text);
+        let side_files = reader.side_files().map_err(text);
+        let origins = reader.origin_sessions().map_err(text);
         Self {
-            scope: reader.scope_token(),
+            scope,
             read_at: read_at.into(),
             commits_read,
-            missing_context: crate::hook::missing_context(reader).ok(),
-            store: reader.status(&contracts).map_err(text),
-            notices: serde_json::from_value(crate::notices::recent(reader, now))
-                .map_err(|problem| problem.to_string()),
-            running: reader.running_candidates(now).map_err(text),
-            quota: polylogue_store::measure::quota::current_cached(
-                reader,
-                now,
-                &crate::daemon::measure::quota_limits(),
-                &mut d.status_snapshot.quota.locked(),
-            )
-            .map_err(text),
-            unpriced_models: polylogue_store::measure::unpriced_models_since(
-                reader,
-                now - crate::protocol::status::UNPRICED_WINDOW_MS,
-            )
-            .map_err(text),
-            files: reader.file_counts(&contracts).map_err(text),
-            failed: reader.failed_chains(FAILED_CHAINS_SHOWN).map_err(text),
-            side_files: reader.side_files().map_err(text),
-            origins: reader.origin_sessions().map_err(text),
+            missing_context,
+            store,
+            notices,
+            running,
+            quota,
+            unpriced_models,
+            unpriced_read,
+            files,
+            failed,
+            side_files,
+            origins,
             drive_unauthorized: polylogue_sources::ai_studio::drive::needs_authorization(
                 &d.state_dir,
             ),
@@ -97,6 +144,35 @@ pub(crate) struct StatusSnapshot {
     quota: std::sync::Mutex<polylogue_store::measure::quota::CurrentQuotaSamples>,
     /// Each kind of pending work's samples, for the time left.
     progress: std::sync::Mutex<super::time_left::Samples>,
+    /// When the last read ended.
+    read_end: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+/// Whether `missing` names stored files still being read
+/// ([`StatusSnapshot::catching_up`]).
+fn shows_catch_up(missing: &[Missing]) -> bool {
+    use polylogue_model::missing::MissingKind;
+    missing.iter().any(|item| {
+        matches!(
+            item.kind,
+            MissingKind::FilesNotRead
+                | MissingKind::FilesReadAgain
+                | MissingKind::IndexBuilding
+                | MissingKind::SessionsRebuilt
+        )
+    })
+}
+
+/// Whether stored files are still being read, as `reader`'s own snapshot
+/// shows it rather than the cached status snapshot: what a decision that
+/// acts on it reads (closing deliveries, resuming, starting another
+/// instance). The census it reads advances from the last one by the inputs
+/// captured or parsed since, so it costs about what those changes cost. A
+/// census that cannot be read counts as catching up, which defers the act.
+pub(crate) fn catching_up_in(reader: &polylogue_store::Reader<'_>) -> bool {
+    reader
+        .missing(&polylogue_engine::parser_contracts())
+        .map_or(true, |missing| shows_catch_up(&missing))
 }
 
 impl Default for StatusSnapshot {
@@ -107,6 +183,7 @@ impl Default for StatusSnapshot {
             )),
             quota: Default::default(),
             progress: Default::default(),
+            read_end: Default::default(),
         }
     }
 }
@@ -156,27 +233,38 @@ impl StatusSnapshot {
             progress.record(std::time::Instant::now(), measured);
         }
         *self.latest.locked() = LatestSnapshot::Read(snapshot);
+        *self.read_end.locked() = Some(std::time::Instant::now());
         d.status.changed();
+    }
+
+    /// When the snapshot is to be read again: [`REFRESH_GAP`] after its
+    /// last read ended, once the writer has made more than the
+    /// `commits_made` commits the snapshot shows; never while it shows them
+    /// all, and at once while none is read.
+    pub(crate) fn due_at(&self, commits_made: u64) -> Option<std::time::Instant> {
+        match self.latest() {
+            LatestSnapshot::Read(snapshot) if snapshot.commits_read >= commits_made => None,
+            LatestSnapshot::Read(_) => Some(
+                self.read_end
+                    .locked()
+                    .map_or_else(std::time::Instant::now, |end| end + REFRESH_GAP),
+            ),
+            LatestSnapshot::NotRead(_) => Some(std::time::Instant::now()),
+        }
     }
 
     /// Whether stored files are still being read: never read, read again by
     /// an updated reader, an index being filled, or sessions put together
     /// again. Assumed until a snapshot says otherwise. A live file's new
-    /// lines are not this.
+    /// lines are not this. The snapshot can be [`REFRESH_GAP`] and a read
+    /// old: this is for display and for planning; a decision that acts on
+    /// it reads [`catching_up_in`] instead.
     pub(crate) fn catching_up(&self) -> bool {
-        use polylogue_model::missing::MissingKind;
         match self.latest() {
-            LatestSnapshot::Read(snapshot) => snapshot.missing.as_ref().map_or(true, |missing| {
-                missing.iter().any(|item| {
-                    matches!(
-                        item.kind,
-                        MissingKind::FilesNotRead
-                            | MissingKind::FilesReadAgain
-                            | MissingKind::IndexBuilding
-                            | MissingKind::SessionsRebuilt
-                    )
-                })
-            }),
+            LatestSnapshot::Read(snapshot) => snapshot
+                .missing
+                .as_ref()
+                .map_or(true, |missing| shows_catch_up(missing)),
             LatestSnapshot::NotRead(_) => true,
         }
     }

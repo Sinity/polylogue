@@ -1206,8 +1206,9 @@ impl IndexWriterThread {
         if self.stop.is_cancelled() || self.copying.is_some() {
             return;
         }
-        if crate::archive::log_bytes(self.page_bytes) >= crate::archive::LOG_RESTART_BYTES
-            && self.log_copier.copy()
+        let log = crate::archive::log_bytes(self.page_bytes);
+        if log >= crate::archive::LOG_RESTART_BYTES
+            && self.log_copier.copy(log >= crate::archive::LOG_LIMIT_BYTES)
         {
             self.copying = Some(std::time::Instant::now());
         }
