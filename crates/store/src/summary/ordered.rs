@@ -767,12 +767,13 @@ impl<'c> Rows<'c> {
                     "SELECT m.pk, m.id, m.session_order, m.role, m.written_by, m.prompt_kind, m.model,
                             m.at, m.words, m.stop_reason, m.duplicate_of IS NOT NULL,
                             {},
-                            coalesce(json_extract(m.attrs_json, '$.production.response_boundary_unknown'), 0) <> 0,
+                            {},
                             m.at_until, m.at_precision
                      FROM message m INDEXED BY message_session
                      WHERE m.session_pk = ?1 AND (m.session_order, m.id) > (?2, ?3)
                      ORDER BY m.session_order, m.id LIMIT ?4",
-                    crate::session_sql::own_messages("m", None)
+                    crate::session_sql::own_messages("m", None),
+                    crate::session_sql::response_boundary_unknown("m")
                 ))?
                 .query_map(
                     params![self.session_pk, self.messages.from.0, self.messages.from.1, PAGE],
