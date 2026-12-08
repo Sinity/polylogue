@@ -47,8 +47,9 @@ pub(crate) const INSPECTION_WAIT: std::time::Duration = std::time::Duration::fro
 pub enum IndexStart {
     /// No index file: a new archive, or `index/` was deleted.
     NoIndex,
-    /// Its base group differs from this build's.
-    BaseChanged,
+    /// Its `base` or `parse` group differs from this build's
+    /// ([`crate::schema::groups::check_groups`]).
+    TablesChanged,
     /// Built from another archive, or names none.
     OtherArchive,
     /// It has taken in commits the archive files beside it do not have: an
@@ -60,7 +61,7 @@ impl std::fmt::Display for IndexStart {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoIndex => write!(f, "the archive had no index"),
-            Self::BaseChanged => write!(f, "its base tables changed in this version"),
+            Self::TablesChanged => write!(f, "its base or parse tables changed in this version"),
             Self::OtherArchive => write!(f, "it was built from another archive"),
             Self::AheadOfArchive { index, archive } => write!(
                 f,
@@ -77,10 +78,10 @@ impl IndexStart {
     /// "another base schema". Any other error is not a reason to replace it.
     pub(crate) fn of(error: &StoreError) -> Option<Self> {
         match error {
-            StoreError::IndexBaseChanged
+            StoreError::IndexStartsEmpty
             | StoreError::OtherFormat {
                 database: "index", ..
-            } => Some(Self::BaseChanged),
+            } => Some(Self::TablesChanged),
             _ => None,
         }
     }

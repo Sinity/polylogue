@@ -110,8 +110,8 @@ pub const ARCHIVE_FILES: [&ArchiveFile; 4] = [&INPUTS, &AUTHORED, &QUERIES, &VEC
 
 /// Creates the index in an empty file, or brings an existing one to this
 /// build's groups ([`check_groups`]), then attaches its full-text files. A
-/// changed base group is [`StoreError::IndexBaseChanged`]: the caller starts
-/// an empty index in its place.
+/// changed `base` or `parse` group is [`StoreError::IndexStartsEmpty`]: the
+/// caller starts an empty index in its place.
 pub fn ensure_index(conn: &Connection) -> Result<GroupCheck> {
     // ALTER TABLE validates views that read packed bodies through these functions.
     crate::sql_functions::register(conn)?;
@@ -127,10 +127,10 @@ pub fn ensure_index(conn: &Connection) -> Result<GroupCheck> {
         // `user_version` at 0: its groups' identities are in meta. Any other
         // pair is a file this layout did not make.
         if format_id(conn, "main")? != FORMAT_ID || user_version(conn, "main")? != 0 {
-            return Err(StoreError::IndexBaseChanged);
+            return Err(StoreError::IndexStartsEmpty);
         }
         match check_groups(conn)? {
-            GroupCheck::BaseChanged => return Err(StoreError::IndexBaseChanged),
+            GroupCheck::StartEmpty => return Err(StoreError::IndexStartsEmpty),
             check => check,
         }
     };

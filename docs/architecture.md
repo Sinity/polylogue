@@ -742,12 +742,17 @@ What a change costs:
 | a parser fix (one origin's parser version) | that origin's chains are parsed again, newest first | the earlier parses serve until each chain's new parse replaces it |
 | a session summary rule | that summary is computed again for every session, newest first | sessions show without that value until computed; replies say so |
 | a group's tables or what its rows mean (its SQL or its rule version) | the group and the groups that depend on it are emptied and recomputed, newest first; a stored group is never converted in place | the other groups serve; replies name what is missing |
-| the `base` group | rebuilding the index: catch-up from empty | sessions appear newest first as their rows commit |
+| the `base` or the `parse` group | rebuilding the index: catch-up from empty, in a new index file | sessions appear newest first as their rows commit |
 | a table added to an archive file | added in place at open; stored rows are untouched | down for the restart |
 | anything else in an archive file | not done: archive files only gain tables, indexes and nullable columns | — |
 
-A group recompute runs at idle priority after live inputs. A stop during it
-leaves the group partly filled, and the next start continues it. The session
+Every group but `base` and `capture_facts` depends on `parse`, so a changed
+`parse` group would leave only rows computed again from inputs.db, at the
+price of dropping most of the index: SQLite frees a dropped table's pages one
+by one, minutes for an index of a few GB. A new index file costs nothing and
+fills the same way. A group recompute runs at idle priority after live
+inputs. A stop during it leaves the group partly filled, and the next start
+continues it. The session
 rows are in the `parse` group because each holds what a chain states of it:
 they are made again by parsing the chains again, and from nothing else. An
 emptied `search` group starts with a new, empty set of full-text files; its

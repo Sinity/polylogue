@@ -164,9 +164,12 @@ pub enum StoreError {
          it is left as it was; start a new home and let it capture the source files"
     )]
     EarlierLayout { path: String },
-    /// The index's base group differs from this build's: it starts empty.
-    #[error("the index's base tables changed in this version; it starts empty and catches up")]
-    IndexBaseChanged,
+    /// The index's `base` or `parse` group differs from this build's: it
+    /// starts empty.
+    #[error(
+        "the index's base or parse tables changed in this version; it starts empty and catches up"
+    )]
+    IndexStartsEmpty,
     #[error("blob {0} failed its check")]
     BlobCorrupt(polylogue_model::BlobHash),
     #[error("parse step refused: {0}")]
@@ -348,7 +351,7 @@ impl StoreError {
             Self::SchemaDiffers { .. } => Code::Refused,
             Self::OtherArchive { .. } => Code::Refused,
             Self::EarlierLayout { .. } => Code::Refused,
-            Self::IndexBaseChanged => Code::IndexBuilding,
+            Self::IndexStartsEmpty => Code::IndexBuilding,
             Self::BlobCorrupt(_) => Code::BlobCorrupt,
             Self::Counts(_) => Code::Internal,
             Self::WriterGone => Code::NotRunning,
@@ -396,7 +399,7 @@ impl polylogue_model::HasCause for StoreError {
             Self::SchemaDiffers { .. } => Cause::StoredData,
             Self::OtherArchive { .. } => Cause::StoredData,
             Self::EarlierLayout { .. } => Cause::StoredData,
-            Self::IndexBaseChanged => Cause::Transient,
+            Self::IndexStartsEmpty => Cause::Transient,
             Self::BlobCorrupt(_) => Cause::StoredData,
             Self::Counts(_) => Cause::Content,
             Self::WriterGone => Cause::Stopping,

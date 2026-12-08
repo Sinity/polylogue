@@ -88,7 +88,7 @@ fn the_daemon_starts_an_empty_index_over_one_from_another_schema_and_serves() {
             s["index"]["installed"]["state"] == "current" && s["store"]["index_start"].is_object()
         });
         assert_eq!(
-            status["store"]["index_start"]["kind"], "base_changed",
+            status["store"]["index_start"]["kind"], "tables_changed",
             "{change}: {status}"
         );
         let conn = rusqlite::Connection::open(archive.index_db()).unwrap();

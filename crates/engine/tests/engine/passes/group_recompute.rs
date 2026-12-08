@@ -66,12 +66,29 @@ fn sessions_parsed_again_after_a_rule_change_equal_their_first_fill() {
     assert_eq!(sessions(&w), before);
 }
 
-/// Every row of `table`, each as its JSON text, sorted.
+/// Every row of `table`, each as its JSON text with an input's local key
+/// replaced by the input's ID, sorted: two indexes of one archive may number
+/// their inputs differently (docs/architecture.md, the archive and the index).
 fn rows(w: &ClaudeHome, table: &str) -> Vec<String> {
+    let inputs: std::collections::HashMap<i64, String> = w
+        .read(|reader| reader.query("SELECT pk, id FROM input_key", &[]))
+        .iter()
+        .map(|row| {
+            (
+                row["pk"].as_i64().unwrap(),
+                row["id"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
     let mut rows: Vec<String> = w
         .read(|reader| reader.query(&format!("SELECT * FROM {table}"), &[]))
-        .iter()
-        .map(ToString::to_string)
+        .into_iter()
+        .map(|mut row| {
+            if let Some(pk) = row.get("input_pk").and_then(serde_json::Value::as_i64) {
+                row["input_pk"] = serde_json::json!(inputs[&pk]);
+            }
+            row.to_string()
+        })
         .collect();
     rows.sort();
     rows
@@ -87,8 +104,9 @@ const PARSE_TABLES: [&str; 5] = [
 
 /// The `parse` group holds what parsing derives beside sessions: repository
 /// lookups and the import tables an export's members and sidecars fill.
-/// Recreated after a rule change, the loop refills it (every chain parsed
-/// again, every import observation scanned again) to the rows it had.
+/// After a rule change the index starts empty and the loop fills it again
+/// (every chain parsed again, every import observation scanned again) to
+/// the rows it had.
 #[test]
 fn a_parse_group_recomputed_after_a_rule_change_equals_its_first_fill() {
     let w = ClaudeHome::new();
