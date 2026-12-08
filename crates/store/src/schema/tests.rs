@@ -136,7 +136,7 @@ fn a_changed_rule_recreates_that_group_and_its_dependents_only() {
     .unwrap();
     assert_eq!(
         check_groups(&conn).unwrap(),
-        GroupCheck::Recompute(vec!["parse", "summary", "live", "search"])
+        GroupCheck::Recompute(vec!["parse", "summary", "active_path", "live", "search"])
     );
     let kept: i64 = conn
         .query_row("SELECT count(*) FROM input_key", [], |r| r.get(0))
@@ -146,7 +146,7 @@ fn a_changed_rule_recreates_that_group_and_its_dependents_only() {
         crate::meta_get(&conn, "recompute_queue")
             .unwrap()
             .as_deref(),
-        Some(r#"["parse","summary","live","search"]"#)
+        Some(r#"["parse","summary","active_path","live","search"]"#)
     );
 }
 
@@ -179,7 +179,7 @@ fn a_parse_recompute_starts_the_import_scan_over() {
     .unwrap();
     assert_eq!(
         check_groups(&conn).unwrap(),
-        GroupCheck::Recompute(vec!["parse", "summary", "live", "search"])
+        GroupCheck::Recompute(vec!["parse", "summary", "active_path", "live", "search"])
     );
     let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
     assert_eq!(count("SELECT count(*) FROM import_member"), 0);

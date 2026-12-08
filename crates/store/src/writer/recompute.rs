@@ -100,6 +100,10 @@ impl IndexWriterThread {
         let cursor: Option<String> = crate::meta_get(&tx, CURSOR_KEY)?;
         let (finished, progress) = match group.as_str() {
             "summary" => (true, mark_every_session(&tx, None)?),
+            "active_path" => (
+                true,
+                mark_every_session(&tx, Some(SESSIONS_WITH_A_PATH_MARKER))?,
+            ),
             "live" => (true, replay_live(&tx)?),
             "capture_facts" => retake_capture_facts(&tx, cursor.as_deref(), budget)?,
             "search" => (true, crate::search::files::refill(&tx)?),
@@ -168,6 +172,11 @@ fn mark_every_session(tx: &Connection, only: Option<&str>) -> Result<u64> {
     )?;
     Ok(marked as u64)
 }
+
+/// The sessions whose active path is computed: those with a path marker.
+const SESSIONS_WITH_A_PATH_MARKER: &str =
+    "pk IN (SELECT session_pk FROM event INDEXED BY event_path_marker
+     WHERE kind IN ('active_leaf','active_path_empty','active_path_unknown'))";
 
 /// The live group: the live facts of every session that had some are
 /// cleared and the session's folds run again from its first row, which

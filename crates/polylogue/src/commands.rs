@@ -482,7 +482,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         name: "dev recompute",
         examples: &["polylogue dev recompute summary --json"],
-        help: "Recompute one index table group (summary, live, capture_facts, search) as a stage status shows, and reply with how it ended and how long it took",
+        help: "Recompute one index table group (summary, active_path, live, capture_facts, search) as a stage status shows, and reply with how it ended and how long it took",
         reason: "Measure or redo the recompute of one index table group on demand",
         run: CommandRunner::Daemon(daemon::<H::Recompute>()),
         writes: true,

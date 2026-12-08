@@ -1751,7 +1751,14 @@ fn case() -> impl Strategy<Value = Case> {
         prop::collection::vec(any::<bool>(), 8),
         prop::option::of((
             0usize..16,
-            prop::sample::select(vec!["parse", "summary", "live", "capture_facts", "search"]),
+            prop::sample::select(vec![
+                "parse",
+                "summary",
+                "active_path",
+                "live",
+                "capture_facts",
+                "search",
+            ]),
         )),
     )
 }

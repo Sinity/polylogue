@@ -717,6 +717,7 @@ open path does only that work:
 | `base` | the index's meta, the key of each input, earlier runs' stage rates | — |
 | `parse` | each chain's state and what its parse states, texts and content groups, field shapes, and the sessions, messages, blocks, tool calls, events, documents and links composed from the parses | `base` |
 | `summary` | session summaries, transcript lines | `parse` |
+| `active_path` | the messages outside a session that its active path walked through | `parse` |
 | `live` | live intervals and processes | `parse` |
 | `search` | search membership, the tool-call trigram index, alternate text, and the full-text files | `parse` |
 | `capture_facts` | inputs' activity order, side files and the sessions they belong to, repositories, import members, the last file walk and census | `base` |

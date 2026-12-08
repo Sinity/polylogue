@@ -543,7 +543,7 @@ proptest! {
         order in prop::collection::vec(any::<u32>(), 8),
         moved in prop::option::of((
             0usize..8,
-            prop::sample::select(vec!["parse", "summary", "live", "capture_facts", "search"]),
+            prop::sample::select(vec!["parse", "summary", "active_path", "live", "capture_facts", "search"]),
         )),
         rewritten in prop::option::of((0usize..8, any::<bool>())),
         imported in prop::option::of(0usize..8),

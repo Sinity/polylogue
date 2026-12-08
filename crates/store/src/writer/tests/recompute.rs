@@ -285,9 +285,57 @@ pub(super) fn recomputed(w: TestArchive, group: &str) -> (TestArchive, Vec<Strin
     (w, groups)
 }
 
+/// Two conversations stating one message, which a live capture of the
+/// second shows in its session: the first's active path runs through it.
+fn branched() -> TestArchive {
+    let w = filled();
+    let message = |id: &str, session: &str, parent: Option<&str>, at: i64| {
+        let mut message = text_message(id, session, Role::Assistant, id, None);
+        message.parent = parent.map(|p| MessageId::parse(&format!("claude-code:{p}")).unwrap());
+        message.at = Timestamp::from_unix_ms(at);
+        message
+    };
+    let mut first = batch(
+        "first",
+        Route::Capture,
+        0,
+        vec![
+            row(1, message("root", "first", None, 1_000)),
+            row(2, message("shared", "first", Some("root"), 2_000)),
+            row(3, message("leaf", "first", Some("shared"), 3_000)),
+        ],
+        &["first"],
+    );
+    first.parse[0].output.events.push(Event {
+        at_quality: polylogue_model::TimeQuality::Intrinsic,
+        at_precision: Some(polylogue_model::Precision::Instant),
+        at_until: None,
+        session: Some(sid("first")),
+        kind: "active_leaf".into(),
+        at: Timestamp::from_unix_ms(3_000),
+        after: Some(MessageId::parse("claude-code:leaf").unwrap()),
+        range: Some((3, 4)),
+        data: serde_json::Value::Null,
+    });
+    w.store_reading(first, Some(&SOURCE_RECORD)).unwrap();
+    let second = batch(
+        "second",
+        Route::Live,
+        0,
+        vec![row(1, message("shared", "second", None, 2_000))],
+        &["second"],
+    );
+    w.store_reading(second, Some(&SOURCE_RECORD)).unwrap();
+    settled(&w);
+    w
+}
+
 /// The group, every group that depends on it, and the queue the open left.
 fn check(group: &str, dropped: &[&str]) {
-    let fresh = filled();
+    check_over(filled(), group, dropped);
+}
+
+fn check_over(fresh: TestArchive, group: &str, dropped: &[&str]) {
     let expected = rows(&fresh, dropped);
     assert!(!expected.is_empty());
     let (w, queued) = recomputed(fresh, group);
@@ -305,6 +353,16 @@ fn check(group: &str, dropped: &[&str]) {
 #[test]
 fn a_summary_recompute_equals_a_fresh_fill() {
     check("summary", &["summary"]);
+}
+
+#[test]
+fn an_active_path_recompute_equals_a_fresh_fill() {
+    let fresh = branched();
+    assert_eq!(
+        rows(&fresh, &["active_path"]),
+        [r#"active_path_elsewhere ["claude-code:shared","claude-code:first"]"#]
+    );
+    check_over(fresh, "active_path", &["active_path"]);
 }
 
 #[test]
