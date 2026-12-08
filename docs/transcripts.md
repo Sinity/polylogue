@@ -132,12 +132,12 @@ The context view reconstructs what the model had at the selected message from th
 
   ```
   Date parsing
-  claude-code · Oct 02 10:00–11:15 (1h 15m wall, 62m clustered) · /home/op/morrow · branch main
-  claude-fable-5-1 · 18 messages · 3 prompts · 13 tool calls (1 error) · $2.85 API-eq.
+  claude-code · 2026-10-02 10:00–11:15 (1h 15m wall, 1h 2m clustered) · /home/op/morrow · branch main
+  claude-fable-5-1 · 18 messages · 3 prompts · 13 tool calls (1 error) · $2.85 (+ $0.16 in subagents)
   tags project:morrow
   ```
 
-  Every figure comes from a stored or computed product with its value state.
+  Every figure comes from a stored or computed product with its value state. The reading's header carries them as `figures`, so the terminal, MCP and the web show one set and none computes a session's counts or cost: the reading of one physical session holds, in this order, the sessions unit's `started`, `last_active`, `wall_span`, `clustered_time`, `model`, `messages`, `human_prompts`, `tool_calls`, `errors`, `cost`, `cost_complete`, `subagent_cost` and `live` ([query.md](query.md#units-and-fields)), each with the value a listing of that session gives for the field, then `tags` (the session's current tags as `name` or `name:value`) and `url` (the provider page of a web chat; not applicable for any other origin). Money figures carry the unit `USD` and durations `ms`. A figure the summary does not hold is `unknown`, and the header says `cost unknown` rather than a zero; a cost with unpriced responses reads `at least $X` (`cost_complete` false); the cost of the sessions below it in the spawn tree is `subagent_cost`, shown as `(+ $X in subagents)` when it is more than zero and as `(subagent cost unknown)` when it is not known, never as a difference a reader works out. A live session adds `live: STATE`, and a web chat's provider page is the header's last line. A logical reading's header counts the sessions it joins instead ([reading.md](reading.md#what-can-be-read)).
 
 ## Tool calls
 

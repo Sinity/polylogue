@@ -131,7 +131,7 @@ impl<'a, W: Write> Encoder<'a, W> {
                 if let Some(line) = saved_query_header_line(&header.kind) {
                     encoder.line(&line)?;
                 }
-                match session_figure_lines(&header) {
+                match session_figure_lines(header) {
                     Some(lines) => {
                         for line in lines {
                             encoder.line(&terminal::escape(&line))?;
