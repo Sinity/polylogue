@@ -512,6 +512,14 @@ fn compose(
     if let Some(error) = &vectors_error {
         problems.push(format!("vector counts: {error}"));
     }
+    if let Some(embedding) = d.warm.embedding()
+        && embedding.state == "stopped"
+    {
+        problems.push(format!(
+            "embedding stopped: {}",
+            embedding.reason.unwrap_or_default()
+        ));
+    }
     if let Some(problem) = d
         .web
         .locked()
@@ -519,6 +527,9 @@ fn compose(
         .and_then(|web| web.certificate_problem.clone())
     {
         problems.push(format!("web reader: {problem}"));
+    }
+    if let Some(reason) = d.web_waiting.locked().clone() {
+        problems.push(format!("web reader: {reason}"));
     }
     let mut status = crate::protocol::status::Answer {
         headline: headline::unset(),
@@ -551,6 +562,7 @@ fn compose(
         quota_error: None,
         vectors,
         vectors_error,
+        embedding: d.warm.embedding(),
         verification: None,
         pending_writes: pending_writes(d),
         session_starts_without_context: None,

@@ -455,3 +455,62 @@ fn reads_that_feed_acts_and_briefs_see_only_deliveries_accepted_here() {
         "history reads still list them"
     );
 }
+
+/// The last answer is the one the session's active path ends with, as the
+/// last prompt is: a later answer on an abandoned branch is not it. Before
+/// both read the shown-message rule, the answer read every branch.
+#[test]
+fn the_last_answer_is_on_the_active_path() {
+    use polylogue_model::{Block, MessageId, Role, Session, SessionId, SessionKind};
+    let mut fixture = WriterArchive::new();
+    let session = "claude-code:branches";
+    let messages = [
+        ("claude-code:ask", None, Role::User, 1_000, "the question"),
+        (
+            "claude-code:kept",
+            Some("claude-code:ask"),
+            Role::Assistant,
+            1_001,
+            "the answer kept",
+        ),
+        (
+            "claude-code:abandoned",
+            Some("claude-code:ask"),
+            Role::Assistant,
+            1_002,
+            "an answer on an abandoned branch",
+        ),
+    ]
+    .into_iter()
+    .map(|(id, parent, role, at, text)| {
+        let mut m = message_in(
+            session,
+            id,
+            role,
+            at,
+            vec![Block::Text { text: text.into() }],
+        );
+        m.parent = parent.map(|p| MessageId::parse(p).unwrap());
+        m
+    })
+    .collect();
+    fixture.events = vec![event(
+        session,
+        "active_leaf",
+        2_000,
+        Some("claude-code:kept"),
+    )];
+    fixture.write_session(
+        Session::new(SessionId::parse(session).unwrap(), SessionKind::Main),
+        messages,
+    );
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    assert_eq!(
+        reader
+            .last_answer(&SessionId::parse(session).unwrap())
+            .unwrap()
+            .as_deref(),
+        Some("the answer kept")
+    );
+}

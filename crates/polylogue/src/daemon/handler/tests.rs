@@ -117,6 +117,57 @@ fn a_page_whose_count_runs_past_the_deadline_answers_rows_and_count_deferred() {
     assert_eq!(counted["count"], 1);
 }
 
+/// Under the default deadline a ready page leaves inside its class: the
+/// count ends with the listing's page budget, long before the deadline.
+#[test]
+fn a_ready_page_under_the_default_deadline_is_not_held_for_its_count() {
+    use polylogue_store::fault::{self, Action};
+    use std::time::Duration;
+
+    let daemon = crate::test_daemon::start("class budget count fixture");
+    let socket = daemon.daemon.address().socket;
+    let mut listing = request(
+        "rows",
+        json!({"selection":"sessions", "page_size":1}),
+        "count-past-its-class",
+    );
+    listing.deadline = command_surface::Deadline::Default;
+    fault::arm(
+        "read.query",
+        "SELECT count(*), 0 FROM session s WHERE",
+        Action::Hold,
+        0,
+        1,
+    );
+    let answer = std::thread::scope(|scope| {
+        let call = scope.spawn(|| crate::client::call(&socket, &listing));
+        let start = std::time::Instant::now();
+        while !fault::held() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the count never ran"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Past the listing's 250 ms page budget, well inside the two
+        // seconds of its default deadline.
+        std::thread::sleep(Duration::from_millis(400));
+        fault::release();
+        call.join().unwrap()
+    });
+    fault::clear();
+    daemon.assert_reads_released();
+    let answer = answer.unwrap();
+    let reply = &answer
+        .value()
+        .unwrap_or_else(|| panic!("the count hid the completed page: {answer:?}"))["reply"];
+    assert_eq!(reply["rows"].as_array().unwrap().len(), 1);
+    assert!(reply["count"].is_null(), "{reply}");
+    assert!(reply["notes"].as_array().unwrap().contains(&json!(
+        "count deferred; run the exact count without a deadline: polylogue 'sessions | count' --deadline none"
+    )));
+}
+
 #[test]
 fn typed_query_refuses_unknown_fields_and_another_operations_arguments() {
     let daemon = crate::test_daemon::start("typed operation refusal");

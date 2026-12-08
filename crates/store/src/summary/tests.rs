@@ -1338,3 +1338,52 @@ fn appending_ten_messages_to_a_session_of_20000_rows_folds_ten_rows() {
     let after = crate::writer::record();
     assert_eq!(after.fold_rows - before.fold_rows, 10);
 }
+
+/// Whether a response's boundaries are known is read from the message: the
+/// reasons of unanswered calls and the response population agree on it. A
+/// session-wide `response_boundaries_unknown` event makes a scope's response
+/// figures unknown and is not read per message; its parsers mark every
+/// message of the session too. The response population read the event per
+/// message as well and left out the response that settles the call here.
+#[test]
+fn the_reasons_of_calls_and_the_response_population_read_one_boundary_rule() {
+    let mut w = WriterArchive::new();
+    let mut msgs = call(
+        "a",
+        1,
+        1_000,
+        "Bash",
+        Some("sleep 1"),
+        Json::Null,
+        Ok("unused"),
+    );
+    msgs.truncate(1);
+    msgs.extend(bash("a", 2, 2_000, "true", true, ""));
+    w.write_sessions_with_events([(
+        Session::new(sid("a"), SessionKind::Main),
+        msgs,
+        vec![event(
+            "claude-code:a",
+            "response_boundaries_unknown",
+            500,
+            None,
+        )],
+    )]);
+    assert_eq!(
+        w.rows("SELECT outcome_reason FROM tool_call ORDER BY at"),
+        vec![
+            json!({"outcome_reason": "passed_without_result"}),
+            json!({"outcome_reason": null})
+        ]
+    );
+    assert_eq!(
+        one(
+            &w,
+            &format!(
+                "SELECT count(*) AS responses FROM message m WHERE {}",
+                crate::session_sql::response_rows()
+            )
+        ),
+        json!({"responses": 2})
+    );
+}

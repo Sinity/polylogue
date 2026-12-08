@@ -1,4 +1,13 @@
+use super::fill::*;
 use super::*;
+use command_surface::Answer as Answered;
+use polylogue_store::vectors::Vector;
+use std::time::Instant;
+
+/// A clock for a preview's month.
+fn now() -> polylogue_model::WallClock {
+    polylogue_model::WallClock::new(jiff::Timestamp::now)
+}
 
 #[test]
 fn long_texts_are_chunked_and_normalized() {
@@ -54,11 +63,23 @@ fn provider_consumes_typed_settings_and_captured_credentials() {
         .unwrap()
         .unwrap();
     assert_eq!(local.endpoint, "http://127.0.0.1:11434/v1");
-    assert_eq!(local.price_per_mtok, Some(polylogue_model::Rate::ZERO));
+    assert_eq!(
+        local.models[0].price_per_mtok,
+        Some(polylogue_model::Rate::ZERO)
+    );
     let voyage = Provider::from_settings(&snapshot("voyage"), &credentials)
         .unwrap()
         .unwrap();
-    assert_eq!(voyage.model, "voyage-4");
+    // The document model, then the cheapest model of its space.
+    assert_eq!(
+        voyage
+            .models
+            .iter()
+            .map(|model| model.name.as_str())
+            .collect::<Vec<_>>(),
+        ["voyage-4-large", "voyage-4-lite"]
+    );
+    assert_eq!(voyage.monthly_limit, Amount(2_000_000_000));
     assert!(!format!("{voyage:?}").contains("synthetic-secret"));
     assert_eq!(
         Provider::from_settings(&Snapshot::new(Vec::new()), &credentials).unwrap_err(),
@@ -109,6 +130,7 @@ fn embedding_selection_refuses_aggregate_and_disabled_semantic_search() {
 
 mod batch;
 mod command;
+mod spending;
 
 #[test]
 fn only_voyages_own_origin_counts_as_voyage() {
@@ -129,11 +151,11 @@ fn a_voyage_provider_pointed_elsewhere_sends_no_key() {
     listener.set_nonblocking(true).unwrap();
     let provider = Provider {
         kind: ProviderKind::Voyage,
-        endpoint: format!("http://{}/v1", listener.local_addr().unwrap()),
-        model: "voyage-4".into(),
-        price_per_mtok: None,
-        calls: true,
         credentials: Credentials::new(Some("synthetic-voyage-key".into())),
+        ..Provider::local(
+            format!("http://{}/v1", listener.local_addr().unwrap()),
+            "voyage-4",
+        )
     };
     let error = provider.embed(&["text".into()], false).unwrap_err();
     assert!(matches!(error, EmbedError::Config(_)), "{error:?}");
@@ -161,14 +183,7 @@ fn the_local_provider_only_uses_loopback_addresses() {
     assert!(!is_loopback("https://example.com/v1"));
     assert!(!is_loopback("http://localhost.example.com/v1"));
     assert!(!is_loopback("not a url"));
-    let provider = Provider {
-        kind: ProviderKind::Local,
-        endpoint: "http://192.0.2.1:11434/v1".into(),
-        model: "synthetic".into(),
-        price_per_mtok: Some(polylogue_model::Rate::ZERO),
-        calls: true,
-        credentials: Credentials::new(None),
-    };
+    let provider = Provider::local("http://192.0.2.1:11434/v1".into(), "synthetic");
     let error = provider.embed(&["private text".into()], false).unwrap_err();
     assert!(matches!(error, EmbedError::Config(_)), "{error:?}");
 }
@@ -181,15 +196,9 @@ fn the_purchase_estimate_uses_the_exact_price() {
     // $0.02 per million tokens: 1 234 567 tokens are $0.02469134.
     assert_eq!(
         purchase_estimate(1_234_567, price("0.02")),
-        Some(polylogue_model::money::Amount(24_691_340))
+        Some(24_691_340)
     );
     // $0.0005 per million: 3 tokens are 1.5 nano-USD, rounded once to 2.
-    assert_eq!(
-        purchase_estimate(3, price("0.0005")),
-        Some(polylogue_model::money::Amount(2))
-    );
-    assert_eq!(
-        purchase_estimate(5, polylogue_model::Rate::ZERO),
-        Some(polylogue_model::money::Amount(0))
-    );
+    assert_eq!(purchase_estimate(3, price("0.0005")), Some(2));
+    assert_eq!(purchase_estimate(5, polylogue_model::Rate::ZERO), Some(0));
 }

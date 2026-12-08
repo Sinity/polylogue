@@ -25,6 +25,8 @@ pub struct Runtime {
     storage: Option<(polylogue_store::cancellation::Cancellation, JoinHandle<()>)>,
     /// Prepares document vectors and recent transcript content.
     warm: Option<JoinHandle<()>>,
+    /// Embeds prose without a vector while model calls are on.
+    embedding: Option<JoinHandle<()>>,
     lock: Option<polylogue_store::ArchiveLock>,
     pub(super) worker_events: tokio::sync::watch::Sender<Option<&'static str>>,
     /// Set once by a loop run until idle, when it ends.
@@ -199,6 +201,13 @@ impl Runtime {
                 failure.get_or_insert_with(|| std::io::Error::other("read preparation panicked"));
             }
         }
+        if let Some(embedding) = self.embedding.take() {
+            // The stop request ends its wait and its request.
+            steps.next("embedding");
+            if embedding.join().is_err() {
+                failure.get_or_insert_with(|| std::io::Error::other("embedding panicked"));
+            }
+        }
         if let Some((stop, watcher)) = self.storage.take() {
             // A write already handed over can fail its sync during the drain.
             steps.next("storage watcher");
@@ -337,6 +346,7 @@ pub(crate) fn start_with_prepared_index(
         state_dir: settings.state_dir(),
         notice_rules: Mutex::new(serde_json::Value::Null),
         web: crate::web::Listening::default(),
+        web_waiting: Mutex::default(),
         idle_gate: crate::daemon::idle::IdleGate::default(),
     });
     let worker_events = tokio::sync::watch::channel(None).0;
@@ -371,6 +381,7 @@ pub(crate) fn start_with_prepared_index(
         engine: None,
         storage: None,
         warm: None,
+        embedding: None,
         lock: Some(lock),
         worker_events,
         idle: Arc::new(tokio::sync::watch::channel(None).0),
@@ -454,6 +465,13 @@ pub(crate) fn start_with_prepared_index(
     runtime.warm = Some(polylogue_model::spawn_named("polylogue-warm", move || {
         prepare_reads(&daemon)
     })?);
+    if runtime.daemon.config.embeds_in_background {
+        let daemon = Arc::clone(&runtime.daemon);
+        runtime.embedding = Some(polylogue_model::spawn_named(
+            "polylogue-embed",
+            move || crate::daemon::embedding::run(&daemon),
+        )?);
+    }
     Ok(runtime)
 }
 

@@ -167,6 +167,10 @@ reasons! {
         "the embedding provider failed: {problem}";
     EmbeddingCallsOff "embedding_calls_off" => ModelCallsOff {}
         "semantic search for new text is off (model calls are off); enable it with `polylogue set embed.calls on`";
+    /// The free allowance and the month's spending limit cover no further
+    /// request.
+    EmbeddingLimit "embedding_limit" => Embed { problem: String }
+        "semantic search for new text is paused: {problem}";
 
     /// A write of a single-valued kind over more than one row.
     SingleValuedBulk "single_valued_bulk" => BadRequest { kind: String, rows: usize }

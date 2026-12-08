@@ -84,7 +84,27 @@ pub const QUERIES: ArchiveFile = ArchiveFile {
 pub const VECTORS: ArchiveFile = ArchiveFile {
     schema: ArchiveSchema::Vectors,
     base: include_str!("schema/vectors.sql"),
-    additions: &[],
+    additions: &[
+        // One request sent to a paid embedding provider and what it cost.
+        // The tokens a model has been sent since the archive began and the
+        // month's spending are sums over these rows, so they survive every
+        // index. `reported` is 0 when the answer was lost and `tokens` is the
+        // request's upper bound instead of the provider's count. `free_tokens`
+        // of `tokens` fell inside the model's free allowance; `cost_nusd` is
+        // the rest at the model's price when the request was sent.
+        "CREATE TABLE provider_call (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  sent_at       INTEGER NOT NULL,
+  provider      TEXT NOT NULL,
+  model         TEXT NOT NULL,
+  input_type    TEXT NOT NULL,
+  inputs        INTEGER NOT NULL,
+  tokens        INTEGER NOT NULL,
+  reported      INTEGER NOT NULL,
+  free_tokens   INTEGER NOT NULL,
+  cost_nusd     INTEGER NOT NULL
+) STRICT;",
+    ],
 };
 pub const ARCHIVE_FILES: [&ArchiveFile; 4] = [&INPUTS, &AUTHORED, &QUERIES, &VECTORS];
 

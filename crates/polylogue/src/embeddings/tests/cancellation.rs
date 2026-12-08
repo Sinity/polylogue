@@ -34,14 +34,10 @@ fn stalled_provider(cancel: bool) {
     }
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
-    let provider = Provider {
-        kind: ProviderKind::Local,
-        endpoint: format!("http://{}", listener.local_addr().unwrap()),
-        model: "synthetic".into(),
-        price_per_mtok: Some(polylogue_model::Rate::ZERO),
-        calls: true,
-        credentials: Credentials::new(None),
-    };
+    let provider = Provider::local(
+        format!("http://{}", listener.local_addr().unwrap()),
+        "synthetic",
+    );
     let stop_peer = Arc::new(AtomicBool::new(false));
     let cancellation = polylogue_store::cancellation::Cancellation::default();
     let (ready, started) = channel();

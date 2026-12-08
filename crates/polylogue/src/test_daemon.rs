@@ -173,6 +173,43 @@ fn start_with_clock_and_workers(
     day: Option<query_language::time::DaySetting>,
     seed: SourceSeed<'_>,
 ) -> TestDaemon {
+    start_deployed(text, workers, clock, day, seed, &|_| {})
+}
+
+/// A daemon whose Voyage key goes to a synthetic provider at `origin`
+/// instead of Voyage, over a home where `seed` wrote more sources holding
+/// `messages` messages. `background` also runs the embedding fill's thread;
+/// without it a test takes the fill's turns itself.
+pub(crate) fn start_with_synthetic_voyage(
+    text: &str,
+    seed: &dyn Fn(&Path),
+    messages: u64,
+    clock: polylogue_model::WallClock,
+    origin: &str,
+    background: bool,
+) -> TestDaemon {
+    start_deployed(
+        text,
+        DEFAULT_WORKERS,
+        clock,
+        None,
+        (seed, Some(messages)),
+        &|deployment| {
+            deployment.embedding_credentials =
+                crate::embeddings::Credentials::for_synthetic_voyage(origin);
+            deployment.embeds_in_background = background;
+        },
+    )
+}
+
+fn start_deployed(
+    text: &str,
+    workers: usize,
+    clock: polylogue_model::WallClock,
+    day: Option<query_language::time::DaySetting>,
+    seed: SourceSeed<'_>,
+    deploy: &dyn Fn(&mut crate::config::Config),
+) -> TestDaemon {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let project = home.join(".claude/projects/-p");
@@ -191,6 +228,7 @@ fn start_with_clock_and_workers(
     if let Some(day) = day {
         deployment = deployment.standalone_for_archive(root, day).unwrap();
     }
+    deploy(Arc::make_mut(&mut deployment));
     let runtime = start_with_deployment(deployment, config.clone()).unwrap();
     let daemon = Arc::clone(&runtime.daemon);
     let server = server::Server::start(Arc::clone(&daemon)).unwrap();
