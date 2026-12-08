@@ -510,18 +510,25 @@ fn compose(
     if let Some(error) = &vectors_error {
         problems.push(format!("vector counts: {error}"));
     }
-    if let Some(problem) = d
+    let certificate_problem = d
         .web
         .locked()
         .as_ref()
-        .and_then(|web| web.certificate_problem.clone())
-    {
+        .and_then(|web| web.certificate_problem.clone());
+    if let Some(problem) = certificate_problem {
         problems.push(format!("web reader: {problem}"));
     }
+    // Each of the daemon's locks is held for its own read only: a guard
+    // taken inside the reply's literal would be held while every later
+    // field is composed, and whatever one of those waited on would then
+    // hold up everything else that takes the lock, a stop included.
+    let web = d.web.locked().clone();
+    let pending_writes = pending_writes(d);
+    let cache = d.warm.summary(d.scope.is_loaded());
     let mut status = crate::protocol::status::Answer {
         archive: Some(d.archive.root.clone()),
         socket: Some(d.address().socket),
-        web: d.web.locked().clone(),
+        web,
         pid: std::process::id(),
         uptime_seconds: d.started.elapsed().as_secs(),
         version: {
@@ -549,13 +556,13 @@ fn compose(
         vectors,
         vectors_error,
         verification: None,
-        pending_writes: pending_writes(d),
+        pending_writes,
         session_starts_without_context: None,
         loop_status,
         notice_rules,
         notices: None,
         running: None,
-        cache: d.warm.summary(d.scope.is_loaded()),
+        cache,
         recent_log: recent_log(whole_log, details),
         threads: Vec::new(),
         slow_statements: Vec::new(),
