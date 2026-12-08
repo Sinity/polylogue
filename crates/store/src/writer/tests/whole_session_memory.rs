@@ -135,9 +135,14 @@ fn replacing(w: &TestArchive, chain: i64, mut reading: Batch) -> isize {
     for step in &mut reading.parse {
         step.prepare();
     }
+    // The work an earlier write left the writer (its summaries' and search
+    // entries' writes, which follow its commit) is done before the window,
+    // and this replacement's is done inside it, so each window holds the
+    // same kind of work whatever the machine's timing.
+    assert!(w.writer.flush().unwrap().errors.is_empty());
     peak_growth(|| {
         w.store_reading(reading, None).unwrap();
-        assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+        assert!(w.writer.flush().unwrap().errors.is_empty());
     })
 }
 
