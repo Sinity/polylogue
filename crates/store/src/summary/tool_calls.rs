@@ -1,9 +1,7 @@
 //! A shell call's normalized command (a row value the writer writes with the
-//! call), and the outcome reason a call without a result earns once its
-//! session moved on. The call's action comes from its origin's parser.
+//! call). The call's action comes from its origin's parser.
 
-use super::ordered::{Context, OrderedSummary, ResumeCheck, SessionRow};
-use super::{Output, RowValue, Version};
+use super::{RowValue, Version};
 use crate::Result;
 use rusqlite::{Connection, params};
 
@@ -45,79 +43,6 @@ pub(super) fn apply_command_norm(tx: &Connection, calls: &[(i64, Option<String>)
     )?;
     for (pk, norm) in calls {
         set.execute(params![pk, norm])?;
-    }
-    Ok(())
-}
-
-/// The outcome reason of calls without a result, which this summary alone
-/// writes. A call still without a
-/// result once a later model response exists in its session never gets
-/// one, since a harness answers only after every call of the earlier
-/// response has its result. The reason is a fact of the records; whether a
-/// `no_result` call is pending is decided at read time from live state.
-pub(crate) struct Reasons;
-
-/// The calls without a result since the last model response that can pass
-/// them: those of messages that mark where their response ends.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct State {
-    open: Vec<i64>,
-}
-
-impl OrderedSummary for Reasons {
-    type State = State;
-    const NAME: &'static str = "tool_calls";
-    const VERSION: i64 = 1;
-
-    fn step(
-        state: &mut State,
-        row: &SessionRow,
-        _: &Context<'_>,
-        out: &mut Output,
-    ) -> Result<ResumeCheck> {
-        let SessionRow::Message(m) = row else {
-            return Ok(ResumeCheck::Continue);
-        };
-        if m.role == "assistant" && m.written_by == "model" && !m.boundary_unknown {
-            for call in state.open.drain(..) {
-                out.reasons.push((call, "passed_without_result"));
-            }
-        }
-        for call in &m.calls {
-            // The reason of an unanswered call is this summary's alone:
-            // composition writes none (`writer/shown.rs`, `Pairing`) and keeps
-            // the one given here.
-            let open = !call.paired
-                && call.outcome == "unknown"
-                && matches!(
-                    call.outcome_reason.as_deref(),
-                    None | Some("no_result" | "passed_without_result")
-                );
-            if !open {
-                continue;
-            }
-            if m.boundary_unknown {
-                out.reasons.push((call.pk, "no_result"));
-            } else {
-                state.open.push(call.pk);
-            }
-        }
-        Ok(ResumeCheck::Continue)
-    }
-
-    fn end(state: &State, _: &Context<'_>, out: &mut Output) -> Result<()> {
-        out.reasons
-            .extend(state.open.iter().map(|call| (*call, "no_result")));
-        Ok(())
-    }
-}
-
-pub(super) fn apply_reasons(tx: &Connection, calls: &[(i64, &'static str)]) -> Result<()> {
-    let mut set = tx.prepare_cached(
-        "UPDATE tool_call SET outcome_reason = ?2 WHERE pk = ?1 AND outcome_reason IS NOT ?2",
-    )?;
-    for (pk, reason) in calls {
-        set.execute(params![pk, reason])?;
     }
     Ok(())
 }

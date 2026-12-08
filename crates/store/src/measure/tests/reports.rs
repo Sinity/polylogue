@@ -211,7 +211,7 @@ fn followups_do_not_mark_a_call_passed_without_result() {
     later.prompt_kind = Some(PromptKind::Harness);
     fixture.write("pending", vec![call, later]);
     assert_eq!(
-        fixture.rows("SELECT outcome_reason FROM tool_call")[0]["outcome_reason"],
+        fixture.rows(&crate::fixture::writer::calls_with_reasons("t.at"))[0]["outcome_reason"],
         "no_result"
     );
 }

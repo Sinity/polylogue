@@ -294,6 +294,8 @@ CREATE TABLE tool_call (
   command_norm      TEXT,                    -- written by session summaries
   path              TEXT,
   outcome           TEXT NOT NULL,
+  -- What pairing read of the call's end; the reason of a call nothing
+  -- answers is read from the rows after it (session_sql::call_reason).
   outcome_reason    TEXT,
   exit_code         INTEGER,
   run_by_script     INTEGER NOT NULL DEFAULT 0,

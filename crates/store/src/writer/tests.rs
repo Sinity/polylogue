@@ -1188,13 +1188,12 @@ fn titles_and_tool_results_are_stored_whole_or_not_at_all() {
 }
 
 fn reasons(w: &TestArchive) -> Vec<(String, String)> {
-    // Outcome reasons of calls left behind are derived.
-    w.writer.summarize().unwrap();
+    // Outcome reasons of calls left behind are read from the rows.
     let pool = ReadPool::open(&w.archive).unwrap();
     pool.reader()
         .unwrap()
         .query(
-            "SELECT call_id, outcome_reason FROM tool_call ORDER BY call_id",
+            &crate::fixture::writer::calls_with_reasons("t.call_id"),
             &[],
         )
         .unwrap()
@@ -1242,7 +1241,7 @@ fn a_call_the_session_went_past_without_a_result_will_never_get_one() {
 }
 
 #[test]
-fn pairing_a_call_again_keeps_the_reason_its_summary_gave() {
+fn pairing_a_call_again_keeps_its_reason() {
     let w = test_archive();
     w.store_reading(
         batch(
@@ -1286,6 +1285,61 @@ fn pairing_a_call_again_keeps_the_reason_its_summary_gave() {
     // The summary, run again, reaches the same reasons.
     w.writer.flush().unwrap();
     assert_eq!(reasons(&w), summarized);
+}
+
+/// A call's reason has one owner. Composition writes the call's row and
+/// nothing else changes it; the reason of a call no result answers is read
+/// from the rows after it. A reading replaced by one that changes another
+/// message composes the session again: the unanswered call's row and its
+/// reason stay as they were, before any summary runs and after.
+#[test]
+fn a_replaced_reading_leaves_an_unanswered_calls_row_and_reason_as_they_were() {
+    let w = test_archive();
+    let rows = |text: &str| {
+        vec![
+            row(10, call_message("a", "c1")),
+            row(20, call_message("b", "c2")),
+            row(
+                30,
+                text_message("t", "s", Role::Assistant, text, Some("end_turn")),
+            ),
+        ]
+    };
+    w.store_reading(
+        batch("i1", Route::Live, 0, rows("first words"), &["s"]),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    w.writer.flush().unwrap();
+    let stored = |w: &TestArchive| {
+        ReadPool::open(&w.archive)
+            .unwrap()
+            .reader()
+            .unwrap()
+            .query(
+                "SELECT call_id, outcome, outcome_reason FROM tool_call ORDER BY call_id",
+                &[],
+            )
+            .unwrap()
+    };
+    let expected: Vec<(String, String)> = vec![
+        ("c1".into(), "passed_without_result".into()),
+        ("c2".into(), "passed_without_result".into()),
+    ];
+    assert_eq!(reasons(&w), expected);
+    let before = stored(&w);
+    let mut replacement = batch("i1", Route::Live, 0, rows("other words"), &["s"]);
+    let mut parse = Replacement::new().unwrap();
+    parse.push(&mut replacement.parse[0]).unwrap();
+    w.writer
+        .replace_chain(replacement.input, 1, replacement.length, parse)
+        .unwrap();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    assert_eq!(stored(&w), before);
+    assert_eq!(reasons(&w), expected);
+    w.writer.flush().unwrap();
+    assert_eq!(stored(&w), before);
+    assert_eq!(reasons(&w), expected);
 }
 
 #[test]
