@@ -26,6 +26,15 @@ pub use shipped::shipped_bindings;
 mod keyed;
 use std::{collections::BTreeMap, ops::ControlFlow, sync::Arc};
 
+/// One field of a session's row: its value as a listing shows it (null when
+/// unknown) and the unit its column kind gives it (dollars, milliseconds).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionField {
+    pub name: String,
+    pub value: Value,
+    pub unit: Option<&'static str>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SelectionError {
     #[error(transparent)]
@@ -404,6 +413,72 @@ impl Reader<'_> {
             fixed: None,
             execution_options: crate::query::execute::options_snapshot(options, false, None)?,
         })
+    }
+
+    /// One session's values of these fields of the sessions unit, exactly
+    /// as a listing of that session shows them: a reader that states a
+    /// session's figures reads them here, not from SQL of its own. Empty
+    /// when the index holds no such session.
+    pub fn session_fields(
+        &self,
+        session: &SessionId,
+        fields: &[&str],
+        clock: &query_language::time::Clock,
+    ) -> Result<Vec<SessionField>, SelectionError> {
+        let options = Options {
+            clock: clock.clone(),
+            origins: polylogue_sources::origin::ORIGINS
+                .iter()
+                .map(|origin| origin.name.to_owned())
+                .collect(),
+            page_size: None,
+            random_seed: None,
+            embeddings: false,
+            self_session: None,
+            here: None,
+            seen_marks_of: None,
+            saved: Default::default(),
+            fields: fields.iter().map(|field| (*field).to_owned()).collect(),
+            saved_results: Default::default(),
+            provider_catalog: None,
+        };
+        let prepared = match self
+            .prepare_selection(&Reference::Session(session.clone()).to_string(), &options)
+        {
+            Ok(prepared) => prepared,
+            Err(error) if error.code() == polylogue_model::Code::NotFound => {
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error),
+        };
+        let mut row = None;
+        self.visit_query_values(prepared.program(), None, |value| {
+            row = Some(value);
+            Ok::<_, SelectionError>(ControlFlow::Break(()))
+        })?;
+        let Some(row) = row else {
+            return Ok(Vec::new());
+        };
+        Ok(prepared
+            .program()
+            .columns
+            .iter()
+            .map(|column| SessionField {
+                value: row[&column.name].clone(),
+                unit: match column.kind {
+                    polylogue_query::ColKind::Money => Some("USD"),
+                    polylogue_query::ColKind::Duration => Some("ms"),
+                    _ => None,
+                },
+                name: column.name.clone(),
+            })
+            .collect())
+    }
+
+    /// The provider page of a web-chat session, when its origin declares
+    /// conversation pages.
+    pub fn conversation_url(session: &SessionId) -> Option<String> {
+        polylogue_sources::origin::conversation_url(session)
     }
 
     /// Decode one row at a time. A callback break stops SQLite immediately;
