@@ -409,7 +409,7 @@ fn compose(
             ));
         }
     }
-    let index = d.archive.index_status().ok();
+    let index = d.archive.index_status(&d.writer()).ok();
     if let Some(error) = &vectors_error {
         problems.push(format!("vector counts: {error}"));
     }

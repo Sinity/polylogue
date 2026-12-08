@@ -308,11 +308,17 @@ impl Archive {
         self.index_build.files()
     }
 
-    /// What `status` shows of the index.
-    pub fn index_status(&self) -> Result<IndexStatus> {
-        Ok(IndexStatus {
-            files: self.index_state()?,
-        })
+    /// What `status` shows of the index. The position the index was opened
+    /// at is kept from the open; a current index's position is the one
+    /// `writer`, the serving index's writer, has taken in since.
+    pub fn index_status(&self, writer: &crate::writer::WriterSender) -> Result<IndexStatus> {
+        let mut files = self.index_state()?;
+        if let InstalledIndex::Current { position, .. } = &mut files.installed {
+            let followed = writer.followed_position();
+            position.inputs = followed.inputs;
+            position.authored = followed.authored;
+        }
+        Ok(IndexStatus { files })
     }
 }
 

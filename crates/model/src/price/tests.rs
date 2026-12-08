@@ -372,3 +372,83 @@ fn listed_cache_reads_and_dated_tier_multipliers_price_as_listed() {
         Some(800_004_000)
     );
 }
+
+/// OpenAI's gpt-6 models price cache writes: 1.25x input for the default
+/// 30-minute lifetime and 2.5x for 12 hours, both doubled above 272K prompt
+/// tokens (developers.openai.com/api/docs/pricing, read 2026-12-08).
+#[test]
+fn gpt_6_cache_writes_are_priced_by_lifetime() {
+    let c = Catalog::builtin();
+    // 1,000 plain input at $0.10, 2,000 written for 30 minutes at $0.125
+    // and 1,000 for 12 hours at $0.25, 100 output at $0.50 per million.
+    let mut u = usage(1_000, None, Some(3_000), 100);
+    u.cache_write_1h = Some(1_000);
+    assert_eq!(
+        c.cost_nusd(Some("gpt-6-luna"), None, &u),
+        Some(100_000 + 250_000 + 250_000 + 50_000)
+    );
+    // Above 272K prompt tokens every rate doubles except output (1.5x).
+    let long = usage(300_000, None, Some(1_000), 0);
+    assert_eq!(
+        c.cost_nusd(Some("gpt-6-sol"), None, &long),
+        Some(300_000 * 4_000 + 1_000 * 5_000)
+    );
+}
+
+/// A response the catalog cannot price says why, naming the tier or the
+/// kind of token that has no rate (docs/measures.md, Unpriced responses).
+#[test]
+fn an_unpriced_response_names_its_reason() {
+    let c = catalog(
+        r#"{"plain": {"input": 1, "output": 2},
+            "dated": {"effective": "2026-12-01", "input": 1, "output": 2}}"#,
+    );
+    let day = Effective::try_from("2026-11-30".to_owned())
+        .unwrap()
+        .from_ms;
+    let reason = |model: Option<&str>, at: Option<i64>, u: &Usage| {
+        c.price_response(model, at, u).unwrap_err()
+    };
+    let measured = usage(10, None, None, 10);
+    assert_eq!(reason(None, None, &measured), Unpriced::NoModel);
+    assert_eq!(
+        reason(Some("other"), None, &measured),
+        Unpriced::UnknownModel
+    );
+    assert_eq!(
+        reason(Some("dated"), Some(day), &measured),
+        Unpriced::NoRowAtItsTime
+    );
+    assert_eq!(
+        reason(Some("dated"), None, &measured),
+        Unpriced::NoRowAtItsTime
+    );
+    let mut flex = measured.clone();
+    flex.service_tier = Some("flex".into());
+    assert_eq!(
+        reason(Some("plain"), None, &flex),
+        Unpriced::Tier {
+            tier: "flex".into()
+        }
+    );
+    for (u, tokens) in [
+        (usage(10, Some(5), None, 10), TokenKind::CachedInput),
+        (usage(10, None, Some(5), 10), TokenKind::CacheWrite),
+    ] {
+        assert_eq!(reason(Some("plain"), None, &u), Unpriced::NoRate { tokens });
+    }
+    let mut long_lived = usage(10, None, Some(5), 10);
+    long_lived.cache_write_1h = Some(5);
+    assert_eq!(
+        reason(Some("plain"), None, &long_lived),
+        Unpriced::NoRate {
+            tokens: TokenKind::CacheWrite1h
+        }
+    );
+    assert_eq!(
+        reason(Some("plain"), None, &Usage::default()),
+        Unpriced::Unmeasured
+    );
+    assert!(!Unpriced::Unmeasured.is_catalog_gap());
+    assert_eq!(c.price_response(Some("plain"), None, &measured), Ok(30_000));
+}

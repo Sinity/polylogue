@@ -201,7 +201,7 @@ Hermes uses the platform or tool message ID when both the state database and the
 
 ### Token kinds and populations
 
-- **Five token kinds** on every response a model wrote, as reported: uncached input; cache read; cache write (with its 1-hour part when reported); output excluding reasoning; reasoning. NULL means not reported, never 0. Reasoning is priced at the output rate; the token total is all five token kinds.
+- **Five token kinds** on every response a model wrote, as reported: uncached input; cache read; cache write (with its longer-lived part when reported: Anthropic's 1-hour writes, OpenAI's 12-hour writes); output excluding reasoning; reasoning. NULL means not reported, never 0. Reasoning is priced at the output rate; the token total is all five token kinds.
 - **Counted tokens where no usage is recorded.** For sessions whose source records no usage (web chats), tokens of the visible text are counted with the tokenizer library for the model's family where one is published, otherwise with the shared [token estimator](reading.md#paging-and-budgets). Counted tokens are their own state (`counted`, shown `≈`), name the tokenizer, are a lower bound of billed input (hidden system prompts and tools are not visible), are never summed with reported tokens without that label, and price only to the `estimated` money kind.
 - **Populations,** one per figure, named in the result:
 
@@ -218,7 +218,7 @@ Hermes uses the platform or tool message ID when both the state database and the
 - **Time bounds** select response times (`timed_by: source_record_time`), not session activity. Untimed rows are counted as `untimed` and excluded from bounded sums.
 - A measure that counts messages (`usage`, `outcomes`, `failing`, `transitions`, `daily`, `rhythm`) counts only the messages inside the query's top-level `since:` and `until:`, and a selected session's figures include its whole logical session; each response still counts once.
 - `measure responses` lists the responses `measure usage` sums over the same selection and bounds, one row each (ID, session, time, model, tokens per token kind, API-equivalent and provider-reported cost), in time order with untimed responses last, paged like any listing; `responses:MODEL` narrows the rows to one model and `responses:unknown` to responses naming none.
-- `measure usage` returns: population, `timed_by`, sessions, responses (known, and items with unknown boundaries), tokens per token kind (known, and unknown responses), money by kind and by model, unpriced models with counts, recorded reports, the price catalog hash and label, and untimed items.
+- `measure usage` returns: population, `timed_by`, sessions, responses (known, and items with unknown boundaries), tokens per token kind (known, and unknown responses), money by kind and by model, unpriced models with counts and the reason ([unpriced responses](#unpriced-responses)), recorded reports, the price catalog hash and label, and untimed items.
 - A provider's own total for a child (Claude `toolUseResult.totalTokens`) is kept for comparison only and is never added. A token kind the provider does not charge is NULL, adds nothing and does not make the response partial (`n/a`).
 
 ### The price catalog
@@ -249,6 +249,10 @@ Hermes uses the platform or tool message ID when both the state database and the
 - A provider-reported zero is a measured zero. Each response of a multi-model session is priced under its own model. A session view shows API-equivalent and provider-reported side by side, with their difference labelled "not in transcript".
 
 **Message cost.** One function prices a response from its token counts by kind and its model's catalog row at its time. Unknown when any billed token kind is unreported or the model is unpriced. A row column whose version is the catalog hash. Every stored message cost equals the function applied to its usage.
+
+#### Unpriced responses
+
+A response whose cost the catalog leaves unknown is unpriced, and the function that prices it names why: the model has no row, its rows apply only from a later day, the service tier or speed it ran at has no multiplier, or it carries tokens of a kind (cache reads, cache writes, longer-lived cache writes) the model's row has no rate for. `status` lists the unpriced responses of the last seven days and `measure usage` those of its selection, by model and reason, with their counts; status also gives the newest. A response whose token counts were not reported is unmeasured rather than unpriced and is not listed under a model the catalog knows: a price would not give it a cost.
 
 **Turn cost and tokens.** Turn structure follows the active path. Turn cost and tokens use the same own-response population as session totals, including responses off the active path: rows in session order before the next turn's first message, with all earlier rows included in the first turn. A turn exposes `cost_complete` and `unpriced_responses`; a partial cost is a lower bound, and `agg sum(cost)` and `agg avg(cost)` report `partial_cost`.
 
@@ -283,7 +287,7 @@ Hermes uses the platform or tool message ID when both the state database and the
 ### Context pressure and cache economics
 
 - **Context pressure.** `context_tokens` per response is uncached input + cache read + cache write, as reported (a row column; NULL when a token kind is unreported). Per session at read: the maximum, the series, responses above declared fractions of the model's context window (from the catalog), compactions with tokens before and after (from the boundary event), and the operator prompts before each compaction. Evidence: Morrow #4 (182,000 → 14,500).
-- **Cache economics.** Per selection: the cache-read share of input tokens; the cost of cache writes (5-minute and 1-hour) and of the reads that followed in the same session; reads per write. Labelled API-equivalent, since on subscriptions cache reads are not billed.
+- **Cache economics.** Per selection: the cache-read share of input tokens; the cost of cache writes (default and longer-lived) and of the reads that followed in the same session; reads per write. Labelled API-equivalent, since on subscriptions cache reads are not billed.
 
 ## Time
 

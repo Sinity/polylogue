@@ -6,7 +6,9 @@ use crate::ConnExt as _;
 use crate::row::Columns;
 use crate::{Reader, Result};
 use polylogue_model::money::Amount;
+use polylogue_model::price::Unpriced;
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 /// One kind of token: the sum over the messages that reported it, and how
 /// many model messages did not.
@@ -79,8 +81,8 @@ pub struct UsageMeasure {
     pub reported_cost: Money,
     pub price_catalog: String,
     pub by_model: Vec<ModelUsage>,
-    /// Models the catalog has no price for, with their message counts.
-    pub unpriced_models: Vec<(String, u64)>,
+    /// The responses the catalog leaves unpriced, by model and reason.
+    pub unpriced_models: Vec<UnpricedModel>,
     /// Hidden sessions included in these figures.
     pub hidden_sessions: u64,
 }
@@ -220,13 +222,8 @@ pub fn usage(reader: &Reader<'_>, selection: &Selection) -> Result<UsageMeasure>
         });
     }
     let catalog = polylogue_model::Catalog::active();
-    let unpriced_models = by_model
-        .iter()
-        .filter_map(|m| {
-            let name = m.model.as_deref()?;
-            (!catalog.knows(name)).then(|| (name.to_owned(), m.messages))
-        })
-        .collect();
+    let unpriced_models =
+        unpriced_responses(reader, &format!("{} AND {cond}", own_responses()), &params)?;
     let recorded_usage = recorded(reader, selection)?;
     let unknown_boundary_items = unknown_items(reader, &cond, &params)?;
     let unknown = unknown_boundary_items > 0
@@ -257,41 +254,114 @@ pub fn usage(reader: &Reader<'_>, selection: &Selection) -> Result<UsageMeasure>
     })
 }
 
-/// A model responses name that the price catalog has no row for, so
-/// their cost is unknown.
+/// Responses (or recorded observations) of one model whose cost the price
+/// catalog leaves unknown for one reason, with how many there are.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct UnpricedModel {
     pub model: String,
-    /// Own responses naming it.
-    pub responses: u64,
-    /// The newest of them, Unix milliseconds.
-    pub newest_at: i64,
+    pub reason: Unpriced,
+    pub count: u64,
+    /// The newest of them, Unix milliseconds; `None` when none is timed.
+    pub newest_at: Option<i64>,
 }
 
-/// The models responses at or after `since` (Unix ms) name that the price
-/// catalog does not know, most responses first. Read with the status
-/// snapshot, so a stale price list shows the day a new model appears.
-pub fn unpriced_models_since(reader: &Reader<'_>, since: i64) -> Result<Vec<UnpricedModel>> {
-    let conn = reader.conn()?;
-    let mut stmt = conn.prepare(
-        "SELECT m.model, count(*), max(m.at) FROM message m
-         WHERE m.at >= ?1 AND m.model IS NOT NULL AND m.cost_nusd IS NULL
-           AND m.duplicate_of IS NULL AND m.role = 'assistant' AND m.written_by = 'model'
-         GROUP BY m.model",
-    )?;
-    let catalog = polylogue_model::Catalog::active();
-    let mut models = stmt
-        .query_map([since], |r| {
-            Ok(UnpricedModel {
-                model: r.get(0)?,
-                responses: r.get::<_, i64>(1)? as u64,
-                newest_at: r.get(2)?,
+/// Unpriced items grouped by model and reason. An item the catalog is not
+/// what leaves unpriced (no model named, token counts not reported) is not
+/// counted: a price would not give it a cost.
+#[derive(Default)]
+pub(crate) struct UnpricedTally(BTreeMap<(String, Unpriced), (u64, Option<i64>)>);
+
+impl UnpricedTally {
+    /// Counts `count` items of `model`, the newest at `newest`.
+    pub(crate) fn add(
+        &mut self,
+        model: Option<&str>,
+        newest: Option<i64>,
+        reason: Unpriced,
+        count: u64,
+    ) {
+        let Some(model) = model.filter(|_| reason.is_catalog_gap()) else {
+            return;
+        };
+        let (total, latest) = self.0.entry((model.to_owned(), reason)).or_default();
+        *total += count;
+        *latest = (*latest).max(newest);
+    }
+
+    /// Most items first, then by model and reason.
+    pub(crate) fn models(self) -> Vec<UnpricedModel> {
+        let mut models: Vec<UnpricedModel> = self
+            .0
+            .into_iter()
+            .map(|((model, reason), (count, newest_at))| UnpricedModel {
+                model,
+                reason,
+                count,
+                newest_at,
             })
-        })?
-        .filter(|row| row.as_ref().map_or(true, |m| !catalog.knows(&m.model)))
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    models.sort_by(|a, b| b.responses.cmp(&a.responses).then(a.model.cmp(&b.model)));
-    Ok(models)
+            .collect();
+        models.sort_by_key(|m| std::cmp::Reverse(m.count));
+        models
+    }
+}
+
+/// The unpriced responses of the messages `condition` selects (over
+/// `message m`), by model and reason. A response without token counts is
+/// unmeasured, and is counted only under a model the catalog does not know;
+/// those are counted in SQL, since most stored responses of some origins
+/// carry no counts.
+fn unpriced_responses(
+    reader: &Reader<'_>,
+    condition: &str,
+    params: &[rusqlite::types::Value],
+) -> Result<Vec<UnpricedModel>> {
+    let conn = reader.conn()?;
+    let catalog = polylogue_model::Catalog::active();
+    let mut tally = UnpricedTally::default();
+    let mut measured = conn.prepare(&format!(
+        "SELECT m.model, m.at, {} FROM message m
+         WHERE m.cost_nusd IS NULL AND m.input_tokens IS NOT NULL
+           AND m.output_tokens IS NOT NULL AND {condition}",
+        crate::summary::cost::USAGE_COLUMNS
+    ))?;
+    let mut rows = measured.query(rusqlite::params_from_iter(params.iter()))?;
+    while let Some(row) = rows.next()? {
+        let model: Option<String> = row.get(0)?;
+        let at: Option<i64> = row.get(1)?;
+        let usage = crate::summary::cost::usage_at(row, 2)?;
+        // A stored cost not yet recomputed under this catalog is priced now.
+        if let Err(reason) = catalog.price_response(model.as_deref(), at, &usage) {
+            tally.add(model.as_deref(), at, reason, 1);
+        }
+    }
+    let mut unmeasured = conn.prepare(&format!(
+        "SELECT m.model, count(*), max(m.at) FROM message m
+         WHERE m.cost_nusd IS NULL AND m.model IS NOT NULL
+           AND (m.input_tokens IS NULL OR m.output_tokens IS NULL) AND {condition}
+         GROUP BY m.model"
+    ))?;
+    let mut rows = unmeasured.query(rusqlite::params_from_iter(params.iter()))?;
+    while let Some(row) = rows.next()? {
+        let model: String = row.get(0)?;
+        if !catalog.knows(&model) {
+            let count = row.get::<_, i64>(1)? as u64;
+            tally.add(Some(&model), row.get(2)?, Unpriced::UnknownModel, count);
+        }
+    }
+    Ok(tally.models())
+}
+
+/// The responses at or after `since` (Unix ms) whose cost the price catalog
+/// leaves unknown, by model and reason, most first. Read with the status
+/// snapshot, so a stale price list shows the day a new model or a new kind
+/// of token appears.
+pub fn unpriced_models_since(reader: &Reader<'_>, since: i64) -> Result<Vec<UnpricedModel>> {
+    unpriced_responses(
+        reader,
+        "m.at >= ?1 AND m.model IS NOT NULL AND m.duplicate_of IS NULL
+         AND m.role = 'assistant' AND m.written_by = 'model'",
+        &[rusqlite::types::Value::Integer(since)],
+    )
 }
 
 /// One session's usage at both grains: `own` counts the responses
@@ -396,9 +466,8 @@ pub struct RecordedUsage {
     pub known_usage: polylogue_model::Usage,
     pub known_api_cost: Option<Amount>,
     pub unpriced_observations: u64,
-    /// Models these observations name that the catalog has no price for,
-    /// with their observation counts.
-    pub unpriced_models: Vec<(String, u64)>,
+    /// The observations the catalog leaves unpriced, by model and reason.
+    pub unpriced_models: Vec<UnpricedModel>,
     /// Observations whose provider spend/measurement time is absent.
     pub untimed_observations: u64,
 }
@@ -449,6 +518,7 @@ pub(super) fn recorded_with(
     mut visit: impl FnMut(Option<i64>, &polylogue_model::UsageReport, Option<i64>) -> Result<()>,
 ) -> Result<RecordedUsage> {
     let mut out = RecordedUsage::default();
+    let mut unpriced = UnpricedTally::default();
     super::reports::visit::<polylogue_model::UsageReport>(
         reader,
         selection,
@@ -476,39 +546,32 @@ pub(super) fn recorded_with(
             add(&mut out.known_usage.cache_write, value.usage.cache_write)?;
             add(&mut out.known_usage.output, value.usage.output)?;
             add(&mut out.known_usage.reasoning, value.usage.reasoning)?;
-            let cost = polylogue_model::Catalog::active().cost_nusd(
+            let cost = polylogue_model::Catalog::active().price_response(
                 value.model.as_deref(),
                 at,
                 &value.usage,
             );
-            if let Some(cost) = cost {
-                let sum = out.known_api_cost.map_or(0, Amount::nusd);
-                out.known_api_cost = Some(Amount(sum.checked_add(cost).ok_or_else(|| {
-                    crate::StoreError::stored_data(
-                        "recorded API-equivalent cost exceeds i64 nano-USD",
-                    )
-                })?));
-            } else {
-                out.unpriced_observations += 1;
-                if let Some(model) = value.model.as_deref()
-                    && !polylogue_model::Catalog::active().knows(model)
-                {
-                    match out
-                        .unpriced_models
-                        .iter_mut()
-                        .find(|(name, _)| name == model)
-                    {
-                        Some((_, count)) => *count += 1,
-                        None => out.unpriced_models.push((model.to_owned(), 1)),
-                    }
+            let cost = match cost {
+                Ok(cost) => {
+                    let sum = out.known_api_cost.map_or(0, Amount::nusd);
+                    out.known_api_cost = Some(Amount(sum.checked_add(cost).ok_or_else(|| {
+                        crate::StoreError::stored_data(
+                            "recorded API-equivalent cost exceeds i64 nano-USD",
+                        )
+                    })?));
+                    Some(cost)
                 }
-            }
+                Err(reason) => {
+                    out.unpriced_observations += 1;
+                    unpriced.add(value.model.as_deref(), at, reason, 1);
+                    None
+                }
+            };
             visit(at, &value, cost)?;
             Ok(())
         },
     )?;
-    out.unpriced_models
-        .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out.unpriced_models = unpriced.models();
     Ok(out)
 }
 
