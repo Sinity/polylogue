@@ -517,16 +517,22 @@ fn search_renders_the_cli_answer_with_session_links() {
         );
         // The search page asks what every client asks, and its command
         // repeats the request; the reasons for the rows are one link away.
-        assert_copy_command(&page, "polylogue -- parser");
+        // It adds the message count and cost to the unit's own columns.
+        assert_copy_command(&page, "polylogue --fields '+messages' --fields '+cost' -- parser");
         assert!(
-            page.contains("<a href=\"/search?q=parser&amp;why=true\">Explain these rows</a>"),
+            page.contains("<a href=\"/search?q=parser&amp;why=true&amp;fields=%2Bmessages&amp;fields=%2Bcost\">Explain these rows</a>"),
             "{page}"
         );
-        let req = authed(get("/search?q=parser&why=true"))
-            .body(Body::empty())
-            .unwrap();
+        let req = authed(get(
+            "/search?q=parser&why=true&fields=%2Bmessages&fields=%2Bcost",
+        ))
+        .body(Body::empty())
+        .unwrap();
         let (_, _, explained) = send(&r, req).await;
-        assert_copy_command(&explained, "polylogue --why -- parser");
+        assert_copy_command(
+            &explained,
+            "polylogue --fields '+messages' --fields '+cost' --why -- parser",
+        );
         assert!(!explained.contains("Explain these rows"), "{explained}");
         // A query error shows its message with the failure status.
         let req = authed(get("/search?q=repo%3A%28"))

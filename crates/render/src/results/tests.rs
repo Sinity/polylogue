@@ -82,7 +82,7 @@ fn a_session_hit_is_headed_by_its_linked_title() {
     assert_eq!(
         html(&data, true),
         "<ol class=\"hits\">\n\
-         <li class=\"hit\" tabindex=\"-1\"><div class=\"hit-head\"><a class=\"hit-title\" href=\"/s/claude-code%3As1\">Date &lt;parsing&gt;</a> <span class=\"hit-facts\"><time title=\"started 2026-10-02T10:00:00+02:00\" datetime=\"2026-10-02T10:00:00+02:00\">2026-10-02 10:00</time> · <span title=\"id\">claude-code:s1</span> · <span title=\"cwd\">/home/op/morrow</span> · <span title=\"messages\">18</span></span></div><p class=\"passage\"><a href=\"/m/claude-code%3Am1?around=3\">use <mark>chrono</mark></a></p></li>\n\
+         <li class=\"hit\" tabindex=\"-1\"><div class=\"hit-head\"><a class=\"hit-title\" href=\"/s/claude-code%3As1\">Date &lt;parsing&gt;</a> <span class=\"hit-facts\"><time title=\"started 2026-10-02T10:00:00+02:00\" datetime=\"2026-10-02T10:00:00+02:00\">2026-10-02 10:00</time> · <span title=\"id\">claude-code:s1</span> · <span title=\"cwd\">/home/op/morrow</span> · <span title=\"messages\">18 messages</span></span></div><p class=\"passage\"><a href=\"/m/claude-code%3Am1?around=3\">use <mark>chrono</mark></a></p></li>\n\
          </ol>\n"
     );
     assert_eq!(summary(&data), "1 session");
@@ -203,6 +203,51 @@ fn a_later_page_says_its_rows_and_the_way_back() {
         first.ends_with("2 of 3 rows\nmore: --cursor abc\na note\n"),
         "{first}"
     );
+}
+
+/// A session row is named by the short reference the reply gives for it:
+/// in a hit's facts and in a table's cell, with the whole reference as the
+/// title and in the link; the text table prints it too.
+#[test]
+fn a_session_row_is_named_by_its_short_reference() {
+    let listed = json!({
+        "unit": "sessions",
+        "columns": [
+            {"name": "id", "kind": "text", "reference": "session"},
+            {"name": "title", "kind": "text"},
+        ],
+        "rows": [{"id": "claude-code:7f3a2c10-0002-4000-8000-000000000002", "title": "Date parsing"}],
+        "short_references": ["claude-code:7f3a2c10-0002"],
+        "count": 1,
+    });
+    let table = html(&listed, true);
+    assert!(
+        table.contains(concat!(
+            "<td><a href=\"/s/claude-code%3A7f3a2c10-0002-4000-8000-000000000002\" ",
+            "title=\"claude-code:7f3a2c10-0002-4000-8000-000000000002\">claude-code:7f3a2c10-0002</a></td>"
+        )),
+        "{table}"
+    );
+    assert_eq!(
+        terminal(&listed),
+        "    id                         title\n@1  claude-code:7f3a2c10-0002  Date parsing\n1 row\n"
+    );
+    let mut found = listed.clone();
+    found["rows"][0]["snippet"] = json!({"text": "use chrono", "marks": [], "session": "claude-code:7f3a2c10-0002-4000-8000-000000000002", "message": "claude-code:m1"});
+    let hits = html(&found, true);
+    assert!(
+        hits.contains("<span title=\"id claude-code:7f3a2c10-0002-4000-8000-000000000002\">claude-code:7f3a2c10-0002</span>"),
+        "{hits}"
+    );
+    // A row of another unit keeps its own cell: the reply's reference for
+    // it is its full reference, which the cell already is.
+    let messages = json!({
+        "columns": [{"name": "id", "kind": "text", "reference": "message"}],
+        "rows": [{"id": "claude-code:m1"}],
+        "short_references": ["message:claude-code:m1"],
+        "count": 1,
+    });
+    assert!(html(&messages, true).contains(">claude-code:m1</a>"));
 }
 
 #[test]

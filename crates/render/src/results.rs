@@ -88,6 +88,22 @@ fn render_table(
                 .collect()
         })
         .collect();
+    // A session row is named by the short reference the reply gives for
+    // it, in the cell of its own reference; typed back, it selects the row.
+    let mut cells = cells;
+    let own = data["columns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .position(|column| column["reference"].is_string())
+        .filter(|at| data["columns"][*at]["reference"] == "session");
+    if let (Some(own), Some(short)) = (own, data["short_references"].as_array()) {
+        for (row, short) in cells.iter_mut().zip(short) {
+            if let (Some(cell), Some(short)) = (row.get_mut(own), short.as_str()) {
+                *cell = short.to_owned();
+            }
+        }
+    }
     if format == Format::Html {
         html(data, &columns, &cells, &rows, out)?;
     } else {
@@ -279,7 +295,13 @@ fn html(
                 .as_str()
                 .and_then(|reference| cell_url(reference, value))
             {
-                Some(href) => write!(out, "<a href=\"{}\">{}</a>", escape(&href), escape(v))?,
+                Some(href) => write!(
+                    out,
+                    "<a href=\"{}\"{}>{}</a>",
+                    escape(&href),
+                    whole(value, v),
+                    escape(v)
+                )?,
                 // A time reads to the minute; its title keeps the value.
                 None if column["kind"] == "time" && !value.is_null() => write!(
                     out,
@@ -297,6 +319,14 @@ fn html(
         writeln!(out, "</tr>")?;
     }
     writeln!(out, "</tbody></table></div>")
+}
+
+/// The title of a cell shown shorter than its value: the whole value.
+fn whole(value: &Value, shown: &str) -> String {
+    match value.as_str().filter(|whole| *whole != shown) {
+        Some(whole) => format!(" title=\"{}\"", escape(whole)),
+        None => String::new(),
+    }
 }
 
 /// The mark of a column of times: its cells stay on one line.
@@ -407,7 +437,23 @@ fn hits(
                     escape(text),
                     escape(&minute(text).replace('T', " "))
                 )?,
-                (_, None) => write!(out, "<span title=\"{name}\">{}</span>", escape(text))?,
+                // A count reads with what it counts: `18 messages`.
+                (Some("number"), None) => {
+                    write!(out, "<span title=\"{name}\">{} {name}</span>", escape(text))?
+                }
+                // A reference shown short says its column and whole value.
+                (_, None) => match row[columns[at].as_str()]
+                    .as_str()
+                    .filter(|whole| *whole != text.as_str())
+                {
+                    Some(whole) => write!(
+                        out,
+                        "<span title=\"{name} {}\">{}</span>",
+                        escape(whole),
+                        escape(text)
+                    )?,
+                    None => write!(out, "<span title=\"{name}\">{}</span>", escape(text))?,
+                },
             }
         }
         write!(out, "</span></div>")?;

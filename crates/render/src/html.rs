@@ -47,16 +47,37 @@ pub(crate) fn value<T: Display>(state: &ValueState<T>) -> Markup {
 }
 
 pub(crate) fn header(header: &ReadHeader) -> Markup {
-    visible_controls(header_markup(header, None))
+    visible_controls(header_markup(header, false))
 }
-/// `query` is given by the web reader for a reading of a query's rows: the
-/// query as it was written heads the page, and its reference is the page's
-/// handle beside the footer line (`web::read`). An export names the
-/// reference here.
-fn header_markup(header: &ReadHeader, query: Option<&str>) -> Markup {
-    html! { header class="read-header" { h1 { @if let Some(title) = header.title.value() { (title) } @else if let Some(query) = query { code { (query) } } @else { (&header.target) } } p class="meta" { @if query.is_none() { code { (&header.target) } " · " } (header.view) } @if let Some(line) = crate::encode::logical_line(&header.kind) { p class="meta" { (line) } } @if let Some(line) = crate::encode::saved_query_header_line(&header.kind) { p { (line) } } (figures(&header.figures)) }
+/// `reader` is the web reader's page. There a reading of a query's rows
+/// is headed by the question, whose reference is the page's handle beside
+/// the footer line (`web::read`), and a session is named by its short
+/// reference, the full one being its title. An export names the full
+/// reference.
+fn header_markup(header: &ReadHeader, reader: bool) -> Markup {
+    let query = match &header.kind {
+        HeaderKind::Query { query } if reader => Some(query),
+        _ => None,
+    };
+    // The short reference heads the facts, so the list does not repeat it.
+    let short = header
+        .figures
+        .iter()
+        .find(|figure| figure.name == SHORT_REFERENCE)
+        .and_then(|figure| figure.value.value())
+        .and_then(|value| value.as_str())
+        .filter(|_| reader);
+    let listed: Vec<Figure> = header
+        .figures
+        .iter()
+        .filter(|figure| short.is_none() || figure.name != SHORT_REFERENCE)
+        .cloned()
+        .collect();
+    html! { header class="read-header" { h1 { @if let Some(title) = header.title.value() { (title) } @else if let Some(query) = query { code { (query) } } @else { (&header.target) } } p class="meta" { @if let Some(short) = short { code title=(&header.target) { (short) } " · " } @else if query.is_none() { code { (&header.target) } " · " } (header.view) } @if let Some(line) = crate::encode::logical_line(&header.kind) { p class="meta" { (line) } } @if let Some(line) = crate::encode::saved_query_header_line(&header.kind) { p { (line) } } (figures(&listed)) }
     }
 }
+/// The header figure that holds a session's short reference.
+const SHORT_REFERENCE: &str = "short_reference";
 /// Named figures as a definition list, each value with its state.
 fn figures(figures: &[Figure]) -> Markup {
     html! { dl { @for figure in figures { dt { (figure.name.replace('_', " ")) } dd { (figure_value(figure)) } } } }
@@ -495,13 +516,11 @@ pub fn reader_items(
         })
         .collect()
 }
-/// A page of the web reader. `query` is the text of the query whose rows
-/// the page reads, when it reads a query; `places` is what the page puts
-/// under its header, before the reading (the ways around it).
+/// A page of the web reader. `places` is what the page puts under its
+/// header, before the reading (the ways around it).
 pub(crate) fn document(
     document: &ReadDocument,
     commands: Option<&OperationDeclarations>,
-    query: Option<&str>,
     places: Markup,
 ) -> Result<Markup, Failure> {
     let zone = crate::encode::header_zone(&document.header);
@@ -549,7 +568,7 @@ pub(crate) fn document(
     }
     close(&mut card, &mut pieces);
     Ok(
-        html! { article class="read-document" { (visible_controls(header_markup(&document.header, query))) (places) @for piece in pieces { (piece) } (footer(&document.footer, commands)?) } },
+        html! { article class="read-document" { (visible_controls(header_markup(&document.header, true))) (places) @for piece in pieces { (piece) } (footer(&document.footer, commands)?) } },
     )
 }
 /// Shared design tokens are embedded directly in the export. This is the same

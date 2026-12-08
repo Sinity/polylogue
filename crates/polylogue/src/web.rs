@@ -867,6 +867,9 @@ struct CostQuery {
     q: String,
 }
 
+/// What the search page adds to a unit's own columns.
+const SEARCH_FIELDS: [&str; 2] = ["+messages", "+cost"];
+
 /// `/search?q=QUERY` is the line `QUERY` with no steps: the reader route's
 /// request under the query field's name, with every option of that request
 /// (`page_size`, `why`, `deadline`, `fresh`, …) under its own.
@@ -882,13 +885,24 @@ async fn search(
     if query.trim().is_empty() {
         return Redirect::to("/").into_response();
     }
-    let values: Vec<(String, String)> = pairs
+    let mut values: Vec<(String, String)> = pairs
         .iter()
         .map(|(name, value)| {
             let name = if name == "q" { "selection" } else { name };
             (name.to_owned(), value.clone())
         })
         .collect();
+    // A search that names no columns asks for a row's message count and
+    // cost beside the unit's own columns; a unit without them leaves them
+    // out. Both are worked out for the page's rows only. A page read from
+    // a cursor keeps the columns its listing was asked with, which its
+    // link carries: a view's section continues here with its own.
+    if !values
+        .iter()
+        .any(|(name, _)| name == "fields" || name == "cursor")
+    {
+        values.extend(SEARCH_FIELDS.map(|field| ("fields".to_owned(), field.to_owned())));
+    }
     reader::render(&web, &lifetime, &values).await
 }
 

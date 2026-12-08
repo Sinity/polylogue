@@ -102,15 +102,13 @@ pub fn read(
         .arguments
         .str("selection")
         .unwrap_or(&page.snapshot.query);
-    // A reading of a query's rows is headed by the question as it was
-    // asked: the reply's header names the query by its reference alone.
+    // A reading of a query's rows is named by the question, which its
+    // header carries however the page was asked for.
     let target = &page.document.header.target;
-    let query = matches!(
-        polylogue_model::Reference::parse(target),
-        Ok(polylogue_model::Reference::Query { .. })
-    )
-    .then_some(selection)
-    .filter(|asked| polylogue_model::Reference::parse(asked).is_err());
+    let query = match &page.document.header.kind {
+        polylogue_model::read::HeaderKind::Query { query } => Some(query.as_str()),
+        _ => None,
+    };
     let title = query.unwrap_or(title);
     let command = table.cli_command(request)?;
     let views = views_for(&page.document.header);
@@ -129,7 +127,7 @@ pub fn read(
     let railed = views.len() > 1;
     let body = html! {
         (missing_notice(&page.snapshot.missing, &command))
-        (crate::html::document(&page.document, Some(table), query, html! {
+        (crate::html::document(&page.document, Some(table), html! {
             (jumps(&page.document.header))
             (paging(page, table)?)
         })?)
