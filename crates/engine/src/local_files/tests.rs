@@ -533,3 +533,89 @@ fn an_appended_rollout_reports_the_local_files_of_its_new_records() {
         Some(blake3::hash(b"late image").to_hex().as_str())
     );
 }
+
+/// A capture that took the serving index's writer as a new index became
+/// ready to serve commits through the writer it took, and the files its
+/// records name are captured: the new index serves once that capture has
+/// ended, and capture starts nothing more meanwhile.
+#[cfg(feature = "faults")]
+#[test]
+fn a_new_index_serves_after_a_capture_that_took_the_writer_before_it() {
+    use crate::{Lifetime, LoopMsg, SharedLoopStatus};
+    use polylogue_store::fault::{self, Action};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    fault::clear();
+    let w = ClaudeHome::new();
+    let dir = w.home.join(".codex/sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("rollout-race.jsonl");
+    std::fs::write(
+        &path,
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"race-native\"}}\n",
+    )
+    .unwrap();
+    let (mut e, _lock) = engine(&w, 4096);
+    let pass = e.run_until_idle().unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
+
+    let image = w.dir.path().join("named.png");
+    std::fs::write(&image, b"image named during the selection").unwrap();
+    fault::arm("capture.writer_taken", "rollout-race", Action::Hold, 0, 1);
+    fault::arm("index.new.finished", "", Action::Record, 0, u32::MAX);
+    let stop = e.archive.stop().clone();
+    let serving = Arc::new(std::sync::RwLock::new(e.writer()));
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let status = Arc::new(SharedLoopStatus::default());
+    let looping = {
+        let (tx, status) = (tx.clone(), Arc::clone(&status));
+        std::thread::spawn(move || e.run(tx, rx, &status, Lifetime::UntilStopped, || {}))
+    };
+    let row = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"attachment","local_images":[image]}});
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(format!("{row}\n").as_bytes())
+        .unwrap();
+    assert!(
+        fault::wait_held_within(Duration::from_secs(60)),
+        "the append's capture never took a writer"
+    );
+    let (reply, answer) = std::sync::mpsc::sync_channel(1);
+    tx.send(LoopMsg::NewIndex {
+        serving,
+        parent: None,
+        reply,
+    })
+    .unwrap();
+    // The new index is finished while the capture holds the writer it
+    // took: it is either selected now, or finished again after the capture.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut served = None;
+    while served.is_none() && fault::recorded("index.new.finished").len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the new index was never finished"
+        );
+        served = answer.recv_timeout(Duration::from_millis(5)).ok();
+    }
+    fault::release();
+    let served = served.unwrap_or_else(|| answer.recv_timeout(Duration::from_secs(60)).unwrap());
+    served.unwrap();
+    let id = blake3::hash(b"image named during the selection")
+        .to_hex()
+        .to_string();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while w.read(|reader| reader.latest_chain(&id)).is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the file the appended record names was never captured"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    stop.cancel();
+    let summary = looping.join().unwrap().unwrap();
+    assert!(summary.work.errors.is_empty(), "{:?}", summary.work.errors);
+    fault::clear();
+}

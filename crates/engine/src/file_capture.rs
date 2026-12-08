@@ -160,10 +160,10 @@ impl crate::pool::Work<crate::pool::Context> for FileWork {
         self.file.memory()
     }
 
-    fn part(&mut self, context: &crate::pool::Context, pool: &Arc<crate::pool::Shared>) -> bool {
+    fn part(&mut self, context: &crate::pool::Context, hand: &crate::pool::Hand<'_>) -> bool {
         let range = self.file.range(
             context,
-            pool,
+            hand,
             self.from,
             self.first,
             &mut self.read,
@@ -245,7 +245,8 @@ impl FileCapture {
     ) -> CapturedFile {
         use crate::pool::Work as _;
         let mut work = FileWork::new(self);
-        while work.part(context, pool) {}
+        let hand = crate::pool::Hand::new(pool, 0);
+        while work.part(context, &hand) {}
         work.finish(None)
     }
 
@@ -258,7 +259,7 @@ impl FileCapture {
     fn range(
         &mut self,
         context: &crate::pool::Context,
-        pool: &Arc<crate::pool::Shared>,
+        hand: &crate::pool::Hand<'_>,
         start: u64,
         first: bool,
         read: &mut u64,
@@ -339,13 +340,14 @@ impl FileCapture {
             batch.new_blob = Some(blob);
             batch.capture_read = Some(record);
             if end == total {
-                batch.release = crate::pool::hold(pool, end - from);
+                batch.release = crate::pool::hold(hand, end - from);
             }
             let group = vec![PreparedBatch { batch, files }];
             let queued = std::time::Instant::now();
             // The writer of the index that serves now, not of the one
             // that served when the file was compared.
             let writer = context.writer();
+            polylogue_store::fault::check("capture.writer_taken", &self.path.to_string_lossy())?;
             let reply = if self.at_once {
                 writer.enqueue_live_group(group)?
             } else {

@@ -32,6 +32,9 @@ pub struct WriterRecord {
     /// thread: those something else also states, or whose own statement
     /// changed.
     pub composed_messages: u64,
+    /// Sessions composed whole as a batch ended, once for each batch that
+    /// named them.
+    pub sessions_composed_whole: u64,
     /// Rows inserted, updated or deleted.
     pub rows: u64,
     /// SQL statements the writer thread finished, and their virtual machine
@@ -82,6 +85,7 @@ static RECORD: Mutex<WriterRecord> = Mutex::new(WriterRecord {
     units: 0,
     messages: 0,
     composed_messages: 0,
+    sessions_composed_whole: 0,
     rows: 0,
     statements: 0,
     vm_steps: 0,
@@ -117,7 +121,7 @@ impl WriterRecord {
             "{} transactions, {} batches, {} groups of parsed rows, {} messages ({} inserted as stated, {} composed on the writer), {} rows, \
              {} statements ({:.1} per message, {:.1} writing parse rows), \
              {} VM steps ({:.0} per message, {:.0} writing parse rows), \
-             {} pages written ({:.2} per message); parse rows {:.3} s, compose {:.3} s, \
+             {} pages written ({:.2} per message), {} sessions composed whole; parse rows {:.3} s, compose {:.3} s, \
              commit {:.3} s; content groups decoded on the writer {} ({:.2} per message), \
              for summaries {}; {} folds read {} session rows; \
              {} borrowed folds read {} rows; \
@@ -141,6 +145,7 @@ impl WriterRecord {
             per(self.parse_vm_steps),
             self.pages_written,
             per(self.pages_written),
+            self.sessions_composed_whole,
             self.parse_rows.as_secs_f64(),
             self.compose.as_secs_f64(),
             self.commit.as_secs_f64(),
@@ -286,6 +291,11 @@ pub(super) enum Ended {
     Full = 5,
     /// No group had come for a while.
     Idle = 6,
+}
+
+/// A batch's end composed `sessions` whole.
+pub(super) fn composed_whole(sessions: usize) {
+    RECORD.locked().sessions_composed_whole += sessions as u64;
 }
 
 pub(super) fn batch_ended(by: Ended) {

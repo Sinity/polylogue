@@ -207,13 +207,14 @@ impl CatchUp {
     /// waits for the writer only when that state may not be committed.
     /// With `hold_walk`, chains the walk found wait and the walk reads no
     /// further: a new index is being built that will hold their parses, so
-    /// parsing them into this one would be work thrown away.
+    /// parsing them into this one would be work thrown away. `went_idle`
+    /// when the pool has just become idle.
     pub(crate) fn step(
         &mut self,
         pool: &Pool,
         hold_walk: bool,
         stopping: bool,
-        room_wanted: bool,
+        went_idle: bool,
         report: &mut Report,
         phases: &mut Phases,
     ) -> Result<(), EngineError> {
@@ -250,9 +251,12 @@ impl CatchUp {
         if !hold_walk {
             self.read_walk(pool.workers(), report, phases)?;
         }
-        // A task waits for room that a writer makes by committing what it
-        // holds: this index's writer may be the one.
-        if room_wanted {
+        // Nothing more is coming to the writer: its open batch commits now
+        // rather than after its idle wait. A task waiting for room is not
+        // such a case: the writer makes room by taking in what it holds,
+        // which needs no commit, and ending its batch there would compose
+        // the sessions it names again at every part.
+        if went_idle {
             self.writer.nothing_coming();
         }
         // At a stop nothing is handed to the workers: a chain taken out

@@ -901,6 +901,7 @@ pub fn writer_record(log: &str) -> BTreeMap<String, f64> {
         ("statements", " statements"),
         ("vm_steps", " VM steps"),
         ("pages_written", " pages written"),
+        ("sessions_composed_whole", " sessions composed whole"),
         ("folds_read", " folds read"),
         ("session_rows", " session rows"),
         ("borrowed_folds", " borrowed folds read"),

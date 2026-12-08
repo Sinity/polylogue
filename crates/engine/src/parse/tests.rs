@@ -723,7 +723,8 @@ fn parsed_between_two_commits(_: &mut crate::Engine) -> crate::Report {
 
 /// What a pending chain is to the workers. A document longer than a part
 /// is a long file with a part that cannot be interrupted, also when the
-/// walk found it; a shorter one is an ordinary chain or a walked one.
+/// walk found it; a shorter one is an ordinary chain or a walked one. A
+/// parse that keeps what it made counts its whole stored length.
 #[test]
 fn a_document_longer_than_a_part_is_a_long_task_also_when_the_walk_found_it() {
     use crate::pool::Kind;
@@ -739,6 +740,8 @@ fn a_document_longer_than_a_part_is_a_long_task_also_when_the_walk_found_it() {
             path: Some(
                 if format == "antigravity" {
                     "/home/op/document.json"
+                } else if format == "aider" {
+                    "/home/op/.aider.llm.history"
                 } else {
                     "/home/op/session.jsonl"
                 }
@@ -777,7 +780,17 @@ fn a_document_longer_than_a_part_is_a_long_task_also_when_the_walk_found_it() {
         counts: Default::default(),
     };
     assert_eq!(
-        task_of("claude-code", true, 1_000, another),
+        task_of("claude-code", true, 1_000, another.clone()),
         (Kind::Walk, true, true, 1_000)
+    );
+    // An export's parse keeps its scan and is not set aside: it counts
+    // whole, as a re-parse does, whether it is parsed first or again.
+    assert_eq!(
+        task_of("aider", true, 1_000, ChainState::Unparsed),
+        (Kind::Export, true, true, 1_000)
+    );
+    assert_eq!(
+        task_of("aider", true, 1_000, another),
+        (Kind::Export, true, true, 1_000)
     );
 }

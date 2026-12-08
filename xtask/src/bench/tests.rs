@@ -1794,9 +1794,10 @@ fn the_writer_s_record_becomes_named_figures() {
     assert!(!record.contains_key("per_message"));
     assert!(daemon::writer_record("no record").is_empty());
     let newer = daemon::writer_record(
-        "<6>polylogue: writer: 3953 transactions, 5 batches, 7 groups of parsed rows, 383377 messages (353099 composed on the writer), 4729592 rows, 11312770 statements (29.5 per message, 4.7 writing parse rows), 597124120 VM steps (1558 per message, 745 writing parse rows), 1997627 pages written (5.21 per message); parse rows 56.396 s; content groups decoded on the writer 897256 (2.34 per message), on the summary thread 898200; 6134 folds read 3463746 session rows; pages by transaction: 998 in 5 batches, 45 in 4 others\n",
+        "<6>polylogue: writer: 3953 transactions, 5 batches, 7 groups of parsed rows, 383377 messages (353099 composed on the writer), 4729592 rows, 11312770 statements (29.5 per message, 4.7 writing parse rows), 597124120 VM steps (1558 per message, 745 writing parse rows), 1997627 pages written (5.21 per message), 12 sessions composed whole; parse rows 56.396 s; content groups decoded on the writer 897256 (2.34 per message), on the summary thread 898200; 6134 folds read 3463746 session rows; pages by transaction: 998 in 5 batches, 45 in 4 others\n",
     );
     assert_eq!(newer["batches"], 5.0);
+    assert_eq!(newer["sessions_composed_whole"], 12.0);
     assert_eq!(newer["rows"], 4_729_592.0);
     assert_eq!(newer["statements"], 11_312_770.0);
     assert!(!newer.contains_key("writing_parse_rows"));

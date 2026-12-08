@@ -211,7 +211,6 @@ pub(crate) struct Policy<T> {
     in_flight: u64,
     kept: u64,
     returning: usize,
-    wants_room: bool,
     /// Counts arrivals and returns: a waiting task's place in time.
     clock: u64,
     /// Parts begun in the order of rank since the longest-waiting task
@@ -249,7 +248,6 @@ impl<T> Policy<T> {
             in_flight: 0,
             kept: 0,
             returning: 0,
-            wants_room: false,
             clock: 0,
             by_rank: 0,
             stopped: false,
@@ -493,10 +491,7 @@ impl<T> Policy<T> {
         }
         let (at, share) = match self.pick() {
             Pick::Nothing => return Ask::Wait(Wait::Nothing),
-            Pick::Room => {
-                self.wants_room = true;
-                return Ask::Wait(Wait::Room);
-            }
+            Pick::Room => return Ask::Wait(Wait::Room),
             Pick::Run(at, share) => (at, share),
         };
         let entry = self.tasks.remove(at).expect("the task chosen");
@@ -606,9 +601,17 @@ impl<T> Policy<T> {
         self.returning -= 1;
     }
 
-    /// A writer holds `bytes` of a part handed to it.
-    pub(crate) fn hold(&mut self, bytes: u64) {
-        self.in_flight += bytes;
+    /// A writer holds `bytes` of a part handed to it, `of_part` of which a
+    /// running task's part counted: those are the writer's now and are not
+    /// counted again ([`Self::handed`] takes them off the task).
+    pub(crate) fn hold(&mut self, bytes: u64, of_part: u64) {
+        self.in_flight += bytes - of_part;
+    }
+
+    /// `held` handed `bytes` its part counted to a writer, which holds them
+    /// from here ([`Self::hold`]).
+    pub(crate) fn handed(&mut self, held: &mut Held<T>, bytes: u64) {
+        held.shape.bytes -= bytes;
     }
 
     /// A writer is done with `bytes`. True when a task waits that may fit
@@ -633,10 +636,14 @@ impl<T> Policy<T> {
         self.lent -= 1;
     }
 
-    /// Whether a worker found, since this was last asked, that the next
-    /// task does not fit beside what the writers hold.
-    pub(crate) fn wants_room(&mut self) -> bool {
-        std::mem::take(&mut self.wants_room)
+    /// Whether nothing runs, waits or is held: no part of any task is
+    /// coming to a writer.
+    pub(crate) fn idle(&self) -> bool {
+        self.running == 0
+            && self.tasks.is_empty()
+            && self.returning == 0
+            && self.in_flight == 0
+            && self.kept == 0
     }
 
     /// A stop: nothing arrives or is taken from here; the waiting tasks

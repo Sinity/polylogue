@@ -1064,6 +1064,7 @@ impl IndexWriterThread {
         let whole_at = batch.whole_at;
         let committed = self.files.census.commit_parsing(&batch.parsed, || {
             if !whole.is_empty() {
+                record::composed_whole(whole.len());
                 let unit = crate::unit::Unit::begin(&self.index)?;
                 rows::compose_whole(&unit, whole, whole_at)?;
                 unit.commit()?;

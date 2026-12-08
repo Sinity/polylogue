@@ -294,12 +294,12 @@ fn chains_a_new_index_will_hold_are_not_parsed_again_into_the_serving_one() {
 
 // ---- The pool's rules (crates/engine/src/pool.rs, module docs) ----
 
-use crate::pool::{Context, Cut, Kind, Pool, Rank, Reply, Shared, Task, Work};
+use crate::pool::{Context, Cut, Kind, Pool, Rank, Reply, Task, Work};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
-type Step = Box<dyn FnMut(&Arc<Shared>) + Send>;
+type Step = Box<dyn for<'a> FnMut(&crate::pool::Hand<'a>) + Send>;
 
 /// Work whose parts a test writes: each part runs the next step.
 struct Scripted {
@@ -317,9 +317,9 @@ impl Work<Context> for Scripted {
         self.bytes
     }
 
-    fn part(&mut self, _: &Context, pool: &Arc<Shared>) -> bool {
+    fn part(&mut self, _: &Context, hand: &crate::pool::Hand<'_>) -> bool {
         if let Some(mut step) = self.steps.pop_front() {
-            step(pool);
+            step(hand);
         }
         !self.steps.is_empty()
     }
@@ -432,8 +432,8 @@ fn tasks_with_bytes_at_a_tight_limit_all_end() {
                     let steps = (0..1 + n % 4)
                         .map(|_| {
                             let hand = hand.clone();
-                            Box::new(move |pool: &Arc<Shared>| {
-                                let _ = hand.send(crate::pool::hold(pool, bytes));
+                            Box::new(move |part: &crate::pool::Hand<'_>| {
+                                let _ = hand.send(crate::pool::hold(part, bytes));
                             }) as Step
                         })
                         .collect();
@@ -458,4 +458,27 @@ fn tasks_with_bytes_at_a_tight_limit_all_end() {
         );
         assert_eq!(threads, workers + 1);
     }
+}
+
+/// A part handed to a writer is counted once: the bytes its task was
+/// counted for while the part ran are the writer's from the hand-over, and
+/// are let go when the writer is done with them.
+#[test]
+fn a_part_handed_to_a_writer_is_counted_once() {
+    let t = Tested::new(2, 100);
+    let (handed, parts) = channel::<polylogue_store::InFlight>();
+    let (go, going) = channel::<()>();
+    let step: Step = Box::new(move |hand: &crate::pool::Hand<'_>| {
+        let _ = handed.send(crate::pool::hold(hand, 10));
+        let _ = going.recv();
+    });
+    t.queue(t.task(1, Kind::Other, parse_rank(false, 1), 10, vec![step]));
+    let part = parts.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert_eq!(t.pool.figures().0, 10, "the part runs after its hand-over");
+    go.send(()).unwrap();
+    let ended = t.ends.lock().unwrap().recv_timeout(Duration::from_secs(60));
+    assert_eq!(ended.unwrap(), (1, None));
+    assert_eq!(t.pool.figures().0, 10, "the writer holds the part");
+    drop(part);
+    assert_eq!(t.pool.figures().0, 0);
 }

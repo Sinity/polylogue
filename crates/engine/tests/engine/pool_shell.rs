@@ -82,7 +82,7 @@ mod sys {
 }
 
 use policy::{Kind, Rank};
-use shell::{Cut, Refused, Reply, Shell, Task, Work};
+use shell::{Cut, Hand, Refused, Reply, Shell, Task, Work};
 use shuttle::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -110,8 +110,10 @@ impl Work<()> for Counted {
         1
     }
 
-    fn part(&mut self, (): &(), _: &Arc<Shell<()>>) -> bool {
+    fn part(&mut self, (): &(), hand: &Hand<'_, ()>) -> bool {
         assert!(self.panics != Panics::Part, "a part panics");
+        // Its byte goes to a writer that is done with it at once.
+        drop(hand.hold(1));
         self.parts -= 1;
         self.parts > 0
     }
@@ -477,7 +479,7 @@ impl Work<()> for EndsAfter {
         1
     }
 
-    fn part(&mut self, (): &(), _: &Arc<Shell<()>>) -> bool {
+    fn part(&mut self, (): &(), _: &Hand<'_, ()>) -> bool {
         false
     }
 
@@ -498,7 +500,7 @@ impl Work<()> for Sets {
         1
     }
 
-    fn part(&mut self, (): &(), _: &Arc<Shell<()>>) -> bool {
+    fn part(&mut self, (): &(), _: &Hand<'_, ()>) -> bool {
         *self.0.0.lock().unwrap() = true;
         self.0.1.notify_all();
         false

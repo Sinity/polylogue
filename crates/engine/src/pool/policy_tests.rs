@@ -75,7 +75,7 @@ impl Spec {
             bytes: match self {
                 // A document longer than the limit.
                 Self::WalkedDocument => LIMIT + 1,
-                Self::Export => 0,
+                // A task that keeps what it made counts its whole length.
                 Self::Reparse => 2 + n % 3,
                 _ => 1,
             },
@@ -90,6 +90,9 @@ enum Event {
     Arrive(Spec),
     /// A free worker asks for work.
     Ask,
+    /// The `n`th task a worker holds hands its part to the writer before
+    /// the part ends.
+    Hand(usize),
     /// The part of the `n`th task a worker holds ends.
     PartEnds(usize),
     /// The writer is done with a part it held.
@@ -102,6 +105,7 @@ enum Event {
 enum Logged {
     Arrive(usize, Spec),
     Run(usize, Spec),
+    Hand(usize),
     End(usize),
     GoOn(usize),
     SetAside(usize),
@@ -113,6 +117,8 @@ struct Task {
     id: usize,
     spec: Spec,
     parts_left: u32,
+    /// Bytes its running part has handed to the writer.
+    handed: u64,
 }
 
 /// What is known of a task that waits and could run.
@@ -240,7 +246,8 @@ impl Model {
         if begun > self.workers * super::policy::BEGUN_PER_WORKER {
             self.fail(&format!("{begun} tasks are begun and not ended"));
         }
-        // What is counted is what running tasks and the writer hold: a
+        // What is counted is what running tasks and the writer hold, each
+        // byte once: a part handed to the writer is the writer's, and a
         // task that waits or is set aside holds nothing. Each of the two
         // sums is within the limit, or is one holder alone.
         for keeps in [false, true] {
@@ -248,7 +255,7 @@ impl Model {
                 .held
                 .iter()
                 .filter(|held| held.shape.keeps == keeps)
-                .map(|held| held.shape.bytes)
+                .map(|held| held.shape.bytes - held.task.handed)
                 .chain(
                     self.writer
                         .iter()
@@ -294,6 +301,7 @@ impl Model {
                     id,
                     spec,
                     parts_left: spec.parts(),
+                    handed: 0,
                 };
                 assert!(self.policy.arrive(task, shape).is_ok());
             }
@@ -319,6 +327,21 @@ impl Model {
                     }
                 }
             }
+            Event::Hand(n) => {
+                if self.held.is_empty() {
+                    return;
+                }
+                let n = n % self.held.len();
+                let held = &mut self.held[n];
+                if held.shape.keeps || held.task.handed > 0 {
+                    return;
+                }
+                let bytes = held.shape.bytes;
+                held.task.handed = bytes;
+                self.log.push(Logged::Hand(held.task.id));
+                self.policy.hold(bytes, bytes);
+                self.writer.push_back((false, bytes));
+            }
             Event::PartEnds(n) => {
                 if self.held.is_empty() {
                     return;
@@ -328,11 +351,14 @@ impl Model {
                 let id = held.task.id;
                 held.task.parts_left -= 1;
                 let (keeps, bytes) = (held.shape.keeps, held.shape.bytes);
-                if !keeps {
+                if !keeps && held.task.handed == 0 {
                     // The part goes to the writer.
-                    self.policy.hold(bytes);
+                    self.policy.hold(bytes, bytes);
                     self.writer.push_back((false, bytes));
+                    held.task.handed = bytes;
                 }
+                let handed = std::mem::take(&mut held.task.handed);
+                self.policy.handed(&mut held, handed);
                 if held.task.parts_left == 0 {
                     self.log.push(Logged::End(id));
                     self.done[id] = true;
@@ -431,7 +457,8 @@ fn random_event(random: &mut Seeded, arrivals: usize) -> Event {
             };
             Event::Arrive(spec)
         }
-        4..=6 => Event::Ask,
+        4 | 5 => Event::Ask,
+        6 => Event::Hand(random.below(8)),
         7 | 8 => Event::PartEnds(random.below(8)),
         _ => Event::Commit,
     }
@@ -441,6 +468,7 @@ fn random_event(random: &mut Seeded, arrivals: usize) -> Event {
 fn every_schedule(workers: usize, specs: &[Spec], depth: usize) {
     let mut events = vec![
         Event::Ask,
+        Event::Hand(0),
         Event::PartEnds(0),
         Event::PartEnds(1),
         Event::Commit,
@@ -547,7 +575,7 @@ fn of_two_tasks_of_one_rank_the_one_begun_goes_first() {
     assert!(policy.arrive(1, shape).is_ok());
     // Its next part does not fit beside what a writer holds: it is set
     // aside, behind the task that arrived meanwhile.
-    policy.hold(1);
+    policy.hold(1, 0);
     assert_eq!(policy.part_ended(&mut begun, 1), After::SetAside);
     assert!(policy.put_back(begun).is_ok());
     policy.release(1);
@@ -620,6 +648,7 @@ fn a_stop_refuses_everything() {
                 id: 99,
                 spec: Spec::Changed,
                 parts_left: 1,
+                handed: 0,
             },
             shape,
         );

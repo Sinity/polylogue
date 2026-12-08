@@ -14,7 +14,7 @@
 
 use crate::chain_names::{self, Names};
 use crate::import::exports;
-use crate::pool::{Context, Cut, Kind, Rank, Reply, Shared, Task, Work};
+use crate::pool::{Context, Cut, Hand, Kind, Rank, Reply, Task, Work};
 use crate::{EngineError, has_parse, read};
 use polylogue_model::{ChainFailure, HasCause as _, Json};
 use polylogue_sources::chain_names::SettleError;
@@ -89,15 +89,14 @@ impl Pending {
             input: input_key(pending.input, origin, pending.imported),
             origin,
             reparse,
-            // A document is read whole and an export one delivery at a
-            // time. Anything else holds one part: a re-parse's parts wait
-            // on disk for its one transaction.
-            // A re-parse counts whole from its first part until its
-            // transaction has committed: what it has staged waits with it.
-            first_bytes: match () {
-                () if export => 0,
-                () if whole || reparse => left,
-                () => left.min(chunk),
+            // A document is read whole. A parse that keeps what its parts
+            // made (an export its scan, a re-parse what it has staged)
+            // counts whole from its first part until a writer has committed
+            // what it made. Anything else holds one part.
+            first_bytes: if whole || export || reparse {
+                left
+            } else {
+                left.min(chunk)
             },
             export,
             state_at: pending.state.parsed_to(),
@@ -542,15 +541,15 @@ impl<'p> ChainParse<'p> {
             Some(Reading::Records(records)) => {
                 (self.chain.stored.saturating_sub(self.reached.at)).min(records.span)
             }
-            Some(Reading::Export(_)) => 0,
+            Some(Reading::Export(_)) => self.chain.first_bytes,
         }
     }
 
     /// Reads and hands over its next part. True when another part
     /// follows; false when the chain is read to its stored length or to a
     /// last record still being written, or the parse ended early.
-    pub(crate) fn part(&mut self, context: &Context, pool: &Arc<Shared>) -> bool {
-        match polylogue_model::caught(|| self.next_part(context, pool)) {
+    pub(crate) fn part(&mut self, context: &Context, hand: &Hand<'_>) -> bool {
+        match polylogue_model::caught(|| self.next_part(context, hand)) {
             Ok(Ok(more)) => more,
             Ok(Err(Ended(end))) => {
                 self.ended = Some(end);
@@ -575,7 +574,7 @@ impl<'p> ChainParse<'p> {
         }
     }
 
-    fn next_part(&mut self, context: &Context, pool: &Arc<Shared>) -> Result<bool, Ended> {
+    fn next_part(&mut self, context: &Context, hand: &Hand<'_>) -> Result<bool, Ended> {
         context.archive.stop().check()?;
         if self.reading.is_none() {
             self.begin(context)?;
@@ -590,7 +589,7 @@ impl<'p> ChainParse<'p> {
         } = self;
         let write = write.as_mut().expect("set when the parse began");
         match reading.as_mut().expect("set when the parse began") {
-            Reading::Records(records) => records.part(chain, context, pool, reached, write),
+            Reading::Records(records) => records.part(chain, context, hand, reached, write),
             Reading::Export(export) => {
                 let mut own = export.parser.take();
                 let parser = match export_parser {
@@ -805,7 +804,7 @@ impl Records {
         &mut self,
         chain: &Pending,
         context: &Context,
-        pool: &Arc<Shared>,
+        hand: &Hand<'_>,
         reached: &mut Reached,
         write: &mut Write,
     ) -> Result<bool, Ended> {
@@ -818,7 +817,7 @@ impl Records {
             // Each part handed over is counted until the writer is done
             // with it. A re-parse is counted whole, as the task it is.
             let held = match write {
-                Write::Extend { .. } => crate::pool::hold(pool, end - from),
+                Write::Extend { .. } => crate::pool::hold(hand, end - from),
                 Write::Reparse { .. } => InFlight::default(),
             };
             let started = std::time::Instant::now();
@@ -947,11 +946,12 @@ pub(crate) fn parse(
     chain: Pending,
     context: &Context,
     writer: &WriterSender,
-    pool: &Arc<Shared>,
+    pool: &Arc<crate::pool::Shared>,
     export_parser: Option<&mut dyn polylogue_sources::export::ExportParser>,
 ) -> Parsed {
     let mut parse = ChainParse::new(chain, writer.clone(), export_parser);
-    while parse.part(context, pool) {}
+    let hand = Hand::new(pool, 0);
+    while parse.part(context, &hand) {}
     parse.finish(None)
 }
 
@@ -966,8 +966,8 @@ impl Work<Context> for ParseTask {
         self.parse.bytes()
     }
 
-    fn part(&mut self, context: &Context, pool: &Arc<Shared>) -> bool {
-        self.parse.part(context, pool)
+    fn part(&mut self, context: &Context, hand: &Hand<'_>) -> bool {
+        self.parse.part(context, hand)
     }
 
     fn set_aside(&mut self) {

@@ -172,7 +172,7 @@ impl Engine {
     pub(super) fn step_new_index(
         &mut self,
         stopping: bool,
-        room_wanted: bool,
+        went_idle: bool,
     ) -> Result<(), EngineError> {
         let Some(new_index) = &mut self.new_index else {
             return Ok(());
@@ -234,7 +234,7 @@ impl Engine {
                     &self.pool,
                     false,
                     stopping,
-                    room_wanted,
+                    went_idle,
                     &mut Report::default(),
                     &mut Phases::unseen(),
                 )?;
@@ -261,10 +261,16 @@ impl Engine {
                     }
                     Some(finished) => {
                         finished.join().unwrap_or_else(|_| Err(worker_died()))?;
+                        polylogue_store::fault::check("index.new.finished", "")?;
                         // The archive may have moved meanwhile: the index
-                        // serves only holding all of it.
+                        // serves only holding all of it. A capture in
+                        // flight may have taken the serving writer and may
+                        // yet commit through it: the index serves once it
+                        // has ended, and capture starts nothing meanwhile.
                         let current = self.writer.archive_position();
-                        if !(current.index_covers(through) && through.index_covers(&current)) {
+                        if !(current.index_covers(through) && through.index_covers(&current))
+                            || !capture.in_flight.is_empty()
+                        {
                             *through = current;
                             *moved += 1;
                             return Ok(false);

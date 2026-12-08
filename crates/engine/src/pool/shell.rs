@@ -43,10 +43,10 @@ pub(crate) trait Work<C>: Send {
     /// The bytes its next part holds while it runs.
     fn bytes(&self) -> u64;
 
-    /// Does its next part, with `pool` to count what it hands on. True
+    /// Does its next part, with `hand` to count what it hands on. True
     /// when another part follows that does more than end the task: the
     /// pool may then run that part later, on any worker.
-    fn part(&mut self, context: &C, pool: &Arc<Shell<C>>) -> bool;
+    fn part(&mut self, context: &C, hand: &Hand<C>) -> bool;
 
     /// Lets go of what it holds only to save work between two parts (an
     /// open reader with its buffers): it is not counted while the task
@@ -142,6 +142,41 @@ pub(crate) struct Shell<C> {
     around: Around,
     /// Told each time a task's result has been given to its owner.
     answered: Box<dyn Fn() + Send + Sync>,
+}
+
+/// What a running part hands to a writer through: the bytes it hands are
+/// counted until the writer is done with them, and those its part was
+/// counted for move to the writer instead of being counted twice.
+pub(crate) struct Hand<'a, C> {
+    shell: &'a Arc<Shell<C>>,
+    /// Bytes the part was counted for and has not handed on.
+    part: std::cell::Cell<u64>,
+    /// Bytes it handed on of those.
+    handed: std::cell::Cell<u64>,
+}
+
+impl<'a, C: Send + Sync + 'static> Hand<'a, C> {
+    /// For a part counted for `part` bytes; a test running work outside a
+    /// worker passes 0.
+    pub(crate) fn new(shell: &'a Arc<Shell<C>>, part: u64) -> Self {
+        Self {
+            shell,
+            part: std::cell::Cell::new(part),
+            handed: std::cell::Cell::new(0),
+        }
+    }
+
+    /// Counts `bytes` handed to a writer until what is returned is dropped.
+    pub(crate) fn hold(&self, bytes: u64) -> Counted<C> {
+        let of_part = bytes.min(self.part.get());
+        self.part.set(self.part.get() - of_part);
+        self.handed.set(self.handed.get() + of_part);
+        locked(&self.shell.state).policy.hold(bytes, of_part);
+        Counted {
+            shell: Arc::clone(self.shell),
+            bytes,
+        }
+    }
 }
 
 /// Bytes of a part a writer holds, counted until this is dropped.
@@ -512,20 +547,10 @@ impl<C: Send + Sync + 'static> Shell<C> {
         true
     }
 
-    /// Counts `bytes` of a part handed to a writer, until what is
-    /// returned is dropped.
-    pub(crate) fn hold(self: &Arc<Self>, bytes: u64) -> Counted<C> {
-        self.state().policy.hold(bytes);
-        Counted {
-            shell: Arc::clone(self),
-            bytes,
-        }
-    }
-
-    /// Whether a worker found, since this was last asked, that the next
-    /// task does not fit beside what the writers hold.
-    pub(crate) fn wants_room(&self) -> bool {
-        self.state().policy.wants_room()
+    /// Whether nothing runs, waits or is held: no part is coming to a
+    /// writer.
+    pub(crate) fn idle(&self) -> bool {
+        self.state().policy.idle()
     }
 }
 
@@ -596,14 +621,25 @@ fn work<C: Send + Sync + 'static>(
         // lock that releases its bytes, so no other worker sees room that
         // the task's next part takes.
         let ended_as = loop {
+            // A task that keeps what it made is counted whole apart from
+            // the parts it hands on.
+            let hand = Hand::new(
+                shell,
+                if held.shape.keeps {
+                    0
+                } else {
+                    held.shape.bytes
+                },
+            );
             let more = {
                 let work = &mut held.task.work;
                 catch_unwind(AssertUnwindSafe(|| {
-                    let more = work.part(&shell.context, shell);
+                    let more = work.part(&shell.context, &hand);
                     (more, work.bytes())
                 }))
             };
             let mut state = shell.state();
+            state.policy.handed(&mut held, hand.handed.get());
             let next = match more {
                 Err(panic) => {
                     let cut = Cut::Panicked(panic_text(&panic));

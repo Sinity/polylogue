@@ -165,7 +165,7 @@ impl crate::pool::Work<crate::pool::Context> for RolloutWork {
         0
     }
 
-    fn part(&mut self, context: &crate::pool::Context, _: &Arc<crate::pool::Shared>) -> bool {
+    fn part(&mut self, context: &crate::pool::Context, _: &crate::pool::Hand<'_>) -> bool {
         if let Some(rollout) = self.rollout.take() {
             let waited = self.queued.elapsed().as_secs_f64();
             let mut stored = rollout.run(context);

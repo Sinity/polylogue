@@ -171,18 +171,20 @@ impl Engine {
         } else if captures {
             again = self.capture.step(&self.pool, report, &mut self.phases)?;
         }
-        // Whether a task waits for room that a writer's commit makes: each
-        // catch-up tells its own writer, whichever holds the bytes.
-        let room_wanted = self.pool.wants_room();
+        // The pool has just become idle: no part is coming to the writers,
+        // and each catch-up tells its own.
+        let idle = self.pool.idle();
+        let went_idle = idle && !self.pool_idle;
+        self.pool_idle = idle;
         self.catch_up.step(
             &self.pool,
             self.new_index.is_some(),
             stopping,
-            room_wanted,
+            went_idle,
             report,
             &mut self.phases,
         )?;
-        self.step_new_index(stopping, room_wanted)?;
+        self.step_new_index(stopping, went_idle)?;
         // The step above may have begun holding capture.
         let held = self.new_index_holds_capture();
         let waiting = !stopping

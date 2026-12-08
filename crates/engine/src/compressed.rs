@@ -480,9 +480,9 @@ impl RolloutCapture {
         // The writer of the index that serves now, taken where the bytes
         // are handed over: the comparison above can take minutes, and an
         // index selected meanwhile has another writer.
-        let reply = serving
-            .writer()
-            .enqueue_group(group, polylogue_store::writer::Waits::Sender)?;
+        let writer = serving.writer();
+        polylogue_store::fault::check("capture.writer_taken", &path.to_string_lossy())?;
+        let reply = writer.enqueue_group(group, polylogue_store::writer::Waits::Sender)?;
         Ok(Some((
             RolloutCaptureState {
                 added,

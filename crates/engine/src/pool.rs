@@ -68,10 +68,14 @@ impl Context {
 /// The pool's threads and queue, as tasks see it.
 pub(crate) type Shared = shell::Shell<Context>;
 
+/// What a running part hands its parts to a writer through.
+pub(crate) type Hand<'a> = shell::Hand<'a, Context>;
+
 /// Counts `bytes` of a part handed to a writer, until the writer is done
-/// with it.
-pub(crate) fn hold(pool: &Arc<Shared>, bytes: u64) -> InFlight {
-    let counted = pool.hold(bytes);
+/// with it. The bytes the running part was counted for are the writer's
+/// from here, not counted twice.
+pub(crate) fn hold(hand: &Hand<'_>, bytes: u64) -> InFlight {
+    let counted = hand.hold(bytes);
     InFlight::new(move || drop(counted))
 }
 
@@ -105,9 +109,9 @@ impl Work<Context> for Named {
         self.work.bytes()
     }
 
-    fn part(&mut self, context: &Context, pool: &Arc<Shared>) -> bool {
+    fn part(&mut self, context: &Context, hand: &Hand<'_>) -> bool {
         let _doing = polylogue_store::activity::doing_on(self.doing.0, self.doing.1.clone());
-        self.work.part(context, pool)
+        self.work.part(context, hand)
     }
 
     fn set_aside(&mut self) {
@@ -256,13 +260,12 @@ impl Pool {
         });
     }
 
-    /// Whether a task has waited, since this was last asked, for room that
-    /// only a writer's commit makes: parts handed over are counted until
-    /// their writer is done with them, and a writer holds what nobody
-    /// waits for until more comes or a while has passed. The loop then
-    /// tells its writers that nothing more is coming.
-    pub(crate) fn wants_room(&self) -> bool {
-        self.shared.wants_room()
+    /// Whether nothing runs, waits or is held: no part is coming to the
+    /// writers, and the loop tells them so once, as the pool becomes idle.
+    /// A task that waits for room is not such a case: the writers make
+    /// room as they write what they hold, which ends no batch.
+    pub(crate) fn idle(&self) -> bool {
+        self.shared.idle()
     }
 
     /// At a stop: ends the tasks that wait, each answered as stopped, and
