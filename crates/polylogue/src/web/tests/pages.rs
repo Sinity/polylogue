@@ -95,7 +95,7 @@ fn finite_http_changes_are_authenticated_and_resume_only_from_complete() {
         let position = lines.last().unwrap()["position"].as_str().unwrap();
         let path = format!(
             "/api/v1/dev/feed?after={}",
-            polylogue_render::html::encode_path_segment(position)
+            web_shell::encode_url_component(position)
         );
         let (status, _, body) = send(&r, authed(get(&path)).body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -146,7 +146,7 @@ fn changed_generation_refuses_content_continuation_and_replaces_change_populatio
         assert!(body.contains("stale_cursor"));
         let url = format!(
             "/api/v1/dev/feed?after={}",
-            polylogue_render::html::encode_path_segment(position)
+            web_shell::encode_url_component(position)
         );
         let (status, _, body) = send(&r, authed(get(&url)).body(Body::empty()).unwrap()).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -311,7 +311,7 @@ fn exact_reference_routes_do_not_substitute_prefixes_or_current_note_revisions()
     rt().block_on(async {
         let (status, _, body) = send_html(
             &r,
-            &format!("/a/{}", polylogue_render::html::encode_path_segment(&exact)),
+            &format!("/a/{}", web_shell::encode_url_component(&exact)),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -420,7 +420,7 @@ fn message_urls_read_literal_ids_without_resolving_source_rows() {
     let r = reader();
     let id = "claude-code:slash\\tab\tline\nquote\"AKIAIOSFODNN7EXAMPLE";
     rt().block_on(async {
-        let path = format!("/m/{}", polylogue_render::html::encode_path_segment(id));
+        let path = format!("/m/{}", web_shell::encode_url_component(id));
         let (status, _, body) = send_html(&r, &path).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     });
@@ -466,8 +466,8 @@ fn live_initial_queries_page_through_the_real_http_api() {
                     .iter()
                     .map(|(k, v): &(String, String)| format!(
                         "{}={}",
-                        polylogue_render::html::encode_path_segment(k),
-                        polylogue_render::html::encode_path_segment(v)
+                        web_shell::encode_url_component(k),
+                        web_shell::encode_url_component(v)
                     ))
                     .collect::<Vec<_>>()
                     .join("&")

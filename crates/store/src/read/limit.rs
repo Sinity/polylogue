@@ -124,6 +124,8 @@ pub struct ReadLimit {
     deadline: Option<Instant>,
     /// An earlier stop set after the limit was made, shared by its clones.
     earlier: Arc<Mutex<Option<Instant>>>,
+    /// When work the answer can go without must end: see [`Self::optional_until`].
+    optional_until: Option<Instant>,
     steps: Arc<AtomicU64>,
     stages: Arc<Mutex<ReadStages>>,
     statements: Arc<Mutex<Vec<StatementCost>>>,
@@ -150,12 +152,26 @@ impl ReadLimit {
         Self {
             deadline,
             earlier: Default::default(),
+            optional_until: None,
             cancellation,
             steps: Arc::new(AtomicU64::new(0)),
             stages: Default::default(),
             statements: Default::default(),
             scopes: Default::default(),
         }
+    }
+
+    /// The same limit whose optional work ends at `at`.
+    pub fn with_optional_until(mut self, at: Instant) -> Self {
+        self.optional_until = Some(at);
+        self
+    }
+
+    /// When work the answer can go without (a listing's exact count) must
+    /// end so that the answer stays inside its latency class; `None` when
+    /// the caller chose the deadline, and the deadline alone bounds it.
+    pub fn optional_until(&self) -> Option<Instant> {
+        self.optional_until
     }
 
     /// When this request's reads stop, when they have a deadline.

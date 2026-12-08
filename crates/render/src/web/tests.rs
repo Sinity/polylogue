@@ -81,18 +81,22 @@ fn typed_page_shares_the_frame_and_says_what_is_missing() {
         json!({"selection":"session:test:session","view":"transcript","cursor":"old"}),
         "synthetic",
     );
-    let output = read(&page(), &table, &request, |_| Ok("/rows".into())).unwrap();
+    let output = read(&page(), &table, &request, |_| Ok("/rows".into()))
+        .unwrap()
+        .render(&maud::html! { "strip words" });
     assert!(output.contains("/assets/shell.js"));
     assert!(output.contains("/assets/tokens.css"));
     assert!(output.contains("&lt;script&gt;"));
     assert!(!output.contains("<script>archived"));
-    assert!(output.contains("<span data-state=\"behind\">Catching up</span>"));
+    // The strip carries the daemon's status words, as its caller read them.
+    assert!(output.contains("role=\"status\">strip words<"), "{output}");
+    assert!(output.contains("data-state=\"behind\""));
     assert!(output.contains("3 texts are not in the search index yet"));
     assert!(output.contains("polylogue read --request"));
     assert!(output.contains("Read view"));
 }
 #[test]
-fn a_page_over_current_data_says_up_to_date_and_no_notice() {
+fn a_page_over_current_data_shows_no_notice() {
     let request = RunnableRequest::new(
         "read",
         json!({"selection":"session:test:session","view":"transcript"}),
@@ -100,8 +104,9 @@ fn a_page_over_current_data_says_up_to_date_and_no_notice() {
     );
     let mut current = page();
     current.snapshot.missing.clear();
-    let output = read(&current, &read_table(), &request, |_| Ok("/rows".into())).unwrap();
-    assert!(output.contains("<span data-state=\"current\">Up to date</span>"));
+    let output = read(&current, &read_table(), &request, |_| Ok("/rows".into()))
+        .unwrap()
+        .render(&maud::html! { "strip words" });
     assert!(!output.contains("data-state=\"behind\""));
 }
 #[test]
@@ -133,7 +138,7 @@ fn continuation_links_use_service_calls_instead_of_template_cursor_state() {
             )
         },
     });
-    let output = navigation(&page, &read_table()).unwrap().into_string();
+    let output = paging(&page, &read_table()).unwrap().into_string();
     assert_eq!(
         output,
         "<nav class=\"paging\" aria-label=\"Content pages\"><a href=\"/api/v1/read?operation=read&amp;arguments=%7B%22selection%22%3A%22session%3Atest%3Asession%22%7D&amp;request_id=synthetic&amp;cursor=sealed\" rel=\"next\">Next</a></nav>"
@@ -250,7 +255,9 @@ fn copied_current_invocation_preserves_controls_as_valid_json_escapes() {
         json!({"selection":"messages where text:'\u{9b}\u{202e}'","view":"transcript"}),
         "synthetic",
     );
-    let output = read(&page(), &table, &request, |_| Ok("/rows".into())).unwrap();
+    let output = read(&page(), &table, &request, |_| Ok("/rows".into()))
+        .unwrap()
+        .render(&maud::html! { "strip words" });
     assert!(!output.contains('\u{9b}'));
     assert!(!output.contains('\u{202e}'));
     assert!(output.contains("\\u009b"));
@@ -287,6 +294,31 @@ fn copied_current_invocation_preserves_controls_as_valid_json_escapes() {
     assert_eq!(words[0], "polylogue");
     let parsed = table.parse_cli(&words[1..], "unused").unwrap();
     assert_eq!(parsed.request, request);
+    // The MCP call beside it is the tool's name and arguments that parse
+    // back to the same request.
+    let call = output
+        .split("data-copy=\"")
+        .skip(1)
+        .find_map(|attribute| {
+            let decoded = attribute
+                .split_once('"')?
+                .0
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&amp;", "&");
+            let target: Value = serde_json::from_str(&decoded).ok()?;
+            (target["forms"][0]["label"] == "MCP call")
+                .then(|| target["forms"][0]["text"].as_str().unwrap().to_owned())
+        })
+        .expect("page MCP call copy target");
+    let (tool, arguments) = call.split_once(' ').unwrap();
+    let arguments: Value = serde_json::from_str(arguments).unwrap();
+    assert_eq!(
+        table.parse_mcp_call(tool, arguments).unwrap().arguments,
+        request.arguments
+    );
 }
 
 /// The view links of a page whose header is `target` of `kind`, read in `view`.
@@ -303,7 +335,8 @@ fn offered_views(target: &str, kind: HeaderKind, view: View) -> Vec<String> {
     let output = read(&page, &read_table(), &request, |view| {
         Ok(format!("/view/{view}"))
     })
-    .unwrap();
+    .unwrap()
+    .render(&maud::html! {});
     output
         .split("href=\"/view/")
         .skip(1)
@@ -373,7 +406,9 @@ fn the_query_field_shows_the_selection_as_sent_and_only_a_session_has_places() {
         json!({"selection": "messages where \"rate limit\"", "view": "transcript"}),
         "synthetic",
     );
-    let output = read(&page(), &read_table(), &request, |_| Ok("/rows".into())).unwrap();
+    let output = read(&page(), &read_table(), &request, |_| Ok("/rows".into()))
+        .unwrap()
+        .render(&maud::html! { "strip words" });
     assert!(
         output.contains("value=\"messages where &quot;rate limit&quot;\""),
         "{output}"
@@ -386,6 +421,8 @@ fn the_query_field_shows_the_selection_as_sent_and_only_a_session_has_places() {
     );
     let mut message = page();
     message.document.header.target = "message:test:session:message".into();
-    let output = read(&message, &read_table(), &request, |_| Ok("/rows".into())).unwrap();
+    let output = read(&message, &read_table(), &request, |_| Ok("/rows".into()))
+        .unwrap()
+        .render(&maud::html! { "strip words" });
     assert!(!output.contains("read-jumps"), "{output}");
 }

@@ -6,6 +6,7 @@
 pub(crate) mod act;
 pub(crate) mod annotate;
 pub(crate) mod brief;
+pub(crate) mod page;
 pub(crate) mod read;
 pub(crate) mod resume;
 pub(crate) mod save;
@@ -314,7 +315,7 @@ pub(crate) fn undo_line(
         all: committed.len() > 1,
         ..Default::default()
     };
-    let request = crate::client::request(
+    let request = command_surface::RunnableRequest::new(
         "rows",
         serde_json::to_value(rows).map_err(Failure::internal)?,
         format!("{request_id}-undo"),

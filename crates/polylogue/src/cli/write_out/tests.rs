@@ -39,7 +39,6 @@ fn deliver(destination: &Path, failed: bool) -> Result<u8, OutputError> {
             "--to".into(),
             destination.to_str().unwrap().into(),
         ],
-        &Default::default(),
         true,
     )
     .unwrap();
@@ -177,7 +176,7 @@ fn observe_stream_line(
     .unwrap();
     let startup = crate::config::Startup::for_test(engine, &root.join("archive"));
     let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
-    let parsed = super::super::line::parse(&words, &Default::default(), true).unwrap();
+    let parsed = super::super::line::parse(&words, true).unwrap();
     let mut bytes = Vec::new();
     for (event, data) in events {
         crate::protocol::stream::event(&mut bytes, event, data).unwrap();
@@ -435,7 +434,6 @@ fn a_client_read_deadline_keeps_the_timeout_and_next_request() {
             "--deadline".into(),
             "200".into(),
         ],
-        &Default::default(),
         false,
     )
     .unwrap();

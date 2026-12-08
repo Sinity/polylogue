@@ -15,6 +15,9 @@ impl Verb for Save {
     const ROWS: RowRule = RowRule::Any;
     const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(step: SaveStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
+        if on_page(&step)? {
+            return super::page::save(&step, selection, call);
+        }
         check(&step, selection)?;
         let rows = selection
             .query_text()
@@ -61,6 +64,17 @@ impl Verb for Save {
     }
 
     fn would(step: &SaveStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
+        if on_page(step)? {
+            return Ok(format!(
+                "would place {} on {}",
+                if step.live {
+                    "the question as a query slot".into()
+                } else {
+                    selection.described()
+                },
+                step.name.as_deref().unwrap_or_default()
+            ));
+        }
         check(step, selection)?;
         Ok(match &step.name {
             Some(name) if step.watch => {
@@ -73,6 +87,18 @@ impl Verb for Save {
             None => format!("would keep {}", selection.described()),
         })
     }
+}
+
+/// Whether the step places rows on a page (`save page:NAME`). The options
+/// that place belong to it alone.
+fn on_page(step: &SaveStep) -> Result<bool, Failure> {
+    let page = step.places();
+    if !page && let Some(option) = super::page::save_options(step) {
+        return Err(Failure::bad_request(format!(
+            "save --{option} places rows on a page: save page:NAME --{option}"
+        )));
+    }
+    Ok(page)
 }
 
 fn check(step: &SaveStep, selection: &Selection) -> Result<(), Failure> {
@@ -110,17 +136,6 @@ fn check(step: &SaveStep, selection: &Selection) -> Result<(), Failure> {
         }
     }
 
-    if step
-        .name
-        .as_deref()
-        .is_some_and(|name| name.starts_with("page:"))
-    {
-        return Err(crate::protocol::not_built(
-            "save page:NAME",
-            "saved-queries.md#saving-to-a-page",
-        )
-        .into());
-    }
     if let Some(name) = &step.name
         && !polylogue_model::annotation::policy::valid_saved_name(name)
     {

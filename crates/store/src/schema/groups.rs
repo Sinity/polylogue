@@ -1,7 +1,8 @@
 //! The index's table groups. Each group's identity is its normalized SQL and
 //! its rule version, kept in meta `group_versions`. Opening compares them
 //! and drops and recreates a group whose identity differs, with the groups
-//! that depend on it, queueing their recompute in meta `recompute_queue`.
+//! that depend on it, queueing their recompute in meta `recompute_queue`;
+//! a changed `base` or `parse` group starts an empty index instead.
 //! A stored index is never converted in place: what a group holds is
 //! computed again from the archive.
 //!
@@ -9,7 +10,6 @@
 //! holds the statement it is shown from, so the rows cannot be made again
 //! from other tables, only by parsing the chains again.
 use super::{FORMAT_ID, declared_rows, schema_rows, statement};
-use crate::ConnExt as _;
 use crate::Result;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -112,13 +112,6 @@ pub fn identity(group: &Group) -> GroupIdentity {
     }
 }
 
-/// Meta keys outside the groups that say how far a group's rows have taken
-/// in inputs.db: recreating the group starts its key over, so the rows are
-/// filled again from the first commit. The import members, their asset
-/// metadata and sidecars (`parse`) come from the import observations after
-/// this position; `repository` refills as its chains are parsed again.
-const GROUP_CURSORS: &[(&str, &str)] = &[("parse", crate::assets::IMPORT_SCAN)];
-
 const GROUP_VERSIONS: &str = "group_versions";
 /// Groups recreated empty whose rows the writer still has to recompute.
 pub const RECOMPUTE_QUEUE: &str = "recompute_queue";
@@ -163,8 +156,9 @@ pub enum GroupCheck {
     /// These groups were dropped, recreated empty and their identities
     /// written; their names are appended to meta `recompute_queue`.
     Recompute(Vec<&'static str>),
-    /// The base group differs, or the file names no groups: start empty.
-    BaseChanged,
+    /// The `base` or the `parse` group differs, or the file names no
+    /// groups: start an empty index.
+    StartEmpty,
 }
 
 /// A staged index must already have this release's schema and finished
@@ -189,33 +183,20 @@ pub(crate) fn prepared(conn: &Connection) -> Result<bool> {
 /// Brings an existing index's groups to this build's, in one transaction
 /// (layout/OPEN.md step 7). Never changes the base group.
 ///
-/// The groups recreated go whole, so their tables are dropped with foreign
-/// keys off: with them on, `DROP TABLE` first deletes every row one by one
-/// and checks each against the tables that reference it, a time quadratic
-/// in the index's size once those tables' indexes are dropped. What foreign
-/// keys would have caught is checked once instead: no table left in place
-/// refers to a recreated one with a row.
+/// A recreated group's tables are dropped with foreign keys as the
+/// connection has them: no table outside `parse` is named by a foreign key,
+/// so `DROP TABLE` deletes no row one by one first (it does for a table that
+/// others refer to, checking each row against them, a time quadratic in the
+/// index's size), and `parse` is never recreated in place.
 pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
-    let foreign_keys: bool = conn.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
-    if foreign_keys {
-        conn.pragma_update(None, "foreign_keys", false)?;
-    }
-    let checked = recreate_changed_groups(conn);
-    if foreign_keys {
-        conn.pragma_update(None, "foreign_keys", true)?;
-    }
-    checked
-}
-
-fn recreate_changed_groups(conn: &Connection) -> Result<GroupCheck> {
     let Some(stored) = crate::meta_get(conn, GROUP_VERSIONS)? else {
-        return Ok(GroupCheck::BaseChanged);
+        return Ok(GroupCheck::StartEmpty);
     };
     let mut stored: BTreeMap<String, GroupIdentity> = serde_json::from_str(&stored)
         .map_err(|e| crate::StoreError::stored_data(format!("meta group_versions: {e}")))?;
     let base = &GROUPS[0];
     if stored.get(base.name) != Some(&identity(base)) {
-        return Ok(GroupCheck::BaseChanged);
+        return Ok(GroupCheck::StartEmpty);
     }
     if GROUPS
         .iter()
@@ -223,7 +204,6 @@ fn recreate_changed_groups(conn: &Connection) -> Result<GroupCheck> {
     {
         return Ok(GroupCheck::Current);
     }
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let mut recompute: BTreeSet<&'static str> = BTreeSet::new();
     for group in &GROUPS[1..] {
         let differs = stored.get(group.name) != Some(&identity(group));
@@ -231,6 +211,15 @@ fn recreate_changed_groups(conn: &Connection) -> Result<GroupCheck> {
             recompute.insert(group.name);
         }
     }
+    // Every group but `base` and `capture_facts` depends on `parse`, so
+    // recreating it leaves only rows computed again from inputs.db, while
+    // dropping its tables frees every page of most of the index, one by one
+    // (minutes at a few GB). An empty index file costs nothing and fills
+    // the same way.
+    if recompute.contains("parse") {
+        return Ok(GroupCheck::StartEmpty);
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let recompute: Vec<&'static str> = GROUPS
         .iter()
         .map(|g| g.name)
@@ -241,12 +230,8 @@ fn recreate_changed_groups(conn: &Connection) -> Result<GroupCheck> {
     }
     for name in &recompute {
         tx.execute_batch(group(name).sql)?;
-        for (_, key) in GROUP_CURSORS.iter().filter(|(owner, _)| owner == name) {
-            tx.execute("DELETE FROM meta WHERE key = ?1", [key])?;
-        }
     }
     drop_undeclared(&tx)?;
-    no_reference_into(&tx, &recompute)?;
     if recompute.contains(&"search") {
         // The full-text entries are keyed by text rows, and a recreated
         // text table numbers its rows from the start: the entries of the
@@ -275,43 +260,6 @@ fn recreate_changed_groups(conn: &Connection) -> Result<GroupCheck> {
     } else {
         GroupCheck::Recompute(recompute)
     })
-}
-
-/// Fails when a table outside the groups `recreated` refers to a table of
-/// theirs with a row: parents and children are recreated together, so only
-/// a group outside the dependency closure could, and its rows would name
-/// rows that are gone.
-fn no_reference_into(conn: &Connection, recreated: &[&'static str]) -> Result<()> {
-    let mut inside = BTreeSet::new();
-    for name in recreated {
-        for (kind, table, _) in group_objects(group(name))? {
-            if kind == "table" {
-                inside.insert(table);
-            }
-        }
-    }
-    for (kind, table, _) in schema_rows(conn, "main")? {
-        if kind != "table" || inside.contains(&table) {
-            continue;
-        }
-        let refers: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_list(?1)
-                 WHERE \"table\" IN (SELECT value FROM json_each(?2)))",
-            rusqlite::params![table, serde_json::to_string(&inside)?],
-            |r| r.get(0),
-        )?;
-        if refers
-            && conn.exists(
-                "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check(?1))",
-                [&table],
-            )?
-        {
-            return Err(crate::StoreError::stored_data(format!(
-                "table {table} refers to rows of a recreated index group"
-            )));
-        }
-    }
-    Ok(())
 }
 
 fn group(name: &str) -> &'static Group {

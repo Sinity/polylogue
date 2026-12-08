@@ -5,6 +5,7 @@ use crate::protocol::status::{
     CacheSummary, FiguresFrom, NotReadSince, PendingWrites, Prices, Version,
 };
 use polylogue_model::Timestamp;
+use polylogue_model::missing::{Missing, MissingKind};
 use polylogue_store::activity::{EstimateFrom, Stage, Unit};
 use polylogue_store::log::Record;
 use polylogue_store::read::{FileCount, FileCounts, FileState, SideFiles};
@@ -34,6 +35,13 @@ fn record(ms: i64, priority: Priority, text: &str) -> Record {
 /// A daemon that has caught up, with no figures read yet.
 fn answer() -> Answer {
     Answer {
+        // Each test's view composes the headline of the reply it draws.
+        headline: crate::protocol::status::Headline {
+            state: crate::protocol::status::HeadlineState::UpToDate,
+            words: "up to date".into(),
+            problems: Vec::new(),
+            line: "up to date".into(),
+        },
         archive: Some("/home/op/archive".into()),
         socket: None,
         web: None,
@@ -71,6 +79,7 @@ fn answer() -> Answer {
         quota_error: None,
         vectors: None,
         vectors_error: None,
+        embedding: None,
         verification: None,
         session_starts_without_context: None,
         pending_writes: PendingWrites {
@@ -186,6 +195,20 @@ fn view(style: TextStyle) -> View<'static> {
     }
 }
 
+/// The view of the reply the daemon finishes with these degraded reasons:
+/// it composes the headline from them, and the view draws it.
+fn render(status: &Answer, reasons: &[String], view: &View<'_>) -> String {
+    let mut status: Answer = serde_json::from_value(serde_json::to_value(status).unwrap()).unwrap();
+    status.headline =
+        crate::daemon::service::headline_of(&status, reasons.iter().cloned(), view.now_ms);
+    super::render(&status, view)
+}
+
+/// `status --line` of the reply the daemon finishes with these reasons.
+fn line(status: &Answer, reasons: &[String], now_ms: i64) -> String {
+    crate::daemon::service::headline_of(status, reasons.iter().cloned(), now_ms).line
+}
+
 /// The view, with the reply's degraded reasons as the daemon gives them:
 /// its problems, then the sentence of each missing item.
 fn plain(status: &Answer, problems: &[&str]) -> String {
@@ -201,6 +224,52 @@ fn plain(status: &Answer, problems: &[&str]) -> String {
             .map(Missing::sentence),
     );
     render(status, &reasons, &view(TextStyle::Plain))
+}
+
+/// The embedding fill: what it is doing, what the month has cost, and each
+/// model's free tokens with whether they are stated or only assumed.
+#[test]
+fn the_embedding_fill_shows_its_spending_and_what_it_assumes() {
+    use crate::embeddings::spending::{Account, ModelAccount};
+    let mut status = answer();
+    let model = |name: &str, sent, free, stated, left| ModelAccount {
+        model: name.into(),
+        tokens_sent: sent,
+        free_tokens: free,
+        free_tokens_stated: stated,
+        free_tokens_left: left,
+        price_per_mtok: None,
+    };
+    status.embedding = Some(crate::daemon::embedding::Status {
+        provider: "voyage".into(),
+        model: "voyage-4-large".into(),
+        state: "paused".into(),
+        reason: Some("the embedding limit of $2.00 is reached".into()),
+        spending: Some(Account {
+            month: "2026-12".into(),
+            spent: polylogue_model::money::Amount(2_000_000_000),
+            limit: polylogue_model::money::Amount(2_000_000_000),
+            models: vec![
+                model("voyage-4-large", 126_000_000, 197_000_000, true, 71_000_000),
+                model("voyage-4-lite", 300_000_000, 200_000_000, false, 0),
+            ],
+        }),
+        vectors_stored: 1_350_000,
+        texts_refused: 2,
+        tokens_sent: 426_000_000,
+        requests: 4_100,
+    });
+    let text = plain(&status, &[]);
+    for line in [
+        "embedding with voyage voyage-4-large: paused · 1.35M vectors stored since the start\n",
+        "embedding paused: the embedding limit of $2.00 is reached\n",
+        "embedding spending in 2026-12: $2.00 of the $2.00 limit, beyond the free tokens\n",
+        "embedding free tokens, voyage-4-large: 71.00M left of 197.00M stated (126.00M sent)\n",
+        "embedding free tokens, voyage-4-lite: 0 left of 200.00M assumed, not stated (300.00M sent)\n",
+        "state an account's free tokens: `polylogue set embed.free_tokens.MODEL N`\n",
+    ] {
+        assert!(text.contains(line), "{line}\nis not in\n{text}");
+    }
 }
 
 /// Caught up and idle: what can be read, what happened to every stored

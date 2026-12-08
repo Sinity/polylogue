@@ -21,7 +21,7 @@ pub(crate) fn tool_call(operation: &str, arguments: Value, request_id: &str) -> 
         .into_iter()
         .find(|tool| tool.access() == access)
         .unwrap();
-    let request = crate::client::request(operation, arguments, request_id.into());
+    let request = command_surface::RunnableRequest::new(operation, arguments, request_id);
     let mut call = crate::commands::declarations().mcp_call(&request).unwrap();
     call["name"] = json!(tool.name());
     call
@@ -295,6 +295,7 @@ fn tools_answer_with_the_daemon_and_refuse_bad_calls() {
 pub(crate) mod read_pages;
 
 mod events;
+mod pages;
 
 mod explain;
 

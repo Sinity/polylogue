@@ -38,8 +38,8 @@ impl Sandbox {
     /// test that lays out its own home.
     pub fn with_home(root: &Path, home: &Path, config: &Path) -> io::Result<Self> {
         // A port the kernel gave out as free. Should another process take it
-        // before the daemon binds it, the daemon serves without its web
-        // reader and says so; nothing else depends on the port.
+        // before the daemon binds it, the daemon waits for it and says so;
+        // nothing else depends on the port.
         let listen = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
         Ok(Self {
             root: std::path::absolute(root)?,

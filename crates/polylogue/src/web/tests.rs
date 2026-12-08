@@ -176,9 +176,7 @@ fn assert_read_command(html: &str, selection: &str) {
         .map(|word| String::from_utf8(word.to_vec()).unwrap())
         .collect::<Vec<_>>();
     assert_eq!(words[0], "polylogue");
-    let parsed =
-        crate::cli::line::parse(&words[1..], &crate::cli::line::SavedNames::default(), false)
-            .unwrap();
+    let parsed = crate::cli::line::parse(&words[1..], false).unwrap();
     let request = crate::cli::run_line::request(&parsed).unwrap();
     assert_eq!(request.operation, "rows");
     let rows: crate::protocol::line::Rows = serde_json::from_value(request.arguments).unwrap();
@@ -392,6 +390,7 @@ fn a_blank_search_returns_to_the_overview() {
 fn pages_and_api_never_carry_the_archive_path() {
     let r = reader();
     let root = r.web.daemon.archive.root.to_string_lossy().into_owned();
+    r.w.wait_for(|status| status["caught_up"] == true);
     rt().block_on(async {
         let req = authed(get("/api/v1/status")).body(Body::empty()).unwrap();
         let (s, _, body) = send(&r, req).await;
@@ -400,6 +399,12 @@ fn pages_and_api_never_carry_the_archive_path() {
         assert!(v.get("archive").is_none(), "{body}");
         assert!(!body.contains(&root), "{body}");
         assert_eq!(v["store"]["messages"], 1);
+        // The headline the daemon composed, as the socket gives it.
+        let socket = crate::test_answers::ok(
+            crate::test_daemon::Call::new("status", serde_json::json!({})).answer(&r.web.daemon),
+        );
+        assert!(v["headline"]["line"].is_string(), "{body}");
+        assert_eq!(v["headline"], socket["headline"], "{body}");
         let (_, _, page) = send(&r, authed(get("/")).body(Body::empty()).unwrap()).await;
         assert!(!page.contains(&root));
         assert!(page.contains("/s/claude-code%3As1"), "{page}");
@@ -846,7 +851,7 @@ fn day_page_equals_month_day_query() {
         .await;
         assert_eq!(status, StatusCode::OK, "{html}");
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
-        let link = format!("/s/{}", polylogue_render::html::encode_path_segment(&id));
+        let link = format!("/s/{}", web_shell::encode_url_component(&id));
         let queries = crate::web::pages::day_queries(date.parse().unwrap());
         for query in [&queries[0], &queries[3]] {
             let listed = rows(query.clone());
@@ -1120,6 +1125,7 @@ fn priced_usage_and_drilldown_keep_selected_sessions() {
 }
 
 mod documents;
+mod frame;
 
 mod pages;
 
@@ -1132,7 +1138,7 @@ mod stops;
 mod tls;
 
 fn read_url(target: &str, extra: &[(&str, &str)]) -> String {
-    let encode = polylogue_render::html::encode_path_segment;
+    let encode = web_shell::encode_url_component;
     let mut path = format!("/api/v1/rows?steps=read&selection={}", encode(target));
     for (key, value) in extra {
         path.push('&');

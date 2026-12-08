@@ -63,7 +63,7 @@ The daemon answers each request from its own readers over the index, in the inte
 - **Saved queries:** the current authored names, then the built-in ones no authored name replaces, each with its text, its parameters and the fields a query over its rows can name; two current definitions of one name are marked ambiguous.
 - **Saved results:** by name or ID, with unit and row count, and their row and match fields.
 - **Settings:** the declared keys and the keys set in the archive, with each key's current value, then the key's allowed values.
-- **First words:** a single plain word shaped like a saved name is a saved query when completing `query:WORD` offers it; the CLI asks once before running the line ([interfaces.md](interfaces.md#the-first-word)).
+- **First words:** a single plain word that names a saved query is that saved query; the daemon decides when it reads the line's selection, so the candidates under **saved queries** are the words it will read that way ([interfaces.md](interfaces.md#the-first-word)).
 
 The budget is the 50 ms per keystroke of the completion class, process start and the socket round trip included. To record callback latencies on synthetic data, with the daemon up and down:
 

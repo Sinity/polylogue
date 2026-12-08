@@ -96,8 +96,8 @@ fn record_and_bundle_names_keep_their_wire_bytes() {
         FieldType::ALL,
         r#"["string","integer","number","boolean","enum"]"#,
     );
-    matches_wire(Layout::ALL, r#"["linear","board","wiki","table"]"#);
-    matches_wire(SlotMode::ALL, r#"["follow","fixed"]"#);
+    matches_wire(Layout::ALL, r#"["linear","board","table"]"#);
+    matches_wire(SlotMode::ALL, r#"["current","fixed"]"#);
     matches_wire(Outcome::ALL, r#"["solved","partial","abandoned"]"#);
     matches_wire(AttachmentDirection::ALL, r#"["unknown","input","output"]"#);
     matches_wire(

@@ -190,8 +190,9 @@ fn three_valued_filters_partition() {
     assert!(hasnt.is_disjoint(&unknown), "{hasnt:?} {unknown:?}");
 }
 
-/// Defaults are bound once. A condition every row satisfies,
-/// nested where it is not a top-level condition, leaves the rows unchanged.
+/// Defaults are bound once, from the selection's top-level conditions. A
+/// condition every row satisfies, nested where it is not a top-level
+/// condition, leaves the rows unchanged.
 #[test]
 fn a_nested_condition_does_not_drop_a_default() {
     let w = Morrow::build(MorrowSet::Main);
@@ -216,8 +217,14 @@ fn a_nested_condition_does_not_drop_a_default() {
         count("tool_calls where (action:shell OR NOT action:shell) action:* | agg count"),
         every_call
     );
-    // A later `| where` narrows the bound rows; it binds no default again.
-    assert_eq!(count("tool_calls | where action:* | agg count"), 37);
+    // A `| where` straight after the source is part of the selection and
+    // binds its defaults as the source does; one after another stage
+    // filters that stage's rows and binds none.
+    assert_eq!(count("tool_calls | where action:* | agg count"), every_call);
+    assert_eq!(
+        count("tool_calls | limit 100 | where action:* | agg count"),
+        37
+    );
     let chrono = |text: &str| rows(&q(&r, text)).len();
     let human = r#"messages where written_by:human "chrono""#;
     assert_eq!(chrono(human), 2);

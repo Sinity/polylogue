@@ -38,7 +38,7 @@ fn documents_search_and_read_in_one_http_operation() {
     r.w.wait_for(|s| s["store"]["documents"].as_u64().is_some_and(|n| n > 0));
     let id = "claude-ai:project:project-a:doc:doc-a";
     let target = format!("document:{id}");
-    let encoded = polylogue_render::html::encode_path_segment(id);
+    let encoded = web_shell::encode_url_component(id);
     rt().block_on(async {
         let (status, _, search) = send(
             &r,
@@ -152,10 +152,7 @@ fn links_follow_references_in_unit_and_grouped_rows() {
             ("sessions | agg min(id)", true),
             ("result:web-kept-group-1", true),
         ] {
-            let path = format!(
-                "/search?q={}",
-                polylogue_render::html::encode_path_segment(query)
-            );
+            let path = format!("/search?q={}", web_shell::encode_url_component(query));
             let (status, _, page) = send(&r, authed(get(&path)).body(Body::empty()).unwrap()).await;
             assert_eq!(status, StatusCode::OK, "{page}");
             assert_eq!(page.matches("role=\"alert\"").count(), 0, "{query}: {page}");
@@ -227,5 +224,30 @@ fn document_previous_pages_restore_unicode_body_fragments() {
         assert_eq!(status, StatusCode::OK, "{html}");
         assert_reader_items(&html, &restored);
         assert_reader_navigation(&html, &restored);
+    });
+}
+
+/// A short session reference in the API's selection and in a reader route
+/// reads the session it is the start of, as it does over the socket.
+#[test]
+fn a_short_session_reference_reads_its_session_over_http() {
+    let r = reader();
+    rt().block_on(async {
+        let (status, _, raw) = send(
+            &r,
+            authed(get("/api/v1/rows?selection=claude-code%3As&steps=read"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        let answer: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            answer["document"]["header"]["target"], "session:claude-code:s1",
+            "{raw}"
+        );
+        let (status, _, html) = send_html(&r, "/s/claude-code%3As").await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(html.contains("session:claude-code:s1"), "{html}");
     });
 }

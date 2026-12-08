@@ -97,6 +97,8 @@ fn many_tool_calls_remove_search_entries_and_keep_another_session() {
 fn sessions_can_be_removed_while_an_outer_temp_cursor_remains_open() {
     let mut db = database();
     let tx = db.transaction().unwrap();
+    message(&tx, 1, 1);
+    message(&tx, 2, 2);
     tx.execute_batch(
         "CREATE TEMP TABLE outer_selection(pk INTEGER); INSERT INTO outer_selection VALUES(1),(2)",
     )
@@ -106,6 +108,7 @@ fn sessions_can_be_removed_while_an_outer_temp_cursor_remains_open() {
         .prepare("SELECT pk FROM outer_selection ORDER BY pk")
         .unwrap();
     let mut rows = statement.query([]).unwrap();
+    let mut visited = Vec::new();
     while let Some(row) = rows.next().unwrap() {
         let pk: i64 = row.get(0).unwrap();
         let id = if pk == 1 {
@@ -114,8 +117,24 @@ fn sessions_can_be_removed_while_an_outer_temp_cursor_remains_open() {
             "claude-code:survivor"
         };
         remove(&tx, pk, id, counter).unwrap();
+        visited.push(pk);
     }
     drop(rows);
     drop(statement);
     tx.commit().unwrap();
+    // Each pass of the open cursor removed its session and that session's
+    // messages; the cursor itself still saw both selected rows.
+    assert_eq!(visited, [1, 2]);
+    let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT count(*) FROM session"), 0);
+    assert_eq!(count("SELECT count(*) FROM message"), 0);
+    let mut vanished = db
+        .prepare("SELECT session_id FROM vanished_session ORDER BY session_id")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    vanished.sort();
+    assert_eq!(vanished, ["claude-code:removed", "claude-code:survivor"]);
 }

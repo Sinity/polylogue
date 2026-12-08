@@ -119,7 +119,7 @@ pub(crate) fn ask(
     arguments: crate::protocol::complete::Arguments,
     wait: Option<Duration>,
 ) -> Option<Vec<Completion>> {
-    let request = crate::client::request(
+    let request = command_surface::RunnableRequest::new(
         "internal complete",
         serde_json::to_value(&arguments).ok()?,
         polylogue_store::user_writes::new_request_id(),
@@ -139,23 +139,6 @@ pub(super) fn candidate(value: String, help: String) -> Option<CompletionCandida
     }
     let help = (!help.is_empty()).then(|| polylogue_render::terminal::escape(&help));
     Some(CompletionCandidate::new(value).help(help.map(Into::into)))
-}
-
-/// Whether a saved query is named `word`: completing `query:WORD` offers
-/// the word itself. The answer decides how the line is read, so it waits
-/// for the daemon as any request does; `false` when no daemon runs.
-pub(crate) fn is_saved_name(socket: &std::path::Path, word: &str) -> bool {
-    let text = format!("query:{word}");
-    ask(
-        socket,
-        crate::protocol::complete::Arguments {
-            position: Some(text.len() as u64),
-            text,
-            ..Default::default()
-        },
-        None,
-    )
-    .is_some_and(|candidates| candidates.iter().any(|candidate| candidate.value == word))
 }
 
 /// Shell arguments are already decoded. Their query spelling is the same join

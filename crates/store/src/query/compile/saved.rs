@@ -176,6 +176,7 @@ impl Compiler<'_> {
                 "SELECT count(*) FROM authored.saved_result_row j WHERE j.result={id_param} AND j.part='{part}'"
             ),
             page_size: opts.page_size.unwrap_or(default_page_size(unit, shape)),
+            window: None,
             near: None,
             counts_near: false,
             definitions: vec![],

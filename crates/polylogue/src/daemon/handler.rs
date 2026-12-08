@@ -571,7 +571,7 @@ pub(crate) fn ask<O: Operation>(
     let Some(row) = row_of::<O>() else {
         return Failure::internal("the operation has no row").answer();
     };
-    let mut request = crate::client::request(
+    let mut request = command_surface::RunnableRequest::new(
         row.name,
         match serde_json::to_value(&arguments) {
             Ok(value) => value,
@@ -803,7 +803,7 @@ pub(crate) fn limit(
     };
     let now = std::time::Instant::now();
     let cap = (policy.late == DeadlineAnswer::AnswerEmpty).then(|| now + crate::advisory::BUDGET);
-    match [
+    let limit = match [
         duration.and_then(|duration| now.checked_add(duration)),
         caller.outer_deadline,
         cap,
@@ -814,6 +814,15 @@ pub(crate) fn limit(
     {
         Some(at) => ReadLimit::at(at, cancellation),
         None => ReadLimit::without_deadline(cancellation),
+    };
+    // Under the default deadline a ready page leaves inside its class: what
+    // the reply can go without ends at the class's budget less the reply's
+    // share of it. A deadline the caller chose bounds that work instead.
+    match crate::commands::first_page_budget(class) {
+        Some(budget) if deadline == Deadline::Default => {
+            limit.with_optional_until(now + budget - super::service::answer_reserve(budget))
+        }
+        _ => limit,
     }
 }
 

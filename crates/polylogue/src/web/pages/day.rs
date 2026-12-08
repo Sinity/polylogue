@@ -23,7 +23,7 @@ pub fn day_queries(date: jiff::civil::Date) -> [String; 4] {
 
 /// One logical day: its sessions and usage, its month's calendar, and the
 /// same day in other years. `replies` are the replies to [`day_queries`].
-pub fn day(date: jiff::civil::Date, replies: &[Value; 4]) -> String {
+pub fn day(date: jiff::civil::Date, replies: &[Value; 4]) -> Page {
     let queries = day_queries(date);
     let [sessions, usage, calendar, other_years] = replies;
     let line = |query: &str| {

@@ -229,7 +229,7 @@ fn mixed_restore_uses_row_revisions_and_refreshes_replacements_in_the_same_snaps
         "updates keep their IDs"
     );
     let fresh = Vectors::snapshot(&archive, 256).unwrap();
-    let refreshed = Arc::new(fresh.append(&base).unwrap());
+    let refreshed = Arc::new(fresh.bring(&base).unwrap());
     assert_eq!(refreshed.vectors(), 3);
     assert_eq!(
         refreshed.rows_read, 4,
@@ -240,18 +240,18 @@ fn mixed_restore_uses_row_revisions_and_refreshes_replacements_in_the_same_snaps
     assert_eq!(ranked.of(&[1]), Some(0.));
     assert_eq!(ranked.of(&[2]), Some(1.));
     assert_eq!(ranked.of(&[3]), Some(-1.));
-    let older = Arc::new(old.append(&base).unwrap());
+    let older = Arc::new(old.bring(&base).unwrap());
     assert_eq!(older.revision, base.revision);
     assert_eq!(older.vectors(), 2);
     assert_eq!(older.similarity(&[1., 0.]).unwrap().of(&[1]), Some(1.));
     // A metadata-only update is also visible without advancing max row ID.
     v.restore(&[paid(1, 40, &[0., 1.])]).unwrap();
     let newest = Vectors::snapshot(&archive, 256).unwrap();
-    let metadata = newest.append(&refreshed).unwrap();
+    let metadata = newest.bring(&refreshed).unwrap();
     assert_eq!(metadata.revision, refreshed.revision + 1);
     assert_eq!(metadata.rows_read, 3);
     assert_eq!(state(&v).sequence, after.sequence);
-    let held = newest.append(&metadata).unwrap();
+    let held = newest.bring(&metadata).unwrap();
     assert_eq!(
         held.rows_read, 0,
         "unchanged revisions keep incremental no-op behavior"
@@ -275,12 +275,12 @@ fn delete_reinsert_does_not_keep_the_old_run_and_plain_append_stays_incremental(
         ))
         .unwrap();
     v.restore(&[paid(1, 20, &[-1., 0.])]).unwrap();
-    let replaced = Arc::new(v.append(&base).unwrap());
+    let replaced = Arc::new(v.bring(&base).unwrap());
     assert_eq!(replaced.revision, base.revision + 2);
     assert_eq!(replaced.vectors(), 2);
     assert_eq!(replaced.similarity(&[1., 0.]).unwrap().of(&[1]), Some(-1.));
     v.restore(&[paid(3, 30, &[1., 0.])]).unwrap();
-    let appended = v.append(&replaced).unwrap();
+    let appended = v.bring(&replaced).unwrap();
     assert_eq!(appended.rows_read, 1);
     assert_eq!(appended.vectors(), 3);
 }
@@ -306,7 +306,7 @@ fn seeded_old_revision_and_failed_first_loads_do_not_loop() {
     let base = v.load(KEY).unwrap();
     assert_eq!(base.vectors(), 3);
     v.restore(&[paid(4, 20, &[0., 1.])]).unwrap();
-    let appended = v.append(&base).unwrap();
+    let appended = v.bring(&base).unwrap();
     assert_eq!((appended.vectors(), appended.rows_read), (4, 1));
     let other = "synthetic/failure/2/document/unit";
     v.fail(
@@ -322,6 +322,6 @@ fn seeded_old_revision_and_failed_first_loads_do_not_loop() {
     let mut incoming = paid(8, 20, &[1., 0.]);
     incoming.model = other.into();
     v.restore(&[incoming]).unwrap();
-    let loaded = v.append(&empty).unwrap();
+    let loaded = v.bring(&empty).unwrap();
     assert_eq!((loaded.vectors(), loaded.rows_read), (1, 1));
 }

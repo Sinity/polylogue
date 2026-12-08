@@ -828,6 +828,7 @@ fn the_hook_spools_in_the_captured_xdg_state_directory() {
 mod state_lock;
 mod structured_json;
 
+mod pages;
 mod read_current;
 mod read_pages;
 mod seen;

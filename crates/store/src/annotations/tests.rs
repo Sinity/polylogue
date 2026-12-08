@@ -685,3 +685,74 @@ fn a_conflict_check_finds_a_revisions_keys_through_an_index() {
         "{plan:#?}"
     );
 }
+
+// A numeric tag's slot digest is stored in authored.annotation_key, so the
+// digest of each value is fixed; the hex values were captured from the
+// stored rows when the test was written.
+#[test]
+fn a_numeric_tag_keeps_its_stored_slot_digest() {
+    let conn = archive();
+    let cases = [
+        (
+            "0",
+            "fd1e591f84383cd183c79e2234ab848ae3f93e37df73c6fc8614b5844beff612",
+        ),
+        (
+            "-1",
+            "097c1b972c80f3d3666b76e6e10dc62b7accbc96ad4dc93b0f196ecdb10b4d9a",
+        ),
+        (
+            "1.50",
+            "a0cd3434b677c2b2ead5a8723c4c311e0f318b5333638272291c240120f44575",
+        ),
+        (
+            "100",
+            "96c68e62b8417b8af7c3d85aad30321c437ee86c76990612bd7c5a82f72bb4fb",
+        ),
+        (
+            "0.001",
+            "dc51741a744694d2506740b58186da4ec464e460975c48d90bcba1a62e3c569b",
+        ),
+        (
+            "-2.5E+3",
+            "e545ad63a86a3e466b5b23dff8d43af7ce2eac96949cc119f9c109293a312bc3",
+        ),
+        (
+            "1e400",
+            "8aa9c1946c4977f224dd481d300791cb57b01ab66b5d6aa602d7c774b9441a84",
+        ),
+    ];
+    for (index, (value, _)) in cases.iter().enumerate() {
+        let mut tag = annotation(
+            &format!("tag{index}"),
+            &format!("tag{index}"),
+            AnnotationKind::Tag,
+            &[(LinkRole::About, "message:codex:row")],
+        );
+        tag.key = Some("score".into());
+        tag.value = Some(serde_json::from_str(&format!(r#"{{"value":{value}}}"#)).unwrap());
+        apply(&conn, std::slice::from_ref(&tag), index as i64 + 1).unwrap();
+    }
+    let stored: Vec<(&str, String)> = cases
+        .iter()
+        .enumerate()
+        .map(|(index, (value, _))| {
+            let digest: Vec<u8> = conn
+                .query_row(
+                    "SELECT key_hash FROM authored.annotation_key WHERE id=?1",
+                    [format!("tag{index}")],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            (
+                *value,
+                digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+            )
+        })
+        .collect();
+    let expected: Vec<(&str, String)> = cases
+        .iter()
+        .map(|(value, digest)| (*value, digest.to_string()))
+        .collect();
+    assert_eq!(stored, expected);
+}

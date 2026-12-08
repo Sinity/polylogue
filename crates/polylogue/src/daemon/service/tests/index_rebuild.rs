@@ -25,7 +25,7 @@ fn a_daemon_over_an_index_from_another_format_starts_an_empty_one_and_catches_up
             && status["store"]["index_start"].is_object()
     });
     let start = status(&d)["store"]["index_start"].clone();
-    assert_eq!(start, serde_json::json!({"kind": "base_changed"}));
+    assert_eq!(start, serde_json::json!({"kind": "tables_changed"}));
     let found = crate::test_answers::ok(
         test_daemon::Call::new("rows", serde_json::json!({"selection": "sessions"}))
             .answer(&d.daemon),

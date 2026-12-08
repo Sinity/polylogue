@@ -1,54 +1,80 @@
-//! Embeddings, opt-in with a cost preview:
-//! Voyage, or a local model through an OpenAI-compatible endpoint. Vectors
-//! are keyed by embedding key and the BLAKE3 hash of the stored text bytes
-//! (the vector itself is computed from the NFC text) in `embeddings.db`, so a
-//! re-parse that yields the same text keeps them, and they are never
-//! destroyed by a reindex.
+//! Embeddings: Voyage, or a local model through an OpenAI-compatible
+//! endpoint. Vectors are keyed by embedding key and the BLAKE3 hash of the
+//! stored text bytes (the vector itself is computed from the NFC text) in
+//! `vectors.db`, so a re-parse that yields the same text keeps them, and
+//! they are never destroyed by a reindex.
+//!
+//! What is embedded is prose: text a person or a model wrote in a session.
+//! With model calls on, the daemon embeds prose that has no vector, newest
+//! first ([`crate::daemon::embedding`]), within what [`spending`] admits: each model's one-time
+//! free allowance first, then a monthly limit in dollars. Every request to a
+//! paid provider is admitted before it is sent and recorded with what it
+//! bought.
 //!
 //! Settings (`polylogue set KEY VALUE`):
 //! - `embed.provider`: `local` or `voyage`; unset means embeddings are off;
-//! - `embed.calls`: `on` lets Polylogue send text to the provider (building
-//!   vectors, embedding new `similar:` texts); default `off`, when stored
-//!   vectors still rank and nothing is sent;
+//! - `embed.calls`: `on` lets Polylogue send text to the provider (the
+//!   background fill, `embed --yes`, embedding new `similar:` texts);
+//!   default `off`, when stored vectors still rank and nothing is sent;
 //! - `embed.endpoint`: default `http://127.0.0.1:11434/v1` (local) or
 //!   `https://api.voyageai.com/v1`; for Voyage it must stay on Voyage's
 //!   origin, because the Voyage key is sent nowhere else; for the local
 //!   provider it must be a loopback address, so text never leaves the machine;
-//! - `embed.model`: default `qwen3-embedding:0.6b` (local) or `voyage-4`;
-//! - `embed.price_per_mtok`: dollars per million tokens, for the preview;
-//!   unset for a paid provider means the cost is shown as unknown.
+//! - `embed.model`: the model whose free tokens texts of one chunk and
+//!   queries use first; default `qwen3-embedding:0.6b` (local) or
+//!   `voyage-4-large`;
+//! - `embed.monthly_limit_usd`: what a UTC calendar month may cost beyond
+//!   the free allowances; default 2, and 0 sends free tokens only;
+//! - `embed.free_tokens.MODEL`: the one-time free tokens the account had
+//!   for a model when the archive's count of what it sent began; without
+//!   it the provider's published amount is assumed for `voyage-4-large`
+//!   and `voyage-4-lite`, and none for any other model;
+//! - `embed.price_per_mtok`: dollars per million tokens of `embed.model`,
+//!   for a model whose price is not listed here; a paid model without a
+//!   price is sent nothing beyond its free allowance.
 //!
-//! Startup supplies the Voyage credential captured from `VOYAGE_API_KEY` and never runs without
-//! `--yes` after a preview.
+//! Startup supplies the Voyage credential captured from `VOYAGE_API_KEY`.
 
-use crate::daemon::Failure;
-use crate::daemon::service::error;
-use command_surface::Answer as Answered;
 use polylogue_model::JsonExt as _;
 use polylogue_model::money::Amount;
 use polylogue_store::Reader;
-use polylogue_store::vectors::{Vector, Vectors};
 use schemars::JsonSchema;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
-use std::time::Instant;
 use unicode_normalization::UnicodeNormalization;
 
-/// Texts per request.
-const BATCH: usize = 32;
+pub(crate) mod fill;
+pub(crate) mod spending;
+
+pub use fill::{Answer, handle};
+#[cfg(test)]
+use fill::{build, preview};
+pub use spending::Spending;
+
 use polylogue_store::vectors::CHUNK_CHARS;
-/// Texts read from the index per page.
-const PAGE: u64 = 2000;
 
 /// Secrets captured once at the startup boundary; diagnostics never print them.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Credentials {
     voyage: Option<String>,
+    /// The only origin the Voyage key is sent to.
+    voyage_origin: String,
 }
 impl Credentials {
     pub fn new(voyage: Option<String>) -> Self {
-        Self { voyage }
+        Self {
+            voyage,
+            voyage_origin: VOYAGE_ORIGIN.into(),
+        }
+    }
+
+    /// A synthetic key that goes to a synthetic provider at `origin`.
+    #[cfg(test)]
+    pub(crate) fn for_synthetic_voyage(origin: &str) -> Self {
+        Self {
+            voyage: Some("synthetic-voyage-key".into()),
+            voyage_origin: origin.into(),
+        }
     }
 }
 impl std::fmt::Debug for Credentials {
@@ -63,18 +89,21 @@ pub struct Context<'a> {
     pub settings: &'a polylogue_model::settings::Snapshot,
     pub credentials: &'a Credentials,
     pub operation: &'a std::sync::Arc<polylogue_reading::operation::Context>,
+    pub spending: &'a Spending,
 }
 
 /// The only origin the Voyage key is ever sent to.
 const VOYAGE_ORIGIN: &str = "https://api.voyageai.com";
 
 /// Whether `endpoint` is on Voyage's own origin (scheme, host and port).
+#[cfg(test)]
 fn is_voyage_origin(endpoint: &str) -> bool {
-    match (
-        reqwest::Url::parse(endpoint),
-        reqwest::Url::parse(VOYAGE_ORIGIN),
-    ) {
-        (Ok(endpoint), Ok(voyage)) => endpoint.origin() == voyage.origin(),
+    same_origin(endpoint, VOYAGE_ORIGIN)
+}
+
+fn same_origin(endpoint: &str, origin: &str) -> bool {
+    match (reqwest::Url::parse(endpoint), reqwest::Url::parse(origin)) {
+        (Ok(endpoint), Ok(origin)) => endpoint.origin() == origin.origin(),
         _ => false,
     }
 }
@@ -113,12 +142,85 @@ pub enum ProviderKind {
     Local,
 }
 
+/// What the provider publishes about a model: its price, its one-time free
+/// tokens, and the bounds of one request.
+struct Listed {
+    name: &'static str,
+    usd_per_mtok: &'static str,
+    free_tokens: u64,
+    request_tokens: u64,
+    tokens_per_minute: u64,
+}
+
+/// Voyage's 4 series, which Voyage documents as one space: a vector from
+/// any of them ranks against a vector from any other. Dearest first.
+const VOYAGE_4_SERIES: [Listed; 3] = [
+    Listed {
+        name: "voyage-4-large",
+        usd_per_mtok: "0.12",
+        free_tokens: 200_000_000,
+        request_tokens: 120_000,
+        tokens_per_minute: 3_000_000,
+    },
+    // Its free tokens are not assumed: an account that embedded with the
+    // series' first model has spent an unknown share of them, and nothing
+    // tells the daemon how many are left.
+    Listed {
+        name: "voyage-4",
+        usd_per_mtok: "0.06",
+        free_tokens: 0,
+        request_tokens: 320_000,
+        tokens_per_minute: 8_000_000,
+    },
+    Listed {
+        name: "voyage-4-lite",
+        usd_per_mtok: "0.02",
+        free_tokens: 200_000_000,
+        request_tokens: 1_000_000,
+        tokens_per_minute: 16_000_000,
+    },
+];
+
+/// One model text may be sent to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Model {
+    pub name: String,
+    /// `None`: unknown, so nothing is sent beyond the free allowance.
+    pub price_per_mtok: Option<polylogue_model::Rate>,
+    /// The one-time free tokens the account is taken to have for this
+    /// model: what `embed.free_tokens.MODEL` states, else the built-in
+    /// assumption.
+    pub free_tokens: u64,
+    /// Whether the setting states them.
+    pub free_tokens_stated: bool,
+    /// The provider's bounds on one request, and on a minute.
+    request_tokens: u64,
+    request_inputs: usize,
+    tokens_per_minute: Option<u64>,
+}
+
+fn listed_price(listed: &Listed) -> polylogue_model::Rate {
+    listed
+        .usd_per_mtok
+        .parse::<serde_json::Number>()
+        .ok()
+        .and_then(|number| polylogue_model::Rate::try_from(number).ok())
+        .expect("a listed price is a decimal")
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Provider {
     pub kind: ProviderKind,
     pub endpoint: String,
+    /// The model texts of one chunk and queries go to first (`embed.model`).
     pub model: String,
-    pub price_per_mtok: Option<polylogue_model::Rate>,
+    /// The models text is sent to: `model`, then the cheapest model of its
+    /// space when that is another one ([`Self::routes`]).
+    pub models: Vec<Model>,
+    /// Every model whose vectors rank together with `model`'s.
+    space: Vec<String>,
+    /// What a UTC calendar month may cost beyond the free allowances.
+    pub monthly_limit: Amount,
     /// Model calls are on: text may be sent to the provider. Off, only
     /// stored vectors rank.
     pub calls: bool,
@@ -128,6 +230,35 @@ pub struct Provider {
 /// Why a text without a stored vector cannot be embedded.
 pub const CALLS_OFF: &str = "semantic search for new text is off (model calls are off)";
 
+/// The longest one request may take.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// What begins the problem of a query text the limits admit no request for.
+pub(crate) const PAUSED: &str = "paused: ";
+
+/// What a request answered.
+pub(crate) struct Embedded {
+    pub vectors: Vec<Vec<f32>>,
+    /// The tokens the provider counted, when it said.
+    pub tokens: Option<u64>,
+}
+
+/// A request that failed, and whether the provider may have counted it: it
+/// was sent and no answer says it was refused.
+pub(crate) struct Unanswered {
+    pub error: EmbedError,
+    pub maybe_counted: bool,
+}
+
+impl From<EmbedError> for Unanswered {
+    fn from(error: EmbedError) -> Self {
+        Self {
+            error,
+            maybe_counted: false,
+        }
+    }
+}
+
 impl Provider {
     /// From settings; `None` while embeddings are off.
     pub fn from_settings(
@@ -135,10 +266,8 @@ impl Provider {
         credentials: &Credentials,
     ) -> Result<Option<Self>, String> {
         use polylogue_model::settings::{EmbeddingProvider, Value};
-        let kind = match settings
-            .get("embed.provider")
-            .map_err(|error| error.to_string())?
-        {
+        let get = |key: &str| settings.get(key).map_err(|error| error.to_string());
+        let kind = match get("embed.provider")? {
             Some(Value::EmbeddingProvider(EmbeddingProvider::Off)) => return Ok(None),
             Some(Value::EmbeddingProvider(EmbeddingProvider::Local)) => ProviderKind::Local,
             Some(Value::EmbeddingProvider(EmbeddingProvider::Voyage)) => ProviderKind::Voyage,
@@ -149,12 +278,12 @@ impl Provider {
                 "http://127.0.0.1:11434/v1".to_owned(),
                 "qwen3-embedding:0.6b",
             ),
-            ProviderKind::Voyage => (format!("{VOYAGE_ORIGIN}/v1"), "voyage-4"),
+            ProviderKind::Voyage => (
+                format!("{}/v1", credentials.voyage_origin),
+                VOYAGE_4_SERIES[0].name,
+            ),
         };
-        let endpoint = match settings
-            .get("embed.endpoint")
-            .map_err(|error| error.to_string())?
-        {
+        let endpoint = match get("embed.endpoint")? {
             Some(Value::Endpoint(value)) => value.clone(),
             None => endpoint.as_str().into(),
             _ => return Err("invalid typed embed.endpoint".into()),
@@ -165,74 +294,231 @@ impl Provider {
                  only sends text to a loopback address"
             ));
         }
-        if kind == ProviderKind::Voyage && !is_voyage_origin(&endpoint) {
+        if kind == ProviderKind::Voyage && !same_origin(&endpoint, &credentials.voyage_origin) {
             return Err(format!(
-                "embed.endpoint {endpoint} is not Voyage's origin ({VOYAGE_ORIGIN}); \
-                 the Voyage key is only sent to Voyage"
+                "embed.endpoint {endpoint} is not Voyage's origin ({}); \
+                 the Voyage key is only sent to Voyage",
+                credentials.voyage_origin
             ));
         }
-        let model = match settings
-            .get("embed.model")
-            .map_err(|error| error.to_string())?
-        {
+        let model = match get("embed.model")? {
             Some(Value::Text(value)) => value.clone(),
             None => model.into(),
             _ => return Err("invalid typed embed.model".into()),
         };
-        let price_per_mtok = match settings
-            .get("embed.price_per_mtok")
-            .map_err(|error| error.to_string())?
-        {
+        let price = match get("embed.price_per_mtok")? {
             Some(Value::NonnegativeNumber(value)) => Some(*value),
-            None if kind == ProviderKind::Local => Some(polylogue_model::Rate::ZERO),
             None => None,
             _ => return Err("invalid typed embed.price_per_mtok".into()),
         };
-        let calls = match settings
-            .get("embed.calls")
-            .map_err(|error| error.to_string())?
-        {
+        let monthly_limit = match get("embed.monthly_limit_usd")? {
+            // Six decimals of a dollar, held in millionths.
+            Some(Value::NonnegativeNumber(value)) => {
+                i64::try_from(value.pico_usd_per_token().saturating_mul(1_000))
+                    .map(Amount)
+                    .map_err(|_| "embed.monthly_limit_usd is out of range".to_owned())?
+            }
+            _ => return Err("the typed settings snapshot lacks embed.monthly_limit_usd".into()),
+        };
+        let calls = match get("embed.calls")? {
             Some(Value::Boolean(value)) => *value,
             None => false,
             _ => return Err("invalid typed embed.calls".into()),
         };
+        // The free tokens taken for a model, and whether a setting states them.
+        let free_tokens = |name: &str, assumed: u64| -> Result<(u64, bool), String> {
+            match get(&format!("embed.free_tokens.{name}"))? {
+                Some(Value::Tokens(value)) => Ok((*value, true)),
+                None => Ok((assumed, false)),
+                _ => Err(format!("invalid typed embed.free_tokens.{name}")),
+            }
+        };
+        let series: &[Listed] = if kind == ProviderKind::Voyage
+            && VOYAGE_4_SERIES.iter().any(|listed| listed.name == model)
+        {
+            &VOYAGE_4_SERIES
+        } else {
+            &[]
+        };
+        let mut models = Vec::new();
+        // The configured model, then the cheapest of its space.
+        for listed in series
+            .iter()
+            .filter(|listed| listed.name == model)
+            .chain(series.last().filter(|listed| listed.name != model))
+        {
+            let (free_tokens, free_tokens_stated) = free_tokens(listed.name, listed.free_tokens)?;
+            models.push(Model {
+                name: listed.name.into(),
+                price_per_mtok: Some(
+                    price
+                        .filter(|_| listed.name == model)
+                        .unwrap_or_else(|| listed_price(listed)),
+                ),
+                free_tokens,
+                free_tokens_stated,
+                request_tokens: listed.request_tokens,
+                request_inputs: 512,
+                tokens_per_minute: Some(listed.tokens_per_minute),
+            });
+        }
+        if models.is_empty() {
+            let (free_tokens, free_tokens_stated) = free_tokens(&model, 0)?;
+            models.push(Model {
+                price_per_mtok: match kind {
+                    ProviderKind::Local => Some(price.unwrap_or(polylogue_model::Rate::ZERO)),
+                    ProviderKind::Voyage => price,
+                },
+                free_tokens,
+                free_tokens_stated,
+                request_tokens: 120_000,
+                request_inputs: match kind {
+                    ProviderKind::Local => 32,
+                    ProviderKind::Voyage => 512,
+                },
+                tokens_per_minute: None,
+                name: model.clone(),
+            });
+        }
+        let space = match series {
+            [] => vec![model.clone()],
+            series => series.iter().map(|listed| listed.name.to_owned()).collect(),
+        };
         Ok(Some(Self {
             endpoint,
             model,
+            models,
+            space,
             kind,
-            price_per_mtok,
+            monthly_limit,
             calls,
             credentials: credentials.clone(),
         }))
     }
 
-    fn name(&self) -> &'static str {
+    /// A local provider with model calls on.
+    #[cfg(test)]
+    pub(crate) fn local(endpoint: String, model: &str) -> Self {
+        Self {
+            kind: ProviderKind::Local,
+            endpoint,
+            model: model.into(),
+            models: vec![Model {
+                name: model.into(),
+                price_per_mtok: Some(polylogue_model::Rate::ZERO),
+                free_tokens: 0,
+                free_tokens_stated: false,
+                request_tokens: 120_000,
+                request_inputs: 32,
+                tokens_per_minute: None,
+            }],
+            space: vec![model.into()],
+            monthly_limit: Amount(0),
+            calls: true,
+            credentials: Credentials::new(None),
+        }
+    }
+
+    pub(crate) fn name(&self) -> &'static str {
         match self.kind {
             ProviderKind::Voyage => "voyage",
             ProviderKind::Local => "local",
         }
     }
 
-    /// The embedding key without its dimension count, which the first
-    /// answer tells.
-    pub fn key_prefix(&self) -> String {
-        format!("{}/{}/", self.name(), self.model)
+    /// The models a text may be sent to and which of their tokens it may
+    /// use, in the order they are tried: the free tokens of its own model
+    /// (`embed.model` for a text of one chunk and for a query, the cheapest
+    /// model for a longer text), then the other model's free tokens, and
+    /// only then the cheapest model within the monthly limit.
+    pub(crate) fn routes(&self, long: bool) -> Vec<(usize, spending::Tokens)> {
+        use spending::Tokens;
+        let cheapest = self.models.len() - 1;
+        let (own, other) = if long { (cheapest, 0) } else { (0, cheapest) };
+        let mut routes = vec![(own, Tokens::Free)];
+        if other != own {
+            routes.push((other, Tokens::Free));
+        }
+        routes.push((cheapest, Tokens::Paid));
+        routes
     }
 
-    fn key(&self, dims: usize) -> String {
-        format!("{}{dims}/document/unit", self.key_prefix())
+    /// Whether requests are counted against an allowance and a limit: the
+    /// local provider's cost nothing.
+    pub(crate) fn is_paid(&self) -> bool {
+        self.kind != ProviderKind::Local
     }
 
-    /// The embedding key of a query vector with `dims` values.
-    pub fn query_key(&self, dims: usize) -> String {
-        format!("{}{dims}/query/unit", self.key_prefix())
+    /// The beginning of the embedding keys of one model, before the
+    /// dimension count the first answer tells.
+    fn beginning(&self, model: &str) -> String {
+        format!("{}/{model}/", self.name())
     }
 
-    /// Embeds `inputs`, returning one unit vector each. Nothing is sent
-    /// while model calls are off.
-    pub fn embed(&self, inputs: &[String], query: bool) -> Result<Vec<Vec<f32>>, EmbedError> {
+    /// The beginnings of the embedding keys that rank together: the
+    /// configured model's first.
+    pub fn key_beginnings(&self) -> Vec<String> {
+        std::iter::once(self.model.as_str())
+            .chain(
+                self.space
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|model| *model != self.model),
+            )
+            .map(|model| self.beginning(model))
+            .collect()
+    }
+
+    /// The space `similar:` ranks by: the stored document keys of the
+    /// models that share `model`'s space, if any hold vectors.
+    pub fn space(
+        &self,
+        vectors: &polylogue_store::vectors::Vectors,
+    ) -> polylogue_store::Result<Option<polylogue_store::vectors::Space>> {
+        let name = match self.space.as_slice() {
+            [_] => format!("{}{{dims}}/document/unit", self.beginning(&self.model)),
+            _ => format!("{}/voyage-4*/{{dims}}/document/unit", self.name()),
+        };
+        vectors.space(&name, &self.key_beginnings())
+    }
+
+    fn key_of(&self, model: &str, dims: usize) -> String {
+        format!("{}{dims}/document/unit", self.beginning(model))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn key(&self, dims: usize) -> String {
+        self.key_of(&self.model, dims)
+    }
+
+    /// The embedding key of a query vector of `model` with `dims` values.
+    pub fn query_key(&self, model: &str, dims: usize) -> String {
+        format!("{}{dims}/query/unit", self.beginning(model))
+    }
+
+    /// Embeds `inputs` with the configured model, returning one unit vector
+    /// each. Nothing is sent while model calls are off.
+    #[cfg(test)]
+    pub(crate) fn embed(
+        &self,
+        inputs: &[String],
+        query: bool,
+    ) -> Result<Vec<Vec<f32>>, EmbedError> {
+        self.ask(&self.models[0], inputs, query)
+            .map(|embedded| embedded.vectors)
+            .map_err(|unanswered| unanswered.error)
+    }
+
+    /// Sends `inputs` to `model`. Nothing is sent while model calls are off.
+    /// A caller that spends goes through [`Spending::buy`].
+    pub(crate) fn ask(
+        &self,
+        model: &Model,
+        inputs: &[String],
+        query: bool,
+    ) -> Result<Embedded, Unanswered> {
         if !self.calls {
-            return Err(EmbedError::CallsOff);
+            return Err(EmbedError::CallsOff.into());
         }
         let limit = polylogue_store::read::limit::ReadLimit::current();
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -241,20 +527,24 @@ impl Provider {
             .map_err(|error| EmbedError::Transport(error.to_string()))?;
         let result = runtime.block_on(async {
             let Some(limit) = limit else {
-                return self
-                    .request(inputs, query, Some(std::time::Duration::from_secs(60)))
-                    .await;
+                return self.request(model, inputs, query).await;
             };
-            let request = self.request(inputs, query, None);
+            let request = self.request(model, inputs, query);
             tokio::pin!(request);
             let mut tick = tokio::time::interval(std::time::Duration::from_millis(5));
             loop {
                 tokio::select! {
                     result = &mut request => {
-                        limit.check()?;
+                        limit.check().map_err(EmbedError::from)?;
                         return result;
                     }
-                    _ = tick.tick() => { limit.check()?; }
+                    // A request given up while in flight may still be counted.
+                    _ = tick.tick() => {
+                        limit.check().map_err(|error| Unanswered {
+                            error: error.into(),
+                            maybe_counted: true,
+                        })?;
+                    }
                 }
             }
         });
@@ -266,30 +556,32 @@ impl Provider {
 
     async fn request(
         &self,
+        model: &Model,
         inputs: &[String],
         query: bool,
-        timeout: Option<std::time::Duration>,
-    ) -> Result<Vec<Vec<f32>>, EmbedError> {
-        let mut body = json!({ "model": self.model, "input": inputs });
+    ) -> Result<Embedded, Unanswered> {
+        let mut body = json!({ "model": model.name, "input": inputs });
         if self.kind == ProviderKind::Voyage {
             body["input_type"] = json!(if query { "query" } else { "document" });
         }
         let url = format!("{}/embeddings", self.endpoint.trim_end_matches('/'));
         let failed = |error: reqwest::Error| EmbedError::Transport(error.to_string());
-        let mut client = client_for(&self.kind, reqwest::Client::builder());
-        if let Some(timeout) = timeout {
-            client = client.timeout(timeout);
-        }
-        let client = client.build().map_err(failed)?;
+        // A request's own bound, whatever deadline its caller has: the
+        // largest batch a provider takes is answered well inside it.
+        let client = client_for(&self.kind, reqwest::Client::builder())
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .map_err(failed)?;
         let mut request = client.post(&url).json(&body);
         if self.kind == ProviderKind::Voyage {
             // The key goes to Voyage and nowhere else, whatever endpoint the
             // provider was built with.
-            if !is_voyage_origin(&self.endpoint) {
+            if !same_origin(&self.endpoint, &self.credentials.voyage_origin) {
                 return Err(EmbedError::Config(format!(
-                    "refusing to send the Voyage key to {}; it only goes to {VOYAGE_ORIGIN}",
-                    self.endpoint
-                )));
+                    "refusing to send the Voyage key to {}; it only goes to {}",
+                    self.endpoint, self.credentials.voyage_origin
+                ))
+                .into());
             }
             let key = self
                 .credentials
@@ -305,25 +597,57 @@ impl Provider {
             return Err(EmbedError::Config(format!(
                 "refusing to send text to {}; the local provider only uses loopback addresses",
                 self.endpoint
-            )));
+            ))
+            .into());
         }
-        let response = request.send().await.map_err(failed)?;
+        // A request that never connected was not counted; one that failed
+        // later may have been.
+        let response = request.send().await.map_err(|error| Unanswered {
+            maybe_counted: !error.is_connect(),
+            error: failed(error),
+        })?;
         let code = response.status().as_u16();
         // Missing credentials or access refuse the whole request, whatever
         // the input; they are never a rejection of the texts sent.
         if matches!(code, 401 | 403 | 407) {
             return Err(EmbedError::Config(format!(
                 "HTTP {code}: the provider refused the credentials or access"
-            )));
+            ))
+            .into());
         }
-        if (400..500).contains(&code) && code != 429 {
-            return Err(EmbedError::Rejected(format!("HTTP {code}")));
+        if code == 429 {
+            return Err(EmbedError::Busy.into());
+        }
+        // Only these answers can be about the texts sent: their content or
+        // their size. Whether one is, a second request tells
+        // ([`fill::Sender`]).
+        if matches!(code, 400 | 413 | 422) {
+            return Err(EmbedError::Rejected(format!("HTTP {code}")).into());
+        }
+        // The request cannot be served here at all: a wrong path, a model
+        // or an account the provider does not serve.
+        if matches!(code, 402 | 404 | 405 | 410) {
+            return Err(EmbedError::Config(format!(
+                "HTTP {code}: the provider does not serve this request at {url}"
+            ))
+            .into());
         }
         if response.status().is_client_error() || response.status().is_server_error() {
-            return Err(EmbedError::Transport(format!("HTTP {code}")));
+            return Err(EmbedError::Transport(format!("HTTP {code}")).into());
         }
-        let v: Value = response.json().await.map_err(failed)?;
-        batch_vectors(&v, inputs.len())
+        // The provider answered with success: whatever follows, it counted.
+        let counted = |error: EmbedError| Unanswered {
+            error,
+            maybe_counted: true,
+        };
+        let v: Value = response
+            .json()
+            .await
+            .map_err(|error| counted(failed(error)))?;
+        Ok(Embedded {
+            vectors: batch_vectors(&v, inputs.len()).map_err(counted)?,
+            tokens: v.get("usage").and_then(|usage| usage.u64("total_tokens")),
+        })
     }
 }
 
@@ -331,15 +655,26 @@ impl Provider {
 pub enum EmbedError {
     #[error("{0}")]
     Config(String),
-    /// The provider refused this input for good (HTTP 4xx).
+    /// The provider refused what was sent (HTTP 400, 413 or 422): one of
+    /// the inputs, or the request itself.
     #[error("rejected: {0}")]
     Rejected(String),
     #[error("{0}")]
     Transport(String),
+    /// The provider asked for fewer requests (HTTP 429).
+    #[error("the provider is limiting requests (HTTP 429)")]
+    Busy,
     #[error(transparent)]
     Store(#[from] polylogue_store::StoreError),
     #[error("{CALLS_OFF}")]
     CallsOff,
+    /// The free allowance and the month's limit cover no further request.
+    #[error("{0}")]
+    Paused(String),
+    /// Going on would repeat a cost or mark texts for a fault that is not
+    /// theirs: the fill stops until someone looks.
+    #[error("{0}")]
+    Halted(String),
 }
 
 /// Validate the complete indexed response before any vector reaches storage.
@@ -425,293 +760,23 @@ fn chunks(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// What an embedding preview or build answers.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged)]
-pub enum Answer {
-    Preview(Preview),
-    Built(EmbedBuild),
-}
-
 /// A money amount as `money::Amount` writes it; read back to its nano-USD.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct WrittenAmount {
+pub(crate) struct WrittenAmount {
     nusd: i64,
     #[serde(rename = "usd")]
     _usd: serde_json::Number,
 }
 
-fn written_amount<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Amount>, D::Error> {
+pub(crate) fn written_amount<'de, D: Deserializer<'de>>(d: D) -> Result<Amount, D::Error> {
+    Ok(Amount(WrittenAmount::deserialize(d)?.nusd))
+}
+
+pub(crate) fn optional_written_amount<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Amount>, D::Error> {
     Ok(Option::<WrittenAmount>::deserialize(d)?.map(|amount| Amount(amount.nusd)))
-}
-
-/// What a build would embed, and what it would cost.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Preview {
-    pub provider: String,
-    pub model: String,
-    pub texts: u64,
-    pub chunks: u64,
-    pub characters: u64,
-    /// About four characters per token; the provider counts exactly.
-    pub tokens_estimate: u64,
-    /// `None`: the price is unknown (set `embed.price_per_mtok`).
-    #[serde(deserialize_with = "written_amount")]
-    #[schemars(with = "Option<WrittenAmount>")]
-    pub cost_estimate: Option<Amount>,
-    pub already_embedded: u64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct EmbedBuild {
-    pub key: Option<String>,
-    pub texts: u64,
-    pub vectors: u64,
-    pub failed: u64,
-    pub seconds: f64,
-    pub texts_per_second: f64,
-}
-
-/// Every selected prose page, stopping on a read or provider failure.
-fn each_prose_page(
-    reader: &Reader<'_>,
-    sessions: Option<&[String]>,
-    mut f: impl FnMut(Vec<polylogue_store::vectors::ProseText>) -> Result<(), EmbedError>,
-) -> Result<(), EmbedError> {
-    let mut after = 0;
-    loop {
-        let page = reader.prose_texts(after, PAGE, sessions)?;
-        let Some(last) = page.last() else {
-            return Ok(());
-        };
-        after = last.id;
-        f(page)?;
-    }
-}
-
-fn rejected_for(
-    vectors: &Vectors,
-    provider: &Provider,
-    key: Option<&str>,
-) -> Result<HashSet<Vec<u8>>, EmbedError> {
-    // A rejection before any vector was returned has no known dimension.
-    let mut rejected = vectors.rejected(&provider.key(0))?;
-    if let Some(key) = key {
-        rejected.extend(vectors.rejected(key)?);
-    }
-    Ok(rejected)
-}
-
-fn missing_for_page(
-    vectors: &Vectors,
-    provider: &Provider,
-    key: Option<&str>,
-    rejected: &HashSet<Vec<u8>>,
-    page: &[polylogue_store::vectors::ProseText],
-) -> Result<HashMap<Vec<u8>, HashSet<u32>>, EmbedError> {
-    // Existing text rows have no normalized length metadata. Count before
-    // allocating strings, and read purchased identities once for this page.
-    let texts = page
-        .iter()
-        .filter(|text| !rejected.contains(&text.hash))
-        .map(|text| {
-            (
-                text.hash.clone(),
-                text.text.nfc().count().div_ceil(CHUNK_CHARS).max(1),
-            )
-        })
-        .collect::<Vec<_>>();
-    let key = key.map(str::to_owned).unwrap_or_else(|| provider.key(0));
-    Ok(vectors.missing_chunks(&key, &texts)?)
-}
-
-fn pending_chunks(text: &str, missing: &HashSet<u32>) -> Result<Vec<(u32, String)>, EmbedError> {
-    if missing.is_empty() {
-        return Ok(Vec::new());
-    }
-    chunks(text)
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, text)| {
-            let index = match u32::try_from(index) {
-                Ok(index) => index,
-                Err(_) => {
-                    return Some(Err(EmbedError::Transport(
-                        "embedding chunk identity is out of range".into(),
-                    )));
-                }
-            };
-            missing.contains(&index).then_some(Ok((index, text)))
-        })
-        .collect()
-}
-
-pub fn preview(
-    reader: &Reader<'_>,
-    provider: &Provider,
-    sessions: Option<&[String]>,
-) -> Result<Preview, EmbedError> {
-    let vectors = reader.vectors()?;
-    let key = vectors.key_with_prefix(&provider.key_prefix())?;
-    let rejected = rejected_for(&vectors, provider, key.as_deref())?;
-    let mut p = Preview {
-        provider: provider.name().into(),
-        model: provider.model.clone(),
-        ..Preview::default()
-    };
-    each_prose_page(reader, sessions, |page| {
-        let missing = missing_for_page(&vectors, provider, key.as_deref(), &rejected, &page)?;
-        for text in page {
-            let pending = match missing.get(&text.hash) {
-                Some(missing) => pending_chunks(&text.text, missing)?,
-                None => Vec::new(),
-            };
-            if pending.is_empty() {
-                p.already_embedded += 1;
-                continue;
-            }
-            p.texts += 1;
-            p.characters += pending
-                .iter()
-                .map(|(_, text)| text.chars().count() as u64)
-                .sum::<u64>();
-            p.chunks += pending.len() as u64;
-        }
-        Ok(())
-    })?;
-    p.tokens_estimate = p.characters.div_ceil(4);
-    p.cost_estimate = provider
-        .price_per_mtok
-        .and_then(|price| purchase_estimate(p.tokens_estimate, price));
-    Ok(p)
-}
-
-/// The price of `tokens` at `price`: tokens times pico-USD per token, rounded
-/// once to nano-USD.
-fn purchase_estimate(
-    tokens: u64,
-    price: polylogue_model::Rate,
-) -> Option<polylogue_model::money::Amount> {
-    let pico = i128::from(tokens).checked_mul(price.pico_usd_per_token())?;
-    let nusd = polylogue_model::money::rounded_quotient(pico, 1_000)?;
-    i64::try_from(nusd).ok().map(polylogue_model::money::Amount)
-}
-
-pub fn build(
-    clock: &polylogue_model::WallClock,
-    reader: &Reader<'_>,
-    provider: &Provider,
-    sessions: Option<&[String]>,
-) -> Result<EmbedBuild, EmbedError> {
-    let started = Instant::now();
-    let mut vectors = reader.vectors_writer()?;
-    let mut key = vectors.key_with_prefix(&provider.key_prefix())?;
-    let rejected = rejected_for(&vectors, provider, key.as_deref())?;
-    let mut out = EmbedBuild::default();
-    // (text hash, chunk number, chunk text)
-    let mut batch: Vec<(Vec<u8>, u32, String)> = Vec::new();
-    let flush = |batch: &mut Vec<(Vec<u8>, u32, String)>,
-                 out: &mut EmbedBuild,
-                 vectors: &mut Vectors,
-                 selected_key: &mut Option<String>|
-     -> Result<(), EmbedError> {
-        if batch.is_empty() {
-            return Ok(());
-        }
-        let inputs: Vec<String> = batch.iter().map(|b| b.2.clone()).collect();
-        let result = match provider.embed(&inputs, false) {
-            Ok(v) => Ok(v),
-            // One bad input fails the whole request: find it alone.
-            Err(EmbedError::Rejected(_)) if inputs.len() > 1 => Err(None),
-            Err(e) => Err(Some(e)),
-        };
-        let mut stored = Vec::new();
-        match result {
-            Ok(values) => {
-                for ((hash, chunk, _), v) in batch.iter().zip(values) {
-                    stored.push(Vector {
-                        text_hash: hash.clone(),
-                        chunk: *chunk,
-                        values: v,
-                    });
-                }
-            }
-            Err(Some(e)) => return Err(e),
-            Err(None) => {
-                for (hash, chunk, text) in batch.iter() {
-                    match provider.embed(std::slice::from_ref(text), false) {
-                        Ok(mut v) => stored.push(Vector {
-                            text_hash: hash.clone(),
-                            chunk: *chunk,
-                            values: v.remove(0),
-                        }),
-                        Err(EmbedError::Rejected(why)) => {
-                            let key = selected_key.clone().unwrap_or_else(|| provider.key(0));
-                            vectors.fail(&key, hash, &why, clock)?;
-                            out.failed += 1;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
-        }
-        if let Some(first) = stored.first() {
-            let key = provider.key(first.values.len());
-            if stored
-                .iter()
-                .any(|vector| vector.values.len() != first.values.len())
-            {
-                return Err(EmbedError::Transport(
-                    "provider returned inconsistent vector dimensions across requests".into(),
-                ));
-            }
-            if selected_key
-                .as_ref()
-                .is_some_and(|selected| selected != &key)
-            {
-                return Err(EmbedError::Transport(
-                    "provider vector dimensions differ from the selected embedding key".into(),
-                ));
-            }
-            selected_key.get_or_insert_with(|| key.clone());
-            out.key.get_or_insert_with(|| key.clone());
-            vectors.put(&key, &stored, clock)?;
-            out.vectors += stored.len() as u64;
-        }
-        batch.clear();
-        Ok(())
-    };
-    each_prose_page(reader, sessions, |page| {
-        let missing = missing_for_page(&vectors, provider, key.as_deref(), &rejected, &page)?;
-        for text in page {
-            let pending = match missing.get(&text.hash) {
-                Some(missing) => pending_chunks(&text.text, missing)?,
-                None => Vec::new(),
-            };
-            if pending.is_empty() {
-                continue;
-            }
-            for (chunk, input) in pending {
-                batch.push((text.hash.clone(), chunk, input));
-                if batch.len() >= BATCH {
-                    flush(&mut batch, &mut out, &mut vectors, &mut key)?;
-                }
-            }
-            out.texts += 1;
-        }
-        Ok(())
-    })?;
-    flush(&mut batch, &mut out, &mut vectors, &mut key)?;
-    out.seconds = started.elapsed().as_secs_f64();
-    out.texts_per_second = if out.seconds > 0.0 {
-        out.texts as f64 / out.seconds
-    } else {
-        0.0
-    };
-    Ok(out)
 }
 
 /// A `similar:` text as it is embedded and stored: NFC.
@@ -719,142 +784,16 @@ pub fn query_text(text: &str) -> String {
     text.nfc().collect()
 }
 
-/// For `similar:`: the query text (NFC) as a unit vector, embedded as a query.
-pub fn query_vector(provider: &Provider, text: &str) -> Result<Vec<f32>, EmbedError> {
-    Ok(provider.embed(&[text.to_owned()], true)?.remove(0))
-}
-
-/// The embedding key `similar:` ranks by: the provider's model with vectors,
-/// if any. `similar:` is unavailable without one.
+/// The space `similar:` ranks by: the provider's models with vectors, if
+/// any. `similar:` is unavailable without one.
 pub fn ranking_key(reader: &Reader<'_>, provider: Option<&Provider>) -> Option<String> {
-    let p = provider?;
+    let provider = provider?;
     reader
         .vectors()
-        .and_then(|v| v.key_with_prefix(&p.key_prefix()))
+        .and_then(|vectors| provider.space(&vectors))
         .ok()
         .flatten()
-}
-
-/// Physical session IDs covered by every returned session row, through all
-/// pages. Each logical row includes its known structural members; retained
-/// rows keep their captured physical membership.
-fn query_sessions(
-    reader: &Reader<'_>,
-    query: &str,
-    context: &std::sync::Arc<polylogue_reading::operation::Context>,
-) -> Result<Vec<String>, Failure> {
-    let mut ids = Vec::new();
-    let mut roots = Vec::new();
-    let mut cursor: Option<String> = None;
-    loop {
-        let ask = crate::daemon::query::QueryRequest {
-            cursor: cursor.as_deref(),
-            page_size: Some(1_000),
-            ..crate::daemon::query::QueryRequest::new(query, std::sync::Arc::clone(context))
-        };
-        let answer = crate::daemon::query::run(reader, ask)?;
-        let crate::protocol::query::Answer::Rows(page) = &answer.value else {
-            return Err(Failure::bad_request("embed takes session rows"));
-        };
-        if page.unit != "sessions" || page.shape != polylogue_query::Shape::Rows {
-            return Err(Failure::bad_request("embed takes session rows"));
-        }
-        if answer.outcome == crate::daemon::query::Outcome::Incomplete {
-            return Err(Failure::not_yet_available(
-                "embedding selection requires complete query results",
-            ));
-        }
-        let references = page
-            .references
-            .as_ref()
-            .filter(|references| references.len() == page.rows.len())
-            .ok_or_else(|| {
-                Failure::bad_request("embedding selection requires session identities")
-            })?;
-        if answer.logical_sessions.len() != references.len() {
-            return Err(Failure::new(
-                polylogue_model::Code::Internal,
-                "embedding selection lost session coordinates",
-            ));
-        }
-        for (reference, logical) in references.iter().zip(&answer.logical_sessions) {
-            let polylogue_model::Reference::Session(id) = reference else {
-                return Err(Failure::bad_request("embed takes session rows"));
-            };
-            if *logical {
-                roots.push(id.to_string());
-            } else {
-                ids.push(id.to_string());
-            }
-        }
-        match &page.next {
-            Some(next) => cursor = Some(next.clone()),
-            None => {
-                ids.extend(reader.logical_session_members(&roots)?);
-                ids.sort_unstable();
-                ids.dedup();
-                return Ok(ids);
-            }
-        }
-    }
-}
-
-/// Embedding cost preview and build ([`crate::embeddings`]).
-pub fn handle(
-    reader: &polylogue_store::Reader<'_>,
-    query: Option<&str>,
-    yes: bool,
-    context: Context<'_>,
-) -> Answered<Answer> {
-    let provider = match Provider::from_settings(context.settings, context.credentials) {
-        Ok(p) => p,
-        Err(e) => return error(polylogue_model::Code::BadRequest, e),
-    };
-    let Some(provider) = provider else {
-        return crate::daemon::Failure::refusal(polylogue_model::Reason::EmbeddingsOff {}).answer();
-    };
-    // A query limits the work to the sessions it finds.
-    let sessions: Option<Vec<String>> = match query.filter(|q| !q.trim().is_empty()) {
-        None => None,
-        Some(q) => match query_sessions(reader, q, context.operation) {
-            Ok(ids) => Some(ids),
-            Err(failure) => return failure.answer(),
-        },
-    };
-    if yes && !provider.calls {
-        return crate::daemon::Failure::refusal(polylogue_model::Reason::EmbeddingCallsOff {})
-            .answer();
-    }
-    // A paid run spends the operator's money: only he confirms it. The
-    // refusal carries what he would confirm.
-    if yes
-        && provider.kind != ProviderKind::Local
-        && context.operation.authorship.author != polylogue_model::Author::Operator
-    {
-        let mut failure =
-            crate::daemon::Failure::refusal(polylogue_model::Reason::PaidEmbeddingNeedsOperator {
-                provider: provider.name().into(),
-            });
-        if let (Ok(preview), Some(reason)) = (
-            preview(reader, &provider, sessions.as_deref()),
-            failure.error.reason().cloned(),
-        ) {
-            let preview = serde_json::to_value(preview).expect("a preview serializes");
-            failure.error = failure
-                .error
-                .with_reason(reason.with_field("preview", preview));
-        }
-        return failure.answer();
-    }
-    let result = if yes {
-        build(context.clock, reader, &provider, sessions.as_deref()).map(Answer::Built)
-    } else {
-        preview(reader, &provider, sessions.as_deref()).map(Answer::Preview)
-    };
-    match result {
-        Ok(answer) => Answered::ok(answer),
-        Err(e) => error(polylogue_model::Code::Embed, e),
-    }
+        .map(|space| space.name)
 }
 
 #[cfg(test)]

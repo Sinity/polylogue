@@ -91,7 +91,13 @@ pub fn unfinished_tool_call(session_pk: &str) -> String {
     )
 }
 
-/// Messages shown on the active path, optionally joined to selected sessions.
+/// The shown messages, optionally of selected sessions: not a duplicate
+/// copy, and on the active path or with the path unknown (docs/query.md,
+/// the default population of messages). The one place this rule is
+/// written. A query that tests `duplicate_of IS NULL` alone means every
+/// recorded message once, on and off the active path: a transcript, which
+/// shows abandoned branches with their indicator, the branch walks, and the
+/// `own` response population (docs/measures.md).
 pub fn own_messages(x: &str, join: Option<&str>) -> String {
     let session = join
         .map(|join| format!(" AND {x}.session_pk {join}"))
@@ -129,6 +135,11 @@ pub fn display_title(s: &str) -> String {
     )
 }
 
+/// Whether the session summary `name` of the session `s` is current: the
+/// session has no pending mark and the summary was computed under its
+/// current rule version (docs/measures.md, Reads of pending sessions). The
+/// one place this rule is written; lineage alone differs, since its value
+/// waits only for marks with a lineage cause (`lineage::lineage_column_sql`).
 pub fn current(s: &str, name: &str) -> String {
     format!(
         "(NOT EXISTS(SELECT 1 FROM summary_pending dd WHERE dd.session_pk={s}.pk) AND EXISTS(SELECT 1 FROM summary_state ds WHERE ds.session_pk={s}.pk AND ds.name='{name}' AND pl_summary_current(ds.name,ds.version)))"
@@ -327,14 +338,15 @@ pub fn cost_with_parents(s: &str) -> String {
     format!(
         "(SELECT sum(m.cost_nusd) FROM message m WHERE m.pk IN ({}) AND {})",
         parent_prefix_messages(s),
-        crate::measure::RESPONSE_ROWS
+        crate::measure::response_rows()
     )
 }
 
 pub fn cost_complete(s: &str) -> String {
     format!(
-        "(NOT EXISTS(SELECT 1 FROM message m WHERE m.session_pk={s}.pk AND m.duplicate_of IS NULL AND {}) AND NOT EXISTS(SELECT 1 FROM event e WHERE e.session_pk={s}.pk AND e.kind='response_boundaries_unknown'))",
-        response_cost_unknown()
+        "(NOT EXISTS(SELECT 1 FROM message m WHERE m.session_pk={s}.pk AND m.duplicate_of IS NULL AND {}) AND NOT {})",
+        response_cost_unknown(),
+        session_boundaries_unknown(&format!("{s}.pk"))
     )
 }
 
@@ -344,20 +356,49 @@ pub(crate) fn response_value(column: &str) -> String {
 
 pub(crate) fn response_cost_unknown() -> String {
     format!(
-        "((m.role='assistant' AND m.written_by='model' AND (m.cost_nusd IS NULL OR NOT ({}))) OR EXISTS(SELECT 1 FROM event e WHERE e.session_pk=m.session_pk AND e.kind='response_boundaries_unknown'))",
-        own_responses()
+        "((m.role='assistant' AND m.written_by='model' AND (m.cost_nusd IS NULL OR NOT ({}))) OR {})",
+        own_responses(),
+        session_boundaries_unknown("m.session_pk")
     )
 }
 
-pub(crate) const RESPONSE_ROWS: &str = "m.role = 'assistant' AND m.written_by = 'model'
- AND coalesce(json_extract(m.attrs_json, '$.production.response_boundary_unknown'), 0) = 0
- AND m.session_pk NOT IN (SELECT e.session_pk FROM event e WHERE e.kind='response_boundaries_unknown' AND e.session_pk IS NOT NULL)";
+/// Whether the session whose key is `session_pk` comes from a source that
+/// states, for the whole session, that it cannot tell where responses end:
+/// the response figures of a scope holding it are unknown even where it has
+/// no message (docs/measures.md, Token kinds and populations).
+fn session_boundaries_unknown(session_pk: &str) -> String {
+    format!(
+        "({session_pk} IN (SELECT e.session_pk FROM event e WHERE e.kind='response_boundaries_unknown' AND e.session_pk IS NOT NULL))"
+    )
+}
+
+/// Whether the source of the message `m` cannot say where its response
+/// ends. The parser states it on each such message (a source that states
+/// the session-wide event states it on every message of the session too),
+/// so the message's own row answers it and a summary that reads rows in
+/// order needs no later row. The response population, the count of items
+/// with unknown boundaries and the reasons of unanswered tool calls
+/// (`summary/tool_calls.rs`) read it.
+pub(crate) fn response_boundary_unknown(m: &str) -> String {
+    format!(
+        "(coalesce(json_extract({m}.attrs_json, '$.production.response_boundary_unknown'), 0) <> 0)"
+    )
+}
+
+/// The responses whose boundaries are known: model-written assistant
+/// messages, duplicates included.
+pub(crate) fn response_rows() -> String {
+    format!(
+        "m.role = 'assistant' AND m.written_by = 'model' AND NOT {}",
+        response_boundary_unknown("m")
+    )
+}
 
 /// The `own` population (docs/measures.md, populations): each recorded
 /// response once, its shown version, on and off the active path. Every
 /// cost and token figure sums over it.
 pub(crate) fn own_responses() -> String {
-    format!("m.duplicate_of IS NULL AND {RESPONSE_ROWS}")
+    format!("m.duplicate_of IS NULL AND {}", response_rows())
 }
 
 pub(crate) fn response_unpriced() -> String {

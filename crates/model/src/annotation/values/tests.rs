@@ -515,13 +515,13 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
         (
             K::Page,
             Some("project"),
-            Some(serde_json::json!({"title":"Project","layout":"linear"})),
+            Some(serde_json::json!({"title":"Project","layout":"linear","brief":"contents"})),
         ),
         (
             K::Slot,
             None,
             Some(
-                serde_json::json!({"section":"Evidence","position":0.5,"mode":"follow","heading":"Findings"}),
+                serde_json::json!({"parent":"annotation:evidence","position":"V","mode":"current","heading":{"text":"Findings","level":2}}),
             ),
         ),
         (K::Member, Some("reviewer"), None),
@@ -596,6 +596,8 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
         title: "Project".into(),
         layout: Layout::Linear,
         template: None,
+        params: None,
+        brief: Brief::Contents,
     }));
     let reference = |text| Reference::parse(text).unwrap();
     for kind in K::ALL {
@@ -687,10 +689,14 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
             K::Signal => Value::Signal(Box::new(rule.clone())),
             K::Page => page_value.clone(),
             K::Slot => Value::Slot(Box::new(Slot {
-                section: "Evidence".into(),
-                position: number("0.5"),
-                mode: SlotMode::Follow,
-                heading: Some("Findings".into()),
+                parent: Some(Reference::parse("annotation:evidence").unwrap()),
+                position: authored::OrderKey::parse("V").unwrap(),
+                mode: SlotMode::Current,
+                form: None,
+                heading: Some(Heading {
+                    text: "Findings".into(),
+                    level: 2,
+                }),
                 query: None,
                 caption: None,
                 x: None,
@@ -768,7 +774,7 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
             blind: None
         })))
     );
-    let mut page = serde_json::json!({"title":"Project","layout":"linear"});
+    let mut page = serde_json::json!({"title":"Project","layout":"linear","brief":"contents"});
     assert_eq!(
         decode(K::Page, Some("project"), Some(&page)),
         Ok(page_value)
@@ -778,7 +784,28 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
         decode(K::Page, Some("project"), Some(&page))
             .unwrap_err()
             .message,
-        "unknown variant `freeform`, expected one of `linear`, `board`, `wiki`, `table`"
+        "unknown variant `freeform`, expected one of `linear`, `board`, `table`"
+    );
+    let slot = |value: Json| decode(K::Slot, None, Some(&value)).unwrap_err().message;
+    assert_eq!(
+        slot(
+            serde_json::json!({"position":"V","mode":"current","heading":{"text":"Findings","level":2},"query":"sessions"})
+        ),
+        "a slot is a heading or a query, not both"
+    );
+    assert_eq!(
+        slot(
+            serde_json::json!({"position":"V","mode":"current","heading":{"text":"Findings","level":7}})
+        ),
+        "a heading needs a title and a level from 1 through 6"
+    );
+    assert_eq!(
+        slot(serde_json::json!({"position":"V0","mode":"current"})),
+        "order key `V0` ends in 0; the shorter key without it is the same place"
+    );
+    assert_eq!(
+        slot(serde_json::json!({"parent":"annotation:heading@r2","position":"V","mode":"current"})),
+        "a slot's parent names a heading slot as annotation:<root>"
     );
     let signal = serde_json::json!({"name":"changed","query":"saved:recent"});
     assert_eq!(
@@ -1037,4 +1064,50 @@ fn finding_and_question_schemas_carry_only_their_claim_fields() {
             claim["outcomes"]
         );
     }
+}
+
+// The canonical text of a number is part of a numeric tag's uniqueness slot,
+// whose digest authored.db stores, so these texts are fixed: written by hand
+// from the spelling `{sign}0.{significant digits}e{power of ten of the
+// leading digit}`, `0` for zero.
+#[test]
+fn numbers_keep_their_stored_canonical_text() {
+    for (text, expected) in [
+        ("0", "0"),
+        ("-0", "0"),
+        ("0.0", "0"),
+        ("0e5", "0"),
+        ("-0.000e-7", "0"),
+        ("1", "0.1e0"),
+        ("-1", "-0.1e0"),
+        ("-7", "-0.7e0"),
+        ("42", "0.42e1"),
+        ("100", "0.1e2"),
+        ("1e2", "0.1e2"),
+        ("1E5", "0.1e5"),
+        ("1e+0", "0.1e0"),
+        ("10e-1", "0.1e0"),
+        ("1.50", "0.15e0"),
+        ("120.0", "0.12e2"),
+        ("0.5", "0.5e-1"),
+        ("0.001", "0.1e-3"),
+        ("1e-3", "0.1e-3"),
+        ("99.99e-2", "0.9999e-1"),
+        ("3.14159", "0.314159e0"),
+        ("-2.5E+3", "-0.25e3"),
+        ("1e400", "0.1e400"),
+        ("1e-400", "0.1e-400"),
+        ("1e99999999999999999999", "0.1e99999999999999999999"),
+        ("-1.5e-99999999999999999999", "-0.15e-99999999999999999999"),
+        (
+            "12345678901234567890123456789",
+            "0.12345678901234567890123456789e28",
+        ),
+        ("0.000000000000000000000000000000012300", "0.123e-32"),
+    ] {
+        let value: Json = serde_json::from_str(text).unwrap();
+        assert_eq!(canonical(&value), expected, "{text}");
+    }
+    let nested: Json = serde_json::from_str(r#"{"b":1.0,"a":[2e0,-0,"x"]}"#).unwrap();
+    assert_eq!(canonical(&nested), r#"{"a":[0.2e0,0,"x"],"b":0.1e0}"#);
 }

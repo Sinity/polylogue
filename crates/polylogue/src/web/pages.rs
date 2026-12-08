@@ -1,8 +1,9 @@
-//! Product pages share the common frame, assets and keyboard behavior.
-//! Read pages consume typed ReadDocument markup from the same renderer.
+//! The views that are not readings, each as a `Page` for the shared frame
+//! (`polylogue_render::web::Page`), which the reader's pages use too.
 
-use polylogue_render::html::{encode_path_segment as encode_id, escape as esc};
+use polylogue_render::html::escape as esc;
 use polylogue_render::{results, shell_quote};
+use web_shell::encode_url_component as encode_id;
 mod cost;
 mod day;
 mod overview;
@@ -14,22 +15,29 @@ pub use search::{Paging, search};
 use serde_json::Value;
 use std::fmt::Write as _;
 
-/// Every product page uses the common frame and browser behavior.
-pub(crate) fn frame<'a>(title: &'a str, query: &'a str, cli: &'a str) -> web_shell::Frame<'a> {
-    let mut frame = web_shell::Frame::new(web_shell::Product::Polylogue, title, "/search", cli);
-    frame.query = query;
-    frame.navigation = polylogue_render::web::navigation_entries();
-    frame
+pub use polylogue_render::web::{Page, Section};
+
+/// A view whose content is already escaped markup, for the shared frame.
+pub fn layout(title: &str, query: &str, cli: &str, body: &str) -> Page {
+    Page::new(title, query, cli, maud::PreEscaped(body.to_owned()))
 }
-pub fn layout(title: &str, query: &str, cli: &str, body: &str) -> String {
-    // Existing product templates produce escaped markup. Read pages below
-    // consume typed ReadDocument markup directly without this string adapter.
-    let body = maud::PreEscaped(body.to_owned());
-    polylogue_render::terminal::escape(
-        &frame(title, query, cli)
-            .render(&body, &|body: &web_shell::Markup| body.clone())
-            .into_string(),
-    )
+
+/// The frame's status strip: the status reply's one-line form, the text
+/// `status --line` prints, marked with the headline's state; or why the
+/// status could not be read.
+pub fn status_strip(status: &command_surface::Answer<Value>) -> maud::Markup {
+    let headline = status.value().map(|reply| &reply["headline"]);
+    maud::html! { @match headline.and_then(|headline| Some((headline["line"].as_str()?, headline["state"].as_str()?))) {
+        Some((line, state)) => {
+            span class="daemon-state" data-headline=(state) { (line) }
+        },
+        None => {
+            span class="daemon-state" data-state="unavailable" {
+                "status unavailable"
+                @if let command_surface::Outcome::Error(failure) = &status.outcome { ": " (&failure.message) }
+            }
+        },
+    } }
 }
 
 /// The command line a view's query runs as, shown as the page's "copy as
@@ -94,7 +102,7 @@ fn next_results(query: &str, page_size: Option<u64>, data: &Value) -> String {
 }
 /// A page for an error: a typed kind and a message, never a local path or
 /// a stack trace.
-pub fn error_page(kind: &str, message: &str) -> String {
+pub fn error_page(kind: &str, message: &str) -> Page {
     layout(
         kind,
         "",
@@ -109,7 +117,7 @@ pub fn error_page(kind: &str, message: &str) -> String {
 
 /// `/auth`: takes the token from the URL fragment (never sent to the
 /// server or kept in history) and exchanges it for the archive's cookie.
-pub fn auth() -> String {
+pub fn auth() -> Page {
     layout(
         "Sign in",
         "",

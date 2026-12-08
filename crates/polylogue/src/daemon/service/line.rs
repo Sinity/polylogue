@@ -70,7 +70,8 @@ impl Operation for Line {
         })
     }
     fn run(rows: Rows, call: &Call<'_>) -> Result<Answer<LineAnswer>, Failure> {
-        if let Some(text) = query_selection(&rows) {
+        let saved = saved_word(&rows, call)?;
+        if let Some(text) = query_selection(&rows, saved.as_deref()) {
             call.runs_query(text);
             // A non-waiting listing prefetches after it resolves its subject
             // to the query it will run.
@@ -89,9 +90,20 @@ impl Operation for Line {
                 None => answer,
             });
         }
-        let given = given(&rows)?;
+        let given = match given(&rows, saved.as_deref())? {
+            LineSubject::Reference(reference) => {
+                LineSubject::Reference(whole_session(reference, call)?)
+            }
+            LineSubject::References(references) => LineSubject::References(
+                references
+                    .into_iter()
+                    .map(|reference| whole_session(reference, call))
+                    .collect::<Result<_, _>>()?,
+            ),
+            other => other,
+        };
         if rows.explain {
-            return explain(&rows, given, call);
+            return explain(&rows, given, saved, call);
         }
         check(&rows, &given)?;
         if rows.steps.is_empty() {
@@ -166,9 +178,32 @@ pub(crate) fn streams(rows: &Rows) -> bool {
         })
 }
 
-/// The selection, when it is a query rather than a reference.
-fn query_selection(rows: &Rows) -> Option<&str> {
+/// The saved query a selection of one plain word names, as `query:WORD`:
+/// the fifth rule of the first word, read here so that the command line,
+/// MCP and the web run the same query for the same word. A current saved
+/// query of the archive comes before a shipped one of the same name, which
+/// `query:WORD` itself decides. No saved name is a unit, a reserved word or
+/// a reference shape, so no other reading of the word competes with this.
+fn saved_word(rows: &Rows, call: &Call<'_>) -> Result<Option<String>, Failure> {
+    let (Some(text), true) = (&rows.selection, rows.references.is_empty()) else {
+        return Ok(None);
+    };
+    let word = text.trim();
+    if !polylogue_model::annotation::policy::valid_saved_name(word) {
+        return Ok(None);
+    }
+    let saved = polylogue_model::saved_queries::SHIPPED_QUERIES
+        .iter()
+        .any(|query| query.name == word)
+        || call.reader()?.saved_query_named(word)?;
+    Ok(saved.then(|| format!("query:{word}")))
+}
+
+/// The selection, when it is a query rather than a reference: `saved` when
+/// its one word names a saved query.
+fn query_selection<'a>(rows: &'a Rows, saved: Option<&'a str>) -> Option<&'a str> {
     match (&rows.selection, rows.references.is_empty()) {
+        (Some(_), true) if saved.is_some() => saved,
         (Some(text), true) if named(text).is_none() => Some(text),
         _ => None,
     }
@@ -207,8 +242,44 @@ fn named(text: &str) -> Option<Reference> {
     })
 }
 
-/// What the line names.
-fn given(rows: &Rows) -> Result<LineSubject, Failure> {
+/// A session reference as written, or the session it is the short form of
+/// (`codex:019d0f2a`, docs/references.md): when no stored session has the
+/// ID, the one session whose ID starts with it. Several are refused as
+/// ambiguous with the candidates; none leaves the reference as written, for
+/// whatever reads it to report (a web chat the archive does not hold yet is
+/// still a session to send to). Read here, so a short reference a reply
+/// printed resolves the same way on every surface.
+fn whole_session(reference: Reference, call: &Call<'_>) -> Result<Reference, Failure> {
+    let Reference::Session(id) = &reference else {
+        return Ok(reference);
+    };
+    // A sixth candidate only says that there are more than five.
+    let candidates = call.reader()?.session_ids_starting(&id.to_string(), 6)?;
+    match candidates.as_slice() {
+        [] => Ok(reference),
+        [first, ..] if first == id => Ok(reference),
+        [only] => Ok(Reference::Session(only.clone())),
+        several => Err(crate::protocol::failure(
+            Code::Ambiguous,
+            format!(
+                "{}{} sessions have an ID starting with {id}; write more of it",
+                if several.len() > 5 { "more than " } else { "" },
+                several.len().min(5)
+            ),
+        )
+        .with_candidates(
+            several
+                .iter()
+                .take(5)
+                .map(|session| Reference::Session(session.clone()).to_string())
+                .collect(),
+        )
+        .into()),
+    }
+}
+
+/// What the line names; `saved` is the saved query its one word names.
+fn given(rows: &Rows, saved: Option<&str>) -> Result<LineSubject, Failure> {
     for text in rows.selection.iter().chain(&rows.references) {
         let text = text.trim();
         if text.is_empty() {
@@ -235,9 +306,10 @@ fn given(rows: &Rows) -> Result<LineSubject, Failure> {
             .map(|text| parse_selection_reference(text).map_err(Failure::bad_value))
             .collect::<Result<_, _>>()
             .map(LineSubject::References),
-        (Some(text), []) => Ok(match named(text) {
-            Some(reference) => LineSubject::Reference(reference),
-            None => LineSubject::Query(text.clone()),
+        (Some(text), []) => Ok(match (saved, named(text)) {
+            (Some(saved), _) => LineSubject::Query(saved.to_owned()),
+            (None, Some(reference)) => LineSubject::Reference(reference),
+            (None, None) => LineSubject::Query(text.clone()),
         }),
     }
 }
@@ -371,6 +443,13 @@ fn check(rows: &Rows, given: &LineSubject) -> Result<(), Failure> {
     if rows.wait.is_some() && !rows.steps.is_empty() {
         return Err(Failure::bad_request("--wait needs a listing without verbs"));
     }
+    if matches!(given, LineSubject::Reference(Reference::Page(_))) && streams(rows) {
+        return Err(crate::protocol::not_built(
+            "a streamed or followed read of a page (it reads whole: redirect standard output)",
+            "pages.md#reading",
+        )
+        .into());
+    }
     if *given == LineSubject::None {
         match rows.steps.as_slice() {
             [] => return Err(Failure::bad_request("a listing needs a selection")),
@@ -420,10 +499,15 @@ fn prepare(rows: &Rows, given: LineSubject, call: &Call<'_>) -> Result<Selection
         Some(_) => return Err(Failure::internal("accepted line has another request kind")),
         None => resolve(given, &rows.steps, rows.return_selection, call)?,
     };
+    let acts_on_rows = !rows
+        .steps
+        .iter()
+        .all(|step| matches!(step, Step::Save(save) if save.places() && save.live));
     if let (LineSubject::Query(query), Some(resolved)) = (&selection.given, &selection.resolved)
         && resolved.len() > 1
         && !rows.all
         && rows.access() > ToolAccess::Read
+        && acts_on_rows
     {
         // The refusal carries this same line with `all` set, ready to run.
         let mut retry = repeated(rows, call)?;
@@ -533,7 +617,12 @@ fn resolve(
     };
     let result_rows = matches!(&given, LineSubject::Reference(Reference::Result { .. }))
         && (steps.len() > 1 || steps.iter().any(|step| step.access() > ToolAccess::Read));
-    if return_selection || result_rows || steps.iter().any(|step| matches!(step, Step::Save(_))) {
+    // Keeping rows as a saved result retains them; placing them on a page
+    // takes their references only.
+    let keeps_rows = steps
+        .iter()
+        .any(|step| matches!(step, Step::Save(save) if !save.places()));
+    if return_selection || result_rows || keeps_rows {
         let text = match &given {
             LineSubject::Query(text) => Some(text.clone()),
             LineSubject::Reference(reference) => Some(reference.to_string()),
@@ -582,10 +671,13 @@ fn resolve(
             });
         }
     }
+    // A live query slot holds the question, whatever rows it has now.
     let needed = steps.len() > 1
-        || steps
-            .iter()
-            .any(|step| step.access() > ToolAccess::Read || step.rows() == RowRule::One);
+        || steps.iter().any(|step| {
+            (step.access() > ToolAccess::Read
+                && !matches!(step, Step::Save(save) if save.places() && save.live))
+                || step.rows() == RowRule::One
+        });
     let resolved = match &given {
         LineSubject::None => None,
         LineSubject::Reference(reference) => Some(vec![reference.clone()]),
@@ -981,6 +1073,7 @@ fn listing(rows: Rows, given: LineSubject, call: &Call<'_>) -> Result<Answer<Lin
 fn explain(
     rows: &Rows,
     given: LineSubject,
+    saved: Option<String>,
     call: &Call<'_>,
 ) -> Result<Answer<LineAnswer>, Failure> {
     let form = match &given {
@@ -1034,6 +1127,7 @@ fn explain(
         .collect();
     Ok(Answer::ok(LineAnswer::Explained(LineExplanation {
         form,
+        saved_query: saved.map(|query| query["query:".len()..].to_owned()),
         plan,
         steps,
     })))

@@ -34,6 +34,9 @@ impl Verb for Read {
         {
             return bytes(step, message, *block, *attachment, call);
         }
+        if let Some(page) = super::page::selected(selection)? {
+            return super::page::read(step, page, call);
+        }
         let displayed = step.displayed;
         let request = request(step, selection)?;
         Ok(page(request, displayed, call)?
@@ -127,7 +130,7 @@ pub(crate) fn target(selection: &Selection) -> Result<String, Failure> {
 }
 
 /// The step's document encoding, once its options are checked.
-fn check(step: &ReadStep) -> Result<Option<Format>, Failure> {
+pub(super) fn check(step: &ReadStep) -> Result<Option<Format>, Failure> {
     let ReadStep {
         displayed: _,
         options,
@@ -377,7 +380,7 @@ fn failure(error: Error, request: &ReadRequest) -> Failure {
             failure.error = failure
                 .error
                 .with_suggestion(command_surface::Suggestion::Request(
-                    crate::client::request(
+                    command_surface::RunnableRequest::new(
                         "rows",
                         arguments,
                         polylogue_store::user_writes::new_request_id(),

@@ -167,6 +167,10 @@ reasons! {
         "the embedding provider failed: {problem}";
     EmbeddingCallsOff "embedding_calls_off" => ModelCallsOff {}
         "semantic search for new text is off (model calls are off); enable it with `polylogue set embed.calls on`";
+    /// The free allowance and the month's spending limit cover no further
+    /// request.
+    EmbeddingLimit "embedding_limit" => Embed { problem: String }
+        "semantic search for new text is paused: {problem}";
 
     /// A write of a single-valued kind over more than one row.
     SingleValuedBulk "single_valued_bulk" => BadRequest { kind: String, rows: usize }
@@ -340,6 +344,13 @@ reasons! {
     /// A revision that would take a uniqueness slot other records hold.
     SlotTaken "slot_taken" => Conflict { kind: String, holders: Names }
         "the revised {kind} would take a slot also held by {holders}; a revision naming every head of every holder resolves it";
+    /// A slot linked `slot_of` something that is not a page's root.
+    SlotOfNoPage "slot_of_no_page" => BadRequest { reference: String }
+        "a slot is placed on a page by the page's root; {reference} names no page";
+    /// A withdrawal that would make a page current again under a name
+    /// another current page carries.
+    PageNameHeld "page_name_held" => Conflict { name: String, holder: String }
+        "page:{name} is {holder} now; this would give the name a second page: rename that page first";
     NoStatements "no_statements" => BadRequest {}
         "assert needs at least one statement";
     RevisionChangesKind "revision_changes_kind" => BadRequest {}

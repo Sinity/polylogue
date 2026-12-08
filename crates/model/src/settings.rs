@@ -21,6 +21,7 @@ pub enum Kind {
     NonnegativeNumber,
     Plan,
     Bytes,
+    Tokens,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Declaration {
@@ -130,6 +131,26 @@ pub const CATALOG: &[Declaration] = &[
         standalone_only: false,
         operator_only: Some(SENDS_OR_SPENDS),
     },
+    // What may be spent in one UTC calendar month on embedding beyond the
+    // providers' free allowances, in USD; 0 sends free tokens only.
+    Declaration {
+        key: "embed.monthly_limit_usd",
+        kind: Kind::NonnegativeNumber,
+        default: Some("2"),
+        scope: Scope::Archive,
+        standalone_only: false,
+        operator_only: Some(SENDS_OR_SPENDS),
+    },
+    // The one-time free tokens the provider account has for a model, when
+    // they differ from the amount the provider publishes.
+    Declaration {
+        key: "embed.free_tokens.*",
+        kind: Kind::Tokens,
+        default: None,
+        scope: Scope::Archive,
+        standalone_only: false,
+        operator_only: Some(SENDS_OR_SPENDS),
+    },
     // What the daemon may hold of sessions likely to be read next; the
     // process allowance caps it (docs/operations.md, The daemon's cache).
     Declaration {
@@ -164,11 +185,14 @@ pub enum Value {
     EmbeddingProvider(EmbeddingProvider),
     Text(String),
     Endpoint(String),
-    /// A price in USD per million tokens, held exactly (see [`crate::Rate`]).
+    /// A nonnegative decimal of at most six decimals, held exactly: a price
+    /// in USD per million tokens (see [`crate::Rate`]) or an amount in USD.
     NonnegativeNumber(#[serde(deserialize_with = "buffered_value")] crate::Rate),
     Plan(Plan),
     /// A size in bytes, written with a binary unit (`512MiB`, `1GiB`).
     Bytes(u64),
+    /// A whole number of tokens.
+    Tokens(u64),
 }
 // Tagged authored values pass through serde's buffered content. Normalize
 // arbitrary-precision JSON number representations before decoding f64 fields.
@@ -213,6 +237,7 @@ impl Value {
             Self::NonnegativeNumber(value) => serde_json::Number::from(*value).to_string(),
             Self::Plan(value) => serde_json::to_string(value)?,
             Self::Bytes(value) => bytes_text(*value),
+            Self::Tokens(value) => value.to_string(),
         })
     }
 }
@@ -413,6 +438,10 @@ pub fn parse(key: &str, text: &str, mode: SettingMode) -> Result<Value, Error> {
         }
         Kind::Bytes => Value::Bytes(
             parse_bytes(text).ok_or_else(|| invalid("a whole number of bytes, KiB, MiB or GiB"))?,
+        ),
+        Kind::Tokens => Value::Tokens(
+            text.parse()
+                .map_err(|_| invalid("a nonnegative whole number of tokens"))?,
         ),
         Kind::Plan => {
             let value: Plan =

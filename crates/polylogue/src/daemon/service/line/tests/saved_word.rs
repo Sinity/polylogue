@@ -1,0 +1,94 @@
+//! A selection of one word that names a saved query is that saved query.
+//! The daemon reads it, so these lines go in as the command line sends them.
+use super::*;
+
+/// The request the command line sends for these words.
+fn typed(words: &[&str]) -> Call {
+    let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+    let parsed = crate::cli::line::parse(&words, false).unwrap();
+    Call::from_request(&crate::cli::run_line::request(&parsed).unwrap())
+}
+
+fn listed(d: &TestDaemon, words: &[&str]) -> Value {
+    crate::test_answers::ok(crate::test_answers::listing(typed(words).answer(&d.daemon)))
+}
+
+fn ids(listing: &Value) -> Vec<&str> {
+    let mut ids: Vec<&str> = listing["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+fn save(d: &TestDaemon, id: &str, selection: &str, name: &str) {
+    steps(
+        d,
+        id,
+        json!({"selection":selection,"steps":[{"verb":"save","name":name}]}),
+    );
+}
+
+#[test]
+fn a_shipped_saved_name_is_its_saved_query() {
+    let d = two_sessions();
+    // As a search, the word matches neither prompt; as the saved query it
+    // lists every session, unranked.
+    let recent = listed(&d, &["recent"]);
+    assert_eq!(ids(&recent), ["claude-code:s1", "claude-code:s2"]);
+    assert_eq!(recent["ranked"], false);
+    assert_eq!(recent["rows"], listed(&d, &["query:recent"])["rows"]);
+    // `--` keeps a word from the command line's own rules, not the daemon's.
+    assert_eq!(recent["rows"], listed(&d, &["--", "recent"])["rows"]);
+    // Both words are also fields, which the query language refuses bare.
+    for word in ["running", "waiting"] {
+        let answer = typed(&[word]).answer(&d.daemon);
+        crate::test_answers::empty(answer);
+    }
+}
+
+#[test]
+fn an_authored_saved_name_is_its_saved_query_and_comes_before_a_shipped_one() {
+    let d = two_sessions();
+    // Not saved yet, the word is searched and matches the one prompt with it.
+    let searched = listed(&d, &["second"]);
+    assert_eq!(ids(&searched), ["claude-code:s2"]);
+    assert_eq!(searched["ranked"], true);
+    save(
+        &d,
+        "save-second",
+        "sessions where id:claude-code:s1",
+        "second",
+    );
+    assert_eq!(ids(&listed(&d, &["second"])), ["claude-code:s1"]);
+    save(
+        &d,
+        "save-recent",
+        "sessions where id:claude-code:s2",
+        "recent",
+    );
+    assert_eq!(ids(&listed(&d, &["recent"])), ["claude-code:s2"]);
+}
+
+#[test]
+fn verbs_and_the_explanation_follow_the_saved_query() {
+    let d = two_sessions();
+    save(&d, "save-mine", "sessions where id:claude-code:s1", "mine");
+    let tagged = crate::test_answers::line(typed(&["mine", "tag", "kept"]).answer(&d.daemon));
+    assert_eq!(
+        tagged["reply"]["resolved"],
+        json!({"query":"query:mine","count":1,"named":false,"first":["session:claude-code:s1"]})
+    );
+    let explained = crate::test_answers::ok(typed(&["mine", "--explain"]).answer(&d.daemon));
+    assert_eq!(explained["kind"], "explained");
+    assert_eq!(explained["reply"]["saved_query"], "mine");
+    assert_eq!(
+        explained["reply"]["plan"]["explanation"]["parsed"]["source"]["kind"],
+        "saved"
+    );
+    let searched = crate::test_answers::ok(typed(&["second", "--explain"]).answer(&d.daemon));
+    assert_eq!(searched["reply"].get("saved_query"), None);
+}

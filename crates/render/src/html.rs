@@ -4,21 +4,12 @@ use command_surface::{Failure, FailureKind, OperationDeclarations};
 use maud::{Markup, PreEscaped, html};
 use polylogue_model::read::*;
 use std::fmt::Display;
+use web_shell::encode_url_component;
+
+mod page;
 
 pub fn escape(text: &str) -> String {
     maud::html! { (text) }.into_string()
-}
-pub fn encode_path_segment(id: &str) -> String {
-    use std::fmt::Write;
-    let mut out = String::new();
-    for byte in id.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
 }
 /// Only web URLs and local references may enter an href. Control
 /// characters and protocol-relative URLs are refused before scheme checks.
@@ -145,10 +136,10 @@ pub(crate) struct Rendering<'a> {
 pub fn reference_url(reference: &str) -> Option<String> {
     use polylogue_model::Reference;
     Some(match Reference::parse(reference).ok()? {
-        Reference::Session(id) => format!("/s/{}", encode_path_segment(&id.to_string())),
-        Reference::Document(id) => format!("/d/{}", encode_path_segment(&id.to_string())),
-        Reference::Message(id) => format!("/m/{}", encode_path_segment(&id.to_string())),
-        Reference::Annotation(_) => format!("/a/{}", encode_path_segment(reference)),
+        Reference::Session(id) => format!("/s/{}", encode_url_component(&id.to_string())),
+        Reference::Document(id) => format!("/d/{}", encode_url_component(&id.to_string())),
+        Reference::Message(id) => format!("/m/{}", encode_url_component(&id.to_string())),
+        Reference::Annotation(_) => format!("/a/{}", encode_url_component(reference)),
         Reference::MessageRange { .. }
         | Reference::Block { .. }
         | Reference::ToolCall(..)
@@ -158,10 +149,10 @@ pub fn reference_url(reference: &str) -> Option<String> {
         | Reference::Query { .. }
         | Reference::Delivery(_) => format!(
             "/rows?selection={}&steps=read",
-            encode_path_segment(reference)
+            encode_url_component(reference)
         ),
         // A saved result is its rows: it lists, and has no reading of its own.
-        Reference::Result { .. } => format!("/search?q={}", encode_path_segment(reference)),
+        Reference::Result { .. } => format!("/search?q={}", encode_url_component(reference)),
         _ => return None,
     })
 }
@@ -171,7 +162,7 @@ fn reference(text: &str, rendering: &Rendering<'_>) -> Markup {
 }
 /// A message's page with one more option of `read` (`show=tools:full`).
 fn message_url(message: &polylogue_model::MessageId, option: &str) -> String {
-    format!("/m/{}?{option}", encode_path_segment(&message.to_string()))
+    format!("/m/{}?{option}", encode_url_component(&message.to_string()))
 }
 fn ready(call: &ReadyCall, commands: Option<&OperationDeclarations>) -> Result<Markup, Failure> {
     let commands = commands.ok_or_else(|| {
@@ -248,7 +239,7 @@ fn notes(type_name: &str, data: &serde_json::Value, rendering: &Rendering<'_>) -
                 ul class="note-links" { @for link in links { @if let Some(target) = link["reference"].as_str() { li { (link["role"].as_str().unwrap_or("about")) " " (reference(target, rendering)) } } } }
             }
             @if let Some(root) = note["root"].as_str().filter(|_| rendering.reader) {
-                p class="meta" { a href=(format!("/search?q={}", encode_path_segment(&format!("annotations where root:{root}")))) { "Revisions of this note" } }
+                p class="meta" { a href=(format!("/search?q={}", encode_url_component(&format!("annotations where root:{root}")))) { "Revisions of this note" } }
             }
         }
     } })
@@ -260,7 +251,7 @@ fn saved_query_item(item: &SavedQueryItem, rendering: &Rendering<'_>) -> Result<
         @if rendering.reader { @match item {
             SavedQueryItem::Revision(revision) => {
                 p { "Revision " (revision.revision) ": " (reference(&revision.reference, rendering)) " · " (reference(&revision.hash, rendering)) " · " (&revision.author) " · " (revision.saved_at.map_or_else(|| "time unknown".into(), |at| polylogue_model::local_minute(at, zone))) }
-                p { a href=(format!("/search?q={}", encode_path_segment(&revision.text))) { code { (&revision.text) } } }
+                p { a href=(format!("/search?q={}", encode_url_component(&revision.text))) { code { (&revision.text) } } }
             },
             SavedQueryItem::SavedResult(kept) => { p { "Saved result: " (reference(&kept.result, rendering)) " · " (kept.rows) " rows · " (polylogue_model::local_minute(kept.at, zone)) } },
             SavedQueryItem::Watch { reference: watch } => { p { "Watch: " @if let Some(watch) = watch { (reference(watch, rendering)) } @else { "none" } } },
@@ -282,7 +273,7 @@ fn card(card: &Card, rendering: &Rendering<'_>) -> Result<Markup, Failure> {
             // Stable session object URLs keep recorded references without wrapping
             // them in an execution call.
             @let href = |reference: &str| match polylogue_model::Reference::parse(reference) {
-                Ok(polylogue_model::Reference::Session(id)) => Some(format!("/s/{}", encode_path_segment(&id.to_string()))),
+                Ok(polylogue_model::Reference::Session(id)) => Some(format!("/s/{}", encode_url_component(&id.to_string()))),
                 _ => None,
             };
             p {
@@ -351,7 +342,7 @@ fn message_controls(item: &ReadItem, text: &str) -> Markup {
         forms,
     };
     html! { nav class="message-controls" aria-label="Message" {
-        a href=(format!("/m/{}", encode_path_segment(&message.to_string()))) { "Permalink" }
+        a href=(format!("/m/{}", encode_url_component(&message.to_string()))) { "Permalink" }
         " " a href=(message_url(&message, "around=3")) { "In conversation" }
         " " (copy.render(html! {}))
     } }
@@ -394,6 +385,7 @@ fn item_markup(
             ItemKind::Indicator { indicator,text,expand } => { aside class="indicator" data-kind=(indicator.as_str()) { (crate::encode::indicator_line(*indicator, text)) @if let Some(call)=expand { " " (ready(call, commands)?) } } },
             ItemKind::Omission { count,unit,why,continue_call } => { aside class="omission" { "… " (value(count)) " " (unit) ": " (why) @if let Some(call)=continue_call { " " (ready(call, commands)?) } } },
             ItemKind::Card { card:c } => { (card(c, rendering)?) },
+            ItemKind::Slot { slot } => { (page::slot(item, slot, rendering)?) },
             ItemKind::Raw { record } => { p { (&record.reference) " · " (&record.input) " · " (&record.media_type) } @if let Ok(text)=std::str::from_utf8(&record.bytes) { pre { (text) } } @else { @let encoded = { use base64::Engine; base64::engine::general_purpose::STANDARD.encode(&record.bytes) }; p { "binary bytes (base64)" } pre { (encoded) } } },
             // A piece that starts inside a code fence or a table is read after the lines that opened it.
             ItemKind::TextPiece { text,position,until,total,opens_inside } => { @if position.character > 0 { p class="fragment-position" { "… " (position.character) " characters of this text came before" } } div class="archived-text" { @match opens_inside { Some(opening) => { (markdown(&format!("{opening}{text}"))) }, None => { (markdown(text)) } } } @if until < total { p class="fragment-position" { "… " (total - until) " more characters of this text follow" } } },

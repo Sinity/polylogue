@@ -205,7 +205,7 @@ fn a_day_zone_this_machine_cannot_load_is_named_not_replaced() {
 /// The request as the command line builds it for `words`.
 fn typed_request(words: &[&str]) -> command_surface::RunnableRequest {
     let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
-    let parsed = crate::cli::line::parse(&words, &Default::default(), false).unwrap();
+    let parsed = crate::cli::line::parse(&words, false).unwrap();
     crate::cli::run_line::request(&parsed).unwrap()
 }
 
@@ -256,12 +256,8 @@ fn a_rerun_line_keeps_the_options_typed_and_a_chosen_request_id() {
 
 #[test]
 fn grammar_failure_prints_the_working_line() {
-    let error = crate::cli::line::parse(
-        &["read".into(), "claude-code:ID".into()],
-        &Default::default(),
-        false,
-    )
-    .unwrap_err();
+    let error =
+        crate::cli::line::parse(&["read".into(), "claude-code:ID".into()], false).unwrap_err();
     let answer = command_surface::Answer::error(error.failure());
     assert_eq!(
         failure(&answer, false),

@@ -138,24 +138,6 @@ pub fn this_process() -> command_surface::CallerEvidence {
     THIS_PROCESS.get().cloned().unwrap_or_default()
 }
 
-/// A new request for `operation` with these arguments and the default deadline.
-pub fn request(
-    operation: &str,
-    arguments: Value,
-    request_id: String,
-) -> command_surface::RunnableRequest {
-    command_surface::Request {
-        operation: operation.into(),
-        arguments,
-        request_id,
-        deadline: command_surface::Deadline::Default,
-        budget_tokens: Default::default(),
-        cursor: None,
-        fresh: false,
-        format: Default::default(),
-    }
-}
-
 /// How long a client waits for the answer: the request's read deadline
 /// with the protocol's grace for a request that reads, none for one that
 /// writes, within the parent's bound.

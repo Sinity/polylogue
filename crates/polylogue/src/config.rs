@@ -262,7 +262,8 @@ impl Paths {
 }
 #[derive(Clone)]
 pub struct HttpConfig {
-    pub listen: SocketAddr,
+    /// Where the web reader listens; `None` when it is turned off.
+    pub listen: Option<SocketAddr>,
     pub token: Option<BearerToken>,
     /// The certificate and key the listener serves TLS with, on any bind;
     /// required off loopback.
@@ -300,6 +301,9 @@ pub struct Config {
     pub prices_error: Option<String>,
     pub notification_bus_address: Option<String>,
     pub embedding_credentials: crate::embeddings::Credentials,
+    /// Whether the daemon runs the background embedding fill. A fixture
+    /// daemon takes its turns from the test instead.
+    pub embeds_in_background: bool,
     standalone_day: Option<DaySetting>,
 }
 impl Config {
@@ -322,7 +326,7 @@ impl Config {
         config.archive = archive;
         config.standalone_day = Some(day);
         config.http = HttpConfig {
-            listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
             token: None,
             tls: None,
         };
@@ -385,7 +389,7 @@ pub struct Startup {
 pub struct Overrides {
     pub config_file: Option<PathBuf>,
     pub archive: Option<PathBuf>,
-    pub listen: Option<SocketAddr>,
+    pub listen: Option<Listen>,
     pub auth_token_file: Option<PathBuf>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
@@ -412,7 +416,7 @@ struct FileConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HttpFile {
-    listen: Option<SocketAddr>,
+    listen: Option<Listen>,
     auth_token_file: Option<PathBuf>,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
@@ -442,6 +446,28 @@ fn tool_setting(file: &Path, key: &str) -> Option<String> {
     let text = std::fs::read_to_string(file).ok()?;
     let table = toml::from_str::<toml::Table>(&text).ok()?;
     table.get(key)?.as_str().map(str::to_owned)
+}
+
+/// The web reader's listen setting: an address, or `off` for no web reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listen {
+    Off,
+    At(SocketAddr),
+}
+impl std::str::FromStr for Listen {
+    type Err = std::net::AddrParseError;
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "off" => Ok(Self::Off),
+            address => address.parse().map(Self::At),
+        }
+    }
+}
+impl<'de> Deserialize<'de> for Listen {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
 }
 
 /// Why the daemon refuses a listen address off loopback without both a
@@ -601,13 +627,20 @@ impl Startup {
             .environment
             .text("POLYLOGUE_LISTEN")?
             .map(|text| {
-                text.parse::<SocketAddr>()
+                text.parse::<Listen>()
                     .map_err(|error| Error::Invalid(format!("POLYLOGUE_LISTEN: {error}")))
             })
             .transpose()?
             .or(overrides.listen)
             .or(http.listen)
-            .unwrap_or(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8765));
+            .unwrap_or(Listen::At(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                8765,
+            )));
+        let listen = match listen {
+            Listen::Off => None,
+            Listen::At(address) => Some(address),
+        };
         // A file setting: the environment, then the flag (both against the
         // working directory), then the deployment file (against its folder).
         let file_setting = |variable: &str, flag: Option<PathBuf>, file: Option<PathBuf>| {
@@ -656,7 +689,9 @@ impl Startup {
                 Ok(BearerToken(value.into()))
             })
             .transpose()?;
-        if !listen.ip().is_loopback() && (token.is_none() || tls.is_none()) {
+        if listen.is_some_and(|listen| !listen.ip().is_loopback())
+            && (token.is_none() || tls.is_none())
+        {
             return Err(Error::Invalid(OFF_LOOPBACK.into()));
         }
         if let Some(files) = &tls {
@@ -738,6 +773,7 @@ impl Startup {
                     .text("VOYAGE_API_KEY")?
                     .map(str::to_string),
             ),
+            embeds_in_background: true,
             standalone_day: standalone
                 .then(|| client.day.clone().map_err(Error::Invalid))
                 .transpose()?,
@@ -794,7 +830,7 @@ impl Config {
             paths,
             archive: archive.into(),
             http: HttpConfig {
-                listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                listen: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
                 token: None,
                 tls: None,
             },
@@ -810,6 +846,7 @@ impl Config {
             prices_error: None,
             notification_bus_address: None,
             embedding_credentials: crate::embeddings::Credentials::new(None),
+            embeds_in_background: false,
             standalone_day: Some(
                 DaySetting::new(
                     jiff::tz::TimeZone::UTC,

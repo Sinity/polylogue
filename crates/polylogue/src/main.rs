@@ -167,31 +167,12 @@ fn run() -> ExitCode {
                 Ok(client) => client,
                 Err(exit) => return exit,
             };
-            let mut parsed = match cli::line::parse(
-                words,
-                &cli::line::SavedNames::default(),
-                cli::run_line::terminal(),
-            ) {
+            let parsed = match cli::line::parse(words, cli::run_line::terminal()) {
                 Ok(parsed) => parsed,
                 Err(error) => {
                     return cli::fail_with(process.output, invocation.json, &error.failure(), &[]);
                 }
             };
-            // An authored saved name is known to the daemon only; with the
-            // daemon down the word stays a search, and the line fails as
-            // every line does then.
-            if let Some(word) = parsed.possible_saved_name()
-                && cli::completion::is_saved_name(&client.paths.socket(&client.archive), word)
-            {
-                let saved = cli::line::SavedNames {
-                    authored: vec![word.to_owned()],
-                };
-                // The saved name takes the one word the search took, so
-                // the rest of the line parses as it did.
-                if let Ok(line) = cli::line::parse(words, &saved, cli::run_line::terminal()) {
-                    parsed = line;
-                }
-            }
             cli::run_line::run(parsed, &client)
         }
     }

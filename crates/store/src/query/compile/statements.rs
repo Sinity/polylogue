@@ -209,6 +209,61 @@ impl Statements {
     }
 }
 
+impl super::Program {
+    /// The same answer holding only the rows `window` cuts from its order:
+    /// `limit`, `first` and `offset` stages over rows read key first. The
+    /// keys statement selects just those rows, read as a page is (in index
+    /// order where the order has one), so the count, the members and every
+    /// later page agree on them. A relation's input is cut the same way.
+    pub(super) fn windowed(mut self, window: super::RowWindow) -> Self {
+        let near = if self.counts_near {
+            "count(*) FILTER (WHERE _near IS NULL)"
+        } else {
+            "0"
+        };
+        let cut = |source: &str, order: &[OrderKey]| {
+            // The rows up to the window's end, then those after its start.
+            let through = window
+                .count
+                .map(|count| count.saturating_add(window.offset));
+            let head = match through {
+                Some(through) => first_rows(source, order, through),
+                None => source.to_owned(),
+            };
+            if window.offset == 0 {
+                return head;
+            }
+            let mut rest = format!("SELECT * FROM ({head})");
+            if !order.is_empty() {
+                rest.push_str(" ORDER BY ");
+                rest.push_str(&super::order_by(order));
+            }
+            rest.push_str(&format!(
+                " LIMIT {} OFFSET {}",
+                window.count.unwrap_or(-1),
+                window.offset
+            ));
+            rest
+        };
+        match &mut self.statements {
+            Statements::Keyed(keyed) => {
+                keyed.keys = cut(&keyed.keys, &self.order);
+                keyed.count = format!("SELECT count(*), {near} FROM ({})", keyed.keys);
+                // The executor stops the search plans at the cut.
+                self.window = Some(window);
+            }
+            // The selection's rows as later stages read them: still one
+            // statement over the unit's tables, so it is cut the same way.
+            Statements::Derived(derived) => {
+                derived.rows = cut(&derived.rows, &self.order);
+                derived.count = None;
+                derived.members = None;
+            }
+        }
+        self
+    }
+}
+
 /// One page of `source` in `order`, `reverse`d or not. With `after`, it
 /// holds the rows that sort after a row whose order values are bound after
 /// the source's `params` parameters, one per key, and `after` says whether
@@ -227,6 +282,47 @@ pub fn page_of(
     reverse: bool,
     columns: PageColumns,
 ) -> String {
+    let limit = if after.is_some() {
+        params + order.len() + 1
+    } else {
+        params + 1
+    };
+    page_with(
+        source,
+        order,
+        params,
+        after,
+        reverse,
+        columns,
+        &format!("?{limit}"),
+    )
+}
+
+/// The first `count` rows of `source` in `order`, read as a page is: an
+/// order led by a partition stays two index-ordered parts, so the rows
+/// past the count are never read.
+pub(super) fn first_rows(source: &str, order: &[OrderKey], count: i64) -> String {
+    page_with(
+        source,
+        order,
+        0,
+        None,
+        false,
+        PageColumns::All,
+        &count.to_string(),
+    )
+}
+
+/// [`page_of`] with its row limit as the SQL expression `limit`.
+fn page_with(
+    source: &str,
+    order: &[OrderKey],
+    params: usize,
+    after: Option<bool>,
+    reverse: bool,
+    columns: PageColumns,
+    limit: &str,
+) -> String {
     let select_list = match columns {
         PageColumns::All => "*".to_owned(),
         PageColumns::Order => order
@@ -234,11 +330,6 @@ pub fn page_of(
             .map(|key| format!("\"{}\"", key.column))
             .collect::<Vec<_>>()
             .join(", "),
-    };
-    let limit = if after.is_some() {
-        params + order.len() + 1
-    } else {
-        params + 1
     };
     if order.len() >= 2 && order[0].partition {
         let value = &order[1];
@@ -289,13 +380,10 @@ pub fn page_of(
                     arm.push_str(" ORDER BY ");
                     arm.push_str(&super::order_by_in_direction(keys, reverse));
                 }
-                format!("SELECT * FROM ({arm} LIMIT ?{limit})")
+                format!("SELECT * FROM ({arm} LIMIT {limit})")
             })
             .collect();
-        return format!(
-            "SELECT * FROM ({}) LIMIT ?{limit}",
-            arms.join(" UNION ALL ")
-        );
+        return format!("SELECT * FROM ({}) LIMIT {limit}", arms.join(" UNION ALL "));
     }
     let mut sql = format!("SELECT {select_list} FROM ({source})");
     if after.is_some() && !order.is_empty() {
@@ -306,7 +394,7 @@ pub fn page_of(
         sql.push_str(" ORDER BY ");
         sql.push_str(&super::order_by_in_direction(order, reverse));
     }
-    sql.push_str(&format!(" LIMIT ?{limit}"));
+    sql.push_str(&format!(" LIMIT {limit}"));
     sql
 }
 

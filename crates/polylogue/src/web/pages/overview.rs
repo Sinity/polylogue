@@ -3,7 +3,7 @@ use super::*;
 pub const RECENT_SESSIONS: u64 = 30;
 
 /// `/`: the overview bare `polylogue` shows, and the latest sessions.
-pub fn home(status: &Value, sessions: &Value) -> String {
+pub fn home(status: &Value, sessions: &Value) -> Page {
     let mut body = String::from("<h1>Overview</h1><dl class=\"status\">");
     if let Some(store) = status["store"].as_object() {
         for (k, v) in store {
@@ -46,5 +46,5 @@ pub fn home(status: &Value, sessions: &Value) -> String {
     );
     body.push_str(&rows_or_none(sessions));
     body.push_str(&next_results("sessions", Some(RECENT_SESSIONS), sessions));
-    layout("Overview", "", "polylogue", &body)
+    layout("Overview", "", "polylogue", &body).in_section(Section::Home)
 }

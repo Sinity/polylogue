@@ -340,7 +340,7 @@ fn ask_daemon(
     request_id: String,
     budget: Duration,
 ) -> Result<Value, HookNoAnswer> {
-    let mut request = crate::client::request(operation, arguments, request_id);
+    let mut request = command_surface::RunnableRequest::new(operation, arguments, request_id);
     request.deadline = command_surface::Deadline::Milliseconds(
         u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
     );

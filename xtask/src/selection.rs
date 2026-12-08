@@ -366,28 +366,6 @@ fn glob_matches(pattern: &[u8], name: &[u8]) -> bool {
     }
 }
 
-/// Spells `-pNAME`, `-EEXPR` and `-FFEATURES` as two words. With pass-through
-/// arguments allowed, clap reads a short option with an attached value as
-/// the first argument it does not interpret.
-pub(crate) fn separate_short_values(args: Vec<String>) -> Vec<String> {
-    let mut separated = Vec::new();
-    for arg in args {
-        match ["-p", "-E", "-F"].iter().find_map(|flag| {
-            Some((
-                *flag,
-                arg.strip_prefix(flag).filter(|value| !value.is_empty())?,
-            ))
-        }) {
-            Some((flag, value)) => {
-                separated.push(flag.to_owned());
-                separated.push(value.strip_prefix('=').unwrap_or(value).to_owned());
-            }
-            None => separated.push(arg),
-        }
-    }
-    separated
-}
-
 /// The workspace packages whose tests the changes since `base` select, or
 /// `None` for every package: devkit's selection and the packages it builds.
 pub(crate) fn changed_packages(

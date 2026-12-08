@@ -15,6 +15,7 @@ publish = false
 [workspace.dependencies]
 crossbeam-channel = "0.5"
 hex = "0.4"
+percent-encoding = "2"
 web-shell = { git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master" }
 command-surface = { git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master", default-features = false }
 authored = { git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master" }

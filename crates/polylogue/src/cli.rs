@@ -677,18 +677,14 @@ pub fn status_output(
             );
         } else {
             let verification = status.verification.take();
-            print!("{}", status_view(&status, answer, client, &arguments));
+            print!("{}", status_view(&status, client, &arguments));
             if let Some(found) = verification {
                 print!("{}", print::verification(&found, style(client.output)));
             }
         }
         return ExitCode::from(answer.exit_code());
     }
-    let line = status_view::line(
-        &status,
-        &problems(answer),
-        client.clock.now().as_millisecond(),
-    );
+    let line = polylogue_render::terminal::escape(&status.headline.line);
     if json {
         println!("{}", serde_json::json!({ "line": line }));
     } else {
@@ -704,25 +700,12 @@ fn status_answer(answer: &Answer<Value>) -> serde_json::Result<crate::protocol::
     crate::protocol::status::Answer::deserialize(data)
 }
 
-/// The reasons a status answer is degraded, then its notes.
-fn problems(answer: &Answer<Value>) -> Vec<String> {
-    let mut problems = match &answer.outcome {
-        command_surface::Outcome::Degraded { missing, .. } => missing.clone(),
-        _ => Vec::new(),
-    };
-    problems.extend(answer.envelope.notes.iter().cloned());
-    problems
-}
-
-/// The status view of `status`, with the answer's degraded reasons and
-/// notes, at the terminal's width.
+/// The status view of `status` at the terminal's width.
 fn status_view(
     status: &crate::protocol::status::Answer,
-    answer: &Answer<Value>,
     client: &crate::config::Client,
     arguments: &crate::protocol::status::Arguments,
 ) -> String {
-    let problems = problems(answer);
     let width = if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
         // A terminal that reports no size (a pseudo-terminal nobody sized)
         // uses a conventional terminal width.
@@ -735,7 +718,6 @@ fn status_view(
     };
     status_view::render(
         status,
-        &problems,
         &status_view::View {
             style: style(client.output),
             width,
@@ -772,7 +754,7 @@ fn watch_status(
                 print::diagnostic("", &error.message, None, client.output.stdout_color())
             }
             _ => match status_answer(&answer) {
-                Ok(status) => status_view(&status, &answer, client, arguments),
+                Ok(status) => status_view(&status, client, arguments),
                 Err(error) => error.to_string(),
             },
         };

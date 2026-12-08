@@ -6,6 +6,7 @@
 
 pub(crate) mod attachment;
 pub mod daemon_cache;
+pub mod embedding;
 pub(crate) mod execution;
 mod failure;
 pub(crate) mod handler;

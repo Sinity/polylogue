@@ -29,6 +29,47 @@ fn mcp_rows_default_operation() {
 }
 
 #[test]
+fn mcp_listing_pages_carry_their_offset_and_previous_cursor() {
+    let daemon = test_daemon::start_with_sources_and_workers(
+        "first prompt",
+        &|home| {
+            for n in 2..=3 {
+                std::fs::write(
+                    home.join(format!(".claude/projects/-p/s{n}.jsonl")),
+                    polylogue_testkit::claude_user(
+                        &format!("u{n}"),
+                        &format!("s{n}"),
+                        "another prompt",
+                    ),
+                )
+                .unwrap();
+            }
+        },
+        2,
+        2,
+    );
+    let page = |cursor: Option<&str>| {
+        let mut call = json!({"arguments":{"selection":"sessions | sort by id","fields":["id"],"page_size":2}});
+        if let Some(cursor) = cursor {
+            call["cursor"] = json!(cursor);
+        }
+        let (text, answer, failed) = invoke(&daemon.daemon.archive, Tool::Read, call);
+        assert!(!failed, "{text}");
+        answer.value().unwrap()["reply"].clone()
+    };
+    let first = page(None);
+    assert_eq!(first["offset"], 0);
+    assert!(first["previous"].is_null(), "{first}");
+    let second = page(first["next"].as_str());
+    assert_eq!(second["rows"], json!([{"id":"claude-code:s3"}]));
+    assert_eq!(second["offset"], 2);
+    let back = page(second["previous"].as_str());
+    assert_eq!(back["rows"], first["rows"]);
+    assert_eq!(back["offset"], 0);
+    assert!(back["previous"].is_null(), "{back}");
+}
+
+#[test]
 fn mcp_retry_without_request_id_repeats() {
     let daemon = test_daemon::start("a prompt for the note");
     let call = json!({"arguments":{"selection":"session:claude-code:s1","steps":[{"verb":"note","text":"The timeout follows the read."}]}});
@@ -364,4 +405,45 @@ fn mcp_and_cli_print_the_same_step_text() {
         crate::cli::print::line(&line, command_surface::TextStyle::Plain),
         expected.replace("\n\n", "\n")
     );
+}
+
+#[test]
+fn mcp_selection_of_a_saved_name_is_its_saved_query() {
+    let daemon = test_daemon::start("a prompt for the listing");
+    let archive = &daemon.daemon.archive;
+    // As a search, `recent` matches no word of the prompt.
+    let (text, answer, failed) = invoke(
+        archive,
+        Tool::Read,
+        json!({"arguments":{"selection":"recent"}}),
+    );
+    assert!(!failed, "{text}");
+    let listing = &answer.value().unwrap()["reply"];
+    assert_eq!(listing["rows"][0]["id"], "claude-code:s1");
+    assert_eq!(listing["count"], 1);
+    assert_eq!(listing["ranked"], false);
+    // `waiting` is also a field, which the query language refuses bare.
+    let (text, answer, failed) = invoke(
+        archive,
+        Tool::Read,
+        json!({"arguments":{"selection":"waiting"}}),
+    );
+    assert!(!failed, "{text}");
+    assert!(
+        matches!(answer.outcome, command_surface::Outcome::Empty(_)),
+        "{answer:?}"
+    );
+    let (text, _, failed) = invoke(
+        archive,
+        Tool::Write,
+        json!({"arguments":{"selection":"sessions where origin:claude-code","steps":[{"verb":"save","name":"mine"}]}}),
+    );
+    assert!(!failed, "{text}");
+    let (text, answer, failed) = invoke(
+        archive,
+        Tool::Read,
+        json!({"arguments":{"selection":"mine"}}),
+    );
+    assert!(!failed, "{text}");
+    assert_eq!(answer.value().unwrap()["reply"]["count"], 1, "{text}");
 }
