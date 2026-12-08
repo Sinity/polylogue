@@ -167,8 +167,9 @@ pub struct Price {
     pub cached_input: Option<Rate>,
     #[serde(default)]
     pub cache_write: Option<Rate>,
-    /// Cache writes with a one-hour lifetime, where the vendor prices them
-    /// apart from the default writes.
+    /// Cache writes with the vendor's longer lifetime (Anthropic's one hour,
+    /// OpenAI's twelve hours), where the vendor prices them apart from the
+    /// default writes.
     #[serde(default)]
     pub cache_write_1h: Option<Rate>,
     pub output: Rate,
@@ -371,17 +372,39 @@ impl Catalog {
     }
 
     /// API-equivalent cost of one response at `at` (Unix ms) in nano-USD,
-    /// or `None` when the model has no row in force then, or a kind of token
-    /// it carries has no price or was not reported.
+    /// or `None` when [`Catalog::price_response`] cannot price it.
     pub fn cost_nusd(&self, model: Option<&str>, at: Option<i64>, usage: &Usage) -> Option<i64> {
-        let price = self.price(model?, at)?;
-        let tier = price.tier_multiplier(usage.service_tier.as_deref())?;
-        let speed = price.tier_multiplier(usage.speed.as_deref())?;
+        self.price_response(model, at, usage).ok()
+    }
+
+    /// API-equivalent cost of one response at `at` (Unix ms) in nano-USD,
+    /// or why it is unknown: the model has no row in force then, a tier it
+    /// ran at has no multiplier, a kind of token it carries has no rate, or
+    /// its size was not reported.
+    pub fn price_response(
+        &self,
+        model: Option<&str>,
+        at: Option<i64>,
+        usage: &Usage,
+    ) -> Result<i64, Unpriced> {
+        let model = model.ok_or(Unpriced::NoModel)?;
+        let price = self
+            .rows(model)
+            .ok_or(Unpriced::UnknownModel)?
+            .at(at)
+            .ok_or(Unpriced::NoRowAtItsTime)?;
+        let tier_of = |tier: Option<&str>| {
+            price.tier_multiplier(tier).ok_or_else(|| Unpriced::Tier {
+                tier: tier.unwrap_or_default().to_owned(),
+            })
+        };
+        let tier = tier_of(usage.service_tier.as_deref())?;
+        let speed = tier_of(usage.speed.as_deref())?;
         // Input and output are reported for every response; without them
         // the response's size is unknown.
-        let (input, output) = (usage.input?, usage.output?);
+        let (input, output) = usage.input.zip(usage.output).ok_or(Unpriced::Unmeasured)?;
         // With `input` reported, an unknown total is one too large to count.
-        let total_input = usage.total_input()?;
+        let total_input = usage.total_input().ok_or(Unpriced::Unmeasured)?;
         let long = price.long.as_ref().filter(|l| total_input > l.above);
         let (in_rate, cached_rate, write_rate, write_1h_rate, out_rate) = match long {
             Some(l) => (
@@ -399,40 +422,120 @@ impl Catalog {
                 price.output,
             ),
         };
-        // One-hour writes are part of `cache_write`; the rest are written
-        // with the default lifetime. More one-hour writes than writes, or
-        // one-hour writes without the total they are part of, is an
-        // inconsistent record, priced as unknown.
+        // Longer-lived writes are part of `cache_write`; the rest are
+        // written with the default lifetime. More longer-lived writes than
+        // writes, or longer-lived writes without the total they are part of,
+        // is an inconsistent record, priced as unknown.
         let write_1h = usage.cache_write_1h;
         let write_short = match (usage.cache_write, write_1h) {
             (None, None | Some(0)) => None,
-            (None, Some(_)) => return None,
-            (Some(w), h) => Some(w.checked_sub(h.unwrap_or(0))?),
+            (None, Some(_)) => return Err(Unpriced::Unmeasured),
+            (Some(w), h) => Some(w.checked_sub(h.unwrap_or(0)).ok_or(Unpriced::Unmeasured)?),
         };
-        let token_cost =
-            |tokens: u64, rate: Rate| i128::from(tokens).checked_mul(rate.pico_usd_per_token);
+        let token_cost = |tokens: u64, rate: Rate| {
+            i128::from(tokens)
+                .checked_mul(rate.pico_usd_per_token)
+                .ok_or(Unpriced::Unmeasured)
+        };
+        let add = |sum: i128, part: i128| sum.checked_add(part).ok_or(Unpriced::Unmeasured);
         // Reasoning is billed at the output rate and is never part of
         // `output` (see `Usage::output`).
-        let mut pico = token_cost(input, in_rate)?
-            .checked_add(token_cost(output, out_rate)?)?
-            .checked_add(token_cost(usage.reasoning.unwrap_or(0), out_rate)?)?;
-        for (tokens, rate) in [
-            (usage.cached_input, cached_rate),
-            (write_short, write_rate),
-            (write_1h, write_1h_rate),
+        let mut pico = add(token_cost(input, in_rate)?, token_cost(output, out_rate)?)?;
+        pico = add(pico, token_cost(usage.reasoning.unwrap_or(0), out_rate)?)?;
+        for (kind, tokens, rate) in [
+            (TokenKind::CachedInput, usage.cached_input, cached_rate),
+            (TokenKind::CacheWrite, write_short, write_rate),
+            (TokenKind::CacheWrite1h, write_1h, write_1h_rate),
         ] {
             match (tokens, rate) {
                 (None | Some(0), _) => {}
-                (Some(t), Some(r)) => pico = pico.checked_add(token_cost(t, r)?)?,
-                (Some(_), None) => return None,
+                (Some(t), Some(r)) => pico = add(pico, token_cost(t, r)?)?,
+                (Some(_), None) => return Err(Unpriced::NoRate { tokens: kind }),
             }
         }
         // Pico-USD times two millionth multipliers, rounded once to nano-USD.
-        let scaled = pico
-            .checked_mul(tier.millionths)?
-            .checked_mul(speed.millionths)?;
-        let nusd = crate::money::rounded_quotient(scaled, 1_000 * 1_000_000 * 1_000_000)?;
-        i64::try_from(nusd).ok()
+        let nusd = pico
+            .checked_mul(tier.millionths)
+            .and_then(|scaled| scaled.checked_mul(speed.millionths))
+            .and_then(|scaled| {
+                crate::money::rounded_quotient(scaled, 1_000 * 1_000_000 * 1_000_000)
+            })
+            .and_then(|nusd| i64::try_from(nusd).ok());
+        nusd.ok_or(Unpriced::Unmeasured)
+    }
+}
+
+/// A kind of token the catalog prices apart from plain input and output.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenKind {
+    /// Input read from a cache.
+    CachedInput,
+    /// Input written to a cache with the default lifetime.
+    CacheWrite,
+    /// Input written to a cache with the vendor's longer lifetime.
+    CacheWrite1h,
+}
+
+/// Why a response has no cost.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Unpriced {
+    /// The response names no model.
+    NoModel,
+    /// The catalog has no row for the model.
+    UnknownModel,
+    /// The model's rows all apply from a later day, or the response has no
+    /// time and every row has a day.
+    NoRowAtItsTime,
+    /// The model has no multiplier for the service tier or speed it ran at.
+    Tier { tier: String },
+    /// The response carries tokens of a kind the model has no rate for.
+    NoRate { tokens: TokenKind },
+    /// Its input or output was not reported, or its counts disagree or are
+    /// too large to count: its size is unknown. Such a response is
+    /// unmeasured rather than unpriced.
+    Unmeasured,
+}
+
+impl Unpriced {
+    /// Whether the price catalog is what leaves the cost unknown, so that
+    /// a row or rate added to it would price the response.
+    pub fn is_catalog_gap(&self) -> bool {
+        !matches!(self, Self::NoModel | Self::Unmeasured)
+    }
+
+    /// The reason in words, as status and usage print it.
+    pub fn words(&self) -> String {
+        match self {
+            Self::NoModel => "no model named".into(),
+            Self::UnknownModel => "no price for the model".into(),
+            Self::NoRowAtItsTime => "no price in force at its time".into(),
+            Self::Tier { tier } => format!("no price for the {tier} tier"),
+            Self::NoRate { tokens } => format!(
+                "no price for {}",
+                match tokens {
+                    TokenKind::CachedInput => "cache reads",
+                    TokenKind::CacheWrite => "cache writes",
+                    TokenKind::CacheWrite1h => "longer-lived cache writes",
+                }
+            ),
+            Self::Unmeasured => "token counts not reported".into(),
+        }
     }
 }
 

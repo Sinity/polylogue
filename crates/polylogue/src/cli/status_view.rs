@@ -586,21 +586,18 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
             .iter()
             .map(|m| {
                 format!(
-                    "{} ({} responses, newest {})",
+                    "{} ({}, {} responses{})",
                     clean(&m.model),
-                    count_words(m.responses),
-                    view.time(m.newest_at)
+                    m.reason.words(),
+                    count_words(m.count),
+                    m.newest_at
+                        .map(|at| format!(", newest {}", view.time(at)))
+                        .unwrap_or_default()
                 )
             })
             .collect::<Vec<_>>();
         lines.push(format!(
-            "no price for {} {} of the last 7 days, cost unknown: {}",
-            unpriced.len(),
-            if unpriced.len() == 1 {
-                "model"
-            } else {
-                "models"
-            },
+            "responses of the last 7 days with unknown cost: {}",
             models.join(", ")
         ));
     }
