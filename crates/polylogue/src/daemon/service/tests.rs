@@ -531,6 +531,7 @@ fn read_and_query_share_stored_titles() {
 
 mod mode;
 
+mod read_header;
 mod read_pages;
 mod read_seen;
 
