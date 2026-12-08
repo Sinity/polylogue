@@ -559,3 +559,22 @@ fn only_a_plain_host_url_names_a_conversation() {
         assert_eq!(conversation_session(url), None, "{url}");
     }
 }
+
+/// A web chat's page is its host, its path and the conversation's ID, and
+/// reads back as the session; an origin without conversation pages has none.
+#[test]
+fn a_web_chat_session_names_its_provider_page() {
+    for (session, url) in [
+        ("chatgpt:68f0a1b2", "https://chatgpt.com/c/68f0a1b2"),
+        ("claude-ai:0b9d4e6c", "https://claude.ai/chat/0b9d4e6c"),
+        ("gemini-app:demo", "https://gemini.google.com/app/demo"),
+    ] {
+        let session = polylogue_model::SessionId::parse(session).unwrap();
+        assert_eq!(conversation_url(&session).as_deref(), Some(url));
+        assert_eq!(conversation_session(url), Some(session));
+    }
+    for session in ["claude-code:s1", "codex:019d0f2a"] {
+        let session = polylogue_model::SessionId::parse(session).unwrap();
+        assert_eq!(conversation_url(&session), None);
+    }
+}

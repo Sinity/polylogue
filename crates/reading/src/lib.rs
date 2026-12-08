@@ -368,6 +368,12 @@ fn prepared<T>(
             notes: selection.program().notes.clone(),
             incomplete: selection.program().incomplete.clone(),
         };
+        let figures = match selection.direct_target() {
+            Some(ReadTarget::Session(id)) => {
+                session::figures(reader, id, &reading.options, operation)?
+            }
+            _ => Vec::new(),
+        };
         let (title, mut kind) = match selection.direct_target() {
             Some(ReadTarget::Session(id)) => session::title_and_kind(reader, id)?,
             Some(target) => (
@@ -398,7 +404,7 @@ fn prepared<T>(
             view: reading.options.view,
             title,
             kind,
-            figures: Vec::new(),
+            figures,
             zone: Some(operation.clock.day.zone_name().to_owned()),
             snapshot: None,
             options: None,

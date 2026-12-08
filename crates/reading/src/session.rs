@@ -149,8 +149,85 @@ pub(super) fn title_and_kind(
     ))
 }
 
+/// The fields of the sessions unit a session reading's header states, in
+/// the order it states them. `cost_complete` says whether `cost` is the
+/// whole of it; `subagent_cost` is the sessions below it in the spawn tree,
+/// so that no reader subtracts one money value from another.
+const HEADER_FIELDS: &[&str] = &[
+    "started",
+    "last_active",
+    "wall_span",
+    "clustered_time",
+    "model",
+    "messages",
+    "human_prompts",
+    "tool_calls",
+    "errors",
+    "cost",
+    "cost_complete",
+    "subagent_cost",
+    "live",
+];
+
+/// The session's figures for a reading's header: its summary as the
+/// sessions unit computes it, each figure under its field's name with its
+/// column's unit, then its current tags and its provider page. A value the
+/// summary does not hold is unknown, never zero. Every surface shows these,
+/// so none computes a session's counts or cost for itself.
+pub(super) fn figures(
+    reader: &Reader<'_>,
+    session: &SessionId,
+    options: &ReadOptions,
+    operation: &crate::operation::Context,
+) -> Result<Vec<Figure>, Error> {
+    let mut figures: Vec<Figure> = reader
+        .session_fields(session, HEADER_FIELDS, &operation.clock)?
+        .into_iter()
+        .map(|field| Figure {
+            name: field.name,
+            value: if field.value.is_null() {
+                ValueState::Unknown { reason: None }
+            } else {
+                ValueState::known(field.value)
+            },
+            unit: field.unit.map(str::to_owned),
+        })
+        .collect();
+    let tags: Vec<String> = super::layout_facts::annotations(
+        reader,
+        &polylogue_model::Reference::Session(session.clone()),
+        operation.ran_at,
+        options.annotation_at(),
+    )?
+    .into_iter()
+    .filter(|mark| mark.kind == "tag")
+    .filter_map(|mark| {
+        let name = mark.key?;
+        Some(match mark.value.get("value").unwrap_or(&mark.value) {
+            serde_json::Value::Null => name,
+            serde_json::Value::String(value) => format!("{name}:{value}"),
+            value => format!("{name}:{value}"),
+        })
+    })
+    .collect();
+    figures.push(Figure {
+        name: "tags".into(),
+        value: ValueState::known(serde_json::json!(tags)),
+        unit: None,
+    });
+    figures.push(Figure {
+        name: "url".into(),
+        value: Reader::conversation_url(session).map_or(ValueState::NotApplicable, |url| {
+            ValueState::known(url.into())
+        }),
+        unit: None,
+    });
+    Ok(figures)
+}
+
 /// A session reading's header, its clock times in the logical-day zone as
-/// listings show them.
+/// listings show them. A reading of one physical session adds its
+/// [`figures`]; a logical reading's header counts what it joins instead.
 pub(super) fn header(
     reader: &Reader<'_>,
     session: &SessionId,
@@ -302,6 +379,9 @@ impl SessionReading {
             },
         );
         let mut header = header(reader, &scope.session, &request.target, options, operation)?;
+        if !scope.logical {
+            header.figures = figures(reader, &scope.session, options, operation)?;
+        }
         header.kind = if scope.logical {
             compose::logical_header(reader, &scope.session, &composed)?
         } else {
