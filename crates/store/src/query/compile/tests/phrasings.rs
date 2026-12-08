@@ -114,3 +114,17 @@ fn a_cut_of_the_selection_is_one_plan_however_written() {
         ]);
     }
 }
+
+/// A condition that sets aside a default does so wherever the selection
+/// states it: in the source or in a `where` stage that is part of it.
+#[test]
+fn defaults_follow_the_conditions_of_a_where_stage() {
+    one_plan(&[
+        "sessions where parent:codex:0000002a-0000-4000-8000-000000000000",
+        "sessions | where parent:codex:0000002a-0000-4000-8000-000000000000",
+    ]);
+    one_plan(&[
+        "sessions where kind:subagent",
+        "sessions | where kind:subagent",
+    ]);
+}
