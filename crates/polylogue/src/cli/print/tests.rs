@@ -202,32 +202,55 @@ fn a_day_zone_this_machine_cannot_load_is_named_not_replaced() {
     );
 }
 
-#[test]
-fn deadline_failure_prints_the_hint_next_line_and_notes() {
-    let request = command_surface::RunnableRequest::new(
-        "rows",
-        json!({
-            "selection":"session:claude-code:ID", "steps":[{"verb":"read"}],
-            "references":[], "all":false, "dry_run":false, "explain":false,
-            "page_size":null, "fields":[], "why":false, "wait":null
-        }),
-        "test-request",
-    );
-    let mut answer = command_surface::Answer::error(
+/// The request as the command line builds it for `words`.
+fn typed_request(words: &[&str]) -> command_surface::RunnableRequest {
+    let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+    let parsed = crate::cli::line::parse(&words, &Default::default(), false).unwrap();
+    crate::cli::run_line::request(&parsed).unwrap()
+}
+
+fn deadline_failure(
+    mut lifted: command_surface::RunnableRequest,
+) -> command_surface::Answer<Value> {
+    lifted.deadline = command_surface::Deadline::None;
+    command_surface::Answer::error(
         crate::protocol::store_failure(&polylogue_store::StoreError::ReadDeadlineExceeded)
             .with_hint("rerun with `--deadline none`, or narrow to one session"),
     )
     .with_note("stopped during reading")
-    .with_next("complete without a deadline", request);
-    answer.envelope.next[0].request.deadline = command_surface::Deadline::None;
+    .with_next("complete without a deadline", lifted)
+}
+
+#[test]
+fn deadline_failure_prints_the_hint_the_line_to_type_and_notes() {
+    let answer = deadline_failure(typed_request(&["session:claude-code:ID", "read"]));
     assert_eq!(
         failure(&answer, false),
         concat!(
             "polylogue: deadline_exceeded: the read deadline was exceeded\n",
             "polylogue: hint: rerun with `--deadline none`, or narrow to one session\n",
-            "polylogue: complete without a deadline: polylogue --why=false --all=false --dry-run=false --explain=false --request-id test-request --deadline none -- session:claude-code:ID read\n",
+            "polylogue: complete without a deadline: polylogue --deadline none -- session:claude-code:ID read\n",
             "polylogue: note: stopped during reading\n"
         )
+    );
+}
+
+#[test]
+fn a_rerun_line_keeps_the_options_typed_and_a_chosen_request_id() {
+    let line = |words: &[&str]| {
+        let text = failure(&deadline_failure(typed_request(words)), false);
+        text.lines()
+            .find_map(|line| line.strip_prefix("polylogue: complete without a deadline: "))
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        line(&["messages where role:user", "--why", "--page-size", "5"]),
+        "polylogue --why --page-size 5 --deadline none -- 'messages where role:user'"
+    );
+    assert_eq!(
+        line(&["--request-id", "mine", "sessions", "--deadline", "200"]),
+        "polylogue --request-id mine --deadline none -- sessions"
     );
 }
 
