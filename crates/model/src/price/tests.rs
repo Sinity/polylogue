@@ -339,7 +339,7 @@ fn rows_apply_from_their_effective_day() {
 
 /// Rates from the providers' pricing pages as read on 2026-12-07.
 #[test]
-fn the_december_list_prices_its_new_rows() {
+fn listed_cache_reads_and_dated_tier_multipliers_price_as_listed() {
     let c = Catalog::builtin();
     let day = |text: &str| Effective::try_from(text.to_owned()).unwrap().from_ms;
     // Fable 5.2 reads its cache at 0.025x input ($0.20) and Sonnet 5.5 at

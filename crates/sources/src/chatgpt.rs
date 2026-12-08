@@ -19,7 +19,7 @@ use crate::document::first_byte;
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("chatgpt", 3);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("chatgpt", 4);
 
 use crate::fields::ExpectedType as T;
 pub mod assets;
@@ -571,32 +571,49 @@ impl<'a> Tree<'a> {
 
     /// The answer a node repeats the end of, when it is a copy ChatGPT writes
     /// while it streams a long answer: an assistant message on the `final`
-    /// channel, hidden from the conversation, whose parent is the answer
-    /// itself, an assistant message on the `final` channel of the same turn
-    /// exchange. Later captures of the conversation no longer hold the copy.
+    /// channel, hidden from the conversation, below the answer it copies, the
+    /// nearest visible assistant message on the `final` channel above it in
+    /// the same turn exchange. Once the answer is finished the copy is its
+    /// child; while it streams, the copy can hang, still empty, below the
+    /// answer's later steps (tool calls, a reasoning summary), and the
+    /// answer moves below them when it finishes. Later captures of the
+    /// conversation no longer hold the copy.
     fn streamed_tail_of(&self, node: &str) -> Option<&str> {
         let message = |n: &str| self.nodes.get(n)?.get("message").filter(|m| !m.is_null());
+        fn exchange_of(m: &Json) -> Option<&str> {
+            m.pointer("/metadata/turn_exchange_id")
+                .and_then(Json::as_str)
+                .filter(|s| !s.is_empty())
+        }
+        let hidden = |m: &Json| {
+            m.pointer("/metadata/is_visually_hidden_from_conversation") == Some(&Json::Bool(true))
+        };
         let final_answer = |m: &Json| {
             m.pointer("/author/role").and_then(Json::as_str) == Some("assistant")
                 && m.str("channel") == Some("final")
         };
         let copy = message(node)?;
-        let meta = copy.get("metadata")?;
-        if !final_answer(copy) || meta.bool("is_visually_hidden_from_conversation") != Some(true) {
+        if !final_answer(copy) || !hidden(copy) {
             return None;
         }
-        let parent = self.parent(node)?;
-        let answer = message(parent)?;
-        let exchange = meta.str("turn_exchange_id").filter(|s| !s.is_empty())?;
-        (final_answer(answer)
-            && answer.pointer("/metadata/is_visually_hidden_from_conversation")
-                != Some(&Json::Bool(true))
-            && answer
-                .pointer("/metadata/turn_exchange_id")
-                .and_then(Json::as_str)
-                == Some(exchange))
-        .then(|| self.message_native(parent))
-        .flatten()
+        let exchange = exchange_of(copy)?;
+        let mut seen = HashSet::from([node]);
+        let mut at = self.parent(node);
+        while let Some(n) = at {
+            if !seen.insert(n) {
+                return None;
+            }
+            if let Some(m) = message(n) {
+                if exchange_of(m) != Some(exchange) {
+                    return None;
+                }
+                if final_answer(m) && !hidden(m) {
+                    return self.message_native(n);
+                }
+            }
+            at = self.parent(n);
+        }
+        None
     }
 
     /// The nearest node at or above `node` that holds a message.
