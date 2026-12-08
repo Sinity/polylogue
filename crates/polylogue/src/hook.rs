@@ -1269,7 +1269,7 @@ pub(crate) fn ran_in(spool: &Path, process: &polylogue_model::live::ProcessIdent
 fn in_conversation(startup: &Startup, session: &SessionId) {
     let dir = crate::mailbox::dir(&startup.config.paths, &startup.config.archive);
     let settled = crate::mailbox::update_handed_over(&dir, session, false, |entries| {
-        let kept = handed_over::settle(entries, handed_over::transcript_after, |id| {
+        let settled = handed_over::settle(entries, handed_over::transcript_after, |id| {
             receipt(
                 startup,
                 id,
@@ -1277,7 +1277,7 @@ fn in_conversation(startup: &Startup, session: &SessionId) {
                 "in the recipient's transcript",
             )
         });
-        (kept, ())
+        (settled.kept, ())
     });
     if let Err(error) = settled {
         report("could not read the handed-over messages", &error);

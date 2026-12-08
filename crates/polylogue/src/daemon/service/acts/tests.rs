@@ -1723,8 +1723,21 @@ fn a_session_without_live_events_is_unsettled_while_the_index_catches_up() {
     );
 }
 
-/// A registry record of this test process running `claude-code:s1`, idle,
-/// with its messaging socket listening; returns the received lines.
+/// The user turn Claude Code's inbox makes of a message written to it, as
+/// its transcript records it.
+fn inbox_turn(written: &str) -> String {
+    let line: Value = serde_json::from_str(written.trim()).unwrap();
+    let text = line["message"]["content"].as_str().unwrap();
+    let turn = json!({"type": "user", "isMeta": true,
+        "origin": {"kind": "peer", "from": "unknown", "verifiedPeerPid": 4242},
+        "message": {"role": "user",
+            "content": format!("Another Claude session sent a message:\n{text}\n\nThis came from another Claude session.")}});
+    format!("{turn}\n")
+}
+
+/// A registry record of this test process running `claude-code:s1` in
+/// `/home/op/fresh`, idle, with its messaging socket listening; returns
+/// the received lines.
 fn inbox_fixture(
     d: &test_daemon::TestDaemon,
 ) -> (tempfile::TempDir, std::sync::mpsc::Receiver<String>) {
@@ -1750,7 +1763,7 @@ fn inbox_fixture(
         registry.join(format!("{}.json", me.pid)),
         json!({"pid": me.pid, "sessionId": "s1", "procStart": me.start.to_string(),
             "updatedAt": jiff::Timestamp::now().as_millisecond(), "status": "idle",
-            "messagingSocketPath": socket})
+            "messagingSocketPath": socket, "cwd": "/home/op/fresh"})
         .to_string(),
     )
     .unwrap();
@@ -1988,15 +2001,16 @@ fn the_harnesss_live_record_chooses_the_inbox() {
 /// `in_conversation` by the daemon once the session's transcript shows the
 /// user turn the harness made of it; the handed-over record goes then, and
 /// a record of a session that no longer runs goes at the next sweep, so
-/// none outlives its session (agent-context.md, delivery outcomes).
+/// none outlives its session (agent-context.md, delivery outcomes). A
+/// session that has not written its transcript yet is watched where the
+/// harness will write it.
 #[test]
 fn the_daemon_settles_what_an_inbox_took() {
     let d = test_daemon::start_with_clock("settle", at("2026-03-01T10:20:00Z"));
     let now = d.daemon.clock.now_ms();
+    d.wait_for(|_| !d.daemon.status_snapshot.catching_up());
     let (fixture, received) = inbox_fixture(&d);
-    let transcript = fixture.path().join("projects/-p/s1.jsonl");
-    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-    std::fs::write(&transcript, "").unwrap();
+    let transcript = fixture.path().join("projects/-home-op-fresh/s1.jsonl");
     let send = |request: &str| {
         let row = crate::test_answers::json(
             super::send(
@@ -2011,25 +2025,25 @@ fn the_daemon_settles_what_an_inbox_took() {
             .unwrap(),
         )["deliveries"][0]
             .clone();
-        received
+        let written = received
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
-        row["delivery"].as_str().unwrap().to_owned()
+        (row["delivery"].as_str().unwrap().to_owned(), written)
     };
     let record = crate::mailbox::flag(d.daemon.acts.mail(), &s1()).with_extension("handed-over");
-    let shown = send("shown");
+    let (shown, written) = send("shown");
     assert!(record.exists());
-    let line = json!({"type": "user", "isMeta": true,
-        "origin": {"kind": "peer", "from": "unknown"},
-        "message": {"role": "user",
-            "content": format!("Another Claude session sent a message:\nMessage from operator (delivery:{shown})")}});
-    std::fs::write(&transcript, format!("{line}\n")).unwrap();
+    assert!(!transcript.exists(), "a fresh session: no transcript yet");
+    super::finish_ended(&d.daemon, now, false);
+    assert!(record.exists(), "kept until the transcript can be read");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(&transcript, inbox_turn(&written)).unwrap();
     super::finish_ended(&d.daemon, now, false);
     d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
     assert_eq!(outcomes(&d, &shown), ["unknown", "in_conversation"]);
     assert!(!record.exists());
 
-    let held = send("held");
+    let (held, _) = send("held");
     assert!(record.exists());
     // The session's process ends: its registry record goes with it.
     for entry in std::fs::read_dir(fixture.path().join("sessions")).unwrap() {
@@ -2039,4 +2053,42 @@ fn the_daemon_settles_what_an_inbox_took() {
     assert!(!record.exists(), "no record outlives its session");
     d.wait_for(|status| status["pending_writes"]["delivery_outcomes"] == 0);
     assert_eq!(outcomes(&d, &held), ["unknown"]);
+}
+
+/// The daemon drops a handed-over record only for a session it knows has
+/// stopped, once it read every transcript in it: a session with no live
+/// state in the index (not captured yet), or one whose transcript cannot
+/// be read now, keeps its record for a later sweep.
+#[test]
+fn settling_keeps_a_record_it_cannot_decide() {
+    let d = test_daemon::start_with_clock("undecided", at("2026-03-01T10:20:00Z"));
+    let now = d.daemon.clock.now_ms();
+    d.wait_for(|_| !d.daemon.status_snapshot.catching_up());
+    let dir = tempfile::tempdir().unwrap();
+    let readable = dir.path().join("s.jsonl");
+    std::fs::write(&readable, "").unwrap();
+    let note = |session: &SessionId, transcript: &std::path::Path| {
+        crate::mailbox::update_handed_over(d.daemon.acts.mail(), session, true, |mut entries| {
+            entries.push(crate::mailbox::HandedOver {
+                transcript: transcript.to_owned(),
+                offset: 0,
+                deliveries: vec!["d1".into()],
+            });
+            (entries, ())
+        })
+        .unwrap();
+        crate::mailbox::flag(d.daemon.acts.mail(), session).with_extension("handed-over")
+    };
+    let uncaptured = SessionId::parse("claude-code:not-captured").unwrap();
+    let unknown = note(&uncaptured, &readable);
+    // `s1` ended long ago by settled live state; its transcript is a
+    // directory, which cannot be read.
+    let unread = note(&s1(), dir.path());
+    super::finish_ended(&d.daemon, now, false);
+    assert!(unknown.exists(), "a session whose live state is unknown");
+    assert!(unread.exists(), "a transcript that could not be read");
+    std::fs::remove_file(&unread).unwrap();
+    let read = note(&s1(), &readable);
+    super::finish_ended(&d.daemon, now, false);
+    assert!(!read.exists(), "an ended session whose transcript was read");
 }

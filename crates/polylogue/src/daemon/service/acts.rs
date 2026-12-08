@@ -948,7 +948,10 @@ fn message_text(
         message.into(),
         message.into(),
     ));
-    let mut pack = format!("Message from {author} (delivery:{delivery}, {family}):\n{text}\n");
+    let mut pack = format!(
+        "{}\n{text}\n",
+        crate::hook::handed_over::message_header(author, delivery, &family)
+    );
     if let Some(about) = about {
         pack.push_str(&format!("About: {about}\n"));
     }
@@ -1434,17 +1437,19 @@ pub(crate) fn finish_ended(d: &Daemon, now: i64, everyone: bool) {
                 .mailbox_failed(&format!("lower the flag for {session}"), error);
         }
     }
-    settle_handed_over(d, &invocation, now, index_current);
+    settle_handed_over(d, &invocation, now);
 }
 
 /// Records `in_conversation` for each handed-over delivery its addressee's
 /// transcript now shows, for every session with a handed-over record
 /// ([`crate::hook::handed_over::settle`]): a session without a hook (whose
 /// messages only its inbox took) has no hook to do it. A session that no
-/// longer runs, by its harness's own record and its settled live state with
-/// the index caught up, can show nothing more, and its record goes once its
-/// transcript was read, so records last no longer than their sessions.
-fn settle_handed_over(d: &Daemon, invocation: &Invocation, now: i64, index_current: bool) {
+/// longer runs, by its harness's own record and its settled live state, can
+/// show nothing more, and its record goes once every transcript in it was
+/// read and every delivery shown recorded, so records last no longer than
+/// their sessions. A session whose live state is unknown (not in the index,
+/// not settled, or unreadable) keeps its record for a later sweep.
+fn settle_handed_over(d: &Daemon, invocation: &Invocation, now: i64) {
     let sessions = match crate::mailbox::with_handed_over(d.acts.mail()) {
         Ok(sessions) => sessions,
         Err(error) => {
@@ -1453,17 +1458,9 @@ fn settle_handed_over(d: &Daemon, invocation: &Invocation, now: i64, index_curre
         }
     };
     for session in sessions {
-        let ended = index_current
-            && crate::inbox::find(&d.acts.claude_sessions(), &session, &d.acts.inbox_host())
-                .is_none()
-            && d.reads
-                .reader()
-                .ok()
-                .and_then(|reader| reader.live_state(&session.to_string(), now).ok())
-                .is_some_and(|state| state.is_none_or(|s| s.resumable()));
         let settled =
             crate::mailbox::update_handed_over(d.acts.mail(), &session, false, |entries| {
-                let kept = crate::hook::handed_over::settle(
+                let settled = crate::hook::handed_over::settle(
                     entries,
                     crate::hook::handed_over::transcript_after,
                     |id| {
@@ -1477,7 +1474,22 @@ fn settle_handed_over(d: &Daemon, invocation: &Invocation, now: i64, index_curre
                         .is_ok()
                     },
                 );
-                (if ended { Vec::new() } else { kept }, ())
+                // Decided under the record's lock, so an inbox hand-over
+                // noted meanwhile is either read above or left alone.
+                let ended = settled.complete
+                    && crate::inbox::find(
+                        &d.acts.claude_sessions(),
+                        &session,
+                        &d.acts.inbox_host(),
+                    )
+                    .is_none()
+                    && d.reads
+                        .reader()
+                        .ok()
+                        .and_then(|reader| reader.live_state(&session.to_string(), now).ok())
+                        .flatten()
+                        .is_some_and(|state| live_settled(d, &state) && state.resumable());
+                (if ended { Vec::new() } else { settled.kept }, ())
             });
         if let Err(error) = settled {
             d.acts

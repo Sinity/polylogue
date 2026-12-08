@@ -147,7 +147,7 @@ fn inbox(record: &Record, registry: &Path, host: &Host<'_>) -> Option<Inbox> {
     };
     let transcript = registry
         .parent()
-        .and_then(|config| transcript(config, &record.session));
+        .and_then(|config| transcript(config, &record.session, record.value["cwd"].as_str()));
     Some(Inbox {
         socket,
         process: record.process.clone(),
@@ -186,14 +186,29 @@ fn harness_socket(socket: &Path, pid: u32, host: &Host<'_>) -> bool {
     named && placed && owned
 }
 
-/// The session's transcript under the harness's configuration directory:
-/// `projects/<project>/<session>.jsonl`.
-fn transcript(config: &Path, native: &str) -> Option<PathBuf> {
-    std::fs::read_dir(config.join("projects"))
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|project| project.path().join(format!("{native}.jsonl")))
-        .find(|path| path.is_file())
+/// The session's transcript under the harness's configuration directory,
+/// `projects/<project>/<session>.jsonl`: the file where it exists, else,
+/// for a session that has not written it yet, where the harness puts it,
+/// under the project directory it names after the session's working
+/// directory `cwd` (every character but a letter or digit made `-`).
+/// Settling looks for the file under every project directory once it
+/// appears ([`crate::hook::handed_over::located`]).
+fn transcript(config: &Path, native: &str, cwd: Option<&str>) -> Option<PathBuf> {
+    let projects = config.join("projects");
+    let file = format!("{native}.jsonl");
+    let existing = std::fs::read_dir(&projects).ok().and_then(|entries| {
+        entries
+            .filter_map(Result::ok)
+            .map(|project| project.path().join(&file))
+            .find(|path| path.is_file())
+    });
+    existing.or_else(|| {
+        let project: String = cwd?
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        Some(projects.join(project).join(file))
+    })
 }
 
 /// Why a write to an inbox failed: before any byte was written (the

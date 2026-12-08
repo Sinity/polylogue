@@ -318,3 +318,22 @@ fn a_connection_nobody_accepts_is_given_up() {
         Err(SendError::NotSent(message)) if message.contains("accepted no connection")
     ));
 }
+
+/// A session that has not written its transcript yet is watched where the
+/// harness will write it: under the project directory named after the
+/// working directory its record names.
+#[test]
+fn a_fresh_sessions_transcript_is_where_the_harness_will_write_it() {
+    let f = Fixture::new();
+    let host = f.host(&live);
+    let socket = f.socket(&format!("{}.sock", f.me.pid));
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let mut record = f.live_record("s3", &socket, "idle");
+    record["cwd"] = serde_json::json!("/home/op/work.tree_2");
+    f.record(f.me.pid, record);
+    let found = find(&f.registry(), &session("s3"), &host).unwrap();
+    assert_eq!(
+        found.transcript,
+        Some(f.dir.path().join("projects/-home-op-work-tree-2/s3.jsonl"))
+    );
+}
