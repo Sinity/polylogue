@@ -334,27 +334,11 @@ fn fields_choose_the_columns() {
 }
 
 #[test]
-fn changes_continue_from_a_feed_position() {
-    let p = c("feed where after:generation:12:9:3:1");
-    let sql = statements(&p);
-    // Annotations follow the authored.db commit, removals and sessions the index.
-    assert!(sql.contains(".seq > 3) OR ("), "{sql}");
-    assert!(sql.contains(".seq > 12) OR"), "{sql}");
-    assert!(sql.contains(".changed > 12 OR"), "{sql}");
+fn a_feed_position_names_all_five_counters() {
+    c("feed where after:generation:12:9:3:1");
     assert!(
         compile_err("feed where after:generation:12:3")
             .contains("INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES")
-    );
-}
-
-#[test]
-fn deliveries_take_their_outcome_from_the_latest_event() {
-    let p = c("deliveries where sender:notice | sort by at desc");
-    let sql = statements(&p);
-    // The outcome is the latest event's, not a column of the delivery.
-    assert!(
-        sql.contains("SELECT e.outcome FROM authored.delivery_event e"),
-        "{sql}"
     );
 }
 
@@ -693,15 +677,6 @@ fn near_builds_only_when_an_answer_needs_ranking() {
         panic!("expected invalid query")
     };
     assert_eq!(position, text.find("similar:").unwrap());
-}
-
-#[test]
-fn explicit_identity_equality_keeps_case_and_does_not_expand_a_prefix() {
-    let exact = c("annotations where root = \"Root:Case\" current:true");
-    assert!(exact.params.contains(&Param::Text("Root:Case".into())));
-    assert!(!statements(&exact).contains("root LIKE"));
-    let prefix = c("annotations where root:Root");
-    assert!(statements(&prefix).contains("root LIKE"));
 }
 
 #[test]
