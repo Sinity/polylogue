@@ -133,20 +133,29 @@ fn recall_fuses_prose_and_tool_output_in_the_querys_order() {
         Default::default(),
     )
     .unwrap();
-    // Each list has one first-place hit. Equal ranks and unknown times
-    // are ordered by message identity, lowest first.
+    // Each list has one first-place hit: the person's prompt comes first,
+    // then the answer whose tool output holds the word.
     assert_eq!(
         p.refs,
         ["session:test:s1", "message:test:m1", "message:test:m2"],
         "{}",
         p.text
     );
+    assert_eq!(entries_of(&p.text), ["test:m1", "test:m2"], "{}", p.text);
     assert!(
-        p.text.contains("(prose) the quokka migration plan"),
+        p.text.contains(
+            "message:test:m1  unknown time  written by a person  in session:test:s1 (quokka work)\n  \
+             holds 1 of the 1 words (quokka); found in prose\n  the message:\n  ┃ the quokka migration plan\n"
+        ),
         "{}",
         p.text
     );
-    assert!(p.text.contains("(output) quokka.txt"), "{}", p.text);
+    assert!(
+        p.text
+            .contains("found in output\n  the prompt before it, written by a person, message:test:m1:\n  ┃ the quokka migration plan\n  the matching part of its output:\n  ┃ quokka.txt\n"),
+        "{}",
+        p.text
+    );
     let search_summary = p.search_summary.unwrap();
     assert_eq!(
         (
@@ -222,24 +231,12 @@ fn recall_ranks_toward_the_directory_from_its_hits_alone() {
             )
             .unwrap()
         });
-        let hits = brief
-            .refs
-            .iter()
-            .filter(|reference| reference.starts_with("message:"))
-            .cloned()
-            .collect::<Vec<_>>();
-        (hits, limit.sqlite_steps())
+        (entries_of(&brief.text), limit.sqlite_steps())
     };
     let (anywhere, anywhere_steps) = recall(None);
-    assert_eq!(
-        anywhere,
-        ["message:test:elsewhere-hit", "message:test:here-hit"]
-    );
+    assert_eq!(anywhere, ["test:elsewhere-hit", "test:here-hit"]);
     let (toward, toward_steps) = recall(Some("/home/op/proj"));
-    assert_eq!(
-        toward,
-        ["message:test:here-hit", "message:test:elsewhere-hit"]
-    );
+    assert_eq!(toward, ["test:here-hit", "test:elsewhere-hit"]);
     assert!(
         toward_steps < anywhere_steps * 3,
         "without a directory {anywhere_steps} steps, toward one {toward_steps}"
@@ -558,7 +555,7 @@ fn recall_pages_continue_by_cursor() {
             Default::default(),
         )
         .unwrap();
-        seen.extend(p.refs.iter().filter(|r| r.starts_with("message:")).cloned());
+        seen.extend(entries_of(&p.text));
         match p.next {
             Some(next) => {
                 first_next.get_or_insert_with(|| next.clone());
@@ -589,6 +586,321 @@ fn recall_pages_continue_by_cursor() {
             Default::default(),
         )
         .is_err()
+    );
+}
+
+/// The messages a recall brief lists as entries, in its order.
+fn entries_of(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| line.strip_prefix("message:"))
+        .filter_map(|line| line.split("  ").next())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A recall brief of `words` over `f`, at the default budget unless given.
+fn recall_of(
+    f: &WriterArchive,
+    words: &str,
+    budget: command_surface::TokenBudget,
+) -> PreparedBrief {
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    brief_of(
+        &reader,
+        &SharedSessionsByDirectory::default(),
+        &BriefRequest::Words {
+            text: words.into(),
+            cwd: None,
+            for_session: None,
+            cursor: None,
+        },
+        "d1",
+        &fixture_context(Timestamp::from_unix_ms(T0).unwrap()),
+        budget,
+    )
+    .unwrap()
+}
+
+/// A person's statement an agent then discusses: the statement does not
+/// hold every word of the question, the agents' messages do. The brief
+/// reads back from each agent hit to the prompt before it and lists the
+/// person's own words first, with the turns around them.
+#[test]
+fn recall_lists_a_persons_statement_before_the_agents_discussion_of_it() {
+    let mut f = WriterArchive::new();
+    let at = |n: i64| Some(T0 + n * 60_000);
+    f.write_session(
+        session_of("test:s1", Some("test queue"), None, Some(T0)),
+        vec![
+            said(
+                "test:s1",
+                "test:plan",
+                Role::Assistant,
+                at(0),
+                vec![text("I will start seven runners, one per worktree.")],
+            ),
+            said(
+                "test:s1",
+                "test:statement",
+                Role::User,
+                at(1),
+                vec![text(
+                    "why seven? run just one per checkout, the others can wait",
+                )],
+            ),
+            said(
+                "test:s1",
+                "test:answer",
+                Role::Assistant,
+                at(2),
+                vec![text(
+                    "Understood. The queue now holds one job per checkout.",
+                )],
+            ),
+            said(
+                "test:s1",
+                "test:later",
+                Role::Assistant,
+                at(3),
+                vec![text(
+                    "Status: the queue is empty and every checkout is idle.",
+                )],
+            ),
+        ],
+    );
+    let p = recall_of(&f, "queue checkout", Default::default());
+    assert_eq!(
+        entries_of(&p.text),
+        ["test:statement", "test:answer", "test:later"],
+        "{}",
+        p.text
+    );
+    let people = p
+        .text
+        .split("What agents and tools wrote about it")
+        .next()
+        .unwrap();
+    assert!(
+        people.contains(
+            "What people wrote (1):\n\nmessage:test:statement  2026-10-01 12:01 +00:00  written by a person  in session:test:s1 (test queue)\n  \
+             holds 1 of the 2 words (checkout); found in the prompt before a hit\n  \
+             the turn before it, written by a model, message:test:plan:\n  ┃ I will start seven runners, one per worktree.\n  \
+             the message:\n  ┃ why seven? run just one per checkout, the others can wait\n  \
+             the turn after it, written by a model, message:test:answer:\n  ┃ Understood. The queue now holds one job per checkout.\n"
+        ),
+        "{}",
+        p.text
+    );
+    // Text, with exact references, and no JSON lines.
+    assert!(!p.text.contains("┃ {"), "{}", p.text);
+    assert!(p.refs.contains(&"message:test:statement".to_owned()));
+}
+
+/// A message holding more of the distinct words comes before one that
+/// repeats fewer of them, and a message that misses one word of three is
+/// still found.
+#[test]
+fn recall_ranks_by_distinct_words_and_finds_a_message_one_word_short() {
+    let mut f = WriterArchive::new();
+    f.write_session(
+        session_of("test:s1", None, None, Some(T0)),
+        vec![
+            said(
+                "test:s1",
+                "test:repeats",
+                Role::Assistant,
+                Some(T0),
+                vec![text(
+                    "backup backup backup: the backup of the backup volume, and the volume of the backup",
+                )],
+            ),
+            said(
+                "test:s1",
+                "test:all",
+                Role::Assistant,
+                Some(T0 + 1_000),
+                vec![text("The nightly backup of the volume runs under restic.")],
+            ),
+            said(
+                "test:s1",
+                "test:one",
+                Role::Assistant,
+                Some(T0 + 2_000),
+                vec![text("restic is installed")],
+            ),
+        ],
+    );
+    let p = recall_of(&f, "backup volume restic", Default::default());
+    assert_eq!(
+        entries_of(&p.text),
+        ["test:all", "test:repeats"],
+        "{}",
+        p.text
+    );
+    assert!(
+        p.text
+            .contains("holds 2 of the 3 words (backup, volume); found in prose, one word short"),
+        "{}",
+        p.text
+    );
+}
+
+/// A person's message beneath more agent messages than a page holds is
+/// still found: what people wrote is a list of its own, so it does not
+/// compete with every agent message that holds the words more densely.
+#[test]
+fn recall_finds_a_persons_message_beneath_a_page_of_agent_messages() {
+    let mut f = WriterArchive::new();
+    let mut messages: Vec<Message> = (0..40)
+        .map(|i| {
+            said(
+                "test:s1",
+                &format!("test:agent-{i:02}"),
+                Role::Assistant,
+                Some(T0 + 60_000 + i * 1_000),
+                vec![text(&format!(
+                    "restic backup volume: run {i} of the restic backup of the volume"
+                ))],
+            )
+        })
+        .collect();
+    messages.insert(
+        0,
+        said(
+            "test:s1",
+            "test:person",
+            Role::User,
+            Some(T0),
+            vec![text(&format!(
+                "{} Keep the old tool beside restic until one backup of the volume has been restored.",
+                "The schedule, the timers and the retention all stay as they are for now. ".repeat(6)
+            ))],
+        ),
+    );
+    f.write_session(session_of("test:s1", None, None, Some(T0)), messages);
+    let p = recall_of(&f, "restic backup volume", Default::default());
+    assert_eq!(
+        entries_of(&p.text).first().map(String::as_str),
+        Some("test:person"),
+        "{}",
+        p.text
+    );
+    let found = p
+        .text
+        .lines()
+        .skip_while(|line| !line.starts_with("message:test:person"))
+        .nth(1)
+        .unwrap();
+    assert_eq!(
+        found,
+        "  holds 3 of the 3 words (restic, backup, volume); found in prose, what people wrote, prose, one word short"
+    );
+}
+
+/// Agents that repeat an earlier passage word for word are counted on the
+/// earliest message that holds it instead of filling the brief.
+#[test]
+fn recall_collapses_repeated_quotations_to_the_earliest() {
+    let mut f = WriterArchive::new();
+    let statement = "the nightly restic backup must finish before the volume snapshot starts";
+    f.write_session(
+        session_of("test:s1", None, None, Some(T0)),
+        vec![
+            said(
+                "test:s1",
+                "test:first",
+                Role::Assistant,
+                Some(T0),
+                vec![text(&format!("Decision recorded: {statement}."))],
+            ),
+            said(
+                "test:s1",
+                "test:quote-1",
+                Role::Assistant,
+                Some(T0 + 1_000),
+                vec![text(&format!(
+                    "As recorded earlier, {statement}; I will check the timer."
+                ))],
+            ),
+            said(
+                "test:s1",
+                "test:quote-2",
+                Role::Assistant,
+                Some(T0 + 2_000),
+                vec![text(&format!("Reminder for the reviewer: \"{statement}\""))],
+            ),
+            said(
+                "test:s1",
+                "test:other",
+                Role::Assistant,
+                Some(T0 + 3_000),
+                vec![text(
+                    "The restic backup of the home volume took nine minutes.",
+                )],
+            ),
+        ],
+    );
+    let p = recall_of(&f, "restic backup volume", Default::default());
+    let mut shown = entries_of(&p.text);
+    shown.sort();
+    assert_eq!(shown, ["test:first", "test:other"], "{}", p.text);
+    assert!(
+        p.text.contains(
+            "its matching passage is repeated in 2 later messages: message:test:quote-1 message:test:quote-2"
+        ),
+        "{}",
+        p.text
+    );
+}
+
+/// The brief stays inside its budget: entries are admitted on a short
+/// passage, the rest are counted, and the left-out list says so.
+#[test]
+fn recall_fits_its_budget_and_counts_what_it_left_out() {
+    let mut f = WriterArchive::new();
+    f.write_session(
+        session_of("test:s1", None, None, Some(T0)),
+        (0..12)
+            .map(|i| {
+                said(
+                    "test:s1",
+                    &format!("test:m{i:02}"),
+                    Role::Assistant,
+                    Some(T0 + i * 1_000),
+                    vec![text(&format!(
+                        "note {i}: the wombat burrow survey. {}",
+                        format!("Tunnel {i} was measured again. ").repeat(160)
+                    ))],
+                )
+            })
+            .collect(),
+    );
+    let p = recall_of(
+        &f,
+        "wombat burrow",
+        command_surface::TokenBudget::Tokens(700),
+    );
+    assert!(p.text.len() <= 700 * 4, "{} bytes", p.text.len());
+    let shown = entries_of(&p.text).len();
+    assert!((1..12).contains(&shown), "{shown} shown\n{}", p.text);
+    assert!(
+        p.text.contains(&format!(
+            "- matching messages: 0 whole / {shown} shortened / {} omitted; expand: `polylogue 'wombat burrow' brief --budget none`",
+            12 - shown
+        )),
+        "{}",
+        p.text
+    );
+    assert_eq!(
+        p.left_out
+            .iter()
+            .map(|l| l.item.clone())
+            .collect::<Vec<_>>(),
+        [
+            format!("{} matching messages", 12 - shown),
+            format!("{shown} shortened matching messages")
+        ]
     );
 }
 

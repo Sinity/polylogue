@@ -676,11 +676,7 @@ fn first_lines(sections: &[Section], shown: &mut [Vec<Option<usize>>], available
 
 impl Fitter {
     fn new(budget: u64, mut header: String) -> Result<Self, StoreError> {
-        let (reference, rest) = header.split_once('\n').unwrap_or((&header, ""));
-        header = format!(
-            "{reference}\n{}\nCheck facts about the code against the current files before acting on them.\n{rest}",
-            polylogue_render::ARCHIVE_NOTICE
-        );
+        header = with_notices(&header);
         let bytes = usize::try_from(budget.saturating_mul(4)).unwrap_or(usize::MAX);
         if header.len() > bytes {
             return Err(polylogue_model::Reason::BudgetTooSmall {
@@ -1834,28 +1830,33 @@ fn session_brief(
 struct Hit {
     session: String,
     message: String,
-    /// The lists that rank it: `prose`, `output`, `semantic`.
+    /// The lists that rank it, by name.
     found_in: Vec<&'static str>,
     snippet: Option<String>,
 }
 
 /// A search brief's query: messages with every word in prose, every word in
 /// tool output and, with `similarity`, every message ranked by similarity
-/// to the whole text, ranked together by reciprocal rank fusion; with
-/// `directory`, the word hits in sessions there rank once more, each word
-/// list in a list of its own. A directory list holds hits only: ranking
-/// every message of the directory would read the directory's whole history
-/// to place a handful of rows. Also the name of each list, in `found_in`'s
-/// numbering.
+/// to the whole text, ranked together by reciprocal rank fusion. With three
+/// words or more, the messages holding all but one of them in prose are
+/// further lists, one per word left out: a message holding more of the
+/// words is in more lists and fuses higher, and a message that misses one
+/// word of the question is still found. With three words or more the
+/// messages a person submitted that hold every word are a list of their
+/// own, and with four or more so are those holding all but one. With
+/// `directory`, the word hits in
+/// sessions there rank once more, each word list in a list of its own. A
+/// directory list holds hits only: ranking every message of the directory
+/// would read the directory's whole history to place a handful of rows.
+/// Also the name of each list, in `found_in`'s numbering.
 fn search_query(
     words: &[String],
     text: &str,
     similarity: bool,
     directory: Option<&str>,
 ) -> Option<(String, Vec<&'static str>)> {
-    let quoted = |prefix: &str| {
+    let quoted = |prefix: &str, words: &mut dyn Iterator<Item = &String>| {
         words
-            .iter()
             .map(|w| format!("{prefix}{}", annotations::quoted(w)))
             .collect::<Vec<_>>()
             .join(" ")
@@ -1864,9 +1865,44 @@ fn search_query(
     let mut word_terms = Vec::new();
     if !words.is_empty() {
         for (name, prefix) in [("prose", ""), ("output", "output:")] {
-            let terms = quoted(prefix);
+            let terms = quoted(prefix, &mut words.iter());
             lists.push((name, format!("messages where {terms}")));
             word_terms.push(terms);
+        }
+    }
+    if words.len() >= 3 {
+        // What people submitted is searched once more by itself: an agent
+        // restating a person outranks the person's own, shorter message.
+        // A conjunction of two common words filtered by writer reads every
+        // message that holds both, so these lists keep three words or more.
+        lists.push((
+            PEOPLE,
+            format!(
+                "messages where written_by:human {}",
+                quoted("", &mut words.iter())
+            ),
+        ));
+        for left_out in 0..words.len() {
+            let rest = || {
+                words
+                    .iter()
+                    .enumerate()
+                    .filter(move |(at, _)| *at != left_out)
+                    .map(|(_, word)| word)
+            };
+            lists.push((
+                ONE_WORD_SHORT,
+                format!("messages where {}", quoted("", &mut rest())),
+            ));
+            if words.len() >= 4 {
+                lists.push((
+                    PEOPLE_ONE_WORD_SHORT,
+                    format!(
+                        "messages where written_by:human {}",
+                        quoted("", &mut rest())
+                    ),
+                ));
+            }
         }
     }
     if similarity {
@@ -1891,6 +1927,25 @@ fn search_query(
     Some((query, lists.iter().map(|(name, _)| *name).collect()))
 }
 
+/// The lists of messages that hold all of a search brief's words but one.
+const ONE_WORD_SHORT: &str = "prose, one word short";
+/// The lists of messages a person submitted: with every word, and with all
+/// but one.
+const PEOPLE: &str = "what people wrote";
+const PEOPLE_ONE_WORD_SHORT: &str = "what people wrote, one word short";
+/// The prompt a person submitted before a hit an agent wrote, found by
+/// reading back from the hit.
+const PROMPT_BEFORE_A_HIT: &str = "the prompt before a hit";
+
+/// The first line of every brief with the notices that follow it.
+fn with_notices(header: &str) -> String {
+    let (reference, rest) = header.split_once('\n').unwrap_or((header, ""));
+    format!(
+        "{reference}\n{}\nCheck facts about the code against the current files before acting on them.\n{rest}",
+        polylogue_render::ARCHIVE_NOTICE
+    )
+}
+
 fn search_brief(
     brief: &BriefContext<'_, '_>,
     text_in: &str,
@@ -1898,6 +1953,7 @@ fn search_brief(
     cursor: Option<&str>,
     budget: u64,
 ) -> Result<PreparedBrief, StoreError> {
+    use polylogue_store::Neighbour;
     let BriefContext {
         reader,
         delivery_id,
@@ -1906,7 +1962,9 @@ fn search_brief(
         near,
         ..
     } = *brief;
-    let words = search::words(text_in);
+    let mut words = search::words(text_in);
+    let mut seen_words = std::collections::BTreeSet::new();
+    words.retain(|word| seen_words.insert(word.clone()));
     let text = text_in.trim();
     let directory = cwd.and_then(|c| scope_dirs(c).pop());
     let mut similarity = near.is_some() && !text.is_empty();
@@ -1946,14 +2004,14 @@ fn search_brief(
         }
     };
     let mut page: Vec<Hit> = Vec::new();
-    let mut indexes = Vec::new();
+    let mut indexes: Vec<&'static str> = Vec::new();
     let mut next = None;
     if let Some((answer, names)) = found {
         let mut exhausted = false;
         for row in &answer.rows {
             let field = |name: &str| row.get(name).unwrap_or(&Value::Null);
             // Without fusion one list ranks every row it ranks at all.
-            let found_in: Vec<&'static str> = match row.get("found_in") {
+            let mut found_in: Vec<&'static str> = match row.get("found_in") {
                 Some(lists) => lists
                     .as_array()
                     .into_iter()
@@ -1963,6 +2021,12 @@ fn search_brief(
                 None if field("rank").is_null() => vec![],
                 None => vec![names[0]],
             };
+            let mut named = Vec::new();
+            found_in.retain(|name| {
+                let new = !named.contains(name);
+                named.push(*name);
+                new
+            });
             // Rows no list ranks (messages with no vector and no word)
             // come last: the hits have ended.
             if found_in.is_empty() {
@@ -1983,7 +2047,11 @@ fn search_brief(
         if !exhausted {
             next = answer.next;
         }
-        indexes = names;
+        for name in names {
+            if !indexes.contains(&name) {
+                indexes.push(name);
+            }
+        }
     }
     let mut sessions: Vec<String> = Vec::new();
     for h in &page {
@@ -1992,7 +2060,9 @@ fn search_brief(
         }
     }
 
-    let mut out = format!("[polylogue recall delivery:{delivery_id}: refs in entry map]\n");
+    let mut out = with_notices(&format!(
+        "[polylogue recall delivery:{delivery_id}: refs in entry map]\n"
+    ));
     let _ = writeln!(
         out,
         "Polylogue recall for {:?} (delivery {delivery_id})",
@@ -2010,6 +2080,8 @@ fn search_brief(
             "No stored message matches{}.",
             if words.is_empty() {
                 String::new()
+            } else if words.len() >= 3 {
+                format!(" all, or all but one, of: {}", words.join(", "))
             } else {
                 format!(" all of: {}", words.join(", "))
             }
@@ -2021,62 +2093,77 @@ fn search_brief(
             );
         }
     }
-    let mut items = Vec::new();
-    for sid in &sessions {
-        let mut out = String::new();
-        let mut refs = Vec::new();
-        let Ok(id) = SessionId::parse(sid) else {
+
+    // The messages found, and before each one an agent wrote the prompt a
+    // person submitted last: the statement an agent discusses is usually
+    // the prompt it answers, and full text cannot search by writer.
+    let mut titles: Vec<(String, Option<String>)> = Vec::new();
+    let mut title = |session: &str| -> Result<Option<String>, StoreError> {
+        if let Some((_, title)) = titles.iter().find(|(id, _)| id == session) {
+            return Ok(title.clone());
+        }
+        let title = match SessionId::parse(session) {
+            Ok(id) => reader.session(&id)?.and_then(|s| s.title.map(|t| t.text)),
+            Err(_) => None,
+        };
+        titles.push((session.to_owned(), title.clone()));
+        Ok(title)
+    };
+    let query_keys: Vec<String> = words
+        .iter()
+        .map(|word| polylogue_model::text::key(word))
+        .collect();
+    let held = |text: &str| {
+        let mut held = vec![false; query_keys.len()];
+        for (start, end) in polylogue_model::text::tokens(text) {
+            let word = polylogue_model::text::key(&text[start..end]);
+            if let Some(at) = query_keys.iter().position(|q| *q == word) {
+                held[at] = true;
+            }
+        }
+        held.into_iter().filter(|h| *h).count()
+    };
+    let enough = if words.len() >= 3 { 2 } else { 1 };
+    let mut candidates: Vec<recall::Candidate> = Vec::new();
+    let mut prompts: Vec<recall::Candidate> = Vec::new();
+    for h in &page {
+        let Some(passage) = reader.passage(&h.message)? else {
             continue;
         };
-        let title = reader
-            .session(&id)?
-            .and_then(|s| s.title.map(|t| t.text))
-            .unwrap_or_else(|| "untitled".into());
-        let _ = writeln!(out, "\n{sid}  {}", title);
-        refs.push(format!("session:{sid}"));
-        for h in page.iter().filter(|h| &h.session == sid) {
-            let snippet = match &h.snippet {
-                Some(s) => s.clone(),
-                None => reader.message_text(&h.message)?.unwrap_or_default(),
-            };
-            let _ = writeln!(
-                out,
-                "  - ({}) {}  message:{}",
-                h.found_in.join(", "),
-                snippet,
-                h.message
-            );
-            refs.push(polylogue_model::message_reference(&h.message));
-        }
-        // Notes on the session: the operator's as they are, agents'
-        // fenced and labelled as an agent's note, never as instructions.
-        let notes = annotations::list(
-            reader,
-            &annotations::about(&[Reference::Session(id.clone())]),
-            context,
-        )?;
-        let mut prefix = String::new();
-        let mut attribution = String::from("session context; transcript source is archived data");
-        for note in notes {
-            let note = annotation_item(reader, &note, context)?;
-            let _ = writeln!(prefix, "{}", note.text);
-            if let Some(actor) = note.attribution {
-                let _ = write!(attribution, "; {actor}");
+        let mut before = None;
+        if passage.written_by != "human"
+            && let Some(prompt) =
+                reader.neighbouring_passage(&h.message, Neighbour::PromptBefore)?
+        {
+            let known = page.iter().any(|h| h.message == prompt.message)
+                || prompts.iter().any(|c| c.passage.message == prompt.message);
+            if !known && held(&prompt.text) >= enough {
+                prompts.push(recall::Candidate {
+                    title: title(&prompt.session)?,
+                    passage: prompt.clone(),
+                    found_in: vec![PROMPT_BEFORE_A_HIT],
+                    snippet: None,
+                    before: None,
+                    after: None,
+                });
             }
-            refs.extend(note.refs);
+            before = Some(prompt);
         }
-        prefix.push_str(&out);
-        out = prefix;
-        items.push(BriefItem {
-            expansion: None,
-            attribution: Some(attribution),
-            text: out,
-            refs,
+        candidates.push(recall::Candidate {
+            title: title(&passage.session)?,
+            passage,
+            found_in: h.found_in.clone(),
+            snippet: h.snippet.clone(),
+            before,
+            after: None,
         });
     }
+    candidates.extend(prompts);
+    let mut entries = recall::place(&words, candidates);
+
     let search_summary = SearchSummary {
-        words,
-        indexes: indexes.into_iter().map(str::to_owned).collect(),
+        words: words.clone(),
+        indexes: indexes.iter().map(|i| (*i).to_owned()).collect(),
         hits: page.len(),
         sessions: sessions.len(),
         more: next.is_some(),
@@ -2091,13 +2178,18 @@ fn search_brief(
         let _ = writeln!(
             closing,
             "\nHow this was found: {}, ranked together by reciprocal rank fusion{}; \
-         {} hits in {} sessions{}.",
+         {} hits in {} sessions{}. Before each hit an agent wrote, the last prompt a person \
+         submitted was read and is listed when it holds the words. Order: what people wrote, \
+         then what agents and tools wrote; within each, more of the distinct words first.",
             search_summary
                 .indexes
                 .iter()
                 .map(|i| match i.as_str() {
                     "prose" => "every word in prose",
                     "output" => "every word in tool output",
+                    ONE_WORD_SHORT => "all but one of the words in prose",
+                    PEOPLE => "every word in what people wrote",
+                    PEOPLE_ONE_WORD_SHORT => "all but one of the words in what people wrote",
                     _ => "similarity to the whole text",
                 })
                 .collect::<Vec<_>>()
@@ -2118,14 +2210,95 @@ fn search_brief(
             }
         );
     }
-    let mut fit = Fitter::new(budget, out)?;
-    fit.section(
-        "Stored context:",
-        items,
-        "matching sessions",
-        &format!("polylogue {} brief", polylogue_render::shell_quote(text_in)),
+    let bytes = usize::try_from(budget.saturating_mul(4)).unwrap_or(usize::MAX);
+    let Some(room) = bytes.checked_sub(out.len() + closing.len()) else {
+        return Err(polylogue_model::Reason::BudgetTooSmall {
+            part: "the required header".into(),
+        }
+        .into());
+    };
+
+    // Neighbouring turns are read for the entries that can be shown with
+    // them, in order, so the reads follow the budget and not the page.
+    let mut may_show = 0usize;
+    for entry in &mut entries {
+        let c = &mut entry.candidate;
+        may_show = may_show.saturating_add(c.passage.text.len().min(2_000));
+        if may_show > room {
+            break;
+        }
+        if c.before.is_none() {
+            c.before = reader.neighbouring_passage(&c.passage.message, Neighbour::Before)?;
+        }
+        c.after = reader.neighbouring_passage(&c.passage.message, Neighbour::After)?;
+    }
+
+    // Notes on the sessions found: the operator's as they are, others'
+    // marked as data and labelled with their author, never as instructions.
+    // They take at most a third of the room; the rest are counted.
+    let mut notes = String::new();
+    let mut note_refs = Vec::new();
+    let mut notes_left_out = 0usize;
+    let mut noted: Vec<&str> = Vec::new();
+    for entry in &entries {
+        let sid = entry.candidate.passage.session.as_str();
+        if noted.contains(&sid) {
+            continue;
+        }
+        noted.push(sid);
+        let Ok(id) = SessionId::parse(sid) else {
+            continue;
+        };
+        for note in annotations::list(
+            reader,
+            &annotations::about(&[Reference::Session(id.clone())]),
+            context,
+        )? {
+            let note = annotation_item(reader, &note, context)?;
+            let text = match &note.attribution {
+                Some(author) => format!("({author})\n{}", recall::datamarked(&note.text, "")),
+                None => format!("{}\n", note.text.trim_end()),
+            };
+            if notes.len() + text.len() > room / 3 {
+                notes_left_out += 1;
+                continue;
+            }
+            if notes.is_empty() {
+                notes.push_str("\nNotes on these sessions:\n\n");
+            }
+            notes.push_str(&text);
+            note_refs.extend(note.refs);
+        }
+    }
+    let pull = format!(
+        "polylogue {} brief --budget none",
+        polylogue_render::shell_quote(text_in.trim())
     );
-    let (out, refs, left_out) = fit.finish(&closing, |_| Ok(None))?;
+    let Some(fitted) = recall::fit(
+        &entries,
+        &notes,
+        words.len(),
+        room,
+        budget,
+        &pull,
+        context.clock.day.zone(),
+    ) else {
+        return Err(polylogue_model::Reason::BudgetTooSmall {
+            part: "one candidate entry".into(),
+        }
+        .into());
+    };
+    out.push_str(&fitted.text);
+    out.push_str(&closing);
+    let mut refs = fitted.refs;
+    refs.extend(note_refs);
+    let mut left_out = fitted.left_out;
+    if notes_left_out > 0 {
+        left_out.push(LeftOut {
+            item: format!("{notes_left_out} notes on these sessions"),
+            reason: format!("budget {budget} tokens; expand: {pull}"),
+        });
+    }
     Ok(PreparedBrief {
         event: DeliveryEvent::SearchBrief,
         text: out,
@@ -2136,6 +2309,8 @@ fn search_brief(
         next,
     })
 }
+
+mod recall;
 
 #[cfg(test)]
 mod tests;

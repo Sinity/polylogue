@@ -514,3 +514,107 @@ fn the_last_answer_is_on_the_active_path() {
         Some("the answer kept")
     );
 }
+
+/// The turns next to a message are the nearest prose on each side in
+/// session order: tool results, commands and harness notices between them
+/// are passed over, and the prompt before an agent's message is the last
+/// one a person submitted.
+#[test]
+fn neighbouring_passages_pass_over_what_is_not_prose() {
+    use polylogue_model::{Block, PromptKind, Role};
+    let mut archive = WriterArchive::new();
+    let text = |text: &str| vec![Block::Text { text: text.into() }];
+    let mut command = message_in(
+        "test:s1",
+        "test:command",
+        Role::User,
+        3_000,
+        text("/compact"),
+    );
+    command.prompt_kind = Some(PromptKind::Command);
+    let mut notice = message_in(
+        "test:s1",
+        "test:notice",
+        Role::User,
+        5_000,
+        text("<task-notification>done</task-notification>"),
+    );
+    notice.prompt_kind = Some(PromptKind::Harness);
+    archive.write_session(
+        polylogue_model::Session::new(
+            polylogue_model::SessionId::parse("test:s1").unwrap(),
+            polylogue_model::SessionKind::Main,
+        ),
+        vec![
+            message_in(
+                "test:s1",
+                "test:prompt",
+                Role::User,
+                1_000,
+                text("build the index"),
+            ),
+            message_in(
+                "test:s1",
+                "test:reply",
+                Role::Assistant,
+                2_000,
+                text("Building it now."),
+            ),
+            command,
+            message_in(
+                "test:s1",
+                "test:result",
+                Role::User,
+                4_000,
+                vec![crate::fixture::writer::result_block(
+                    "call-1",
+                    polylogue_model::ToolOutcome::Ok,
+                    "ok",
+                )],
+            ),
+            notice,
+            message_in(
+                "test:s1",
+                "test:done",
+                Role::Assistant,
+                6_000,
+                text("The index is built."),
+            ),
+        ],
+    );
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let near = |message: &str, which| {
+        reader
+            .neighbouring_passage(message, which)
+            .unwrap()
+            .map(|p| (p.message, p.written_by, p.text))
+    };
+    let found = |message: &str, written_by: &str, text: &str| {
+        Some((message.to_owned(), written_by.to_owned(), text.to_owned()))
+    };
+    assert_eq!(
+        near("test:done", Neighbour::Before),
+        found("test:reply", "model", "Building it now.")
+    );
+    assert_eq!(
+        near("test:done", Neighbour::PromptBefore),
+        found("test:prompt", "human", "build the index")
+    );
+    assert_eq!(
+        near("test:reply", Neighbour::After),
+        found("test:done", "model", "The index is built.")
+    );
+    assert_eq!(near("test:prompt", Neighbour::Before), None);
+    assert_eq!(near("test:done", Neighbour::After), None);
+    let whole = reader.passage("test:reply").unwrap().unwrap();
+    assert_eq!(
+        (
+            whole.session.as_str(),
+            whole.role.as_str(),
+            whole.text.as_str()
+        ),
+        ("test:s1", "assistant", "Building it now.")
+    );
+    assert_eq!(reader.passage("test:absent").unwrap(), None);
+}
