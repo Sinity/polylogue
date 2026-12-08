@@ -9,8 +9,8 @@ mod overview;
 mod search;
 pub use cost::{cost, cost_form, cost_query};
 pub use day::{day, day_queries};
-pub use overview::home;
-pub use search::search;
+pub use overview::{RECENT_SESSIONS, home};
+pub use search::{Paging, search};
 use serde_json::Value;
 use std::fmt::Write as _;
 
@@ -46,10 +46,12 @@ pub(crate) fn query_command(query: &str, why: bool, cursor: Option<&str>) -> Str
     command
 }
 
-/// Navigation follows compiler-owned column reference metadata.
-fn results_table(data: &Value) -> String {
+/// A reply's rows as a table, or `None` for a reply that is not rows (a
+/// measure's report). Navigation follows compiler-owned column reference
+/// metadata.
+fn results_table(data: &Value) -> Option<String> {
     if !data["rows"].is_array() || !data["columns"].is_array() {
-        return "<p>This result has no table view. Use copy as CLI to read the report.</p>".into();
+        return None;
     }
     let mut table_data = data.clone();
     if let Some(table) = table_data.as_object_mut() {
@@ -63,17 +65,33 @@ fn results_table(data: &Value) -> String {
             "document" => "d",
             "message" => "m",
             "annotation" => "a",
+            // A hit opens at its message, with the messages around it.
+            "hit" => return Some(format!("/m/{}?around=3", encode_id(id))),
             _ => return None,
         };
         Some(format!("/{route}/{}", encode_id(id)))
     });
-    String::from_utf8_lossy(&table).into_owned()
+    Some(String::from_utf8_lossy(&table).into_owned())
+}
+/// A section's rows, or that its query gave none to show.
+fn rows_or_none(data: &Value) -> String {
+    results_table(data).unwrap_or_else(|| "<p>No rows.</p>".into())
 }
 
-fn next_results(query: &str, data: &Value) -> String {
-    data["next"].as_str().map(|cursor|format!("<nav class=\"paging\" aria-label=\"Result pages\"><a rel=\"next\" data-next href=\"/search?q={}&amp;cursor={}\">Next</a></nav>",encode_id(query),encode_id(cursor))).unwrap_or_default()
+/// The continuation of a section's rows, read on in the search page with
+/// the page size the section was listed with.
+fn next_results(query: &str, page_size: Option<u64>, data: &Value) -> String {
+    let shown = data["rows"].as_array().map_or(0, Vec::len) as u64;
+    Paging::section(page_size)
+        .next(query, data, shown)
+        .map(|href| {
+            format!(
+                "<nav class=\"paging\" aria-label=\"Result pages\"><a rel=\"next\" data-next href=\"{}\">Next</a></nav>",
+                esc(&href)
+            )
+        })
+        .unwrap_or_default()
 }
-
 /// A page for an error: a typed kind and a message, never a local path or
 /// a stack trace.
 pub fn error_page(kind: &str, message: &str) -> String {
@@ -120,12 +138,12 @@ pub(super) fn answer_content<T>(answers: &[(&command_surface::Answer<T>, &str)])
                             @if let Some(code) = &failure.code { p { code { (code) } } }
                             p { (&failure.message) }
                             @if let Some(hint) = &failure.hint { p { (hint) } }
-                            @if let Some(suggestion) = crate::protocol::suggestion_text(failure) {
-                                p { "Try "
-                                    @if matches!(failure.suggestion(), Some(command_surface::Suggestion::Query(_))) {
-                                        a href=(format!("/search?q={}", encode_id(&suggestion))) { code { (suggestion) } }
-                                    } @else { code { (suggestion) } }
-                                }
+                            @match failure.suggestion() {
+                                Some(command_surface::Suggestion::Query(query)) => {
+                                    p { "Try " a href=(format!("/search?q={}", encode_id(query))) { code { (query) } } }
+                                },
+                                Some(command_surface::Suggestion::Request(request)) => { p { "Try " (follow(table, request, "this request")) } },
+                                None => {},
                             }
                             @if !cli.is_empty() { p { "Command: " code { (cli) } } }
                         }
@@ -133,16 +151,28 @@ pub(super) fn answer_content<T>(answers: &[(&command_surface::Answer<T>, &str)])
                     _ => {},
                 }
                 @for note in &answer.envelope.notes { p class="note" { (note) } }
-                @for next in &answer.envelope.next {
-                    p { (&next.label) ": "
-                        @if let Ok(cli) = table.cli_command(&next.request) { code { (cli) } }
-                    }
-                }
+                @for next in &answer.envelope.next { p { (follow(table, &next.request, &next.label)) } }
             }
         }
     }
     .into_string()
 }
 
+/// A request the answer offers, as something to do in the browser: a link
+/// to its page when a GET runs it, with its command beside it; a request
+/// that writes is its command alone.
+fn follow(
+    table: &command_surface::OperationDeclarations,
+    request: &command_surface::RunnableRequest,
+    label: &str,
+) -> maud::Markup {
+    let cli = crate::protocol::person_line(request);
+    maud::html! {
+        @match polylogue_render::ready::reader_url(table, request) {
+            Ok(url) => { a class="follow" href=(url) { (label) } " " code { (cli) } },
+            Err(_) => { (label) ": " code { (cli) } },
+        }
+    }
+}
 #[cfg(test)]
 mod tests;

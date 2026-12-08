@@ -3,7 +3,7 @@ use command_surface::{FailureKind, JsonSchema, OperationDeclarations, OperationS
 use polylogue_model::missing::MissingKind;
 use polylogue_model::{ReadPosition, Timestamp, read::*};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
 #[derive(Serialize, Deserialize, JsonSchema)]
 struct Arguments {
@@ -287,4 +287,105 @@ fn copied_current_invocation_preserves_controls_as_valid_json_escapes() {
     assert_eq!(words[0], "polylogue");
     let parsed = table.parse_cli(&words[1..], "unused").unwrap();
     assert_eq!(parsed.request, request);
+}
+
+/// The view links of a page whose header is `target` of `kind`, read in `view`.
+fn offered_views(target: &str, kind: HeaderKind, view: View) -> Vec<String> {
+    let mut page = page();
+    page.document.header.target = target.into();
+    page.document.header.kind = kind;
+    page.document.header.view = view;
+    let request = RunnableRequest::new(
+        "read",
+        json!({"selection": target, "view": view.name()}),
+        "synthetic",
+    );
+    let output = read(&page, &read_table(), &request, |view| {
+        Ok(format!("/view/{view}"))
+    })
+    .unwrap();
+    output
+        .split("href=\"/view/")
+        .skip(1)
+        .map(|rest| rest.split_once('"').unwrap().0.to_owned())
+        .collect()
+}
+
+#[test]
+fn the_view_switcher_offers_only_views_the_target_can_be_read_in() {
+    let record = || HeaderKind::Record {
+        record_type: "test".into(),
+    };
+    assert_eq!(
+        offered_views("session:test:session", record(), View::Transcript),
+        [
+            "transcript",
+            "dialogue",
+            "overview",
+            "context",
+            "tree",
+            "changes",
+            "live",
+            "raw"
+        ]
+    );
+    assert_eq!(
+        offered_views("message:test:session:message", record(), View::Transcript),
+        ["transcript", "dialogue", "context", "raw", "trace"]
+    );
+    assert_eq!(
+        offered_views(
+            "document:test:doc",
+            HeaderKind::Document {
+                purpose: ValueState::NotRecorded,
+                author: ValueState::NotRecorded,
+            },
+            View::Transcript
+        ),
+        ["transcript", "raw"]
+    );
+    assert_eq!(
+        offered_views(
+            &format!("query:{}", "a".repeat(64)),
+            HeaderKind::Query {
+                query: "sessions".into()
+            },
+            View::Dialogue
+        ),
+        ["transcript", "dialogue"]
+    );
+    // One view is no choice: the switcher is left out.
+    assert_eq!(
+        offered_views("annotation:n1@n1", record(), View::Transcript),
+        Vec::<String>::new()
+    );
+    // The view a page was read in stays offered, so the switcher marks it.
+    assert_eq!(
+        offered_views("annotation:n1@n1", record(), View::Overview),
+        ["transcript", "overview"]
+    );
+}
+
+#[test]
+fn the_query_field_shows_the_selection_as_sent_and_only_a_session_has_places() {
+    let request = RunnableRequest::new(
+        "read",
+        json!({"selection": "messages where \"rate limit\"", "view": "transcript"}),
+        "synthetic",
+    );
+    let output = read(&page(), &read_table(), &request, |_| Ok("/rows".into())).unwrap();
+    assert!(
+        output.contains("value=\"messages where &quot;rate limit&quot;\""),
+        "{output}"
+    );
+    // The synthetic page is a session reading.
+    assert!(output.contains("<nav class=\"read-jumps\""), "{output}");
+    assert!(
+        output.contains("<a href=\"/s/test%3Asession?view=transcript&amp;last=20\">Latest</a>"),
+        "{output}"
+    );
+    let mut message = page();
+    message.document.header.target = "message:test:session:message".into();
+    let output = read(&message, &read_table(), &request, |_| Ok("/rows".into())).unwrap();
+    assert!(!output.contains("read-jumps"), "{output}");
 }

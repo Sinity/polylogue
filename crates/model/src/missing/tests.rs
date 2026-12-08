@@ -45,10 +45,6 @@ fn every_kind_has_one_plain_sentence() {
             "more than 10,000 texts are not in the search index yet, so a search can miss matches in them; search fills newest first",
         ),
         (
-            Missing::counted(SessionsRebuilt, 4_100, false),
-            "4,100 sessions are being put together again after the upgrade and are missing from this reply until then",
-        ),
-        (
             Missing::new(LiveStates),
             "live session states are being replayed after the upgrade; a running session can show as finished for a few seconds",
         ),
