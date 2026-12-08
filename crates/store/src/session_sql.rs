@@ -81,9 +81,12 @@ pub fn unanswered_prompt(session_pk: &str) -> String {
     )
 }
 
+/// A call's row names its session, as its call block's message does: the
+/// call's own session key lets the test read that session's calls instead
+/// of every message and block of the session, or every open call there is.
 pub fn unfinished_tool_call(session_pk: &str) -> String {
     format!(
-        "EXISTS(SELECT 1 FROM tool_call t JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk WHERE {} AND t.result_message_id IS NULL)",
+        "EXISTS(SELECT 1 FROM tool_call t JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk WHERE t.session_pk={session_pk} AND {} AND t.result_message_id IS NULL)",
         own_messages("m", Some(&format!("={session_pk}")))
     )
 }

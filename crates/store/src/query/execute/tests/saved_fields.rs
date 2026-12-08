@@ -358,6 +358,69 @@ fn judged_unknown_includes_an_unjudged_revision() {
     );
 }
 
+/// Whether a session ends open reads that session's calls: not its other
+/// messages, and not the open calls of other sessions. The index holds no
+/// planner statistics here, as a served index holds none.
+#[test]
+fn ends_open_reads_a_sessions_own_calls() {
+    let mut work = Vec::new();
+    for size in [64, 1024] {
+        let mut f = WriterArchive::new();
+        // A long answered session with no call at all.
+        f.write_session(
+            session_of("test:quiet"),
+            (0..size)
+                .map(|n| {
+                    said(
+                        "test:quiet",
+                        &format!("test:quiet-{n:04}"),
+                        Role::Assistant,
+                        1_000 + n,
+                        "recorded",
+                    )
+                })
+                .collect(),
+        );
+        // Another whose every call is still open.
+        f.write_session(
+            session_of("test:busy"),
+            (0..size)
+                .map(|n| {
+                    let mut m = said(
+                        "test:busy",
+                        &format!("test:busy-{n:04}"),
+                        Role::Assistant,
+                        1_000 + n,
+                        "recorded",
+                    );
+                    m.blocks
+                        .push(shell_block(&format!("call-{n}"), "cargo test"));
+                    m
+                })
+                .collect(),
+        );
+        let mut opts = all_columns_options();
+        opts.fields = vec!["id".into()];
+        opts.page_size = Some(100);
+        let program = crate::query::compile("sessions where ends_open:true", &opts).unwrap();
+        let pool = f.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let (rows, steps) =
+            super::search::counted(&reader, || reader.query_page(&program, None).unwrap().rows);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["test:busy"]
+        );
+        work.push(steps);
+    }
+    assert!(
+        work[1] * 2 < work[0] * 3,
+        "64 to 1,024 messages and open calls per session: {work:?}"
+    );
+}
+
 #[test]
 fn ends_open_each_fact() {
     let mut f = WriterArchive::new();
