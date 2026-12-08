@@ -100,6 +100,7 @@ fn a_session_header_states_the_summary_figures_and_the_terminal_shows_them() {
             "subagent_cost",
             "live",
             "tags",
+            "short_reference",
             "url"
         ]
     );
@@ -117,6 +118,13 @@ fn a_session_header_states_the_summary_figures_and_the_terminal_shows_them() {
     assert_eq!(known(&page, "live"), "ended");
     assert_eq!(known(&page, "tags"), json!(["project:morrow"]));
     assert_eq!(figure(&page, "url").value, ValueState::NotApplicable);
+    // Morrow's Claude Code sessions share their first eight characters, so
+    // the short reference goes one character past where #1's ID differs.
+    assert_eq!(known(&page, "short_reference"), "claude-code:7f3a2c10-0002");
+    assert_eq!(
+        read(&d, "claude-code:7f3a2c10-0002").document.header.target,
+        format!("session:{DATE_PARSING}")
+    );
     // Money is the listing's: the same fields of the same session.
     let row = listed(
         &d,
