@@ -577,16 +577,7 @@ pub(crate) fn failure(answer: &command_surface::Answer<Value>, color: bool) -> S
         }
     }
     for next in &answer.envelope.next {
-        let line = crate::commands::declarations()
-            .cli_command(&next.request)
-            .unwrap_or_else(|_| {
-                format!(
-                    "polylogue --request {}",
-                    polylogue_render::shell_quote(
-                        &serde_json::to_string(&next.request).expect("request serializes")
-                    )
-                )
-            });
+        let line = crate::protocol::person_line(&next.request);
         text.push_str(&diagnostic(&next.label, &line, None, color));
     }
     for note in crate::protocol::notes(answer) {

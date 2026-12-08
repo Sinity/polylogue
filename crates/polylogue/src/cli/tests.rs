@@ -502,15 +502,22 @@ fn help_without_a_topic_answers_without_the_daemon() {
             .any(|line| line.starts_with("commands") && line.contains("status")),
         "{text}"
     );
-    assert!(
-        text.lines()
-            .any(|line| line.starts_with("annotate") && line.contains("tag")),
-        "{text}"
-    );
-    assert!(
-        text.lines()
-            .any(|line| line.starts_with("look") && line.contains("pick")),
-        "{text}"
+    // Verbs as they are typed, not as their MCP signatures.
+    let verbs: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            ["look", "annotate", "act"]
+                .iter()
+                .any(|group| line.starts_with(group))
+        })
+        .collect();
+    assert_eq!(
+        verbs,
+        [
+            "look      read   pick   brief",
+            "annotate  note TEXT   tag NAME   edit [TEXT]   withdraw   judge VERDICT   save [NAME]",
+            "act       send TEXT   answer VALUE   interrupt   resume",
+        ]
     );
     let verb = crate::explain::help(&serde_json::json!({"topic": "tag"}), None).unwrap();
     assert!(

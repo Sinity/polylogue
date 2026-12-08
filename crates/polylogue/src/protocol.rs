@@ -442,24 +442,33 @@ pub fn notes<T>(answer: &Answer<T>) -> impl Iterator<Item = &String> {
     )
 }
 
+/// The command line a person runs for `request`, as the declarations spell
+/// it. The command line makes a request ID for each invocation, so an ID
+/// nobody chose (a UUID) is left out; an ID a caller chose names the request
+/// and stays.
+pub fn person_line(request: &command_surface::RunnableRequest) -> String {
+    let line = crate::commands::declarations()
+        .cli_command(request)
+        .unwrap_or_else(|_| {
+            format!(
+                "polylogue --request {}",
+                polylogue_render::shell_quote(
+                    &serde_json::to_string(request).expect("request serializes")
+                )
+            )
+        });
+    if uuid::Uuid::try_parse(&request.request_id).is_ok() {
+        line.replacen(&format!(" --request-id {}", request.request_id), "", 1)
+    } else {
+        line
+    }
+}
+
 pub fn suggestion_text(failure: &Failure) -> Option<std::borrow::Cow<'_, str>> {
     match failure.suggestion()? {
         command_surface::Suggestion::Query(text) => Some(text.as_str().into()),
-        // The command line a person can run, as the declarations spell the
-        // request; the typed request stays the suggestion over MCP and HTTP.
-        command_surface::Suggestion::Request(request) => Some(
-            crate::commands::declarations()
-                .cli_command(request)
-                .unwrap_or_else(|_| {
-                    format!(
-                        "polylogue --request {}",
-                        polylogue_render::shell_quote(
-                            &serde_json::to_string(request).expect("request serializes")
-                        )
-                    )
-                })
-                .into(),
-        ),
+        // The typed request stays the suggestion over MCP and HTTP.
+        command_surface::Suggestion::Request(request) => Some(person_line(request).into()),
     }
 }
 

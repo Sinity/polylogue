@@ -122,6 +122,29 @@ fn view_help(view: polylogue_model::read::View) -> (&'static str, &'static str) 
     }
 }
 
+/// A verb as it is typed: its name and the words it takes, an optional word
+/// in brackets. Its options are in `help VERB`.
+fn typed_form(verb: &command_surface::StepDeclaration) -> String {
+    let required = verb.input_schema()["required"].as_array();
+    std::iter::once(verb.verb().to_owned())
+        .chain(
+            verb.arguments()
+                .iter()
+                .filter(|argument| argument.form == command_surface::ArgumentForm::Positional)
+                .map(|argument| {
+                    let word = argument.name.to_uppercase();
+                    if required.is_some_and(|names| names.iter().any(|name| name == &argument.name))
+                    {
+                        word
+                    } else {
+                        format!("[{word}]")
+                    }
+                }),
+        )
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// `help` with no topic: the line's form, each command with its one line,
 /// and each verb's signature.
 fn summary() -> String {
@@ -142,7 +165,7 @@ fn summary() -> String {
                     .map_or(ToolAccess::Read, |(_, needed)| *needed)
                     == access
             })
-            .map(|verb| verb.signature())
+            .map(typed_form)
             .collect::<Vec<_>>()
             .join("   ")
     };
