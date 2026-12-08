@@ -9,6 +9,7 @@
 //! holds the statement it is shown from, so the rows cannot be made again
 //! from other tables, only by parsing the chains again.
 use super::{FORMAT_ID, declared_rows, schema_rows, statement};
+use crate::ConnExt as _;
 use crate::Result;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -187,7 +188,26 @@ pub(crate) fn prepared(conn: &Connection) -> Result<bool> {
 
 /// Brings an existing index's groups to this build's, in one transaction
 /// (layout/OPEN.md step 7). Never changes the base group.
+///
+/// The groups recreated go whole, so their tables are dropped with foreign
+/// keys off: with them on, `DROP TABLE` first deletes every row one by one
+/// and checks each against the tables that reference it, a time quadratic
+/// in the index's size once those tables' indexes are dropped. What foreign
+/// keys would have caught is checked once instead: no table left in place
+/// refers to a recreated one with a row.
 pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
+    let foreign_keys: bool = conn.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
+    if foreign_keys {
+        conn.pragma_update(None, "foreign_keys", false)?;
+    }
+    let checked = recreate_changed_groups(conn);
+    if foreign_keys {
+        conn.pragma_update(None, "foreign_keys", true)?;
+    }
+    checked
+}
+
+fn recreate_changed_groups(conn: &Connection) -> Result<GroupCheck> {
     let Some(stored) = crate::meta_get(conn, GROUP_VERSIONS)? else {
         return Ok(GroupCheck::BaseChanged);
     };
@@ -204,9 +224,6 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
         return Ok(GroupCheck::Current);
     }
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    // Parents and children are dropped and recreated together; a violation
-    // could only be left by a group outside the dependency closure.
-    tx.pragma_update(None, "defer_foreign_keys", true)?;
     let mut recompute: BTreeSet<&'static str> = BTreeSet::new();
     for group in &GROUPS[1..] {
         let differs = stored.get(group.name) != Some(&identity(group));
@@ -229,6 +246,7 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
         }
     }
     drop_undeclared(&tx)?;
+    no_reference_into(&tx, &recompute)?;
     if recompute.contains(&"search") {
         // The full-text entries are keyed by text rows, and a recreated
         // text table numbers its rows from the start: the entries of the
@@ -257,6 +275,43 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
     } else {
         GroupCheck::Recompute(recompute)
     })
+}
+
+/// Fails when a table outside the groups `recreated` refers to a table of
+/// theirs with a row: parents and children are recreated together, so only
+/// a group outside the dependency closure could, and its rows would name
+/// rows that are gone.
+fn no_reference_into(conn: &Connection, recreated: &[&'static str]) -> Result<()> {
+    let mut inside = BTreeSet::new();
+    for name in recreated {
+        for (kind, table, _) in group_objects(group(name))? {
+            if kind == "table" {
+                inside.insert(table);
+            }
+        }
+    }
+    for (kind, table, _) in schema_rows(conn, "main")? {
+        if kind != "table" || inside.contains(&table) {
+            continue;
+        }
+        let refers: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_list(?1)
+                 WHERE \"table\" IN (SELECT value FROM json_each(?2)))",
+            rusqlite::params![table, serde_json::to_string(&inside)?],
+            |r| r.get(0),
+        )?;
+        if refers
+            && conn.exists(
+                "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check(?1))",
+                [&table],
+            )?
+        {
+            return Err(crate::StoreError::stored_data(format!(
+                "table {table} refers to rows of a recreated index group"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn group(name: &str) -> &'static Group {

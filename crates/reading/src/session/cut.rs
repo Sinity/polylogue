@@ -523,6 +523,11 @@ fn fragments(
                 "the part this page continues from is shorter than when this page was issued",
             ));
         }
+        let lines = text_cut.then(|| super::markdown::Lines::of(text));
+        let opens_inside = lines
+            .as_ref()
+            .and_then(|lines| lines.opening(text, boundaries[start.min(total)]))
+            .map(str::to_owned);
         let make = |until: usize| -> ReadItem {
             let piece: String = text[boundaries[start]..boundaries[until]].into();
             if text_cut {
@@ -533,6 +538,7 @@ fn fragments(
                         position: place(start),
                         until: until as u64,
                         total: total as u64,
+                        opens_inside: opens_inside.clone(),
                     },
                 }
             } else {
@@ -573,6 +579,16 @@ fn fragments(
             }
         }
         let low = low.min(total);
+        // A piece that leaves text for the next page ends before a line
+        // (markdown::Lines) when one starts in its second half, so a page
+        // gives up at most half its room to keep a construct whole.
+        let low = match &lines {
+            Some(lines) if low < total => lines
+                .end_before(boundaries[start + (low - start) / 2], boundaries[low])
+                .and_then(|byte| boundaries.binary_search(&byte).ok())
+                .unwrap_or(low),
+            _ => low,
+        };
         let made = make(low);
         used += size(&made)?;
         out.push(made);
@@ -652,6 +668,7 @@ fn items_before(
             "the part this page continues from is shorter than when this page was issued",
         ));
     }
+    let lines = text_cut.then(|| super::markdown::Lines::of(text));
     let piece = |from: usize| -> ReadItem {
         let position = ItemPlace {
             selection: SelectionLocator {
@@ -662,6 +679,10 @@ fn items_before(
             character: from as u64,
             item_hash,
         };
+        let opens_inside = lines
+            .as_ref()
+            .and_then(|lines| lines.opening(text, boundaries[from]))
+            .map(str::to_owned);
         let text = text[boundaries[from]..boundaries[until]].to_owned();
         if text_cut {
             ReadItem {
@@ -671,6 +692,7 @@ fn items_before(
                     position,
                     until: until as u64,
                     total: total as u64,
+                    opens_inside,
                 },
             }
         } else {
@@ -699,7 +721,17 @@ fn items_before(
             low = middle + 1;
         }
     }
-    let from = low;
+    // A piece that starts inside the text starts at a line
+    // (markdown::Lines) when one starts in its first half and the piece
+    // from there fits with the lines it then opens inside.
+    let from = match &lines {
+        Some(lines) if low > 0 => lines
+            .start_after(boundaries[low], boundaries[low + (until - low) / 2])
+            .and_then(|byte| boundaries.binary_search(&byte).ok())
+            .filter(|from| size(&piece(*from)).is_ok_and(|bytes| bytes <= room))
+            .unwrap_or(low),
+        _ => low,
+    };
     if from > 0 {
         let start = ItemPlace {
             selection: SelectionLocator {

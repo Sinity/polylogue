@@ -324,6 +324,19 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
         .then(|| credential.trim_start_matches(' '))
 }
 
+/// Whether a GET is someone opening a page. A browser says what a request
+/// is for in `Sec-Fetch-Dest`; one that sends none says what it accepts,
+/// and a page is asked for as HTML. A client that says neither is taken
+/// at its word.
+fn opens_a_page(headers: &HeaderMap) -> bool {
+    let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    match (text("sec-fetch-dest"), text("accept")) {
+        (Some(destination), _) => destination == "document",
+        (None, Some(accept)) => accept.contains("text/html"),
+        (None, None) => true,
+    }
+}
+
 fn has_token(web: &Web, headers: &HeaderMap) -> bool {
     let bearer = bearer_token(headers);
     let cookie = access::cookie_token(
@@ -355,17 +368,22 @@ async fn guarded(web: Arc<Web>, req: HttpRequest, next: Next) -> HttpResponse {
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
     if !open_route(&path) && !has_token(&web, headers) {
         return if req.method() == Method::GET && !api {
-            let next = polylogue_render::html::encode_path_segment(
-                req.uri().path_and_query().map_or("/", |uri| uri.as_str()),
-            );
             let mut response = Redirect::to("/auth").into_response();
-            let cookie = format!(
-                "{}_page={next}; Path=/auth; HttpOnly; SameSite=Strict{}",
-                access::cookie_name(&web.key),
-                secure(&web)
-            );
-            if let Ok(cookie) = HeaderValue::from_str(&cookie) {
-                response.headers_mut().insert(header::SET_COOKIE, cookie);
+            // Only the page the person asked for is where sign-in returns
+            // to: a request the browser makes beside it (the favicon, an
+            // image) must not replace it.
+            if opens_a_page(headers) {
+                let next = polylogue_render::html::encode_path_segment(
+                    req.uri().path_and_query().map_or("/", |uri| uri.as_str()),
+                );
+                let cookie = format!(
+                    "{}_page={next}; Path=/auth; HttpOnly; SameSite=Strict{}",
+                    access::cookie_name(&web.key),
+                    secure(&web)
+                );
+                if let Ok(cookie) = HeaderValue::from_str(&cookie) {
+                    response.headers_mut().insert(header::SET_COOKIE, cookie);
+                }
             }
             response
         } else {
@@ -656,7 +674,7 @@ async fn home(
     let sessions = view::<Line>(
         &web,
         &lifetime,
-        line("sessions".into(), Some(30), false),
+        line("sessions".into(), Some(pages::RECENT_SESSIONS), false),
         None,
     )
     .await;
@@ -669,13 +687,6 @@ async fn home(
     )
 }
 
-#[derive(Deserialize)]
-struct SearchQuery {
-    #[serde(default)]
-    q: String,
-    cursor: Option<String>,
-}
-
 /// The cost measure is not paged, so the form sends only the selection.
 #[derive(Deserialize)]
 struct CostQuery {
@@ -686,21 +697,29 @@ struct CostQuery {
 async fn search(
     State(web): State<Arc<Web>>,
     Extension(lifetime): Extension<Lifetime>,
-    Query(p): Query<SearchQuery>,
+    Query(pairs): Query<Vec<(String, String)>>,
 ) -> HttpResponse {
-    if p.q.trim().is_empty() {
+    let query = pairs
+        .iter()
+        .find(|(name, _)| name == "q")
+        .map_or("", |(_, value)| value.as_str());
+    if query.trim().is_empty() {
         return Redirect::to("/").into_response();
     }
+    let paging = pages::Paging::from_pairs(&pairs);
     let answer = view::<Line>(
         &web,
         &lifetime,
-        line(p.q.clone(), None, true),
-        p.cursor.clone(),
+        line(query.to_owned(), paging.page_size, paging.why),
+        paging.cursor.clone(),
     )
     .await;
-    let cli = pages::query_command(&p.q, true, p.cursor.as_deref());
-    answer_page_keeping(&[(&answer, &cli)], &p.q, "", || {
-        pages::search(&p.q, &answer.value().unwrap()["reply"], p.cursor.as_deref())
+    let cli = pages::query_command(query, paging.why, paging.cursor.as_deref());
+    answer_page_keeping(&[(&answer, &cli)], query, "", || {
+        let report = crate::commands::declarations()
+            .render_text("rows", &answer, command_surface::TextStyle::Plain)
+            .unwrap_or_default();
+        pages::search(query, &answer.value().unwrap()["reply"], &paging, &report)
     })
 }
 

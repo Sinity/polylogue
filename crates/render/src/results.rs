@@ -258,16 +258,97 @@ fn html(
                     escape(&href),
                     escape(v)
                 )?,
-                None => write!(out, "<td>{}</td>", escape(v))?,
+                None => match value.as_array().filter(|items| !items.is_empty()) {
+                    Some(items) => write!(out, "<td>{}</td>", nested_rows(v, items))?,
+                    None => write!(out, "<td>{}</td>", escape(v))?,
+                },
             }
         }
         if with_snippet {
-            let s = marked(&row["snippet"], "<mark>", "</mark>", escape).unwrap_or_default();
-            write!(out, "<td>{s}</td>")?;
+            let snippet = &row["snippet"];
+            let s = marked(snippet, "<mark>", "</mark>", escape).unwrap_or_default();
+            // The hit opens at its message. A hit in another session than
+            // the row's (a subagent or continuation the row folds in) says
+            // which, so the match is found where the row's own session
+            // does not hold it.
+            let link = |reference: &str, value: &Value| {
+                target(&serde_json::json!({ "reference": reference }), value)
+                    .filter(|href| crate::html::safe_url(href))
+            };
+            write!(out, "<td>")?;
+            match link("hit", &snippet["message"]) {
+                Some(href) => write!(out, "<a href=\"{}\">{s}</a>", escape(&href))?,
+                None => write!(out, "{s}")?,
+            }
+            let own = descriptors
+                .iter()
+                .find(|column| column["reference"] == "session")
+                .and_then(|column| row[column["name"].as_str()?].as_str());
+            if let Some(session) = snippet["session"]
+                .as_str()
+                .filter(|session| Some(*session) != own)
+                && own.is_some()
+            {
+                let name = escape(&format!("session:{session}"));
+                match link("session", &snippet["session"]) {
+                    Some(href) => write!(
+                        out,
+                        " <span class=\"hit-session\">↳ in <a href=\"{}\">{name}</a></span>",
+                        escape(&href)
+                    )?,
+                    None => write!(out, " <span class=\"hit-session\">↳ in {name}</span>")?,
+                }
+            }
+            write!(out, "</td>")?;
         }
         writeln!(out, "</tr>")?;
     }
     writeln!(out, "</tbody></table>")
+}
+
+/// The rows a cell holds, under the count the cell shows: a table when
+/// they are objects (a column per field, in first-seen order), else a list.
+fn nested_rows(summary: &str, items: &[Value]) -> String {
+    let text = |value: &Value| match value {
+        Value::Object(_) | Value::Array(_) => value.to_string(),
+        other => cell(other),
+    };
+    let mut columns: Vec<&str> = Vec::new();
+    for item in items {
+        for name in item
+            .as_object()
+            .into_iter()
+            .flat_map(|fields| fields.keys())
+        {
+            if !columns.contains(&name.as_str()) {
+                columns.push(name);
+            }
+        }
+    }
+    let mut out = format!("<details><summary>{}</summary>", escape(summary));
+    if columns.is_empty() || items.iter().any(|item| !item.is_object()) {
+        out.push_str("<ul>");
+        for item in items {
+            out.push_str(&format!("<li>{}</li>", escape(&text(item))));
+        }
+        out.push_str("</ul>");
+    } else {
+        out.push_str("<table><thead><tr>");
+        for column in &columns {
+            out.push_str(&format!("<th>{}</th>", escape(column)));
+        }
+        out.push_str("</tr></thead><tbody>");
+        for item in items {
+            out.push_str("<tr>");
+            for column in &columns {
+                out.push_str(&format!("<td>{}</td>", escape(&text(&item[*column]))));
+            }
+            out.push_str("</tr>");
+        }
+        out.push_str("</tbody></table>");
+    }
+    out.push_str("</details>");
+    out
 }
 
 /// The shared continuation line for row and measure text views.

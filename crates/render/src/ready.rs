@@ -4,11 +4,18 @@ use serde_json::Value;
 
 /// Where a person follows a ready call in the web reader: the reader's
 /// page for a line (an operation with declared steps), at its HTTP route
-/// without the `/api/v1` prefix; the API route for anything else.
+/// without the `/api/v1` prefix; the API route for anything else. A call
+/// that writes has no link.
 pub fn reader_url(
     declarations: &OperationDeclarations,
     request: &RunnableRequest,
 ) -> Result<String, Failure> {
+    if !only_reads(request) {
+        return Err(Failure::new(
+            FailureKind::BadRequest,
+            "a link runs only a line whose steps read",
+        ));
+    }
     let url = http_url(declarations, request)?;
     Ok(
         match (
@@ -19,6 +26,21 @@ pub fn reader_url(
             _ => url,
         },
     )
+}
+
+/// A GET carries a line whose steps only read (docs/web.md, routes); any
+/// other call is shown as its command, never as a link the reader would
+/// refuse.
+fn only_reads(request: &RunnableRequest) -> bool {
+    request
+        .arguments
+        .get("steps")
+        .and_then(Value::as_array)
+        .is_none_or(|steps| {
+            steps
+                .iter()
+                .all(|step| matches!(step["verb"].as_str(), Some("read" | "brief")))
+        })
 }
 
 /// Encode the operation's complete HTTP form; no cursor parsing, target

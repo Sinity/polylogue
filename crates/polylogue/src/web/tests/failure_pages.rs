@@ -44,9 +44,10 @@ fn a_late_reader_page_keeps_the_deadline_hint_and_next_command() {
             body.contains("<p>rerun with `--deadline none`, or narrow to one session</p>"),
             "{body}"
         );
+        // The rerun is a link to follow, with the line to type beside it.
         assert!(
             body.contains(
-                "complete without a deadline: <code>polylogue --request-id REQUEST --deadline none -- sessions</code>"
+                "\">complete without a deadline</a> <code>polylogue --deadline none -- sessions</code>"
             ),
             "{body}"
         );
@@ -106,14 +107,25 @@ fn partial_pages_show_all_missing_reasons_notes_and_next_calls() {
         ),
     );
     let response = answer_page(&[(&answer, "polylogue sessions")], || {
-        crate::web::pages::search("sessions", &answer.value().unwrap()["reply"], None)
+        crate::web::pages::search(
+            "sessions",
+            &answer.value().unwrap()["reply"],
+            &Default::default(),
+            "",
+        )
     });
     rt().block_on(async {
         assert_eq!(response.status(), StatusCode::OK);
         let body = String::from_utf8(to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
         assert!(body.contains("<p>Partial results</p><ul><li>The index is catching up.</li><li>Usage is unavailable.</li></ul>"), "{body}");
         assert!(body.contains("<p class=\"note\">Counts are lower bounds.</p>"));
-        assert!(body.contains("<p>Read sessions: <code>polylogue --request-id next -- sessions</code></p>"));
+        assert!(
+            body.contains(concat!(
+                "<p><a class=\"follow\" href=\"/rows?operation=rows&amp;arguments=%7B%22selection%22%3A%22sessions%22%7D&amp;request_id=next\">Read sessions</a> ",
+                "<code>polylogue --request-id next -- sessions</code></p>"
+            )),
+            "{body}"
+        );
     });
 }
 
