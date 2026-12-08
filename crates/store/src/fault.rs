@@ -50,6 +50,7 @@ pub const DECLARED_POINTS: &[&str] = &[
     "vectors.call",
     "vectors.put",
     "vectors.read",
+    "watch.event",
     "watch.roots",
     "write.archive_commit",
     "write.coverage",

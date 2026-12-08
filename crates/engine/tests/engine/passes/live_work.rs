@@ -613,8 +613,8 @@ fn long_files_written_one_after_another_all_become_readable() {
 
 /// The directories on the way to a source are created one after another
 /// while the watcher is between finding the deepest one that exists and
-/// watching it. A file written under them afterwards is still stored at
-/// once, not at the next walk.
+/// watching it. A file put under them afterwards, in a directory made just
+/// before it, is still stored at once, not at the next walk.
 #[test]
 fn a_source_directory_created_while_watches_are_made_is_still_watched() {
     fault::clear();
@@ -639,9 +639,11 @@ fn a_source_directory_created_while_watches_are_made_is_still_watched() {
         "the new directory was never looked at"
     );
     fs::create_dir_all(&captures).unwrap();
+    // Read while the loop is held, so the idle waited for is the one after
+    // this look, however soon it comes.
+    let idle = run.status.get().times_idle;
     fault::release();
     // The loop has looked at what changed and found no file.
-    let idle = run.status.get().times_idle;
     run.status
         .wait_for(Instant::now() + Duration::from_secs(60), |status| {
             status.times_idle > idle && !status.busy
@@ -649,8 +651,13 @@ fn a_source_directory_created_while_watches_are_made_is_still_watched() {
         .expect("the loop goes idle again");
     let stored = || w.count("SELECT count(*) AS n FROM inputs.revision");
     let before = stored();
+    // The file appears whole, by a rename from outside the home: one
+    // revision, whether the loop finds it by its look at the new directory
+    // or by the watch on it.
+    let whole = w.dir.path().join("g1.json");
+    fs::write(&whole, super::capture_file(&["one"])).unwrap();
     fs::create_dir_all(captures.join("grok")).unwrap();
-    fs::write(captures.join("grok/g1.json"), super::capture_file(&["one"])).unwrap();
+    fs::rename(&whole, captures.join("grok/g1.json")).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     while stored() == before && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));

@@ -162,3 +162,82 @@ fn refresh_ends_while_a_source_directory_keeps_coming_and_going() {
     assert!(!roots.refresh(&config, &stop).unwrap());
     assert_eq!(looks_made.load(Ordering::Relaxed), 0);
 }
+
+/// notify reports a directory created under a recursive root before it
+/// watches it. Here its thread is held in between. The loop looks at the
+/// new directory once `take` returns, and the file is written right after
+/// that look, as early as the order of the steps allows: before notify's
+/// own watch when `take` returns while notify is held. The file is
+/// reported all the same, because `take` watched the directory first.
+#[test]
+#[cfg(feature = "faults")]
+fn a_file_written_in_a_new_directory_before_notify_watches_it_is_reported() {
+    use polylogue_store::fault::{self, Action};
+    fault::clear();
+    let home = tempfile::tempdir().unwrap();
+    let mut config = crate::test_config();
+    config.home = home.path().to_path_buf();
+    config.tool_dirs.clear();
+    let spool = config.spool_dir(polylogue_sources::browser_capture::ORIGIN);
+    fs::create_dir_all(&spool).unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let mut roots = Roots::new(&config, tx, &Default::default()).unwrap();
+    assert_eq!(roots.active.get(&spool), Some(&true));
+    roots.take();
+    let provider = spool.join("synthetic");
+    let file = provider.join("capture.json");
+    // The event of its creation, not any other event that names it.
+    fault::arm(
+        "watch.event",
+        &format!("Create(Folder) [{provider:?}]"),
+        Action::Hold,
+        0,
+        1,
+    );
+    fs::create_dir(&provider).unwrap();
+    assert!(fault::wait_held_within(Duration::from_secs(60)));
+    // `take` either returns, or first reaches its own watch on the
+    // directory, which waits for notify's held thread.
+    let (step, steps) = crossbeam_channel::unbounded();
+    let watching = step.clone();
+    roots.watching_directory = Some(Box::new(move || {
+        let _ = watching.send("watching");
+    }));
+    let taking = std::thread::spawn(move || {
+        let changes = roots.take();
+        let _ = step.send("taken");
+        (roots, changes)
+    });
+    let look_then_write = || {
+        let looked: Vec<_> = fs::read_dir(&provider)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        fs::write(&file, "{}").unwrap();
+        looked
+    };
+    let (looked, (mut roots, changes)) = if steps.recv().unwrap() == "taken" {
+        let looked = look_then_write();
+        fault::release();
+        (looked, taking.join().unwrap())
+    } else {
+        fault::release();
+        let taken = taking.join().unwrap();
+        (look_then_write(), taken)
+    };
+    assert!(
+        changes.paths.contains(&provider),
+        "{:?} after {:?}",
+        changes.paths,
+        fault::recorded("watch.event")
+    );
+    assert_eq!(looked, Vec::<PathBuf>::new());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut reported = BTreeSet::new();
+    while !reported.contains(&file) && std::time::Instant::now() < deadline {
+        let _ = rx.recv_timeout(Duration::from_millis(100));
+        reported.extend(roots.take().paths);
+    }
+    assert!(reported.contains(&file), "{reported:?}");
+    fault::clear();
+}
