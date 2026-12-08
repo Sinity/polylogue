@@ -20,7 +20,7 @@ pub(crate) struct StateLock {
 /// Another archive's daemon reads its sources from this state directory.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "{}: the daemon of {} reads its sources from this state directory; give this archive its own XDG_STATE_HOME, or run its daemon with --no-sources",
+    "{}: the daemon of {} reads its sources from this state directory; start this daemon with XDG_STATE_HOME set to a directory of its own, or with --no-sources",
     state.display(),
     holder.as_ref().map_or_else(|| "another archive".to_owned(), |archive| archive.display().to_string())
 )]
