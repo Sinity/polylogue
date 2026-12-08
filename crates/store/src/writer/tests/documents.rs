@@ -177,6 +177,59 @@ fn prepared_and_unprepared_documents_keep_values_and_source_versions_without_cha
 }
 
 #[test]
+fn documents_are_searched_by_their_own_content() {
+    let w = test_archive();
+    for (input, id, body, time) in [
+        (
+            "one",
+            "project:a:doc:words",
+            "the supplied words of a document",
+            1,
+        ),
+        ("two", "project:a:doc:other", "an unrelated body", 2),
+    ] {
+        w.store_reading(
+            doc_batch(input, document(id, body, time), true),
+            Some(&SOURCE_RECORD),
+        )
+        .unwrap();
+    }
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let mut options = crate::fixture::options::query_options(
+        "2026-10-29T12:00:00Z",
+        "Etc/UTC",
+        0,
+        &["claude-ai"],
+    );
+    options.page_size = None;
+    options.fields = vec!["id".into()];
+    let ids = |text: &str| -> Vec<String> {
+        let program = crate::query::compile(text, &options).unwrap();
+        reader
+            .query_page(&program, None)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        ids("documents where purpose:context \"supplied words\""),
+        ["claude-ai:project:a:doc:words"]
+    );
+    assert_eq!(
+        ids("documents where purpose:context unrelated"),
+        ["claude-ai:project:a:doc:other"]
+    );
+    assert_eq!(
+        ids("documents where purpose:memory \"supplied words\""),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
 fn equal_text_with_distinct_document_ids_keeps_both_records_and_shared_text() {
     let w = test_archive();
     let a = document("project:a:doc:a", "Shared supplied text", 0);
