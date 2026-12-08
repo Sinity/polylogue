@@ -1320,7 +1320,7 @@ impl Reader<'_> {
     }
 
     /// Ends the read in progress; the next access starts a new one.
-    pub(crate) fn restart(&self) -> Result<()> {
+    pub fn restart(&self) -> Result<()> {
         if let Some(started) = self.started.get()
             && !self.ended.get()
         {

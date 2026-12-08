@@ -690,8 +690,14 @@ those replacements among it; nothing is written to the log during the copy,
 so each page in it is copied once, and the next batch or replacement finds
 the log wholly copied and writes it again from its start. Work
 somebody waits for is written during a copy all the same, and the log then
-starts over after a later batch. Each full-text file's thread does the same
-for its own log.
+starts over after a later batch. A reader still on an earlier state of the
+log keeps the copy from reaching its end: the copy takes what no reader
+holds and returns without waiting, since the writer and every worker behind
+it wait for the copy, and the log starts over after a later copy. Once the
+log holds 1 GiB the copy waits for those readers, so the log stops growing
+until they have moved on. Each full-text file's thread copies its own log
+the same way, waiting up to two seconds for such readers, which holds back
+only its own work.
 
 **The archive files inside a batch.** The writer's connection has
 `inputs.db` and `authored.db` attached, and a transaction that reads an

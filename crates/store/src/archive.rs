@@ -564,6 +564,13 @@ pub(crate) fn restart_log(
 /// readers.
 pub(crate) const LOG_RESTART_BYTES: u64 = 64 << 20;
 pub(crate) const LOG_RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// The log size past which the index writer's copy waits for readers still
+/// on an earlier state of the log ([`LOG_RESTART_WAIT`] each). Below it a
+/// copy takes what no reader holds and returns at once: the writer holds its
+/// work back for the copy, so a copy that waited for readers would stop
+/// every worker for as long as another thread's read lasts. Past it the log
+/// stops growing until the readers have moved on.
+pub(crate) const LOG_LIMIT_BYTES: u64 = 1 << 30;
 
 /// How long an archive writer waits with nothing to do before it truncates
 /// its write-ahead log (docs/operations.md, idle and steady-state work).

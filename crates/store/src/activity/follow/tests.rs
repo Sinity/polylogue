@@ -24,6 +24,7 @@ fn repeated_failure_logs_once_and_recovery_once() {
             &stopped,
             now,
             || changed.send(()).unwrap(),
+            || None,
             || {
                 attempt += 1;
                 sent.send(attempt).unwrap();
@@ -85,6 +86,7 @@ fn a_failing_worker_waits_for_a_commit() {
             &stopped,
             now,
             || {},
+            || None,
             || {
                 sent.send(()).unwrap();
                 Err(StoreError::Failed(Failure::stated(
@@ -135,6 +137,7 @@ fn unrecoverable_worker_error_halts_and_shows_halted() {
                     &stopped,
                     now,
                     || changed.send(()).unwrap(),
+                    || None,
                     || {
                         sent.send(()).unwrap();
                         Err(StoreError::Failed(error.clone()))
@@ -176,6 +179,7 @@ fn failure_lines_carry_error_priority() {
             &AtomicBool::new(false),
             now,
             || {},
+            || None,
             || Err(StoreError::internal("synthetic failure")),
         );
         return;
@@ -216,6 +220,7 @@ fn a_changed_error_is_logged_once_more() {
         &stop,
         now,
         || {},
+        || None,
         || {
             events.committed(CommittedParts::default());
             if let Some(message) = messages.next() {

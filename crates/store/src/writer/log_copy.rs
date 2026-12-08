@@ -1,12 +1,15 @@
 //! Copying the index's write-ahead log into the index
 //! (docs/architecture.md, index commits). After a batch commits with the
 //! log grown past [`crate::archive::LOG_RESTART_BYTES`], this thread copies
-//! the whole log on a connection of its own while the writer holds back
-//! the work nobody waits for. Nothing is written to the log meanwhile, so
-//! each page in it is copied once, and the writer's next batch, begun once
-//! the copy is done, finds the log wholly copied and writes it again from
-//! its start. Work somebody waits for (a live capture, a flush) is written
-//! at once all the same: the log then starts over after a later batch.
+//! the log on a connection of its own while the writer holds back the work
+//! nobody waits for. Nothing is written to the log meanwhile, so each page
+//! in it is copied once, and the writer's next batch, begun once the copy
+//! is done, finds the log wholly copied and writes it again from its start.
+//! Work somebody waits for (a live capture, a flush) is written at once all
+//! the same: the log then starts over after a later batch. A reader still on
+//! an earlier state of the log keeps the copy from reaching its end; the
+//! copy then takes what it can and returns, and waits for such readers only
+//! once the log holds [`crate::archive::LOG_LIMIT_BYTES`].
 
 use super::{IndexWriterMessage, WriterQueue};
 use crate::Result;
@@ -19,7 +22,7 @@ use std::time::{Duration, Instant};
 /// The copy thread's handle. Dropping it ends the thread after the copy in
 /// progress.
 pub(super) struct LogCopier {
-    start: Option<SyncSender<()>>,
+    start: Option<SyncSender<bool>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -29,10 +32,6 @@ impl LogCopier {
             &index_db,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        // Readers still on an earlier state of the log, and a writer that
-        // took in waited-for work, are waited for this long; the copy then
-        // takes what it can.
-        conn.busy_timeout(crate::archive::LOG_RESTART_WAIT)?;
         let (start, started) = sync_channel(1);
         let handle = polylogue_model::spawn_named("polylogue-log-copy", move || {
             run(&conn, &started, &queue)
@@ -43,12 +42,14 @@ impl LogCopier {
         })
     }
 
-    /// Asks for one copy; whether the thread took the request. The writer
-    /// is told when it is done ([`IndexWriterMessage::LogCopied`]).
-    pub(super) fn copy(&self) -> bool {
+    /// Asks for one copy, which waits for readers still on an earlier
+    /// state of the log only when `wait_for_readers`; whether the thread
+    /// took the request. The writer is told when it is done
+    /// ([`IndexWriterMessage::LogCopied`]).
+    pub(super) fn copy(&self, wait_for_readers: bool) -> bool {
         self.start
             .as_ref()
-            .is_some_and(|start| start.try_send(()).is_ok())
+            .is_some_and(|start| start.try_send(wait_for_readers).is_ok())
     }
 
     pub(super) fn stop(&mut self) {
@@ -82,8 +83,18 @@ impl Drop for Done<'_> {
     }
 }
 
-fn run(conn: &Connection, started: &Receiver<()>, queue: &WriterQueue) {
-    while started.recv().is_ok() {
+fn run(conn: &Connection, started: &Receiver<bool>, queue: &WriterQueue) {
+    while let Ok(wait_for_readers) = started.recv() {
+        // A copy that does not wait takes what no reader or writer holds:
+        // with no busy handler, SQLite copies as far as it can and returns.
+        let wait = if wait_for_readers {
+            crate::archive::LOG_RESTART_WAIT
+        } else {
+            Duration::ZERO
+        };
+        if let Err(error) = conn.busy_timeout(wait) {
+            crate::log!(warning, "copying the index log: {error}");
+        }
         let _doing = crate::activity::doing("copying the index log into the index");
         let mut done = Done {
             queue,

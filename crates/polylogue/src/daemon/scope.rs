@@ -155,12 +155,28 @@ impl ScopeWorker {
                     || daemon.config.requests.now(),
                     || daemon.status.changed(),
                     || {
+                        daemon
+                            .status_snapshot
+                            .due_at(daemon.writer().commits_made())
+                    },
+                    || {
+                        // Each commit moves the map of sessions by
+                        // directory, which reads only what changed; the
+                        // status snapshot follows at most every
+                        // `REFRESH_GAP`.
                         let commits_read = daemon.writer().commits_made();
                         let result = daemon.reads.reader().and_then(|reader| {
                             daemon.scope.refresh(&reader)?;
-                            daemon
+                            if daemon
                                 .status_snapshot
-                                .refresh(&daemon, &reader, commits_read);
+                                .due_at(commits_read)
+                                .is_some_and(|at| at <= std::time::Instant::now())
+                            {
+                                reader.restart()?;
+                                daemon
+                                    .status_snapshot
+                                    .refresh(&daemon, &reader, commits_read);
+                            }
                             Ok(())
                         });
                         if matches!(result, Err(polylogue_store::StoreError::IndexBuilding(_))) {
