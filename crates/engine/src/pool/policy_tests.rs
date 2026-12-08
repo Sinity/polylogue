@@ -506,9 +506,10 @@ fn random_event(random: &mut Seeded, arrivals: usize) -> Event {
 
 /// Every sequence of `depth` events over `specs`, for `workers`.
 fn every_schedule(workers: usize, specs: &[Spec], depth: usize) {
+    // A hand-over before a part's end is left to the random schedules: one
+    // more event here makes the enumeration two and a half times longer.
     let mut events = vec![
         Event::Ask,
-        Event::Hand(0),
         Event::PartEnds(0),
         Event::PartEnds(1),
         Event::Commit,
