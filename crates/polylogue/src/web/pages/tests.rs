@@ -31,7 +31,7 @@ fn identical_cell_text_links_only_by_its_column_reference() {
         {"name":"annotation","kind":"text","reference":"annotation"},
         {"name":"id","kind":"text"}],
         "rows":[{"session":id,"document":id,"message":id,"annotation":id,"id":id}],"count":1});
-    let page = results_table(&data);
+    let page = results_table(&data).unwrap();
     assert_eq!(page.matches("href=\"/s/same%3Aopaque\"").count(), 1);
     assert_eq!(page.matches("href=\"/d/same%3Aopaque\"").count(), 1);
     assert_eq!(page.matches("<td>same:opaque</td>").count(), 1);
@@ -40,7 +40,7 @@ fn identical_cell_text_links_only_by_its_column_reference() {
     assert!(!page.contains("dedicated readers are unavailable"));
     let old = json!({"unit":"sessions","shape":"rows","columns":[{"name":"id","kind":"text"}],"rows":[{"id":id}],"count":1});
     assert!(
-        !results_table(&old).contains("href="),
+        !results_table(&old).unwrap().contains("href="),
         "columns without references must not be guessed"
     );
 }

@@ -258,7 +258,10 @@ fn html(
                     escape(&href),
                     escape(v)
                 )?,
-                None => write!(out, "<td>{}</td>", escape(v))?,
+                None => match value.as_array().filter(|items| !items.is_empty()) {
+                    Some(items) => write!(out, "<td>{}</td>", nested_rows(v, items))?,
+                    None => write!(out, "<td>{}</td>", escape(v))?,
+                },
             }
         }
         if with_snippet {
@@ -268,6 +271,51 @@ fn html(
         writeln!(out, "</tr>")?;
     }
     writeln!(out, "</tbody></table>")
+}
+
+/// The rows a cell holds, under the count the cell shows: a table when
+/// they are objects (a column per field, in first-seen order), else a list.
+fn nested_rows(summary: &str, items: &[Value]) -> String {
+    let text = |value: &Value| match value {
+        Value::Object(_) | Value::Array(_) => value.to_string(),
+        other => cell(other),
+    };
+    let mut columns: Vec<&str> = Vec::new();
+    for item in items {
+        for name in item
+            .as_object()
+            .into_iter()
+            .flat_map(|fields| fields.keys())
+        {
+            if !columns.contains(&name.as_str()) {
+                columns.push(name);
+            }
+        }
+    }
+    let mut out = format!("<details><summary>{}</summary>", escape(summary));
+    if columns.is_empty() || items.iter().any(|item| !item.is_object()) {
+        out.push_str("<ul>");
+        for item in items {
+            out.push_str(&format!("<li>{}</li>", escape(&text(item))));
+        }
+        out.push_str("</ul>");
+    } else {
+        out.push_str("<table><thead><tr>");
+        for column in &columns {
+            out.push_str(&format!("<th>{}</th>", escape(column)));
+        }
+        out.push_str("</tr></thead><tbody>");
+        for item in items {
+            out.push_str("<tr>");
+            for column in &columns {
+                out.push_str(&format!("<td>{}</td>", escape(&text(&item[*column]))));
+            }
+            out.push_str("</tr>");
+        }
+        out.push_str("</tbody></table>");
+    }
+    out.push_str("</details>");
+    out
 }
 
 /// The shared continuation line for row and measure text views.
