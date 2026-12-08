@@ -554,7 +554,10 @@ impl<T> Policy<T> {
         {
             self.returning += 1;
             let keep = self.aside == 0 || self.aside.saturating_add(aside) <= self.limit;
+            // Counted at the decision, so that tasks set aside at once see
+            // each other's rows before any of them is back.
             held.aside = if keep { aside } else { 0 };
+            self.aside += held.aside;
             After::SetAside { keep }
         } else {
             After::GoOn
@@ -605,10 +608,10 @@ impl<T> Policy<T> {
     pub(crate) fn put_back(&mut self, held: Held<T>) -> Result<(), T> {
         self.returning -= 1;
         if self.stopped {
+            self.aside -= held.aside;
             return Err(held.task);
         }
         self.clock += 1;
-        self.aside += held.aside;
         self.tasks.push_back(Entry {
             task: held.task,
             shape: held.shape,
@@ -620,8 +623,9 @@ impl<T> Policy<T> {
     }
 
     /// A task that was being set aside ended instead.
-    pub(crate) fn gave_up(&mut self) {
+    pub(crate) fn gave_up(&mut self, held: &Held<T>) {
         self.returning -= 1;
+        self.aside -= held.aside;
     }
 
     /// A writer holds `bytes` of a part handed to it, `of_part` of which a
@@ -679,8 +683,10 @@ impl<T> Policy<T> {
     /// are handed back to be ended as stopped.
     pub(crate) fn stop(&mut self) -> Vec<T> {
         self.stopped = true;
-        self.aside = 0;
-        self.tasks.drain(..).map(|entry| entry.task).collect()
+        let tasks: Vec<_> = self.tasks.drain(..).collect();
+        // Tasks being set aside keep theirs counted until they are back.
+        self.aside -= tasks.iter().map(|entry| entry.aside).sum::<u64>();
+        tasks.into_iter().map(|entry| entry.task).collect()
     }
 
     /// The stop is over: the pool is used again.

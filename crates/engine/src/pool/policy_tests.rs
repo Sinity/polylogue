@@ -708,3 +708,42 @@ fn a_stop_refuses_everything() {
         }
     }
 }
+
+/// Tasks set aside at once, none of them back yet, count each other's
+/// rows: the second sees what the first keeps, and lets go of its own when
+/// both would pass the limit. What a task being set aside keeps is
+/// counted from the decision, and given back when a stop ends it there.
+#[test]
+fn tasks_set_aside_at_once_count_each_others_rows() {
+    let mut policy: Policy<u8> = Policy::new(2, LIMIT);
+    let shape = Shape {
+        kind: Kind::Other,
+        rank: Rank::Parse {
+            walked: false,
+            activity: std::cmp::Reverse(Some(1)),
+        },
+        bytes: 1,
+        long: false,
+        keeps: false,
+    };
+    assert!(policy.arrive(0, shape).is_ok());
+    assert!(policy.arrive(1, shape).is_ok());
+    let (Ask::Run(mut first), Ask::Run(mut second)) = (policy.ask(), policy.ask()) else {
+        panic!("a free pool makes a task wait");
+    };
+    // A writer holds the limit: neither next part fits, both are set aside.
+    policy.hold(LIMIT, 0);
+    assert_eq!(
+        policy.part_ended(&mut first, 1, 2),
+        After::SetAside { keep: true }
+    );
+    assert_eq!(
+        policy.part_ended(&mut second, 1, 2),
+        After::SetAside { keep: false }
+    );
+    assert_eq!(policy.figures().aside, 2);
+    policy.stop();
+    assert!(policy.put_back(first).is_err());
+    assert!(policy.put_back(second).is_err());
+    assert_eq!(policy.figures().aside, 0);
+}

@@ -701,7 +701,7 @@ fn work<C: Send + Sync + 'static>(
                             Err(task) => Some((task, Some(Cut::Stopped), 0)),
                         },
                         Err(panic) => {
-                            state.policy.gave_up();
+                            state.policy.gave_up(&aside);
                             drop(state);
                             shell.wake_for_work();
                             Some((aside.task, Some(Cut::Panicked(panic_text(&panic))), 0))
