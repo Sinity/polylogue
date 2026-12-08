@@ -5,17 +5,45 @@
 //! statements at once.
 use super::*;
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
-/// Counts the bytes the process holds live and the most it has held since
-/// the last reset. The writer composes on its own thread, so the figure is
-/// the process's: a test runs alone in its process.
+/// Counts the bytes the index writer's thread allocates and frees, and the
+/// most it has held since the last reset. Only that thread composes; the
+/// other threads of the process (summaries, search, status) run on their
+/// own schedule and would make the figure depend on the machine's timing.
 struct Counting;
 
 static LIVE: AtomicIsize = AtomicIsize::new(0);
 static PEAK: AtomicIsize = AtomicIsize::new(0);
 
+thread_local! {
+    /// Whether this thread is the index writer's: unknown (0), yes (1), no (2).
+    static WRITER: Cell<u8> = const { Cell::new(0) };
+    /// Set while this thread's allocation is being counted, so that finding
+    /// the thread's name, which may allocate, is not counted or re-entered.
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+}
+
+fn on_writer() -> bool {
+    if COUNTING.with(|counting| counting.replace(true)) {
+        return false;
+    }
+    let writer = WRITER.with(|writer| {
+        if writer.get() == 0 {
+            let name = std::thread::current().name() == Some(crate::writer::WRITER_THREAD);
+            writer.set(if name { 1 } else { 2 });
+        }
+        writer.get() == 1
+    });
+    COUNTING.with(|counting| counting.set(false));
+    writer
+}
+
 fn add(bytes: isize) {
+    if !on_writer() {
+        return;
+    }
     let now = LIVE.fetch_add(bytes, Ordering::Relaxed) + bytes;
     PEAK.fetch_max(now, Ordering::Relaxed);
 }
@@ -46,7 +74,8 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// Peak live bytes while `work` runs, above what was live when it started.
+/// Peak bytes the writer's thread held while `work` ran, above what it
+/// held when it started.
 fn peak_growth(work: impl FnOnce()) -> isize {
     let start = LIVE.load(Ordering::Relaxed);
     PEAK.store(start, Ordering::Relaxed);
