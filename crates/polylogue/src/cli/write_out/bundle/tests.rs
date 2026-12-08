@@ -447,3 +447,39 @@ fn presentation_omissions_render_without_source_payload() {
         }
     }
 }
+
+/// A bundle names each session's directory by its origin and the encoded
+/// native ID, so names on disk are fixed: ASCII letters, digits, `-` and `_`
+/// stay, every other UTF-8 byte is `%XX` in uppercase. Every byte value a
+/// string can hold (each character up to U+00FF) and hand-written mixed IDs.
+#[test]
+fn session_paths_keep_their_names_on_disk() {
+    let path = |native: &str| {
+        session_path(&polylogue_model::SessionId::parse(&format!("codex:{native}")).unwrap())
+    };
+    for code in 0u32..=0xFF {
+        let text = char::from_u32(code).unwrap().to_string();
+        let expected: String = text
+            .bytes()
+            .map(|byte| match byte {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' => {
+                    char::from(byte).to_string()
+                }
+                _ => format!("%{byte:02X}"),
+            })
+            .collect();
+        assert_eq!(path(&text), format!("codex/{expected}"), "U+{code:04X}");
+    }
+    for (native, name) in [
+        ("abcXYZ019-_", "codex/abcXYZ019-_"),
+        ("100%", "codex/100%25"),
+        ("%2F", "codex/%252F"),
+        ("a/b..c", "codex/a%2Fb%2E%2Ec"),
+        ("x y:z~", "codex/x%20y%3Az%7E"),
+        ("é", "codex/%C3%A9"),
+        ("日本", "codex/%E6%97%A5%E6%9C%AC"),
+        ("🙂", "codex/%F0%9F%99%82"),
+    ] {
+        assert_eq!(path(native), name, "{native:?}");
+    }
+}
