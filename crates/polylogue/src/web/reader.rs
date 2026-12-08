@@ -70,8 +70,21 @@ async fn render(
                 return failed_with(&Failure::new(FailureKind::Internal, error.to_string()));
             }
         };
+        // A page past the start names where it starts, so another view of
+        // the same reading opens at the same place.
+        let continued = request.cursor.is_some()
+            || matches!(rows.steps.as_slice(), [Step::Read(read)] if read.cursor.is_some());
+        let place = continued
+            .then(|| {
+                page.document
+                    .items
+                    .iter()
+                    .find_map(|item| item.source.message.as_ref())
+            })
+            .flatten()
+            .map(|message| polylogue_model::message_reference(&message.to_string()));
         return match polylogue_render::web::read(page, declarations, &request, |view| {
-            view_url(declarations, &request, rows.clone(), view)
+            view_url(declarations, &request, rows.clone(), view, place.as_deref())
         }) {
             Ok(html) => answer_page(&[(&answer, &cli)], || html),
             Err(failure) => {
@@ -83,13 +96,38 @@ async fn render(
     let rendered = declarations.render_text(row.name, &answer, command_surface::TextStyle::Plain);
     match rendered {
         Ok(text) => {
-            let mut response = answer_page(&[(&answer, &cli)], || {
-                pages::layout(
+            // A listing is the search page's table, with its row links; any
+            // other line is its text.
+            // Its pages continue in the search page, which asks with the
+            // options a cursor is bound to (`why`); a listing of chosen
+            // fields has no such continuation and stays text.
+            let listing = match (&line, Rows::deserialize(&request.arguments)) {
+                (Some(LineAnswer::Listing(_)), Ok(rows)) if rows.fields.is_empty() => {
+                    rows.selection.map(|selection| {
+                        // A continued listing reached here knows neither
+                        // the pages before it nor how many rows they held.
+                        let paging = pages::Paging {
+                            why: rows.why,
+                            page_size: rows.page_size.map(std::num::NonZeroU64::get),
+                            cut: request.cursor.is_some(),
+                            cursor: request.cursor.clone(),
+                            ..Default::default()
+                        };
+                        (selection, paging)
+                    })
+                }
+                _ => None,
+            };
+            let mut response = answer_page(&[(&answer, &cli)], || match &listing {
+                Some((selection, paging)) => {
+                    pages::search(selection, &answer.value().unwrap()["reply"], paging, &text)
+                }
+                None => pages::layout(
                     "Polylogue",
                     "",
                     &cli,
                     &format!("<pre>{}</pre>", polylogue_render::html::escape(&text)),
-                )
+                ),
             });
             if let Some(status) = step_status {
                 *response.status_mut() = status;
@@ -104,11 +142,15 @@ async fn render(
 }
 
 /// Change only the read step, with a fresh identity and no continuation.
+/// `place` is the message a continued page starts at: a view that shows
+/// messages in order starts there (`--from`), and a view of the whole
+/// session (overview, tree, live) takes no range.
 fn view_url(
     declarations: &OperationDeclarations,
     request: &RunnableRequest,
     mut rows: Rows,
     view: View,
+    place: Option<&str>,
 ) -> Result<String, Failure> {
     let [Step::Read(read)] = rows.steps.as_mut_slice() else {
         return Err(Failure::new(
@@ -119,6 +161,15 @@ fn view_url(
     read.options
         .set_view(view)
         .map_err(|error| Failure::new(FailureKind::BadRequest, error.to_string()))?;
+    if matches!(view, View::Overview | View::Tree | View::Live) {
+        read.options.from = None;
+        read.options.until = None;
+        read.options.first = None;
+        read.options.last = None;
+        read.options.around = None;
+    } else if let Some(place) = place {
+        read.options.from = Some(place.to_owned());
+    }
     read.cursor = None;
     let arguments = serde_json::to_value(rows)
         .map_err(|error| Failure::new(FailureKind::Internal, error.to_string()))?;

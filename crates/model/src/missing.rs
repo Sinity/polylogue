@@ -36,8 +36,6 @@ stored_names! {
         /// first count of this run is not in yet. A note, never a degraded
         /// reply.
         CountFromPreviousRun => "count_from_previous_run",
-        /// Sessions put together again after an upgrade; missing until then.
-        SessionsRebuilt => "sessions_rebuilt",
         /// Titles, message counts and transcript lines not computed yet.
         SessionDetails => "session_details",
         /// Texts not in the search index yet.
@@ -108,7 +106,6 @@ impl Missing {
         Some(match self.kind {
             FoldersBeingChecked => stages::CHECKING,
             FilesNotRead | FilesReadAgain | NewLinesNotRead | IndexBuilding => stages::PARSING,
-            SessionsRebuilt => stages::SESSIONS_AGAIN,
             SessionDetails => stages::SESSION_DETAILS,
             SearchText => stages::SEARCH,
             LiveStates => stages::LIVE_STATES,
@@ -157,10 +154,6 @@ impl Missing {
                 }
             ),
             CountFromPreviousRun => "the file counts are from before the restart; this run's count is still being made".to_owned(),
-            SessionsRebuilt => format!(
-                "{} are being put together again after the upgrade and are missing from this reply until then{left}",
-                many("sessions")
-            ),
             SessionDetails => format!(
                 "titles, message counts and transcript lines of {} are still being computed; those sessions show without them{left}",
                 many("sessions")

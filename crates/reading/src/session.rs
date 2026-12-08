@@ -24,6 +24,7 @@ mod compose;
 mod cut;
 mod entries;
 mod lay_out;
+mod markdown;
 mod range;
 mod window;
 use compose::ComposedSession;

@@ -49,6 +49,7 @@ impl Items {
                 position,
                 until,
                 total,
+                ..
             } = &item.kind
             {
                 // A text cut at a page bound: join its pieces, then the item
