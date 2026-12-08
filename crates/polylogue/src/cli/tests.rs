@@ -475,7 +475,7 @@ fn resume_exec_failure_exits_4() {
 fn explain_reads_the_line_back_in_words_without_the_daemon() {
     // `repo:` first would be a reference shape (rule 7), whatever follows.
     let args = ["since:7d repo:sinex", "tag", "needs-tests", "--all"].map(String::from);
-    let parsed = line::parse(&args, &line::SavedNames::default(), true).unwrap();
+    let parsed = line::parse(&args, true).unwrap();
     let text = run_line::explain(&parsed);
     assert!(
         text.starts_with("first word: query text, rule 8\n"),

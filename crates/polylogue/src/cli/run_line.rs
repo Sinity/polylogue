@@ -56,7 +56,13 @@ impl Drop for OutputState {
 /// daemon's reading of the selection and each step's effect follow it.
 pub(crate) fn explain(parsed: &ParsedLine) -> String {
     let (number, rule) = first_word_rule(&parsed.first);
-    let mut text = format!("first word: {rule}, rule {number}\n");
+    let mut text = if parsed.saved_name_shaped() {
+        // The daemon holds the saved names, so it says which of the two the
+        // word is; its part of the explanation names a saved query it found.
+        format!("first word: {rule} unless a saved query has that name (rule 5), rule {number}\n")
+    } else {
+        format!("first word: {rule}, rule {number}\n")
+    };
     match &parsed.selection {
         Some(SelectionWord::Text(selection)) => {
             text.push_str(&format!(
@@ -123,6 +129,12 @@ fn explained(
     style: command_surface::TextStyle,
 ) -> String {
     let mut text = String::new();
+    if let Some(name) = &explained.saved_query {
+        text.push_str(&format!(
+            "read as:    saved query {}, rule 5\n",
+            polylogue_render::terminal::escape(name)
+        ));
+    }
     for (index, step) in explained.steps.iter().enumerate() {
         text.push_str(&format!(
             "step {}:     would {} ({})\n",

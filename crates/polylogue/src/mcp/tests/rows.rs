@@ -406,3 +406,44 @@ fn mcp_and_cli_print_the_same_step_text() {
         expected.replace("\n\n", "\n")
     );
 }
+
+#[test]
+fn mcp_selection_of_a_saved_name_is_its_saved_query() {
+    let daemon = test_daemon::start("a prompt for the listing");
+    let archive = &daemon.daemon.archive;
+    // As a search, `recent` matches no word of the prompt.
+    let (text, answer, failed) = invoke(
+        archive,
+        Tool::Read,
+        json!({"arguments":{"selection":"recent"}}),
+    );
+    assert!(!failed, "{text}");
+    let listing = &answer.value().unwrap()["reply"];
+    assert_eq!(listing["rows"][0]["id"], "claude-code:s1");
+    assert_eq!(listing["count"], 1);
+    assert_eq!(listing["ranked"], false);
+    // `waiting` is also a field, which the query language refuses bare.
+    let (text, answer, failed) = invoke(
+        archive,
+        Tool::Read,
+        json!({"arguments":{"selection":"waiting"}}),
+    );
+    assert!(!failed, "{text}");
+    assert!(
+        matches!(answer.outcome, command_surface::Outcome::Empty(_)),
+        "{answer:?}"
+    );
+    let (text, _, failed) = invoke(
+        archive,
+        Tool::Write,
+        json!({"arguments":{"selection":"sessions where origin:claude-code","steps":[{"verb":"save","name":"mine"}]}}),
+    );
+    assert!(!failed, "{text}");
+    let (text, answer, failed) = invoke(
+        archive,
+        Tool::Read,
+        json!({"arguments":{"selection":"mine"}}),
+    );
+    assert!(!failed, "{text}");
+    assert_eq!(answer.value().unwrap()["reply"]["count"], 1, "{text}");
+}

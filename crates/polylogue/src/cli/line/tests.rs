@@ -2,33 +2,32 @@ use super::*;
 fn parsed(words: &[&str]) -> ParsedLine {
     parse(
         &words.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-        &SavedNames::default(),
         true,
     )
     .unwrap()
 }
 #[test]
 fn first_word_order_matches_design() {
-    let saved = SavedNames {
-        authored: vec!["mine".into(), "status".into(), "read".into()],
-    };
+    // A saved name (rule 5) is the daemon's to read: here `recent` is a
+    // single word like `chrono`, sent as typed.
     for (words, rule) in [
         (vec![], 1),
         (vec!["-"], 2),
         (vec!["status"], 3),
         (vec!["read"], 4),
-        (vec!["mine"], 5),
         (vec!["sessions"], 6),
         (vec!["latest"], 7),
         (vec!["word:"], 8),
+        (vec!["recent"], 9),
         (vec!["chrono"], 9),
     ] {
         let args = words.into_iter().map(str::to_owned).collect::<Vec<_>>();
-        assert_eq!(
-            first_word_rule(&parse(&args, &saved, true).unwrap().first).0,
-            rule
-        );
+        assert_eq!(first_word_rule(&parse(&args, true).unwrap().first).0, rule);
     }
+    let line = parsed(&["recent", "read"]);
+    assert_eq!(line.selection, Some(SelectionWord::Text("recent".into())));
+    assert!(line.saved_name_shaped());
+    assert!(!parsed(&["sessions"]).saved_name_shaped());
 }
 #[test]
 fn chain_parses_fixed_arity_left_to_right() {
@@ -106,7 +105,6 @@ fn undeclared_option_refused() {
             "x".into(),
             "--follow".into(),
         ],
-        &SavedNames::default(),
         true,
     )
     .unwrap_err();
@@ -116,7 +114,6 @@ fn undeclared_option_refused() {
 fn selection_must_be_one_argument_with_corrected_line() {
     let error = parse(
         &["repo:sinex".into(), "since:7d".into(), "read".into()],
-        &SavedNames::default(),
         true,
     )
     .unwrap_err();
@@ -128,28 +125,18 @@ fn selection_must_be_one_argument_with_corrected_line() {
 }
 #[test]
 fn literal_selection_keeps_its_marker_in_the_corrected_line() {
-    let error = parse(
-        &["--".into(), "foo".into(), "bar".into()],
-        &SavedNames::default(),
-        true,
-    )
-    .unwrap_err();
+    let error = parse(&["--".into(), "foo".into(), "bar".into()], true).unwrap_err();
     assert_eq!(error.try_line.as_deref(), Some("polylogue -- 'foo bar'"));
     assert_eq!(error.code, Code::NotAVerb);
 }
 #[test]
 fn row_numbers_refused_off_terminal() {
-    let error = parse(&["@1".into(), "read".into()], &SavedNames::default(), false).unwrap_err();
+    let error = parse(&["@1".into(), "read".into()], false).unwrap_err();
     assert_eq!(error.code, Code::RowNumbersOffTerminal);
 }
 #[test]
 fn stdin_is_read_once() {
-    let error = parse(
-        &["-".into(), "note".into(), "-".into()],
-        &SavedNames::default(),
-        false,
-    )
-    .unwrap_err();
+    let error = parse(&["-".into(), "note".into(), "-".into()], false).unwrap_err();
     assert_eq!(error.message, "standard input can be read once per line");
 }
 #[test]
@@ -230,14 +217,7 @@ fn formatted(request: &command_surface::RunnableRequest) -> command_surface::Run
         .cli_command(request)
         .unwrap();
     let (words, bytes) = shell_arguments(&command);
-    let mut line = parse(
-        &words,
-        &SavedNames {
-            authored: vec!["mine".into()],
-        },
-        false,
-    )
-    .unwrap();
+    let mut line = parse(&words, false).unwrap();
     let mut input = std::io::Cursor::new(bytes.as_slice());
     super::super::run_line::read_stdin(&mut line, &mut input).unwrap();
     let actual = super::super::run_line::request(&line).unwrap();
@@ -289,7 +269,6 @@ fn read_budget_null_zero_and_absence_round_trip_the_real_line_boundary() {
     // `--budget N|none` on brief as on read (docs/interfaces.md, Option names).
     let brief = parse(
         &["sessions", "brief", "--budget", "none"].map(str::to_owned),
-        &SavedNames::default(),
         false,
     )
     .unwrap();
@@ -454,7 +433,7 @@ fn every_docs_example_parses() {
                 continue;
             }
             let (words, bytes) = shell_arguments(line);
-            let mut parsed = parse(&words, &SavedNames::default(), true).unwrap_or_else(|error| {
+            let mut parsed = parse(&words, true).unwrap_or_else(|error| {
                 panic!(
                     "{}:{}: {}: {}",
                     path.display(),
@@ -493,7 +472,6 @@ fn every_docs_example_parses() {
 fn refused(words: &[&str]) -> Refusal {
     parse(
         &words.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-        &SavedNames::default(),
         true,
     )
     .unwrap_err()

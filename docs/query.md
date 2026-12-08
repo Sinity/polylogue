@@ -12,7 +12,7 @@ A selection is the first argument of a line and says which rows the verbs after 
 - **a reference** ([references.md](references.md#forms)): `polylogue codex:019d0f2a read`, a bare ID prefix, a pasted provider URL, `annotation:<id>`, `query:NAME`, `result:<id>`, `run:<id>`, `role:NAME`;
 - **a reserved word**: `latest`, `self` or `here` ([references.md](references.md#reserved-words));
 - **a row number or range** on a terminal, such as `@3`, `@2-5` or `@all` ([terminal.md](terminal.md#row-numbers));
-- **a saved query name** as the first word, your own first, then the built-in ones: `polylogue waiting` runs `query:waiting` ([saved-queries.md](saved-queries.md#built-in-saved-queries));
+- **a saved query name** as the whole selection, your own first, then the built-in ones: `polylogue waiting` runs `query:waiting`, and so does `{"selection": "waiting"}` over MCP ([saved-queries.md](saved-queries.md#built-in-saved-queries));
 - **a unit name** as the first word: `polylogue tool_calls` lists every tool call, with the unit's defaults;
 - **a single plain word**, which searches for that word in prose and tool input and output, ranked: `polylogue chrono` is the search for "chrono", and its footer says `searched the word "chrono"` ([search.md](search.md#the-plain-word));
 - **`-`**: references read from standard input, one per line, so `grep`, `fzf` and `xargs` compose (`polylogue 'tool_calls where outcome:error' --fields id`, cut with `head`, then piped into `polylogue - read`).

@@ -2,6 +2,7 @@ mod paging;
 mod query_words;
 mod read_after_write;
 mod saved_queries;
+mod saved_word;
 mod short_references;
 
 use crate::test_daemon::{self, Call, TestDaemon};
