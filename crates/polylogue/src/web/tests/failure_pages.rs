@@ -139,6 +139,11 @@ fn listings_and_read_pages_name_an_unparsed_file() {
         .unwrap()
         .file_counts(&polylogue_engine::parser_contracts())
         .unwrap();
+    // The status snapshot follows commits within its refresh gap
+    // (docs/operations.md#status); read it now, as the scope worker would.
+    let d = &r.w.daemon;
+    d.status_snapshot
+        .refresh(d, &d.reads.reader().unwrap(), d.writer().commits_made());
     rt().block_on(async {
         for path in [
             "/search?q=sessions",
