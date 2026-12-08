@@ -1,5 +1,6 @@
 use super::*;
 use crate::fixture::writer::WriterArchive;
+use std::sync::Arc;
 
 #[test]
 fn logical_members_use_known_roots_before_and_after_lineage_derivation() {
@@ -761,7 +762,7 @@ fn query_vectors_are_stored_once_by_key_and_text() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _lock) = Archive::open_or_create(&dir.path().join("a")).unwrap();
     let writer = Vectors::writer(&archive, 256).unwrap();
-    let prefix = "local/synthetic/";
+    let prefix = &["local/synthetic/".to_owned()];
     assert_eq!(writer.query_vector(prefix, "parser").unwrap(), None);
     writer
         .put_query_vector(
@@ -788,12 +789,15 @@ fn query_vectors_are_stored_once_by_key_and_text() {
     );
     assert_eq!(snapshot.query_vector(prefix, "parsers").unwrap(), None);
     assert_eq!(
-        snapshot.query_vector("voyage/voyage-4/", "parser").unwrap(),
+        snapshot
+            .query_vector(&["voyage/voyage-4/".to_owned()], "parser")
+            .unwrap(),
         None
     );
 }
 
 mod restore;
+mod search;
 
 #[test]
 fn a_stored_vector_of_another_length_is_named_by_its_values() {

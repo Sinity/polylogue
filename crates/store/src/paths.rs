@@ -86,6 +86,12 @@ impl HomePaths {
             .join(format!("{number}.db"))
     }
 
+    /// The compact search form of one embedding space's vectors, derived
+    /// from `vectors.db` and kept beside the index generations.
+    pub(crate) fn search_vectors(&self, file_name: &str) -> PathBuf {
+        self.index_dir().join("vectors").join(file_name)
+    }
+
     /// Work files, all deleted at open after the lock is taken.
     pub fn scratch_dir(&self) -> PathBuf {
         self.home.join("scratch")

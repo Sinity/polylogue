@@ -147,12 +147,20 @@ fn compaction_kept_ids_and_ranges_reach_context() {
         assert_eq!(headers(&context.members), expected);
         assert_eq!(headers(&context.evicted), evicted);
         assert_eq!(matched(&home, "\"Kept synthetic context\""), 1);
+        // The records carry no time: their texts follow the dated ones.
+        let mut prose = Vec::new();
+        let mut cursor = Some(polylogue_store::vectors::ProseCursor::default());
+        while let Some(after) = cursor {
+            let (texts, next) = reader
+                .prose_after(&after, 20, Some(&["claude-code:s".to_owned()]))
+                .unwrap();
+            prose.extend(texts);
+            cursor = next;
+        }
         assert!(
-            reader
-                .prose_texts(0, 20, Some(&["claude-code:s".to_owned()]))
-                .unwrap()
+            prose
                 .iter()
-                .any(|text| text.text == "Kept synthetic context.")
+                .any(|text| reader.prose_text(text.id).unwrap() == "Kept synthetic context.")
         );
     }
 }

@@ -79,6 +79,7 @@ fn answer() -> Answer {
         quota_error: None,
         vectors: None,
         vectors_error: None,
+        embedding: None,
         verification: None,
         session_starts_without_context: None,
         pending_writes: PendingWrites {
@@ -223,6 +224,52 @@ fn plain(status: &Answer, problems: &[&str]) -> String {
             .map(Missing::sentence),
     );
     render(status, &reasons, &view(TextStyle::Plain))
+}
+
+/// The embedding fill: what it is doing, what the month has cost, and each
+/// model's free tokens with whether they are stated or only assumed.
+#[test]
+fn the_embedding_fill_shows_its_spending_and_what_it_assumes() {
+    use crate::embeddings::spending::{Account, ModelAccount};
+    let mut status = answer();
+    let model = |name: &str, sent, free, stated, left| ModelAccount {
+        model: name.into(),
+        tokens_sent: sent,
+        free_tokens: free,
+        free_tokens_stated: stated,
+        free_tokens_left: left,
+        price_per_mtok: None,
+    };
+    status.embedding = Some(crate::daemon::embedding::Status {
+        provider: "voyage".into(),
+        model: "voyage-4-large".into(),
+        state: "paused".into(),
+        reason: Some("the embedding limit of $2.00 is reached".into()),
+        spending: Some(Account {
+            month: "2026-12".into(),
+            spent: polylogue_model::money::Amount(2_000_000_000),
+            limit: polylogue_model::money::Amount(2_000_000_000),
+            models: vec![
+                model("voyage-4-large", 126_000_000, 197_000_000, true, 71_000_000),
+                model("voyage-4-lite", 300_000_000, 200_000_000, false, 0),
+            ],
+        }),
+        vectors_stored: 1_350_000,
+        texts_refused: 2,
+        tokens_sent: 426_000_000,
+        requests: 4_100,
+    });
+    let text = plain(&status, &[]);
+    for line in [
+        "embedding with voyage voyage-4-large: paused · 1.35M vectors stored since the start\n",
+        "embedding paused: the embedding limit of $2.00 is reached\n",
+        "embedding spending in 2026-12: $2.00 of the $2.00 limit, beyond the free tokens\n",
+        "embedding free tokens, voyage-4-large: 71.00M left of 197.00M stated (126.00M sent)\n",
+        "embedding free tokens, voyage-4-lite: 0 left of 200.00M assumed, not stated (300.00M sent)\n",
+        "state an account's free tokens: `polylogue set embed.free_tokens.MODEL N`\n",
+    ] {
+        assert!(text.contains(line), "{line}\nis not in\n{text}");
+    }
 }
 
 /// Caught up and idle: what can be read, what happened to every stored
