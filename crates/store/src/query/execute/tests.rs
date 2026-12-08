@@ -536,6 +536,66 @@ fn explicit_identity_equality_is_exact_and_a_bare_value_is_a_prefix() {
     );
 }
 
+/// `via` filters annotations by the channel they were written through, as
+/// it does runs and alternates.
+#[test]
+fn annotations_are_filtered_by_the_channel_they_were_written_through() {
+    use polylogue_model::annotation::{AnnotationFact, AnnotationKind, AnnotationLink, LinkRole};
+    use polylogue_model::authorship::Channel;
+    let fixture = archive_of(vec![one_prompt("test:a")]);
+    for (id, via) in [
+        ("by-mcp", Channel::Mcp),
+        ("by-cli", Channel::Cli),
+        ("by-web", Channel::Web),
+    ] {
+        fixture
+            .writer
+            .archive()
+            .restore_annotation(
+                AnnotationFact {
+                    id: id.into(),
+                    root: id.into(),
+                    kind: AnnotationKind::from_name("note").unwrap(),
+                    key: None,
+                    value: Some(serde_json::json!("synthetic note")),
+                    author: polylogue_model::Author::Operator,
+                    via,
+                    machine: "another-machine".into(),
+                    created_at: Some(polylogue_model::Timestamp::from_unix_ms(1_000).unwrap()),
+                    valid_until: None,
+                    links: vec![AnnotationLink {
+                        role: LinkRole::About,
+                        reference: polylogue_model::Reference::parse("session:test:a").unwrap(),
+                        seen_hash: None,
+                        quote: None,
+                    }],
+                },
+                None,
+            )
+            .unwrap();
+    }
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut options = options();
+    options.page_size = None;
+    options.fields = vec!["id".into()];
+    let ids = |text: &str| -> Vec<String> {
+        let program = crate::query::compile(text, &options).unwrap();
+        let mut ids: Vec<String> = reader
+            .query_page(&program, None)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(ids("annotations where via:mcp"), ["by-mcp"]);
+    assert_eq!(ids("annotations where via:web"), ["by-web"]);
+    assert_eq!(ids("annotations where via:hook"), Vec::<String>::new());
+}
+
 /// A feed after a position holds the changes numbered past each part of it:
 /// the index's sessions and removals and authored.db's annotations. A change
 /// at the position itself was already delivered.
