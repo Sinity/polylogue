@@ -56,7 +56,7 @@ mod tool_calls;
 mod tool_failures;
 pub(crate) mod values;
 
-pub(crate) use active_path::is_marker as is_path_marker;
+pub(crate) use active_path::{is_marker as is_path_marker, read_elsewhere as path_read_elsewhere};
 pub(crate) use ordered::Key;
 #[cfg(any(test, feature = "fixture"))]
 pub use ordered::rows_summarized;
@@ -193,6 +193,9 @@ pub(crate) struct Output {
     pub duplicates: Vec<(i64, Option<String>)>,
     /// Messages whose place on the active path changes.
     pub active_path: Vec<(i64, Option<i64>)>,
+    /// What the active path read outside the session's rows, when the path
+    /// was walked.
+    pub active_path_elsewhere: Option<Vec<active_path::ReadElsewhere>>,
     pub command_norm: Vec<(i64, Option<String>)>,
     pub cost: Vec<(i64, Option<i64>)>,
     pub counts: Option<counts::Value>,
@@ -1162,7 +1165,13 @@ fn apply_in(tx: &Connection, write: &Write, counter: i64) -> Result<Vec<bool>> {
          ON CONFLICT(name, session_pk) DO UPDATE SET version = excluded.version",
     )?;
     for session in &write.sessions {
-        if Token::read(tx, session.pk)?.map(|(token, _)| token) != Some(session.token) {
+        if Token::read(tx, session.pk)?.map(|(token, _)| token) != Some(session.token)
+            || !session
+                .output
+                .active_path_elsewhere
+                .as_deref()
+                .map_or(Ok(true), |read| active_path::still_as_read(tx, read))?
+        {
             applied.push(false);
             continue;
         }
@@ -1205,7 +1214,12 @@ fn apply_output(tx: &Connection, pk: i64, output: &Output, counter: i64) -> Resu
         lineage::apply(tx, pk, value)?;
     }
     duplicates::apply(tx, &output.duplicates)?;
-    active_path::apply(tx, &output.active_path)?;
+    active_path::apply(
+        tx,
+        pk,
+        &output.active_path,
+        output.active_path_elsewhere.as_deref(),
+    )?;
     tool_calls::apply_command_norm(tx, &output.command_norm)?;
     cost::apply(tx, &output.cost)?;
     if let Some(value) = &output.counts {

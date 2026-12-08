@@ -269,6 +269,7 @@ impl ChangeSummary {
         let mut reach: BTreeMap<i64, Key> = BTreeMap::new();
         let mut duplicates = BTreeSet::new();
         let mut active_path = BTreeSet::new();
+        let mut walked_through = BTreeSet::<String>::new();
         let mut lower = |session: i64, key: Key| {
             let held = reach.entry(session).or_insert_with(Key::past_every_row);
             if key < *held {
@@ -317,6 +318,15 @@ impl ChangeSummary {
             if old_parent != new_parent {
                 active_path.extend(old_parent.into_iter().chain(new_parent).map(|(pk, _)| pk));
             }
+            // Another session's walk reads a row by its ID: a row that
+            // arrives, goes, moves, takes another parent or another name.
+            let before_id = before.as_ref().and_then(|b| b.key.message_id());
+            let after_id = after.as_ref().map(|(_, _, id, _)| id.as_str());
+            if old_parent != new_parent || before_id != after_id {
+                for id in before_id.into_iter().chain(after_id) {
+                    walked_through.insert(id.to_owned());
+                }
+            }
             if let Some(before) = before {
                 duplicates.insert(before.session);
                 lower(before.session, before.key.clone());
@@ -343,6 +353,17 @@ impl ChangeSummary {
             duplicates.insert(*session);
             active_path.insert(*session);
             lower(*session, key.clone());
+            if let Some(id) = key.message_id() {
+                walked_through.insert(id.to_owned());
+            }
+        }
+        // Another session's path that read one of these messages outside
+        // its own rows, or ended where one now arrives, is walked again.
+        for id in &walked_through {
+            for session in crate::summary::path_read_elsewhere(conn, id)? {
+                active_path.insert(session);
+                lower(session, Key::past_every_row());
+            }
         }
         for (session, key) in &changed.reached {
             lower(*session, key.clone());

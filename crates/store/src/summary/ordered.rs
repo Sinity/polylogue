@@ -154,6 +154,18 @@ impl Key {
         Self(bytes)
     }
 
+    /// The ID of the message the key names; `None` for an event or a key
+    /// that names no row.
+    pub(crate) fn message_id(&self) -> Option<&str> {
+        if self.is_start() || *self >= Self::past_every_row() {
+            return None;
+        }
+        match self.0[self.order().len()..].split_first() {
+            Some((0, id)) => std::str::from_utf8(id).ok(),
+            _ => None,
+        }
+    }
+
     /// The `session_order` the key starts with.
     pub(crate) fn order(&self) -> &[u8] {
         &self.0[..crate::encoding::ORDER_LENGTH.min(self.0.len())]

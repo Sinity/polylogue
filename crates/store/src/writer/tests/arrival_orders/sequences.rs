@@ -1172,11 +1172,14 @@ fn a_message_under_a_copys_id_stays_as_stated_in_another_session() {
     );
 }
 
-/// A session's active path is walked through its own messages: a parent in
-/// another session ends it, whether that session's message was there when
-/// the path was computed, and whichever session shows it now.
+/// A session's path runs through its parent in the copy `c`, whose own
+/// parent is the session's first message, until `o` records the copy: the
+/// parent's row is then shown as `o`'s and renamed, the session's message
+/// still names it as its source did, and the walk ends there. The result is
+/// the same whether the copy's message, the session or the record arrives
+/// first, though the walk read the renamed row before the record arrived.
 #[test]
-fn the_active_path_of_a_session_ends_at_a_parent_in_another_session() {
+fn a_parent_renamed_by_a_recorded_copy_ends_the_active_path_in_every_order() {
     let world = World {
         inputs: vec![
             input(
@@ -1238,6 +1241,194 @@ fn the_active_path_of_a_session_ends_at_a_parent_in_another_session() {
             json!({"id": "claude-code:s~t2", "on_path": 1}),
             json!({"id": "claude-code:s~t3", "on_path": 0}),
         ]
+    );
+}
+
+/// Two conversations state the same messages, and some of them are stored
+/// in the other conversation's session (a live statement is shown before an
+/// export's): the session's path runs through those rows, from a leaf the
+/// other session shows, to the root, in either arrival order. Only the
+/// session's own messages are marked; one on no branch of the leaf is off.
+#[test]
+fn the_active_path_runs_through_messages_another_session_shows() {
+    let world = World {
+        inputs: vec![
+            input(
+                "a",
+                Route::Export,
+                vec![Part {
+                    events: vec![path_end_after("t3", false)],
+                    ..stating(vec![
+                        turn("t0", Some(1_000), Body::Text(0)),
+                        Turn {
+                            parent: Some(false),
+                            ..turn("t1", Some(2_000), Body::Text(0))
+                        },
+                        Turn {
+                            parent: Some(false),
+                            ..turn("t2", Some(3_000), Body::Text(0))
+                        },
+                        Turn {
+                            parent: Some(false),
+                            ..turn("t3", Some(4_000), Body::Text(0))
+                        },
+                        turn("t4", Some(5_000), Body::Text(0)),
+                    ])
+                }],
+            ),
+            Input {
+                session: "c",
+                ..input(
+                    "b",
+                    Route::Live,
+                    vec![stating(vec![
+                        Turn {
+                            id_elsewhere: true,
+                            ..turn("t1", Some(2_000), Body::Text(0))
+                        },
+                        Turn {
+                            id_elsewhere: true,
+                            ..turn("t3", Some(4_000), Body::Text(0))
+                        },
+                    ])],
+                )
+            },
+        ],
+        ..World::default()
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[vec![part(0, 0), part(1, 0)], vec![part(1, 0), part(0, 0)]],
+    );
+    assert_eq!(
+        query(
+            &w,
+            "SELECT m.id, s.id AS session, m.on_active_path AS on_path FROM message m
+             JOIN session s ON s.pk = m.session_pk ORDER BY m.id"
+        ),
+        [
+            json!({"id": "claude-code:s~t0", "session": "claude-code:s", "on_path": 1}),
+            json!({"id": "claude-code:s~t1", "session": "claude-code:c", "on_path": null}),
+            json!({"id": "claude-code:s~t2", "session": "claude-code:s", "on_path": 1}),
+            json!({"id": "claude-code:s~t3", "session": "claude-code:c", "on_path": null}),
+            json!({"id": "claude-code:s~t4", "session": "claude-code:s", "on_path": 0}),
+        ]
+    );
+}
+
+/// A message the session's path runs through is shown in another session,
+/// and that session's statement of it, which named another parent, is
+/// replaced by one that names none: the path is walked again through the
+/// parent the session states, though none of the session's own rows changed.
+#[test]
+fn a_parent_changed_in_another_session_walks_the_path_again() {
+    let world = World {
+        inputs: vec![
+            input(
+                "a",
+                Route::Export,
+                vec![Part {
+                    events: vec![path_end_after("t2", false)],
+                    ..stating(vec![
+                        turn("t0", Some(1_000), Body::Text(0)),
+                        Turn {
+                            parent: Some(false),
+                            ..turn("t1", Some(2_000), Body::Text(0))
+                        },
+                        Turn {
+                            parent: Some(false),
+                            ..turn("t2", Some(3_000), Body::Text(0))
+                        },
+                    ])
+                }],
+            ),
+            Input {
+                session: "c",
+                older: Some(vec![stating(vec![
+                    Turn {
+                        id_elsewhere: true,
+                        ..turn("tx", Some(1_500), Body::Text(0))
+                    },
+                    Turn {
+                        id_elsewhere: true,
+                        parent: Some(true),
+                        ..turn("t1", Some(2_000), Body::Text(0))
+                    },
+                ])]),
+                ..input(
+                    "b",
+                    Route::Live,
+                    vec![stating(vec![Turn {
+                        id_elsewhere: true,
+                        ..turn("t1", Some(2_000), Body::Text(0))
+                    }])],
+                )
+            },
+        ],
+        ..World::default()
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[
+            vec![part(0, 0), part(1, 0), Op::Replace { input: 1 }],
+            vec![part(1, 0), part(0, 0), Op::Replace { input: 1 }],
+        ],
+    );
+    assert_eq!(
+        query(
+            &w,
+            "SELECT m.id, m.parent_id AS parent, m.on_active_path AS on_path FROM message m
+             JOIN session s ON s.pk = m.session_pk WHERE s.id = 'claude-code:s' ORDER BY m.id"
+        ),
+        [
+            json!({"id": "claude-code:s~t0", "parent": null, "on_path": 1}),
+            json!({"id": "claude-code:s~t2", "parent": "claude-code:s~t1", "on_path": 1}),
+        ]
+    );
+}
+
+/// A session whose only path marker names another session's message, and
+/// whose parse is then replaced by one without the marker: nothing of the
+/// walk it had stays recorded, so a later change of that message does not
+/// walk a path the session no longer has.
+#[test]
+fn a_path_marker_withdrawn_leaves_nothing_of_its_walk() {
+    let world = World {
+        inputs: vec![
+            input(
+                "a",
+                Route::Live,
+                vec![stating(vec![turn("t0", Some(1_000), Body::Text(0))])],
+            ),
+            Input {
+                session: "c",
+                older: Some(vec![Part {
+                    events: vec![path_end_after("t0", true)],
+                    header: header(),
+                    ..Part::default()
+                }]),
+                ..input(
+                    "b",
+                    Route::Live,
+                    vec![Part {
+                        header: header(),
+                        ..Part::default()
+                    }],
+                )
+            },
+        ],
+        ..World::default()
+    };
+    let w = assert_orders_agree(
+        &world,
+        &[
+            vec![part(0, 0), part(1, 0), Op::Replace { input: 1 }],
+            vec![part(1, 0), part(0, 0), Op::Replace { input: 1 }],
+        ],
+    );
+    assert_eq!(
+        query(&w, "SELECT count(*) AS n FROM active_path_elsewhere"),
+        [json!({"n": 0})]
     );
 }
 

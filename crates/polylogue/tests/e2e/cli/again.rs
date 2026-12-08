@@ -130,7 +130,7 @@ fn an_unknown_group_or_origin_is_refused_with_the_valid_names() {
     let out = cli(&env, &["--json", "dev", "recompute", "everything"]);
     assert!(!out.status.success(), "{out:?}");
     let text = String::from_utf8_lossy(&out.stdout);
-    for group in ["summary", "live", "capture_facts", "search"] {
+    for group in ["summary", "active_path", "live", "capture_facts", "search"] {
         assert!(text.contains(group), "{group} missing from {text}");
     }
     let out = cli(&env, &["--json", "dev", "reparse", "nowhere"]);
