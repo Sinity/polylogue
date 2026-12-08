@@ -29,6 +29,9 @@ const IDLE_WAIT: Duration = Duration::from_secs(60);
 const PAUSED_WAIT: Duration = Duration::from_secs(600);
 /// The first wait after a failed request; it doubles up to `PAUSED_WAIT`.
 const FIRST_RETRY: Duration = Duration::from_secs(15);
+/// The same failure this many turns in a row stops the fill: trying again
+/// has stopped telling anything new.
+const FAILURES_BEFORE_STOP: u32 = 6;
 /// Pages of the vector file's cache.
 const CACHE_KIB: i64 = 1_024;
 
@@ -38,9 +41,9 @@ const CACHE_KIB: i64 = 1_024;
 pub struct Status {
     pub provider: String,
     pub model: String,
-    /// `off`, `embedding`, `current`, `paused` or `failed`.
+    /// `off`, `embedding`, `current`, `paused`, `failed` or `stopped`.
     pub state: String,
-    /// Why it is off, paused or failed.
+    /// Why it is off, paused, failed or stopped.
     pub reason: Option<String>,
     /// The free allowances and the month's spending; absent for a provider
     /// that costs nothing.
@@ -65,6 +68,10 @@ pub(crate) enum Turn {
     Paused(String),
     /// A read or a request failed; it is tried again.
     Failed(String),
+    /// Trying again would repeat a cost, mark texts for a fault that is not
+    /// theirs, or fail the same way once more. Nothing is sent until the
+    /// daemon restarts or model calls are switched off and on again.
+    Stopped(String),
 }
 
 /// The texts that arrived after the walk began: IDs above `after`, down
@@ -96,6 +103,10 @@ struct Walk {
 pub(crate) struct Stage {
     walk: Option<Walk>,
     sent: Sent,
+    /// Why the fill stopped itself.
+    stopped: Option<String>,
+    /// The last failure and how many turns in a row ended with it.
+    failures: Option<(String, u32)>,
 }
 
 /// The next page to look at, and how to move past it.
@@ -199,9 +210,12 @@ impl Stage {
     ) -> Turn {
         let started = Instant::now();
         loop {
-            let found = ReadLimit::new(READ_LIMIT, daemon.archive.stop().clone())
-                .scope(|| self.find(daemon, provider));
-            let (page, pending) = match found {
+            // One fill at a time: an `embed --yes` in progress has the turn.
+            let found = ReadLimit::new(READ_LIMIT, daemon.archive.stop().clone()).scope(|| {
+                let turn = daemon.warm.spending().fill_turn()?;
+                Ok((turn, self.find(daemon, provider)?))
+            });
+            let (_fill, (page, pending)) = match found {
                 Ok(found) => found,
                 // Ordinary work kept the turn waiting: the next one continues.
                 Err(EmbedError::Store(
@@ -218,14 +232,13 @@ impl Stage {
                     Ok(store) => store,
                     Err(error) => return Turn::Failed(error.to_string()),
                 };
-                let mut sender = Sender {
+                let mut sender = Sender::new(
                     provider,
-                    spending: daemon.warm.spending(),
-                    clock: &daemon.clock,
-                    store: &mut store,
+                    daemon.warm.spending(),
+                    &daemon.clock,
+                    &mut store,
                     wait,
-                    sent: Sent::default(),
-                };
+                );
                 // A stop ends a request in flight; nothing else cuts it short.
                 let result = ReadLimit::without_deadline(daemon.archive.stop().clone())
                     .scope(|| sender.send(pending));
@@ -236,6 +249,7 @@ impl Stage {
                 match result {
                     Ok(()) => {}
                     Err(EmbedError::Paused(reason)) => return Turn::Paused(reason),
+                    Err(EmbedError::Halted(reason)) => return Turn::Stopped(reason),
                     Err(error) => return Turn::Failed(error.to_string()),
                 }
             }
@@ -290,6 +304,12 @@ impl Stage {
             Turn::Current => ("current", None),
             Turn::Paused(reason) => ("paused", Some(reason.clone())),
             Turn::Failed(reason) => ("failed", Some(reason.clone())),
+            Turn::Stopped(reason) => (
+                "stopped",
+                Some(format!(
+                    "{reason}; nothing more is sent until the daemon restarts or model calls are switched off and on again"
+                )),
+            ),
         };
         let unread = spending
             .as_ref()
@@ -308,6 +328,33 @@ impl Stage {
         })
     }
 
+    /// What a turn's end means for the next: a stop is kept, and the same
+    /// failure too many turns in a row becomes one.
+    fn settled(&mut self, turn: Turn) -> Turn {
+        let turn = match turn {
+            Turn::Failed(reason) => {
+                let run = match &self.failures {
+                    Some((last, run)) if *last == reason => run + 1,
+                    _ => 1,
+                };
+                self.failures = Some((reason.clone(), run));
+                if run >= FAILURES_BEFORE_STOP {
+                    Turn::Stopped(format!("{reason} ({run} turns in a row)"))
+                } else {
+                    Turn::Failed(reason)
+                }
+            }
+            turn => {
+                self.failures = None;
+                turn
+            }
+        };
+        if let Turn::Stopped(reason) = &turn {
+            self.stopped = Some(reason.clone());
+        }
+        turn
+    }
+
     /// The provider the settings name now, one turn with it when model
     /// calls are on, and what `status` shows afterwards.
     pub(crate) fn step(&mut self, daemon: &Daemon, wait: &dyn Fn(Duration) -> bool) -> Turn {
@@ -319,10 +366,19 @@ impl Stage {
             .and_then(|settings| {
                 Provider::from_settings(&settings, &daemon.config.embedding_credentials)
             });
+        let on = matches!(&provider, Ok(Some(provider)) if provider.calls);
+        if !on {
+            // Switching calls off is how a stopped fill is released.
+            self.stopped = None;
+            self.failures = None;
+        }
         let turn = match &provider {
             Err(problem) => Turn::Off(problem.clone()),
             Ok(None) => Turn::Off("embeddings are off".into()),
             Ok(Some(provider)) if !provider.calls => Turn::Off("model calls are off".into()),
+            Ok(Some(_)) if self.stopped.is_some() => {
+                Turn::Stopped(self.stopped.clone().unwrap_or_default())
+            }
             Ok(Some(provider)) => {
                 let stored = self.sent.vectors;
                 let turn = self.turn(daemon, provider, wait);
@@ -333,7 +389,7 @@ impl Stage {
                 {
                     let _ = daemon.warm.vectors(&reader, provider);
                 }
-                turn
+                self.settled(turn)
             }
         };
         let status = self.status(
@@ -387,7 +443,7 @@ pub(crate) fn run(daemon: &Daemon) {
             Turn::Worked => false,
             Turn::Current => rest_for(IDLE_WAIT, true),
             // Only a setting or the next month lets more through.
-            Turn::Off(_) | Turn::Paused(_) => rest_for(PAUSED_WAIT, false),
+            Turn::Off(_) | Turn::Paused(_) | Turn::Stopped(_) => rest_for(PAUSED_WAIT, false),
             Turn::Failed(reason) => {
                 polylogue_store::log!(
                     warning,

@@ -447,6 +447,7 @@ impl Vectors {
             rusqlite::TransactionBehavior::Immediate,
         )?;
         record_call(&tx, call, clock)?;
+        crate::fault::check("vectors.call", &call.model)?;
         tx.commit()?;
         Ok(())
     }
@@ -655,6 +656,7 @@ impl Vectors {
         if let Some(call) = call {
             record_call(&tx, call, clock)?;
         }
+        crate::fault::check("vectors.put", key)?;
         tx.commit()?;
         if stored > 0 {
             wrote();

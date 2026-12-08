@@ -51,7 +51,8 @@ pub(crate) fn serve_answer(
 }
 
 /// A synthetic embedding provider: it answers every request until dropped
-/// and keeps each request's JSON body. A text's vector has four values:
+/// and keeps each request's JSON body, answered or refused. A text's vector
+/// has four values:
 /// whether it holds `river`, whether it holds `garden`, whether it starts
 /// with `y`, and a small value that differs with its length. It reports
 /// one token for every four bytes of an input, and one more.
@@ -64,6 +65,12 @@ pub(crate) struct SyntheticProvider {
 
 impl SyntheticProvider {
     pub(crate) fn start() -> Self {
+        Self::answering(|_| 200)
+    }
+
+    /// A provider that answers a request with the status `status` gives for
+    /// its inputs: 200 with their vectors, anything else with an empty body.
+    pub(crate) fn answering(status: fn(&[&str]) -> u16) -> Self {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -77,6 +84,12 @@ impl SyntheticProvider {
                         peer.set_nonblocking(false).unwrap();
                         let request = serve_answer(peer, |request| {
                             let inputs = request["input"].as_array().unwrap();
+                            let texts: Vec<&str> =
+                                inputs.iter().map(|input| input.as_str().unwrap()).collect();
+                            let status = status(&texts);
+                            if status != 200 {
+                                return (status, "{}".to_owned());
+                            }
                             let data: Vec<_> = inputs
                                 .iter()
                                 .enumerate()

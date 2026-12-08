@@ -2,7 +2,7 @@
 //! the background stage and `polylogue embed` share, the preview of what a
 //! build would buy, and the `embed` operation.
 
-use super::spending::{Account, Spending};
+use super::spending::{Account, Spending, Tokens};
 use super::{Context, EmbedError, Model, Provider, ProviderKind, optional_written_amount};
 use crate::daemon::Failure;
 use crate::daemon::service::error;
@@ -50,8 +50,6 @@ pub(crate) struct Found {
     pub already_embedded: u64,
     pub chunks: u64,
     pub characters: u64,
-    /// Of `characters`, those of texts longer than one chunk.
-    pub long_characters: u64,
 }
 
 /// What ranks together with the provider's vectors now.
@@ -154,9 +152,6 @@ pub(crate) fn pending(
             let characters = part.chars().count() as u64;
             found.chunks += 1;
             found.characters += characters;
-            if long {
-                found.long_characters += characters;
-            }
             out.push(Pending {
                 hash: text.hash.clone(),
                 chunk,
@@ -185,37 +180,65 @@ pub(crate) struct Sent {
 /// Buys vectors for pending chunks and stores each request's vectors with
 /// its record as soon as it is answered.
 pub(crate) struct Sender<'a> {
-    pub provider: &'a Provider,
-    pub spending: &'a Spending,
-    pub clock: &'a polylogue_model::WallClock,
+    provider: &'a Provider,
+    spending: &'a Spending,
+    clock: &'a polylogue_model::WallClock,
     /// A writable handle.
-    pub store: &'a mut Vectors,
+    store: &'a mut Vectors,
     /// Waits between requests; true when the wait was cut short by a stop.
-    pub wait: &'a dyn Fn(Duration) -> bool,
+    wait: &'a dyn Fn(Duration) -> bool,
     pub sent: Sent,
+    /// The models that answered a request of this sender: their refusal of
+    /// one text is about that text.
+    answered: HashSet<usize>,
 }
 
-impl Sender<'_> {
-    /// Sends every chunk: a text of one chunk to the configured model, or
-    /// to the cheapest one once the limits leave the configured model no
-    /// room; the chunks of longer texts to the cheapest model.
+/// A word sent alone to learn whether a model refuses a text or everything.
+const PROBE: &str = "probe";
+
+impl<'a> Sender<'a> {
+    pub(crate) fn new(
+        provider: &'a Provider,
+        spending: &'a Spending,
+        clock: &'a polylogue_model::WallClock,
+        store: &'a mut Vectors,
+        wait: &'a dyn Fn(Duration) -> bool,
+    ) -> Self {
+        Self {
+            provider,
+            spending,
+            clock,
+            store,
+            wait,
+            sent: Sent::default(),
+            answered: HashSet::new(),
+        }
+    }
+
+    /// Sends every chunk along its route ([`Provider::routes`]): free
+    /// tokens of either model before any paid one.
     pub(crate) fn send(&mut self, pending: Vec<Pending>) -> Result<(), EmbedError> {
-        let cheapest = self.provider.models.len() - 1;
-        if cheapest == 0 {
-            return self.send_to(0, &pending);
+        if self.provider.models.len() == 1 {
+            return self.send_along(&self.provider.routes(false), &pending);
         }
         let (long, short): (Vec<Pending>, Vec<Pending>) =
             pending.into_iter().partition(|pending| pending.long);
-        self.send_to(0, &short)?;
-        self.send_to(cheapest, &long)
+        self.send_along(&self.provider.routes(false), &short)?;
+        self.send_along(&self.provider.routes(true), &long)
     }
 
-    fn send_to(&mut self, mut model: usize, mut rest: &[Pending]) -> Result<(), EmbedError> {
+    fn send_along(
+        &mut self,
+        routes: &[(usize, Tokens)],
+        mut rest: &[Pending],
+    ) -> Result<(), EmbedError> {
+        let mut route = 0;
         while !rest.is_empty() {
+            let (model, tokens) = routes[route];
             let facts = &self.provider.models[model];
             let room = self
                 .spending
-                .room(self.store, self.provider, facts, self.clock)?;
+                .room(self.store, self.provider, facts, tokens, self.clock)?;
             let mut taken = 0;
             let (mut estimate, mut bound) = (0u64, 0u64);
             for pending in rest {
@@ -234,45 +257,77 @@ impl Sender<'_> {
                 taken += 1;
                 (estimate, bound) = (next_estimate, next_bound);
             }
-            if taken == 0 {
-                if model + 1 < self.provider.models.len() {
-                    model += 1;
-                    continue;
-                }
-                // The limits admit nothing more: the request says why.
-                taken = 1;
+            let last = route + 1 == routes.len();
+            if taken == 0 && !last {
+                route += 1;
+                continue;
             }
-            self.request(model, &rest[..taken])?;
-            rest = &rest[taken..];
+            // On the last route the limits admit nothing more: the request
+            // of one text says why.
+            match self.request(model, tokens, &rest[..taken.max(1)]) {
+                // Another request took the room meanwhile.
+                Err(EmbedError::Paused(_)) if !last => route += 1,
+                Err(error) => return Err(error),
+                Ok(()) => rest = &rest[taken.max(1)..],
+            }
         }
         Ok(())
     }
 
     /// One request, halved while the provider refuses it, down to the one
-    /// input it refuses for good, which is recorded.
-    fn request(&mut self, model: usize, pending: &[Pending]) -> Result<(), EmbedError> {
+    /// input it refuses, which is recorded once the model is known to
+    /// answer other requests.
+    fn request(
+        &mut self,
+        model: usize,
+        tokens: Tokens,
+        pending: &[Pending],
+    ) -> Result<(), EmbedError> {
         let facts = &self.provider.models[model];
         let inputs: Vec<String> = pending.iter().map(|pending| pending.text.clone()).collect();
         let started = Instant::now();
-        let bought =
-            self.spending
-                .buy(self.store, self.provider, facts, &inputs, false, self.clock);
+        let bought = self.spending.buy(
+            self.store,
+            self.provider,
+            facts,
+            tokens,
+            &inputs,
+            false,
+            self.clock,
+        );
         self.sent.requests += 1;
         match bought {
             Ok(bought) => {
-                let tokens = bought.call.as_ref().map_or(0, |call| call.tokens);
-                self.store(facts, pending, &bought.vectors, bought.call.as_ref())?;
-                drop(bought);
-                self.sent.tokens += tokens;
-                self.pace(facts, tokens, started);
-                Ok(())
+                self.answered.insert(model);
+                let counted = bought.call.as_ref().map_or(0, |call| call.tokens);
+                self.sent.tokens += counted;
+                match self.store(facts, pending, &bought.vectors, bought.call.as_ref()) {
+                    Ok(()) => {
+                        drop(bought);
+                        self.pace(facts, counted, started);
+                        Ok(())
+                    }
+                    // The answer was paid for and is not kept. Its cost is
+                    // counted, and asking again would pay again.
+                    Err(error) if bought.call.is_some() => {
+                        bought.count(self.store, self.clock);
+                        Err(EmbedError::Halted(format!(
+                            "an answer of `{}` was paid for and could not be stored ({error}); its cost is counted",
+                            facts.name
+                        )))
+                    }
+                    Err(error) => Err(error),
+                }
             }
             Err(EmbedError::Rejected(_)) if pending.len() > 1 => {
                 let (first, second) = pending.split_at(pending.len() / 2);
-                self.request(model, first)?;
-                self.request(model, second)
+                self.request(model, tokens, first)?;
+                self.request(model, tokens, second)
             }
             Err(EmbedError::Rejected(why)) => {
+                if !self.answered.contains(&model) {
+                    self.probe(model, tokens, &why)?;
+                }
                 let dims = Stored::of(self.provider, self.store)?.dims.unwrap_or(0);
                 self.store.fail(
                     &self.provider.key_of(&facts.name, dims),
@@ -283,6 +338,37 @@ impl Sender<'_> {
                 self.sent.failed += 1;
                 Ok(())
             }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Asks `model` for one plain word after it refused a text and has
+    /// answered nothing yet. An answer shows the refusal was about the text;
+    /// a second refusal shows it is about the request (a model name, a
+    /// parameter, an endpoint that answers 400 to everything), and then no
+    /// text is marked.
+    fn probe(&mut self, model: usize, tokens: Tokens, why: &str) -> Result<(), EmbedError> {
+        let facts = &self.provider.models[model];
+        self.sent.requests += 1;
+        match self.spending.buy(
+            self.store,
+            self.provider,
+            facts,
+            tokens,
+            &[PROBE.to_owned()],
+            false,
+            self.clock,
+        ) {
+            Ok(bought) => {
+                self.answered.insert(model);
+                self.sent.tokens += bought.call.as_ref().map_or(0, |call| call.tokens);
+                bought.count(self.store, self.clock);
+                Ok(())
+            }
+            Err(EmbedError::Rejected(_)) => Err(EmbedError::Halted(format!(
+                "`{}` refuses every request, a plain word included ({why}): the request is at fault, not a text, and no text was marked refused",
+                facts.name
+            ))),
             Err(error) => Err(error),
         }
     }
@@ -299,11 +385,6 @@ impl Sender<'_> {
             .dims
             .is_some_and(|held| held != dims)
         {
-            // The request was answered and counted; its vectors are of
-            // another space than the stored ones and are not kept.
-            if let Some(call) = call {
-                self.store.record_call(call, self.clock)?;
-            }
             return Err(EmbedError::Transport(
                 "provider vector dimensions differ from the selected embedding key".into(),
             ));
@@ -416,35 +497,31 @@ pub fn preview(
         .is_paid()
         .then(|| Spending::default().account(&store, provider, clock))
         .transpose()?;
-    // Texts of one chunk go to the configured model, longer ones to the
-    // cheapest: each estimate is priced beyond that model's free tokens.
-    let cheapest = provider.models.len() - 1;
-    let mut by_model = vec![0u64; provider.models.len()];
-    by_model[0] += (found.characters - found.long_characters).div_ceil(4);
-    by_model[cheapest] += found.long_characters.div_ceil(4);
-    let cost_estimate = provider
-        .models
-        .iter()
-        .zip(&by_model)
-        .map(|(model, tokens)| {
-            let free = account
-                .as_ref()
-                .and_then(|account| account.models.iter().find(|a| a.model == model.name))
-                .map_or(0, |account| account.free_tokens_left);
-            match tokens.saturating_sub(free) {
-                0 => Some(0),
-                paid => purchase_estimate(paid, model.price_per_mtok?),
-            }
-        })
-        .sum::<Option<i64>>()
-        .map(Amount);
+    // Free tokens of every model the texts may go to come first; what they
+    // do not cover goes to the cheapest model at its price.
+    let tokens_estimate = found.characters.div_ceil(4);
+    let free: u64 = account.as_ref().map_or(0, |account| {
+        account
+            .models
+            .iter()
+            .map(|model| model.free_tokens_left)
+            .sum()
+    });
+    let cheapest = &provider.models[provider.models.len() - 1];
+    let cost_estimate = match tokens_estimate.saturating_sub(free) {
+        0 => Some(Amount(0)),
+        paid => cheapest
+            .price_per_mtok
+            .and_then(|price| purchase_estimate(paid, price))
+            .map(Amount),
+    };
     Ok(Preview {
         provider: provider.name().into(),
         model: provider.model.clone(),
         texts: found.texts,
         chunks: found.chunks,
         characters: found.characters,
-        tokens_estimate: found.characters.div_ceil(4),
+        tokens_estimate,
         cost_estimate,
         already_embedded: found.already_embedded,
         spending: account,
@@ -469,24 +546,24 @@ pub fn build(
     sessions: Option<&[String]>,
 ) -> Result<EmbedBuild, EmbedError> {
     let started = Instant::now();
+    // The background fill waits its turn, so neither buys what the other
+    // is buying.
+    let _turn = spending.fill_turn()?;
     let mut store = reader.vectors_writer()?;
     let mut found = Found::default();
     let mut sent = Sent::default();
     each_page(reader, sessions, |texts| {
         let pending = pending(reader, &store, provider, &texts, Chunks::All, &mut found)?;
-        let mut sender = Sender {
-            provider,
-            spending,
-            clock,
-            store: &mut store,
-            wait: &|wait| {
-                std::thread::sleep(wait);
-                false
-            },
-            sent,
+        let wait = |wait: Duration| {
+            std::thread::sleep(wait);
+            false
         };
+        let mut sender = Sender::new(provider, spending, clock, &mut store, &wait);
         let result = sender.send(pending);
-        sent = sender.sent;
+        sent.vectors += sender.sent.vectors;
+        sent.failed += sender.sent.failed;
+        sent.tokens += sender.sent.tokens;
+        sent.requests += sender.sent.requests;
         result
     })?;
     let seconds = started.elapsed().as_secs_f64();

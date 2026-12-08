@@ -20,8 +20,9 @@
 //!   `https://api.voyageai.com/v1`; for Voyage it must stay on Voyage's
 //!   origin, because the Voyage key is sent nowhere else; for the local
 //!   provider it must be a loopback address, so text never leaves the machine;
-//! - `embed.model`: the model for texts of one chunk and for queries;
-//!   default `qwen3-embedding:0.6b` (local) or `voyage-4-large`;
+//! - `embed.model`: the model whose free tokens texts of one chunk and
+//!   queries use first; default `qwen3-embedding:0.6b` (local) or
+//!   `voyage-4-large`;
 //! - `embed.monthly_limit_usd`: what a UTC calendar month may cost beyond
 //!   the free allowances; default 2, and 0 sends free tokens only;
 //! - `embed.free_tokens.MODEL`: the one-time free tokens the account had
@@ -211,10 +212,10 @@ fn listed_price(listed: &Listed) -> polylogue_model::Rate {
 pub struct Provider {
     pub kind: ProviderKind,
     pub endpoint: String,
-    /// The model for texts of one chunk and for queries (`embed.model`).
+    /// The model texts of one chunk and queries go to first (`embed.model`).
     pub model: String,
-    /// The models text is sent to, in the order they are tried: `model`,
-    /// then the cheapest model of its space when that is another one.
+    /// The models text is sent to: `model`, then the cheapest model of its
+    /// space when that is another one ([`Self::routes`]).
     pub models: Vec<Model>,
     /// Every model whose vectors rank together with `model`'s.
     space: Vec<String>,
@@ -425,6 +426,23 @@ impl Provider {
         }
     }
 
+    /// The models a text may be sent to and which of their tokens it may
+    /// use, in the order they are tried: the free tokens of its own model
+    /// (`embed.model` for a text of one chunk and for a query, the cheapest
+    /// model for a longer text), then the other model's free tokens, and
+    /// only then the cheapest model within the monthly limit.
+    pub(crate) fn routes(&self, long: bool) -> Vec<(usize, spending::Tokens)> {
+        use spending::Tokens;
+        let cheapest = self.models.len() - 1;
+        let (own, other) = if long { (cheapest, 0) } else { (0, cheapest) };
+        let mut routes = vec![(own, Tokens::Free)];
+        if other != own {
+            routes.push((other, Tokens::Free));
+        }
+        routes.push((cheapest, Tokens::Paid));
+        routes
+    }
+
     /// Whether requests are counted against an allowance and a limit: the
     /// local provider's cost nothing.
     pub(crate) fn is_paid(&self) -> bool {
@@ -600,10 +618,21 @@ impl Provider {
         if code == 429 {
             return Err(EmbedError::Busy.into());
         }
-        if (400..500).contains(&code) {
+        // Only these answers can be about the texts sent: their content or
+        // their size. Whether one is, a second request tells
+        // ([`fill::Sender`]).
+        if matches!(code, 400 | 413 | 422) {
             return Err(EmbedError::Rejected(format!("HTTP {code}")).into());
         }
-        if response.status().is_server_error() {
+        // The request cannot be served here at all: a wrong path, a model
+        // or an account the provider does not serve.
+        if matches!(code, 402 | 404 | 405 | 410) {
+            return Err(EmbedError::Config(format!(
+                "HTTP {code}: the provider does not serve this request at {url}"
+            ))
+            .into());
+        }
+        if response.status().is_client_error() || response.status().is_server_error() {
             return Err(EmbedError::Transport(format!("HTTP {code}")).into());
         }
         // The provider answered with success: whatever follows, it counted.
@@ -626,7 +655,8 @@ impl Provider {
 pub enum EmbedError {
     #[error("{0}")]
     Config(String),
-    /// The provider refused this input for good (HTTP 4xx).
+    /// The provider refused what was sent (HTTP 400, 413 or 422): one of
+    /// the inputs, or the request itself.
     #[error("rejected: {0}")]
     Rejected(String),
     #[error("{0}")]
@@ -641,6 +671,10 @@ pub enum EmbedError {
     /// The free allowance and the month's limit cover no further request.
     #[error("{0}")]
     Paused(String),
+    /// Going on would repeat a cost or mark texts for a fault that is not
+    /// theirs: the fill stops until someone looks.
+    #[error("{0}")]
+    Halted(String),
 }
 
 /// Validate the complete indexed response before any vector reaches storage.

@@ -266,6 +266,27 @@ fn the_search_file_follows_the_store_and_a_torn_or_foreign_one_reads_as_absent()
     let near = Arc::new(read).similarity(&[0., 0., 1.]).unwrap();
     assert_eq!(near.of(&[1; 32]), Some(1.));
 
+    // The store is put back from an older copy: it holds less than the
+    // file and at an earlier revision. The file is written again from it.
+    v.conn
+        .execute_batch(&format!(
+            "DELETE FROM vectors.vector WHERE text_hash = x'{}';
+             UPDATE vectors.key_revision SET revision = 2 WHERE embedding_key = '{key}';",
+            "03".repeat(32)
+        ))
+        .unwrap();
+    let mut stale = SearchFile::of(&archive, &id, &space);
+    let held = stale.read(&space).unwrap().unwrap();
+    assert_eq!((held.vectors(), held.revision), (4, 5));
+    let replaced = v.bring(&held).unwrap();
+    assert_eq!((replaced.vectors(), replaced.revision), (3, 2));
+    stale.save(&replaced).unwrap();
+    let read = SearchFile::of(&archive, &id, &space)
+        .read(&space)
+        .unwrap()
+        .unwrap();
+    assert_eq!((read.vectors(), read.revision), (3, 2));
+
     // A file of another archive, and one cut short, are no file.
     assert!(
         SearchFile::of(&archive, "another archive", &space)

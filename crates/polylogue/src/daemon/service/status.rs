@@ -510,6 +510,14 @@ fn compose(
     if let Some(error) = &vectors_error {
         problems.push(format!("vector counts: {error}"));
     }
+    if let Some(embedding) = d.warm.embedding()
+        && embedding.state == "stopped"
+    {
+        problems.push(format!(
+            "embedding stopped: {}",
+            embedding.reason.unwrap_or_default()
+        ));
+    }
     if let Some(problem) = d
         .web
         .locked()

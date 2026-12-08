@@ -474,3 +474,362 @@ fn the_background_fill_embeds_what_arrives_while_calls_are_on() {
         (vec!["claude-code:u1"], json!(0))
     );
 }
+
+/// A daemon over the seeded session with model calls on, every free token
+/// stated, and nothing embedded yet.
+fn voyage_daemon(
+    provider: &SyntheticProvider,
+    seed: &dyn Fn(&std::path::Path),
+    messages: u64,
+    settings: &[(&str, &str)],
+) -> crate::test_daemon::TestDaemon {
+    let daemon = crate::test_daemon::start_with_synthetic_voyage(
+        STORED_RIVER,
+        seed,
+        messages,
+        polylogue_model::WallClock::new(jiff::Timestamp::now),
+        &provider.origin,
+        false,
+    );
+    daemon.set("embed.provider", "voyage");
+    for (key, value) in settings {
+        daemon.set(key, value);
+    }
+    daemon.set("embed.calls", "on");
+    daemon
+}
+
+/// Appends user records holding `texts` to the seeded session, dated after
+/// its other records, and waits until the daemon has read them.
+fn append(daemon: &crate::test_daemon::TestDaemon, texts: &[&str], messages: u64) {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(daemon.home.join(".claude/projects/-p/e.jsonl"))
+        .unwrap();
+    for (n, text) in texts.iter().enumerate() {
+        let n = messages as usize - texts.len() + n;
+        file.write_all(
+            record(
+                "user",
+                &format!("a{n}"),
+                &format!("2026-03-{:02}T09:00:00Z", 10 + n),
+                json!(text),
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    }
+    drop(file);
+    daemon.wait_for(|data| {
+        data["store"]["messages"].as_u64() == Some(messages)
+            && data["store"]["search_pending"].as_u64() == Some(0)
+    });
+}
+
+/// The keys that hold vectors or refusals, with their counts.
+fn stored(daemon: &crate::test_daemon::TestDaemon) -> Vec<(String, u64, u64)> {
+    let reader = daemon.daemon.reads.reader().unwrap();
+    reader
+        .vectors()
+        .unwrap()
+        .status()
+        .unwrap()
+        .keys
+        .into_iter()
+        .map(|key| (key.key, key.vectors, key.failures))
+        .collect()
+}
+
+#[test]
+fn an_answer_that_cannot_be_stored_is_counted_and_not_asked_for_again() {
+    use polylogue_store::fault::{self, Action};
+    let provider = SyntheticProvider::start();
+    let daemon = voyage_daemon(
+        &provider,
+        &|_| {},
+        0,
+        &[
+            ("embed.free_tokens.voyage-4-large", "1000"),
+            ("embed.monthly_limit_usd", "0"),
+        ],
+    );
+    let status = || daemon.daemon.warm.embedding().unwrap();
+    let large = |status: &Status| {
+        let model = &status.spending.as_ref().unwrap().models[0];
+        (model.tokens_sent, model.free_tokens_left)
+    };
+    let counted = SyntheticProvider::tokens(STORED_RIVER);
+    let mut stage = Stage::default();
+
+    // The provider answers and counts the request; storing its vector fails.
+    fault::clear();
+    fault::arm("vectors.put", "voyage/", Action::Fail, 0, 100);
+    let Turn::Stopped(reason) = fill(&mut stage, &daemon) else {
+        panic!("a paid answer that is not stored stops the fill");
+    };
+    assert!(
+        reason.starts_with("an answer of `voyage-4-large` was paid for and could not be stored ("),
+        "{reason}"
+    );
+    assert!(reason.ends_with("; its cost is counted"), "{reason}");
+    assert_eq!(sent(&provider).len(), 1);
+    // Its cost is recorded by itself, and no later turn asks again.
+    for _ in 0..3 {
+        assert!(matches!(fill(&mut stage, &daemon), Turn::Stopped(_)));
+    }
+    assert_eq!(sent(&provider).len(), 1);
+    let now = status();
+    assert_eq!(now.state, "stopped");
+    assert_eq!(
+        now.reason.as_deref(),
+        Some(
+            format!(
+                "{reason}; nothing more is sent until the daemon restarts or model calls are switched off and on again"
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(large(&now), (counted, 1000 - counted));
+    assert_eq!(stored(&daemon), []);
+    let shown = crate::test_answers::degraded(crate::test_daemon::call(
+        &daemon.daemon,
+        "status",
+        json!({}),
+    ))
+    .0;
+    assert_eq!(shown["embedding"]["state"], "stopped");
+
+    // The operator switches calls off and on. This time the record cannot
+    // be written either: the request stays charged at its bound in memory.
+    fault::arm("vectors.call", "voyage-4-large", Action::Fail, 0, 100);
+    daemon.set("embed.calls", "off");
+    assert!(matches!(fill(&mut stage, &daemon), Turn::Off(_)));
+    daemon.set("embed.calls", "on");
+    assert!(matches!(fill(&mut stage, &daemon), Turn::Stopped(_)));
+    assert!(matches!(fill(&mut stage, &daemon), Turn::Stopped(_)));
+    assert_eq!(sent(&provider).len(), 2);
+    let bound = STORED_RIVER.len() as u64 + 32;
+    assert_eq!(large(&status()), (counted, 1000 - counted - bound));
+
+    // With the store working again and calls switched off and on, the text
+    // gets its vector.
+    fault::clear();
+    daemon.set("embed.calls", "off");
+    assert!(matches!(fill(&mut stage, &daemon), Turn::Off(_)));
+    daemon.set("embed.calls", "on");
+    assert_eq!(fill(&mut stage, &daemon), Turn::Current);
+    assert_eq!(sent(&provider).len(), 3);
+    assert_eq!(
+        stored(&daemon),
+        [("voyage/voyage-4-large/4/document/unit".to_owned(), 1, 0)]
+    );
+    assert_eq!(large(&status()), (2 * counted, 1000 - 2 * counted - bound));
+}
+
+#[test]
+fn a_provider_that_refuses_every_request_marks_no_text_and_stops_the_fill() {
+    let provider = SyntheticProvider::answering(|_| 400);
+    let daemon = voyage_daemon(&provider, &seed, 5, &[]);
+    let mut stage = Stage::default();
+    let Turn::Stopped(reason) = fill(&mut stage, &daemon) else {
+        panic!("a provider that refuses everything stops the fill");
+    };
+    assert_eq!(
+        reason,
+        "`voyage-4-large` refuses every request, a plain word included (HTTP 400): the request is at fault, not a text, and no text was marked refused"
+    );
+    // The batch, its halves down to one text, and one plain word.
+    let requests = sent(&provider);
+    assert_eq!(requests.last().unwrap().2, ["probe"]);
+    assert!(requests.len() <= 5, "{requests:?}");
+    assert_eq!(stored(&daemon), []);
+    assert!(matches!(fill(&mut stage, &daemon), Turn::Stopped(_)));
+    assert_eq!(sent(&provider).len(), requests.len());
+}
+
+#[test]
+fn a_refusal_is_recorded_for_the_one_text_the_provider_refuses() {
+    let provider = SyntheticProvider::answering(|texts| {
+        match texts.iter().any(|text| text.contains("garden")) {
+            true => 400,
+            false => 200,
+        }
+    });
+    let daemon = voyage_daemon(&provider, &seed, 5, &[]);
+    let mut stage = Stage::default();
+    assert_eq!(fill(&mut stage, &daemon), Turn::Current);
+    // The other texts of its batch were answered, so the refusal is about
+    // the text and no plain word was sent.
+    assert!(sent(&provider).iter().all(|request| request.2 != ["probe"]));
+    assert_eq!(
+        stored(&daemon),
+        [
+            ("voyage/voyage-4-large/4/document/unit".to_owned(), 3, 1),
+            ("voyage/voyage-4-lite/4/document/unit".to_owned(), 2, 0),
+        ]
+    );
+    let before = sent(&provider).len();
+    assert_eq!(fill(&mut stage, &daemon), Turn::Current);
+    assert_eq!(sent(&provider).len(), before);
+
+    // A refused text that arrives alone is told from a refused request by
+    // one plain word, which the provider answers.
+    append(&daemon, &["a late remark on the garden hedge"], 7);
+    assert_eq!(fill(&mut stage, &daemon), Turn::Current);
+    let requests = sent(&provider);
+    assert_eq!(
+        requests[before..]
+            .iter()
+            .map(|request| request.2.clone())
+            .collect::<Vec<_>>(),
+        [
+            vec!["a late remark on the garden hedge".to_owned()],
+            vec!["probe".to_owned()]
+        ]
+    );
+    assert_eq!(
+        stored(&daemon)[0],
+        ("voyage/voyage-4-large/4/document/unit".to_owned(), 3, 2)
+    );
+}
+
+#[test]
+fn an_answer_about_the_request_marks_nothing_and_the_same_failure_stops_the_fill() {
+    // A wrong path or a withdrawn key: nothing here is about a text.
+    for (status, failure) in [
+        (
+            404,
+            "HTTP 404: the provider does not serve this request at ",
+        ),
+        (
+            401,
+            "HTTP 401: the provider refused the credentials or access",
+        ),
+    ] {
+        let provider = match status {
+            404 => SyntheticProvider::answering(|_| 404),
+            _ => SyntheticProvider::answering(|_| 401),
+        };
+        let daemon = voyage_daemon(&provider, &seed, 5, &[]);
+        let mut stage = Stage::default();
+        for turn in 1..FAILURES_BEFORE_STOP {
+            let Turn::Failed(reason) = fill(&mut stage, &daemon) else {
+                panic!("turn {turn} fails and is tried again");
+            };
+            assert!(reason.starts_with(failure), "{reason}");
+        }
+        let Turn::Stopped(reason) = fill(&mut stage, &daemon) else {
+            panic!("the same failure again stops the fill");
+        };
+        assert!(
+            reason.starts_with(failure) && reason.ends_with(" (6 turns in a row)"),
+            "{reason}"
+        );
+        // One request a turn, whole, never halved; nothing after the stop.
+        assert!(matches!(fill(&mut stage, &daemon), Turn::Stopped(_)));
+        let requests = sent(&provider);
+        assert_eq!(requests.len(), FAILURES_BEFORE_STOP as usize);
+        assert!(requests.iter().all(|request| request.2.len() == 4));
+        assert_eq!(stored(&daemon), []);
+    }
+}
+
+#[test]
+fn free_tokens_of_either_model_go_before_any_paid_token() {
+    let provider = SyntheticProvider::start();
+    // The configured model has no free tokens, the cheapest has, and the
+    // month may cost two dollars.
+    let daemon = voyage_daemon(
+        &provider,
+        &seed,
+        5,
+        &[
+            ("embed.free_tokens.voyage-4-large", "0"),
+            ("embed.free_tokens.voyage-4-lite", "1000000"),
+        ],
+    );
+    let spent = || {
+        let spending = daemon.daemon.warm.embedding().unwrap().spending.unwrap();
+        (spending.spent.nusd(), spending.limit.nusd())
+    };
+    let models = |from: usize| {
+        sent(&provider)[from..]
+            .iter()
+            .map(|request| (request.0.clone(), request.2.len()))
+            .collect::<Vec<_>>()
+    };
+    let mut stage = Stage::default();
+    assert_eq!(fill(&mut stage, &daemon), Turn::Current);
+    // Texts of one chunk go to the cheapest model's free tokens rather
+    // than to their own model at a price.
+    assert_eq!(
+        models(0),
+        [
+            ("voyage-4-lite".to_owned(), 4),
+            ("voyage-4-lite".to_owned(), 1),
+            ("voyage-4-lite".to_owned(), 1),
+        ]
+    );
+    assert_eq!(spent(), (0, 2_000_000_000));
+
+    // The other way round: the cheapest model's free tokens are used up and
+    // the configured model has some. A long text goes to those rather than
+    // to its own model at a price.
+    let lite = daemon
+        .daemon
+        .warm
+        .embedding()
+        .unwrap()
+        .spending
+        .unwrap()
+        .models[1]
+        .tokens_sent;
+    daemon.set("embed.free_tokens.voyage-4-lite", &lite.to_string());
+    daemon.set("embed.free_tokens.voyage-4-large", "1000000");
+    let long = "z".repeat(CHUNK_CHARS + 5);
+    let before = sent(&provider).len();
+    append(&daemon, &[&long], 7);
+    assert_eq!(fill(&mut stage, &daemon), Turn::Current);
+    assert_eq!(models(before), [("voyage-4-large".to_owned(), 2)]);
+    assert_eq!(spent(), (0, 2_000_000_000));
+}
+
+#[test]
+fn an_explicit_build_waits_for_the_fills_turn() {
+    let provider = SyntheticProvider::start();
+    let daemon = voyage_daemon(&provider, &|_| {}, 0, &[]);
+    // The background fill has the turn.
+    let spending = daemon.daemon.warm.spending();
+    let turn = spending.fill_turn().unwrap();
+    let built = std::thread::scope(|scope| {
+        let build = scope.spawn(|| {
+            crate::test_daemon::Call::new("embed", json!({"yes": true}))
+                .by_operator()
+                .answer(&daemon.daemon)
+        });
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while spending.waiting() == 0 {
+            if build.is_finished() {
+                panic!(
+                    "the build ended without waiting: {:?}",
+                    build.join().unwrap()
+                );
+            }
+            assert!(std::time::Instant::now() < until, "the build did not wait");
+            std::thread::yield_now();
+        }
+        // Nothing is looked for or bought while it waits.
+        assert_eq!(sent(&provider), []);
+        drop(turn);
+        crate::test_answers::ok(build.join().unwrap())
+    });
+    assert_eq!(
+        (built["texts"].clone(), built["vectors"].clone()),
+        (json!(1), json!(1))
+    );
+    assert_eq!(sent(&provider).len(), 1);
+    // The fill finds nothing left to buy.
+    assert_eq!(fill(&mut Stage::default(), &daemon), Turn::Current);
+    assert_eq!(sent(&provider).len(), 1);
+}

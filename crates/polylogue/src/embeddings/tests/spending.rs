@@ -1,4 +1,5 @@
 use super::*;
+use crate::embeddings::spending::Tokens;
 use crate::test_daemon::embeddings::SyntheticProvider;
 use polylogue_store::vectors::Vectors;
 
@@ -113,7 +114,9 @@ fn a_limit_of_zero_sends_free_tokens_and_never_a_paid_one() {
     // 40 bytes are at most 72 tokens by the bound; the provider counts 11.
     let text = "x".repeat(40);
     assert_eq!(
-        spending.room(&store, &provider, large, &clock).unwrap(),
+        spending
+            .room(&store, &provider, large, Tokens::Paid, &clock)
+            .unwrap(),
         100
     );
     for left in [89, 78] {
@@ -122,6 +125,7 @@ fn a_limit_of_zero_sends_free_tokens_and_never_a_paid_one() {
                 &store,
                 &provider,
                 large,
+                Tokens::Paid,
                 std::slice::from_ref(&text),
                 false,
                 &clock,
@@ -131,19 +135,31 @@ fn a_limit_of_zero_sends_free_tokens_and_never_a_paid_one() {
         assert_eq!((call.tokens, call.reported), (11, true));
         // Until the request is recorded its bound holds its room.
         assert_eq!(
-            spending.room(&store, &provider, large, &clock).unwrap(),
+            spending
+                .room(&store, &provider, large, Tokens::Paid, &clock)
+                .unwrap(),
             left + 11 - 72
         );
         store.record_call(&call, &clock).unwrap();
         drop(bought);
         assert_eq!(
-            spending.room(&store, &provider, large, &clock).unwrap(),
+            spending
+                .room(&store, &provider, large, Tokens::Paid, &clock)
+                .unwrap(),
             left
         );
     }
     // 78 free tokens are left; a request that could take 82 is not sent.
     let longer = "x".repeat(50);
-    let refused = spending.buy(&store, &provider, large, &[longer], false, &clock);
+    let refused = spending.buy(
+        &store,
+        &provider,
+        large,
+        Tokens::Paid,
+        &[longer],
+        false,
+        &clock,
+    );
     assert!(
         matches!(&refused, Err(EmbedError::Paused(reason)) if reason == "the free tokens of `voyage-4-large` are used up and `embed.monthly_limit_usd` is 0"),
         "{:?}",
@@ -151,7 +167,15 @@ fn a_limit_of_zero_sends_free_tokens_and_never_a_paid_one() {
     );
     // A model without free tokens is sent nothing at all.
     assert!(matches!(
-        spending.buy(&store, &provider, lite, &["x".into()], true, &clock),
+        spending.buy(
+            &store,
+            &provider,
+            lite,
+            Tokens::Paid,
+            &["x".into()],
+            true,
+            &clock
+        ),
         Err(EmbedError::Paused(_))
     ));
     assert_eq!(synthetic.requests().len(), 2);
@@ -191,6 +215,7 @@ fn a_request_whose_answer_is_lost_is_counted_at_its_bound() {
                 &store,
                 &provider,
                 large,
+                Tokens::Paid,
                 std::slice::from_ref(&text),
                 false,
                 &clock,

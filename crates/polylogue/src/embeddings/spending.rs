@@ -12,8 +12,16 @@
 //! for what the provider adds to each input), so what is sent never passes
 //! a limit; what it then cost is recorded with the vectors it bought, from
 //! the provider's own count (`vectors.provider_call`). A request whose
-//! answer was lost is recorded at its bound. The one request in flight when
-//! the daemon is killed is not recorded.
+//! answer was lost is recorded at its bound. An answer that cannot be
+//! stored is recorded by itself, and when even that fails its bound stays
+//! charged in memory until the daemon stops, so no answered request goes
+//! uncounted while the daemon runs. The one request in flight when the
+//! daemon is killed is not recorded.
+//!
+//! No paid token is sent while a model the text may go to has free tokens
+//! for it: a request names whether it may use only a model's free tokens
+//! or the monthly limit too ([`Tokens`]), and the callers try the free
+//! tokens of every model first ([`Provider::routes`]).
 
 use super::{EmbedError, Model, Provider};
 use polylogue_model::LockExt as _;
@@ -46,6 +54,11 @@ pub(crate) fn month(clock: &polylogue_model::WallClock) -> (String, i64) {
 #[derive(Default)]
 pub struct Spending {
     in_flight: Mutex<Vec<InFlight>>,
+    /// Whether a fill is finding and buying missing vectors now.
+    filling: Mutex<bool>,
+    fill_ended: std::sync::Condvar,
+    /// Fills waiting for their turn.
+    waiting: std::sync::atomic::AtomicUsize,
 }
 
 struct InFlight {
@@ -53,6 +66,18 @@ struct InFlight {
     model: String,
     tokens: u64,
     cost: i64,
+    /// Answered, and not recorded in the archive: charged until the
+    /// daemon stops.
+    kept: bool,
+}
+
+/// Which of a model's tokens a request may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tokens {
+    /// Only what is left of its free allowance.
+    Free,
+    /// Its free allowance and then the monthly limit.
+    Paid,
 }
 
 /// An admitted request, until it is recorded or given up.
@@ -61,22 +86,69 @@ pub(crate) struct Admitted<'a> {
     id: u64,
 }
 
+impl Admitted<'_> {
+    /// Leaves the request charged at its bound for as long as the daemon
+    /// runs: it was answered and could not be recorded.
+    fn keep(self) {
+        if let Some(held) = self
+            .spending
+            .in_flight
+            .locked()
+            .iter_mut()
+            .find(|held| held.id == self.id)
+        {
+            held.kept = true;
+        }
+    }
+}
+
 impl Drop for Admitted<'_> {
     fn drop(&mut self) {
         self.spending
             .in_flight
             .locked()
-            .retain(|held| held.id != self.id);
+            .retain(|held| held.kept || held.id != self.id);
     }
 }
 
 /// What a request bought: the vectors and the record to store with them.
-/// Dropping it frees the request's room, so drop it after storing.
+/// Dropping it frees the request's room, so drop it after storing, or
+/// [`count`](Self::count) it when it cannot be stored.
 pub(crate) struct Bought<'a> {
     pub vectors: Vec<Vec<f32>>,
     /// `None` for a provider that costs nothing.
     pub call: Option<ProviderCall>,
-    _admitted: Option<Admitted<'a>>,
+    admitted: Option<Admitted<'a>>,
+}
+
+impl Bought<'_> {
+    /// Counts an answer whose vectors are not stored: its record is written
+    /// alone, and when that fails too the request stays charged in memory.
+    pub(crate) fn count(self, store: &Vectors, clock: &polylogue_model::WallClock) {
+        let Some(call) = &self.call else {
+            return;
+        };
+        if let Err(error) = store.record_call(call, clock) {
+            polylogue_store::log!(
+                error,
+                "recording an answered embedding request: {error}; it stays charged until the daemon stops"
+            );
+            if let Some(admitted) = self.admitted {
+                admitted.keep();
+            }
+        }
+    }
+}
+
+/// One fill's turn: the background fill and `embed --yes` find and buy
+/// missing vectors one at a time, so neither buys what the other is buying.
+pub(crate) struct FillTurn<'a>(&'a Spending);
+
+impl Drop for FillTurn<'_> {
+    fn drop(&mut self) {
+        *self.0.filling.locked() = false;
+        self.0.fill_ended.notify_all();
+    }
 }
 
 /// One model's allowance, as status shows it.
@@ -114,15 +186,16 @@ pub struct Account {
 
 impl Account {
     /// The tokens of `model` a request may be bounded by.
-    fn room(&self, model: &Model) -> u64 {
+    fn room(&self, model: &Model, tokens: Tokens) -> u64 {
         let free = self
             .models
             .iter()
             .find(|account| account.model == model.name)
             .map_or(0, |account| account.free_tokens_left);
         let paid = match model.price_per_mtok.map(|price| price.pico_usd_per_token()) {
-            None => 0,
             Some(0) => return u64::MAX,
+            _ if tokens == Tokens::Free => 0,
+            None => 0,
             Some(price) => {
                 let left = i128::from((self.limit.nusd() - self.spent.nusd()).max(0));
                 u64::try_from(left * 1_000 / price).unwrap_or(u64::MAX)
@@ -132,7 +205,13 @@ impl Account {
     }
 
     /// Why no request of `model` fits.
-    fn paused(&self, model: &Model) -> String {
+    fn paused(&self, model: &Model, tokens: Tokens) -> String {
+        if tokens == Tokens::Free {
+            return format!(
+                "the free tokens of `{}` do not cover the request",
+                model.name
+            );
+        }
         if model.price_per_mtok.is_none() {
             return format!(
                 "the free tokens of `{}` are used up and its price is unknown; set `embed.price_per_mtok`",
@@ -223,18 +302,50 @@ impl Spending {
         })
     }
 
+    /// Waits for the fill in progress, if any, and takes the turn. The
+    /// caller's deadline and cancellation end the wait.
+    pub(crate) fn fill_turn(&self) -> polylogue_store::Result<FillTurn<'_>> {
+        use std::sync::atomic::Ordering;
+        let limit = polylogue_store::read::limit::ReadLimit::current();
+        let mut filling = self.filling.locked();
+        if *filling {
+            self.waiting.fetch_add(1, Ordering::AcqRel);
+            while *filling {
+                if let Some(Err(error)) = limit.as_ref().map(|limit| limit.check()) {
+                    self.waiting.fetch_sub(1, Ordering::AcqRel);
+                    return Err(error);
+                }
+                filling = polylogue_model::unpoisoned(
+                    self.fill_ended
+                        .wait_timeout(filling, std::time::Duration::from_millis(50)),
+                )
+                .0;
+            }
+            self.waiting.fetch_sub(1, Ordering::AcqRel);
+        }
+        *filling = true;
+        Ok(FillTurn(self))
+    }
+
+    /// Fills waiting for their turn now.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.waiting.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// The tokens a request to `model` may be bounded by now.
     pub(crate) fn room(
         &self,
         store: &Vectors,
         provider: &Provider,
         model: &Model,
+        tokens: Tokens,
         clock: &polylogue_model::WallClock,
     ) -> Result<u64, EmbedError> {
         if !provider.is_paid() {
             return Ok(u64::MAX);
         }
-        Ok(self.account(store, provider, clock)?.room(model))
+        Ok(self.account(store, provider, clock)?.room(model, tokens))
     }
 
     /// Admits a request of at most `bound` tokens, or says why none fits.
@@ -244,12 +355,13 @@ impl Spending {
         provider: &Provider,
         model: &Model,
         bound: u64,
+        tokens: Tokens,
         clock: &polylogue_model::WallClock,
     ) -> Result<Admitted<'_>, EmbedError> {
         let mut in_flight = self.in_flight.locked();
         let account = Self::account_with(&in_flight, store, provider, clock)?;
-        if bound > account.room(model) {
-            return Err(EmbedError::Paused(account.paused(model)));
+        if bound > account.room(model, tokens) {
+            return Err(EmbedError::Paused(account.paused(model, tokens)));
         }
         let free = account
             .models
@@ -262,19 +374,22 @@ impl Spending {
             model: model.name.clone(),
             tokens: bound,
             cost: cost(model, bound, free),
+            kept: false,
         });
         Ok(Admitted { spending: self, id })
     }
 
-    /// Sends `inputs` to `model` when the limits admit them. `store` is a
-    /// writable handle: a request whose answer was lost is recorded on it at
-    /// its bound; a request that was answered is recorded by the caller,
-    /// with the vectors it stores.
+    /// Sends `inputs` to `model` when `tokens` of it admit them. `store` is
+    /// a writable handle: a request whose answer was lost is recorded on it
+    /// at its bound; a request that was answered is recorded by the caller,
+    /// with the vectors it stores, or counted with [`Bought::count`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn buy(
         &self,
         store: &Vectors,
         provider: &Provider,
         model: &Model,
+        tokens: Tokens,
         inputs: &[String],
         query: bool,
         clock: &polylogue_model::WallClock,
@@ -285,7 +400,7 @@ impl Spending {
         let bound = bound(inputs);
         let admitted = provider
             .is_paid()
-            .then(|| self.admit(store, provider, model, bound, clock))
+            .then(|| self.admit(store, provider, model, bound, tokens, clock))
             .transpose()?;
         let call = |tokens: u64, reported: bool| ProviderCall {
             provider: provider.name().into(),
@@ -305,17 +420,16 @@ impl Spending {
                     .is_paid()
                     .then(|| call(embedded.tokens.unwrap_or(bound), embedded.tokens.is_some())),
                 vectors: embedded.vectors,
-                _admitted: admitted,
+                admitted,
             }),
             Err(unanswered) => {
-                if provider.is_paid()
-                    && unanswered.maybe_counted
-                    && let Err(error) = store.record_call(&call(bound, false), clock)
-                {
-                    polylogue_store::log!(
-                        error,
-                        "recording an embedding request whose answer was lost: {error}"
-                    );
+                if provider.is_paid() && unanswered.maybe_counted {
+                    Bought {
+                        vectors: Vec::new(),
+                        call: Some(call(bound, false)),
+                        admitted,
+                    }
+                    .count(store, clock);
                 }
                 Err(unanswered.error)
             }

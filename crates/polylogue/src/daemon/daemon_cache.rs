@@ -444,12 +444,16 @@ impl DaemonCache {
         }
         let store = polylogue_store::vectors::Vectors::writer(&self.archive, CACHE_KIB)
             .map_err(|e| e.to_string())?;
+        // A query text takes the route of a text of one chunk: free tokens
+        // of either model before a paid one.
         let mut paused = String::new();
-        for model in &provider.models {
+        for (model, tokens) in provider.routes(false) {
+            let model = &provider.models[model];
             let bought = self.spending.buy(
                 &store,
                 provider,
                 model,
+                tokens,
                 std::slice::from_ref(&text.to_owned()),
                 true,
                 &self.clock,
@@ -464,7 +468,8 @@ impl DaemonCache {
             };
             let vector = bought.vectors.remove(0);
             // A failed store keeps the ranking: the vector is kept in memory
-            // and asked for again only after the daemon restarts.
+            // and asked for again only after the daemon restarts. What it
+            // cost is counted all the same.
             if let Err(error) = store.put_bought_query_vector(
                 &provider.query_key(&model.name, vector.len()),
                 text,
@@ -473,6 +478,7 @@ impl DaemonCache {
                 &self.clock,
             ) {
                 polylogue_store::log!(error, "storing a query vector: {error}");
+                bought.count(&store, &self.clock);
             }
             return Ok(vector);
         }

@@ -168,7 +168,10 @@ impl SearchFile {
 
     /// Brings the file to `set`: appends the records after those it holds
     /// when `set` extended exactly that state, and writes the whole file
-    /// otherwise. A set no newer than the file changes nothing.
+    /// otherwise. A set no newer than the file changes nothing, unless it
+    /// was read whole from the store because the file's set did not agree
+    /// with it (a `vectors.db` put back from an older copy): the store is
+    /// what the file follows.
     pub fn save(&mut self, set: &LoadedVectors) -> Result<()> {
         let now = Held {
             dims: set.dims as u32,
@@ -179,7 +182,7 @@ impl SearchFile {
         };
         if self
             .held
-            .is_some_and(|held| held == now || held.revision > now.revision)
+            .is_some_and(|held| held == now || (!set.reread && held.revision > now.revision))
         {
             return Ok(());
         }
