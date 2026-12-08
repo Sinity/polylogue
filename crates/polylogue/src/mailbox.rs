@@ -20,19 +20,9 @@ pub fn flag(dir: &Path, session: &SessionId) -> PathBuf {
         .join(file_name(session.native().as_str()))
 }
 
-/// A native ID as one file name: every byte but ASCII letters, digits, `-`
-/// and `_` is written `%XX`.
+/// A native ID as one file name (`file_names::encode`).
 fn file_name(native: &str) -> String {
-    use std::fmt::Write as _;
-    let mut name = String::with_capacity(native.len());
-    for byte in native.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
-            name.push(byte as char);
-        } else {
-            let _ = write!(name, "%{byte:02X}");
-        }
-    }
-    name
+    crate::file_names::encode(native)
 }
 
 /// The native ID a flag's file name encodes; `None` for any file that

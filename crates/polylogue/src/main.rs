@@ -16,6 +16,7 @@ mod daemon;
 mod demo;
 mod embeddings;
 mod explain;
+mod file_names;
 mod hook;
 mod hosting;
 mod inbox;
