@@ -475,6 +475,41 @@ fn keep_holds_bound_declarations_of_same_name_text_casts() {
     }
 }
 
+/// An answer cut to a number of rows that fit one page is counted by that
+/// page: it carries its count before any count statement runs.
+#[test]
+fn a_limited_answer_on_one_page_counts_its_own_rows() {
+    let mut fixture = WriterArchive::new();
+    fixture.write_session(
+        session("claude-code:limited"),
+        (0..4)
+            .map(|n| {
+                msg(
+                    "claude-code:limited",
+                    &format!("claude-code:limited-{n}"),
+                    Role::User,
+                    "a prompt",
+                    Some(1_000 + n),
+                )
+            })
+            .collect(),
+    );
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    for (query, count) in [
+        ("messages | limit 3", Some(3)),
+        ("messages | limit 9", Some(4)),
+        // Without a limit the count is the count statement's to give.
+        ("messages", None),
+    ] {
+        let answer = super::prepare(&reader, ask(query))
+            .unwrap()
+            .without_exact_count()
+            .unwrap();
+        assert_eq!(answer.value.count(), count, "{query}");
+    }
+}
+
 #[test]
 fn optional_count_timeout_preserves_a_completed_query_answer() {
     use polylogue_store::{cancellation::Cancellation, read::limit::ReadLimit};

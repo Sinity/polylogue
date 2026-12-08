@@ -77,3 +77,40 @@ fn a_narrowed_word_search_is_one_plan_however_written() {
         "origin:codex needle since:2026-10-01",
     ]);
 }
+
+/// Cuts and sorts by the unit's own order are one way of reading the
+/// selection, however many stages spell them.
+#[test]
+fn a_cut_of_the_selection_is_one_plan_however_written() {
+    one_plan(&[
+        "messages where role:user | limit 3",
+        "messages where role:user | first 3",
+        "messages where role:user | limit 9 | limit 3",
+        "messages where role:user | offset 0 | limit 3",
+        "messages where role:user | sort by at | limit 3",
+        "messages where role:user | sort by id | sort by at | limit 3",
+        "messages | where role:user | limit 3",
+    ]);
+    one_plan(&[
+        "messages where role:user | limit 3 | fields id, at",
+        "messages where role:user | fields id, at | limit 3",
+        "messages where role:user | sort by at | fields id, at | first 3",
+    ]);
+    one_plan(&[
+        "messages where role:user | offset 2 | limit 3",
+        "messages where role:user | limit 5 | offset 2",
+    ]);
+    one_plan(&[
+        "sessions where origin:codex | limit 2",
+        "sessions where origin:codex | sort by last_active desc | limit 2",
+        "origin:codex | first 2",
+    ]);
+    // Either direction of the unit's order, for units ordered by a time.
+    for (unit, time) in [("events", "at"), ("tool_calls", "at"), ("messages", "at")] {
+        one_plan(&[
+            &format!("{unit} | sort by {time} desc | limit 5"),
+            &format!("{unit} | sort by {time} desc | first 5"),
+            &format!("{unit} | sort by {time} desc | limit 7 | limit 5"),
+        ]);
+    }
+}

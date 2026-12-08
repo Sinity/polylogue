@@ -179,6 +179,70 @@ impl RelationOutput {
 /// entering the grouping.
 type GroupKey = (Column, String, String);
 
+/// The stages at the head of a pipeline that only reorder or cut the rows
+/// entering them: sorts, then `limit`, `first` and `offset` in any number.
+/// A sort after a cut orders the cut rows, so it ends them. A `fields`
+/// stage among them changes what a row shows, not which rows there are or
+/// their order, so the cuts after it are read past it and it runs on the
+/// rows they keep.
+#[derive(Default)]
+struct RowsRead<'q> {
+    /// How many stages this covers, the `fields` stages among them included.
+    stages: usize,
+    /// The `fields` stages among them, as indexes into the pipeline.
+    projections: Vec<usize>,
+    /// The sort in effect: the last one before the first cut.
+    sort: Option<&'q Transform>,
+    offset: u64,
+    count: Option<u64>,
+}
+
+impl<'q> RowsRead<'q> {
+    fn of(stages: &'q [Transform], mut sorts: impl FnMut(&Transform) -> bool) -> Self {
+        let mut read = Self::default();
+        let mut cut = false;
+        let mut projections = vec![];
+        for (index, stage) in stages.iter().enumerate() {
+            match &stage.kind {
+                // A sort after a projection may name its columns.
+                TransformKind::Sort { .. } if !cut && projections.is_empty() && sorts(stage) => {
+                    read.sort = Some(stage);
+                }
+                TransformKind::Limit { count } | TransformKind::First { count } => {
+                    cut = true;
+                    read.count = Some(read.count.map_or(*count, |held| held.min(*count)));
+                }
+                TransformKind::Offset { count } => {
+                    cut = true;
+                    read.offset = read.offset.saturating_add(*count);
+                    if let Some(held) = &mut read.count {
+                        *held = held.saturating_sub(*count);
+                    }
+                }
+                TransformKind::Fields { .. } => {
+                    projections.push(index);
+                    continue;
+                }
+                _ => break,
+            }
+            read.stages = index + 1;
+        }
+        // A projection after the last cut is a stage like any other.
+        projections.retain(|index| *index < read.stages);
+        read.projections = projections;
+        read
+    }
+
+    /// The cut, when a stage makes one.
+    fn window(&self) -> Option<RowWindow> {
+        let clamp = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        (self.offset > 0 || self.count.is_some()).then(|| RowWindow {
+            offset: clamp(self.offset),
+            count: self.count.map(clamp),
+        })
+    }
+}
+
 pub(super) fn as_of_unavailable() -> QueryError {
     QueryError::Unavailable {
         reason: "Polylogue does not retain historical query membership at earlier read positions; use seen_by:TIME to select evidence received by then, read with current parsers and prices".into(),
@@ -186,6 +250,33 @@ pub(super) fn as_of_unavailable() -> QueryError {
 }
 
 impl<'a> Compiler<'a> {
+    /// Whether every key of `sort` is an expression over the unit's own
+    /// fields, which the selection can order its keys by. A random order
+    /// carries a seed and a key naming a later stage's column is not the
+    /// selection's: both stay stages.
+    fn sorts_by_unit_fields(&self, unit: Unit, sort: &Transform) -> bool {
+        let TransformKind::Sort { keys } = &sort.kind else {
+            return false;
+        };
+        let mut trial = self.nested(self.text);
+        let scope = RowContext {
+            unit,
+            a: trial.fresh(),
+        };
+        keys.iter().all(|key| {
+            !matches!(&key.expression, Expression::Function { name, .. } if name == "random")
+                && trial
+                    .sql_expression_with(
+                        &key.expression,
+                        sort.span.start,
+                        &mut |compiler, name, at| compiler.expr(name, &scope, at),
+                    )
+                    .is_ok_and(|(_, kind)| {
+                        scalar(kind, &key.expression.column(), sort.span.start).is_ok()
+                    })
+        })
+    }
+
     pub(super) fn program_with(
         self,
         bound: &QueryBinding,
@@ -200,25 +291,42 @@ impl<'a> Compiler<'a> {
             let stages = &query.transforms[selection.stages_from..];
             return self.unit_rows_program_with(selection, stages, preset, purpose);
         };
-        if purpose.answer
+        // Stages that only reorder or cut the selection's rows are part of
+        // how the selection is read: its keys in that order, in index order
+        // where the order has one, and only the rows the cut keeps. They
+        // are the answer itself when nothing follows them, and otherwise
+        // the rows the stages after them read.
+        let read = if preset.is_none()
+            && bound.source_condition.is_none()
             && selection.stages_from == first
             && !selection.written.iter().any(contains_order)
-            && super::search::recent_sort(selection.unit, &query.transforms[first..]).is_some_and(
-                |field| {
-                    field != polylogue_query::fields::FieldId::SessionsLastEventAt
-                        || selection.search.rank.is_none()
-                },
-            )
         {
-            return self.unit_rows_program_with(
-                selection,
-                &query.transforms[first..],
-                preset,
-                purpose,
-            );
+            RowsRead::of(&query.transforms[first..], |sort| {
+                self.sorts_by_unit_fields(selection.unit, sort)
+            })
+        } else {
+            RowsRead::default()
+        };
+        let read_stages: Vec<Transform> = read.sort.into_iter().cloned().collect();
+        if purpose.answer
+            && read.stages > 0
+            && read.projections.is_empty()
+            && first + read.stages == query.transforms.len()
+        {
+            let program = self.unit_rows_program_with(selection, &read_stages, preset, purpose)?;
+            return Ok(match read.window() {
+                Some(window) => program.windowed(window),
+                None => program,
+            });
         }
         let mut compiler = self.nested(self.text);
-        let unit_stages = &query.transforms[selection.stages_from.min(first)..first];
+        let unit_stages = if read.stages > 0 {
+            read_stages.as_slice()
+        } else {
+            &query.transforms[selection.stages_from.min(first)..first]
+        };
+        let source_end = first;
+        let first = first + read.stages;
         let grouped_failures = purpose.answer
             && preset.is_none()
             && bound.source_condition.is_none()
@@ -230,15 +338,27 @@ impl<'a> Compiler<'a> {
             ..purpose
         };
         let mut program = self.unit_rows_program_with(selection, unit_stages, preset, purpose)?;
+        if let Some(window) = read.window() {
+            program = program.windowed(window);
+        }
         compiler.params = std::mem::take(&mut program.params);
         compiler.similar_text = program.near.clone();
         let mut relation = Relation::new(program);
-        let after = selection
+        // The stages still to run: the projections the read passed over,
+        // then everything after it.
+        let remaining: Vec<TransformSpan> = selection
             .stages
             .iter()
-            .position(|stage| stage.transforms.start >= first)
-            .unwrap_or(selection.stages.len());
-        let mut stages = &selection.stages[after..];
+            .filter(|stage| {
+                stage.transforms.start >= first
+                    || (stage.transforms.start >= source_end
+                        && read
+                            .projections
+                            .contains(&(stage.transforms.start - source_end)))
+            })
+            .cloned()
+            .collect();
+        let mut stages = remaining.as_slice();
         if grouped_failures
             && compiler.params.is_empty()
             && let Some((stage, remaining)) = stages.split_first()
