@@ -5,6 +5,43 @@
 use super::*;
 use polylogue_query::filter::{FieldTest, Filter, SpecialCondition, Test, TimeTest};
 
+/// The condition that session row `alias` has `id` as its `column` (`id`
+/// or `native_id`), or with `prefix` an ID starting with it, written over
+/// the indexed `id`: a native ID is the ID it forms under each of
+/// `origins`. `bind` gives each value's parameter.
+fn names_session(
+    origins: &[String],
+    alias: &str,
+    column: &str,
+    id: &str,
+    prefix: bool,
+    bind: &mut impl FnMut(String) -> String,
+) -> String {
+    // Every ID that starts with `start`: the IDs from it up to it followed
+    // by the last character there is.
+    let mut one = |column: &str, start: String| {
+        if prefix {
+            let end = format!("{start}\u{10FFFF}");
+            format!(
+                "({alias}.{column}>={} AND {alias}.{column}<{})",
+                bind(start),
+                bind(end)
+            )
+        } else {
+            format!("{alias}.{column}={}", bind(start))
+        }
+    };
+    if column == "native_id" && !origins.is_empty() {
+        let each: Vec<String> = origins
+            .iter()
+            .map(|origin| one("id", format!("{origin}:{id}")))
+            .collect();
+        format!("({})", each.join(" OR "))
+    } else {
+        one(column, id.to_owned())
+    }
+}
+
 impl<'a> Compiler<'a> {
     /// A bound condition over `scope`'s rows. At the selection's top level
     /// of the answer, the first text term over the search leg's index puts
@@ -413,7 +450,7 @@ impl<'a> Compiler<'a> {
                 let p = self.text_param(&me);
                 format!("{s}.id = {p}")
             }
-            id => self.session_reference(&format!("{s}.native_id"), "native_id", id, true),
+            id => self.session_reference(&format!("{s}.id"), "native_id", id, true),
         })
     }
 
@@ -447,13 +484,18 @@ impl<'a> Compiler<'a> {
         )
     }
 
-    /// The one session whose `column` is `id`, or else starts with it: the
+    /// `expr`, a session ID, is that of the one session whose `column`
+    /// (`id` or `native_id`) is `id`, or else starts with it: the
     /// caller checks that at most one does before the query runs, so a
     /// prefix two sessions share is refused rather than answered with both,
     /// and that a `reference` names one. An ID that names no session
     /// compares with the empty string, which no ID is, so on a row that has
     /// the column the condition is false rather than unknown, and its
     /// negation holds.
+    ///
+    /// Both lookups read the index on session IDs: a prefix is a range of
+    /// IDs, and a native ID is the ID it forms under each origin. Neither
+    /// reads the session table through.
     pub(super) fn session_reference(
         &mut self,
         expr: &str,
@@ -461,26 +503,36 @@ impl<'a> Compiler<'a> {
         id: &str,
         reference: bool,
     ) -> String {
-        let exact = self.text_param(id);
-        let prefix = self.text_param(&like_prefix(id));
+        // `opts` outlives the compiler's own borrows.
+        let origins: &[String] = &self.opts.origins;
+        let mut params = vec![];
+        let mut numbered = |value: String| {
+            params.push(Param::Text(value));
+            format!("?{}", params.len())
+        };
+        let exact = names_session(origins, "s", column, id, false, &mut numbered);
+        let prefix = names_session(origins, "s", column, id, true, &mut numbered);
         self.id_checks.push(IdCheck {
             word: id.to_owned(),
             reference,
             sql: format!(
-                "WITH exact AS MATERIALIZED (SELECT id FROM session WHERE {column}=?1) \
+                "WITH exact AS MATERIALIZED (SELECT id FROM session s WHERE {exact}) \
                  SELECT id FROM exact UNION SELECT s.id \
                  FROM (SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM exact)) missing \
-                 CROSS JOIN session s WHERE s.{column} LIKE ?2 ESCAPE '\\' LIMIT 5"
+                 CROSS JOIN session s WHERE {prefix} LIMIT 5"
             ),
-            params: vec![Param::Text(id.to_owned()), Param::Text(like_prefix(id))],
+            params,
         });
         // The check above refuses ambiguous and absent references. Resolve the
         // value once, with a short-circuited fallback, so a full ID remains
         // an indexed equality when it drives a scope.
+        let mut bind = |value: String| self.text_param(&value);
+        let exact = names_session(origins, "ns", column, id, false, &mut bind);
+        let prefix = names_session(origins, "ns", column, id, true, &mut bind);
         format!(
             "{expr}=coalesce(\
-             (SELECT {column} FROM session WHERE {column}={exact} LIMIT 1),\
-             (SELECT {column} FROM session WHERE {column} LIKE {prefix} ESCAPE '\\' LIMIT 1),\
+             (SELECT ns.id FROM session ns WHERE {exact} LIMIT 1),\
+             (SELECT ns.id FROM session ns WHERE {prefix} LIMIT 1),\
              '')"
         )
     }

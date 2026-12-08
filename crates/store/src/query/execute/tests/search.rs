@@ -229,7 +229,7 @@ fn result(rows: &[Value]) -> Vec<(String, f64)> {
         .collect()
 }
 
-fn counted(reader: &Reader<'_>, run: impl FnOnce() -> Vec<Value>) -> (Vec<Value>, u64) {
+pub(super) fn counted(reader: &Reader<'_>, run: impl FnOnce() -> Vec<Value>) -> (Vec<Value>, u64) {
     let steps = Arc::new(AtomicU64::new(0));
     let counter = Arc::clone(&steps);
     let conn = reader.conn().unwrap();
