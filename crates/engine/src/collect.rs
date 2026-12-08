@@ -271,7 +271,7 @@ fn walk_paths(
             if child
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|name| wildcard(seg, name))
+                .is_some_and(|name| query_language::glob::matches(name, seg))
             {
                 if rest.is_empty() && fs::symlink_metadata(&child).is_ok_and(|m| m.is_file()) {
                     out.push(child);
@@ -694,7 +694,7 @@ fn match_path(path: &Path, pattern: &str, explicit_hidden: bool) -> bool {
                     || names.len() == 1
                     || !name.starts_with('.')
                     || seg.starts_with('.'))
-                    && wildcard(seg, name)
+                    && query_language::glob::matches(name, seg)
                     && matches(tail, rest, explicit_hidden)
             }),
         }
@@ -795,7 +795,7 @@ fn walk(dir: &Path, segs: &[&str], out: &mut Vec<PathBuf>, unreadable: &mut Vec<
         let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !wildcard(seg, name) {
+        if !query_language::glob::matches(name, seg) {
             continue;
         }
         if last {
@@ -851,7 +851,7 @@ fn ends_with(names: &[&str], segs: &[&str]) -> bool {
     match names.split_last() {
         Some((name, before)) => {
             let matches = if last.contains('*') {
-                wildcard(last, name)
+                query_language::glob::matches(name, last)
             } else {
                 last == name
             };
@@ -859,26 +859,6 @@ fn ends_with(names: &[&str], segs: &[&str]) -> bool {
         }
         None => false,
     }
-}
-
-/// `*` matches any run of characters within one path segment.
-fn wildcard(pattern: &str, name: &str) -> bool {
-    if !pattern.contains('*') {
-        return pattern == name;
-    }
-    let parts: Vec<&str> = pattern.split('*').collect();
-    let (first, last) = (parts[0], parts[parts.len() - 1]);
-    if !name.starts_with(first) || name.len() < first.len() + last.len() || !name.ends_with(last) {
-        return false;
-    }
-    let mut rest = &name[first.len()..name.len() - last.len()];
-    for mid in &parts[1..parts.len() - 1] {
-        match rest.find(mid) {
-            Some(i) => rest = &rest[i + mid.len()..],
-            None => return false,
-        }
-    }
-    true
 }
 
 #[cfg(test)]

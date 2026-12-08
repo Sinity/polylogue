@@ -13,7 +13,7 @@ fn request(
     arguments: Value,
     request_id: &str,
 ) -> command_surface::RunnableRequest {
-    let mut request = crate::client::request(operation, arguments, request_id.into());
+    let mut request = command_surface::RunnableRequest::new(operation, arguments, request_id);
     request.deadline = command_surface::Deadline::None;
     request
 }

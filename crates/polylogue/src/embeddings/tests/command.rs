@@ -6,7 +6,7 @@ fn command(daemon: &crate::test_daemon::TestDaemon, query: &str, yes: bool) -> A
         words.push("--yes");
     }
     let (_, _, arguments) = crate::cli::request_arguments(&words).unwrap();
-    let request = crate::client::request(
+    let request = command_surface::RunnableRequest::new(
         "embed",
         Value::Object(arguments),
         uuid::Uuid::now_v7().to_string(),
@@ -65,7 +65,7 @@ fn embed_mixed_queries_keep_each_winning_rows_scope_and_kept_results_stay_exact(
     let aliased = "sessions | union (sessions where physical:true) | sort by id | limit 1 | fields text(id) as label";
     let distinct =
         "sessions where \"continued prose\" | union (sessions where id:claude-code:qroot)";
-    let saved = crate::client::request(
+    let saved = command_surface::RunnableRequest::new(
         "rows",
         json!({
             "selection": logical, "steps": [{"verb":"save", "name":"captured-root"}]

@@ -571,7 +571,7 @@ pub(crate) fn ask<O: Operation>(
     let Some(row) = row_of::<O>() else {
         return Failure::internal("the operation has no row").answer();
     };
-    let mut request = crate::client::request(
+    let mut request = command_surface::RunnableRequest::new(
         row.name,
         match serde_json::to_value(&arguments) {
             Ok(value) => value,

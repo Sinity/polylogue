@@ -1065,3 +1065,49 @@ fn finding_and_question_schemas_carry_only_their_claim_fields() {
         );
     }
 }
+
+// The canonical text of a number is part of a numeric tag's uniqueness slot,
+// whose digest authored.db stores, so these texts are fixed: written by hand
+// from the spelling `{sign}0.{significant digits}e{power of ten of the
+// leading digit}`, `0` for zero.
+#[test]
+fn numbers_keep_their_stored_canonical_text() {
+    for (text, expected) in [
+        ("0", "0"),
+        ("-0", "0"),
+        ("0.0", "0"),
+        ("0e5", "0"),
+        ("-0.000e-7", "0"),
+        ("1", "0.1e0"),
+        ("-1", "-0.1e0"),
+        ("-7", "-0.7e0"),
+        ("42", "0.42e1"),
+        ("100", "0.1e2"),
+        ("1e2", "0.1e2"),
+        ("1E5", "0.1e5"),
+        ("1e+0", "0.1e0"),
+        ("10e-1", "0.1e0"),
+        ("1.50", "0.15e0"),
+        ("120.0", "0.12e2"),
+        ("0.5", "0.5e-1"),
+        ("0.001", "0.1e-3"),
+        ("1e-3", "0.1e-3"),
+        ("99.99e-2", "0.9999e-1"),
+        ("3.14159", "0.314159e0"),
+        ("-2.5E+3", "-0.25e3"),
+        ("1e400", "0.1e400"),
+        ("1e-400", "0.1e-400"),
+        ("1e99999999999999999999", "0.1e99999999999999999999"),
+        ("-1.5e-99999999999999999999", "-0.15e-99999999999999999999"),
+        (
+            "12345678901234567890123456789",
+            "0.12345678901234567890123456789e28",
+        ),
+        ("0.000000000000000000000000000000012300", "0.123e-32"),
+    ] {
+        let value: Json = serde_json::from_str(text).unwrap();
+        assert_eq!(canonical(&value), expected, "{text}");
+    }
+    let nested: Json = serde_json::from_str(r#"{"b":1.0,"a":[2e0,-0,"x"]}"#).unwrap();
+    assert_eq!(canonical(&nested), r#"{"a":[0.2e0,0,"x"],"b":0.1e0}"#);
+}

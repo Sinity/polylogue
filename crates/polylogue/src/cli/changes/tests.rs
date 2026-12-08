@@ -187,10 +187,10 @@ fn the_command_socket_and_cli_receiver_deliver_one_finite_batch() {
     let last = entries.last().unwrap();
     assert_eq!(last["type"], "complete");
     let checkpoint = last["position"].as_str().unwrap().to_owned();
-    let request = crate::client::request(
+    let request = command_surface::RunnableRequest::new(
         "dev feed",
         serde_json::json!({ "after": checkpoint }),
-        "changes-again".into(),
+        "changes-again",
     );
     let mut again = Vec::new();
     assert_eq!(
@@ -384,10 +384,10 @@ fn feed_refuses_query_page_and_field_flags_instead_of_ignoring_global_arguments(
 }
 
 fn request(v: &command_surface::ParsedCommand) -> Result<command_surface::RunnableRequest, String> {
-    Ok(crate::client::request(
+    Ok(command_surface::RunnableRequest::new(
         "dev feed",
         v.request.arguments.clone(),
-        "feed".into(),
+        "feed",
     ))
 }
 

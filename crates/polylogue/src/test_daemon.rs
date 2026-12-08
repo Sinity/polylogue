@@ -490,7 +490,7 @@ impl Call {
         command_surface::Request {
             cursor: self.cursor.clone(),
             deadline: self.deadline,
-            ..crate::client::request(
+            ..command_surface::RunnableRequest::new(
                 &self.operation,
                 self.arguments.clone(),
                 self.request_id.clone(),
@@ -568,7 +568,8 @@ impl CallParts {
             daemon.archive.stop().child(),
         );
         caller.authorship = authorship;
-        let request = crate::client::request("rows", serde_json::json!({}), request_id.into());
+        let request =
+            command_surface::RunnableRequest::new("rows", serde_json::json!({}), request_id);
         Self {
             invocation: caller.invocation(daemon, &request),
             limit: polylogue_store::read::limit::ReadLimit::without_deadline(caller.stop.clone()),
