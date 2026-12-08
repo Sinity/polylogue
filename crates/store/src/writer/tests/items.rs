@@ -1272,7 +1272,7 @@ fn appends_after_a_message_out_of_time_order_fold_from_the_open_call() {
     )
     .unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
-    w.writer.derive().unwrap();
+    w.writer.summarize().unwrap();
     let before = crate::summary::rows_summarized();
     for a in 0..APPENDS {
         let rows = (0..PER_APPEND)
@@ -1290,7 +1290,7 @@ fn appends_after_a_message_out_of_time_order_fold_from_the_open_call() {
         )
         .unwrap();
         assert!(w.writer.flush().unwrap().errors.is_empty());
-        w.writer.derive().unwrap();
+        w.writer.summarize().unwrap();
     }
     let read = crate::summary::rows_summarized() - before;
     // Each append reads its own rows and again the message whose call its

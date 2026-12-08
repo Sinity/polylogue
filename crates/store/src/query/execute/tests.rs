@@ -603,7 +603,7 @@ fn annotations_are_filtered_by_the_channel_they_were_written_through() {
 fn a_feed_after_a_position_holds_exactly_the_changes_beyond_it() {
     let fixture = archive_of(vec![one_prompt("test:a")]);
     fixture.note("note", None, Some("synthetic note"), "session:test:a");
-    fixture.writer.derive().unwrap();
+    fixture.writer.summarize().unwrap();
     let pool = fixture.reads().unwrap();
     let position = pool.reader().unwrap().read_position().unwrap();
     // A removal numbered after everything the position names.
