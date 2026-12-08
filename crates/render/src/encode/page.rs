@@ -180,3 +180,6 @@ impl<W: Write> Encoder<'_, W> {
         writeln!(self.out)
     }
 }
+
+#[cfg(test)]
+mod tests;

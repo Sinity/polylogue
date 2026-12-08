@@ -113,7 +113,7 @@ Each verb takes a fixed number of words after it, then its options; only `save`'
 | `edit` | 0 or 1: `TEXT` | `--key` |
 | `withdraw` | 0 | `--reason` |
 | `judge` | 1: `accept`, `reject`, `defer`; on several rows the preferred row (a reference, a row number, or a blind label `A`, `B`, …), an order (`'B>A>C'`), `tie`, `incomparable`, `abstain` or `insufficient-evidence` | `--on DIMENSION`, `--seed`, `--reason` |
-| `save` | 0 or 1: `NAME` or `page:NAME` | `--watch`, `--hold`, `--notify`, `--denominator`; on a page: `--section`, `--after`, `--fixed`, `--live`, `--kept`, `--template`, `--as FORM` (`card`, `excerpt`, `text`, `full`, `table`, `list`, `count`, `value`, `chart`, `compare`) |
+| `save` | 0 or 1: `NAME` or `page:NAME` | `--watch`, `--hold`, `--notify`, `--denominator`; on a page: `--section`, `--after`, `--fixed`, `--live`, `--kept`, `--template`, `--as FORM` (`card`, `excerpt`, `text`, `full`, `table`, `list`, `count`, `value`, `chart`, `compare`), `--x`, `--y`, `--w`, `--h` (the slot's place in the board layout) |
 | `send` | 1: `TEXT` | `--about`, `--attach`, `--page`, `--section` |
 | `answer` | 1: `allow`, `deny`, or quoted text | `--reason`, `--standing` |
 | `interrupt` | 0 | — |

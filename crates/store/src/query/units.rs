@@ -1530,10 +1530,6 @@ static SLOTS: UnitSpec = UnitSpec {
             Text,
         ),
         ("query", T("json_extract({r}.value,'$.query')"), Text),
-        ("x", T("json_extract({r}.value,'$.x')"), Number),
-        ("y", T("json_extract({r}.value,'$.y')"), Number),
-        ("w", T("json_extract({r}.value,'$.w')"), Number),
-        ("h", T("json_extract({r}.value,'$.h')"), Number),
         ("author", T("{r}.author"), Text),
         ("created_at", T("{r}.created_at"), Time),
         ("root", T("{r}.root"), Text),
@@ -1560,7 +1556,7 @@ static ANNOTATION_LINKS: UnitSpec = UnitSpec {
          JOIN authored.annotation_current {r}c ON {r}c.id={r}.annotation AND {r}c.state='current' AND {r}.role NOT IN ('revises','withdraws')",
     ),
     key: "({r}.annotation||char(31)||{r}.role||char(31)||{r}.ref)",
-    identity: &["{r}.annotation", "{r}.role", "{r}.ref"],
+    identity: &["{r}a.id", "{r}.role", "{r}.ref"],
     columns: &[
         (
             "record",

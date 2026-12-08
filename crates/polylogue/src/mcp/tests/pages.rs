@@ -368,11 +368,6 @@ fn a_page_holds_references_that_a_rename_does_not_break() {
     ] {
         assert_eq!(excerpt[0][field], value, "{field}");
     }
-    let board = pages.rows("board", "slots where x = 0 | fields shows,x,y,w,h");
-    assert_eq!(
-        board,
-        [json!({"shows": SESSION, "x": 0, "y": 2, "w": 4, "h": 3})]
-    );
     let headings: Vec<Value> = pages
         .rows(
             "headings",
