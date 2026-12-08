@@ -1157,7 +1157,12 @@ pub(super) const VALUE_COLUMNS: &[&str] = &[
 /// [`CONTENT_COLUMNS`] are its session and content; the rest are where it is
 /// placed and the statement it is shown from.
 static MESSAGE_COLUMNS: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
-    let mut columns = vec!["session_pk", "version_hash", "original_blocks"];
+    let mut columns = vec![
+        "session_pk",
+        "version_hash",
+        "blocks_hash",
+        "original_blocks",
+    ];
     columns.extend(VALUE_COLUMNS);
     columns.extend([
         "session_order",
@@ -1186,7 +1191,7 @@ static MESSAGE_COLUMNS: std::sync::LazyLock<Vec<&'static str>> = std::sync::Lazy
     columns
 });
 // A changed message start must rewrite its calls' copies of that start.
-const CONTENT_COLUMNS: usize = 27;
+const CONTENT_COLUMNS: usize = 28;
 
 /// The columns of a message row its value decides ([`VALUE_COLUMNS`]).
 /// `time` is its time with its accuracy and `words` the words of its text
@@ -1280,6 +1285,7 @@ pub(super) fn message_row(values: Vec<Value>, row: &RowPlace<'_>) -> Result<Vec<
     let mut columns = Vec::with_capacity(MESSAGE_COLUMNS.len());
     columns.push(Value::Integer(row.session_pk));
     columns.push(Value::Blob(held.hash.clone()));
+    columns.push(held.blocks_hash.clone().map_or(Value::Null, Value::Blob));
     columns.push(text(row.original_blocks.map(|n| n.to_string()).as_deref()));
     columns.extend(values);
     columns.extend([

@@ -32,6 +32,7 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
             main: true,
             completion: FinishState::Finished,
             hash: &[0; 32],
+            blocks: Some(&[10; 32]),
             has_content: true,
             message: &capture,
         },
@@ -41,6 +42,7 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
             main: true,
             completion: FinishState::Finished,
             hash: &[1; 32],
+            blocks: Some(&[11; 32]),
             has_content: true,
             message: &live,
         },
@@ -50,6 +52,7 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
             main: false,
             completion: FinishState::InProgress,
             hash: &[2; 32],
+            blocks: None,
             has_content: false,
             message: &empty,
         },
@@ -64,7 +67,10 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
         ..parses[n]
     });
     // Explicit content outranks even an empty content group. Without any
-    // explicit source, populated/main/live wins. Time and model are independent.
+    // explicit source, populated/main/live wins. The other groups come only
+    // from a parse of the same blocks or of none: the capture's model is
+    // shown only with the capture's text, and the blockless parse's time
+    // goes with any content that has none of its own.
     let winners = [1, 0, 1, 1, 2, 0, 1, 1];
     for (mask, expected) in winners.into_iter().enumerate() {
         let mut inspected = Vec::new();
@@ -76,8 +82,14 @@ fn explicit_content_preference_reads_only_possible_winners_and_keeps_other_group
         .unwrap();
         assert_eq!(result.main, expected);
         assert_eq!(result.message.blocks, parses[expected].message.blocks);
-        assert_eq!(result.message.model.as_deref(), Some("captured-model"));
-        assert_eq!(result.message.at, Timestamp::from_unix_ms(30));
+        assert_eq!(
+            result.message.model.as_deref(),
+            (expected == 0).then_some("captured-model")
+        );
+        assert_eq!(
+            result.message.at,
+            Timestamp::from_unix_ms(if expected == 1 { 30 } else { 20 })
+        );
         let from_headers = message(&headers, |n| Ok(mask & (1 << n) != 0))
             .unwrap()
             .unwrap();
@@ -112,6 +124,7 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
             main: true,
             completion: FinishState::Finished,
             hash: &[0; 32],
+            blocks: Some(&[10; 32]),
             has_content: true,
             message: &body,
         },
@@ -121,6 +134,7 @@ fn a_needed_source_fact_refuses_and_a_losing_source_is_not_read() {
             main: true,
             completion: FinishState::Finished,
             hash: &[0; 32],
+            blocks: Some(&[10; 32]),
             has_content: true,
             message: &body,
         },

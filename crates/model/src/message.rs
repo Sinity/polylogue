@@ -288,6 +288,19 @@ impl Message {
             .map_err(serde::ser::Error::custom)
     }
 
+    /// The hash of the message's blocks alone, by which composition tells
+    /// whether two statements of a message state the same content
+    /// (docs/sessions.md, one conversation through several routes); `None`
+    /// for a message without blocks.
+    pub fn blocks_hash(&self) -> Result<Option<crate::BlobHash>, serde_json::Error> {
+        if self.blocks.is_empty() {
+            return Ok(None);
+        }
+        canonical_json::canonical_json(&self.blocks)
+            .map(|bytes| Some(crate::BlobHash::of(&bytes)))
+            .map_err(serde::ser::Error::custom)
+    }
+
     /// Text and thinking text of the message, blocks joined by blank lines.
     pub fn text(&self) -> String {
         let parts: Vec<&str> = self.blocks.iter().filter_map(|b| b.text()).collect();

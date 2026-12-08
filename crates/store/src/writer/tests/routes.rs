@@ -97,11 +97,11 @@ fn routes(w: &TestArchive) -> (String, Vec<(String, String)>) {
 
 #[test]
 fn routes_merge_by_field() {
-    // The capture has the provider's text and stop reason; the export adds
-    // the time, model and usage the capture lacks.
-    let mut captured = answer("captured text");
+    // The capture has the provider's text and stop reason; the export of
+    // the same text adds the time, model and usage the capture lacks.
+    let mut captured = answer("the text");
     captured.stop_reason = Some("end_turn".into());
-    let mut exported = timed(answer("exported text"), 5_000);
+    let mut exported = timed(answer("the text"), 5_000);
     exported.model = Some("model-x".into());
     exported.usage.output = Some(7);
     let inputs = [
@@ -162,9 +162,9 @@ fn newer_export_keeps_dropped_field() {
 fn page_capture_never_overrides_a_field() {
     // Page text outranks nothing, though the capture route outranks exports;
     // it supplies only a field no other route has.
-    let mut page = timed(answer("page text"), 9_000);
+    let mut page = timed(answer("the text"), 9_000);
     page.model = Some("model-from-page".into());
-    let mut exported = timed(answer("exported text"), 5_000);
+    let mut exported = timed(answer("the text"), 5_000);
     exported.stop_reason = Some("end_turn".into());
     let inputs = [
         route_input("page", Route::Capture, page, true),
@@ -183,6 +183,58 @@ fn page_capture_never_overrides_a_field() {
             ),
             "order {order:?}"
         );
+    }
+}
+
+/// A field group comes only from a parse that states the content shown, so
+/// a parse of other text lends nothing to it: the export's time, model and
+/// usage stay with the export's text, which the capture outranks.
+#[test]
+fn a_parse_of_other_text_lends_no_field() {
+    let mut captured = answer("captured text");
+    captured.stop_reason = Some("end_turn".into());
+    let mut exported = timed(answer("exported text"), 5_000);
+    exported.model = Some("model-x".into());
+    exported.usage.output = Some(7);
+    let inputs = [
+        route_input("capture", Route::Capture, captured.clone(), false),
+        route_input("export", Route::Export, exported, false),
+    ];
+    for order in [[0, 1], [1, 0]] {
+        let w = store(&inputs, &order);
+        assert_eq!(shown(&w), captured, "order {order:?}");
+        assert_eq!(routes(&w), ("capture".into(), vec![]), "order {order:?}");
+    }
+}
+
+/// A capture known to be in progress (no stop reason from an origin that
+/// records one) does not supply the content while a finished export of
+/// other text exists, and lends it nothing: the export's whole message is
+/// shown, never the capture's truncated text marked finished by the
+/// export's stop reason.
+#[test]
+fn a_finished_export_outranks_an_in_progress_capture_of_other_text() {
+    let captured = answer("the text cut sh");
+    let mut exported = timed(answer("the text cut short by the capture"), 5_000);
+    exported.stop_reason = Some("end_turn".into());
+    exported.model = Some("model-x".into());
+    let inputs = [
+        route_input("capture", Route::Capture, captured, false),
+        route_input("export", Route::Export, exported.clone(), false),
+    ];
+    for order in [[0, 1], [1, 0]] {
+        let w = store(&inputs, &order);
+        assert_eq!(shown(&w), exported, "order {order:?}");
+        assert_eq!(
+            routes(&w),
+            (input_id("export", Route::Export), vec![]),
+            "order {order:?}"
+        );
+        let in_progress: bool = rusqlite::Connection::open(w.archive.index_db())
+            .unwrap()
+            .query_row("SELECT in_progress FROM message", [], |r| r.get(0))
+            .unwrap();
+        assert!(!in_progress, "order {order:?}");
     }
 }
 
@@ -265,18 +317,24 @@ impl Generated {
     }
 }
 
-/// The shown message by docs/sessions.md steps 1 and 3: each field group is
-/// taken from the highest-precedence reading that has it. The classes of one
-/// case are distinct, so the same-route and content-hash tie-breaks never
-/// apply. Returns the message and the class that supplied its content.
+/// The shown message by docs/sessions.md: the content from the reading not
+/// known to be in progress (no stop reason, and not page text, whose
+/// finish is unknown), then by route precedence; each other field group from
+/// the highest-precedence reading of the same text that has it. The classes
+/// of one case are distinct, so the same-route and content-hash tie-breaks
+/// never apply. Returns the message and the class that supplied its content.
 fn precedence_model(inputs: &[Generated]) -> (Message, Class) {
+    let in_progress = |r: &Generated| !r.stop && !r.class.page_text;
+    let content = inputs
+        .iter()
+        .min_by_key(|r| (in_progress(r), precedence(r.class)))
+        .unwrap();
     let supplier = |has: fn(&Message) -> bool| {
         inputs
             .iter()
-            .filter(|r| has(&r.message()))
+            .filter(|r| r.text == content.text && has(&r.message()))
             .min_by_key(|r| precedence(r.class))
     };
-    let content = supplier(|_| true).unwrap();
     let mut shown = content.message();
     if let Some(r) = supplier(|m| m.at.is_some()) {
         let m = r.message();

@@ -16,8 +16,20 @@ pub(super) struct ComposeMessageParse<'a> {
     pub main: bool,
     pub completion: FinishState,
     pub hash: &'a [u8],
+    /// The hash of the blocks it holds; `None` when it holds none.
+    pub blocks: Option<&'a [u8]>,
     pub has_content: bool,
     pub message: &'a Message,
+}
+
+impl ComposeMessageParse<'_> {
+    /// Whether this parse states the content `main` shows: it holds the
+    /// same blocks, or none. Only such a parse supplies another field group
+    /// to the message `main` shows, so no shown message combines fields of
+    /// statements that said different things.
+    fn agrees_with(&self, main: &Self) -> bool {
+        self.blocks.is_none() || self.blocks == main.blocks
+    }
 }
 
 /// The shown message composed from several parses.
@@ -30,9 +42,21 @@ pub(super) struct Composition {
     pub message: Message,
 }
 
-type FieldOrder<'a> = (bool, Reverse<bool>, u8, FinishState, &'a [u8], &'a str);
+type FieldOrder<'a> = (
+    bool,
+    Reverse<bool>,
+    bool,
+    u8,
+    FinishState,
+    &'a [u8],
+    &'a str,
+);
 
 /// Source precedence after the content's explicit-session preference.
+/// Content known to be in progress ranks after content that is not, ahead
+/// of the route: an origin that records no stop reason gives each of its
+/// parses the state unknown, so ranking finished ahead of unknown there
+/// would make every export outrank its capture.
 fn field_order<'a>(parse: &ComposeMessageParse<'a>, group: FieldGroup) -> FieldOrder<'a> {
     let present = match group {
         FieldGroup::Content => parse.has_content,
@@ -41,6 +65,7 @@ fn field_order<'a>(parse: &ComposeMessageParse<'a>, group: FieldGroup) -> FieldO
     (
         !present,
         Reverse(parse.main),
+        group == FieldGroup::Content && parse.completion == FinishState::InProgress,
         group.rank(parse.route),
         parse.completion,
         parse.hash,
@@ -48,11 +73,13 @@ fn field_order<'a>(parse: &ComposeMessageParse<'a>, group: FieldGroup) -> FieldO
     )
 }
 
-/// Content comes from an explicitly recorded work session.
-/// Each field group otherwise prefers a parse that has a value for it, then
-/// a main session's parse, then the group's route precedence, then
-/// finished before unknown before in-progress, and last by content hash, so
-/// the result never depends on arrival order. `None` without parses.
+/// Content comes from an explicitly recorded work session. Otherwise it
+/// prefers a parse that has content, then a main session's parse, then one
+/// not known to be in progress, then the route precedence, then finished
+/// before unknown before in-progress, and last the content hash, so the
+/// result never depends on arrival order. Each other field group comes from
+/// a parse that states the same content ([`ComposeMessageParse::agrees_with`]),
+/// by the same order without the in-progress rank. `None` without parses.
 pub(super) fn message(
     parses: &[ComposeMessageParse<'_>],
     mut explicit_session: impl FnMut(usize) -> crate::Result<bool>,
@@ -78,15 +105,18 @@ pub(super) fn message(
             }
         }
     }
-    let best =
-        |group: FieldGroup| (0..parses.len()).min_by_key(|&n| field_order(&parses[n], group));
+    let best = |group: FieldGroup| {
+        (0..parses.len())
+            .filter(|&n| parses[n].agrees_with(&parses[main]))
+            .min_by_key(|&n| field_order(&parses[n], group))
+    };
     let mut message = parses[main].message.clone();
     let mut groups = Vec::new();
     for &group in FieldGroup::ALL {
         if group == FieldGroup::Content {
             continue;
         }
-        let winner = best(group).expect("parses are not empty");
+        let winner = best(group).expect("the main parse agrees with itself");
         if winner != main && group.present(parses[winner].message) {
             group.take(&mut message, parses[winner].message);
             groups.push((group, winner));
