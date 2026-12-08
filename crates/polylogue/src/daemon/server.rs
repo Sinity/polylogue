@@ -178,17 +178,21 @@ impl Clients {
     }
 }
 
+/// The calling process as the daemon observes it from the socket peer.
+pub(crate) struct Peer {
+    pub pid: u32,
+    pub evidence: command_surface::CallerEvidence,
+    pub via: command_surface::Via,
+    pub cwd: Option<PathBuf>,
+}
+
 /// The caller's facts as the daemon observes them from the socket peer. The
 /// request contributes only an MCP call's tool call ID, which joins a
 /// matching hook event.
 pub(crate) fn peer(
     stream: &UnixStream,
     supplied: &command_surface::CallerEvidence,
-) -> std::io::Result<(
-    command_surface::CallerEvidence,
-    command_surface::Via,
-    Option<PathBuf>,
-)> {
+) -> std::io::Result<Peer> {
     use std::os::unix::ffi::OsStringExt as _;
     let pid = rustix::net::sockopt::socket_peercred(stream)?
         .pid
@@ -214,7 +218,12 @@ pub(crate) fn peer(
     let cwd = std::fs::read_link(root.join("cwd"))
         .ok()
         .map(|cwd| verified_directory(cwd, variable("PWD").map(PathBuf::from)));
-    Ok((details, via, cwd))
+    Ok(Peer {
+        pid,
+        evidence: details,
+        via,
+        cwd,
+    })
 }
 
 /// What the process `pid` shows of its caller identity: its harness
@@ -328,7 +337,12 @@ fn serve_client(stream: UnixStream, shared: &ServerShared) {
         // Authorship comes from the inspected peer (docs/authorship.md): a
         // peer that cannot be inspected (it has exited, or /proc hides it)
         // is refused, never taken for the operator's command line.
-        let (evidence, via, cwd) = match peer(&out, &caller) {
+        let Peer {
+            pid,
+            evidence,
+            via,
+            cwd,
+        } = match peer(&out, &caller) {
             Ok(peer) => peer,
             Err(error) => {
                 let answer = super::Failure::refused(format!(
@@ -352,6 +366,7 @@ fn serve_client(stream: UnixStream, shared: &ServerShared) {
                 .root
         };
         let checks = crate::wake::Checks {
+            calling_process: Some(pid),
             registry: &d.acts.claude_sessions(),
             host: &d.acts.inbox_host(),
             root_of: &root_of,

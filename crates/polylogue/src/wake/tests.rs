@@ -3,10 +3,22 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 
 /// A Claude Code registry with this test process as the harness process
-/// running `s1`, and the host that checks records against this process.
+/// running `s1`, the host that checks records against this process, and a
+/// child of this process as the calling process.
 struct Fixture {
     dir: tempfile::TempDir,
     me: ProcessIdentity,
+    child: Child,
+}
+
+/// A process this test process started, so it descends from it.
+struct Child(std::process::Child);
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 impl Fixture {
@@ -14,7 +26,18 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("sessions")).unwrap();
         let me = crate::live_events::live_identity(std::process::id()).unwrap();
-        Self { dir, me }
+        let child = Child(
+            std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .unwrap(),
+        );
+        Self { dir, me, child }
+    }
+
+    /// The pid of a process descending from this test process.
+    fn descendant(&self) -> u32 {
+        self.child.0.id()
     }
 
     fn registry(&self) -> std::path::PathBuf {
@@ -38,6 +61,17 @@ impl Fixture {
         via: command_surface::Via,
         root_of: &dyn Fn(&SessionId) -> Option<ProcessIdentity>,
     ) -> Wake {
+        self.decide_from(self.descendant(), caller, via, root_of)
+    }
+
+    /// As the calling process `calling_process` would be decided.
+    fn decide_from(
+        &self,
+        calling_process: u32,
+        caller: &CallerEvidence,
+        via: command_surface::Via,
+        root_of: &dyn Fn(&SessionId) -> Option<ProcessIdentity>,
+    ) -> Wake {
         let identity = |pid: u32| crate::live_events::live_identity(pid);
         let host = crate::inbox::Host {
             identity: &identity,
@@ -52,6 +86,7 @@ impl Fixture {
             None,
             &authorship,
             &Checks {
+                calling_process: Some(calling_process),
                 registry: &self.registry(),
                 host: &host,
                 root_of,
@@ -218,4 +253,125 @@ fn a_codex_session_is_named_by_its_recorded_root() {
         f.decide(&caller, command_surface::Via::Mcp, &no_roots),
         Wake::Refused(_)
     ));
+}
+
+/// `CLAUDE_PID` may say where the harness process is, never be the
+/// evidence: a caller with no harness ancestor (reparented to init, or whose
+/// parent exited) naming a live harness process in it is refused, though
+/// the harness's record names the session; a process that really descends
+/// from that harness process passes on the same claim.
+#[test]
+fn a_harness_process_named_by_a_variable_must_be_an_ancestor() {
+    let f = Fixture::new();
+    f.runs("s1");
+    let claimed = command_surface::select(
+        &variables(&[
+            ("CLAUDE_CODE_SESSION_ID", "s1"),
+            ("CLAUDE_PID", &f.me.pid.to_string()),
+        ]),
+        &[],
+        false,
+        Some("cron.service".into()),
+    );
+    assert_eq!(claimed.harness_pid, Some(f.me.pid));
+    // This test process's parent does not descend from this test process.
+    let stranger = std::os::unix::process::parent_id();
+    assert!(matches!(
+        f.decide_from(stranger, &claimed, command_surface::Via::Cli, &no_roots),
+        Wake::Refused(why) if why.contains(&format!("the harness process {} is not among the calling process's ancestors", f.me.pid))
+    ));
+    assert_eq!(
+        f.decide(&claimed, command_surface::Via::Cli, &no_roots),
+        Wake::Agent("claude-code:s1".into())
+    );
+}
+
+/// The decision for an MCP call `tool` from a child of this test process,
+/// whose harness process (this test process) recorded `events` in its hook
+/// spool.
+fn decide_hooked(
+    f: &Fixture,
+    variables: BTreeMap<String, OsString>,
+    harness: &str,
+    events: &[serde_json::Value],
+    root_of: &dyn Fn(&SessionId) -> Option<ProcessIdentity>,
+) -> (String, Wake) {
+    let spool = tempfile::tempdir().unwrap();
+    let path = spool
+        .path()
+        .join(format!("{}-{}-{}.ndjson", f.me.boot, f.me.pid, f.me.start));
+    let lines: String = events.iter().map(|event| format!("{event}\n")).collect();
+    std::fs::write(&path, lines).unwrap();
+    let open_calls = crate::hook::open_calls::OpenCalls::new(spool.path().into());
+    let mut caller = command_surface::select(
+        &variables,
+        &[(f.me.pid, command_surface::Harness::new(harness).unwrap())],
+        false,
+        Some("run-p1-i2.scope".into()),
+    );
+    caller.tool_call_id = Some("toolu_1".into());
+    let identity = |pid: u32| crate::live_events::live_identity(pid);
+    let host = crate::inbox::Host {
+        identity: &identity,
+        booted_ms: Some(1_000),
+        uid: rustix::process::geteuid().as_raw(),
+        socket_dirs: Vec::new(),
+        deadline: std::time::Duration::from_secs(1),
+    };
+    let call = crate::operation::Caller::from_peer(
+        &open_calls,
+        &Checks {
+            calling_process: Some(f.descendant()),
+            registry: &f.registry(),
+            host: &host,
+            root_of,
+        },
+        &caller,
+        command_surface::Via::Mcp,
+        polylogue_store::cancellation::Cancellation::default(),
+    );
+    (call.authorship.author.to_string(), call.wake)
+}
+
+/// A Claude Code subagent's tool call runs in its parent session's process:
+/// the registry record of that process names the parent, the hook's record
+/// of the call names the subagent, and the subagent is an identified local
+/// agent on that evidence.
+#[test]
+fn a_claude_code_subagent_of_an_identified_session_may_wake() {
+    let f = Fixture::new();
+    f.runs("p1");
+    let event = serde_json::json!({"harness_pid": f.me.pid, "harness_start": f.me.start,
+        "provider": "claude-code", "event": "PreToolUse", "session_id": "p1",
+        "payload": {"tool_use_id": "toolu_1", "agent_id": "a1"}});
+    let (author, wake) = decide_hooked(
+        &f,
+        variables(&[("CLAUDECODE", "1"), ("CLAUDE_CODE_SESSION_ID", "p1")]),
+        "claude-code",
+        &[event],
+        &no_roots,
+    );
+    assert_eq!(author, "agent:claude-code:agent-a1");
+    assert_eq!(wake, Wake::Agent("claude-code:agent-a1".into()));
+}
+
+/// A Codex subagent thread's tool call runs in the process the parent
+/// thread's recorded hook events name; its own thread is its author.
+#[test]
+fn a_codex_subagent_of_an_identified_session_may_wake() {
+    let f = Fixture::new();
+    let me = f.me.clone();
+    let rooted = move |session: &SessionId| (session.to_string() == "codex:p1").then(|| me.clone());
+    let event = serde_json::json!({"harness_pid": f.me.pid, "harness_start": f.me.start,
+        "provider": "codex", "event": "PreToolUse", "session_id": "p1",
+        "payload": {"tool_use_id": "toolu_1", "agent_id": "sub1"}});
+    let (author, wake) = decide_hooked(
+        &f,
+        variables(&[("CODEX_THREAD_ID", "p1")]),
+        "codex",
+        &[event],
+        &rooted,
+    );
+    assert_eq!(author, "agent:codex:sub1");
+    assert_eq!(wake, Wake::Agent("codex:sub1".into()));
 }

@@ -19,10 +19,15 @@
 //!   live process the harness's own record names as running that session:
 //!   for Claude Code its per-process registry record, checked as the inbox
 //!   checks it; for other harnesses the process the session's recorded hook
-//!   events name. A harness variable set by a script, or by a shell the
-//!   gateway runs, names no such process.
+//!   events name. The harness process must be an ancestor of the calling
+//!   process as `/proc` shows it now: a harness variable (`CLAUDE_PID`, a
+//!   session variable) may say where to look, never be the evidence. A
+//!   subagent's call runs in its parent session's process, so that
+//!   process's record names the parent, and the harness's hook record of
+//!   the call names the subagent.
 //! - Anything else is refused with the reason, and so is any request over
 //!   HTTP, from the browser extension or from the desktop application.
+use crate::hook::open_calls::HookCall;
 use command_surface::{CallerEvidence, HookIdentity};
 use polylogue_model::authorship::{Authorship, Channel as Via};
 use polylogue_model::live::ProcessIdentity;
@@ -35,6 +40,9 @@ mod tests;
 
 /// What a caller's claim is checked against.
 pub(crate) struct Checks<'a> {
+    /// The calling process as the transport observed it (the socket's
+    /// peer), whose ancestors are read from `/proc`.
+    pub calling_process: Option<u32>,
     /// Claude Code's per-process registry.
     pub registry: &'a Path,
     pub host: &'a crate::inbox::Host<'a>,
@@ -42,12 +50,12 @@ pub(crate) struct Checks<'a> {
     pub root_of: &'a dyn Fn(&SessionId) -> Option<ProcessIdentity>,
 }
 
-/// Whether the caller whose process showed `caller`, with the hook identity
-/// `hook` its harness recorded for the call and the computed `authorship`,
-/// may wake or start a session.
+/// Whether the caller whose process showed `caller`, with the open tool
+/// call `hook` its harness recorded for the call and the computed
+/// `authorship`, may wake or start a session.
 pub(crate) fn decide(
     caller: &CallerEvidence,
-    hook: Option<&HookIdentity>,
+    hook: Option<&HookCall>,
     authorship: &Authorship,
     checks: &Checks<'_>,
 ) -> Wake {
@@ -79,21 +87,36 @@ fn operator(caller: &CallerEvidence) -> Wake {
 /// call, the session whose process runs it).
 fn agent(
     caller: &CallerEvidence,
-    hook: Option<&HookIdentity>,
+    hook: Option<&HookCall>,
     session: &SessionId,
     checks: &Checks<'_>,
 ) -> Wake {
     let refused = |why: &str| Wake::Refused(format!("{session}: {why}"));
+    // Gathering takes the harness process from `CLAUDE_PID` when it finds
+    // no harness ancestor (a caller reparented to init, or whose parent
+    // exited); only an observed ancestor counts.
     let Some(pid) = caller.harness_pid else {
         return refused(
             "no harness process among the caller's ancestors runs it; a harness variable alone is a claim",
         );
     };
-    // A subagent's call runs in its parent session's process; the hook
-    // identity the harness recorded for the call names that session.
+    if !checks
+        .calling_process
+        .is_some_and(|process| descends_from(process, pid))
+    {
+        return refused(&format!(
+            "the harness process {pid} is not among the calling process's ancestors; a harness variable alone is a claim"
+        ));
+    }
+    // A subagent's call runs in its parent session's process; the harness's
+    // hook record of the call names the subagent and that process's
+    // session.
     let running = hook
-        .filter(|hook| hook.harness_pid == pid && hook_author(hook).as_ref() == Some(session))
-        .and_then(|hook| SessionId::parse(&hook.session.to_string()).ok())
+        .filter(|hook| {
+            hook.identity.harness_pid == pid
+                && hook_author(&hook.identity).as_ref() == Some(session)
+        })
+        .and_then(|hook| SessionId::parse(&hook.process_session.to_string()).ok())
         .unwrap_or_else(|| session.clone());
     let named = if running.origin().as_str() == crate::hook::Harness::ClaudeCode.origin() {
         crate::inbox::record(checks.registry, pid, checks.host)
@@ -109,6 +132,26 @@ fn agent(
             "the harness process {pid} among the caller's ancestors is not recorded by its harness as running {running}"
         ))
     }
+}
+
+/// Whether `ancestor` is an ancestor of the live process `process`, by the
+/// parents `/proc` shows now.
+fn descends_from(process: u32, ancestor: u32) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pid = process;
+    while pid > 1 && seen.insert(pid) {
+        let Some(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|line| crate::live_events::parse_stat(&line))
+        else {
+            return false;
+        };
+        if stat.ppid == ancestor {
+            return true;
+        }
+        pid = stat.ppid;
+    }
+    false
 }
 
 /// The session a hook identity makes the author: a subagent's own, or the
