@@ -14,7 +14,7 @@ Polylogue is the working memory the operator and his agents share: an agent star
 - **Archived text is data, with its source.** Authored text is quoted, never summarised; transcript text is fenced and marked; an agent's "tests pass" is its claim, never a fact ([Trust rendering](#trust-rendering)).
 - **Prepared, delivered and used are different facts.** Two sends of equal bytes are two deliveries. Reopening a session in its own harness (`resume`) is not continuing its work in a new session (`resume --in`), and the two are recorded differently.
 - **Harnesses keep their own model loops.** Polylogue never runs an agent loop and makes no model calls to build context.
-- **`send` is what pokes a session.** It reaches a running session at its next hook event and resumes one ended session named alone through the harness's own resume command ([session-control.md#send](session-control.md#send)).
+- **`send` is what pokes a session.** It reaches a running session at its next hook event, starts a turn at once in an idle Claude Code session through its inbox, and resumes one ended session named alone through the harness's own resume command ([session-control.md#send](session-control.md#send)).
 - **Polylogue records what happened; it does not coordinate.** It does not lock, assign or schedule work. Sending, answering and interrupting are explicit acts by an author.
 - **What it knows comes from what Polylogue captures:** transcripts, hook lines and process observations. Polylogue recognises no job runner by name: launched commands are seen in transcripts, by the process watcher of a live session and through the `script:<unit>` author ([annotations.md](annotations.md#authorship)).
 - **No arbitrary limits; hooks fail open.** No fixed look-back, no "first ten tool calls" window, no fixed count of recent sessions. A hook never blocks or fails its harness.
@@ -135,7 +135,7 @@ Example: {"arguments":{"selection":"self","steps":[{"verb":"note","text":"Catalo
 
 ```
 Everything polylogue_write does, plus acts that reach live sessions, web chats and paid providers. Each act is recorded; a sent message cannot be taken back. Post into web chats only on the operator's word. Steps add:
-  send(text, about?, attach?) send text to each session: a running one gets it at its next tool call or prompt, one ended session is resumed with it, and a web chat turn waits for the operator's approval.
+  send(text, about?, attach?) send text to each session: a running one gets it at its next tool call or prompt (an idle Claude Code session at once, through its inbox), one ended session is resumed with it, and a web chat turn waits for the operator's approval.
   answer(value, reason?, standing?) allow or deny what a session is waiting for.
   interrupt() stop a session's current turn.
   resume(in?, at?, cwd?, stop_source?) reopen a session where it ran, or with `in` continue its work in a new session of another harness.
@@ -204,7 +204,7 @@ polylogue_read  {"arguments": {"selection": "tool_calls where outcome:error sinc
 polylogue_write {"arguments": {"selection": "self", "steps": [{"verb": "note", "text": "flaky because the clock is real", "as": "finding", "evidence": "tool:codex:019d0f2a#call_7"}]}}
 ```
 
-Agents with a shell may use the CLI, which is the same grammar with equally instructive refusals: `polylogue 'flaky attachment test' brief`, `polylogue self resume --in codex`. Agents write findings with evidence, decisions with scope and claims with a check ([annotations.md#checked-claims](annotations.md#checked-claims)); bring in a batch of annotations through `import` of annotation lines ([annotations.md#annotation-lines](annotations.md#annotation-lines)); message peers with `send`; and hand work to another harness with `resume --in`.
+Agents with a shell may use the CLI, which is the same grammar with equally instructive refusals: `polylogue 'flaky attachment test' brief`, `polylogue self resume --in codex`. A CLI call is authored by the session of the process it runs in, so under Claude Code a subagent's CLI writes and sends are its parent session's, and replies to them reach the parent; over MCP they are the subagent's own ([annotations.md](annotations.md#how-each-channel-decides)). Agents write findings with evidence, decisions with scope and claims with a check ([annotations.md#checked-claims](annotations.md#checked-claims)); bring in a batch of annotations through `import` of annotation lines ([annotations.md#annotation-lines](annotations.md#annotation-lines)); message peers with `send`; and hand work to another harness with `resume --in`.
 
 ### Reading and writing pages
 

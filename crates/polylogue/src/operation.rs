@@ -45,7 +45,8 @@ impl Caller {
         stop: Cancellation,
     ) -> Self {
         // `self` names the session the call is the author of: a subagent's
-        // call is the subagent's, not the process's starting session.
+        // call that names its tool call (every MCP call) is the subagent's,
+        // not the process's starting session.
         let called = open_calls.author(evidence, via);
         let authorship: Authorship = called.authorship.into();
         let wake = crate::wake::decide(evidence, called.hook.as_ref(), &authorship, checks);

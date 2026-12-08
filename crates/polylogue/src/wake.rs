@@ -19,8 +19,10 @@
 //!   process as `/proc` shows it now: a harness variable (`CLAUDE_PID`, a
 //!   session variable) may say where to look, never be the evidence. A
 //!   subagent's call runs in its parent session's process, so that
-//!   process's record names the parent, and the harness's hook record of
-//!   the call names the subagent.
+//!   process's record names the parent; when the call carries its tool-call
+//!   ID (every MCP call), the harness's hook record of the call names the
+//!   subagent. A Claude Code command line carries none, so it is decided,
+//!   and authored, as the parent session.
 //! - Anything else is refused with the reason, and so is any request over
 //!   HTTP, from the browser extension or from the desktop application.
 //!
@@ -112,7 +114,8 @@ fn agent(
     }
     // A subagent's call runs in its parent session's process; the harness's
     // hook record of the call names the subagent and that process's
-    // session.
+    // session. Without a hook call (a Claude Code command line, which
+    // carries no tool-call ID) `session` is already the process's session.
     let running = hook
         .filter(|hook| {
             hook.identity.harness_pid == pid
