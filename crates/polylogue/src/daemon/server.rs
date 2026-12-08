@@ -447,6 +447,12 @@ pub fn serve(
     let root = &startup.config.archive;
     let mut engine = startup.engine.clone();
     engine.captures = run.captures;
+    // Held until the daemon has stopped: the spools belong to one archive.
+    let _state = run
+        .captures
+        .then(|| super::state_lock::take(&engine.state_dir(), root))
+        .transpose()
+        .map_err(ServeFailure::Start)?;
     let runtime = service::start_with_prepared_index(
         Arc::clone(&startup.config),
         engine,

@@ -1,5 +1,7 @@
 """The installed aliases, archive command and MCP reach the owned user unit,
-and an installed hook records a repository's identity without the user's git."""
+a second declared archive's unit serves beside it from its own state
+directory, and an installed hook records a repository's identity without the
+user's git."""
 import json
 import os
 from pathlib import Path
@@ -9,16 +11,18 @@ import sys
 import time
 import tomllib
 
-profile, expected_pid = Path(sys.argv[1]), int(sys.argv[2])
-expected = json.loads(Path(sys.argv[3]).read_text())
-git_fixture = Path(sys.argv[4])
+profile, expected_pid, second_pid = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+expected = json.loads(Path(sys.argv[4]).read_text())
+git_fixture = Path(sys.argv[5])
 process = Path("/proc") / str(expected_pid)
 environment = dict(
     entry.split(b"=", 1)
     for entry in (process / "environ").read_bytes().split(b"\0") if entry
 )
+# The wrapper leaves XDG_STATE_HOME to its caller; each archive's
+# polylogue.toml names its own state home under it.
 for name, path in expected.items():
-    if name != "archive":
+    if name not in ("archive", "second", "XDG_STATE_HOME"):
         assert environment[name.encode()].decode() == path, (name, environment)
 argv = (process / "cmdline").read_bytes().split(b"\0")
 assert argv[argv.index(b"--archive") + 1].decode() == expected["archive"], argv
@@ -29,7 +33,56 @@ while not Path(expected["archive"], "index", "index.db").is_file():
     assert time.monotonic() < deadline, sorted(os.listdir(expected["archive"]))
     time.sleep(0.1)
 config = Path(os.fsdecode(argv[argv.index(b"--config") + 1]))
-assert tomllib.loads(config.read_text())["archive"] == expected["archive"]
+deployment = tomllib.loads(config.read_text())
+assert deployment["archive"] == expected["archive"], deployment
+# The default archive keeps the state home it has always used.
+main_state = Path(expected["XDG_STATE_HOME"])
+assert deployment["state_home"] == str(main_state), deployment
+
+
+def holder(state_home):
+    """The archive recorded by the daemon that holds this state directory."""
+    return (state_home / "polylogue" / "daemon.lock").read_text().splitlines()[1]
+
+
+second_state = Path(expected["XDG_STATE_HOME"], "polylogue-archives", "polylogue-second")
+deadline = time.monotonic() + 30
+while not ((main_state / "polylogue" / "daemon.lock").is_file() and (second_state / "polylogue" / "daemon.lock").is_file()):
+    assert time.monotonic() < deadline, list(Path(expected["XDG_STATE_HOME"]).rglob("*"))
+    time.sleep(0.1)
+assert holder(main_state) == expected["archive"], holder(main_state)
+assert holder(second_state) == expected["second"], holder(second_state)
+second = subprocess.run(
+    [str(profile / "polylogue-second"), "--json", "status"],
+    check=True, capture_output=True, timeout=30,
+)
+answer = json.loads(second.stdout)
+assert answer["outcome"] == "ok" and answer["value"]["pid"] == second_pid, answer
+assert answer["value"]["archive"] == expected["second"], answer
+
+
+def existing_state_is_read():
+    """The token, collector progress and unread hook line placed before the
+    first start, in the state directory earlier versions used, are what
+    the default archive's daemon reads."""
+    deadline = time.monotonic() + 60
+    while True:
+        status = json.loads(subprocess.run(
+            [str(profile / "polylogue"), "--json", "status"],
+            check=True, capture_output=True, timeout=30,
+        ).stdout)
+        counts = status["value"]["files"]["counts"] if status["value"].get("files") else []
+        read = [c for c in counts if c["origin"] == "hook-spool" and c["state"] == "read"]
+        if read and read[0]["count"] >= 1:
+            break
+        assert time.monotonic() < deadline, status
+        time.sleep(0.5)
+    notes = status["notes"]
+    assert not any("not authorized" in note for note in notes), notes
+    assert "Drive declined to serve 1 AI Studio prompt revision" in notes, notes
+
+
+existing_state_is_read()
 for name in ("polylogue", "plg", "plog", "polylogue-main"):
     status = subprocess.run(
         [str(profile / name), "--json", "status"],

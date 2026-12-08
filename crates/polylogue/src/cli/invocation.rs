@@ -36,11 +36,12 @@ pub(crate) enum Deployment {
     AuthTokenFile,
     TlsCert,
     TlsKey,
+    StateHome,
 }
 
 /// The global options. The clap command tree, the scan and the request
 /// envelope are built from this table.
-pub(crate) const GLOBAL_OPTIONS: [GlobalOption; 12] = [
+pub(crate) const GLOBAL_OPTIONS: [GlobalOption; 13] = [
     GlobalOption {
         name: "json",
         value: None,
@@ -113,6 +114,12 @@ pub(crate) const GLOBAL_OPTIONS: [GlobalOption; 12] = [
         help: "HTTP TLS private key (PEM)",
         owner: Owner::Deployment(Deployment::TlsKey),
     },
+    GlobalOption {
+        name: "state-home",
+        value: Some("DIR"),
+        help: "Directory holding Polylogue's state directory (spools, collector state), in place of $XDG_STATE_HOME",
+        owner: Owner::Deployment(Deployment::StateHome),
+    },
 ];
 
 impl GlobalOption {
@@ -145,6 +152,7 @@ impl Deployment {
             Self::AuthTokenFile => overrides.auth_token_file = Some(value.into()),
             Self::TlsCert => overrides.tls_cert = Some(value.into()),
             Self::TlsKey => overrides.tls_key = Some(value.into()),
+            Self::StateHome => overrides.state_home = Some(value.into()),
             Self::Listen => {
                 overrides.listen = Some(
                     value

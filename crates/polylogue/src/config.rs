@@ -372,6 +372,7 @@ struct DeploymentFile {
     /// and its neighbouring files resolve.
     base: PathBuf,
     http: HttpFile,
+    state_home: Option<PathBuf>,
 }
 /// A client's configuration extended with what only the daemon and the
 /// commands that run the engine here need.
@@ -392,6 +393,7 @@ pub struct Overrides {
     pub auth_token_file: Option<PathBuf>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    pub state_home: Option<PathBuf>,
 }
 impl Overrides {
     pub fn config_path(&self, paths: &Paths, cwd: &Path) -> PathBuf {
@@ -405,6 +407,9 @@ impl Overrides {
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     archive: Option<PathBuf>,
+    /// The directory Polylogue's state directory is under, in place of
+    /// `$XDG_STATE_HOME`.
+    state_home: Option<PathBuf>,
     http: Option<HttpFile>,
     day: Option<DayFile>,
 }
@@ -580,6 +585,7 @@ impl Client {
                 cwd,
                 base,
                 http: file.http.unwrap_or_default(),
+                state_home: file.state_home,
             },
         })
     }
@@ -615,6 +621,7 @@ impl Startup {
             cwd,
             base,
             http,
+            state_home,
         } = client.deployment.clone();
         let listen = process
             .environment
@@ -715,6 +722,22 @@ impl Startup {
             };
             let dir = setting.resolve(&client.paths.home, &tool_dirs, tool_setting);
             tool_dirs.insert(variable.to_string(), dir);
+        }
+        // `--state-home`, then the deployment file's `state_home`, in place
+        // of `$XDG_STATE_HOME`: a deployment's own value beats the session's
+        // variable, and a caller's flag beats both.
+        if let Some(state_home) = overrides
+            .state_home
+            .map(|path| absolute(path, &cwd))
+            .or_else(|| state_home.map(|path| absolute(path, &base)))
+        {
+            tool_dirs.insert(
+                polylogue_sources::origin::Root::STATE
+                    .env
+                    .expect("the state root has a variable")
+                    .to_owned(),
+                state_home,
+            );
         }
         let notices = NoticeDeployment::read(&base.join("notices.toml"))?;
         let prices_error = install_prices(&base.join("prices.toml"));
@@ -855,6 +878,7 @@ impl Client {
                 cwd: config.paths.home.clone(),
                 base: config.paths.config.join("polylogue"),
                 http: HttpFile::default(),
+                state_home: None,
             },
         }
     }

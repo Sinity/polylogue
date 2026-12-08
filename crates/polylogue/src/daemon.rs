@@ -23,6 +23,7 @@ pub(crate) mod schema;
 pub(crate) mod scope;
 pub mod server;
 pub mod service;
+pub mod state_lock;
 pub(crate) mod storage_stop;
 pub(crate) mod verbs;
 mod verify;

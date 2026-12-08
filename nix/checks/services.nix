@@ -16,7 +16,24 @@ let
     XDG_STATE_HOME = "${special}/state";
     XDG_CACHE_HOME = "${special}/cache";
     archive = "${special}/archive";
+    second = "${special}/second archive";
   };
+  # The default archive keeps the state directory an installation has always
+  # used; an upgrade must read the token, collector progress and unread spool
+  # lines already there.
+  mainLock = "${expected.XDG_STATE_HOME}/polylogue/daemon.lock";
+  existingState = pkgs.writeShellScript "polylogue-existing-state" ''
+    set -eu
+    state=${pkgs.lib.escapeShellArg "${expected.XDG_STATE_HOME}/polylogue"}
+    mkdir -p "$state/drive/ai-studio"
+    printf '{}' > "$state/drive/token.json"
+    printf '%s' '{"version":1,"accepted":{},"undownloadable_revisions":{"prompt":{"revision":"2026-01-01T00:00:00Z"}}}' \
+      > "$state/drive/ai-studio/.revisions.json"
+    # An unread hook line, written where hooks wrote before this version.
+    printf '%s' '{"session_id":"0b6f8e2a-4c1d-4e3f-9a8b-7c6d5e4f3a2b","hook_event_name":"SessionStart","source":"startup","cwd":"${home}"}' \
+      | ${home}/.nix-profile/bin/polylogue --state-home ${pkgs.lib.escapeShellArg expected.XDG_STATE_HOME} internal hook SessionStart --harness claude-code
+    test -n "$(find "$state/hooks" -name '*.ndjson')"
+  '';
   expectedFile = pkgs.writeText "polylogue-service-paths.json" (builtins.toJSON expected);
   # A one-commit repository with an origin remote, made at build time: the
   # guest has no git of its own. `root` holds the commit the hook must report.
@@ -68,8 +85,17 @@ pkgs.testers.runNixOSTest {
         services.polylogue = {
           enable = true;
           package = polylogue;
+          # Started by the test once the existing state is in place.
+          autoStart = false;
+          defaultArchive = "main";
+          # Two declared archives start together; each reads its own state
+          # directory, so both serve (docs/installing.md, several archives).
           archives.main = {
             path = expected.archive;
+            settings.http.listen = "127.0.0.1:0";
+          };
+          archives.second = {
+            path = expected.second;
             settings.http.listen = "127.0.0.1:0";
           };
         };
@@ -81,13 +107,34 @@ pkgs.testers.runNixOSTest {
     machine.start()
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("user@1000.service")
+    machine.wait_for_unit("home-manager-alice.service")
     systemctl = "runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user"
+    machine.succeed("runuser -u alice -- ${existingState}")
+    machine.succeed(systemctl + " start polylogue-main.service polylogue-second.service")
     machine.wait_until_succeeds(systemctl + " is-active polylogue-main.service")
+    machine.wait_until_succeeds(systemctl + " is-active polylogue-second.service")
     pid = int(machine.succeed(systemctl + " show --value --property=MainPID polylogue-main.service"))
+    second = int(machine.succeed(systemctl + " show --value --property=MainPID polylogue-second.service"))
     try:
-        machine.succeed("runuser -u alice -- ${pkgs.python3}/bin/python3 ${./services.py} ${pkgs.lib.escapeShellArg "${home}/.nix-profile/bin"} " + str(pid) + " ${expectedFile} ${gitFixture}")
-    finally:
+        machine.succeed("runuser -u alice -- ${pkgs.python3}/bin/python3 ${./services.py} ${pkgs.lib.escapeShellArg "${home}/.nix-profile/bin"} " + str(pid) + " " + str(second) + " ${expectedFile} ${gitFixture}")
+        # Neither unit was restarted: both still run their first process.
+        for unit, main in (("polylogue-main", pid), ("polylogue-second", second)):
+            machine.succeed("test $(" + systemctl + " show --value --property=NRestarts " + unit + ".service) = 0")
+            machine.succeed("test -e /proc/" + str(main))
+        # A scratch daemon started through the installed command while the
+        # unit is down holds its state directory; the unit's start is
+        # refused, and it recovers by itself once the scratch daemon stops.
         machine.succeed(systemctl + " stop polylogue-main.service")
+        machine.succeed("runuser -u alice -- sh -c '${home}/.nix-profile/bin/polylogue-main --archive ${home}/scratch daemon > ${home}/scratch.log 2>&1 & echo $! > ${home}/scratch.pid'")
+        machine.wait_until_succeeds("sed -n 2p ${pkgs.lib.escapeShellArg mainLock} | grep -qx ${home}/scratch")
+        machine.succeed(systemctl + " start --no-block polylogue-main.service")
+        machine.wait_until_succeeds("test $(" + systemctl + " show --value --property=NRestarts polylogue-main.service) -ge 1")
+        machine.succeed("kill $(cat ${home}/scratch.pid)")
+        machine.wait_until_succeeds(systemctl + " is-active polylogue-main.service", timeout=120)
+        machine.wait_until_succeeds("sed -n 2p ${pkgs.lib.escapeShellArg mainLock} | grep -qxF ${pkgs.lib.escapeShellArg expected.archive}")
+        pid = int(machine.succeed(systemctl + " show --value --property=MainPID polylogue-main.service"))
+    finally:
+        machine.succeed(systemctl + " stop polylogue-main.service polylogue-second.service")
     machine.fail("test -e /proc/" + str(pid))
     machine.succeed("test $(" + systemctl + " show --value --property=ExecMainStatus polylogue-main.service) = 0")
   '';

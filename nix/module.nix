@@ -11,7 +11,7 @@ let
   deployment = import ./lib/deployment.nix { inherit lib pkgs packageFor; };
   selected = deployment.defaultArchive cfg;
   wrappers = lib.mapAttrs (
-    _: archive:
+    name: archive:
     deployment.wrapper {
       name = archive.command;
       package = cfg.package;
@@ -20,6 +20,7 @@ let
       configHome = cfg.configHome;
       dataHome = cfg.dataHome;
       stateHome = cfg.stateHome;
+      default = name == selected;
       cacheHome = cfg.cacheHome;
       runtimeDir = "/run/${archive.command}";
     }

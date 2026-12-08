@@ -96,9 +96,15 @@ let
     ) "Primary Polylogue archives obtain their logical day from Sinex; omit settings.day.";
     stripNulls (
       {
-        polylogue = archive.settings // {
-          archive = archive.path;
-        };
+        polylogue =
+          archive.settings
+          // {
+            archive = archive.path;
+          }
+          # Set by the wrappers: each archive's own state directory.
+          // lib.optionalAttrs ((archive.stateHome or null) != null) {
+            state_home = archive.stateHome;
+          };
         notices = archive.notices;
       }
       // lib.optionalAttrs (archive.sinex != null) { sinex = archive.sinex; }
@@ -135,6 +141,12 @@ in
   };
   # The installed name is stable across configuration changes. Services use
   # that profile path and put only the application in their restart trigger.
+  # Each archive's spools and collector state are its own: the default
+  # archive's polylogue.toml names stateHome itself, where an installation
+  # has always kept them, and each additional archive's names
+  # stateHome/polylogue-archives/COMMAND. A caller's `--state-home`, after
+  # the wrapper's arguments, overrides it (docs/installing.md, several
+  # archives on one machine).
   wrapper =
     {
       name,
@@ -144,6 +156,8 @@ in
       configHome,
       dataHome,
       stateHome,
+      # The default archive keeps stateHome; additional archives take their own.
+      default,
       cacheHome,
       runtimeDir,
     }:
@@ -151,7 +165,6 @@ in
       export HOME=${lib.escapeShellArg home}
       export XDG_CONFIG_HOME=${lib.escapeShellArg configHome}
       export XDG_DATA_HOME=${lib.escapeShellArg dataHome}
-      export XDG_STATE_HOME=${lib.escapeShellArg stateHome}
       export XDG_CACHE_HOME=${lib.escapeShellArg cacheHome}
       # Repository identity and commit capture run git. The caller's git
       # comes first; a service's minimal PATH or a shell without git falls
@@ -167,6 +180,13 @@ in
             export XDG_RUNTIME_DIR=${lib.escapeShellArg runtimeDir}
           ''
       }
-      exec -a "$0" ${lib.getExe package} --archive ${lib.escapeShellArg archive.path} --config ${configDirectory archive}/polylogue/polylogue.toml "$@"
+      exec -a "$0" ${lib.getExe package} --archive ${lib.escapeShellArg archive.path} --config ${
+        configDirectory (
+          archive
+          // {
+            stateHome = if default then stateHome else "${stateHome}/polylogue-archives/${name}";
+          }
+        )
+      }/polylogue/polylogue.toml "$@"
     '';
 }

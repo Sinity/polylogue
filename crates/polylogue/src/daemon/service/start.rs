@@ -448,6 +448,7 @@ pub(crate) fn start_with_prepared_index(
     let worker_events = runtime.worker_events.clone();
     let paths = crate::live_events::Paths {
         spool: settings.spool_dir(polylogue_sources::hook_spool::ORIGIN),
+        record: settings.captures,
         claude_sessions: runtime.daemon.acts.claude_sessions(),
         codex_socket: runtime.daemon.acts.codex(),
         codex_reach: runtime.daemon.acts.codex_reach(),
