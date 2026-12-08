@@ -191,9 +191,10 @@ A transform is a step after `|` inside a query. Transforms apply in the order wr
 - **Links between sessions have no time of their own**, so `session_links` reads in the order of their identity: parent, child, kind, `reason`, branch point, spawning call. A parent's links are listed together, and an index holds that order. To see recent lineage first, sort by the parent's activity, which sorts the links it reads.
 - **Key first.** A page of a unit's rows is read in two steps: the selection's keys and order values are ordered and paged, then only the page's rows are read. Sorting and paging touch keys, never the columns of rows off the page.
 - For tool-call queries, a named session resolves to one indexed session key.
-- **Cursors** (`--cursor`) hold the last row's total order key, the index instance, and the identity of the recorded run. The run holds the original query, a resolved clock, a random seed, the definitions and options, and the first page's read position. A continuation uses those recorded definitions and options. It checks that the index, read authority, and ranking context still agree, and skips the optional population count. Cursors are opaque and integrity-checked.
+- **Cursors** (`--cursor`) hold one row's total order key, which side of that row the page lies on, the row offset, the index instance, and the identity of the recorded run. The run holds the original query, a resolved clock, a random seed, the definitions and options, and the first page's read position. A continuation uses those recorded definitions and options. It checks that the index, read authority, and ranking context still agree, and skips the optional population count. Cursors are opaque and integrity-checked.
 - **Continuation is by key,** never by offset, and no read transaction is held between pages. When the archive changes between pages, no row whose key did not change is skipped or repeated, and `notes` say "the archive changed since the first page", listing rows that moved before the cursor's position.
 - **Refusals:** a cursor from another query is `invalid_query`; one from an earlier index instance, a ranked cursor after a vector write, or a cursor whose semantic ranking became available or unavailable since its first page, is `stale_cursor`, never restarted silently. Only the page size may change between pages.
+- **A page goes both ways.** A page of rows carries `next`, the cursor of the page after it, and `previous`, the cursor of the page before it; either is used with the same request. The page read with `previous` ends just before the first row of the page that gave it, so going back shows the page that was shown, and it carries its own `previous` and `next`. `previous` is null on the first page. `offset` is the number of rows the listing showed before the page's first row (0 on the first page), counted as the pages were read: it is exact while the archive does not change between pages, and after a change it still says how many rows the pages before this one showed. No client keeps the cursors it has passed. A paged measure is read forward only.
 - A page may be empty and still carry a cursor; only a page without `next` is the end. An enumeration that must not change is saved first ([saved-queries.md](saved-queries.md#saved-results)), then paged.
 - The optional count is computed on the first page. Later pages reuse that run’s observed count, even if new rows arrive.
 - A listing that should wait for rows takes the line option `--wait D` ([interfaces.md](interfaces.md#steps)).
@@ -217,7 +218,7 @@ Every surface returns the shared typed reply: `outcome`, a `value` on success or
 {
   "unit": "sessions", "shape": "rows",
   "columns": [{"name": "id", "kind": "text", "reference": "session"}],
-  "rows": [], "count": 3, "next": null, "ranked": true,
+  "rows": [], "count": 3, "offset": 0, "previous": null, "next": null, "ranked": true,
   "query": "query:9f2c…", "run": "run:…", "result": null, "pre_registered": false,
   "definitions": [], "read_as": "…", "why": null,
   "notes": [], "missing": [],

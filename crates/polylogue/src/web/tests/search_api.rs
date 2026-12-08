@@ -53,6 +53,43 @@ fn facet_counts_cover_the_population_beyond_the_visible_page() {
 }
 
 #[test]
+fn the_rows_api_pages_back_with_the_previous_cursor_of_its_reply() {
+    let r = reader();
+    for n in 2..=3 {
+        std::fs::write(
+            r.w.home.join(format!(".claude/projects/-p/s{n}.jsonl")),
+            polylogue_testkit::claude_user(&format!("u{n}"), &format!("s{n}"), "another prompt"),
+        )
+        .unwrap();
+    }
+    r.w.wait_for(|s| s["store"]["sessions_physical"] == 3);
+    let page = |cursor: Option<String>| {
+        let mut path = format!(
+            "/api/v1/rows?selection={}&fields=id&page_size=2",
+            enc("sessions | sort by id")
+        );
+        if let Some(cursor) = cursor {
+            path.push_str(&format!("&cursor={}", enc(&cursor)));
+        }
+        let (status, _, raw) =
+            rt().block_on(send(&r, authed(get(&path)).body(Body::empty()).unwrap()));
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        serde_json::from_str::<Value>(&raw).unwrap()
+    };
+    let cursor = |page: &Value, name: &str| page[name].as_str().map(str::to_owned);
+    let first = page(None);
+    assert_eq!(first["offset"], 0);
+    assert!(first["previous"].is_null(), "{first}");
+    let second = page(cursor(&first, "next"));
+    assert_eq!(second["rows"], json!([{"id":"claude-code:s3"}]));
+    assert_eq!(second["offset"], 2);
+    let back = page(cursor(&second, "previous"));
+    assert_eq!(back["rows"], first["rows"]);
+    assert_eq!(back["offset"], 0);
+    assert!(back["previous"].is_null(), "{back}");
+}
+
+#[test]
 fn search_writes_are_available_through_the_command_table() {
     let r = reader();
     rt().block_on(async {
