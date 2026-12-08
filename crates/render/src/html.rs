@@ -5,6 +5,8 @@ use maud::{Markup, PreEscaped, html};
 use polylogue_model::read::*;
 use std::fmt::Display;
 
+mod page;
+
 pub fn escape(text: &str) -> String {
     maud::html! { (text) }.into_string()
 }
@@ -205,6 +207,7 @@ fn item_markup(
             ItemKind::Indicator { indicator,text,expand } => { aside class="indicator" data-kind=(indicator.as_str()) { (crate::encode::indicator_line(*indicator, text)) @if let Some(call)=expand { " " (ready(call, commands)?) } } },
             ItemKind::Omission { count,unit,why,continue_call } => { aside class="omission" { "… " (value(count)) " " (unit) ": " (why) @if let Some(call)=continue_call { " " (ready(call, commands)?) } } },
             ItemKind::Card { card:c } => { (card(c, zone, commands)?) },
+            ItemKind::Slot { slot } => { (page::slot(item, slot, zone, commands)?) },
             ItemKind::Raw { record } => { p { (&record.reference) " · " (&record.input) " · " (&record.media_type) } @if let Ok(text)=std::str::from_utf8(&record.bytes) { pre { (text) } } @else { @let encoded = { use base64::Engine; base64::engine::general_purpose::STANDARD.encode(&record.bytes) }; p { "binary bytes (base64)" } pre { (encoded) } } },
             ItemKind::TextPiece { text,position,until,total } => { @if position.character > 0 { p class="fragment-position" { "… " (position.character) " characters of this text came before" } } div class="archived-text" { (markdown(text)) } @if until < total { p class="fragment-position" { "… " (total - until) " more characters of this text follow" } } },
             ItemKind::Fragment { text,position,until,total } => { p class="fragment-position" { (crate::encode::fragment_heading(position, *until, *total)) } pre class="archived-text" { (crate::encode::fragment_text(text, position.character == 0)) } },

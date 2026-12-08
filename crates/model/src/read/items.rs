@@ -310,6 +310,10 @@ pub enum ItemKind {
     Raw {
         record: Box<RawRecord>,
     },
+    /// One slot of a page, in the page's reading order.
+    Slot {
+        slot: Box<SlotItem>,
+    },
     /// A lossless chunk of a complete encoded ReadItem. Its outer Source names
     /// the acknowledged query, not the original native record inside the JSON.
     Fragment {
@@ -330,6 +334,86 @@ pub enum ItemKind {
         until: u64,
         total: u64,
     },
+}
+
+/// One slot of a page as a reading shows it: where it sits on the page and
+/// what it shows at this read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SlotItem {
+    /// The slot's own annotation, which `withdraw` takes.
+    pub slot: String,
+    /// The heading slot it sits under; none at the top of the page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Its order key among the slots under the same heading.
+    pub position: String,
+    pub mode: crate::annotation::values::SlotMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<crate::annotation::values::SlotForm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    /// Its place in the board layout, as stored; the linear layout does not
+    /// read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub w: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h: Option<serde_json::Number>,
+    /// Who placed it.
+    pub author: Author,
+    pub shows: SlotContent,
+}
+
+/// What a slot shows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SlotContent {
+    /// A section title; the slots under it name this slot as their parent.
+    Heading { text: String, level: u8 },
+    /// An authored annotation's text, which is Markdown with references.
+    Text {
+        annotation: String,
+        annotation_kind: String,
+        author: Author,
+        text: String,
+    },
+    /// Captured text quoted exactly from its source.
+    Excerpt {
+        text: String,
+        author: ValueState<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+        time: TimeValue,
+        /// Whether the source still reads as it did when the slot was placed.
+        state: crate::annotation::TargetState,
+    },
+    /// A thing shown in place as a card.
+    Card { card: Box<Card> },
+    /// A question asked at this read, with the rows of its first page.
+    Query {
+        query: String,
+        table: ValueState<SlotTable>,
+    },
+    /// The target cannot be shown: it is not stored yet (for a page, a red
+    /// link) or it was withdrawn.
+    Absent {
+        state: crate::annotation::TargetState,
+    },
+}
+
+/// The first page of a query slot's rows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SlotTable {
+    pub unit: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    /// The query has rows after these.
+    pub more: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

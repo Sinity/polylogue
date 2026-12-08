@@ -40,6 +40,10 @@ pub enum InvalidAnnotation {
         role: LinkRole,
         reference: Reference,
     },
+    #[error("a slot is placed on exactly one page, by one slot_of link")]
+    SlotPage,
+    #[error("only a slot carries a slot_of link")]
+    SlotOfRole,
 }
 
 type Result<T> = std::result::Result<T, InvalidAnnotation>;
@@ -104,6 +108,7 @@ pub fn validate_links<'a>(
     let mut relations = Vec::new();
     let mut revisions = BTreeSet::new();
     let mut withdraws = false;
+    let mut pages = 0;
     for (role, reference) in links {
         if !seen.insert((role, reference)) {
             return Err(InvalidAnnotation::DuplicateLink {
@@ -143,6 +148,9 @@ pub fn validate_links<'a>(
         if role == LinkRole::Withdraws {
             withdraws = true;
         }
+        if role == LinkRole::SlotOf {
+            pages += 1;
+        }
         if role == LinkRole::Revises
             && let Reference::Annotation(revision) = reference
         {
@@ -168,6 +176,13 @@ pub fn validate_links<'a>(
             role,
             reference: reference.clone(),
         });
+    }
+    if kind == AnnotationKind::Slot {
+        if pages != 1 {
+            return Err(InvalidAnnotation::SlotPage);
+        }
+    } else if pages != 0 {
+        return Err(InvalidAnnotation::SlotOfRole);
     }
     if kind == AnnotationKind::Withdrawal {
         if !withdraws {

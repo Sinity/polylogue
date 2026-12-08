@@ -6,6 +6,7 @@
 pub(crate) mod act;
 pub(crate) mod annotate;
 pub(crate) mod brief;
+pub(crate) mod page;
 pub(crate) mod read;
 pub(crate) mod resume;
 pub(crate) mod save;

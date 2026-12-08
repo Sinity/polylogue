@@ -409,6 +409,9 @@ pub fn spec(unit: Unit) -> &'static UnitSpec {
         Unit::Results => &RESULTS,
         Unit::ImportJobs => &IMPORT_JOBS,
         Unit::ChatActions => &CHAT_ACTIONS,
+        Unit::Pages => &PAGES,
+        Unit::Slots => &SLOTS,
+        Unit::Links => &ANNOTATION_LINKS,
     }
 }
 
@@ -1386,3 +1389,201 @@ pub fn default_sql(id: DefaultId, a: &Aliases) -> String {
         DefaultId::VisibleIfSession => maybe_session_visible(a),
     }
 }
+
+/// The pages named by a `page:` reference's root, as a join every page
+/// expression shares.
+const CURRENT_PAGE: &str = "authored.annotation pg JOIN authored.annotation_current pgc ON pgc.id=pg.id AND pgc.state='current' WHERE pg.kind='page'";
+
+/// The current name of the page a stored `page:<root>` reference names;
+/// what the reference holds when no current page has that root (a wanted
+/// name, a withdrawn page); NULL for any other reference.
+pub(crate) fn page_name(reference: &str) -> String {
+    format!(
+        "coalesce((SELECT pg.key FROM {CURRENT_PAGE} AND pg.root=pl_reference_page({reference})),pl_reference_page({reference}))"
+    )
+}
+
+/// A stored reference as replies print it: a page by its current name,
+/// anything else as stored. Renaming a page changes what this prints and
+/// nothing stored.
+pub(crate) fn shown_reference(reference: &str) -> String {
+    format!(
+        "coalesce((SELECT pl_reference('page',pg.key) FROM {CURRENT_PAGE} AND pg.root=pl_reference_page({reference})),{reference})"
+    )
+}
+
+/// The kind word a stored reference starts with.
+fn reference_kind(reference: &str) -> String {
+    format!("substr({reference},1,instr({reference},':')-1)")
+}
+
+/// The one link of a slot row in `role`.
+fn slot_link(a: &Aliases, role: &str) -> String {
+    a.expand(&format!(
+        "(SELECT sl.ref FROM authored.annotation_link sl WHERE sl.annotation={{r}}.id AND sl.role='{role}')"
+    ))
+}
+
+pub(crate) fn page_last_change(a: &Aliases) -> String {
+    a.expand(
+        "(SELECT max(pt.at) FROM (SELECT {r}.created_at AS at UNION ALL \
+         SELECT sa.created_at FROM authored.annotation_link sl JOIN authored.annotation sa ON sa.id=sl.annotation \
+         WHERE sl.role='slot_of' AND sl.ref=pl_reference('page',{r}.root)) pt)",
+    )
+}
+
+pub(crate) fn slot_page(a: &Aliases) -> String {
+    page_name(&slot_link(a, "slot_of"))
+}
+
+pub(crate) fn slot_shows(a: &Aliases) -> String {
+    shown_reference(&slot_link(a, "about"))
+}
+
+pub(crate) fn slot_shows_kind(a: &Aliases) -> String {
+    reference_kind(&slot_link(a, "about"))
+}
+
+pub(crate) fn link_target(a: &Aliases) -> String {
+    shown_reference(&a.expand("{r}.ref"))
+}
+
+pub(crate) fn link_target_kind(a: &Aliases) -> String {
+    reference_kind(&a.expand("{r}.ref"))
+}
+
+/// The pages that place a link's record: the page itself for a page
+/// record, a slot's page, else the pages whose slots show the record.
+pub(crate) fn link_page(a: &Aliases) -> String {
+    let own = page_name(&a.expand("pl_reference('page',{r}a.root)"));
+    let slot = page_name(&a.expand(
+        "(SELECT sl.ref FROM authored.annotation_link sl WHERE sl.annotation={r}.annotation AND sl.role='slot_of')",
+    ));
+    let placed = page_name("ps.ref");
+    a.expand(&format!(
+        "coalesce(CASE WHEN {{r}}a.kind='page' THEN {own} END,{slot},\
+         (SELECT group_concat(name,' ') FROM (SELECT DISTINCT {placed} AS name \
+          FROM authored.annotation_link pa JOIN authored.annotation_current pac ON pac.id=pa.annotation AND pac.state='current' \
+          JOIN authored.annotation_link ps ON ps.annotation=pa.annotation AND ps.role='slot_of' \
+          WHERE pa.role='about' AND pa.ref IN (pl_reference('annotation',{{r}}a.root),pl_reference('annotation',{{r}}a.root,{{r}}a.id)) ORDER BY 1)))"
+    ))
+}
+
+/// Page records: one row per current page, so a withdrawn page leaves the
+/// listing.
+static PAGES: UnitSpec = UnitSpec {
+    from: T(
+        "authored.annotation {r} JOIN authored.annotation_current {r}c ON {r}c.id={r}.id AND {r}c.state='current' AND {r}.kind='page'",
+    ),
+    key: "{r}.rowid",
+    identity: &["{r}.root"],
+    columns: &[
+        ("name", T("{r}.key"), Text),
+        ("reference", T("pl_reference('page',{r}.key)"), Text),
+        ("title", T("json_extract({r}.value,'$.title')"), Text),
+        ("layout", T("json_extract({r}.value,'$.layout')"), Text),
+        ("brief", T("json_extract({r}.value,'$.brief')"), Text),
+        ("template", T("json_extract({r}.value,'$.template')"), Text),
+        ("slots", T(PAGE_SLOT_COUNT), Number),
+        ("last_change", Expr::Fn(page_last_change), Time),
+        ("root", T("{r}.root"), Text),
+    ],
+    time: "(SELECT max(pt.at) FROM (SELECT {r}.created_at AS at UNION ALL SELECT sa.created_at FROM authored.annotation_link sl JOIN authored.annotation sa ON sa.id=sl.annotation WHERE sl.role='slot_of' AND sl.ref=pl_reference('page',{r}.root)) pt)",
+    newest_first: true,
+    session_order: false,
+    order: None,
+    since: Some("{r}.created_at>={v}"),
+    until: Some("{r}.created_at<{v}"),
+    session_pk: "",
+    session_scope: None,
+    search: Search::Substring("json_extract({r}.value,'$.title')"),
+    relations: &[],
+    parents: &[],
+};
+
+pub(crate) const PAGE_SLOT_COUNT: &str = "(SELECT count(*) FROM authored.annotation_link sl JOIN authored.annotation_current sc ON sc.id=sl.annotation AND sc.state='current' WHERE sl.role='slot_of' AND sl.ref=pl_reference('page',{r}.root))";
+
+/// Slots: one row per current slot of any page.
+static SLOTS: UnitSpec = UnitSpec {
+    from: T(
+        "authored.annotation {r} JOIN authored.annotation_current {r}c ON {r}c.id={r}.id AND {r}c.state='current' AND {r}.kind='slot'",
+    ),
+    key: "{r}.rowid",
+    identity: &["{r}.id", "{r}.root"],
+    columns: &[
+        ("id", T("{r}.id"), Text),
+        (
+            "reference",
+            T("pl_reference('annotation',{r}.root,{r}.id)"),
+            Text,
+        ),
+        ("page", Expr::Fn(slot_page), Text),
+        ("parent", T("json_extract({r}.value,'$.parent')"), Text),
+        ("pos", T("json_extract({r}.value,'$.position')"), Text),
+        ("mode", T("json_extract({r}.value,'$.mode')"), Text),
+        ("form", T("json_extract({r}.value,'$.form')"), Text),
+        ("shows", Expr::Fn(slot_shows), Text),
+        ("shows_kind", Expr::Fn(slot_shows_kind), Text),
+        (
+            "heading",
+            T("json_extract({r}.value,'$.heading.text')"),
+            Text,
+        ),
+        ("query", T("json_extract({r}.value,'$.query')"), Text),
+        ("x", T("json_extract({r}.value,'$.x')"), Number),
+        ("y", T("json_extract({r}.value,'$.y')"), Number),
+        ("w", T("json_extract({r}.value,'$.w')"), Number),
+        ("h", T("json_extract({r}.value,'$.h')"), Number),
+        ("author", T("{r}.author"), Text),
+        ("created_at", T("{r}.created_at"), Time),
+        ("root", T("{r}.root"), Text),
+    ],
+    time: "{r}.created_at",
+    newest_first: true,
+    session_order: false,
+    order: None,
+    since: Some("{r}.created_at>={v}"),
+    until: Some("{r}.created_at<{v}"),
+    session_pk: "",
+    session_scope: None,
+    search: Search::Substring("{r}.value"),
+    relations: &[],
+    parents: &[],
+};
+
+/// Links: every reference a current annotation makes to a target, with its
+/// role. The `revises` and `withdraws` links are the revision graph, which
+/// decides which annotations are current, and are not rows.
+static ANNOTATION_LINKS: UnitSpec = UnitSpec {
+    from: T(
+        "authored.annotation_link {r} JOIN authored.annotation {r}a ON {r}a.id={r}.annotation AND {r}a.kind NOT IN ('seen','withdrawal') \
+         JOIN authored.annotation_current {r}c ON {r}c.id={r}.annotation AND {r}c.state='current' AND {r}.role NOT IN ('revises','withdraws')",
+    ),
+    key: "({r}.annotation||char(31)||{r}.role||char(31)||{r}.ref)",
+    identity: &["{r}.annotation", "{r}.role", "{r}.ref"],
+    columns: &[
+        (
+            "record",
+            T("pl_reference('annotation',{r}a.root,{r}a.id)"),
+            Text,
+        ),
+        ("record_kind", T("{r}a.kind"), Text),
+        ("role", T("{r}.role"), Text),
+        ("target", Expr::Fn(link_target), Text),
+        ("target_kind", Expr::Fn(link_target_kind), Text),
+        ("page", Expr::Fn(link_page), Text),
+        ("author", T("{r}a.author"), Text),
+        ("at", T("{r}a.created_at"), Time),
+    ],
+    time: "{r}a.created_at",
+    newest_first: true,
+    session_order: false,
+    order: None,
+    since: Some("{r}a.created_at>={v}"),
+    until: Some("{r}a.created_at<{v}"),
+    session_pk: "",
+    session_scope: None,
+    search: Search::None,
+    relations: &[],
+    parents: &[],
+};

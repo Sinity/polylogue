@@ -570,6 +570,13 @@ fn accept(
             request,
         ))?;
         insert(conn, &fact, &record.slots, counter)?;
+        // A later record of this request may name a family this one starts
+        // (a slot showing the note written before it); the text hash of that
+        // link reads the family's current revision. A new family holds this
+        // one revision, so recomputing it alone moves no other root's rows.
+        if fact.id == fact.root {
+            current_revisions::recompute(conn, [fact.root.clone()].into())?;
+        }
     }
     current_revisions::recompute(conn, planned.affected_roots)?;
     Ok((

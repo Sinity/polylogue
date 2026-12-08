@@ -22,16 +22,69 @@ impl Verb for Note {
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(step: NoteStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
-        let annotation = note(&step)?;
-        each(annotation, selection, call)
+        match on_page(&step, selection)? {
+            OnPage::Record(page) => super::page::write_record(&step, page, call),
+            OnPage::Heading(page) => super::page::write_heading(&step, page, call),
+            OnPage::Placed(page, section) => {
+                super::page::write_note(note(&step)?, section, page, call)
+            }
+            OnPage::About => each(note(&step)?, selection, call),
+        }
     }
     fn would(step: &NoteStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
-        let annotation = note(step)?;
-        Ok(format!(
-            "would write a {} about each of {}",
-            annotation.kind.as_str(),
-            selection.described()
-        ))
+        Ok(match on_page(step, selection)? {
+            OnPage::Record(_) => format!("would write the page record {}", selection.described()),
+            OnPage::Heading(_) => format!(
+                "would place the heading {:?} on {}",
+                step.text,
+                selection.described()
+            ),
+            OnPage::Placed(_, section) => format!(
+                "would write a {} and place it under {section:?} on {}",
+                note(step)?.kind.as_str(),
+                selection.described()
+            ),
+            OnPage::About => format!(
+                "would write a {} about each of {}",
+                note(step)?.kind.as_str(),
+                selection.described()
+            ),
+        })
+    }
+}
+
+/// What a note step writes: the page record, a heading or a note placed in
+/// a section of the page it selects, or a note about each row. A note on a
+/// page without `--section` is about the page and places nothing.
+enum OnPage<'a> {
+    Record(&'a polylogue_model::RevisionReference),
+    Heading(&'a polylogue_model::RevisionReference),
+    Placed(&'a polylogue_model::RevisionReference, &'a str),
+    About,
+}
+
+fn on_page<'a>(step: &'a NoteStep, selection: &'a Selection) -> Result<OnPage<'a>, Failure> {
+    let page = super::page::selected(selection)?;
+    let kind = step.kind.as_deref();
+    match (page, kind, step.section.as_deref()) {
+        (Some(page), Some("page"), _) => Ok(OnPage::Record(page)),
+        (Some(page), Some("heading"), _) => Ok(OnPage::Heading(page)),
+        (Some(page), _, Some(section)) => Ok(OnPage::Placed(page, section)),
+        (None, Some("page" | "heading"), _) => Err(Failure::bad_request(format!(
+            "note --as {} writes on a page: select page:NAME",
+            kind.unwrap_or_default()
+        ))),
+        (None, _, Some(_)) => Err(not_built(
+            "note --section on a selection that is not a page (select page:NAME)",
+            "pages.md#writing",
+        )
+        .into()),
+        _ if step.level.is_some() || step.layout.is_some() || step.brief.is_some() => {
+            Err(Failure::bad_request(
+                "--level belongs to note --as heading, --layout and --brief to note --as page",
+            ))
+        }
+        _ => Ok(OnPage::About),
     }
 }
 
@@ -51,6 +104,10 @@ fn note(step: &NoteStep) -> Result<NewAnnotation, Failure> {
         blocks,
         scope,
         valid_until,
+        section: _,
+        level: _,
+        layout: _,
+        brief: _,
     } = step;
     let kind = match kind.as_deref() {
         None => AnnotationKind::Note,
@@ -92,11 +149,15 @@ fn note(step: &NoteStep) -> Result<NewAnnotation, Failure> {
 }
 
 /// The kind `note --as NAME` writes: any kind but `tag`, which has its own
-/// verb. Alternates and headings are designed kinds of note not built yet.
+/// verb, and the page kinds, which `page:NAME` selections write. Alternates
+/// are designed kinds of note not built yet.
 fn note_kind(name: &str) -> Result<AnnotationKind, Failure> {
-    if let Some(kind) =
-        AnnotationKind::from_name(name).filter(|kind| !matches!(kind, AnnotationKind::Tag))
-    {
+    if let Some(kind) = AnnotationKind::from_name(name).filter(|kind| {
+        !matches!(
+            kind,
+            AnnotationKind::Tag | AnnotationKind::Page | AnnotationKind::Slot
+        )
+    }) {
         return Ok(kind);
     }
     let alternate = ["translation:", "transliteration:"]
@@ -109,15 +170,14 @@ fn note_kind(name: &str) -> Result<AnnotationKind, Failure> {
             "annotations.md#alternates",
         )
         .into()
-    } else if name == "heading" {
-        not_built("note --as heading", "pages.md#writing").into()
     } else {
         Failure::bad_value(format!(
             "note --as {name}: not a kind of note; kinds: {}",
             AnnotationKind::NAMES
                 .iter()
-                .filter(|kind| **kind != "tag")
                 .copied()
+                .filter(|kind| !matches!(*kind, "tag" | "slot"))
+                .chain(["heading"])
                 .collect::<Vec<_>>()
                 .join(", ")
         ))
@@ -249,6 +309,9 @@ impl Verb for Edit {
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(step: EditStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
+        if let Some(page) = super::page::selected(selection)? {
+            return super::page::edit(&step, page, call);
+        }
         let text = text(&step, selection)?;
         let annotations = annotations("edit", selection)?;
         let bases = {
@@ -275,6 +338,12 @@ impl Verb for Edit {
         wrote(UserWrite::ReviseAnnotations { bases, patch }, call, None)
     }
     fn would(step: &EditStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
+        if super::page::selected(selection)?.is_some() {
+            return Ok(format!(
+                "would write a new revision of the page record {}",
+                selection.described()
+            ));
+        }
         text(step, selection)?;
         annotations("edit", selection)?;
         Ok(format!(
@@ -323,7 +392,7 @@ fn annotations(verb: &str, selection: &Selection) -> Result<Vec<RevisionReferenc
 }
 
 /// A write's outcome as a finished step with its undo line.
-fn wrote(
+pub(super) fn wrote(
     write: UserWrite,
     call: &Call<'_>,
     scope: Option<polylogue_store::ReadScopeToken>,
@@ -352,7 +421,7 @@ impl Verb for Withdraw {
         selection: &Selection,
         call: &Call<'_>,
     ) -> Result<StepDone, Failure> {
-        let targets = withdrawn(&step, selection)?;
+        let targets = super::page::withdrawn(withdrawn(&step, selection)?, call)?;
         if targets.is_empty() {
             return Err(Failure::bad_request("targets must not be empty"));
         }
@@ -371,13 +440,13 @@ impl Verb for Withdraw {
     }
 }
 
-/// The annotations and alternates a withdrawal names.
+/// The annotations, alternates and pages a withdrawal names.
 fn withdrawn(step: &WithdrawStep, selection: &Selection) -> Result<Vec<Reference>, Failure> {
     let references = selection.references()?;
     if let Some(other) = references.iter().find(|reference| {
         !matches!(
             reference,
-            Reference::Annotation(_) | Reference::Alternate { .. }
+            Reference::Annotation(_) | Reference::Alternate { .. } | Reference::Page(_)
         )
     }) {
         let address = other.to_string();
